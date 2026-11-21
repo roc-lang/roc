@@ -21,6 +21,8 @@ const UnitImage = @import("UnitImage.zig");
 /// One field inside a debug section that must be relocated to another object
 /// section plus an explicit addend.
 pub const Reloc = @import("object/mod.zig").DebugReloc;
+/// Width of a target address: `.eight` on 64-bit targets, `.four` on 32-bit.
+pub const AddressWidth = @import("object/mod.zig").DebugRelocWidth;
 
 const Piece = UnitImage.DebugPieces.Piece;
 
@@ -95,9 +97,13 @@ const DW_LANG_Roc = 0x0049;
 /// table (entries match `SourceLoc.file` indices), `line_entries` must be in
 /// ascending code-offset order, `procs` in ascending order of their code,
 /// which holds every line entry, and `code_size` is the total text size.
+/// `address_width` is the target's address size: it sizes every
+/// `DW_FORM_addr` value, the `DW_LNE_set_address` operand, the unit header's
+/// `address_size`, and the relocations against `.text`.
 pub fn build(
     gpa: Allocator,
     producer: []const u8,
+    address_width: AddressWidth,
     source_files: []const []const u8,
     line_entries: []const LineEntry,
     procs: []const ProcEntry,
@@ -113,12 +119,12 @@ pub fn build(
     errdefer info_pieces.deinit(gpa);
     var unit_range: u32 = undefined;
 
-    const debug_line = try buildLineSection(gpa, source_files, line_entries, procs, &line_relocs, &line_pieces);
+    const debug_line = try buildLineSection(gpa, address_width, source_files, line_entries, procs, &line_relocs, &line_pieces);
     errdefer gpa.free(debug_line);
     const debug_abbrev = try buildAbbrevSection(gpa);
     errdefer gpa.free(debug_abbrev);
     const cu_name = if (source_files.len > 0) source_files[0] else "roc";
-    const debug_info = try buildInfoSection(gpa, producer, cu_name, procs, code_size, &info_relocs, &info_pieces, &unit_range);
+    const debug_info = try buildInfoSection(gpa, address_width, producer, cu_name, procs, code_size, &info_relocs, &info_pieces, &unit_range);
     errdefer gpa.free(debug_info);
     const owned_line_relocs = try line_relocs.toOwnedSlice(gpa);
     errdefer gpa.free(owned_line_relocs);
@@ -173,8 +179,25 @@ fn appendInt(buf: *std.ArrayList(u8), gpa: Allocator, comptime T: type, value: T
     try buf.appendSlice(gpa, &bytes);
 }
 
+fn addressBytes(width: AddressWidth) u8 {
+    return switch (width) {
+        .four => 4,
+        .eight => 8,
+    };
+}
+
+/// Append a zero target address of `width` bytes; its relocation supplies
+/// the value.
+fn appendAddressPlaceholder(buf: *std.ArrayList(u8), gpa: Allocator, width: AddressWidth) Allocator.Error!void {
+    switch (width) {
+        .four => try appendInt(buf, gpa, u32, 0),
+        .eight => try appendInt(buf, gpa, u64, 0),
+    }
+}
+
 fn buildLineSection(
     gpa: Allocator,
+    address_width: AddressWidth,
     source_files: []const []const u8,
     line_entries: []const LineEntry,
     procs: []const ProcEntry,
@@ -218,7 +241,7 @@ fn buildLineSection(
         const entries = line_entries[first..entry_at];
         std.debug.assert(entries.len == 0 or entries[0].offset >= proc.code_start); // every line entry is in a procedure's code
         if (entries.len == 0 and !proc.loc.hasLocation()) continue;
-        try appendSequence(&buf, gpa, proc, entries, relocs, pieces);
+        try appendSequence(&buf, gpa, address_width, proc, entries, relocs, pieces);
     }
     std.debug.assert(entry_at == line_entries.len); // every line entry is in a procedure's code
 
@@ -271,6 +294,7 @@ const LineState = struct {
 fn appendSequence(
     buf: *std.ArrayList(u8),
     gpa: Allocator,
+    address_width: AddressWidth,
     proc: ProcEntry,
     entries: []const LineEntry,
     relocs: *std.ArrayList(Reloc),
@@ -278,16 +302,16 @@ fn appendSequence(
 ) Allocator.Error!void {
     const start = buf.items.len;
     try buf.append(gpa, 0); // extended opcode
-    try appendUleb(buf, gpa, 9);
+    try appendUleb(buf, gpa, 1 + @as(u64, addressBytes(address_width)));
     try buf.append(gpa, DW_LNE_set_address);
     const address_field = buf.items.len;
     try relocs.append(gpa, .{
         .section_offset = @intCast(address_field),
         .target = .text,
-        .width = .eight,
+        .width = address_width,
         .addend = proc.code_start,
     });
-    try appendInt(buf, gpa, u64, 0);
+    try appendAddressPlaceholder(buf, gpa, address_width);
 
     var state: LineState = .{ .address = proc.code_start };
     if (entries.len == 0 or entries[0].offset != proc.code_start) {
@@ -364,6 +388,7 @@ fn subprogramAbbrev(has_loc: bool) u8 {
 
 fn buildInfoSection(
     gpa: Allocator,
+    address_width: AddressWidth,
     producer: []const u8,
     cu_name: []const u8,
     procs: []const ProcEntry,
@@ -384,7 +409,7 @@ fn buildInfoSection(
         .addend = 0,
     });
     try appendInt(&buf, gpa, u32, 0); // debug_abbrev_offset
-    try buf.append(gpa, 8); // address_size
+    try buf.append(gpa, addressBytes(address_width)); // address_size
 
     // Compile unit DIE.
     try appendUleb(&buf, gpa, 1);
@@ -397,10 +422,10 @@ fn buildInfoSection(
     try relocs.append(gpa, .{
         .section_offset = @intCast(buf.items.len),
         .target = .text,
-        .width = .eight,
+        .width = address_width,
         .addend = 0,
     });
-    try appendInt(&buf, gpa, u64, 0); // low_pc
+    try appendAddressPlaceholder(&buf, gpa, address_width); // low_pc
     try appendInt(&buf, gpa, u64, code_size); // high_pc (length form)
     try relocs.append(gpa, .{
         .section_offset = @intCast(buf.items.len),
@@ -419,10 +444,10 @@ fn buildInfoSection(
         try relocs.append(gpa, .{
             .section_offset = @intCast(address_field),
             .target = .text,
-            .width = .eight,
+            .width = address_width,
             .addend = proc.code_start,
         });
-        try appendInt(&buf, gpa, u64, 0); // low_pc
+        try appendAddressPlaceholder(&buf, gpa, address_width); // low_pc
         try appendInt(&buf, gpa, u64, proc.code_size); // high_pc (length form)
         if (proc.loc.hasLocation()) {
             try appendUleb(&buf, gpa, @as(u64, proc.loc.fileIndex()) + 1);
@@ -444,6 +469,10 @@ fn buildInfoSection(
 }
 
 test "DWARF sections expose every linker-owned reference" {
+    inline for (.{ AddressWidth.eight, AddressWidth.four }) |width| try expectLinkerOwnedReferences(width);
+}
+
+fn expectLinkerOwnedReferences(comptime width: AddressWidth) (Allocator.Error || error{ TestExpectedEqual, TestUnexpectedResult })!void {
     const gpa = std.testing.allocator;
     const files = [_][]const u8{"main"};
     const entries = [_]LineEntry{
@@ -453,7 +482,7 @@ test "DWARF sections expose every linker-owned reference" {
     const procs = [_]ProcEntry{
         .{ .name = "roc_proc_0", .code_start = 0, .code_size = 32, .loc = .{ .file = .some(0), .line = 3, .column = 1 } },
     };
-    var sections = try build(gpa, "roc test", &files, &entries, &procs, 32);
+    var sections = try build(gpa, "roc test", width, &files, &entries, &procs, 32);
     defer sections.deinit(gpa);
 
     try std.testing.expect(sections.debug_line.len > 0);
@@ -461,7 +490,10 @@ test "DWARF sections expose every linker-owned reference" {
     try std.testing.expect(sections.debug_info.len > 0);
     try std.testing.expectEqual(@as(usize, 1), sections.line_relocs.len);
     try std.testing.expectEqual(.text, sections.line_relocs[0].target);
-    try std.testing.expectEqual(.eight, sections.line_relocs[0].width);
+    try std.testing.expectEqual(width, sections.line_relocs[0].width);
+    // The DW_LNE_set_address length byte, before its opcode, counts the
+    // opcode and an address of the target's width.
+    try std.testing.expectEqual(1 + addressBytes(width), sections.debug_line[sections.line_relocs[0].section_offset - 2]);
     try std.testing.expectEqual(@as(usize, 4), sections.info_relocs.len);
     try std.testing.expectEqual(Reloc{
         .section_offset = 6,
@@ -470,11 +502,13 @@ test "DWARF sections expose every linker-owned reference" {
         .addend = 0,
     }, sections.info_relocs[0]);
     try std.testing.expectEqual(.text, sections.info_relocs[1].target);
-    try std.testing.expectEqual(.eight, sections.info_relocs[1].width);
+    try std.testing.expectEqual(width, sections.info_relocs[1].width);
     try std.testing.expectEqual(.debug_line, sections.info_relocs[2].target);
     try std.testing.expectEqual(.four, sections.info_relocs[2].width);
     try std.testing.expectEqual(.text, sections.info_relocs[3].target);
-    try std.testing.expectEqual(.eight, sections.info_relocs[3].width);
+    try std.testing.expectEqual(width, sections.info_relocs[3].width);
+    // The unit header declares the address size.
+    try std.testing.expectEqual(addressBytes(width), sections.debug_info[10]);
     // unit_length covers the rest of each section exactly.
     try std.testing.expectEqual(
         sections.debug_line.len - 4,
@@ -501,7 +535,7 @@ test "each procedure has a line sequence and a subprogram of its own" {
         // A statement at the procedure's start.
         .{ .name = "b", .code_start = 40, .code_size = 8, .loc = .{ .file = .some(1), .line = 8, .column = 1 } },
     };
-    var sections = try build(gpa, "roc test", &files, &entries, &procs, 48);
+    var sections = try build(gpa, "roc test", .eight, &files, &entries, &procs, 48);
     defer sections.deinit(gpa);
 
     // set_address, then rows, then end_sequence: every sequence states each
@@ -545,7 +579,7 @@ test "DWARF subprograms without a source location omit their declaration" {
     const procs = [_]ProcEntry{
         .{ .name = "roc_generated", .code_start = 0, .code_size = 16, .loc = base.SourceLoc.none },
     };
-    var sections = try build(gpa, "roc test", &files, &entries, &procs, 16);
+    var sections = try build(gpa, "roc test", .eight, &files, &entries, &procs, 16);
     defer sections.deinit(gpa);
 
     // The last DIE before the children terminator: abbrev code, name,
@@ -564,7 +598,7 @@ test "issue 14423: a subprogram states its name and no linkage name" {
         .{ .name = "App.answer", .code_start = 0, .code_size = 16, .loc = .{ .file = .some(0), .line = 7, .column = 1 } },
         .{ .name = "App.helper", .code_start = 16, .code_size = 16, .loc = base.SourceLoc.none },
     };
-    var sections = try build(gpa, "roc test", &files, &entries, &procs, 32);
+    var sections = try build(gpa, "roc test", .eight, &files, &entries, &procs, 32);
     defer sections.deinit(gpa);
 
     // The last DIE before the children terminator: abbrev code, name,

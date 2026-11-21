@@ -1032,7 +1032,7 @@ fn encodeObject(
     dwarf_procs: []const Dwarf.ProcEntry,
     timing: ?*ObjectFileCompiler.Timing,
 ) CompilationError![]const u8 {
-    var dwarf_sections = try buildDwarf(allocator, lir_store, codegen, code, dwarf_procs, timing);
+    var dwarf_sections = try buildDwarf(allocator, lir_store, target, codegen, code, dwarf_procs, timing);
     defer dwarf_sections.deinit(allocator);
     return encodeObjectWithDwarf(allocator, target, codegen, code, rodata, zero_fill_size, symbols, relocations, rodata_relocations, &dwarf_sections, timing);
 }
@@ -1088,6 +1088,7 @@ fn encodeObjectWithDwarf(
 fn buildDwarf(
     allocator: Allocator,
     lir_store: *const LirStore,
+    target: RocTarget,
     codegen: anytype,
     code: []const u8,
     dwarf_procs: []const Dwarf.ProcEntry,
@@ -1104,6 +1105,10 @@ fn buildDwarf(
     const dwarf_sections = Dwarf.build(
         allocator,
         "roc dev",
+        switch (TargetUsize.fromPtrBitWidth(target.ptrBitWidth())) {
+            .u32 => .four,
+            .u64 => .eight,
+        },
         source_file_names,
         codegen.getLineEntries(),
         dwarf_procs,
@@ -1894,7 +1899,7 @@ fn composeWithCodeGen(
     defer resolved.deinit(allocator);
     if (timing) |timings| timings.finish(symbol_relocations_started_ns, .symbol_relocations);
     if (options.unit_image) {
-        var dwarf_sections = try buildDwarf(allocator, &store, &final, code, dwarf_procs.items, timing);
+        var dwarf_sections = try buildDwarf(allocator, &store, target, &final, code, dwarf_procs.items, timing);
         defer dwarf_sections.deinit(allocator);
         const image = try buildCompositionImage(allocator, target, &final, code, rodata.bytes(), zero_fill_size, resolved.symbols, relocations, rodata_relocations.items, &dwarf_sections, &patched_refs, timing);
         errdefer allocator.free(image);
