@@ -15574,6 +15574,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         .register => |register_index| builder.addLeaArgAt(register_index, frame_ptr, slot_off),
                         .stack => |stack_offset| try builder.addStackLeaArgAt(stack_offset, frame_ptr, slot_off),
                     },
+                    .split => unreachable, // only layout.abi.Target.arm32 splits a value, and this path does not compile for arm32 yet
                     .stack_value => |stack_value| {
                         try builder.addStackMemArgAt(
                             stack_value.offset,
@@ -24530,6 +24531,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                             .num_regs = self.calcArgRegCount(loc, arg_layout),
                         });
                     },
+                    .split => unreachable, // only layout.abi.Target.arm32 splits a value, and this path does not compile for arm32 yet
                     .stack_value => |stack_value| {
                         const runtime_layout = self.runtimeRepresentationLayoutIdx(arg_layout);
                         const raw_size = self.layout_store.layoutSizeAlign(self.layout_store.getLayout(runtime_layout)).size;

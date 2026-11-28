@@ -98,7 +98,7 @@ pub const Abi = enum {
             .aarch64_aapcs => .aarch64,
             .aarch64_apple => .aarch64_macho,
             .aarch64_windows => .aarch64_windows,
-            .arm32_aapcs_vfp => unreachable, // no arm32 code asks for its C ABI before AAPCS32 adds a layout.abi.Target
+            .arm32_aapcs_vfp => .arm32,
         };
     }
 };
@@ -112,7 +112,7 @@ pub fn abiOfOrNull(target: RocTarget) ?Abi {
             .aarch64 => .aarch64_aapcs,
             .aarch64_macho => .aarch64_apple,
             .aarch64_windows => .aarch64_windows,
-            .x86_64_sysv, .x86_64_windows, .wasm32, .wasm32v1, .wasm64 => unreachable, // aarch64Target returns only AArch64 ABIs
+            .x86_64_sysv, .x86_64_windows, .arm32, .wasm32, .wasm32v1, .wasm64 => unreachable, // aarch64Target returns only AArch64 ABIs
         },
         .arm32 => .arm32_aapcs_vfp,
     };
@@ -161,6 +161,10 @@ test "abiOfOrNull agrees with each target's instruction set, Windows-ness and C 
             try std.testing.expectEqual(@as(?Isa, null), isaOfOrNull(target));
         }
     }
+}
+
+test "the arm32 ABI's C ABI is AAPCS32" {
+    try std.testing.expectEqual(layout.abi.Target.arm32, Abi.arm32_aapcs_vfp.cAbi());
 }
 
 test "abiOf maps the native RocTargets" {
