@@ -151,7 +151,8 @@ pub const SavedRegisters = struct {
     /// x86_64 System V, fixed slots below the frame pointer, whose CFA is the
     /// frame pointer plus 16; on AArch64, register pairs above the frame
     /// pointer at the bottom of a `frame_size`-byte frame, both registers of
-    /// a pair whenever either is used.
+    /// a pair whenever either is used; on arm32, fixed slots below the frame
+    /// pointer, whose CFA is the frame pointer plus 8.
     pub fn of(isa: Isa, callee_saved_mask: u32, frame_size: u32) SavedRegisters {
         var out: SavedRegisters = .{};
         switch (isa) {
@@ -180,7 +181,15 @@ pub const SavedRegisters = struct {
                     out.append(.{ .reg = first + 1, .cfa_offset = cfa_offset + 8 });
                 }
             },
-            .arm32 => unreachable, // no arm32 frame is written yet
+            .arm32 => {
+                // r4 to r10, r4 in the highest slot.
+                var reg: u5 = 4;
+                while (reg <= 10) : (reg += 1) {
+                    if (callee_saved_mask & (@as(u32, 1) << reg) == 0) continue;
+                    const fp_offset = -4 * (@as(i32, reg) - 3);
+                    out.append(.{ .reg = reg, .cfa_offset = fp_offset - 8 });
+                }
+            },
         }
         return out;
     }
@@ -242,8 +251,8 @@ pub fn compactArm64(encoding: u32) ReadError!Compact {
     }
 }
 
-/// The x86_64 System V callee-saved slots are fixed regardless of the frame
-/// size; only AArch64's depend on it.
+/// The x86_64 System V and arm32 callee-saved slots are fixed regardless of
+/// the frame size; only AArch64's depend on it.
 pub fn usesFrameSize(isa: Isa) bool {
     return isa == .aarch64;
 }
