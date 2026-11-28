@@ -15,6 +15,7 @@ const Store = store_mod.Store;
 const Idx = layout.Idx;
 
 pub const aarch64 = @import("aarch64.zig");
+pub const arm32 = @import("arm32.zig");
 pub const x86_64 = @import("x86_64.zig");
 pub const wasm = @import("wasm.zig");
 
