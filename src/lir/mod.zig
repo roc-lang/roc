@@ -44,6 +44,10 @@ pub const RangeProve = @import("range_prove.zig");
 pub const BranchExpectation = @import("branch_expectation.zig");
 /// Switch branch pruning from explicit possible-tag analysis.
 pub const TagReachability = @import("tag_reachability.zig");
+/// Exact bottom-up `PureTotal` procedure summary before ARC.
+pub const PureTotal = @import("pure_total.zig");
+/// Exact single-arm `PureTotal` sinking before ARC.
+pub const SinkPure = @import("sink_pure.zig");
 /// Demand-driven proc compaction before ARC and backend emission.
 pub const LiteralBackings = @import("literal_backings.zig");
 pub const ReachableProcs = @import("reachable_procs.zig");
@@ -182,6 +186,8 @@ test "lir tests" {
     std.testing.refAllDecls(ComptimeValueGuards);
     std.testing.refAllDecls(RangeProve);
     std.testing.refAllDecls(TagReachability);
+    std.testing.refAllDecls(PureTotal);
+    std.testing.refAllDecls(SinkPure);
     std.testing.refAllDecls(CheckedArithmetic);
     std.testing.refAllDecls(OverflowFusion);
     std.testing.refAllDecls(Arc);
