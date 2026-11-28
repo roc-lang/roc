@@ -118,6 +118,7 @@ pub fn call(
                     @memcpy(stack[offset .. offset + 8], std.mem.asBytes(&ptr_value));
                 },
             },
+            .split => unreachable, // only layout.abi.Target.arm32 splits a value, and target_abi is an x86_64 or AArch64 ABI
             .stack_value => |stack_value| {
                 if (stack_value.extend != .none) {
                     // The slot carries the promoted C scalar, not the Roc
