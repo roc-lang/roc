@@ -4,6 +4,7 @@
 //! - x86_64 System V (Linux, macOS, BSD)
 //! - x86_64 Windows Fastcall
 //! - aarch64 AAPCS64
+//! - arm32 AAPCS32, VFP (hard-float) variant
 //!
 //! Key features:
 //! - Target-aware calling conventions (supports cross-compilation)
@@ -28,6 +29,7 @@ const ParamWidths = builtins.builtin_registry.ParamWidths;
 
 const x86_64 = @import("x86_64/mod.zig");
 const aarch64 = @import("aarch64/mod.zig");
+const arm32 = @import("arm32/mod.zig");
 const Widths = @import("widths.zig").Widths;
 
 const Relocation = @import("Relocation.zig").IndexedRelocation;
@@ -98,14 +100,17 @@ pub fn CallBuilder(comptime EmitType: type) type {
     const widths = Widths(machine_abi);
     const is_windows = machine_abi.isWindows();
     const uses_position_based_float_args = switch (isa) {
-        .arm32 => @compileError("arm32: CallBuilder is not written yet"),
         .x86_64 => is_windows,
-        .aarch64 => false,
+        // AAPCS32 tracks its float registers in `vfp_used` instead.
+        .aarch64, .arm32 => false,
     };
+    // Bytes in a general register: the size of an implicit stack slot, of an
+    // argument pointer on the stack, and of the largest piece a by-value
+    // stack copy moves.
+    const word_bytes: u8 = widths.word_bits / 8;
 
     // RocStr/RocList field offsets for passing their words as separate arguments.
-    // Every dev-backend ABI is 64-bit.
-    const target_word_size: u32 = 8;
+    const target_word_size: u32 = word_bytes;
     const str_bytes_offset: i32 = @intCast(RocStr.targetFieldOffset(.bytes, target_word_size));
     const str_capacity_offset: i32 = @intCast(RocStr.targetFieldOffset(.capacity_or_alloc_ptr, target_word_size));
     const str_len_offset: i32 = @intCast(RocStr.targetFieldOffset(.length, target_word_size));
@@ -147,6 +152,16 @@ pub fn CallBuilder(comptime EmitType: type) type {
     // builds do not check, so there it is an empty struct.
     const ArgWidths = if (std.debug.runtime_safety) struct { count: u8 = 0, wide64: u64 = 0 } else struct {};
 
+    // The type of `vfp_used`, which only arm32 has, and its starting value.
+    const VfpUsed = switch (isa) {
+        .arm32 => u16,
+        .x86_64, .aarch64 => void,
+    };
+    const no_vfp_used: VfpUsed = switch (isa) {
+        .arm32 => 0,
+        .x86_64, .aarch64 => {},
+    };
+
     return struct {
         const Self = @This();
 
@@ -173,6 +188,11 @@ pub fn CallBuilder(comptime EmitType: type) type {
         /// Deferred register arguments, resolved via parallel move before call
         reg_args: [CC_EMIT.PARAM_REGS.len]DeferredRegArg = undefined,
         reg_arg_count: u8 = 0,
+        /// arm32 only (`void` elsewhere): the S registers s0-s15 that hold
+        /// float arguments, bit i for s(i). AAPCS32 VFP allocates with
+        /// back-filling: an f32 takes the lowest free S register, even one
+        /// below an f64 added before it.
+        vfp_used: VfpUsed = no_vfp_used,
         /// The arguments added so far, for `assertArgWidths`. The `…At`
         /// methods, which put an argument in a given register or stack slot,
         /// are not counted.
@@ -189,9 +209,8 @@ pub fn CallBuilder(comptime EmitType: type) type {
         pub fn init(emit: *EmitType, stack_offset: *i32) Allocator.Error!Self {
             var self = Self{ .emit = emit, .stack_offset = stack_offset };
             if (comptime switch (isa) {
-                .arm32 => @compileError("arm32: init is not written yet"),
                 .x86_64 => is_windows,
-                .aarch64 => false,
+                .aarch64, .arm32 => false,
             }) {
                 // Allocate 16-byte slot for R12 save to maintain 16-byte alignment
                 // for subsequent allocations (important for i128/RocDec which need
@@ -273,12 +292,40 @@ pub fn CallBuilder(comptime EmitType: type) type {
             }
         }
 
-        /// Add a 64-bit argument by loading it from stack memory (see
-        /// `addRegArgWide64`).
+        /// Add a 64-bit argument by loading it from stack memory. At an
+        /// 8-byte word this is `addMemArg`. At a 4-byte word its two words
+        /// take a register pair or a stack slot (see `addPairArg`). Like
+        /// `addRegArgWide64`, it marks the argument as 64-bit.
         pub fn addMemArgWide64(self: *Self, base_reg: GeneralReg, offset: i32) Allocator.Error!void {
-            comptime std.debug.assert(widths.wide64_width == widths.word_width);
-            try self.addMemArg(base_reg, offset);
+            if (widths.word_bits == 64) {
+                try self.addMemArg(base_reg, offset);
+            } else {
+                self.countArg();
+                try self.addPairArg(
+                    .{ .from_mem = .{ .base = base_reg, .offset = offset } },
+                    .{ .from_mem = .{ .base = base_reg, .offset = offset + 4 } },
+                );
+            }
             self.markLastArgWide64();
+        }
+
+        /// Place a 64-bit argument's low and high words at a 4-byte word, by
+        /// AAPCS32's rules: the next even core-register pair, skipping an odd
+        /// register (C.3); or, with no pair left, an 8-aligned stack slot,
+        /// after which no argument goes in a core register (C.4 never splits
+        /// a 64-bit integer).
+        fn addPairArg(self: *Self, low: ArgSource, high: ArgSource) Allocator.Error!void {
+            comptime std.debug.assert(widths.word_bits == 32);
+            const first = std.mem.alignForward(usize, self.int_arg_index, 2);
+            if (first + 2 <= CC_EMIT.PARAM_REGS.len) {
+                self.addDeferredRegArg(first, low);
+                self.addDeferredRegArg(first + 1, high);
+                return;
+            }
+            self.int_arg_index = CC_EMIT.PARAM_REGS.len;
+            const byte_offset = std.mem.alignForward(u32, self.stack_arg_size, 8);
+            try self.addStackArg(byte_offset, 4, low);
+            try self.addStackArg(byte_offset + 4, 4, high);
         }
 
         /// Add the RocList stored at `offset` as three consecutive integer-class
@@ -344,14 +391,14 @@ pub fn CallBuilder(comptime EmitType: type) type {
             base_reg: GeneralReg,
             source_offset: i32,
         ) Allocator.Error!void {
-            try self.addStackArg(stack_byte_offset, 8, .{ .from_lea = .{ .base = base_reg, .offset = source_offset } });
+            try self.addStackArg(stack_byte_offset, word_bytes, .{ .from_lea = .{ .base = base_reg, .offset = source_offset } });
         }
 
         fn addStackMemPieces(self: *Self, stack_byte_offset: u32, base_reg: GeneralReg, source_offset: i32, size: usize) Allocator.Error!void {
             var copied: usize = 0;
             while (copied < size) {
                 const remaining = size - copied;
-                const piece_size: u8 = if (remaining >= 8) 8 else if (remaining >= 4) 4 else if (remaining >= 2) 2 else 1;
+                const piece_size: u8 = if (word_bytes == 8 and remaining >= 8) 8 else if (remaining >= 4) 4 else if (remaining >= 2) 2 else 1;
                 try self.addStackArg(
                     stack_byte_offset + @as(u32, @intCast(copied)),
                     piece_size,
@@ -380,8 +427,8 @@ pub fn CallBuilder(comptime EmitType: type) type {
         }
 
         fn addImplicitStackArg(self: *Self, src: ArgSource) Allocator.Error!void {
-            const byte_offset = std.mem.alignForward(u32, self.stack_arg_size, 8);
-            try self.addStackArg(byte_offset, 8, src);
+            const byte_offset = std.mem.alignForward(u32, self.stack_arg_size, word_bytes);
+            try self.addStackArg(byte_offset, word_bytes, src);
         }
 
         /// Add 1 to the argument count. Each method that adds an argument
@@ -436,10 +483,21 @@ pub fn CallBuilder(comptime EmitType: type) type {
             }
         }
 
-        /// Add a 64-bit immediate argument (see `addRegArgWide64`).
+        /// Add a 64-bit immediate argument. At an 8-byte word this is
+        /// `addImmArg`. At a 4-byte word its low and high words take a
+        /// register pair or a stack slot (see `addPairArg`). Like
+        /// `addRegArgWide64`, it marks the argument as 64-bit.
         pub fn addImmArgWide64(self: *Self, value: i64) Allocator.Error!void {
-            comptime std.debug.assert(widths.wide64_width == widths.word_width);
-            try self.addImmArg(value);
+            if (widths.word_bits == 64) {
+                try self.addImmArg(value);
+            } else {
+                self.countArg();
+                const bits: u64 = @bitCast(value);
+                try self.addPairArg(
+                    .{ .from_imm = @as(u32, @truncate(bits)) },
+                    .{ .from_imm = @as(u32, @truncate(bits >> 32)) },
+                );
+            }
             self.markLastArgWide64();
         }
 
@@ -447,8 +505,13 @@ pub fn CallBuilder(comptime EmitType: type) type {
         /// Windows x64: Uses position-based registers (XMM0-3 mirror arg positions 0-3).
         ///              A float arg at position 1 goes in XMM1, consuming both int and float slots.
         /// System V / AAPCS64: Uses a separate float register pool.
+        /// AAPCS32: Uses the lowest free S registers (see `vfp_used`).
         pub fn addFloatRegArg(self: *Self, src_reg: FloatReg, is_f64: bool) Allocator.Error!void {
             self.countArg();
+            switch (isa) {
+                .arm32 => return self.addFloatRegArgArm32(src_reg, is_f64),
+                .x86_64, .aarch64 => {},
+            }
             if (comptime uses_position_based_float_args) {
                 // Windows x64: float args use same position as int args
                 // XMM0 for arg 0, XMM1 for arg 1, etc.
@@ -506,8 +569,13 @@ pub fn CallBuilder(comptime EmitType: type) type {
         /// Add a float argument by loading from memory.
         /// Windows x64: Uses position-based registers (XMM0-3 mirror arg positions 0-3).
         /// System V / AAPCS64: Uses a separate float register pool.
+        /// AAPCS32: Uses the lowest free S registers (see `vfp_used`).
         pub fn addFloatMemArg(self: *Self, base_reg: GeneralReg, offset: i32, size: u8) Allocator.Error!void {
             self.countArg();
+            switch (isa) {
+                .arm32 => return self.emitVfpLoadArm32(self.allocVfpArm32(size), base_reg, offset, size),
+                .x86_64, .aarch64 => {},
+            }
             if (comptime uses_position_based_float_args) {
                 // Windows x64: float args use same position as int args
                 if (self.int_arg_index < CC_EMIT.FLOAT_PARAM_REGS.len) {
@@ -530,14 +598,77 @@ pub fn CallBuilder(comptime EmitType: type) type {
         }
 
         /// Load a float/vector argument into the exact register selected by
-        /// the physical ABI assignment.
+        /// the physical ABI assignment. On arm32 `register_index` is the
+        /// value's first S register (s0-s15), as `layout.abi` assigns it.
         pub fn addFloatMemArgAt(self: *Self, register_index: u16, base_reg: GeneralReg, offset: i32, size: u8) Allocator.Error!void {
+            switch (isa) {
+                .arm32 => {
+                    const slots: u32 = size / 4;
+                    std.debug.assert(register_index + slots <= 16 and register_index % slots == 0);
+                    self.vfp_used |= @intCast(((@as(u32, 1) << @intCast(slots)) - 1) << @intCast(register_index));
+                    return self.emitVfpLoadArm32(@intCast(register_index), base_reg, offset, size);
+                },
+                .x86_64, .aarch64 => {},
+            }
             std.debug.assert(register_index < CC_EMIT.FLOAT_PARAM_REGS.len);
             try self.emitFloatLoad(CC_EMIT.FLOAT_PARAM_REGS[register_index], base_reg, offset, size);
             if (comptime uses_position_based_float_args) {
                 self.int_arg_index = @max(self.int_arg_index, @as(usize, register_index) + 1);
             } else {
                 self.float_arg_index = @max(self.float_arg_index, @as(usize, register_index) + 1);
+            }
+        }
+
+        /// Move an f32 or f64 argument into the lowest free S register or
+        /// aligned S-register pair (AAPCS32 back-filling). An f32 lives in
+        /// the low S half of its D register.
+        fn addFloatRegArgArm32(self: *Self, src_reg: FloatReg, is_f64: bool) Allocator.Error!void {
+            const s_index = self.allocVfpArm32(if (is_f64) 8 else 4);
+            if (is_f64) {
+                const dst: arm32.DReg = @fromBackingInt(s_index / 2);
+                if (dst != src_reg) try self.emit.vmovF64(dst, src_reg);
+            } else {
+                const dst: arm32.SReg = @fromBackingInt(s_index);
+                if (dst != src_reg.sLow()) try self.emit.vmovF32(dst, src_reg.sLow());
+            }
+        }
+
+        /// Take the lowest free, naturally aligned run of `size / 4` S
+        /// registers in s0-s15 (AAPCS32 back-filling) and return its first.
+        fn allocVfpArm32(self: *Self, size: u8) u5 {
+            const slots: u32 = size / 4;
+            const run: u32 = (@as(u32, 1) << @intCast(slots)) - 1;
+            var first: u32 = 0;
+            while (first + slots <= 16) : (first += slots) {
+                if (self.vfp_used & (run << @intCast(first)) == 0) {
+                    self.vfp_used |= @intCast(run << @intCast(first));
+                    return @intCast(first);
+                }
+            }
+            // The methods without an explicit register are for calls with a
+            // fixed signature, and none passes more floats than s0-s15 hold.
+            invariant("dev backend invariant violated: an arm32 call passes more float arguments than s0-s15 hold", .{});
+        }
+
+        /// Load a float or vector argument into the S registers starting at
+        /// `s_index`. A vector is two VLDRs, since VLD1 takes no offset.
+        fn emitVfpLoadArm32(self: *Self, s_index: u5, base_reg: GeneralReg, offset: i32, size: u8) Allocator.Error!void {
+            switch (size) {
+                4 => {
+                    const at = try self.reachableArm32(.vfp, base_reg, offset, 0);
+                    try self.emit.vldrF32(@fromBackingInt(s_index), at.base, at.offset);
+                },
+                8 => {
+                    const at = try self.reachableArm32(.vfp, base_reg, offset, 0);
+                    try self.emit.vldrF64(@fromBackingInt(s_index / 2), at.base, at.offset);
+                },
+                16 => {
+                    const at = try self.reachableArm32(.vfp, base_reg, offset, 8);
+                    const low: arm32.DReg = @fromBackingInt(s_index / 2);
+                    try self.emit.vldrF64(low, at.base, at.offset);
+                    try self.emit.vldrF64(@fromBackingInt(@backingInt(low) + 1), at.base, at.offset + 8);
+                },
+                else => invariant("dev backend invariant violated: arm32 float argument load of size {d}, expected 4, 8, or 16", .{size}),
             }
         }
 
@@ -580,11 +711,11 @@ pub fn CallBuilder(comptime EmitType: type) type {
         fn emitArgInst(self: *Self, dst: GeneralReg, src: ArgSource) Allocator.Error!void {
             switch (src) {
                 .from_reg => |reg| {
-                    if (dst != reg) try self.emit.movRegReg(widths.word_width, dst, reg);
+                    if (dst != reg) try self.emitMoveReg(dst, reg);
                 },
                 .from_lea => |lea| {
                     switch (isa) {
-                        .arm32 => @compileError("arm32: emitArgInst is not written yet"),
+                        .arm32 => try self.emitAddrArm32(dst, lea.base, lea.offset),
                         .aarch64 => {
                             if (lea.offset >= 0 and lea.offset <= 4095) {
                                 try self.emit.addRegRegImm12(.w64, dst, lea.base, @intCast(lea.offset));
@@ -604,12 +735,66 @@ pub fn CallBuilder(comptime EmitType: type) type {
                 .from_mem => |mem| try self.emitLoadPromoted(dst, mem.base, mem.offset, mem.promote),
                 .from_imm => |value| {
                     switch (isa) {
-                        .arm32 => @compileError("arm32: emitArgInst is not written yet"),
+                        .arm32 => try self.emit.movRegImm32(dst, arm32Word(value)),
                         .aarch64 => try self.emit.movRegImm64(dst, @bitCast(value)),
                         .x86_64 => try self.emit.movRegImm(dst, value),
                     }
                 },
             }
+        }
+
+        /// dst = src, the whole general register.
+        fn emitMoveReg(self: *Self, dst: GeneralReg, src: GeneralReg) Allocator.Error!void {
+            switch (isa) {
+                .arm32 => try self.emit.movRegReg(dst, src),
+                .x86_64, .aarch64 => try self.emit.movRegReg(widths.word_width, dst, src),
+            }
+        }
+
+        /// The 32-bit pattern of an immediate argument on arm32, which fits
+        /// a register as a signed or an unsigned word.
+        fn arm32Word(value: i64) u32 {
+            if (value < std.math.minInt(i32) or value > std.math.maxInt(u32)) {
+                invariant("dev backend invariant violated: arm32 immediate argument {d} does not fit a register", .{value});
+            }
+            return @truncate(@as(u64, @bitCast(value)));
+        }
+
+        /// dst = base + offset on arm32, for any offset. An offset that is
+        /// not a modified immediate is formed in LR first, as arm32's
+        /// CodeGen does, so `base` must not be LR.
+        fn emitAddrArm32(self: *Self, dst: GeneralReg, base: GeneralReg, offset: i32) Allocator.Error!void {
+            if (arm32.ModImm.encode(@abs(offset))) |imm| {
+                if (offset >= 0) {
+                    try self.emit.addRegRegModImm(dst, base, imm);
+                } else {
+                    try self.emit.subRegRegModImm(dst, base, imm);
+                }
+                return;
+            }
+            const address_scratch = arm32.Call.ADDRESS_SCRATCH_REG;
+            std.debug.assert(base != address_scratch);
+            try self.emit.movRegImm32(address_scratch, @bitCast(offset));
+            try self.emit.addRegRegReg(dst, base, address_scratch);
+        }
+
+        /// The base and offset an arm32 access of `form` at `base + offset`
+        /// uses, where a two-part access also reaches `offset + extra`: the
+        /// same pair when both offsets are in range, otherwise LR holding the
+        /// address and offset 0, as in arm32's CodeGen.
+        fn reachableArm32(self: *Self, form: arm32.MemForm, base: GeneralReg, offset: i32, extra: i32) Allocator.Error!struct { base: GeneralReg, offset: i32 } {
+            if (arm32.fitsImmediate(form, offset) and arm32.fitsImmediate(form, offset + extra)) {
+                return .{ .base = base, .offset = offset };
+            }
+            const address_scratch = arm32.Call.ADDRESS_SCRATCH_REG;
+            try self.emitAddrArm32(address_scratch, base, offset);
+            return .{ .base = address_scratch, .offset = 0 };
+        }
+
+        /// Store a word to `base + offset` on arm32.
+        fn emitStoreWordArm32(self: *Self, src: GeneralReg, base: GeneralReg, offset: i32) Allocator.Error!void {
+            const at = try self.reachableArm32(.word, base, offset, 0);
+            try self.emit.strRegMem(src, at.base, at.offset);
         }
 
         /// Load a value into `dst`, applying the C promotion it owes. An
@@ -623,7 +808,23 @@ pub fn CallBuilder(comptime EmitType: type) type {
             promote: Promotion,
         ) Allocator.Error!void {
             switch (isa) {
-                .arm32 => @compileError("arm32: emitLoadPromoted is not written yet"),
+                .arm32 => {
+                    const form: arm32.MemForm = switch (promote) {
+                        .none => .word,
+                        .zero_byte => .byte,
+                        .sign_byte => .signed_byte,
+                        .zero_halfword => .halfword,
+                        .sign_halfword => .signed_halfword,
+                    };
+                    const at = try self.reachableArm32(form, base, offset, 0);
+                    switch (promote) {
+                        .none => try self.emit.ldrRegMem(dst, at.base, at.offset),
+                        .zero_byte => try self.emit.ldrbRegMem(dst, at.base, at.offset),
+                        .sign_byte => try self.emit.ldrsbRegMem(dst, at.base, at.offset),
+                        .zero_halfword => try self.emit.ldrhRegMem(dst, at.base, at.offset),
+                        .sign_halfword => try self.emit.ldrshRegMem(dst, at.base, at.offset),
+                    }
+                },
                 .aarch64 => {
                     switch (promote) {
                         .none => try self.emit.ldrRegMemSoff(.w64, dst, base, offset),
@@ -764,13 +965,76 @@ pub fn CallBuilder(comptime EmitType: type) type {
             }
         }
 
+        /// Store one arm32 stack argument piece of 1, 2 or 4 bytes at
+        /// `[sp + byte_offset]`. A value not already in a register goes
+        /// through r12.
+        fn emitStackArgArm32(self: *Self, arg: StackArg) Allocator.Error!void {
+            const scratch = CC_EMIT.SCRATCH_REG;
+            const value: GeneralReg = switch (arg.src) {
+                .from_reg => |reg| reg,
+                .from_imm => |imm| value: {
+                    try self.emit.movRegImm32(scratch, arm32Word(imm));
+                    break :value scratch;
+                },
+                .from_lea => |lea| value: {
+                    try self.emitAddrArm32(scratch, lea.base, lea.offset);
+                    break :value scratch;
+                },
+                .from_mem => |mem| value: {
+                    // A piece narrower than a word is loaded at its own
+                    // width; a promoted value is loaded with its promotion.
+                    const load: Promotion = if (mem.promote != .none) mem.promote else switch (arg.size) {
+                        1 => .zero_byte,
+                        2 => .zero_halfword,
+                        4 => .none,
+                        else => unreachable, // arm32 stack pieces are at most a word: addStackMemPieces and addImplicitStackArg stop at word_bytes
+                    };
+                    try self.emitLoadPromoted(scratch, mem.base, mem.offset, load);
+                    break :value scratch;
+                },
+            };
+            const offset: i32 = @intCast(arg.byte_offset);
+            switch (arg.size) {
+                1 => {
+                    const at = try self.reachableArm32(.byte, CC_EMIT.STACK_PTR, offset, 0);
+                    try self.emit.strbRegMem(value, at.base, at.offset);
+                },
+                2 => {
+                    const at = try self.reachableArm32(.halfword, CC_EMIT.STACK_PTR, offset, 0);
+                    try self.emit.strhRegMem(value, at.base, at.offset);
+                },
+                4 => try self.emitStoreWordArm32(value, CC_EMIT.STACK_PTR, offset),
+                else => unreachable, // arm32 stack pieces are at most a word: addStackMemPieces and addImplicitStackArg stop at word_bytes
+            }
+        }
+
+        /// Move the arm32 stack pointer by `amount` bytes, through r12 when
+        /// the amount is not a modified immediate. r12 holds nothing then:
+        /// no argument comes from it, and no result goes in it.
+        fn adjustStackPointerArm32(self: *Self, comptime direction: enum { down, up }, amount: u32) Allocator.Error!void {
+            const sp = CC_EMIT.STACK_PTR;
+            if (arm32.ModImm.encode(amount)) |imm| {
+                switch (direction) {
+                    .down => try self.emit.subRegRegModImm(sp, sp, imm),
+                    .up => try self.emit.addRegRegModImm(sp, sp, imm),
+                }
+                return;
+            }
+            try self.emit.movRegImm32(CC_EMIT.SCRATCH_REG, amount);
+            switch (direction) {
+                .down => try self.emit.subRegRegReg(sp, sp, CC_EMIT.SCRATCH_REG),
+                .up => try self.emit.addRegRegReg(sp, sp, CC_EMIT.SCRATCH_REG),
+            }
+        }
+
         /// If stack args will use SCRATCH_REG as a temp, and a deferred register arg
         /// sources from SCRATCH_REG, save SCRATCH_REG to the caller's frame and
         /// redirect the deferred arg to load from memory instead.
         fn saveScratchIfConflict(self: *Self) Allocator.Error!void {
             switch (isa) {
-                .arm32 => @compileError("arm32: saveScratchIfConflict is not written yet"),
-                .aarch64 => return,
+                // No argument comes from r12 on arm32: the register pool
+                // never hands it out.
+                .aarch64, .arm32 => return,
                 .x86_64 => {},
             }
 
@@ -817,7 +1081,10 @@ pub fn CallBuilder(comptime EmitType: type) type {
 
                         const save_offset = self.allocCallerTempSlot();
                         switch (isa) {
-                            .arm32 => @compileError("arm32: stabilizeDeferredMemorySources is not written yet"),
+                            .arm32 => {
+                                try self.emitLoadPromoted(CC_EMIT.SCRATCH_REG, mem.base, mem.offset, .none);
+                                try self.emitStoreWordArm32(CC_EMIT.SCRATCH_REG, CC_EMIT.BASE_PTR, save_offset);
+                            },
                             .aarch64 => {
                                 try self.emit.ldrRegMemSoff(.w64, CC_EMIT.SCRATCH_REG, mem.base, mem.offset);
                                 try self.emit.strRegMemSoff(.w64, CC_EMIT.SCRATCH_REG, CC_EMIT.BASE_PTR, save_offset);
@@ -840,7 +1107,7 @@ pub fn CallBuilder(comptime EmitType: type) type {
 
                         const save_offset = self.allocCallerTempSlot();
                         switch (isa) {
-                            .arm32 => @compileError("arm32: stabilizeDeferredMemorySources is not written yet"),
+                            .arm32 => try self.emitAddrArm32(CC_EMIT.SCRATCH_REG, lea.base, lea.offset),
                             .aarch64 => {
                                 if (lea.offset >= 0 and lea.offset <= 4095) {
                                     try self.emit.addRegRegImm12(.w64, CC_EMIT.SCRATCH_REG, lea.base, @intCast(lea.offset));
@@ -856,7 +1123,7 @@ pub fn CallBuilder(comptime EmitType: type) type {
                             },
                         }
                         switch (isa) {
-                            .arm32 => @compileError("arm32: stabilizeDeferredMemorySources is not written yet"),
+                            .arm32 => try self.emitStoreWordArm32(CC_EMIT.SCRATCH_REG, CC_EMIT.BASE_PTR, save_offset),
                             .aarch64 => {
                                 try self.emit.strRegMemSoff(.w64, CC_EMIT.SCRATCH_REG, CC_EMIT.BASE_PTR, save_offset);
                             },
@@ -873,7 +1140,10 @@ pub fn CallBuilder(comptime EmitType: type) type {
 
         fn allocCallerTempSlot(self: *Self) i32 {
             switch (isa) {
-                .arm32 => @compileError("arm32: allocCallerTempSlot is not written yet"),
+                .arm32 => {
+                    self.stack_offset.* -= 4;
+                    return self.stack_offset.*;
+                },
                 .aarch64 => {
                     const offset = self.stack_offset.*;
                     self.stack_offset.* += 16;
@@ -942,7 +1212,7 @@ pub fn CallBuilder(comptime EmitType: type) type {
                         },
                         .being_moved => {
                             // CYCLE: save j's source to SCRATCH_REG.
-                            try self.emit.movRegReg(widths.word_width, CC_EMIT.SCRATCH_REG, src_reg);
+                            try self.emitMoveReg(CC_EMIT.SCRATCH_REG, src_reg);
                             sources[j] = .{ .from_reg = CC_EMIT.SCRATCH_REG };
                         },
                         .moved => {}, // already handled
@@ -979,7 +1249,15 @@ pub fn CallBuilder(comptime EmitType: type) type {
             std.debug.assert(self.stackArgs().len == 0 or total_space >= CC_EMIT.SHADOW_SPACE + self.stack_arg_size);
 
             switch (isa) {
-                .arm32 => @compileError("arm32: beginCall is not written yet"),
+                .arm32 => {
+                    if (total_space > 0) {
+                        try self.adjustStackPointerArm32(.down, total_space);
+                    }
+                    // Before the register moves, which may clobber their sources.
+                    for (self.stackArgs()) |arg| {
+                        try self.emitStackArgArm32(arg);
+                    }
+                },
                 .x86_64 => {
                     // Save SCRATCH_REG if it conflicts with stack arg processing
                     try self.saveScratchIfConflict();
@@ -1022,7 +1300,11 @@ pub fn CallBuilder(comptime EmitType: type) type {
         /// if `init()` configured a save slot for it.
         fn finishCall(self: *Self, total_space: u32) Allocator.Error!void {
             switch (isa) {
-                .arm32 => @compileError("arm32: finishCall is not written yet"),
+                .arm32 => {
+                    if (total_space > 0) {
+                        try self.adjustStackPointerArm32(.up, total_space);
+                    }
+                },
                 .x86_64 => {
                     // Restore stack pointer
                     if (total_space > 0) {
@@ -1050,7 +1332,18 @@ pub fn CallBuilder(comptime EmitType: type) type {
 
             // Load function address into scratch register and call through it
             switch (isa) {
-                .arm32 => @compileError("arm32: call is not written yet"),
+                .arm32 => {
+                    // An absolute target is a function in the process that
+                    // generated the code, so the code runs on an arm32 host,
+                    // where every address is 32 bits. Code for another host
+                    // calls through `callRelocatable`.
+                    const addr = std.math.cast(u32, fn_addr) orelse invariant(
+                        "dev backend invariant violated: arm32 call target 0x{x} is not a 32-bit address",
+                        .{fn_addr},
+                    );
+                    try self.emit.movRegImm32(CC_EMIT.SCRATCH_REG, addr);
+                    try self.emit.blxReg(CC_EMIT.SCRATCH_REG);
+                },
                 .aarch64 => {
                     try self.emit.movRegImm64(CC_EMIT.SCRATCH_REG, fn_addr);
                     try self.emit.blrReg(CC_EMIT.SCRATCH_REG);
@@ -1072,7 +1365,9 @@ pub fn CallBuilder(comptime EmitType: type) type {
             const total_space = try self.beginCall();
 
             switch (isa) {
-                .arm32 => @compileError("arm32: callReg is not written yet"),
+                .arm32 => {
+                    try self.emit.blxReg(target);
+                },
                 .aarch64 => {
                     try self.emit.blrReg(target);
                 },
@@ -1096,6 +1391,7 @@ pub fn CallBuilder(comptime EmitType: type) type {
         ///
         /// Note: On x86_64, this emits `call rel32` (E8 xx xx xx xx).
         ///       On aarch64, this emits `bl offset` (26-bit signed offset).
+        ///       On arm32, this emits `bl offset` (24-bit word offset).
         /// `codegen` is the target CodeGen owning `self.emit`: it records the
         /// call's relocation and, on aarch64, registers the site so a far
         /// image can redirect it to a stub.
@@ -1104,8 +1400,7 @@ pub fn CallBuilder(comptime EmitType: type) type {
 
             // Emit relocatable call instruction
             switch (isa) {
-                .arm32 => @compileError("arm32: callRelocatable is not written yet"),
-                .aarch64 => {
+                .arm32, .aarch64 => {
                     std.debug.assert(&codegen.emit == self.emit);
                     try codegen.emitExternCall(symbol);
                 },
@@ -2591,4 +2886,217 @@ test "aarch64 outgoing stack areas beyond 12-bit immediates adjust SP exactly" {
     try std.testing.expect(findPattern4(emit.buf.items, 0xFF, 0x43, 0x40, 0xD1) != null);
     // `add sp, sp, #16, lsl #12` releases it.
     try std.testing.expect(findPattern4(emit.buf.items, 0xFF, 0x43, 0x40, 0x91) != null);
+}
+
+// AAPCS32 (arm32) CallBuilder rules.
+
+const Arm32Emit = arm32.Emit(.arm32_aapcs_vfp);
+const Arm32CallBuilder = CallBuilder(Arm32Emit);
+
+fn expectArm32RegArgDsts(builder: *const Arm32CallBuilder, expected: []const u8) error{TestExpectedEqual}!void {
+    var dsts: [Arm32Emit.CC.PARAM_REGS.len]u8 = undefined;
+    for (builder.reg_args[0..builder.reg_arg_count], dsts[0..builder.reg_arg_count]) |arg, *dst| dst.* = arg.dst_index;
+    try std.testing.expectEqualSlices(u8, expected, dsts[0..builder.reg_arg_count]);
+}
+
+test "arm32 CallBuilder: a 64-bit argument takes the next even register pair (C.3)" {
+    var emit = Arm32Emit.init(std.testing.allocator);
+    defer emit.deinit();
+    var stack_offset: i32 = 0;
+    var builder = try Arm32CallBuilder.init(&emit, &stack_offset);
+    defer builder.deinit();
+    try builder.addImmArg(1); // r0
+    try builder.addImmArgWide64(0x1_0000_0002); // r2:r3, r1 skipped
+    try std.testing.expectEqual(@as(usize, 4), builder.int_arg_index);
+    try std.testing.expectEqual(@as(usize, 0), builder.stackArgs().len);
+    try expectArm32RegArgDsts(&builder, &.{ 0, 2, 3 });
+    try std.testing.expectEqual(@as(i64, 2), builder.reg_args[1].src.from_imm);
+    try std.testing.expectEqual(@as(i64, 1), builder.reg_args[2].src.from_imm);
+}
+
+test "arm32 CallBuilder: a 64-bit memory argument loads its low word first" {
+    var emit = Arm32Emit.init(std.testing.allocator);
+    defer emit.deinit();
+    var stack_offset: i32 = 0;
+    var builder = try Arm32CallBuilder.init(&emit, &stack_offset);
+    defer builder.deinit();
+    try builder.addMemArgWide64(.r11, -16); // r0:r1
+    try expectArm32RegArgDsts(&builder, &.{ 0, 1 });
+    try std.testing.expectEqual(@as(i32, -16), builder.reg_args[0].src.from_mem.offset);
+    try std.testing.expectEqual(@as(i32, -12), builder.reg_args[1].src.from_mem.offset);
+}
+
+test "arm32 CallBuilder: a 64-bit argument with no pair left goes to an 8-aligned stack slot and closes the core registers" {
+    var emit = Arm32Emit.init(std.testing.allocator);
+    defer emit.deinit();
+    var stack_offset: i32 = 0;
+    var builder = try Arm32CallBuilder.init(&emit, &stack_offset);
+    defer builder.deinit();
+    try builder.addImmArg(1);
+    try builder.addImmArg(2);
+    try builder.addImmArg(3); // r0-r2; r3 is free, but a pair needs two
+    try builder.addImmArg(4); // r3
+    try builder.addImmArg(5); // [sp, #0]
+    try builder.addImmArgWide64(-1); // [sp, #8] and [sp, #12], 8-aligned
+    try builder.addImmArg(6); // [sp, #16]
+    try std.testing.expectEqual(@as(u8, 4), builder.reg_arg_count);
+    const stack = builder.stackArgs();
+    try std.testing.expectEqual(@as(usize, 4), stack.len);
+    for (stack, [_]u32{ 0, 8, 12, 16 }) |arg, offset| {
+        try std.testing.expectEqual(offset, arg.byte_offset);
+        try std.testing.expectEqual(@as(u8, 4), arg.size);
+    }
+
+    var emit2 = Arm32Emit.init(std.testing.allocator);
+    defer emit2.deinit();
+    var stack_offset2: i32 = 0;
+    var closed = try Arm32CallBuilder.init(&emit2, &stack_offset2);
+    defer closed.deinit();
+    try closed.addImmArg(1);
+    try closed.addImmArg(2);
+    try closed.addImmArg(3);
+    try closed.addImmArgWide64(7); // [sp, #0] and [sp, #4]
+    try closed.addImmArg(4); // [sp, #8]: r3 stays unused
+    try std.testing.expectEqual(@as(u8, 3), closed.reg_arg_count);
+    try std.testing.expectEqual(@as(u32, 8), closed.stackArgs()[2].byte_offset);
+}
+
+test "arm32 CallBuilder: float arguments back-fill S registers" {
+    var emit = Arm32Emit.init(std.testing.allocator);
+    defer emit.deinit();
+    var stack_offset: i32 = 0;
+    var builder = try Arm32CallBuilder.init(&emit, &stack_offset);
+    defer builder.deinit();
+    try builder.addF32MemArg(.r11, -4); // s0
+    try builder.addF64MemArg(.r11, -16); // d1 = s2-s3
+    try builder.addF32MemArg(.r11, -8); // s1, below d1
+    try builder.addF64RegArg(.d9); // d2
+    try builder.addF32RegArg(.d10); // s6, from d10's low half s20
+    var expected = Arm32Emit.init(std.testing.allocator);
+    defer expected.deinit();
+    try expected.vldrF32(.s0, .r11, -4);
+    try expected.vldrF64(.d1, .r11, -16);
+    try expected.vldrF32(.s1, .r11, -8);
+    try expected.vmovF64(.d2, .d9);
+    try expected.vmovF32(.s6, .s20);
+    try std.testing.expectEqualSlices(u8, expected.buf.items, emit.buf.items);
+    try std.testing.expectEqual(@as(u16, 0b111_1111), builder.vfp_used);
+}
+
+test "arm32 CallBuilder: float arguments at assigned S registers, a vector as two loads" {
+    var emit = Arm32Emit.init(std.testing.allocator);
+    defer emit.deinit();
+    var stack_offset: i32 = 0;
+    var builder = try Arm32CallBuilder.init(&emit, &stack_offset);
+    defer builder.deinit();
+    try builder.addFloatMemArgAt(2, .r11, -16, 8); // d1
+    try builder.addFloatMemArgAt(4, .r11, -48, 16); // q1 = d2-d3
+    try builder.addFloatMemArgAt(1, .r11, -1030, 4); // s1, out of VLDR reach and not a modified immediate
+    var expected = Arm32Emit.init(std.testing.allocator);
+    defer expected.deinit();
+    try expected.vldrF64(.d1, .r11, -16);
+    try expected.vldrF64(.d2, .r11, -48);
+    try expected.vldrF64(.d3, .r11, -40);
+    try expected.movRegImm32(.lr, @bitCast(@as(i32, -1030)));
+    try expected.addRegRegReg(.lr, .r11, .lr);
+    try expected.vldrF32(.s1, .lr, 0);
+    try std.testing.expectEqualSlices(u8, expected.buf.items, emit.buf.items);
+    try std.testing.expectEqual(@as(u16, 0b1111_1110), builder.vfp_used);
+}
+
+test "arm32 CallBuilder: a relocatable call stores stack arguments, moves registers, BLs and restores sp" {
+    const CodeGen = arm32.CodeGen(.arm32_aapcs_vfp);
+    var cg = CodeGen.init(std.testing.allocator);
+    defer cg.deinit();
+    var builder = try Arm32CallBuilder.init(&cg.emit, &cg.stack_offset);
+    defer builder.deinit();
+    try builder.addRegArg(.r5);
+    try builder.addLeaArg(.r11, -24);
+    try builder.addMemArg(.r11, -8);
+    try builder.addImmArg(7);
+    try builder.addImmArg(0x12345678); // fifth argument: [sp, #0]
+    try builder.addStackMemArgAt(300, .r11, -40, 2, .none); // a halfword out of STRH reach
+    try builder.callRelocatable(@fromBackingInt(3), &cg);
+
+    var e = Arm32Emit.init(std.testing.allocator);
+    defer e.deinit();
+    try e.subRegRegModImm(.sp, .sp, arm32.ModImm.of(304));
+    try e.movRegImm32(.r12, 0x12345678);
+    try e.strRegMem(.r12, .sp, 0);
+    try e.ldrhRegMem(.r12, .r11, -40);
+    try e.addRegRegModImm(.lr, .sp, arm32.ModImm.of(300));
+    try e.strhRegMem(.r12, .lr, 0);
+    try e.movRegReg(.r0, .r5);
+    try e.subRegRegModImm(.r1, .r11, arm32.ModImm.of(24));
+    try e.ldrRegMem(.r2, .r11, -8);
+    try e.movRegImm32(.r3, 7);
+    const call_offset = e.buf.items.len;
+    try e.bl(0);
+    try e.addRegRegModImm(.sp, .sp, arm32.ModImm.of(304));
+    try std.testing.expectEqualSlices(u8, e.buf.items, cg.getCode());
+    try std.testing.expectEqual(@as(usize, 1), cg.relocations.items.len);
+    try std.testing.expectEqual(@as(u64, call_offset), cg.relocations.items[0].linked_function.offset);
+}
+
+test "arm32 CallBuilder: a promoted narrow argument is loaded with its extension" {
+    var emit = Arm32Emit.init(std.testing.allocator);
+    defer emit.deinit();
+    var stack_offset: i32 = 0;
+    var builder = try Arm32CallBuilder.init(&emit, &stack_offset);
+    defer builder.deinit();
+    builder.addMemArgAt(0, .r11, -1, .sign_byte);
+    builder.addMemArgAt(1, .r11, -300, .zero_halfword); // out of LDRH reach
+    try builder.callReg(.r4);
+    var expected = Arm32Emit.init(std.testing.allocator);
+    defer expected.deinit();
+    try expected.ldrsbRegMem(.r0, .r11, -1);
+    try expected.subRegRegModImm(.lr, .r11, arm32.ModImm.of(300));
+    try expected.ldrhRegMem(.r1, .lr, 0);
+    try expected.blxReg(.r4);
+    try std.testing.expectEqualSlices(u8, expected.buf.items, emit.buf.items);
+}
+
+test "arm32 CallBuilder: a source read through a destination register moves to the frame first" {
+    var emit = Arm32Emit.init(std.testing.allocator);
+    defer emit.deinit();
+    var stack_offset: i32 = -8;
+    var builder = try Arm32CallBuilder.init(&emit, &stack_offset);
+    defer builder.deinit();
+    try builder.addRegArg(.r4); // r0
+    try builder.addMemArg(.r0, 8); // r1, read through r0, which the first move overwrites
+    try builder.callReg(.r5);
+    var expected = Arm32Emit.init(std.testing.allocator);
+    defer expected.deinit();
+    try expected.ldrRegMem(.r12, .r0, 8);
+    try expected.strRegMem(.r12, .r11, -12);
+    try expected.movRegReg(.r0, .r4);
+    try expected.ldrRegMem(.r1, .r11, -12);
+    try expected.blxReg(.r5);
+    try std.testing.expectEqualSlices(u8, expected.buf.items, emit.buf.items);
+    try std.testing.expectEqual(@as(i32, -12), stack_offset);
+}
+
+test "arm32 CallBuilder: an absolute call with a stack area too large for an immediate" {
+    var emit = Arm32Emit.init(std.testing.allocator);
+    defer emit.deinit();
+    var stack_offset: i32 = 0;
+    var builder = try Arm32CallBuilder.init(&emit, &stack_offset);
+    defer builder.deinit();
+    // The area is 4112 bytes, which is not a modified immediate, and the
+    // word at sp+4104 is out of STR reach.
+    try builder.addStackMemArgAt(4104, .r11, -8, 4, .none);
+    try builder.call(0x1234_5678);
+    var expected = Arm32Emit.init(std.testing.allocator);
+    defer expected.deinit();
+    try expected.movRegImm32(.r12, 4112);
+    try expected.subRegRegReg(.sp, .sp, .r12);
+    try expected.ldrRegMem(.r12, .r11, -8);
+    try expected.movRegImm32(.lr, 4104);
+    try expected.addRegRegReg(.lr, .sp, .lr);
+    try expected.strRegMem(.r12, .lr, 0);
+    try expected.movRegImm32(.r12, 0x1234_5678);
+    try expected.blxReg(.r12);
+    try expected.movRegImm32(.r12, 4112);
+    try expected.addRegRegReg(.sp, .sp, .r12);
+    try std.testing.expectEqualSlices(u8, expected.buf.items, emit.buf.items);
 }
