@@ -26,12 +26,15 @@ const Allocator = std.mem.Allocator;
 pub const Isa = enum {
     x86_64,
     aarch64,
+    /// 32-bit ARM, whose DWARF register numbers are the A32 ones.
+    arm32,
 
     /// The DWARF register number of the stack pointer.
     pub fn sp(self: Isa) u8 {
         return switch (self) {
             .x86_64 => 7,
             .aarch64 => 31,
+            .arm32 => 13,
         };
     }
 
@@ -40,22 +43,27 @@ pub const Isa = enum {
         return switch (self) {
             .x86_64 => 6,
             .aarch64 => 29,
+            .arm32 => 11,
         };
     }
 
     /// The DWARF column of the return address: the instruction pointer on
-    /// x86_64, the link register on AArch64.
+    /// x86_64, the link register on AArch64 and arm32.
     pub fn returnAddressColumn(self: Isa) u8 {
         return switch (self) {
             .x86_64 => 16,
             .aarch64 => 30,
+            .arm32 => 14,
         };
     }
 
-    /// The CIE's data alignment factor: every saved-register offset this
-    /// backend describes is a multiple of 8.
-    pub fn dataAlign(_: Isa) i64 {
-        return -8;
+    /// The CIE's data alignment factor: minus the word, since every
+    /// saved-register offset this backend describes is a multiple of it.
+    pub fn dataAlign(self: Isa) i64 {
+        return switch (self) {
+            .x86_64, .aarch64 => -8,
+            .arm32 => -4,
+        };
     }
 };
 
@@ -98,7 +106,7 @@ pub const FrameState = struct {
     pub fn entry(isa: Isa) FrameState {
         return switch (isa) {
             .x86_64 => .{ .cfa_base = .sp, .cfa_offset = 8, .fp = .same, .ra = .{ .at_cfa = -8 }, .callee_saved = false },
-            .aarch64 => .{ .cfa_base = .sp, .cfa_offset = 0, .fp = .same, .ra = .same, .callee_saved = false },
+            .aarch64, .arm32 => .{ .cfa_base = .sp, .cfa_offset = 0, .fp = .same, .ra = .same, .callee_saved = false },
         };
     }
 
@@ -172,6 +180,7 @@ pub const SavedRegisters = struct {
                     out.append(.{ .reg = first + 1, .cfa_offset = cfa_offset + 8 });
                 }
             },
+            .arm32 => unreachable, // no arm32 frame is written yet
         }
         return out;
     }
@@ -499,7 +508,7 @@ pub const Encoder = struct {
                 }
                 bytes.uleb(@intCast(to.cfa_offset));
             } else {
-                std.debug.assert(@rem(to.cfa_offset, 8) == 0);
+                std.debug.assert(@rem(to.cfa_offset, isa.dataAlign()) == 0);
                 bytes.byte(cfaOp(.def_cfa_sf));
                 bytes.uleb(base_reg);
                 bytes.sleb(@divExact(@as(i64, to.cfa_offset), isa.dataAlign()));

@@ -48,6 +48,7 @@ pub const Registers = struct {
         var registers: Registers = .none;
         // The frame pointer is read first: an output may be allocated to it.
         switch (isa) {
+            .arm32 => comptime unreachable, // the default platform has no arm32 build
             .x86_64 => {
                 var fp: usize = undefined;
                 var sp: usize = undefined;

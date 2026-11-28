@@ -48,6 +48,7 @@ pub fn framedState(isa: eh_frame.Isa, frame_size: u32) FrameState {
             .ra = .{ .at_cfa = 8 - @as(i32, @intCast(frame_size)) },
             .callee_saved = true,
         },
+        .arm32 => unreachable, // no arm32 frame is written yet
     };
 }
 
@@ -55,7 +56,7 @@ pub fn framedState(isa: eh_frame.Isa, frame_size: u32) FrameState {
 /// plus `cfa_offset`: the frame pointer and the callee-saved registers hold
 /// the caller's values again, and the return address is where the call
 /// left it (above the stack pointer on x86_64, in the link register on
-/// AArch64) unless `ra` says otherwise.
+/// AArch64 and arm32) unless `ra` says otherwise.
 pub fn unframedState(isa: eh_frame.Isa, cfa_offset: i32) FrameState {
     var state = FrameState.entry(isa);
     state.cfa_offset = cfa_offset;
@@ -113,6 +114,7 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
 
     // Architecture-specific callee-saved register definitions
     const CalleeSavedInfo = switch (isa) {
+        .arm32 => @compileError("arm32: DeferredFrameBuilder is not written yet"),
         .x86_64 => X86_64CalleeSavedInfo(is_windows, GeneralReg),
         .aarch64 => Aarch64CalleeSavedInfo(GeneralReg),
     };
@@ -165,6 +167,7 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
         const eh_isa: eh_frame.Isa = switch (isa) {
             .x86_64 => .x86_64,
             .aarch64 => .aarch64,
+            .arm32 => .arm32,
         };
 
         /// Record each frame state this builder's sequences leave in `list`.
@@ -211,6 +214,7 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
         /// path preserves the incoming value before this prologue overwrites it.
         pub fn setCallerStackArgBaseReg(self: *Self, reg: GeneralReg) void {
             switch (isa) {
+                .arm32 => @compileError("arm32: setCallerStackArgBaseReg is not written yet"),
                 .x86_64 => {
                     invariant("{s}", .{"caller stack-argument base register is only meaningful on aarch64"});
                 },
@@ -239,7 +243,7 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
             if (self.indirect_entry and machine_abi.usesBranchTargetIdentification()) {
                 switch (isa) {
                     .aarch64 => try emit.btiC(),
-                    .x86_64 => unreachable, // no x86_64 ABI uses BTI
+                    .arm32, .x86_64 => unreachable, // no arm32 or x86_64 ABI uses BTI
                 }
             }
             if (!self.usesFramePointer()) {
@@ -248,6 +252,7 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
             }
 
             switch (isa) {
+                .arm32 => @compileError("arm32: emitPrologue is not written yet"),
                 .x86_64 => {
                     return self.emitPrologueX86_64(emit);
                 },
@@ -265,6 +270,7 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
             }
 
             switch (isa) {
+                .arm32 => @compileError("arm32: emitEpilogue is not written yet"),
                 .x86_64 => {
                     return self.emitEpilogueX86_64(emit);
                 },
@@ -281,6 +287,7 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
             if (self.callee_pop == 0) return emit.ret();
             const pop: i32 = @intCast(self.callee_pop);
             switch (isa) {
+                .arm32 => @compileError("arm32: emitReturn is not written yet"),
                 .x86_64 => {
                     if (std.math.cast(u16, self.callee_pop)) |pop_bytes| {
                         try emit.retImm16(pop_bytes);
@@ -319,6 +326,7 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
         /// that frame-replacing calls reach before the body's own epilogue.
         pub fn emitRestoreCalleeSaved(self: *const Self, emit: *EmitType) Allocator.Error!void {
             switch (isa) {
+                .arm32 => @compileError("arm32: emitRestoreCalleeSaved is not written yet"),
                 .x86_64 => {
                     return self.emitRestoreCalleeSavedX86_64(emit);
                 },
@@ -336,6 +344,7 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
         /// and `markTailCallExitAarch64Done`.
         pub fn emitTailCallExitAarch64(self: *Self, emit: *EmitType, delta: i32) Allocator.Error!void {
             switch (isa) {
+                .arm32 => @compileError("arm32: emitTailCallExitAarch64 is not written yet"),
                 .x86_64 => @compileError("emitTailCallExitAarch64 is only meaningful on aarch64"),
                 .aarch64 => {},
             }
@@ -663,12 +672,14 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
 
         /// Callee-saved register slots (for direct access if needed)
         pub const CALLEE_SAVED_SLOTS = switch (isa) {
+            .arm32 => @compileError("arm32: isPairUsed is not written yet"),
             .x86_64 => CalleeSavedInfo.SLOTS,
             .aarch64 => @compileError("CALLEE_SAVED_SLOTS only available on x86_64"),
         };
 
         /// Callee-saved register pairs (for direct access if needed)
         pub const CALLEE_SAVED_PAIRS = switch (isa) {
+            .arm32 => @compileError("arm32: isPairUsed is not written yet"),
             .aarch64 => CalleeSavedInfo.PAIRS,
             .x86_64 => @compileError("CALLEE_SAVED_PAIRS only available on aarch64"),
         };

@@ -367,6 +367,7 @@ pub const ObjectFileCompiler = struct {
         const exports = try UnitExports.keep(self.allocator, lir_store, target, static_data_exports);
         defer exports.keeper.release();
         switch (abiOfOrNull(target) orelse return CompilationError.UnsupportedTarget) {
+            .arm32_aapcs_vfp => unreachable, // abiOfOrNull gives no target this ABI until the driver handles a 4-byte word
             inline .x86_64_sysv, .x86_64_windows, .aarch64_aapcs, .aarch64_apple, .aarch64_windows => |abi| return compilePiecesWithCodeGen(
                 LirCodeGenMod.LirCodeGen(abi),
                 self.allocator,
@@ -396,6 +397,7 @@ pub const ObjectFileCompiler = struct {
         options: ComposeOptions,
     ) CompilationError!CompilationResult {
         switch (abiOfOrNull(target) orelse return CompilationError.UnsupportedTarget) {
+            .arm32_aapcs_vfp => unreachable, // abiOfOrNull gives no target this ABI until the driver handles a 4-byte word
             inline .x86_64_sysv, .x86_64_windows, .aarch64_aapcs, .aarch64_apple, .aarch64_windows => |abi| return composeWithCodeGen(LirCodeGenMod.LirCodeGen(abi), self.allocator, inputs, target, options, self.timing, self.post_check_executor),
         }
     }
@@ -1961,6 +1963,7 @@ fn crossCompileDispatch(
     reuse_same_program: ?*const NativeProcCompiler.Retained,
 ) CompilationError!CompilationResult {
     switch (abiOfOrNull(target) orelse return CompilationError.UnsupportedTarget) {
+        .arm32_aapcs_vfp => unreachable, // abiOfOrNull gives no target this ABI until the driver handles a 4-byte word
         inline .x86_64_sysv, .x86_64_windows, .aarch64_aapcs, .aarch64_apple, .aarch64_windows => |abi| return compileWithCodeGen(
             LirCodeGenMod.LirCodeGen(abi),
             allocator,
@@ -2375,6 +2378,7 @@ test "every procedure and refcount helper in a unit image has call frame informa
                         try std.testing.expectEqual(@as(i64, 0), entry.cfa_offset);
                         try std.testing.expectEqual(eh_frame.Rule.same, entry.regs[isa.returnAddressColumn()]);
                     },
+                    .arm32 => unreachable, // arm32 has no unit images
                 }
             },
         };
