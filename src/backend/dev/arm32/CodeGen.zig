@@ -583,6 +583,56 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             try self.emitStoreV128(fp, offset, src);
         }
 
+        // C-ABI float registers. AAPCS32 VFP numbers float arguments by S
+        // register (an f64 starts at an even one, a vector at a multiple of
+        // four), and returns a float aggregate's pieces in s0-s3, d0-d3 or
+        // q0-q3 by their size. An odd S register is the high half of a D
+        // register, which no `FloatReg` names, so these take the numbers.
+
+        /// Store the incoming float argument whose first S register is
+        /// `s_index` to a stack slot.
+        pub fn emitStoreStackVfpArg(self: *Self, offset: i32, s_index: u16, size: u8) Allocator.Error!void {
+            switch (size) {
+                4 => {
+                    const at = try self.reachable(.vfp, fp, offset);
+                    try self.emit.vstrF32(@fromBackingInt(@as(u5, @intCast(s_index))), at.base, at.offset);
+                },
+                8 => try self.emitStoreStackF64(offset, @fromBackingInt(@as(u5, @intCast(s_index / 2)))),
+                16 => try self.emitStoreStackV128(offset, @fromBackingInt(@as(u5, @intCast(s_index / 2)))),
+                else => invariant("arm32 invariant violated: float argument of size {d}, expected 4, 8 or 16", .{size}),
+            }
+        }
+
+        /// Store piece `index` of a float result, which is in s(index),
+        /// d(index) or q(index) by its size, to a stack slot.
+        pub fn emitStoreStackFloatResult(self: *Self, offset: i32, index: usize, size: u8) Allocator.Error!void {
+            if (index >= 4) invariant("arm32 invariant violated: float result piece {d}, expected at most 4 pieces", .{index});
+            switch (size) {
+                4 => {
+                    const at = try self.reachable(.vfp, fp, offset);
+                    try self.emit.vstrF32(@fromBackingInt(@as(u5, @intCast(index))), at.base, at.offset);
+                },
+                8 => try self.emitStoreStackF64(offset, @fromBackingInt(@as(u5, @intCast(index)))),
+                16 => try self.emitStoreStackV128(offset, @fromBackingInt(@as(u5, @intCast(index * 2)))),
+                else => invariant("arm32 invariant violated: float result piece of size {d}, expected 4, 8 or 16", .{size}),
+            }
+        }
+
+        /// Load piece `index` of a float result from a stack slot into
+        /// s(index), d(index) or q(index) by its size.
+        pub fn emitLoadStackFloatResult(self: *Self, offset: i32, index: usize, size: u8) Allocator.Error!void {
+            if (index >= 4) invariant("arm32 invariant violated: float result piece {d}, expected at most 4 pieces", .{index});
+            switch (size) {
+                4 => {
+                    const at = try self.reachable(.vfp, fp, offset);
+                    try self.emit.vldrF32(@fromBackingInt(@as(u5, @intCast(index))), at.base, at.offset);
+                },
+                8 => try self.emitLoadStackF64(@fromBackingInt(@as(u5, @intCast(index))), offset),
+                16 => try self.emitLoadStackV128(@fromBackingInt(@as(u5, @intCast(index * 2))), offset),
+                else => invariant("arm32 invariant violated: float result piece of size {d}, expected 4, 8 or 16", .{size}),
+            }
+        }
+
         /// Copy a 128-bit vector register
         pub fn emitMoveV128(self: *Self, dst: FloatReg, src: FloatReg) Allocator.Error!void {
             if (dst != src) try self.emit.vmovQ(dst.containingQ(), src.containingQ());
@@ -888,6 +938,49 @@ test "vector accesses form any non-zero offset in lr, and a move to itself is no
             try e.subRegRegModImm(.lr, .fp, ModImm.of(48));
             try e.vld1Q(.q0, .lr);
             try e.vmovQ(.q1, .q8);
+        }
+    }.build);
+}
+
+test "C-ABI float arguments are stored by S register number" {
+    var cg = TestCodeGen.init(std.testing.allocator);
+    defer cg.deinit();
+    try cg.emitStoreStackVfpArg(-4, 1, 4); // s1, the high half of d0
+    try cg.emitStoreStackVfpArg(-16, 2, 8); // d1
+    try cg.emitStoreStackVfpArg(-48, 4, 16); // q1
+    try cg.emitStoreStackVfpArg(-1028, 15, 4); // s15, out of VSTR reach
+    try expectCode(&cg, struct {
+        fn build(e: *TestEmit) Allocator.Error!void {
+            try e.vstrF32(.s1, .fp, -4);
+            try e.vstrF64(.d1, .fp, -16);
+            try e.subRegRegModImm(.lr, .fp, ModImm.of(48));
+            try e.vst1Q(.q1, .lr);
+            try e.movRegImm32(.lr, @bitCast(@as(i32, -1028)));
+            try e.addRegRegReg(.lr, .fp, .lr);
+            try e.vstrF32(.s15, .lr, 0);
+        }
+    }.build);
+}
+
+test "C-ABI float result pieces are s0-s3, d0-d3 or q0-q3 by size" {
+    var cg = TestCodeGen.init(std.testing.allocator);
+    defer cg.deinit();
+    try cg.emitStoreStackFloatResult(-8, 3, 4); // s3
+    try cg.emitStoreStackFloatResult(-16, 2, 8); // d2
+    try cg.emitStoreStackFloatResult(-32, 0, 16); // q0
+    try cg.emitLoadStackFloatResult(-8, 1, 4); // s1
+    try cg.emitLoadStackFloatResult(-24, 3, 8); // d3
+    try cg.emitLoadStackFloatResult(-64, 1, 16); // q1
+    try expectCode(&cg, struct {
+        fn build(e: *TestEmit) Allocator.Error!void {
+            try e.vstrF32(.s3, .fp, -8);
+            try e.vstrF64(.d2, .fp, -16);
+            try e.subRegRegModImm(.lr, .fp, ModImm.of(32));
+            try e.vst1Q(.q0, .lr);
+            try e.vldrF32(.s1, .fp, -8);
+            try e.vldrF64(.d3, .fp, -24);
+            try e.subRegRegModImm(.lr, .fp, ModImm.of(64));
+            try e.vld1Q(.q1, .lr);
         }
     }.build);
 }
