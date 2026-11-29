@@ -496,6 +496,32 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             self.writeInst(loc, Emit.encodeBranch(.al, true, branchOffset(loc, target_loc)));
         }
 
+        /// Point the call at `loc` in `bytes` to itself, so its bytes do not
+        /// depend on where its target is.
+        pub fn resetCall(bytes: []u8, loc: usize) void {
+            const field = bytes[loc..][0..4];
+            std.debug.assert((std.mem.readInt(u32, field, .little) >> 24) == 0xEB); // BL
+            std.mem.writeInt(u32, field, Emit.encodeBranch(.al, true, 0), .little);
+        }
+
+        /// Point the `Emit.pcRelAddress` sequence at `loc` in `bytes` to
+        /// `target_loc`, an offset in the same code, keeping its register.
+        pub fn patchPcRelAddress(bytes: []u8, loc: usize, target_loc: usize) void {
+            const movw = bytes[loc..][0..4];
+            const movt = bytes[loc + 4 ..][0..4];
+            const add = std.mem.readInt(u32, bytes[loc + 8 ..][0..4], .little);
+            const dst: GeneralReg = @fromBackingInt(@as(u4, @truncate(add >> 12)));
+            const rd: u32 = dst.enc();
+            std.debug.assert(std.mem.readInt(u32, movw, .little) & 0xFFF0F000 == 0xE3000000 | (rd << 12));
+            std.debug.assert(std.mem.readInt(u32, movt, .little) & 0xFFF0F000 == 0xE3400000 | (rd << 12));
+            std.debug.assert(add == 0xE08F0000 | (rd << 12) | rd); // ADD rd, pc, rd
+            // PC reads as the ADD's address + 8.
+            const delta: i32 = @intCast(@as(i64, @intCast(target_loc)) - @as(i64, @intCast(loc + 16)));
+            const value: u32 = @bitCast(delta);
+            std.mem.writeInt(u32, movw, Emit.encodeMovwMovt(false, dst, @truncate(value)), .little);
+            std.mem.writeInt(u32, movt, Emit.encodeMovwMovt(true, dst, @truncate(value >> 16)), .little);
+        }
+
         /// Emit a BL to a linked symbol, recorded as an `arm32_call`
         /// relocation. The instruction holds the relocation's addend.
         pub fn emitExternCall(self: *Self, symbol: SymbolTable.Id) Allocator.Error!void {
@@ -1152,6 +1178,47 @@ test "a call to a linked symbol and a data address carry their relocations" {
         .{ .linked_data = .{ .offset = 4, .symbol = table, .kind = .arm32_movw_prel } },
         .{ .linked_data = .{ .offset = 8, .symbol = table, .kind = .arm32_movt_prel } },
     }, cg.relocations.items);
+}
+
+test "an address sequence is patched forward, backward and to itself" {
+    for ([_]GeneralReg{ .r0, .r10, .lr }) |dst| {
+        // The sequence is at 4, so its ADD reads PC as 20.
+        for ([_]struct { target: usize, low: u16, high: u16 }{
+            .{ .target = 0x12358, .low = 0x2344, .high = 1 },
+            .{ .target = 20, .low = 0, .high = 0 },
+            .{ .target = 0, .low = 0xFFEC, .high = 0xFFFF },
+            .{ .target = 4, .low = 0xFFF0, .high = 0xFFFF },
+        }) |case| {
+            var cg = TestCodeGen.init(std.testing.allocator);
+            defer cg.deinit();
+            try cg.emit.nop();
+            _ = try cg.emit.pcRelAddress(dst);
+            TestCodeGen.patchPcRelAddress(cg.emit.buf.items, 4, case.target);
+
+            var want = TestCodeGen.init(std.testing.allocator);
+            defer want.deinit();
+            try want.emit.nop();
+            try want.emit.movw(dst, case.low);
+            try want.emit.movt(dst, case.high);
+            try want.emit.addRegRegReg(dst, .r15, dst);
+            try std.testing.expectEqualSlices(u8, want.getCode(), cg.getCode());
+        }
+    }
+}
+
+test "a reset call has the same bytes wherever its target was" {
+    var cg = TestCodeGen.init(std.testing.allocator);
+    defer cg.deinit();
+    for (0..2) |_| _ = try cg.emitCallPlaceholder();
+    try cg.patchCall(0, 4096);
+    try cg.patchCall(4, 0);
+    for ([_]usize{ 0, 4 }) |loc| TestCodeGen.resetCall(cg.emit.buf.items, loc);
+    try expectCode(&cg, struct {
+        fn build(e: *TestEmit) Allocator.Error!void {
+            try e.bl(0);
+            try e.bl(0);
+        }
+    }.build);
 }
 
 test "a branch reaches exactly as far as A32 encodes, measured from PC+8" {

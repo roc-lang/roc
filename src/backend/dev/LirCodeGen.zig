@@ -12706,7 +12706,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .target_offset = target_offset,
             });
             const form: CodeRefForm = switch (isa) {
-                .arm32 => @compileError("arm32: emitCallToOffset is not written yet"),
+                .arm32 => switch (try self.codegen.emitDirectCall(target_offset)) {
+                    .call => .call,
+                    .inline_call => unreachable, // arm32 direct calls are always a BL
+                },
                 .aarch64 => switch (try self.codegen.emitDirectCall(target_offset)) {
                     .call => .call,
                     .inline_call => .inline_call,
@@ -12767,8 +12770,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     // For targets outside the shifted body, or the current body's entry point,
                     // re-patch because only the call site moved.
                     switch (isa) {
-                        .arm32 => @compileError("arm32: repatchInternalCalls is not written yet"),
-                        .aarch64 => {
+                        .arm32, .aarch64 => {
                             self.codegen.patchDirectCall(patch.call_offset, patch.target_offset);
                         },
                         .x86_64 => {
@@ -12898,7 +12900,17 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         fn emitInternalCodeAddress(self: *Self, ref_target: CodeRefTarget, target_offset: usize, dst_reg: GeneralReg) Allocator.Error!void {
             switch (isa) {
-                .arm32 => @compileError("arm32: emitInternalCodeAddress is not written yet"),
+                .arm32 => {
+                    const current = self.codegen.currentOffset();
+                    _ = try self.codegen.emit.pcRelAddress(dst_reg);
+                    self.patchInternalCodeAddress(current, target_offset);
+                    try self.internal_addr_patches.append(self.allocator, .{
+                        .instr_offset = current,
+                        .target_offset = target_offset,
+                    });
+                    try self.code_refs.append(self.allocator, .{ .site = current, .form = .addr, .target = ref_target });
+                    return;
+                },
                 .aarch64 => {
                     // The scratch register must be allocated before the anchor offset
                     // is read: allocation may emit spill code, and the anchor must be
@@ -12945,7 +12957,15 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             const spec = self.store.getProcSpec(target_proc);
             if (spec.linked) return try self.emitLinkedProcAddress(spec.identity, dst_reg);
             switch (isa) {
-                .arm32 => @compileError("arm32: emitPendingProcAddress is not written yet"),
+                .arm32 => {
+                    const current = self.codegen.currentOffset();
+                    _ = try self.codegen.emit.pcRelAddress(dst_reg);
+                    try self.pending_proc_addrs.append(self.allocator, .{
+                        .instr_offset = current,
+                        .target_proc = target_proc,
+                    });
+                    return;
+                },
                 .aarch64 => {
                     // Reserve the 4-instruction PC-relative address sequence so the
                     // patcher can rewrite it once the target proc's code offset is
@@ -12988,8 +13008,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             const call_site = self.codegen.currentOffset();
             try self.pending_rc_calls.append(self.allocator, .{ .instr_offset = call_site, .target_key = helper.encode() });
             switch (isa) {
-                .arm32 => @compileError("arm32: emitPendingRcCall is not written yet"),
-                .aarch64 => {
+                .arm32, .aarch64 => {
                     _ = try self.codegen.emitCallPlaceholder();
                 },
                 .x86_64 => {
@@ -13005,7 +13024,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         fn emitPendingRcAddrKey(self: *Self, key: u64, dst_reg: GeneralReg) Allocator.Error!void {
             switch (isa) {
-                .arm32 => @compileError("arm32: emitPendingRcAddrKey is not written yet"),
+                .arm32 => {
+                    const current = self.codegen.currentOffset();
+                    _ = try self.codegen.emit.pcRelAddress(dst_reg);
+                    try self.pending_rc_addrs.append(self.allocator, .{ .instr_offset = current, .target_key = key });
+                    return;
+                },
                 .aarch64 => {
                     // Same 4-instruction sequence the patcher rewrites; the scratch
                     // register is allocated before the anchor offset is read because
@@ -16036,8 +16060,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         fn emitCallToLinkedProc(self: *Self, identity: lir.ProcIdentity) Allocator.Error!void {
             const symbol = try self.linkedProcSymbol(identity);
             switch (isa) {
-                .arm32 => @compileError("arm32: emitCallToLinkedProc is not written yet"),
-                .aarch64 => try self.codegen.emitExternCall(symbol),
+                .arm32, .aarch64 => try self.codegen.emitExternCall(symbol),
                 .x86_64 => {
                     const code_offset = self.codegen.currentOffset();
                     try self.codegen.emit.call(@bitCast(@as(i32, 0)));
@@ -16066,8 +16089,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             });
 
             switch (isa) {
-                .arm32 => @compileError("arm32: emitPendingCallToProc is not written yet"),
-                .aarch64 => {
+                .arm32, .aarch64 => {
                     _ = try self.codegen.emitCallPlaceholder();
                 },
                 .x86_64 => {
@@ -20317,7 +20339,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         fn patchCallTarget(self: *Self, call_site: usize, target_offset: usize) Allocator.Error!void {
             switch (isa) {
-                .arm32 => @compileError("arm32: patchCallTarget is not written yet"),
+                .arm32 => try self.codegen.patchCall(call_site, target_offset),
                 .aarch64 => {
                     // A far target gets a veneer appended at the emission point.
                     const island_start = self.codegen.currentOffset();
@@ -20335,7 +20357,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         fn patchInternalCodeAddress(self: *Self, instr_offset: usize, target_offset: usize) void {
             const buf = self.codegen.emit.buf.items;
             switch (isa) {
-                .arm32 => @compileError("arm32: patchInternalCodeAddress is not written yet"),
+                .arm32 => CodeGen.patchPcRelAddress(buf, instr_offset, target_offset),
                 .aarch64 => {
                     // The emit reserves the 4-instruction PC-relative sequence (see
                     // Emit.pcRelAddrSequence) starting at instr_offset. The registers
@@ -24105,7 +24127,11 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             self.assertImageOpen();
             const message_offset = try self.internMessage(msg);
             switch (isa) {
-                .arm32 => @compileError("arm32: emitPendingMessageAddress is not written yet"),
+                .arm32 => {
+                    const current = self.codegen.currentOffset();
+                    _ = try self.codegen.emit.pcRelAddress(dst_reg);
+                    try self.pending_message_addrs.append(self.allocator, .{ .instr_offset = current, .message_offset = message_offset });
+                },
                 .aarch64 => {
                     // Reserve the 4-instruction PC-relative address sequence. The
                     // scratch register is allocated before the anchor offset is
@@ -24135,8 +24161,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         }
 
         /// Append the pool bytes not yet in the code and resolve every pending
-        /// message address. Instructions may follow on aarch64, so the run is
-        /// padded to an instruction boundary.
+        /// message address. Instructions may follow on aarch64 and arm32, so the
+        /// run is padded to an instruction boundary.
         fn placeMessagePool(self: *Self) Allocator.Error!void {
             const pool_len: u32 = @intCast(self.message_pool.items.len);
             if (self.message_pool_placed_len < pool_len) {
@@ -25163,13 +25189,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         ) Allocator.Error!usize {
             self.assertImageOpen();
             switch (isa) {
-                .arm32 => @compileError("arm32: appendAssembledRegion is not written yet"),
                 .aarch64 => {
                     const island_start = self.codegen.currentOffset();
                     try self.codegen.prepareForAppend(bytes.len);
                     try self.logBranchIsland(island_start);
                 },
-                .x86_64 => {},
+                .arm32, .x86_64 => {},
             }
             const start = self.codegen.currentOffset();
             try self.codegen.emit.buf.appendSlice(self.allocator, bytes);
@@ -25274,7 +25299,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 owned.target = .{ .rc_helper = self.symbolName(symbol) };
             }
             switch (isa) {
-                .arm32 => @compileError("arm32: queueAssembledSymbolicRef is not written yet"),
+                .arm32 => if (reference.veneer != null) base.invariant("LIR/codegen invariant violated: arm32 code has no veneers", .{}),
                 .aarch64 => {
                     if (reference.form == .call) {
                         try self.codegen.registerAssembledCallVeneer(reference.site, if (reference.veneer) |veneer| @as(usize, veneer) else null);
@@ -25314,16 +25339,15 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// Producer-authored placement metadata; never decode it from bytes.
         pub fn codeRefVeneer(self: *const Self, site: usize) ?usize {
             switch (isa) {
-                .arm32 => @compileError("arm32: codeRefVeneer is not written yet"),
                 .aarch64 => return self.codegen.callVeneer(site),
-                .x86_64 => {},
+                .arm32, .x86_64 => {},
             }
             return null;
         }
 
         pub fn registerAssembledRefVeneer(self: *Self, site: usize, veneer: ?usize) Allocator.Error!void {
             switch (isa) {
-                .arm32 => @compileError("arm32: registerAssembledRefVeneer is not written yet"),
+                .arm32 => if (veneer != null) base.invariant("LIR/codegen invariant violated: arm32 code has no veneers", .{}),
                 .aarch64 => {
                     try self.codegen.registerAssembledCallVeneer(site, veneer);
                 },
@@ -25409,7 +25433,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         pub fn patchAssembledRef(self: *Self, site: usize, form: CodeRefForm, ref_target: CodeRefTarget, target_offset: usize) Allocator.Error!void {
             switch (form) {
                 .call => switch (isa) {
-                    .arm32 => @compileError("arm32: patchAssembledRef is not written yet"),
+                    .arm32 => try self.patchCallTarget(site, target_offset),
                     .aarch64 => {
                         try self.codegen.registerAssembledCallSite(site);
                         try self.patchCallTarget(site, target_offset);
@@ -25419,9 +25443,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     },
                 },
                 .inline_call => switch (isa) {
-                    .arm32 => @compileError("arm32: patchAssembledRef is not written yet"),
                     .aarch64 => self.codegen.patchDirectCall(site, target_offset),
-                    .x86_64 => base.invariant("LIR/codegen invariant violated: inline-call references exist only in aarch64 code", .{}),
+                    .arm32, .x86_64 => base.invariant("LIR/codegen invariant violated: inline-call references exist only in aarch64 code", .{}),
                 },
                 .addr => self.patchInternalCodeAddress(site, target_offset),
             }
@@ -25435,7 +25458,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             const reloc_index: u32 = @intCast(self.codegen.relocations.items.len);
             try self.codegen.relocations.append(self.allocator, relocation);
             switch (isa) {
-                .arm32 => @compileError("arm32: appendAssembledRelocation is not written yet"),
                 .aarch64 => {
                     if (relocation == .linked_function) {
                         const loc: usize = @intCast(relocation.linked_function.offset);
@@ -25443,7 +25465,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         try self.codegen.registerAssembledExternCall(loc, reloc_index);
                     }
                 },
-                .x86_64 => {},
+                .arm32, .x86_64 => {},
             }
         }
 
@@ -25463,7 +25485,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         pub fn excerptRelocations(self: *Self, allocator: Allocator) Allocator.Error![]Relocation {
             const relocations = try allocator.dupe(Relocation, self.getRelocations());
             switch (isa) {
-                .arm32 => @compileError("arm32: excerptRelocations is not written yet"),
                 .aarch64 => {
                     for (self.codegen.extern_stubs.items) |stub| {
                         const stub_start = relocations[stub.page_relocation].linked_data.offset;
@@ -25477,7 +25498,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         relocations[stub.page_relocation + 1] = .retired;
                     }
                 },
-                .x86_64 => {},
+                .arm32, .x86_64 => {},
             }
             return relocations;
         }
@@ -25547,7 +25568,14 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// the buffer it was lifted from was laid out.
         pub fn normalizeExcerptRefSite(bytes: []u8, site: usize, form: CodeRefForm, veneer: ?usize) void {
             switch (isa) {
-                .arm32 => @compileError("arm32: normalizeExcerptRefSite is not written yet"),
+                .arm32 => {
+                    switch (form) {
+                        .call => CodeGen.resetCall(bytes, site),
+                        .addr => CodeGen.patchPcRelAddress(bytes, site, site),
+                        .inline_call => unreachable, // only aarch64 direct calls record the inline-call form
+                    }
+                    if (veneer != null) base.invariant("LIR/codegen invariant violated: arm32 code has no veneers", .{});
+                },
                 .aarch64 => {
                     const EmitT = aarch64.Emit(machine_abi);
                     switch (form) {
@@ -25587,7 +25615,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         pub fn normalizeExcerptCode(self: *const Self, start: usize, bytes: []u8) void {
             switch (isa) {
-                .arm32 => @compileError("arm32: normalizeExcerptCode is not written yet"),
                 .aarch64 => {
                     for (self.codegen.extern_stubs.items) |stub| {
                         if (stub.call < start or stub.call >= start + bytes.len) continue;
@@ -25596,7 +25623,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         std.mem.writeInt(u32, bytes[stub.call - start ..][0..4], 0x94000000, .little);
                     }
                 },
-                .x86_64 => {},
+                .arm32, .x86_64 => {},
             }
         }
 
@@ -25607,13 +25634,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.resolveAssembledSymbolicRefs();
             try self.placeMessagePool();
             switch (isa) {
-                .arm32 => @compileError("arm32: finishImage is not written yet"),
                 .aarch64 => {
                     const island_start = self.codegen.currentOffset();
                     try self.codegen.finishImage();
                     try self.logBranchIsland(island_start);
                 },
-                .x86_64 => {},
+                .arm32, .x86_64 => {},
             }
             self.image_finished = true;
         }
@@ -26633,6 +26659,31 @@ test "the arm32 code generator can be built, with 4-byte-word layouts" {
     _ = &CG.moveOneRegToReturn;
     _ = &CG.copyResultToReturnPointer;
     _ = &CG.copyValueToPointer;
+    _ = &CG.emitCallToOffset;
+    _ = &CG.repatchInternalCalls;
+    _ = &CG.repatchInternalAddrPatches;
+    _ = &CG.emitInternalCodeAddress;
+    _ = &CG.emitPendingProcAddress;
+    _ = &CG.emitPendingRcCall;
+    _ = &CG.emitPendingRcAddrKey;
+    _ = &CG.emitCallToLinkedProc;
+    _ = &CG.emitPendingCallToProc;
+    _ = &CG.patchPendingCalls;
+    _ = &CG.patchPendingProcAddrs;
+    _ = &CG.patchCallTarget;
+    _ = &CG.patchInternalCodeAddress;
+    _ = &CG.emitPendingMessageAddress;
+    _ = &CG.placeMessagePool;
+    _ = &CG.appendAssembledRegion;
+    _ = &CG.resolveAssembledSymbolicRefs;
+    _ = &CG.codeRefVeneer;
+    _ = &CG.registerAssembledRefVeneer;
+    _ = &CG.patchAssembledRef;
+    _ = &CG.appendAssembledRelocation;
+    _ = &CG.excerptRelocations;
+    _ = &CG.normalizeExcerptRefSite;
+    _ = &CG.normalizeExcerptCode;
+    _ = &CG.finishImage;
 }
 
 const Arm32CodeGen = LirCodeGen(.arm32_aapcs_vfp);
@@ -27519,6 +27570,195 @@ test "arm32 stores narrow and constant arguments as whole words" {
             try want.strRegMem(.ip, .sp, 12);
         }
     }.build);
+}
+
+test "arm32 points internal calls and addresses at their targets after a prologue is added" {
+    try expectArm32Code(struct {
+        fn run(cg: *Arm32CodeGen) Arm32TestError!void {
+            try cg.codegen.emit.nop();
+            // The body starts at 4. Its references are to code before it, to
+            // its own entry, and to an offset that moves with it.
+            try cg.emitCallToOffset(.{ .offset = 0 }, 0);
+            try cg.emitInternalCodeAddress(.{ .offset = 0 }, 0, .r1);
+            try cg.emitInternalCodeAddress(.{ .offset = 4 }, 4, .r2);
+            try cg.emitInternalCodeAddress(.{ .offset = 8 }, 8, .r3);
+            try cg.codegen.emit.buf.insertSlice(cg.allocator, 4, &.{ 0, 0, 0, 0 });
+            cg.repatchInternalCalls(4, 44, 4, 4);
+            cg.repatchInternalAddrPatches(4, 44, 4, 4);
+            for ([_]usize{ 8, 12, 24, 36 }, cg.code_refs.items) |site, ref| {
+                try std.testing.expectEqual(site, ref.site);
+                try std.testing.expectEqual(@as(?usize, null), cg.codeRefVeneer(site));
+            }
+        }
+    }.run, struct {
+        fn build(want: *Arm32CodeGen.EmitType) Allocator.Error!void {
+            try want.nop();
+            try want.buf.appendSlice(std.testing.allocator, &.{ 0, 0, 0, 0 });
+            try want.bl(-8);
+            for ([_]arm32.GeneralReg{ .r1, .r2, .r3 }, [_]i32{ -28, -36, -40 }) |reg, delta| {
+                try expectedArm32Address(want, reg, delta);
+            }
+        }
+    }.build);
+}
+
+/// The address sequence for a target `delta` bytes from its ADD's PC.
+fn expectedArm32Address(want: *Arm32CodeGen.EmitType, reg: arm32.GeneralReg, delta: i32) Allocator.Error!void {
+    const value: u32 = @bitCast(delta);
+    try want.movw(reg, @truncate(value));
+    try want.movt(reg, @truncate(value >> 16));
+    try want.addRegRegReg(reg, .r15, reg);
+}
+
+test "arm32 patches pending message addresses, calls and procedure addresses" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    const local = try addLocal(&store, .u32);
+    const body = try store.addCFStmt(.{ .ret = .{ .value = local } }, .test_fixture);
+    const proc = try addNoArgProc(&store, body, .u32);
+    var layout_store = try layout.Store.init(allocator, .u32);
+    defer layout_store.deinit();
+    var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
+    defer cg.deinit();
+
+    try cg.emitPendingCallToProc(proc);
+    try cg.emitPendingProcAddress(proc, .r4);
+    try cg.emitPendingMessageAddress("abc", .r5);
+    _ = try cg.appendAssembledRegion(&.{ 0, 0, 0, 0 }, .{ .proc = proc }, 0, .{
+        .prologue_size = 0,
+        .stack_alloc = 0,
+        .frame_size = 0,
+        .callee_saved_mask = 0,
+        .epilogue_offset = 0,
+        .uses_frame_pointer = true,
+        .marks = &.{},
+    });
+    try cg.patchPendingCalls();
+    try cg.patchPendingProcAddrs();
+    try cg.finishImage();
+
+    // The call is at 0, the addresses at 4 and 16, the procedure at 28 and
+    // the message at 32.
+    var want = Arm32CodeGen.EmitType.init(allocator);
+    defer want.deinit();
+    try want.bl(28);
+    try expectedArm32Address(&want, .r4, 28 - 20);
+    try expectedArm32Address(&want, .r5, 32 - 32);
+    try want.buf.appendSlice(allocator, &.{ 0, 0, 0, 0, 'a', 'b', 'c', 0 });
+    try std.testing.expectEqualSlices(u8, want.buf.items, cg.codegen.getCode());
+}
+
+test "arm32 excerpts have the same bytes wherever their references pointed" {
+    var normalized: [2][16]u8 = undefined;
+    for (&normalized, [_]usize{ 0, 4096 }) |*bytes, target| {
+        const allocator = std.testing.allocator;
+        var store = LirStore.init(allocator);
+        defer store.deinit();
+        var layout_store = try layout.Store.init(allocator, .u32);
+        defer layout_store.deinit();
+        var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
+        defer cg.deinit();
+        _ = try cg.codegen.emitCallPlaceholder();
+        _ = try cg.codegen.emit.pcRelAddress(.r6);
+        try cg.patchAssembledRef(0, .call, .{ .offset = target }, target);
+        try cg.patchAssembledRef(4, .addr, .{ .offset = target }, target);
+        @memcpy(bytes, cg.codegen.getCode());
+        Arm32CodeGen.normalizeExcerptRefSite(bytes, 0, .call, null);
+        Arm32CodeGen.normalizeExcerptRefSite(bytes, 4, .addr, null);
+        cg.normalizeExcerptCode(0, bytes);
+    }
+    // Each reference names itself, and the address keeps its register.
+    var want = Arm32CodeGen.EmitType.init(std.testing.allocator);
+    defer want.deinit();
+    try want.bl(0);
+    try expectedArm32Address(&want, .r6, -16);
+    for (&normalized) |*bytes| try std.testing.expectEqualSlices(u8, want.buf.items, bytes);
+}
+
+test "arm32 patches references to a reference-count helper" {
+    const helper = RcHelperVariant{ .key = .{ .op = .incref, .layout_idx = .str }, .atomicity = .atomic };
+    try expectArm32Code(struct {
+        fn run(cg: *Arm32CodeGen) Arm32TestError!void {
+            try cg.emitPendingRcCall(helper);
+            try cg.emitPendingRcAddrKey(helper.encode(), .r4);
+            // The helper is placed at 64.
+            try cg.patchCallTarget(cg.pending_rc_calls.items[0].instr_offset, 64);
+            cg.patchInternalCodeAddress(cg.pending_rc_addrs.items[0].instr_offset, 64);
+            try std.testing.expectEqual(helper.encode(), cg.pending_rc_calls.items[0].target_key);
+            try std.testing.expectEqual(helper.encode(), cg.pending_rc_addrs.items[0].target_key);
+        }
+    }.run, struct {
+        fn build(want: *Arm32CodeGen.EmitType) Allocator.Error!void {
+            try want.bl(64);
+            try expectedArm32Address(want, .r4, 64 - 20);
+        }
+    }.build);
+}
+
+test "arm32 reaches a linked procedure through its symbol's relocations" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    const proc = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = lir.LIR.ProcIdentity.forTest(4),
+        .args = LocalSpan.empty(),
+        .body = .none,
+        .ret_layout = .u32,
+        .linked = true,
+    }, .none);
+    var layout_store = try layout.Store.init(allocator, .u32);
+    defer layout_store.deinit();
+    var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
+    defer cg.deinit();
+
+    try cg.emitPendingCallToProc(proc);
+    try cg.emitPendingProcAddress(proc, .r4);
+    try std.testing.expectEqual(0, cg.pending_calls.items.len);
+    try std.testing.expectEqual(0, cg.pending_proc_addrs.items.len);
+
+    var want = Arm32CodeGen.EmitType.init(allocator);
+    defer want.deinit();
+    try want.bl(0);
+    _ = try want.pcRelAddress(.r4);
+    try std.testing.expectEqualSlices(u8, want.buf.items, cg.codegen.getCode());
+    const symbol = try cg.linkedProcSymbol(store.getProcSpec(proc).identity);
+    try std.testing.expectEqualDeep(&[_]Relocation{
+        .{ .linked_function = .{ .offset = 0, .symbol = symbol, .kind = .arm32_call } },
+        .{ .linked_data = .{ .offset = 4, .symbol = symbol, .kind = .arm32_movw_prel } },
+        .{ .linked_data = .{ .offset = 8, .symbol = symbol, .kind = .arm32_movt_prel } },
+    }, cg.codegen.relocations.items);
+}
+
+test "arm32 queues a fragment's references and records its relocations unchanged" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layout_store = try layout.Store.init(allocator, .u32);
+    defer layout_store.deinit();
+    var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
+    defer cg.deinit();
+
+    const identity = lir.LIR.ProcIdentity.forTest(3);
+    _ = try cg.codegen.emitCallPlaceholder();
+    try cg.queueAssembledSymbolicRef(SymbolicReference{ .site = 0, .form = .call, .target = .{ .proc = identity } });
+    try cg.registerAssembledRefVeneer(0, null);
+    try cg.registerSplicedProc(identity, 8);
+    const symbol = try cg.codegen.symbols.intern(allocator, "external", .shared);
+    const relocation: Relocation = .{ .linked_function = .{ .offset = 4, .symbol = symbol, .kind = .arm32_call } };
+    try cg.codegen.emit.bl(0);
+    try cg.appendAssembledRelocation(relocation);
+    try cg.finishImage();
+
+    var want = Arm32CodeGen.EmitType.init(allocator);
+    defer want.deinit();
+    try want.bl(8);
+    try want.bl(0);
+    try std.testing.expectEqualSlices(u8, want.buf.items, cg.codegen.getCode());
+    const relocations = try cg.excerptRelocations(allocator);
+    defer allocator.free(relocations);
+    try std.testing.expectEqualDeep(&[_]Relocation{relocation}, relocations);
 }
 
 test "a field slot is scaled by 24-byte and 20-byte entries" {
