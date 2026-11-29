@@ -34957,14 +34957,16 @@ plays a fixed role from the instruction set's `Emit(target).CC`, never from a
 frame, stack and scratch registers (`BASE_PTR`, `STACK_PTR`, `SCRATCH_REG`),
 the C and Roc return registers (`RETURN_REGS`, `ROC_RET_REGS`), the register
 that holds an immediate result stored through the hidden return pointer
-(`RET_PTR_COPY_REG`), the tail-call registers (`TAIL_CALL_TARGET_REG`,
-`TAIL_CALL_DELTA_REG`), the caller's stack-argument base and the incoming
+(`RET_PTR_COPY_REG`), the register that holds a tail call's target
+(`TAIL_CALL_TARGET_REG`), the caller's stack-argument base and the incoming
 stack-argument offset (`CALLER_STACK_ARG_BASE_REG`,
 `INCOMING_STACK_ARG_BASE_OFFSET`), and the callee-saved registers the entry
 code keeps the result and `RocOps` pointers in (`RESULT_PTR_SAVE_REG`,
 `ROC_OPS_SAVE_REG`). A new instruction set supplies its roles by defining its
-`CC`. The entry wrappers keep their own registers, because there the roles
-differ from the `CC` names.
+`CC`. A role that only one instruction set has, such as AArch64's
+`TAIL_CALL_DELTA_REG`, is defined only in that instruction set's `CC` and read
+only in its code. The entry wrappers keep their own registers, because there
+the roles differ from the `CC` names.
 
 An explicit reference-count statement on a stack value computes the value's
 address directly into the helper's first argument register and loads an

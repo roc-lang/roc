@@ -472,11 +472,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// procs that receive them.
         const caller_stack_arg_base_reg: GeneralReg = CC.CALLER_STACK_ARG_BASE_REG;
 
-        /// Registers a frame-replacing call hands to the frame teardown: the
-        /// callee's address, and on AArch64 the signed distance from this
-        /// procedure's entry stack pointer to the callee's.
+        /// Register a frame-replacing call hands to the frame teardown: the
+        /// callee's address. AArch64 also hands over `CC.TAIL_CALL_DELTA_REG`.
         const tail_call_target_reg: GeneralReg = CC.TAIL_CALL_TARGET_REG;
-        const tail_call_delta_reg: GeneralReg = CC.TAIL_CALL_DELTA_REG;
 
         /// Return value registers (first, second, third)
         const ret_reg_0: GeneralReg = CC.ROC_RET_REGS[0];
@@ -14872,7 +14870,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         try self.emitLoad(.w64, scratch_reg, frame_ptr, staging + remaining);
                         try self.emitStore(.w64, self.callerStackArgBaseReg(), delta + remaining, scratch_reg);
                     }
-                    try self.codegen.emitLoadImm(tail_call_delta_reg, delta);
+                    try self.codegen.emitLoadImm(CC.TAIL_CALL_DELTA_REG, delta);
                     const anchor = self.codegen.currentOffset();
                     if (proc.code_start.get()) |code_start| {
                         try self.emitAarch64PcRelAddress(tail_call_target_reg, .IP0, anchor, code_start);
@@ -20618,7 +20616,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     .arm32 => @compileError("arm32: compileProcSpec is not written yet"),
                     .aarch64 => {
                         try self.emitReleaseDynRegion();
-                        try builder.emitTailCallExitAarch64(&self.codegen.emit, tail_call_delta_reg, tail_call_target_reg);
+                        try builder.emitTailCallExitAarch64(&self.codegen.emit, CC.TAIL_CALL_DELTA_REG, tail_call_target_reg);
                     },
                     .x86_64 => {
                         try builder.emitRestoreCalleeSaved(&self.codegen.emit);
