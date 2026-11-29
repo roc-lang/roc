@@ -2867,7 +2867,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         try builder.addListBytesLenCapMemArgs(frame_ptr, list_off);
                         try self.callBuiltin(&builder, LowLevelBuiltins.listOp(.list_owned_unique));
                     }
-                    return try self.scalarRetReg();
+                    return try self.wide64RetValue(ll.ret_layout);
                 },
                 .list_slack_unique => {
                     // list_slack_unique(list) -> U64
@@ -2881,7 +2881,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         try builder.addListBytesLenCapMemArgs(frame_ptr, list_off);
                         try self.callBuiltin(&builder, LowLevelBuiltins.listOp(.list_slack_unique));
                     }
-                    return try self.scalarRetReg();
+                    return try self.wide64RetValue(ll.ret_layout);
                 },
                 .list_append_le_bytes, .list_append_le_bytes_unsafe => {
                     // list_append_le_bytes(list, value, count) -> List
@@ -8140,19 +8140,19 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         fn normalizeIntegerWidthInReg(self: *Self, reg: GeneralReg, int_width_bytes: u8, is_signed: bool) Allocator.Error!void {
             const shift_amount: u6 = switch (int_width_bytes) {
-                1 => widths.scalar_bits - 8,
-                2 => widths.scalar_bits - 16,
-                4 => widths.scalar_bits - 32,
+                1 => widths.word_bits - 8,
+                2 => widths.word_bits - 16,
+                4 => widths.word_bits - 32,
                 8, 16 => 0,
                 else => base.invariant("LIR/codegen invariant violated: integer width of {d} bytes", .{int_width_bytes}),
             };
             if (shift_amount == 0) return;
 
-            try self.emitShiftImm(.shl, widths.scalar_width, reg, reg, shift_amount);
+            try self.emitShiftImm(.shl, widths.word_width, reg, reg, shift_amount);
             if (is_signed) {
-                try self.emitShiftImm(.sar, widths.scalar_width, reg, reg, shift_amount);
+                try self.emitShiftImm(.sar, widths.word_width, reg, reg, shift_amount);
             } else {
-                try self.emitShiftImm(.shr, widths.scalar_width, reg, reg, shift_amount);
+                try self.emitShiftImm(.shr, widths.word_width, reg, reg, shift_amount);
             }
         }
 
@@ -8652,6 +8652,17 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             }
         }
 
+        /// Copy a 16-byte stack value one word at a time.
+        fn copyWideScalarWords(self: *Self, dest_offset: i32, src_offset: i32) Allocator.Error!void {
+            const temp_reg = try self.allocTempGeneral();
+            defer self.codegen.freeGeneral(temp_reg);
+            var offset: i32 = 0;
+            while (offset < 16) : (offset += target_ptr_size) {
+                try self.codegen.emitLoadStack(widths.word_width, temp_reg, src_offset + offset);
+                try self.codegen.emitStoreStack(widths.word_width, dest_offset + offset, temp_reg);
+            }
+        }
+
         fn storeWideScalarToStackOffset(
             self: *Self,
             dest_offset: i32,
@@ -8665,10 +8676,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     const high: u64 = @truncate(@as(u128, @bitCast(val)) >> 64);
                     const reg = try self.allocTempGeneral();
                     defer self.codegen.freeGeneral(reg);
-                    try self.emitLoadImm(widths.wide64_width, reg, @bitCast(low));
-                    try self.codegen.emitStoreStack(widths.wide64_width, dest_offset, reg);
-                    try self.emitLoadImm(widths.wide64_width, reg, @bitCast(high));
-                    try self.codegen.emitStoreStack(widths.wide64_width, dest_offset + 8, reg);
+                    try self.emitStoreImmWide64(frame_ptr, dest_offset, low, reg);
+                    try self.emitStoreImmWide64(frame_ptr, dest_offset + 8, high, reg);
                 },
                 .immediate_i64 => |val| {
                     const low: u64 = @bitCast(val);
@@ -8678,19 +8687,18 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     };
                     const reg = try self.allocTempGeneral();
                     defer self.codegen.freeGeneral(reg);
-                    try self.emitLoadImm(widths.wide64_width, reg, @bitCast(low));
-                    try self.codegen.emitStoreStack(widths.wide64_width, dest_offset, reg);
-                    try self.emitLoadImm(widths.wide64_width, reg, @bitCast(high));
-                    try self.codegen.emitStoreStack(widths.wide64_width, dest_offset + 8, reg);
+                    try self.emitStoreImmWide64(frame_ptr, dest_offset, low, reg);
+                    try self.emitStoreImmWide64(frame_ptr, dest_offset + 8, high, reg);
                 },
+                // A register holds one word, which is extended to the rest.
                 .general_reg => |reg| {
                     const high_reg = try self.allocTempGeneral();
                     defer self.codegen.freeGeneral(high_reg);
-                    try self.codegen.emitStoreStack(widths.wide64_width, dest_offset, reg);
+                    try self.codegen.emitStoreStack(widths.word_width, dest_offset, reg);
                     switch (signedness) {
                         .signed => {
                             switch (isa) {
-                                .arm32 => @compileError("arm32: storeWideScalarToStackOffset is not written yet"),
+                                .arm32 => try self.emitShiftImm(.sar, widths.word_width, high_reg, reg, 31),
                                 .aarch64 => {
                                     try self.codegen.emit.asrRegRegImm(.w64, high_reg, reg, 63);
                                 },
@@ -8700,25 +8708,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                                 },
                             }
                         },
-                        .unsigned => try self.emitLoadImm(widths.wide64_width, high_reg, 0),
+                        .unsigned => try self.emitLoadImm(widths.word_width, high_reg, 0),
                     }
-                    try self.codegen.emitStoreStack(widths.wide64_width, dest_offset + 8, high_reg);
-                },
-                .stack_i128 => |src_offset| {
-                    const temp_reg = try self.allocTempGeneral();
-                    defer self.codegen.freeGeneral(temp_reg);
-                    try self.codegen.emitLoadStack(widths.wide64_width, temp_reg, src_offset);
-                    try self.codegen.emitStoreStack(widths.wide64_width, dest_offset, temp_reg);
-                    try self.codegen.emitLoadStack(widths.wide64_width, temp_reg, src_offset + 8);
-                    try self.codegen.emitStoreStack(widths.wide64_width, dest_offset + 8, temp_reg);
-                },
-                .stack => |stack_loc| {
-                    const temp_reg = try self.allocTempGeneral();
-                    defer self.codegen.freeGeneral(temp_reg);
-                    try self.codegen.emitLoadStack(widths.wide64_width, temp_reg, stack_loc.offset);
-                    try self.codegen.emitStoreStack(widths.wide64_width, dest_offset, temp_reg);
-                    try self.codegen.emitLoadStack(widths.wide64_width, temp_reg, stack_loc.offset + 8);
-                    try self.codegen.emitStoreStack(widths.wide64_width, dest_offset + 8, temp_reg);
+                    var offset: i32 = target_ptr_size;
+                    while (offset < 16) : (offset += target_ptr_size) {
+                        try self.codegen.emitStoreStack(widths.word_width, dest_offset + offset, high_reg);
+                    }
                 },
                 .resident => |key| switch (self.residentValue(key)) {
                     .pair => |pair| {
@@ -8735,6 +8730,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     .imm64, .imm128 => residentImmediateLocation(),
                     .home => try self.storeWideScalarToStackOffset(dest_offset, self.residentHomeLocation(key), signedness),
                 },
+                .stack_i128 => |src_offset| try self.copyWideScalarWords(dest_offset, src_offset),
+                .stack => |stack_loc| try self.copyWideScalarWords(dest_offset, stack_loc.offset),
                 .float_reg,
                 .vector_reg,
                 .stack_str,
@@ -12579,6 +12576,145 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.emitStore(widths.word_width, base_reg, offset, reg);
             try self.emitLoadImm(widths.word_width, reg, 0);
             try self.emitStore(widths.word_width, base_reg, offset + target_ptr_size, reg);
+        }
+
+        /// At a 4-byte word, an 8-byte value in two registers for one operation.
+        const Wide64Pair = struct { low: GeneralReg, high: GeneralReg };
+
+        fn allocWide64Pair(self: *Self) Allocator.Error!Wide64Pair {
+            comptime std.debug.assert(widths.word_bits == 32);
+            const low, const high = try self.allocTempGenerals(2);
+            return .{ .low = low, .high = high };
+        }
+
+        fn freeWide64Pair(self: *Self, pair: Wide64Pair) void {
+            self.freeGenerals(.{ pair.low, pair.high });
+        }
+
+        /// Load both words of a U64, I64 or F64 into a new pair.
+        fn loadWide64Pair(self: *Self, loc: ValueLocation, layout_idx: layout.Idx) Allocator.Error!Wide64Pair {
+            if (layout_idx != .f64) std.debug.assert(CheckedArithmetic.intBits(layout_idx) == 64);
+            switch (try self.prepareWide64Arg(loc, layout_idx)) {
+                .imm => |bits| {
+                    const pair = try self.allocWide64Pair();
+                    try self.emitLoadImm(widths.word_width, pair.low, @as(u32, @truncate(bits)));
+                    try self.emitLoadImm(widths.word_width, pair.high, @as(u32, @truncate(bits >> 32)));
+                    return pair;
+                },
+                .stack => |offset| {
+                    const pair = try self.allocWide64Pair();
+                    try self.codegen.emitLoadStack(widths.word_width, pair.low, offset);
+                    try self.codegen.emitLoadStack(widths.word_width, pair.high, offset + target_ptr_size);
+                    return pair;
+                },
+            }
+        }
+
+        /// Store both words of `pair` in a new slot and free its registers.
+        /// The flags are unchanged.
+        fn storeWide64Pair(self: *Self, pair: Wide64Pair, layout_idx: layout.Idx) Allocator.Error!ValueLocation {
+            const slot = self.codegen.allocStackSlot(8);
+            try self.codegen.emitStoreStack(widths.word_width, slot, pair.low);
+            try self.codegen.emitStoreStack(widths.word_width, slot + target_ptr_size, pair.high);
+            self.freeWide64Pair(pair);
+            return .{ .stack = .{ .offset = slot, .size = .qword, .layout_idx = layout_idx } };
+        }
+
+        /// A 64-bit call argument at a 4-byte word: a constant's bits, or the
+        /// frame offset of its two words.
+        const Wide64Arg = union(enum) { imm: u64, stack: i32 };
+
+        /// Get an integer of at most 64 bits, or an F64, ready to be a 64-bit
+        /// call argument. A narrower integer is extended as its layout says.
+        /// Call this before creating the call's builder, because it can emit
+        /// code and use registers.
+        fn prepareWide64Arg(self: *Self, loc: ValueLocation, layout_idx: layout.Idx) Allocator.Error!Wide64Arg {
+            comptime std.debug.assert(widths.word_bits == 32);
+            const value = self.coerceImmediateToLayout(loc, layout_idx);
+            if (value == .stack and (layout_idx == .f64 or CheckedArithmetic.intBits(layout_idx) == 64))
+                std.debug.assert(value.stack.size == .qword);
+            if (layout_idx == .f64) return switch (value) {
+                .immediate_f64 => |val| .{ .imm = @bitCast(val) },
+                .stack => |s| .{ .stack = s.offset },
+                .float_reg => |float| {
+                    std.debug.assert(float.width == .f64);
+                    const slot = self.codegen.allocStackSlot(8);
+                    try self.codegen.emitStoreStackF64(slot, float.reg);
+                    self.codegen.freeFloat(float.reg);
+                    return .{ .stack = slot };
+                },
+                .general_reg,
+                .vector_reg,
+                .resident,
+                .stack_i128,
+                .stack_str,
+                .list_stack,
+                .immediate_i64,
+                .immediate_f32,
+                .immediate_i128,
+                .noreturn,
+                => unexpectedLocation("prepareWide64Arg", value),
+            };
+
+            const bits = CheckedArithmetic.intBits(layout_idx);
+            std.debug.assert(bits <= 64);
+            const signed = CheckedArithmetic.isSignedIntegerLayout(layout_idx);
+            switch (value) {
+                .immediate_i64 => |val| return .{ .imm = extendIntBits(val, bits, signed) },
+                .general_reg,
+                .stack,
+                => {},
+                .float_reg,
+                .vector_reg,
+                .resident,
+                .stack_i128,
+                .stack_str,
+                .list_stack,
+                .immediate_f32,
+                .immediate_f64,
+                .immediate_i128,
+                .noreturn,
+                => unexpectedLocation("prepareWide64Arg", value),
+            }
+            if (bits == 64) return .{ .stack = try self.ensureOnStack(value, 8) };
+
+            // The bits of a register above a narrow value are not reliable.
+            const reg = try self.ensureInGeneralReg(value);
+            defer self.codegen.freeGeneral(reg);
+            try self.normalizeIntegerWidthInReg(reg, @intCast(@divExact(bits, 8)), signed);
+            const slot = self.codegen.allocStackSlot(8);
+            if (signed) {
+                try self.codegen.emitStoreStack(widths.word_width, slot, reg);
+                try self.emitShiftImm(.sar, widths.word_width, reg, reg, 31);
+                try self.codegen.emitStoreStack(widths.word_width, slot + target_ptr_size, reg);
+            } else {
+                try self.emitStoreWordAsWide64(frame_ptr, slot, reg);
+            }
+            return .{ .stack = slot };
+        }
+
+        /// The low `bits` bits of `val`, sign- or zero-extended to 64 bits.
+        fn extendIntBits(val: i64, bits: u16, signed: bool) u64 {
+            const unused: u6 = @intCast(64 - bits);
+            const shifted = @as(u64, @bitCast(val)) << unused;
+            return if (signed) @bitCast(@as(i64, @bitCast(shifted)) >> unused) else shifted >> unused;
+        }
+
+        fn addWide64Arg(builder: *Builder, arg: Wide64Arg) Allocator.Error!void {
+            switch (arg) {
+                .imm => |bits| try builder.addImmArgWide64(@bitCast(bits)),
+                .stack => |offset| try builder.addMemArgWide64(frame_ptr, offset),
+            }
+        }
+
+        /// The result of a C call that returns a 64-bit integer, which takes
+        /// two registers at a 4-byte word.
+        fn wide64RetValue(self: *Self, layout_idx: layout.Idx) Allocator.Error!ValueLocation {
+            if (widths.word_bits == 64) return try self.scalarRetReg();
+            const slot = self.codegen.allocStackSlot(8);
+            try self.codegen.emitStoreStack(widths.word_width, slot, ret_reg_0);
+            try self.codegen.emitStoreStack(widths.word_width, slot + target_ptr_size, ret_reg_1);
+            return .{ .stack = .{ .offset = slot, .size = .qword, .layout_idx = layout_idx } };
         }
 
         /// Emit a correctly-sized raw load from the stack, zero-extending sub-word
@@ -26684,6 +26820,21 @@ test "the arm32 code generator can be built, with 4-byte-word layouts" {
     _ = &CG.normalizeExcerptRefSite;
     _ = &CG.normalizeExcerptCode;
     _ = &CG.finishImage;
+    _ = &CG.allocWide64Pair;
+    _ = &CG.freeWide64Pair;
+    _ = &CG.loadWide64Pair;
+    _ = &CG.storeWide64Pair;
+    _ = &CG.prepareWide64Arg;
+    _ = &CG.extendIntBits;
+    _ = &CG.normalizeIntegerWidthInReg;
+    _ = &CG.addWide64Arg;
+    _ = &CG.wide64RetValue;
+    _ = &CG.copyWideScalarWords;
+    _ = &CG.storeWideScalarToStackOffset;
+    _ = &CG.storeValueIntoStableLocation;
+    _ = &CG.bindLocal;
+    _ = &CG.bindAssignedLocal;
+    _ = &CG.bindPendingScalarOverflowResult;
 }
 
 const Arm32CodeGen = LirCodeGen(.arm32_aapcs_vfp);
@@ -27759,6 +27910,191 @@ test "arm32 queues a fragment's references and records its relocations unchanged
     const relocations = try cg.excerptRelocations(allocator);
     defer allocator.free(relocations);
     try std.testing.expectEqualDeep(&[_]Relocation{relocation}, relocations);
+}
+
+test "arm32 loads and stores 8-byte values as register pairs" {
+    try expectArm32Code(struct {
+        fn run(cg: *Arm32CodeGen) Arm32TestError!void {
+            const pair = try cg.loadWide64Pair(.{ .stack = .{ .offset = -16, .size = .qword, .layout_idx = .i64 } }, .i64);
+            const stored = try cg.storeWide64Pair(pair, .i64);
+            try std.testing.expectEqual(firstArm32Slot(8), stored.stack.offset);
+            try std.testing.expectEqual(.qword, stored.stack.size);
+            try std.testing.expectEqual(layout.Idx.i64, stored.stack.layout_idx);
+            cg.freeWide64Pair(try cg.loadWide64Pair(.{ .immediate_i64 = 0x0000_0002_0000_0001 }, .u64));
+            cg.freeWide64Pair(try cg.loadWide64Pair(.{ .immediate_f64 = 1.0 }, .f64));
+        }
+    }.run, struct {
+        fn build(want: *Arm32CodeGen.EmitType) Allocator.Error!void {
+            const slot = firstArm32Slot(8);
+            try want.ldrRegMem(.r0, .fp, -16);
+            try want.ldrRegMem(.r1, .fp, -12);
+            try want.strRegMem(.r0, .fp, slot);
+            try want.strRegMem(.r1, .fp, slot + 4);
+            try want.movRegImm32(.r0, 1);
+            try want.movRegImm32(.r1, 2);
+            try want.movRegImm32(.r0, 0);
+            try want.movRegImm32(.r1, 0x3FF0_0000);
+        }
+    }.build);
+}
+
+test "arm32 extends narrow 64-bit arguments as their layouts say" {
+    try expectArm32Code(struct {
+        fn run(cg: *Arm32CodeGen) Arm32TestError!void {
+            for ([_]layout.Idx{ .i8, .u16, .i32, .u32 }, 0..) |layout_idx, i| {
+                const arg = try cg.prepareWide64Arg(.{ .general_reg = try cg.allocTempGeneral() }, layout_idx);
+                try std.testing.expectEqual(firstArm32Slot(8) - 8 * @as(i32, @intCast(i)), arg.stack);
+            }
+            // A value that already takes 8 bytes in memory stays there.
+            const in_memory = try cg.prepareWide64Arg(.{ .stack = .{ .offset = -16, .size = .qword, .layout_idx = .u64 } }, .u64);
+            try std.testing.expectEqual(-16, in_memory.stack);
+            const float = try cg.prepareWide64Arg(.{ .float_reg = .{ .reg = try cg.allocTempFloat(), .width = .f64 } }, .f64);
+            try std.testing.expectEqual(firstArm32Slot(8) - 32, float.stack);
+            try std.testing.expectEqual(.d0, try cg.allocTempFloat());
+            // A narrow value in memory is loaded and extended into a new slot.
+            for ([_]layout.Idx{ .i8, .u32 }, [_]Arm32CodeGen.ValueSize{ .byte, .dword }, 5..) |layout_idx, size, i| {
+                const arg = try cg.prepareWide64Arg(.{ .stack = .{ .offset = -16, .size = size, .layout_idx = layout_idx } }, layout_idx);
+                try std.testing.expectEqual(firstArm32Slot(8) - 8 * @as(i32, @intCast(i)), arg.stack);
+            }
+        }
+    }.run, struct {
+        fn build(want: *Arm32CodeGen.EmitType) Allocator.Error!void {
+            const slot = firstArm32Slot(8);
+            try want.lslRegRegImm(.r0, .r0, 24);
+            try want.asrRegRegImm(.r0, .r0, 24);
+            try want.strRegMem(.r0, .fp, slot);
+            try want.asrRegRegImm(.r0, .r0, 31);
+            try want.strRegMem(.r0, .fp, slot + 4);
+
+            try want.lslRegRegImm(.r0, .r0, 16);
+            try want.lsrRegRegImm(.r0, .r0, 16);
+            try want.strRegMem(.r0, .fp, slot - 8);
+            try want.movRegImm32(.r0, 0);
+            try want.strRegMem(.r0, .fp, slot - 4);
+
+            try want.strRegMem(.r0, .fp, slot - 16);
+            try want.asrRegRegImm(.r0, .r0, 31);
+            try want.strRegMem(.r0, .fp, slot - 12);
+
+            try want.strRegMem(.r0, .fp, slot - 24);
+            try want.movRegImm32(.r0, 0);
+            try want.strRegMem(.r0, .fp, slot - 20);
+
+            try want.vstrF64(.d0, .fp, slot - 32);
+
+            // The load cleans an i8, then the argument is cleaned again.
+            try want.ldrbRegMem(.r0, .fp, -16);
+            for (0..2) |_| {
+                try want.lslRegRegImm(.r0, .r0, 24);
+                try want.asrRegRegImm(.r0, .r0, 24);
+            }
+            try want.strRegMem(.r0, .fp, slot - 40);
+            try want.asrRegRegImm(.r0, .r0, 31);
+            try want.strRegMem(.r0, .fp, slot - 36);
+
+            try want.ldrRegMem(.r0, .fp, -16);
+            try want.strRegMem(.r0, .fp, slot - 48);
+            try want.movRegImm32(.r0, 0);
+            try want.strRegMem(.r0, .fp, slot - 44);
+        }
+    }.build);
+
+    // Constants are cut down to their size, then extended.
+    for ([_]struct { layout_idx: layout.Idx, value: i64, bits: u64 }{
+        .{ .layout_idx = .i8, .value = 0xFF, .bits = std.math.maxInt(u64) },
+        .{ .layout_idx = .u8, .value = -1, .bits = 0xFF },
+        .{ .layout_idx = .i32, .value = 0x8000_0000, .bits = 0xFFFF_FFFF_8000_0000 },
+        .{ .layout_idx = .u32, .value = -1, .bits = 0xFFFF_FFFF },
+        .{ .layout_idx = .i64, .value = -1, .bits = std.math.maxInt(u64) },
+        .{ .layout_idx = .u64, .value = std.math.minInt(i64), .bits = 1 << 63 },
+    }) |case| {
+        const allocator = std.testing.allocator;
+        var store = LirStore.init(allocator);
+        defer store.deinit();
+        var layout_store = try layout.Store.init(allocator, .u32);
+        defer layout_store.deinit();
+        var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
+        defer cg.deinit();
+        const arg = try cg.prepareWide64Arg(.{ .immediate_i64 = case.value }, case.layout_idx);
+        try std.testing.expectEqual(case.bits, arg.imm);
+        try std.testing.expectEqual(0, cg.codegen.getCode().len);
+    }
+}
+
+test "arm32 passes 64-bit arguments in even pairs and saves both result words" {
+    try expectArm32Code(struct {
+        fn run(cg: *Arm32CodeGen) Arm32TestError!void {
+            const symbol = try cg.codegen.symbols.intern(cg.allocator, "returns_u64", .shared);
+            for ([_]Arm32CodeGen.Wide64Arg{ .{ .stack = -16 }, .{ .imm = 0x0000_0002_0000_0001 } }, 0..) |arg, i| {
+                var builder = try Arm32CodeGen.Builder.init(&cg.codegen.emit, &cg.codegen.stack_offset);
+                defer builder.deinit();
+                try builder.addImmArg(7);
+                try Arm32CodeGen.addWide64Arg(&builder, arg);
+                try builder.callRelocatable(symbol, &cg.codegen);
+                const result = try cg.wide64RetValue(.u64);
+                try std.testing.expectEqual(firstArm32Slot(8) - 8 * @as(i32, @intCast(i)), result.stack.offset);
+                try std.testing.expectEqual(.qword, result.stack.size);
+                try std.testing.expectEqual(layout.Idx.u64, result.stack.layout_idx);
+            }
+        }
+    }.run, struct {
+        fn build(want: *Arm32CodeGen.EmitType) Allocator.Error!void {
+            const slot = firstArm32Slot(8);
+            try want.movRegImm32(.r0, 7);
+            try want.ldrRegMem(.r2, .fp, -16);
+            try want.ldrRegMem(.r3, .fp, -12);
+            try want.bl(0);
+            try want.strRegMem(.r0, .fp, slot);
+            try want.strRegMem(.r1, .fp, slot + 4);
+
+            try want.movRegImm32(.r0, 7);
+            try want.movRegImm32(.r2, 1);
+            try want.movRegImm32(.r3, 2);
+            try want.bl(0);
+            try want.strRegMem(.r0, .fp, slot - 8);
+            try want.strRegMem(.r1, .fp, slot - 4);
+        }
+    }.build);
+}
+
+test "arm32 stores every word of a 128-bit value" {
+    try expectArm32Code(struct {
+        fn run(cg: *Arm32CodeGen) Arm32TestError!void {
+            try cg.storeWideScalarToStackOffset(-32, .{ .immediate_i128 = .of((4 << 96) | (3 << 64) | (2 << 32) | 1) }, .unsigned);
+            try cg.storeWideScalarToStackOffset(-32, .{ .immediate_i64 = -2 }, .signed);
+            try cg.storeWideScalarToStackOffset(-32, .{ .immediate_i64 = -2 }, .unsigned);
+            const reg = try cg.allocTempGeneral();
+            try cg.storeWideScalarToStackOffset(-32, .{ .general_reg = reg }, .signed);
+            try cg.storeWideScalarToStackOffset(-32, .{ .general_reg = reg }, .unsigned);
+            cg.codegen.freeGeneral(reg);
+            try cg.storeWideScalarToStackOffset(-32, .{ .stack_i128 = -64 }, .signed);
+            try cg.storeWideScalarToStackOffset(-32, .{ .stack = .{ .offset = -64 } }, .signed);
+        }
+    }.run, struct {
+        fn build(want: *Arm32CodeGen.EmitType) Allocator.Error!void {
+            for ([_][4]u32{
+                .{ 1, 2, 3, 4 },
+                .{ 0xFFFF_FFFE, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF },
+                .{ 0xFFFF_FFFE, 0xFFFF_FFFF, 0, 0 },
+            }) |words| {
+                for (words, 0..) |word, i| {
+                    try want.movRegImm32(.r0, word);
+                    try want.strRegMem(.r0, .fp, -32 + 4 * @as(i32, @intCast(i)));
+                }
+            }
+            for ([_]bool{ true, false }) |signed| {
+                try want.strRegMem(.r0, .fp, -32);
+                if (signed) try want.asrRegRegImm(.r1, .r0, 31) else try want.movRegImm32(.r1, 0);
+                for ([_]i32{ -28, -24, -20 }) |offset| try want.strRegMem(.r1, .fp, offset);
+            }
+            for (0..2) |_| {
+                for ([_]i32{ 0, 4, 8, 12 }) |offset| {
+                    try want.ldrRegMem(.r0, .fp, -64 + offset);
+                    try want.strRegMem(.r0, .fp, -32 + offset);
+                }
+            }
+        }
+    }.build);
 }
 
 test "a field slot is scaled by 24-byte and 20-byte entries" {
