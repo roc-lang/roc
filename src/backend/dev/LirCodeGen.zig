@@ -5334,7 +5334,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         fn scalarRetReg(self: *Self) Allocator.Error!ValueLocation {
             const result_reg = try self.allocTempGeneral();
-            try self.codegen.emit.movRegReg(widths.word_width, result_reg, ret_reg_0);
+            try self.emitMovRegReg(widths.word_width, result_reg, ret_reg_0);
             return .{ .general_reg = result_reg };
         }
 
@@ -5344,9 +5344,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         fn boolRetReg(self: *Self) Allocator.Error!ValueLocation {
             const loc = try self.scalarRetReg();
             switch (isa) {
-                .arm32 => @compileError("arm32: boolRetReg is not written yet"),
                 .x86_64 => try self.codegen.emit.andRegImm8(loc.general_reg, 1),
-                .aarch64 => {},
+                // On arm32 the callee zero-extends a bool to all of r0.
+                .aarch64, .arm32 => {},
             }
             return loc;
         }
@@ -12317,7 +12317,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         /// Move register to register (architecture-specific)
         fn emitMovRegReg(self: *Self, comptime width: widths.RegisterWidth, dst: GeneralReg, src: GeneralReg) Allocator.Error!void {
-            try self.codegen.emit.movRegReg(width, dst, src);
+            switch (isa) {
+                .arm32 => try self.codegen.emit.movRegReg(dst, src),
+                .x86_64, .aarch64 => try self.codegen.emit.movRegReg(width, dst, src),
+            }
         }
 
         /// Load the discriminant from a tag union value and mask to actual size.
@@ -12419,7 +12422,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// which handles all pattern types (bind, wildcard, tag, struct, list, as_pattern, etc.).
         /// Emit a compare of two registers
         fn emitCmpReg(self: *Self, comptime width: widths.RegisterWidth, reg1: GeneralReg, reg2: GeneralReg) Allocator.Error!void {
-            try self.codegen.emit.cmpRegReg(width, reg1, reg2);
+            switch (isa) {
+                .arm32 => try self.codegen.emit.cmpRegReg(reg1, reg2),
+                .x86_64, .aarch64 => try self.codegen.emit.cmpRegReg(width, reg1, reg2),
+            }
         }
 
         /// Store a discriminant value at the given offset
@@ -12827,31 +12833,40 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             return self.coerceImmediateToLayout(loc, expected_layout);
         }
 
+        /// A helper that works on one register got an 8-byte value at a
+        /// 4-byte word, where it needs a register pair or memory.
+        fn wide64InOneRegister(comptime helper: []const u8) noreturn {
+            base.invariant("LIR/codegen invariant violated: " ++ helper ++ " received an 8-byte value for one 4-byte register", .{});
+        }
+
         /// Emit a correctly-sized raw load from the stack, zero-extending sub-word
-        /// values to 64 bits. This is appropriate for structural byte copies.
+        /// values to the full register. This is appropriate for structural byte copies.
         fn emitSizedLoadStack(self: *Self, reg: GeneralReg, offset: i32, size: ValueSize) Allocator.Error!void {
             switch (size) {
                 .byte => try self.emitLoadStackW8(reg, offset),
                 .word => try self.emitLoadStackW16(reg, offset),
                 .dword => try self.codegen.emitLoadStack(.w32, reg, offset),
-                .qword => try self.codegen.emitLoadStack(widths.wide64_width, reg, offset),
+                .qword => if (widths.word_bits == 64)
+                    try self.codegen.emitLoadStack(widths.wide64_width, reg, offset)
+                else
+                    wide64InOneRegister("emitSizedLoadStack"),
             }
         }
 
         /// Emit a semantic load for a stack-backed value, restoring signed narrow
-        /// integers to their proper 64-bit register representation.
+        /// integers to their full-register representation.
         fn emitValueLoadStack(self: *Self, reg: GeneralReg, offset: i32, size: ValueSize, layout_idx: layout.Idx) Allocator.Error!void {
             try self.emitSizedLoadStack(reg, offset, size);
 
             const shift_amount: u8 = switch (layout_idx) {
-                .i8 => widths.scalar_bits - 8,
-                .i16 => widths.scalar_bits - 16,
-                .i32 => widths.scalar_bits - 32,
+                .i8 => widths.word_bits - 8,
+                .i16 => widths.word_bits - 16,
+                .i32 => widths.word_bits - 32,
                 .bool, .str, .u8, .u16, .u32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => return,
             };
 
-            try self.emitShiftImm(.shl, widths.scalar_width, reg, reg, shift_amount);
-            try self.emitShiftImm(.sar, widths.scalar_width, reg, reg, shift_amount);
+            try self.emitShiftImm(.shl, widths.word_width, reg, reg, shift_amount);
+            try self.emitShiftImm(.sar, widths.word_width, reg, reg, shift_amount);
         }
 
         /// Emit a correctly-sized load from memory (arbitrary base register + offset),
@@ -12860,7 +12875,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             switch (size) {
                 .byte => {
                     switch (isa) {
-                        .arm32 => @compileError("arm32: emitSizedLoadMem is not written yet"),
+                        .arm32 => try self.codegen.emitLoadMemByte(dst, base_reg, offset),
                         .aarch64 => {
                             try self.codegen.emit.ldrbRegMemSoff(dst, base_reg, offset);
                         },
@@ -12871,7 +12886,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 },
                 .word => {
                     switch (isa) {
-                        .arm32 => @compileError("arm32: emitSizedLoadMem is not written yet"),
+                        .arm32 => try self.codegen.emitLoadMemHalfword(dst, base_reg, offset),
                         .aarch64 => {
                             try self.codegen.emit.ldrhRegMemSoff(dst, base_reg, offset);
                         },
@@ -12881,7 +12896,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     }
                 },
                 .dword => try self.emitLoad(.w32, dst, base_reg, offset),
-                .qword => try self.emitLoad(widths.wide64_width, dst, base_reg, offset),
+                .qword => if (widths.word_bits == 64)
+                    try self.emitLoad(widths.wide64_width, dst, base_reg, offset)
+                else
+                    wide64InOneRegister("emitSizedLoadMem"),
             }
         }
 
@@ -12890,7 +12908,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             switch (size) {
                 .byte => {
                     switch (isa) {
-                        .arm32 => @compileError("arm32: emitSizedStoreMem is not written yet"),
+                        .arm32 => try self.codegen.emitStoreMemByte(base_reg, offset, src),
                         .aarch64 => {
                             try self.codegen.emit.strbRegMemSoff(src, base_reg, offset);
                         },
@@ -12901,7 +12919,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 },
                 .word => {
                     switch (isa) {
-                        .arm32 => @compileError("arm32: emitSizedStoreMem is not written yet"),
+                        .arm32 => try self.codegen.emitStoreMemHalfword(base_reg, offset, src),
                         .aarch64 => {
                             try self.codegen.emit.strhRegMemSoff(src, base_reg, offset);
                         },
@@ -12911,7 +12929,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     }
                 },
                 .dword => try self.emitStore(.w32, base_reg, offset, src),
-                .qword => try self.emitStore(widths.wide64_width, base_reg, offset, src),
+                .qword => if (widths.word_bits == 64)
+                    try self.emitStore(widths.wide64_width, base_reg, offset, src)
+                else
+                    wide64InOneRegister("emitSizedStoreMem"),
             }
         }
 
@@ -16458,7 +16479,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// Load the immediate `value` into `dst` at `width`.
         fn emitLoadImm(self: *Self, comptime width: widths.RegisterWidth, dst: GeneralReg, value: i64) Allocator.Error!void {
             switch (isa) {
-                .arm32 => @compileError("arm32: emitLoadImm is not written yet"),
+                .arm32 => try self.codegen.emitLoadImm(dst, value),
                 // Both instruction sets' `emitLoadImm` write the whole 64-bit
                 // register.
                 .x86_64, .aarch64 => {
@@ -16471,7 +16492,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// Compare a general register against an immediate bit pattern.
         fn emitCmpImm(self: *Self, comptime width: widths.RegisterWidth, reg: GeneralReg, value: i64) Allocator.Error!void {
             switch (isa) {
-                .arm32 => @compileError("arm32: emitCmpImm is not written yet"),
+                .arm32 => try self.codegen.emitCmpImm(reg, value),
                 .aarch64 => {
                     if (std.math.cast(u12, value)) |imm12| {
                         try self.codegen.emit.cmpRegImm12(width, reg, imm12);
@@ -16515,7 +16536,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         fn emitJumpIfNotEqual(self: *Self) Allocator.Error!usize {
             try self.beforeInternalControlFlow();
             switch (isa) {
-                .arm32 => @compileError("arm32: emitJumpIfNotEqual is not written yet"),
+                .arm32 => return try self.codegen.emitCondJump(.ne),
                 .aarch64 => {
                     return self.emitCondJump(.ne);
                 },
@@ -16533,7 +16554,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// Emit a conditional jump for unsigned less than (for list length comparisons)
         fn emitJumpIfEqual(self: *Self) Allocator.Error!usize {
             switch (isa) {
-                .arm32 => @compileError("arm32: emitJumpIfEqual is not written yet"),
+                .arm32 => return try self.codegen.emitCondJump(.eq),
                 .aarch64 => {
                     return self.emitCondJump(.eq);
                 },
@@ -16967,7 +16988,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     if (arg_layout == .f32) {
                         const bits_reg = try self.materializeF32BitsInGeneralReg(arg_loc);
                         if (bits_reg != temp_reg) {
-                            try self.codegen.emit.movRegReg(widths.word_width, temp_reg, bits_reg);
+                            try self.emitMovRegReg(widths.word_width, temp_reg, bits_reg);
                             self.codegen.freeGeneral(bits_reg);
                         }
                     } else {
@@ -18907,7 +18928,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         fn emitLoad(self: *Self, comptime width: widths.RegisterWidth, dst: GeneralReg, base_reg: GeneralReg, offset: i32) Allocator.Error!void {
             switch (isa) {
-                .arm32 => @compileError("arm32: emitLoad is not written yet"),
+                .arm32 => try self.codegen.emitLoadMem(dst, base_reg, offset),
                 .aarch64 => {
                     try self.codegen.emit.ldrRegMemSoff(width, dst, base_reg, offset);
                 },
@@ -18919,7 +18940,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         fn emitStore(self: *Self, comptime width: widths.RegisterWidth, base_reg: GeneralReg, offset: i32, src: GeneralReg) Allocator.Error!void {
             switch (isa) {
-                .arm32 => @compileError("arm32: emitStore is not written yet"),
+                .arm32 => try self.codegen.emitStoreMem(base_reg, offset, src),
                 .aarch64 => {
                     try self.codegen.emit.strRegMemSoff(width, src, base_reg, offset);
                 },
@@ -18931,7 +18952,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         fn emitLoadW8(self: *Self, dst: GeneralReg, base_reg: GeneralReg, offset: i32) Allocator.Error!void {
             switch (isa) {
-                .arm32 => @compileError("arm32: emitLoadW8 is not written yet"),
+                .arm32 => try self.codegen.emitLoadMemByte(dst, base_reg, offset),
                 .aarch64 => {
                     try self.codegen.emit.ldrbRegMemSoff(dst, base_reg, offset);
                 },
@@ -18943,7 +18964,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         fn emitLoadW16(self: *Self, dst: GeneralReg, base_reg: GeneralReg, offset: i32) Allocator.Error!void {
             switch (isa) {
-                .arm32 => @compileError("arm32: emitLoadW16 is not written yet"),
+                .arm32 => try self.codegen.emitLoadMemHalfword(dst, base_reg, offset),
                 .aarch64 => {
                     try self.codegen.emit.ldrhRegMemSoff(dst, base_reg, offset);
                 },
@@ -18955,7 +18976,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         fn emitStoreW8(self: *Self, base_reg: GeneralReg, offset: i32, src: GeneralReg) Allocator.Error!void {
             switch (isa) {
-                .arm32 => @compileError("arm32: emitStoreW8 is not written yet"),
+                .arm32 => try self.codegen.emitStoreMemByte(base_reg, offset, src),
                 .aarch64 => {
                     try self.codegen.emit.strbRegMemSoff(src, base_reg, offset);
                 },
@@ -18967,7 +18988,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         fn emitStoreW16(self: *Self, base_reg: GeneralReg, offset: i32, src: GeneralReg) Allocator.Error!void {
             switch (isa) {
-                .arm32 => @compileError("arm32: emitStoreW16 is not written yet"),
+                .arm32 => try self.codegen.emitStoreMemHalfword(base_reg, offset, src),
                 .aarch64 => {
                     try self.codegen.emit.strhRegMemSoff(src, base_reg, offset);
                 },
@@ -18979,7 +19000,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         fn emitLoadStackW8(self: *Self, dst: GeneralReg, offset: i32) Allocator.Error!void {
             switch (isa) {
-                .arm32 => @compileError("arm32: emitLoadStackW8 is not written yet"),
+                .arm32 => try self.codegen.emitLoadStackByte(dst, offset),
                 .aarch64 => {
                     try self.codegen.emitLoadStackByte(dst, offset);
                 },
@@ -18991,7 +19012,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         fn emitLoadStackW16(self: *Self, dst: GeneralReg, offset: i32) Allocator.Error!void {
             switch (isa) {
-                .arm32 => @compileError("arm32: emitLoadStackW16 is not written yet"),
+                .arm32 => try self.codegen.emitLoadStackHalfword(dst, offset),
                 .aarch64 => {
                     try self.codegen.emitLoadStackHalfword(dst, offset);
                 },
@@ -19005,7 +19026,14 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// right, or arithmetic right.
         fn emitShiftImm(self: *Self, comptime op: ShiftOp, comptime width: widths.RegisterWidth, dst: GeneralReg, src: GeneralReg, amount: u8) Allocator.Error!void {
             switch (isa) {
-                .arm32 => @compileError("arm32: emitShiftImm is not written yet"),
+                .arm32 => if (amount == 0) {
+                    // A32 has no right shift by 0: its encoding means 32.
+                    if (dst != src) try self.codegen.emit.movRegReg(dst, src);
+                } else switch (op) {
+                    .shl => try self.codegen.emit.lslRegRegImm(dst, src, @intCast(amount)),
+                    .shr => try self.codegen.emit.lsrRegRegImm(dst, src, @intCast(amount)),
+                    .sar => try self.codegen.emit.asrRegRegImm(dst, src, @intCast(amount)),
+                },
                 .aarch64 => {
                     const emit_fn = switch (op) {
                         .shl => @TypeOf(self.codegen.emit).lslRegRegImm,
@@ -19029,7 +19057,11 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// Shift `src` by the register `amount` into `dst`.
         fn emitShiftReg(self: *Self, comptime op: ShiftOp, comptime width: widths.RegisterWidth, dst: GeneralReg, src: GeneralReg, amount: GeneralReg) Allocator.Error!void {
             switch (isa) {
-                .arm32 => @compileError("arm32: emitShiftReg is not written yet"),
+                .arm32 => try self.codegen.emitShiftReg(switch (op) {
+                    .shl => .lsl,
+                    .shr => .lsr,
+                    .sar => .asr,
+                }, dst, src, amount),
                 .aarch64 => {
                     const emit_fn = switch (op) {
                         .shl => @TypeOf(self.codegen.emit).lslRegReg,
@@ -19094,7 +19126,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         fn emitAddImm(self: *Self, comptime width: widths.RegisterWidth, dst: GeneralReg, src: GeneralReg, imm: i32) Allocator.Error!void {
             switch (isa) {
-                .arm32 => @compileError("arm32: emitAddImm is not written yet"),
+                .arm32 => try self.codegen.emitAddImm(dst, src, imm),
                 .aarch64 => {
                     try self.codegen.emit.addRegRegImm12(width, dst, src, @intCast(imm));
                 },
@@ -19107,12 +19139,15 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         fn emitAddPtrImmAny(self: *Self, dst: GeneralReg, src: GeneralReg, imm: i32) Allocator.Error!void {
             if (imm == 0) {
-                if (dst != src) try self.codegen.emit.movRegReg(widths.word_width, dst, src);
+                if (dst != src) try self.emitMovRegReg(widths.word_width, dst, src);
                 return;
             }
 
             switch (isa) {
-                .arm32 => @compileError("arm32: emitAddPtrImmAny is not written yet"),
+                .arm32 => {
+                    try self.codegen.emitAddImm(dst, src, imm);
+                    return;
+                },
                 .aarch64 => {
                     if (imm > 0 and imm <= 4095) {
                         try self.codegen.emit.addRegRegImm12(.w64, dst, src, @intCast(imm));
@@ -19133,7 +19168,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         fn emitSubImm(self: *Self, comptime width: widths.RegisterWidth, dst: GeneralReg, src: GeneralReg, imm: i32) Allocator.Error!void {
             switch (isa) {
-                .arm32 => @compileError("arm32: emitSubImm is not written yet"),
+                .arm32 => try self.codegen.emitAddImm(dst, src, -imm),
                 .aarch64 => {
                     try self.codegen.emit.subRegRegImm12(width, dst, src, @intCast(imm));
                 },
@@ -19146,7 +19181,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         fn emitSetCond(self: *Self, comptime width: widths.RegisterWidth, dst: GeneralReg, cond: Condition) Allocator.Error!void {
             switch (isa) {
-                .arm32 => @compileError("arm32: emitSetCond is not written yet"),
+                .arm32 => try self.codegen.emitSetCond(dst, cond),
                 .aarch64 => {
                     try self.codegen.emit.cset(width, dst, cond);
                 },
@@ -19161,7 +19196,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         fn emitLeaStack(self: *Self, dst: GeneralReg, offset: i32) Allocator.Error!void {
             switch (isa) {
-                .arm32 => @compileError("arm32: emitLeaStack is not written yet"),
+                .arm32 => try self.codegen.emitAddImm(dst, frame_ptr, offset),
                 .aarch64 => {
                     if (offset >= 0 and offset <= 4095) {
                         try self.codegen.emit.addRegRegImm12(.w64, dst, frame_ptr, @intCast(offset));
@@ -19178,7 +19213,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         fn emitAddStackPtr(self: *Self, imm: i32) Allocator.Error!void {
             switch (isa) {
-                .arm32 => @compileError("arm32: emitAddStackPtr is not written yet"),
+                .arm32 => try self.codegen.emitAddImm(stack_ptr, stack_ptr, imm),
                 .aarch64 => {
                     try self.codegen.emit.addRegRegImm12(.w64, stack_ptr, stack_ptr, @intCast(imm));
                 },
@@ -19199,12 +19234,13 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         /// Whether every word of the `size` bytes at `offset` from a base
         /// takes one instruction to address. x86-64 encodes any frame offset;
-        /// AArch64 encodes signed 9-bit ones.
+        /// AArch64 encodes signed 9-bit ones, and arm32 encodes 12 bits and a
+        /// sign.
         fn wordsAreNear(offset: i32, size: u32) bool {
             return switch (isa) {
-                .arm32 => @compileError("arm32: wordsAreNear is not written yet"),
                 .x86_64 => true,
                 .aarch64 => offset >= -256 and @as(i64, offset) + size <= 256,
+                .arm32 => offset > -4096 and @as(i64, offset) + size <= 4096,
             };
         }
 
@@ -19392,7 +19428,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         fn emitStoreToPtr(self: *Self, comptime width: widths.RegisterWidth, src: GeneralReg, ptr_reg: GeneralReg, byte_offset: i32) Allocator.Error!void {
             switch (isa) {
-                .arm32 => @compileError("arm32: emitStoreToPtr is not written yet"),
+                .arm32 => try self.codegen.emitStoreMem(ptr_reg, byte_offset, src),
                 .aarch64 => try self.codegen.emit.strRegMemSoff(width, src, ptr_reg, byte_offset),
                 .x86_64 => try self.codegen.emit.movMemReg(width, ptr_reg, byte_offset, src),
             }
@@ -19400,7 +19436,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         fn emitStoreStackW8(self: *Self, offset: i32, src: GeneralReg) Allocator.Error!void {
             switch (isa) {
-                .arm32 => @compileError("arm32: emitStoreStackW8 is not written yet"),
+                .arm32 => try self.codegen.emitStoreStackByte(offset, src),
                 .aarch64 => {
                     try self.codegen.emitStoreStackByte(offset, src);
                 },
@@ -19412,7 +19448,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         fn emitStoreStackW16(self: *Self, offset: i32, src: GeneralReg) Allocator.Error!void {
             switch (isa) {
-                .arm32 => @compileError("arm32: emitStoreStackW16 is not written yet"),
+                .arm32 => try self.codegen.emitStoreStackHalfword(offset, src),
                 .aarch64 => {
                     try self.codegen.emitStoreStackHalfword(offset, src);
                 },
@@ -19432,7 +19468,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 0 => {},
                 1 => {
                     switch (isa) {
-                        .arm32 => @compileError("arm32: emitStoreScalarToPtr is not written yet"),
+                        .arm32 => try self.codegen.emitStoreMemByte(ptr_reg, 0, src_reg),
                         .aarch64 => {
                             try self.codegen.emit.strbRegMem(src_reg, ptr_reg, 0);
                         },
@@ -19443,7 +19479,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 },
                 2 => {
                     switch (isa) {
-                        .arm32 => @compileError("arm32: emitStoreScalarToPtr is not written yet"),
+                        .arm32 => try self.codegen.emitStoreMemHalfword(ptr_reg, 0, src_reg),
                         .aarch64 => {
                             try self.codegen.emit.strhRegMem(src_reg, ptr_reg, 0);
                         },
@@ -19453,7 +19489,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     }
                 },
                 4 => try self.emitStoreToPtr(.w32, src_reg, ptr_reg, 0),
-                8 => try self.emitStoreToPtr(widths.wide64_width, src_reg, ptr_reg, 0),
+                8 => if (widths.word_bits == 64)
+                    try self.emitStoreToPtr(widths.wide64_width, src_reg, ptr_reg, 0)
+                else
+                    wide64InOneRegister("emitStoreScalarToPtr"),
                 else => base.invariant("LIR/codegen invariant violated: scalar result size {d} is not register-sized", .{size}),
             }
         }
@@ -19461,7 +19500,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// Store float register to memory at [ptr_reg] (architecture-specific)
         fn emitStoreFloatToMem(self: *Self, ptr_reg: anytype, src_reg: FloatReg) Allocator.Error!void {
             switch (isa) {
-                .arm32 => @compileError("arm32: emitStoreFloatToMem is not written yet"),
+                .arm32 => try self.codegen.emit.vstrF64(src_reg, ptr_reg, 0),
                 .aarch64 => {
                     try self.codegen.emit.fstrRegMemUoff(.double, src_reg, ptr_reg, 0);
                 },
@@ -21933,7 +21972,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         fn emitSubStackPtr(self: *Self, size: u32) Allocator.Error!void {
             switch (isa) {
-                .arm32 => @compileError("arm32: emitSubStackPtr is not written yet"),
+                .arm32 => try self.codegen.emitAddImm(stack_ptr, stack_ptr, -@as(i32, @intCast(size))),
                 .aarch64 => {
                     if (size == lir.LIR.stack_probe_page_size) {
                         try self.codegen.emit.subRegRegImm12Shifted(.w64, stack_ptr, stack_ptr, 1, true);
@@ -23060,7 +23099,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             switch (loc) {
                 .general_reg => |reg| {
                     if (reg != ret_reg) {
-                        try self.codegen.emit.movRegReg(widths.word_width, ret_reg, reg);
+                        try self.emitMovRegReg(widths.word_width, ret_reg, reg);
                     }
                 },
                 .resident => |key| switch (self.residentValue(key)) {
@@ -24932,7 +24971,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         fn emitTrap(self: *Self) Allocator.Error!void {
             switch (isa) {
-                .arm32 => @compileError("arm32: emitTrap is not written yet"),
+                .arm32 => try self.codegen.emit.udf(0),
                 .aarch64 => {
                     try self.codegen.emit.brk();
                 },
@@ -25740,7 +25779,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         fn emitJumpPlaceholder(self: *Self) Allocator.Error!usize {
             try self.beforeInternalControlFlow();
             switch (isa) {
-                .arm32 => @compileError("arm32: emitJumpPlaceholder is not written yet"),
+                .arm32 => return try self.codegen.emitJump(),
                 .aarch64 => {
                     return try self.emitJump();
                 },
@@ -27405,6 +27444,206 @@ test "the arm32 code generator can be built, with 4-byte-word layouts" {
     _ = &CG.assertImageFinished;
     _ = &CG.assertImageOpen;
     _ = &CG.calcArgRegCount;
+    _ = &CG.scalarRetReg;
+    _ = &CG.copyChunked;
+    _ = &CG.copyLoop;
+    _ = &CG.emitReserveStack;
+    _ = &CG.copyFromCallerStack;
+}
+
+test "arm32 load, store, compare, shift and address helpers emit A32 code" {
+    const allocator = std.testing.allocator;
+    const CG = LirCodeGen(.arm32_aapcs_vfp);
+    const ModImm = @import("arm32/Emit.zig").ModImm;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layout_store = try layout.Store.init(allocator, .u32);
+    defer layout_store.deinit();
+
+    // Emits `run` with the driver and `build` with the encoder alone.
+    const Case = struct {
+        fn expect(
+            lir_store: *const LirStore,
+            layouts: *const layout.Store,
+            run: fn (*CG) Allocator.Error!void,
+            build: fn (*CG.EmitType) Allocator.Error!void,
+        ) (Allocator.Error || error{TestExpectedEqual})!void {
+            var cg = try CG.init(allocator, lir_store, layouts, .{}, .default);
+            defer cg.deinit();
+            try run(&cg);
+            var want = CG.EmitType.init(allocator);
+            defer want.deinit();
+            try build(&want);
+            try std.testing.expectEqualSlices(u8, want.buf.items, cg.codegen.getCode());
+        }
+    };
+
+    // Loads and stores, in range and through lr.
+    try Case.expect(&store, &layout_store, struct {
+        fn run(cg: *CG) Allocator.Error!void {
+            try cg.emitLoad(.w32, .r0, .r1, 4095);
+            try cg.emitStore(.w32, .r1, 4096, .r0);
+            try cg.emitLoadW8(.r0, .r1, 1);
+            try cg.emitLoadW16(.r0, .r1, 256);
+            try cg.emitStoreW8(.r1, 1, .r0);
+            try cg.emitStoreW16(.r1, 2, .r0);
+            try cg.emitLoadStackW8(.r0, -1);
+            try cg.emitLoadStackW16(.r0, -2);
+            try cg.emitStoreStackW8(-1, .r0);
+            try cg.emitStoreStackW16(-2, .r0);
+            try cg.emitStoreToPtr(.w32, .r0, .r1, 8);
+            try cg.emitStoreFloatToMem(@as(arm32.GeneralReg, .r1), .d2);
+        }
+    }.run, struct {
+        fn build(want: *CG.EmitType) Allocator.Error!void {
+            try want.ldrRegMem(.r0, .r1, 4095);
+            try want.addRegRegModImm(.lr, .r1, ModImm.of(4096));
+            try want.strRegMem(.r0, .lr, 0);
+            try want.ldrbRegMem(.r0, .r1, 1);
+            try want.addRegRegModImm(.lr, .r1, ModImm.of(256));
+            try want.ldrhRegMem(.r0, .lr, 0);
+            try want.strbRegMem(.r0, .r1, 1);
+            try want.strhRegMem(.r0, .r1, 2);
+            try want.ldrbRegMem(.r0, .fp, -1);
+            try want.ldrhRegMem(.r0, .fp, -2);
+            try want.strbRegMem(.r0, .fp, -1);
+            try want.strhRegMem(.r0, .fp, -2);
+            try want.strRegMem(.r0, .r1, 8);
+            try want.vstrF64(.d2, .r1, 0);
+        }
+    }.build);
+
+    // Accesses sized by their value.
+    try Case.expect(&store, &layout_store, struct {
+        fn run(cg: *CG) Allocator.Error!void {
+            inline for (.{ .byte, .word, .dword }) |size| {
+                try cg.emitSizedLoadStack(.r0, -8, size);
+                try cg.emitSizedLoadMem(.r0, .r1, 4, size);
+                try cg.emitSizedStoreMem(.r1, 4, .r0, size);
+            }
+            inline for (.{ 0, 1, 2, 4 }) |size| try cg.emitStoreScalarToPtr(.r1, .r0, size);
+        }
+    }.run, struct {
+        fn build(want: *CG.EmitType) Allocator.Error!void {
+            try want.ldrbRegMem(.r0, .fp, -8);
+            try want.ldrbRegMem(.r0, .r1, 4);
+            try want.strbRegMem(.r0, .r1, 4);
+            try want.ldrhRegMem(.r0, .fp, -8);
+            try want.ldrhRegMem(.r0, .r1, 4);
+            try want.strhRegMem(.r0, .r1, 4);
+            try want.ldrRegMem(.r0, .fp, -8);
+            try want.ldrRegMem(.r0, .r1, 4);
+            try want.strRegMem(.r0, .r1, 4);
+            try want.strbRegMem(.r0, .r1, 0);
+            try want.strhRegMem(.r0, .r1, 0);
+            try want.strRegMem(.r0, .r1, 0);
+        }
+    }.build);
+
+    // Narrow signed values are sign-extended; an I32 already fills the register.
+    try Case.expect(&store, &layout_store, struct {
+        fn run(cg: *CG) Allocator.Error!void {
+            try cg.emitValueLoadStack(.r0, -8, .byte, .i8);
+            try cg.emitValueLoadStack(.r0, -8, .word, .i16);
+            try cg.emitValueLoadStack(.r0, -8, .dword, .i32);
+            try cg.emitValueLoadStack(.r0, -8, .byte, .u8);
+        }
+    }.run, struct {
+        fn build(want: *CG.EmitType) Allocator.Error!void {
+            try want.ldrbRegMem(.r0, .fp, -8);
+            try want.lslRegRegImm(.r0, .r0, 24);
+            try want.asrRegRegImm(.r0, .r0, 24);
+            try want.ldrhRegMem(.r0, .fp, -8);
+            try want.lslRegRegImm(.r0, .r0, 16);
+            try want.asrRegRegImm(.r0, .r0, 16);
+            try want.ldrRegMem(.r0, .fp, -8);
+            try want.ldrbRegMem(.r0, .fp, -8);
+        }
+    }.build);
+
+    // Moves, immediates, compares, conditional jumps and flags.
+    try Case.expect(&store, &layout_store, struct {
+        fn run(cg: *CG) Allocator.Error!void {
+            try cg.emitMovRegReg(.w32, .r0, .r1);
+            try cg.emitLoadImm(.w32, .r0, 0x12345678);
+            try cg.emitCmpReg(.w32, .r0, .r1);
+            try cg.emitCmpImm(.w32, .r0, -1);
+            _ = try cg.emitJumpIfNotEqual();
+            _ = try cg.emitJumpIfEqual();
+            try cg.emitSetCond(.w32, .r0, .lo);
+        }
+    }.run, struct {
+        fn build(want: *CG.EmitType) Allocator.Error!void {
+            try want.movRegReg(.r0, .r1);
+            try want.movw(.r0, 0x5678);
+            try want.movt(.r0, 0x1234);
+            try want.cmpRegReg(.r0, .r1);
+            try want.cmnRegModImm(.r0, ModImm.of(1));
+            try want.bcond(.ne, 0);
+            try want.bcond(.eq, 0);
+            try want.movRegModImm(.r0, ModImm.of(0));
+            try want.movRegModImmCond(.lo, .r0, ModImm.of(1));
+        }
+    }.build);
+
+    // Shifts, constant adds, and frame and stack addresses.
+    try Case.expect(&store, &layout_store, struct {
+        fn run(cg: *CG) Allocator.Error!void {
+            inline for (.{ .shl, .shr, .sar }) |op| {
+                try cg.emitShiftImm(op, .w32, .r0, .r1, 0);
+                try cg.emitShiftImm(op, .w32, .r0, .r0, 0);
+            }
+            try cg.emitShiftImm(.shl, .w32, .r0, .r1, 31);
+            try cg.emitShiftImm(.shr, .w32, .r0, .r1, 31);
+            try cg.emitShiftImm(.sar, .w32, .r0, .r1, 1);
+            inline for (.{ .shl, .shr, .sar }) |op| try cg.emitShiftReg(op, .w32, .r0, .r1, .r2);
+            try cg.emitAddImm(.w32, .r0, .r1, 4);
+            try cg.emitSubImm(.w32, .r0, .r1, 1);
+            try cg.emitAddPtrImmAny(.r0, .r0, 0);
+            try cg.emitAddPtrImmAny(.r0, .r1, 0);
+            try cg.emitAddPtrImmAny(.r0, .r0, 0x1234);
+            try cg.emitLeaStack(.r0, -8);
+            try cg.emitAddStackPtr(16);
+            try cg.emitSubStackPtr(4096);
+        }
+    }.run, struct {
+        fn build(want: *CG.EmitType) Allocator.Error!void {
+            for (0..3) |_| try want.movRegReg(.r0, .r1);
+            try want.lslRegRegImm(.r0, .r1, 31);
+            try want.lsrRegRegImm(.r0, .r1, 31);
+            try want.asrRegRegImm(.r0, .r1, 1);
+            try want.andRegRegModImm(.lr, .r2, ModImm.of(31));
+            try want.lslRegRegReg(.r0, .r1, .lr);
+            try want.andRegRegModImm(.lr, .r2, ModImm.of(31));
+            try want.lsrRegRegReg(.r0, .r1, .lr);
+            try want.andRegRegModImm(.lr, .r2, ModImm.of(31));
+            try want.asrRegRegReg(.r0, .r1, .lr);
+            try want.addRegRegModImm(.r0, .r1, ModImm.of(4));
+            try want.subRegRegModImm(.r0, .r1, ModImm.of(1));
+            try want.movRegReg(.r0, .r1);
+            try want.movw(.lr, 0x1234);
+            try want.addRegRegReg(.r0, .r0, .lr);
+            try want.subRegRegModImm(.r0, .fp, ModImm.of(8));
+            try want.addRegRegModImm(.sp, .sp, ModImm.of(16));
+            try want.subRegRegModImm(.sp, .sp, ModImm.of(4096));
+        }
+    }.build);
+
+    // A C bool result, a jump to patch later, and a trap.
+    try Case.expect(&store, &layout_store, struct {
+        fn run(cg: *CG) Allocator.Error!void {
+            cg.codegen.markRegisterInUse(.r0);
+            _ = try cg.boolRetReg();
+            _ = try cg.emitJumpPlaceholder();
+            try cg.emitTrap();
+        }
+    }.run, struct {
+        fn build(want: *CG.EmitType) Allocator.Error!void {
+            try want.movRegReg(.r1, .r0);
+            try want.b(0);
+            try want.udf(0);
+        }
+    }.build);
 }
 
 test "statement environments restore nested bindings and overwrites without allocation" {

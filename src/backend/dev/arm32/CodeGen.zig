@@ -13,7 +13,8 @@
 //!
 //! Every memory access honours its form's offset range (`fitsImmediate`); out
 //! of range, the address is formed in LR first (`Call.ADDRESS_SCRATCH_REG`),
-//! so r12 can be the base or the data register of any access.
+//! so r12 can be the base or the data register of any access. LR also holds a
+//! constant or a shift count that does not fit an instruction.
 
 const std = @import("std");
 const invariant = @import("base").invariant;
@@ -33,6 +34,7 @@ const FloatReg = Registers.FloatReg;
 const RegisterWidth = Registers.RegisterWidth;
 const Condition = EmitMod.Condition;
 const ModImm = EmitMod.ModImm;
+const ShiftKind = EmitMod.ShiftKind;
 const MemForm = EmitMod.MemForm;
 const fitsImmediate = EmitMod.fitsImmediate;
 
@@ -269,6 +271,35 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             try self.emit.mvnRegReg(dst, src);
         }
 
+        /// Emit dst = src + imm, for any `imm`. `dst` may be `src`, and either
+        /// may be SP.
+        pub fn emitAddImm(self: *Self, dst: GeneralReg, src: GeneralReg, imm: i32) Allocator.Error!void {
+            if (ModImm.encode(@abs(imm))) |mod| {
+                if (imm >= 0) {
+                    try self.emit.addRegRegModImm(dst, src, mod);
+                } else {
+                    try self.emit.subRegRegModImm(dst, src, mod);
+                }
+                return;
+            }
+            std.debug.assert(src != address_scratch);
+            try self.emit.movRegImm32(address_scratch, @bitCast(imm));
+            try self.emit.addRegRegReg(dst, src, address_scratch);
+        }
+
+        /// Emit dst = src shifted by `amount` modulo 32. A32 shifts by the
+        /// bottom byte of a register, so the count is masked first.
+        pub fn emitShiftReg(self: *Self, comptime kind: ShiftKind, dst: GeneralReg, src: GeneralReg, amount: GeneralReg) Allocator.Error!void {
+            std.debug.assert(src != address_scratch);
+            try self.emit.andRegRegModImm(address_scratch, amount, ModImm.of(31));
+            switch (kind) {
+                .lsl => try self.emit.lslRegRegReg(dst, src, address_scratch),
+                .lsr => try self.emit.lsrRegRegReg(dst, src, address_scratch),
+                .asr => try self.emit.asrRegRegReg(dst, src, address_scratch),
+                .ror => try self.emit.rorRegRegReg(dst, src, address_scratch),
+            }
+        }
+
         // Comparison operations
 
         /// Emit comparison and set condition: dst = (a op b) ? 1 : 0
@@ -277,8 +308,25 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             try self.emitSetCond(dst, cond);
         }
 
+        /// Compare `reg` with a constant that fits a word, as a signed or an
+        /// unsigned 32-bit value.
+        pub fn emitCmpImm(self: *Self, reg: GeneralReg, value: i64) Allocator.Error!void {
+            const bits = wordBits(value);
+            if (ModImm.encode(bits)) |imm| {
+                try self.emit.cmpRegModImm(reg, imm);
+            } else if (ModImm.encode(0 -% bits)) |imm| {
+                // CMN sets the flags CMP would with the negated constant,
+                // except for 0 and the minimum i32, which CMP encodes.
+                try self.emit.cmnRegModImm(reg, imm);
+            } else {
+                std.debug.assert(reg != address_scratch);
+                try self.emit.movRegImm32(address_scratch, bits);
+                try self.emit.cmpRegReg(reg, address_scratch);
+            }
+        }
+
         /// dst = cond ? 1 : 0, from the current flags
-        fn emitSetCond(self: *Self, dst: GeneralReg, cond: Condition) Allocator.Error!void {
+        pub fn emitSetCond(self: *Self, dst: GeneralReg, cond: Condition) Allocator.Error!void {
             try self.emit.movRegModImm(dst, ModImm.of(0));
             try self.emit.movRegModImmCond(cond, dst, ModImm.of(1));
         }
@@ -470,30 +518,13 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
 
         // Memory access
 
-        /// dst = base + offset, for any offset. When the offset is not a
-        /// modified immediate, `dst` holds it first, so `dst` must differ from
-        /// `base` then.
-        fn emitAddrOf(self: *Self, dst: GeneralReg, base: GeneralReg, offset: i32) Allocator.Error!void {
-            if (ModImm.encode(@abs(offset))) |imm| {
-                if (offset >= 0) {
-                    try self.emit.addRegRegModImm(dst, base, imm);
-                } else {
-                    try self.emit.subRegRegModImm(dst, base, imm);
-                }
-                return;
-            }
-            std.debug.assert(dst != base);
-            try self.emit.movRegImm32(dst, @bitCast(offset));
-            try self.emit.addRegRegReg(dst, base, dst);
-        }
-
         /// The base and offset an access of `form` at `base + offset` uses:
         /// the same pair when the offset is in range, otherwise LR holding the
         /// address and offset 0.
         fn reachable(self: *Self, form: MemForm, base: GeneralReg, offset: i32) Allocator.Error!struct { base: GeneralReg, offset: i32 } {
             if (fitsImmediate(form, offset)) return .{ .base = base, .offset = offset };
             std.debug.assert(base != address_scratch);
-            try self.emitAddrOf(address_scratch, base, offset);
+            try self.emitAddImm(address_scratch, base, offset);
             return .{ .base = address_scratch, .offset = 0 };
         }
 
@@ -826,6 +857,71 @@ test "emitCmp sets 0, then 1 under the condition" {
             try e.cmpRegReg(.r1, .r2);
             try e.movRegModImm(.r0, ModImm.of(0));
             try e.movRegModImmCond(.lt, .r0, ModImm.of(1));
+        }
+    }.build);
+}
+
+test "emitAddImm adds any constant, in place and to sp, through lr when needed" {
+    var cg = TestCodeGen.init(std.testing.allocator);
+    defer cg.deinit();
+    try cg.emitAddImm(.r0, .r1, 0xFF0);
+    try cg.emitAddImm(.r0, .r1, -4096);
+    try cg.emitAddImm(.r0, .r0, 0x1234);
+    try cg.emitAddImm(.r0, .fp, -0x1234);
+    try cg.emitAddImm(.sp, .sp, -1032);
+    try expectCode(&cg, struct {
+        fn build(want: *TestEmit) Allocator.Error!void {
+            try want.addRegRegModImm(.r0, .r1, ModImm.of(0xFF0));
+            try want.subRegRegModImm(.r0, .r1, ModImm.of(4096));
+            try want.movw(.lr, 0x1234);
+            try want.addRegRegReg(.r0, .r0, .lr);
+            try want.movw(.lr, 0xEDCC);
+            try want.movt(.lr, 0xFFFF);
+            try want.addRegRegReg(.r0, .fp, .lr);
+            try want.movw(.lr, 0xFBF8);
+            try want.movt(.lr, 0xFFFF);
+            try want.addRegRegReg(.sp, .sp, .lr);
+        }
+    }.build);
+}
+
+test "emitCmpImm uses cmp, then cmn, then a constant in lr" {
+    var cg = TestCodeGen.init(std.testing.allocator);
+    defer cg.deinit();
+    try cg.emitCmpImm(.r1, 0);
+    try cg.emitCmpImm(.r1, std.math.minInt(i32));
+    try cg.emitCmpImm(.r1, -1);
+    try cg.emitCmpImm(.r1, std.math.maxInt(u32));
+    try cg.emitCmpImm(.r1, 0x1234);
+    try expectCode(&cg, struct {
+        fn build(want: *TestEmit) Allocator.Error!void {
+            try want.cmpRegModImm(.r1, ModImm.of(0));
+            try want.cmpRegModImm(.r1, ModImm.of(0x8000_0000));
+            try want.cmnRegModImm(.r1, ModImm.of(1));
+            try want.cmnRegModImm(.r1, ModImm.of(1));
+            try want.movw(.lr, 0x1234);
+            try want.cmpRegReg(.r1, .lr);
+        }
+    }.build);
+}
+
+test "a shift by a register masks its count to 0-31 first" {
+    var cg = TestCodeGen.init(std.testing.allocator);
+    defer cg.deinit();
+    try cg.emitShiftReg(.lsl, .r0, .r1, .r2);
+    try cg.emitShiftReg(.lsr, .r2, .r1, .r2);
+    try cg.emitShiftReg(.asr, .r1, .r1, .r1);
+    try cg.emitShiftReg(.ror, .r0, .r1, .r2);
+    try expectCode(&cg, struct {
+        fn build(want: *TestEmit) Allocator.Error!void {
+            try want.andRegRegModImm(.lr, .r2, ModImm.of(31));
+            try want.lslRegRegReg(.r0, .r1, .lr);
+            try want.andRegRegModImm(.lr, .r2, ModImm.of(31));
+            try want.lsrRegRegReg(.r2, .r1, .lr);
+            try want.andRegRegModImm(.lr, .r1, ModImm.of(31));
+            try want.asrRegRegReg(.r1, .r1, .lr);
+            try want.andRegRegModImm(.lr, .r2, ModImm.of(31));
+            try want.rorRegRegReg(.r0, .r1, .lr);
         }
     }.build);
 }
