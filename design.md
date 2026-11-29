@@ -34900,7 +34900,9 @@ While `isaOfOrNull` gives no target an instruction set, which is how a new
 instruction set arrives before the driver can compile for it, that instruction
 set's answer in a `switch (isa)` the driver does not yet support for it may be
 `@compileError("<isa>: <function> is not written yet")`: every build that would
-reach it fails, and no build reaches it. `arm32` is in this state.
+reach it fails, and no build reaches it. Unit tests may still build the driver
+for that instruction set's `Abi` and use the functions that are written.
+`arm32` is in this state.
 
 The code generator family (`LirCodeGen`, the per-instruction-set `CodeGen` and
 `Emit`, `CallBuilder`, `DeferredFrameBuilder`) is parameterized by
@@ -34916,8 +34918,7 @@ instantiated once per `RocTarget` again, and each instantiation is compiled
 into every binary that contains the backend.
 
 The shared driver is written for every word size, which is part of the `Abi`
-(`Abi.ptrBitWidth`; the driver asserts an 8-byte word until a 32-bit
-instruction set has a code generator), and names each register width by the
+(`Abi.ptrBitWidth`, 32 or 64 bits), and names each register width by the
 kind of value, from `backend/dev/widths.zig`: `word_width` for a target word
 (pointers, lengths, sizes, addresses), `wide64_width` for a value that is 64
 bits on every target (U64, I64, F64 bits, an i128 or Dec half), and
@@ -35093,6 +35094,9 @@ statement has no residents of its own and never touches the statement's.
 Narrower integers and booleans are never resident, because their consumers rely
 on the extension that a sized home load performs. The live ranges and positions
 come from the same stack plan solve; residency adds no analysis of its own.
+arm32 has no resident scalar locals, not even immediate ones: a 64-bit value
+would take two registers and a 128-bit value four, and arm32 has only seven
+callee-saved general registers. They stay in their stack slots.
 
 The number of simultaneously live instruction-selection temporaries must be
 bounded by the emitted operation, never by source or layout nesting depth.
