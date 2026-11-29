@@ -31,6 +31,7 @@ const RegisterPool = @import("../RegisterPool.zig");
 
 const GeneralReg = Registers.GeneralReg;
 const FloatReg = Registers.FloatReg;
+const SReg = Registers.SReg;
 const RegisterWidth = Registers.RegisterWidth;
 const Condition = EmitMod.Condition;
 const ModImm = EmitMod.ModImm;
@@ -592,6 +593,22 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             try self.emit.vstrF32(src.sLow(), at.base, at.offset);
         }
 
+        /// dst = the f32 with these bits
+        pub fn emitLoadImmF32(self: *Self, dst: FloatReg, bits: u32) Allocator.Error!void {
+            try self.emit.movRegImm32(address_scratch, bits);
+            try self.emit.vmovSFromCore(dst.sLow(), address_scratch);
+        }
+
+        /// dst = the f64 with these bits, set one S half at a time
+        pub fn emitLoadImmF64(self: *Self, dst: FloatReg, bits: u64) Allocator.Error!void {
+            const low = dst.sLow();
+            const high: SReg = @fromBackingInt(low.enc() + 1);
+            try self.emit.movRegImm32(address_scratch, @truncate(bits));
+            try self.emit.vmovSFromCore(low, address_scratch);
+            try self.emit.movRegImm32(address_scratch, @truncate(bits >> 32));
+            try self.emit.vmovSFromCore(high, address_scratch);
+        }
+
         /// Load a 128-bit vector from `base + offset`
         pub fn emitLoadV128(self: *Self, dst: FloatReg, base: GeneralReg, offset: i32) Allocator.Error!void {
             const at = try self.reachable(.neon, base, offset);
@@ -1034,6 +1051,23 @@ test "vector accesses form any non-zero offset in lr, and a move to itself is no
             try e.subRegRegModImm(.lr, .fp, ModImm.of(48));
             try e.vld1Q(.q0, .lr);
             try e.vmovQ(.q1, .q8);
+        }
+    }.build);
+}
+
+test "float constants are set through lr, an f64 one S half at a time" {
+    var cg = TestCodeGen.init(std.testing.allocator);
+    defer cg.deinit();
+    try cg.emitLoadImmF32(.d2, 0x3F80_0000);
+    try cg.emitLoadImmF64(.d6, 0x1234_5678_0000_0001);
+    try expectCode(&cg, struct {
+        fn build(want: *TestEmit) Allocator.Error!void {
+            try want.movRegImm32(.lr, 0x3F80_0000);
+            try want.vmovSFromCore(.s4, .lr);
+            try want.movRegImm32(.lr, 1);
+            try want.vmovSFromCore(.s12, .lr);
+            try want.movRegImm32(.lr, 0x1234_5678);
+            try want.vmovSFromCore(.s13, .lr);
         }
     }.build);
 }
