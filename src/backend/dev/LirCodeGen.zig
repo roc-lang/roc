@@ -527,9 +527,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// procs that receive them.
         const caller_stack_arg_base_reg: GeneralReg = CC.CALLER_STACK_ARG_BASE_REG;
 
-        /// Registers a frame-replacing call hands to the frame teardown: the
-        /// callee's address, and on AArch64 the signed distance from this
-        /// procedure's entry stack pointer to the callee's.
+        /// Register a frame-replacing call hands to the frame teardown: the
+        /// callee's address. AArch64 branches to the callee directly instead.
         const tail_call_target_reg: GeneralReg = CC.TAIL_CALL_TARGET_REG;
 
         /// Return value registers (first, second, third)
