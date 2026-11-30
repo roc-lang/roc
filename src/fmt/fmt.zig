@@ -3897,7 +3897,16 @@ const Formatter = struct {
                     true,
                 );
                 if (multiline) {
-                    try fmt.breakBefore(fmt.ast.store.getCollection(p.packages).region.start);
+                    // A header written without a dependency record has an empty
+                    // packages region at the token after the exposes. The
+                    // comments before that token follow the header, so only a
+                    // source record's opening brace has comments to emit here.
+                    const packages_region = fmt.ast.store.getCollection(p.packages).region;
+                    if (packages_region.start == packages_region.end) {
+                        try fmt.newlineIndent();
+                    } else {
+                        try fmt.breakBefore(packages_region.start);
+                    }
                 } else {
                     try fmt.push(' ');
                 }
@@ -5683,6 +5692,12 @@ test "package platform dependency formatting is stable" {
         "package [Wrapper] { pf: platform \"../platform/main.roc\", roc: \"nightly-2026-08-05-24f0b47\", util: \"../util/main.roc\" }\n",
         result,
     );
+}
+
+test "multiline package header without dependencies keeps trailing comment once" {
+    const result = try moduleFmtsStable(std.testing.allocator, "package [A # inside\n] # after\n", false);
+    defer std.testing.allocator.free(result);
+    try std.testing.expectEqualStrings("package\n\t[\n\t\tA, # inside\n\t]\n\t{} # after\n", result);
 }
 
 test "package platform dependency sorts names with their comments" {
