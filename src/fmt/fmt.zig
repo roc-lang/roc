@@ -3043,8 +3043,17 @@ const Formatter = struct {
                     },
                     1 => {
                         // The then branch continues the condition's line, so a block
-                        // opened there indents relative to that line.
-                        try fmt.indentedBeforeOrSpace(then_region.start);
+                        // opened there indents relative to that line. A condition
+                        // ending on a multiline string line owns the rest of that
+                        // line, even when it was written in parentheses that
+                        // unwrapping dropped, so the then branch starts the next.
+                        if (fmt.has_multiline_string) {
+                            _ = try fmt.flushCommentsBefore(then_region.start);
+                            fmt.curr_indent += 1;
+                            try fmt.newlineIndent();
+                        } else {
+                            try fmt.indentedBeforeOrSpace(then_region.start);
+                        }
                         f.phase = 2;
                         return call(exprFrame(i.then, .{}));
                     },
@@ -10220,6 +10229,22 @@ test "pipe target keeps a grouping that the postfix after it would join differen
         defer std.testing.allocator.free(result);
         try std.testing.expectEqualStrings(case.expected, result);
     }
+}
+
+test "unwrapped if condition ending on a multiline string line puts the then block on the next line" {
+    const expected = "x = if \\\\a\n\t{\n\t\t1\n\t} else 2\n";
+    const inputs = [_][]const u8{
+        "x = if (\\\\a\n) {\n\t1\n} else 2\n",
+        "x = if \\\\a\n{\n\t1\n} else 2\n",
+    };
+    for (inputs) |input| {
+        const result = try moduleFmtsStable(std.testing.allocator, input, false);
+        defer std.testing.allocator.free(result);
+        try std.testing.expectEqualStrings(expected, result);
+    }
+    const lambda = try moduleFmtsStable(std.testing.allocator, "x = if (|| \\\\a\n) {\n\t1\n} else 2\n", false);
+    defer std.testing.allocator.free(lambda);
+    try std.testing.expectEqualStrings("x = if || \\\\a\n\t{\n\t\t1\n\t} else 2\n", lambda);
 }
 
 test "comments between a multiline string and a binary operator are kept" {
