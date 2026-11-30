@@ -1540,6 +1540,11 @@ fn globalDefIntroducesValueBinding(
 }
 
 /// Register a method on its owner declaration.
+///
+/// Only a nominal declaration owns methods. An alias or where-alias with an
+/// associated block was already reported by the parser; its items remain
+/// ordinary associated values reachable through the alias's name, but the
+/// alias owns no methods (design.md: an alias cannot have an associated block).
 fn registerAssociatedMethodIdent(
     self: *Self,
     owner_stmt_idx: Statement.Idx,
@@ -1547,6 +1552,7 @@ fn registerAssociatedMethodIdent(
     qualified_ident: Ident.Idx,
     binding: ModuleEnv.MethodBinding,
 ) std.mem.Allocator.Error!void {
+    if (self.env.store.getStatement(owner_stmt_idx) != .s_nominal_decl) return;
     // The associated-value duplicate check rejects a second declaration of one
     // method, so each owner-and-name pair is registered once.
     try self.env.appendMethodForMethodOwner(ModuleEnv.MethodOwner.initSelf(owner_stmt_idx), method_ident, qualified_ident, binding);
