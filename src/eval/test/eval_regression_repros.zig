@@ -1783,4 +1783,33 @@ pub const tests = [_]TestCase{
         ,
         .expected = .{ .inspect_str = "120345" },
     },
+    .{
+        // Found by `fuzz-canonicalize`. The request's result is uninhabited
+        // (`Try([], [B([])])`), and the body's own row is narrower than the
+        // composed `?` result, so the body must not be equated with it.
+        .name = "composed try result requested at an uninhabited row lowers its diverging body",
+        .source_kind = .module,
+        .source =
+        \\t = |r| {
+        \\    _ = r ? B
+        \\    crash "x"
+        \\}
+        \\
+        \\main = t(Ok({}))
+        ,
+        .expected = .{ .crash = {} },
+    },
+    .{
+        .name = "composed mapped try result requested at an uninhabited row lowers its diverging body",
+        .source_kind = .module,
+        .source =
+        \\t = |r| {
+        \\    _ = r ? |e| B(e)
+        \\    crash "x"
+        \\}
+        \\
+        \\main = t(Ok({}))
+        ,
+        .expected = .{ .crash = {} },
+    },
 };

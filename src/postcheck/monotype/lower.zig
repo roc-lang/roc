@@ -32160,12 +32160,18 @@ const BodyContext = struct {
         }
 
         lowering.declared_ret_node = try ret_cell.toGraphNode(self.graph);
-        // A runtime error body produces no value, and its checked type can
-        // contain the error it was retired for, so it takes the declared
-        // result's cell like any other consumer's representation.
+        // A request at an uninhabited result is completed by the lambda's own
+        // checked result. That is the function's result, not the body's: a
+        // composed `?` result includes the body's row rather than equals it
+        // (design.md "Try Return-Row Composition"), and every return of the
+        // lambda, the body's included, targets it. A runtime error body
+        // produces no value, and its checked type can contain the error it
+        // was retired for, so it takes the declared result's cell like any
+        // other consumer's representation.
+        const fn_ret_ty = self.checkedFunctionType(checkedExpr(self.view, lambda_id).ty).ret;
         lowering.body_ret_cell = if (checkedExpr(self.view, ExprSite.read(checked_body)).data != .runtime_error and
             try self.nodeIsProvenUninhabited(lowering.declared_ret_node))
-            DraftTypeCell.fromGraphNode(try self.lowerTypeNode(checkedExpr(self.view, ExprSite.read(checked_body)).ty))
+            DraftTypeCell.fromGraphNode(try self.lowerTypeNode(fn_ret_ty))
         else
             ret_cell;
         const body_ret_cell = lowering.body_ret_cell;
@@ -32192,7 +32198,6 @@ const BodyContext = struct {
             return lowering;
         }
         const body_ty = checkedExpr(self.view, ExprSite.read(checked_body)).ty;
-        const fn_ret_ty = self.checkedFunctionType(checkedExpr(self.view, lambda_id).ty).ret;
         if (resolvedPayload(self.view, body_ty).root == resolvedPayload(self.view, fn_ret_ty).root or
             try self.coercedValueTakesRow(ExprSite.read(checked_body), lowering.declared_ret_node))
         {
