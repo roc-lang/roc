@@ -1812,4 +1812,47 @@ pub const tests = [_]TestCase{
         ,
         .expected = .{ .crash = {} },
     },
+    .{
+        // Found by `fuzz-canonicalize`. `items` reads `elem` at
+        // `[Elemm, Element(p, a)]`: `a` is `items`'s own variable, which each
+        // instance fixes, and `p`, the `_` payload, is decided. Each instance
+        // of `items` reads `elem`'s instance at `p`'s one instantiation.
+        .name = "polymorphic constant read at a decided payload variable restores its instance",
+        .source_kind = .module,
+        .source =
+        \\elem : [Elemm, Element(_b, _a)]
+        \\elem = Elemm
+        \\
+        \\items = match elem {
+        \\    Element(_, x) => [x]
+        \\    Elemm => []
+        \\}
+        \\
+        \\count : List(U64)
+        \\count = items
+        \\
+        \\main = count.len()
+        ,
+        .expected = .{ .inspect_str = "0" },
+    },
+    .{
+        // The scrutinee's row is open past the patterns' tags, and that
+        // tail is decided.
+        .name = "polymorphic constant read at a decided row tail restores its instance",
+        .source_kind = .module,
+        .source =
+        \\elem = Elemm
+        \\
+        \\items = match elem {
+        \\    Element(x) => [x]
+        \\    _ => []
+        \\}
+        \\
+        \\count : List(U64)
+        \\count = items
+        \\
+        \\main = count.len()
+        ,
+        .expected = .{ .inspect_str = "0" },
+    },
 };

@@ -4121,10 +4121,12 @@ pub const InstGraph = struct {
 
     /// Whether every unresolved part of a type is a cell that relation freeze
     /// closes to a default the cell itself declares: an undetermined
-    /// field-kind cell, or a variable carrying a row default and no numeric
-    /// default. Checking outputs an implicitly open row that nothing
-    /// widened as such a variable, so a type no specialization input reaches
-    /// can still hold one.
+    /// field-kind cell, a variable carrying a row default and no numeric
+    /// default, or a checked variable carrying neither, which is decided
+    /// (design.md "Decided Variables") and closes to the empty tag union.
+    /// Checking outputs an implicitly open row that nothing widened as such
+    /// a variable, and a payload no pattern or use constrains as the last,
+    /// so a type no specialization input reaches can still hold either.
     pub fn typeIsSpecializationChoiceDefaultable(self: *InstGraph, root: NodeId) Allocator.Error!bool {
         return try self.typeIsResolvedInner(root, .field_kinds_and_row_defaults);
     }
@@ -4134,9 +4136,19 @@ pub const InstGraph = struct {
         none,
         /// An undetermined field kind reads as `required`.
         field_kinds,
-        /// A variable carrying a row default reads as that default, too.
+        /// A variable carrying a row default reads as that default, and a
+        /// decided checked variable as the empty tag union, too.
         field_kinds_and_row_defaults,
     };
+
+    /// Whether relation freeze closes an unresolved variable outside a row
+    /// extension to a default it declares: its row default, or, for a
+    /// checked variable with neither a row nor a numeric default, the empty
+    /// tag union (`materializeUnresolved`).
+    fn variableClosesToDeclaredDefault(variable: InstVariable) bool {
+        if (variable.numeric_default_phase != null) return false;
+        return variable.row_default != null or variable.origin == .checked_variable;
+    }
 
     /// Whether relation freeze closes an unresolved variable to a row
     /// default it carries.
@@ -4172,7 +4184,7 @@ pub const InstGraph = struct {
                 .redirect => unreachable, // find returns a class root, which is never a redirect
                 // A finished Monotype is resolved throughout.
                 .leaf => {},
-                .unresolved => |variable| if (!allow_row_defaults or !variableClosesToRowDefault(variable)) return false,
+                .unresolved => |variable| if (!allow_row_defaults or !variableClosesToDeclaredDefault(variable)) return false,
                 .primitive, .empty_tag_union, .empty_record, .erased, .zst, .hole => {},
                 .list, .box => |child| try pending.append(pending_allocator, child),
                 .tuple => |items| try pending.appendSlice(pending_allocator, items),

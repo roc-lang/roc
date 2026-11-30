@@ -7261,7 +7261,14 @@ lowered at a use of a name it binds, is named by that use's edge
 (`BodyContext.destructured_alias_use`). A forwarded use in a specialization of
 a top-level scheme reads the instance its closed type names: the variables
 the instance is forwarded over are the scheme's, which the specialization
-fixes. A read that finds no instance is a compiler bug, with one exception:
+fixes, and every other variable of the read's type is decided (Decided
+Variables), which checking sealed the instance's root at its one
+instantiation. The read takes that instantiation for those variables before
+it compares types (`InstGraph.specializationChoiceTypeViewForNode`), as the
+graph's relation freeze would give them; `items = match node { Leaf(_, x)
+=> [x], Empty => [] }` reads `node` at `Leaf`'s `_` payload, which no
+instance of `items` fixes. A read that finds no instance is a compiler bug,
+with one exception:
 inspection's call of a `to_inspect` override whose owner takes type arguments
 (`T(a) -> Str`) computes the binding it is bound to in place
 (`InstanceRead.open_inspect_override`). Inspection reaches the owner at

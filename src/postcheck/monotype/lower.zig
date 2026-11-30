@@ -49054,7 +49054,8 @@ const BodyContext = struct {
     /// polymorphic (design.md "Polymorphic Constants"): the instance root
     /// the read's edge names, through the edges of the scopes it forwards
     /// the instance to, or the one the read's closed type names, as a
-    /// literal's root is read (`restoredLiteralArgument`). Null, and the
+    /// literal's root is read (`restoredLiteralArgument`), each decided
+    /// variable of that type at its one instantiation. Null, and the
     /// reader computes the constant at the read, exactly for a monomorphic
     /// constant (which has no instances), for the instance root's own
     /// evaluation, and for a `.open_inspect_override` read. Any other read
@@ -49074,8 +49075,16 @@ const BodyContext = struct {
         // root, in this body's module, whatever the request's type is
         // resolved to yet.
         if (edge) |use_edge| if (try self.restoredEdgeConstantInstance(view, constant, request_node, use_edge)) |restored| return restored;
-        if (try self.graph.typeIsResolved(request_node)) {
-            const ty = try self.activeTypeFromNode(request_node);
+        // The read's type is closed but for variables no specialization input
+        // reaches: each is decided (design.md "Decided Variables"), and the
+        // instance is the one at its one instantiation, which checking
+        // sealed the instance root's type at. The live cells take that
+        // instantiation before the instance is read at them.
+        if (try self.graph.typeIsSpecializationChoiceDefaultable(request_node)) {
+            const ty = try self.graph.specializationChoiceTypeViewForNode(request_node);
+            if (!try self.graph.typeIsResolved(request_node)) {
+                try relateRequestComponent(self.graph, request_node, try self.graph.importMonoIndependent(ty));
+            }
             for (self.builder.literalArgumentRootIndex().instanceRootsOf(.{ .module = view.key.bytes, .node = @backingInt(constant), .kind = .constant_instance })) |candidate| {
                 const root_view = &self.builder.moduleViews()[candidate.view];
                 const argument = root_view.compile_time_roots.root(candidate.root).literal_argument orelse Common.invariant("a constant instance index entry named a root that is no instance");
