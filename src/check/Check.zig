@@ -850,10 +850,13 @@ erroneous_statements: collections.DenseMapUnmanaged(CIR.Statement.Idx, collectio
 /// up front would: the loop binds nothing and never iterates, so it evaluates
 /// its iterable and crashes.
 late_rejectable_for_loops: std.ArrayListUnmanaged(LateRejectableForLoop) = .empty,
-/// Top-level destructuring definitions whose pattern a judgment made after
-/// the pattern was checked rejected (see `rejectPatternFailureOwner`). The
-/// erroneous-value sweep retires each through `rejectTopLevelDestructure`.
-rejected_destructure_defs: collections.DenseMapUnmanaged(CIR.Def.Idx, void) = .empty,
+/// Top-level destructuring definitions whose pattern was rejected, and
+/// whether each is already retired. A judgment made after the pattern was
+/// checked (see `rejectPatternFailureOwner`) records a `pending` one, which
+/// the erroneous-value sweep retires through `rejectTopLevelDestructure`; a
+/// definition retired while it was checked is recorded `retired`, so no sweep
+/// retires it twice.
+rejected_destructure_defs: collections.DenseMapUnmanaged(CIR.Def.Idx, DestructureRetirement) = .empty,
 /// Tracks unannotated expression identities whose checked value type contains
 /// an error and therefore cannot be used to introduce a parent call relation.
 call_operand_type_error_exprs: std.ArrayListUnmanaged(bool),
@@ -19434,7 +19437,7 @@ fn rejectPatternFailureOwner(self: *Self, owner: CIR.Node.Idx) Allocator.Error!v
     if (tag == .def) {
         const def_idx: CIR.Def.Idx = @fromBackingInt(@intCast(@backingInt(owner)));
         try self.poisonPatternBindings(self.cir.store.getDef(def_idx).pattern);
-        try self.rejected_destructure_defs.put(self.gpa, def_idx, {});
+        _ = try self.rejected_destructure_defs.getOrPutValue(self.gpa, def_idx, .pending);
         return;
     }
 
@@ -19459,7 +19462,9 @@ fn rejectPatternFailureOwner(self: *Self, owner: CIR.Node.Idx) Allocator.Error!v
 fn rejectTopLevelDestructure(self: *Self, def: CIR.Def, diagnostic: CIR.Diagnostic.Idx) Allocator.Error!void {
     try self.markErroneousValuePattern(def.pattern);
     try self.retirePatternMetadata(def.pattern, diagnostic);
-    try self.replaceExprWithRuntimeError(def.expr, diagnostic);
+    // An RHS that canonicalization already made a runtime error keeps the
+    // diagnostic that reports its own malformed source.
+    if (self.cir.store.exprKind(def.expr) != .e_runtime_error) try self.replaceExprWithRuntimeError(def.expr, diagnostic);
     try self.markErroneousValueExpr(def.expr);
     // Extraction/validation roots synthesize a match over this RHS.
     // A rejected destructure has no pattern evaluation to select.
@@ -23090,6 +23095,7 @@ fn finishDef(self: *Self, state: *DefActivity, def_does_fx: bool, env: *Env) std
             .region = self.cir.store.getExprRegion(def.expr),
         } });
         try self.rejectTopLevelDestructure(def, diagnostic);
+        try self.rejected_destructure_defs.put(self.gpa, def_idx, .retired);
     }
 
     // Unify the def and ptrn
@@ -36396,6 +36402,10 @@ const IteratorLoopExpr = struct {
     expr_var: Var,
 };
 
+/// Whether a rejected top-level destructure (`rejected_destructure_defs`)
+/// still awaits `rejectTopLevelDestructure`.
+const DestructureRetirement = enum { pending, retired };
+
 /// A `for` loop whose iterable a later judgment may still reject (see
 /// `late_rejectable_for_loops`).
 const LateRejectableForLoop = struct {
@@ -44624,12 +44634,11 @@ fn retireErroneousLookupOccurrence(self: *Self, expr_idx: CIR.Expr.Idx) Allocato
 fn poisonErroneousValueExprs(self: *Self) Allocator.Error!void {
     try self.retireForLoopsOverLateRejectedIterables();
 
-    var rejected_defs = self.rejected_destructure_defs.keyIterator();
-    while (rejected_defs.next()) |def_idx| {
-        const def = self.cir.store.getDef(def_idx.*);
-        // A definition whose RHS is already a runtime error was retired
-        // when that RHS was rejected.
-        if (self.cir.store.exprKind(def.expr) == .e_runtime_error) continue;
+    var rejected_defs = self.rejected_destructure_defs.iterator();
+    while (rejected_defs.next()) |entry| {
+        if (entry.value_ptr.* == .retired) continue;
+        entry.value_ptr.* = .retired;
+        const def = self.cir.store.getDef(entry.key_ptr.*);
         const diagnostic = try self.cir.addDiagnostic(.{ .erroneous_value_expr = .{
             .region = self.cir.store.getExprRegion(def.expr),
         } });
@@ -61578,6 +61587,25 @@ test "literal pattern recovery preserves a generalized definition after a reject
         found_generalized_pattern = true;
     }
     try std.testing.expect(found_generalized_pattern);
+}
+
+test "literal pattern recovery retires a rejected destructure whose malformed RHS is already a runtime error" {
+    const TestEnv = @import("test/TestEnv.zig");
+    // The binding has no right-hand side, so canonicalization makes it a
+    // runtime error before checking rejects the out-of-range pattern literal.
+    var test_env = try TestEnv.init("Repro",
+        \\{ a: 1000.U8 } =
+    );
+    defer test_env.deinit();
+    try std.testing.expect(test_env.checker.problems.len() != 0);
+    for (test_env.module_env.store.literalDispatchPlans()) |plan| {
+        try std.testing.expect(plan.patternFailureOwner(&test_env.module_env.store) == null);
+    }
+    var retired_patterns: usize = 0;
+    for (test_env.checker.retired_literal_dispatch_plans.items) |plan| {
+        if (plan.patternFailureOwner(&test_env.module_env.store) != null) retired_patterns += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), retired_patterns);
 }
 
 test "literal dispatch finalization records builtin direct resolution" {
