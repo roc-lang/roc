@@ -1197,7 +1197,7 @@ const Formatter = struct {
                 if (!redundant) try fmt.pushAll(kw(.KwReturn));
                 const body_region = fmt.nodeRegion(@backingInt(r.expr));
                 if (redundant and !f.return_comments_flushed and fmt.hasCommentBefore(body_region.start)) {
-                    try fmt.flushCommentsAfterDroppedToken(body_region.start);
+                    try fmt.flushCommentsAfterDroppedToken(body_region.start, .{});
                     try fmt.pushIndent();
                 } else if (!redundant and multiline and try fmt.flushContinuationComments(body_region.start)) {
                     try fmt.pushIndent();
@@ -1877,11 +1877,11 @@ const Formatter = struct {
 
     /// Flush the comments before `token` when the token ahead of them is not
     /// emitted, so a line break already in the output is not repeated.
-    fn flushCommentsAfterDroppedToken(fmt: *Formatter, token: Token.Idx) error{WriteFailed}!void {
+    fn flushCommentsAfterDroppedToken(fmt: *Formatter, token: Token.Idx, spacing: CommentSpacing) error{WriteFailed}!void {
         try fmt.flushSourceGap(.{
             .start = fmt.ast.tokens.resolve(token - 1).end.offset,
             .end = fmt.ast.tokens.resolve(token).start.offset,
-        }, .{});
+        }, spacing);
     }
 
     fn flushCommentsBeforeDiscard(fmt: *Formatter, tokenIdx: Token.Idx) error{WriteFailed}!void {
@@ -3209,6 +3209,13 @@ const Formatter = struct {
                         if (state.next < statements.len) {
                             const s = statements[state.next];
                             const statement_region = fmt.nodeRegion(@backingInt(s));
+                            // Comments after a dropped `return` continue the gap
+                            // before it, which this flush ends on a new line.
+                            const moved_return_spacing: CommentSpacing = .{
+                                .output_line_broken = true,
+                                .after_block_open = state.next == 0,
+                                .follows_comment = fmt.hasCommentBefore(statement_region.start),
+                            };
                             _ = try fmt.flushCommentsBeforeWithSpacing(statement_region.start, .{ .after_block_open = state.next == 0 });
                             try fmt.ensureNewline();
                             const stmt = fmt.ast.store.getStatement(s);
@@ -3216,7 +3223,7 @@ const Formatter = struct {
                                 fmt.ast.redundant_returns.isSet(@backingInt(s)) and
                                 fmt.hasCommentBefore(fmt.nodeRegion(@backingInt(stmt.@"return".expr)).start);
                             if (moved_return_comment) {
-                                try fmt.flushCommentsAfterDroppedToken(fmt.nodeRegion(@backingInt(stmt.@"return".expr)).start);
+                                try fmt.flushCommentsAfterDroppedToken(fmt.nodeRegion(@backingInt(stmt.@"return".expr)).start, moved_return_spacing);
                             }
                             try fmt.pushIndent();
                             f.phase = 2;
@@ -3276,7 +3283,7 @@ const Formatter = struct {
                     const body_region = fmt.nodeRegion(@backingInt(r.expr));
                     if (redundant and fmt.hasCommentBefore(body_region.start)) {
                         if (!fmt.has_newline) fmt.curr_indent += 1;
-                        try fmt.flushCommentsAfterDroppedToken(body_region.start);
+                        try fmt.flushCommentsAfterDroppedToken(body_region.start, .{});
                         try fmt.pushIndent();
                     } else if (!redundant and multiline and try fmt.flushContinuationComments(body_region.start)) {
                         try fmt.pushIndent();
@@ -4876,6 +4883,11 @@ const Formatter = struct {
         min_leading_newlines: u8 = 0,
         after_block_open: bool = false,
         before_block_close: bool = false,
+        /// The output already ends a line, which counts as the gap's first
+        /// line break, as when the token before the gap was dropped.
+        output_line_broken: bool = false,
+        /// The output before the gap ends with a comment.
+        follows_comment: bool = false,
     };
 
     fn flushCommentsBeforeWithSpacing(fmt: *Formatter, tokenIdx: Token.Idx, spacing: CommentSpacing) error{WriteFailed}!bool {
@@ -4950,8 +4962,11 @@ const Formatter = struct {
     /// edges can trim blank lines without changing gaps inside the block.
     /// `start_offset` is the absolute source offset of `between_text`.
     fn flushComments(fmt: *Formatter, start_offset: usize, between_text: []const u8, spacing: CommentSpacing) error{WriteFailed}!bool {
-        var newline_count: usize = 0;
-        var prev_was_comment = false;
+        std.debug.assert(!spacing.output_line_broken or fmt.has_newline);
+        var newline_count: usize = @intFromBool(spacing.output_line_broken);
+        // The output's line break is counted but must not be written again.
+        var output_line_break_pending = spacing.output_line_broken;
+        var prev_was_comment = spacing.follows_comment;
         var leading_blank_satisfied = spacing.min_leading_newlines == 0;
         var i: usize = 0;
         while (i < between_text.len) {
@@ -4978,7 +4993,8 @@ const Formatter = struct {
                 }
 
                 const limit: usize = if (spacing.after_block_open and !prev_was_comment) 1 else 2;
-                for (0..@min(limit, newline_count)) |_| try fmt.push('\n');
+                for (0..@min(limit, newline_count) - @intFromBool(output_line_break_pending)) |_| try fmt.push('\n');
+                output_line_break_pending = false;
                 if (newline_count > 0 or fmt.has_newline) {
                     try fmt.pushIndent();
                 } else {
@@ -5010,7 +5026,7 @@ const Formatter = struct {
         const limit: usize = if (spacing.before_block_close or (spacing.after_block_open and !prev_was_comment)) 1 else 2;
         // Before a closing delimiter a line break only ends the current line.
         const emitted = if (spacing.before_block_close and fmt.has_newline) 0 else @min(limit, newline_count);
-        for (0..emitted) |_| try fmt.push('\n');
+        for (0..emitted -| @intFromBool(output_line_break_pending)) |_| try fmt.push('\n');
         return newline_count > 0;
     }
 
@@ -10266,6 +10282,24 @@ test "redundant return after a multiline string line is dropped when its value s
     const cases = [_]struct { input: []const u8, expected: []const u8 }{
         .{ .input = "f = || {\n\texpect \\\\a\n\treturn 5\n}\n", .expected = "f = || {\n\texpect \\\\a\n\t5\n}\n" },
         .{ .input = "f = || {\n\ty = \\\\a\n\treturn b\n}\n", .expected = "f = || {\n\ty = \\\\a\n\tb\n}\n" },
+    };
+    for (cases) |case| {
+        const result = try moduleFmtsStable(std.testing.allocator, case.input, false);
+        defer std.testing.allocator.free(result);
+        try std.testing.expectEqualStrings(case.expected, result);
+    }
+}
+
+test "comments moved off a dropped return are spaced as if the return were absent" {
+    const cases = [_]struct { input: []const u8, expected: []const u8 }{
+        // A doc comment below a statement is separated from it.
+        .{ .input = "f = || {\n\tdbg x\n\treturn\n\t## c\n\ty\n}\n", .expected = "f = || {\n\tdbg x\n\n\t## c\n\ty\n}\n" },
+        .{ .input = "f = || {\n\tdbg x\n\treturn ## c\n\ty\n}\n", .expected = "f = || {\n\tdbg x\n\n\t## c\n\ty\n}\n" },
+        // ...but not from a comment before the dropped `return`.
+        .{ .input = "f = || {\n\tdbg x\n\t# a\n\treturn\n\t## c\n\ty\n}\n", .expected = "f = || {\n\tdbg x\n\t# a\n\t## c\n\ty\n}\n" },
+        // A block's first line is never blank.
+        .{ .input = "f = || {\n\treturn\n\n\t# c\n\ty\n}\n", .expected = "f = || {\n\t# c\n\ty\n}\n" },
+        .{ .input = "f = || {\n\treturn\n\t## c\n\ty\n}\n", .expected = "f = || {\n\t## c\n\ty\n}\n" },
     };
     for (cases) |case| {
         const result = try moduleFmtsStable(std.testing.allocator, case.input, false);
