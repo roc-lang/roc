@@ -45,7 +45,9 @@ const FuzzHarness = @import("FuzzHarness.zig");
 const BuildEnv = compile.BuildEnv;
 
 /// Hook for AFL++ to initialize the fuzz test environment.
-pub export fn zig_fuzz_init() void {}
+pub export fn zig_fuzz_init() void {
+    FuzzHarness.installCrashHandling();
+}
 
 /// Hook for AFL++ to run the fuzz test.
 pub export fn zig_fuzz_test(buf: [*]u8, len: isize) void {

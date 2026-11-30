@@ -22,7 +22,9 @@ const TypedCodeGenerator = @import("TypedCodeGenerator.zig");
 
 const BuildEnv = compile.BuildEnv;
 
-pub export fn zig_fuzz_init() void {}
+pub export fn zig_fuzz_init() void {
+    FuzzHarness.installCrashHandling();
+}
 
 pub export fn zig_fuzz_test(buf: [*]u8, len: isize) void {
     zig_fuzz_test_inner(buf, len, false);
