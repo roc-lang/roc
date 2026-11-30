@@ -16956,9 +16956,15 @@ fn pruneSelectedHoistedRootsAfterSolving(self: *Self) Allocator.Error!void {
     for (self.selected_hoisted_roots.items, 0..) |*root, i| {
         keep_oracle.current_root_index = i;
         reads.clearRetainingCapacity();
+        // A top-level extraction is a top-level root: it is evaluated whether
+        // or not its evaluation can reach code checking rejected, and the
+        // evaluation itself decides (design.md "Top-level roots are requested
+        // and evaluated whether or not ..."). Dropping it would leave its
+        // name bound by nothing.
+        const top_level_extraction = root.body == .pattern_extraction and self.selectedHoistedRootIsTopLevel(root.*);
         const intrinsic = !self.selectedHoistedRootNamesRetiredBinder(root.*) and
             (root.body == .pattern_error or root.body == .valueless_binding or !self.hoistExprInvalidated(root.expr)) and
-            !reaches_rejected[i] and
+            (top_level_extraction or !reaches_rejected[i]) and
             try self.hoistedRootIsIntrinsicallyKept(root, &concreteness);
         // Top-level extractions define names; they are not optional hoists.
         // Like ordinary top-level constants, their complete checked bodies
