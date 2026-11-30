@@ -1,6 +1,6 @@
 # Fuzzing Roc
 
-Roc uses [zig-afl-kit](https://github.com/bhansconnect/zig-afl-kit) for fuzzing, which provides integration with [AFL++](https://aflplus.plus) for coverage-guided fuzzing.
+Roc uses [zig-afl-kit](https://github.com/kristoff-it/zig-afl-kit) for fuzzing, which provides integration with [AFL++](https://aflplus.plus) for coverage-guided fuzzing.
 
 ## Prerequisites
 
@@ -27,6 +27,20 @@ zig build -j1 -Dfuzz -Doptimize=ReleaseSafe -Dtarget=native-native-gnu
 ```bash
 brew install afl++
 ```
+
+### Without a system AFL++
+
+`-Dsystem-afl=false` builds AFL++ 4.21c from source instead, with no AFL++ or
+LLVM needed on the system:
+
+```bash
+zig build -j2 -Dfuzz -Dsystem-afl=false build-fuzz-parse
+```
+
+This installs `afl-fuzz`, `afl-showmap`, `afl-tmin` and `afl-analyze` to
+`zig-out/AFLplusplus/bin`. Run the fuzz executables with that `afl-fuzz`: they
+link this AFL++ version's runtime, whose fork server older AFL++ releases cannot
+talk to (4.09c, for example, aborts on the dry run).
 
 ## Building Fuzz Targets
 
@@ -184,4 +198,4 @@ echo performance | sudo tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governo
 
 - [AFL++ Documentation](https://aflplus.plus/docs/)
 - [AFL++ Fuzzing in Depth](https://aflplus.plus/docs/fuzzing_in_depth/)
-- [zig-afl-kit](https://github.com/bhansconnect/zig-afl-kit)
+- [zig-afl-kit](https://github.com/kristoff-it/zig-afl-kit)
