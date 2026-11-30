@@ -1169,8 +1169,8 @@ test "range prove reaches a fixpoint when a merge's bound drops out and reappear
     const len_b: NodeId = 1;
     try pass.nodes.append(testing.allocator, .{ .root = len_a, .off_lo = 0, .off_hi = 0, .lo = 0, .hi = std.math.maxInt(i64) });
     try pass.nodes.append(testing.allocator, .{ .root = len_b, .off_lo = 0, .off_hi = 0, .lo = 0, .hi = std.math.maxInt(i64) });
-    try pass.len_roots.put(len_a, list_a);
-    try pass.len_roots.put(len_b, list_b);
+    try pass.putLenRoot(len_a, list_a);
+    try pass.putLenRoot(len_b, list_b);
     const head: CFStmtId = @fromBackingInt(7);
 
     var state = MergeState{ .live = true, .captures = 2, .facts = .empty, .stable = .{}, .env = .empty, .entry_captures = 0, .entry_stable = .{} };
@@ -1901,6 +1901,86 @@ fn stableFactKey(fact: StableFact) StableFactKey {
     return .{ .a = fact.a, .b = fact.b, .c = fact.c };
 }
 
+inline fn packStableTerm(term: StableTerm) u64 {
+    return switch (term) {
+        .value_of => |local| (@as(u64, 0) << 32) | @backingInt(local),
+        .len_of => |local| (@as(u64, 1) << 32) | @backingInt(local),
+        .constant => |idx| (@as(u64, 2) << 32) | idx,
+    };
+}
+
+inline fn mix64(x: u64) u64 {
+    var h = x;
+    h ^= h >> 30;
+    h *%= 0xbf58476d1ce4e5b9;
+    h ^= h >> 27;
+    h *%= 0x94d049bb133111eb;
+    h ^= h >> 31;
+    return h;
+}
+
+inline fn hashI128(value: i128) u64 {
+    const bits: u128 = @bitCast(value);
+    const lo: u64 = @truncate(bits);
+    const hi: u64 = @truncate(bits >> 64);
+    return mix64(lo ^ (hi *% 0x9e3779b97f4a7c15));
+}
+
+const StableFactKeyContext = struct {
+    pub fn hash(_: @This(), key: StableFactKey) u64 {
+        const a = packStableTerm(key.a);
+        const b = packStableTerm(key.b);
+        return mix64(mix64(a ^ (b *% 0x9e3779b97f4a7c15)) ^ hashI128(key.c));
+    }
+
+    pub fn eql(_: @This(), a: StableFactKey, b: StableFactKey) bool {
+        return packStableTerm(a.a) == packStableTerm(b.a) and
+            packStableTerm(a.b) == packStableTerm(b.b) and
+            a.c == b.c;
+    }
+};
+
+const FactEndpointsContext = struct {
+    pub fn hash(_: @This(), key: FactEndpoints) u64 {
+        return mix64(packStableTerm(key.a) ^ (packStableTerm(key.b) *% 0x9e3779b97f4a7c15));
+    }
+
+    pub fn eql(_: @This(), a: FactEndpoints, b: FactEndpoints) bool {
+        return packStableTerm(a.a) == packStableTerm(b.a) and
+            packStableTerm(a.b) == packStableTerm(b.b);
+    }
+};
+
+const FactKeyContext = struct {
+    pub fn hash(_: @This(), key: FactKey) u64 {
+        const ab: u64 = (@as(u64, key.a) << 32) | key.b;
+        return mix64(mix64(ab ^ (key.assumed *% 0x9e3779b97f4a7c15)) ^ hashI128(key.c));
+    }
+
+    pub fn eql(_: @This(), a: FactKey, b: FactKey) bool {
+        return a.a == b.a and a.b == b.b and a.c == b.c and a.assumed == b.assumed;
+    }
+};
+
+const I128Context = struct {
+    pub fn hash(_: @This(), key: i128) u64 {
+        return hashI128(key);
+    }
+
+    pub fn eql(_: @This(), a: i128, b: i128) bool {
+        return a == b;
+    }
+};
+
+/// Normalized root-level result of `relaxFresh(root, dir)` before adding a
+/// specific node's offset (`off_hi`/`off_lo`) and checking `natural_hi`/`own.lo`.
+const RootBoundsSummary = struct {
+    has_reached_const: bool = false,
+    reached_const_c: i128 = 0,
+    reached_const_assumed: u64 = 0,
+    nonconst: MeetBounds = .{},
+};
+
 /// Bound on persisted per-merge env locals.
 const merge_env_persist_cap: usize = 128;
 
@@ -1971,12 +2051,12 @@ const Pass = struct {
     /// Procedure-scoped table of interned `i128` constants referenced by
     /// `StableTerm.constant`, cleared alongside persisted `LoopFacts`.
     stable_consts: std.ArrayList(i128) = .empty,
-    stable_const_map: std.AutoHashMap(i128, u32),
+    stable_const_map: std.HashMap(i128, u32, I128Context, std.hash_map.default_max_load_percentage),
     body_joins: collections.DenseMap(CFStmtId, JoinPointId),
     /// Join bodies other paths also arrive at without a jump.
     shared_join_bodies: collections.DenseMap(CFStmtId, void),
-    len_roots: collections.DenseMap(NodeId, LocalId),
-    value_roots: collections.DenseMap(NodeId, LocalId),
+    len_roots: collections.EpochColumn(NodeId, LocalId, .internal) = .{},
+    value_roots: collections.EpochColumn(NodeId, LocalId, .internal) = .{},
     /// Cross-round bounds per (loop join, parameter).
     loop_bounds: PairMap(JoinPointId, LoopBounds),
     loop_facts: collections.DenseMap(JoinPointId, LoopFacts),
@@ -2058,8 +2138,8 @@ const Pass = struct {
     /// length term) this round. A loop whose body never assigns such a
     /// local may treat entry facts about it as invariants; the binding is
     /// re-checked at use because these are not rewound with the path.
-    path_value_roots: collections.DenseMap(NodeId, LocalId),
-    path_len_roots: collections.DenseMap(NodeId, LocalId),
+    path_value_roots: collections.EpochColumn(NodeId, LocalId, .internal) = .{},
+    path_len_roots: collections.EpochColumn(NodeId, LocalId, .internal) = .{},
     /// (loop join id, local) pairs where the local is assigned on some path
     /// around the loop: from the join's body back to a jump to the join.
     join_assigned: PairMap(LocalId, void),
@@ -2175,14 +2255,22 @@ const Pass = struct {
     fwd_heads: std.ArrayList(OptionalU32),
     bwd_heads: std.ArrayList(OptionalU32),
     /// The facts seeded into the region so far, while `seeding`.
-    fact_seen: std.AutoHashMap(FactKey, void),
+    fact_seen: std.HashMap(FactKey, void, FactKeyContext, std.hash_map.default_max_load_percentage),
     seeding: bool = false,
+    /// Monotonic version bumped whenever facts or sums change; guards the
+    /// per-root normalized bounds caches below.
+    facts_version: u64 = 1,
+    bounds_cache_version: u64 = 0,
+    upper_bounds_cache: collections.EpochColumn(NodeId, u32, .internal) = .{},
+    upper_bounds_entries: std.ArrayList(RootBoundsSummary) = .empty,
+    lower_bounds_cache: collections.EpochColumn(NodeId, u32, .internal) = .{},
+    lower_bounds_entries: std.ArrayList(RootBoundsSummary) = .empty,
     /// Debug builds only: the nodes this round may hold, granted as the walk
     /// seeds regions and visits statements.
     node_allowance: usize = 0,
     /// Positions of stable facts by identity, for the stabilizations and
     /// the merge meets. Scratch, cleared by each user.
-    stable_index: std.AutoHashMap(StableFactKey, u32),
+    stable_index: std.HashMap(StableFactKey, u32, StableFactKeyContext, std.hash_map.default_max_load_percentage),
     /// Per-root `stabilizeTermFor` cache within one stabilization or edge
     /// intersection, cleared in O(1) via epoch bump.
     term_cache: collections.EpochColumn(NodeId, ?StableTerm, .internal) = .{},
@@ -2192,7 +2280,7 @@ const Pass = struct {
     stable_candidates: std.ArrayList(StableFact),
     /// The identities a head persisted last round, while a stabilization
     /// over the cap keeps them first.
-    previous_keys: std.AutoHashMap(StableFactKey, void),
+    previous_keys: std.HashMap(StableFactKey, void, StableFactKeyContext, std.hash_map.default_max_load_percentage),
     /// `dropImpliedCandidates` scratch: the candidates' indices sorted by
     /// endpoints and constant, and which candidates another implies.
     candidate_order: std.ArrayList(u32),
@@ -2203,7 +2291,7 @@ const Pass = struct {
     entry_scratch: LoopFacts = .{},
     /// `weakenFacts` scratch: the tightest slack a round derived for each
     /// pair of endpoints it has not yet joined into the persisted list.
-    fact_slack: std.AutoHashMap(FactEndpoints, i128),
+    fact_slack: std.HashMap(FactEndpoints, i128, FactEndpointsContext, std.hash_map.default_max_load_percentage),
     /// Assumption bits of the facts the current fact-graph query relaxed
     /// through; reset by each top-level query.
     query_used: u64 = 0,
@@ -2256,11 +2344,9 @@ const Pass = struct {
             .joins_in_order = .empty,
             .jump_records = .empty,
             .merge_states = collections.DenseMap(CFStmtId, MergeState).init(allocator),
-            .stable_const_map = std.AutoHashMap(i128, u32).init(allocator),
+            .stable_const_map = std.HashMap(i128, u32, I128Context, std.hash_map.default_max_load_percentage).init(allocator),
             .body_joins = collections.DenseMap(CFStmtId, JoinPointId).init(allocator),
             .shared_join_bodies = collections.DenseMap(CFStmtId, void).init(allocator),
-            .len_roots = collections.DenseMap(NodeId, LocalId).init(allocator),
-            .value_roots = collections.DenseMap(NodeId, LocalId).init(allocator),
             .loop_bounds = PairMap(JoinPointId, LoopBounds).init(allocator),
             .loop_facts = collections.DenseMap(JoinPointId, LoopFacts).init(allocator),
             .merge_facts = collections.DenseMap(CFStmtId, LoopFacts).init(allocator),
@@ -2275,8 +2361,6 @@ const Pass = struct {
             .refresh_marks = .empty,
             .edge_gather_marks = .empty,
             .sums = .empty,
-            .path_value_roots = collections.DenseMap(NodeId, LocalId).init(allocator),
-            .path_len_roots = collections.DenseMap(NodeId, LocalId).init(allocator),
             .join_assigned = PairMap(LocalId, void).init(allocator),
             .back_jumps = collections.DenseMap(JoinPointId, u32).init(allocator),
             .current_region = null,
@@ -2310,11 +2394,11 @@ const Pass = struct {
             .fact_links = .empty,
             .fwd_heads = .empty,
             .bwd_heads = .empty,
-            .fact_seen = std.AutoHashMap(FactKey, void).init(allocator),
-            .stable_index = std.AutoHashMap(StableFactKey, u32).init(allocator),
+            .fact_seen = std.HashMap(FactKey, void, FactKeyContext, std.hash_map.default_max_load_percentage).init(allocator),
+            .stable_index = std.HashMap(StableFactKey, u32, StableFactKeyContext, std.hash_map.default_max_load_percentage).init(allocator),
             .stable_candidates = .empty,
-            .previous_keys = std.AutoHashMap(StableFactKey, void).init(allocator),
-            .fact_slack = std.AutoHashMap(FactEndpoints, i128).init(allocator),
+            .previous_keys = std.HashMap(StableFactKey, void, StableFactKeyContext, std.hash_map.default_max_load_percentage).init(allocator),
+            .fact_slack = std.HashMap(FactEndpoints, i128, FactEndpointsContext, std.hash_map.default_max_load_percentage).init(allocator),
             .candidate_order = .empty,
             .candidate_implied = .empty,
             .rewrites = 0,
@@ -2389,6 +2473,12 @@ const Pass = struct {
         self.bwd_heads.clearRetainingCapacity();
         self.fact_seen.clearRetainingCapacity();
         self.seeding = false;
+        self.facts_version +%= 1;
+        self.bounds_cache_version = 0;
+        self.upper_bounds_cache.reset();
+        self.upper_bounds_entries.clearRetainingCapacity();
+        self.lower_bounds_cache.reset();
+        self.lower_bounds_entries.clearRetainingCapacity();
         self.stable_index.clearRetainingCapacity();
         self.term_cache.reset();
         self.persist_env_index.reset();
@@ -2441,8 +2531,8 @@ const Pass = struct {
         self.meet_bounds_pool.deinit(self.allocator);
         self.body_joins.deinit();
         self.shared_join_bodies.deinit();
-        self.len_roots.deinit();
-        self.value_roots.deinit();
+        self.len_roots.deinit(self.allocator);
+        self.value_roots.deinit(self.allocator);
         self.freePersisted();
         self.stable_consts.deinit(self.allocator);
         self.stable_const_map.deinit();
@@ -2468,8 +2558,8 @@ const Pass = struct {
         self.closure_check.deinit(self.allocator);
         self.edge_gather_marks.deinit(self.allocator);
         self.sums.deinit(self.allocator);
-        self.path_value_roots.deinit();
-        self.path_len_roots.deinit();
+        self.path_value_roots.deinit(self.allocator);
+        self.path_len_roots.deinit(self.allocator);
         self.join_assigned.deinit();
         self.back_jumps.deinit();
         self.alias_defs.deinit();
@@ -2502,6 +2592,10 @@ const Pass = struct {
         self.fwd_heads.deinit(self.allocator);
         self.bwd_heads.deinit(self.allocator);
         self.fact_seen.deinit();
+        self.upper_bounds_cache.deinit(self.allocator);
+        self.upper_bounds_entries.deinit(self.allocator);
+        self.lower_bounds_cache.deinit(self.allocator);
+        self.lower_bounds_entries.deinit(self.allocator);
         self.stable_index.deinit();
         self.term_cache.deinit(self.allocator);
         self.persist_env_index.deinit(self.allocator);
@@ -2565,6 +2659,48 @@ const Pass = struct {
         }
     }
 
+    inline fn getNodeLocal(col: *const collections.EpochColumn(NodeId, LocalId, .internal), root: NodeId) ?LocalId {
+        if (root >= col.len()) return null;
+        return col.get(root);
+    }
+
+    fn putNodeLocal(self: *Pass, col: *collections.EpochColumn(NodeId, LocalId, .internal), root: NodeId, local: LocalId) ResourceError!void {
+        if (root >= col.len()) try col.ensureLen(self.allocator, @max(root + 1, self.nodes.items.len));
+        col.set(root, local);
+    }
+
+    inline fn getLenRoot(self: *const Pass, root: NodeId) ?LocalId {
+        return getNodeLocal(&self.len_roots, root);
+    }
+
+    fn putLenRoot(self: *Pass, root: NodeId, local: LocalId) ResourceError!void {
+        try self.putNodeLocal(&self.len_roots, root, local);
+    }
+
+    inline fn getValueRoot(self: *const Pass, root: NodeId) ?LocalId {
+        return getNodeLocal(&self.value_roots, root);
+    }
+
+    fn putValueRoot(self: *Pass, root: NodeId, local: LocalId) ResourceError!void {
+        try self.putNodeLocal(&self.value_roots, root, local);
+    }
+
+    inline fn getPathValueRoot(self: *const Pass, root: NodeId) ?LocalId {
+        return getNodeLocal(&self.path_value_roots, root);
+    }
+
+    fn putPathValueRoot(self: *Pass, root: NodeId, local: LocalId) ResourceError!void {
+        try self.putNodeLocal(&self.path_value_roots, root, local);
+    }
+
+    inline fn getPathLenRoot(self: *const Pass, root: NodeId) ?LocalId {
+        return getNodeLocal(&self.path_len_roots, root);
+    }
+
+    fn putPathLenRoot(self: *Pass, root: NodeId, local: LocalId) ResourceError!void {
+        try self.putNodeLocal(&self.path_len_roots, root, local);
+    }
+
     fn resetRound(self: *Pass) void {
         self.resetRoundState(false);
         self.prescan_dirty = true;
@@ -2593,8 +2729,9 @@ const Pass = struct {
         self.root_watches.clearRetainingCapacity();
         self.watch_heads.reset();
         self.facts_hit_cap = false;
-        self.path_value_roots.clearRetainingCapacity();
-        self.path_len_roots.clearRetainingCapacity();
+        self.facts_version +%= 1;
+        self.path_value_roots.reset();
+        self.path_len_roots.reset();
         self.global_env.clearRetainingCapacity();
         self.path_env.clearRetainingCapacity();
         self.undo.clearRetainingCapacity();
@@ -2611,8 +2748,8 @@ const Pass = struct {
         self.shrinking_params.clearRetainingCapacity();
         self.dyn_len_terms.clearRetainingCapacity();
         self.hoist_demands.clearRetainingCapacity();
-        self.len_roots.clearRetainingCapacity();
-        self.value_roots.clearRetainingCapacity();
+        self.len_roots.reset();
+        self.value_roots.reset();
         self.scratch.clearRetainingCapacity();
         self.proof_records.clearRetainingCapacity();
         self.proof_facts.clearRetainingCapacity();
@@ -3296,12 +3433,14 @@ const Pass = struct {
         });
         self.fwd_heads.items[fact.a] = .some(index);
         self.bwd_heads.items[fact.b] = .some(index);
+        self.facts_version +%= 1;
         self.invalidateRoot(fact.a);
         self.invalidateRoot(fact.b);
     }
 
     /// Drop the facts above `len`, unlinking each from its roots.
     fn truncateFacts(self: *Pass, len: usize) void {
+        if (self.facts.items.len > len) self.facts_version +%= 1;
         while (self.facts.items.len > len) {
             const fact = self.facts.pop().?;
             const link = self.fact_links.pop().?;
@@ -3320,6 +3459,15 @@ const Pass = struct {
     fn rootHasFacts(self: *const Pass, root: NodeId) bool {
         if (root >= self.fwd_heads.items.len) return false;
         return self.fwd_heads.items[root] != .none or self.bwd_heads.items[root] != .none;
+    }
+
+    /// Whether any path fact leaves `root` in `direction`.
+    fn rootHasDirectedFacts(self: *const Pass, root: NodeId, direction: Direction) bool {
+        if (root >= self.fwd_heads.items.len) return false;
+        return switch (direction) {
+            .forward => self.fwd_heads.items[root] != .none,
+            .backward => self.bwd_heads.items[root] != .none,
+        };
     }
 
     const Direction = enum { forward, backward };
@@ -3583,6 +3731,7 @@ const Pass = struct {
             try self.linkSum(index, 0, root);
             try self.linkSum(index, 1, ra);
             try self.linkSum(index, 2, rb);
+            self.facts_version +%= 1;
             break :blk root;
         };
         try self.refreshSumsTouching(&.{ root, ra, rb });
@@ -3632,14 +3781,15 @@ const Pass = struct {
             // operation gets a fresh root just as an unbound read does, and
             // facts about it must persist the same way.
             if (trackedIntMax(self.localLayout(local)) != null and self.rootOf(binding.node) == binding.node) {
-                const entry = try self.value_roots.getOrPut(binding.node);
-                if (!entry.found_existing) entry.value_ptr.* = self.stableLocalOf(local);
+                if (self.getValueRoot(binding.node) == null) {
+                    try self.putValueRoot(binding.node, self.stableLocalOf(local));
+                }
             }
             try self.global_env.put(local, binding);
             return;
         }
         if (trackedIntMax(self.localLayout(local)) != null and self.rootOf(binding.node) == binding.node) {
-            try self.path_value_roots.put(binding.node, local);
+            try self.putPathValueRoot(binding.node, local);
         }
         const entry = try self.path_env.getOrPut(local);
         const prev: ?Binding = if (entry.found_existing) entry.value_ptr.* else null;
@@ -3661,7 +3811,7 @@ const Pass = struct {
         // fresh root for the whole round, so the root denotes the local's
         // value in round-stable form.
         if (trackedIntMax(self.localLayout(local)) != null and self.isSingleAssign(local)) {
-            try self.value_roots.put(node, self.stableLocalOf(local));
+            try self.putValueRoot(node, self.stableLocalOf(local));
         }
         try self.bind(local, .{ .node = node });
         return node;
@@ -3685,7 +3835,7 @@ const Pass = struct {
         // As in valueOf: a single-assignment integer local's fresh root
         // denotes its value in round-stable form.
         if (trackedIntMax(self.localLayout(local)) != null and self.isSingleAssign(local)) {
-            try self.value_roots.put(node, self.stableLocalOf(local));
+            try self.putValueRoot(node, self.stableLocalOf(local));
         }
         try self.bind(local, .{ .node = node });
     }
@@ -3726,7 +3876,7 @@ const Pass = struct {
         const node = try self.unknownFor(self.localLayout(target));
         const is_int = trackedIntMax(self.localLayout(target)) != null;
         try self.putFieldValue(src_root, field_idx, node, is_int);
-        if (is_int and self.isSingleAssign(target)) try self.value_roots.put(node, self.stableLocalOf(target));
+        if (is_int and self.isSingleAssign(target)) try self.putValueRoot(node, self.stableLocalOf(target));
         try self.bind(target, .{ .node = node });
     }
 
@@ -5346,7 +5496,7 @@ const Pass = struct {
                     try self.addFact(.{ .a = bound.root, .b = len_term, .c = bound.c, .origin = .meet, .assumed = bound.assumed });
                 }
                 try self.len_terms.put(list_node, len_term);
-                try self.path_len_roots.put(len_term, meet.local);
+                try self.putPathLenRoot(len_term, meet.local);
                 try self.bind(meet.local, .{ .node = list_node });
                 continue;
             }
@@ -5369,10 +5519,10 @@ const Pass = struct {
     /// Round-stable form of a bound root: a list-length term of a stable
     /// local, or a constant.
     fn stableBase(self: *const Pass, root: NodeId) ?StableBound {
-        if (self.len_roots.get(root)) |list_local| {
+        if (self.getLenRoot(root)) |list_local| {
             return .{ .base = .{ .len_of = list_local }, .c = 0 };
         }
-        if (self.value_roots.get(root)) |scalar_local| {
+        if (self.getValueRoot(root)) |scalar_local| {
             return .{ .base = .{ .value_of = scalar_local }, .c = 0 };
         }
         const node = self.nodes.items[root];
@@ -5385,10 +5535,10 @@ const Pass = struct {
     /// `stable_value(base) <= len + c`, where a constant base denotes zero
     /// (its value folded into `c`).
     fn lenStable(self: *const Pass, bound: MeetBound) ?struct { base: StableBase, c: i128 } {
-        if (self.len_roots.get(bound.root)) |list_local| {
+        if (self.getLenRoot(bound.root)) |list_local| {
             return .{ .base = .{ .len_of = list_local }, .c = bound.c };
         }
-        if (self.value_roots.get(bound.root)) |scalar_local| {
+        if (self.getValueRoot(bound.root)) |scalar_local| {
             return .{ .base = .{ .value_of = scalar_local }, .c = bound.c };
         }
         const node = self.nodes.items[bound.root];
@@ -5506,18 +5656,18 @@ const Pass = struct {
     /// when no path around the loop assigns it, so its value at entry is its
     /// value throughout the loop.
     fn stabilizeTermFor(self: *Pass, root: NodeId, loop_join: ?JoinPointId) ResourceError!?StableTerm {
-        if (self.len_roots.get(root)) |list_local| return .{ .len_of = list_local };
-        if (self.value_roots.get(root)) |scalar_local| return .{ .value_of = scalar_local };
+        if (self.getLenRoot(root)) |list_local| return .{ .len_of = list_local };
+        if (self.getValueRoot(root)) |scalar_local| return .{ .value_of = scalar_local };
         const node = self.nodes.items[root];
         if (node.lo == node.hi) return .{ .constant = try self.internStableConst(node.lo) };
-        if (self.path_value_roots.get(root)) |local| {
+        if (self.getPathValueRoot(root)) |local| {
             if (loop_join == null or !self.joinAssigns(loop_join.?, local)) {
                 if (self.lookup(local)) |binding| {
                     if (self.rootOf(binding.node) == root) return .{ .value_of = local };
                 }
             }
         }
-        if (self.path_len_roots.get(root)) |local| {
+        if (self.getPathLenRoot(root)) |local| {
             if (loop_join == null or !self.joinAssigns(loop_join.?, local)) {
                 if (self.lookup(local)) |binding| {
                     if (self.len_terms.get(self.rootOf(binding.node))) |term| {
@@ -5559,9 +5709,9 @@ const Pass = struct {
                 const fresh = try self.freshRoot(0, std.math.maxInt(i64));
                 try self.len_terms.put(root, fresh);
                 if (self.isSingleAssign(list_local)) {
-                    try self.len_roots.put(fresh, self.stableLocalOf(list_local));
+                    try self.putLenRoot(fresh, self.stableLocalOf(list_local));
                 } else {
-                    try self.path_len_roots.put(fresh, list_local);
+                    try self.putPathLenRoot(fresh, list_local);
                 }
                 return fresh;
             },
@@ -6082,7 +6232,7 @@ const Pass = struct {
                     const len_node = self.len_terms.get(root) orelse blk: {
                         const fresh = try self.freshRoot(0, std.math.maxInt(i64));
                         try self.len_terms.put(root, fresh);
-                        try self.len_roots.put(fresh, self.stableLocalOf(list_local));
+                        try self.putLenRoot(fresh, self.stableLocalOf(list_local));
                         break :blk fresh;
                     };
                     try self.addFact(.{ .a = node, .b = len_node, .c = bound.c, .origin = .meet });
@@ -6143,9 +6293,107 @@ const Pass = struct {
         if (seeded and !single) {
             const list_node = try self.unknownFor(self.localLayout(local));
             try self.len_terms.put(list_node, len_term);
-            try self.path_len_roots.put(len_term, local);
+            try self.putPathLenRoot(len_term, local);
             try self.bind(local, .{ .node = list_node });
         }
+    }
+
+    fn syncBoundsCache(self: *Pass) void {
+        if (self.bounds_cache_version != self.facts_version) {
+            self.upper_bounds_cache.reset();
+            self.upper_bounds_entries.clearRetainingCapacity();
+            self.lower_bounds_cache.reset();
+            self.lower_bounds_entries.clearRetainingCapacity();
+            self.bounds_cache_version = self.facts_version;
+        }
+    }
+
+    fn summarizeUpperFromQuery(self: *const Pass) RootBoundsSummary {
+        const reached = self.query_reached.items[0..@min(self.query_reached.items.len, query_bound_cap)];
+        var summary: RootBoundsSummary = .{};
+        for (reached) |root_id| {
+            const acc = self.query_best.get(root_id).?;
+            const root = self.nodes.items[root_id];
+            if (root.lo == root.hi) {
+                const c = root.lo + acc.c;
+                if (!summary.has_reached_const or c < summary.reached_const_c) {
+                    summary.has_reached_const = true;
+                    summary.reached_const_c = c;
+                    summary.reached_const_assumed = acc.assumed;
+                }
+            } else {
+                summary.nonconst.append(.{ .root = root_id, .c = acc.c, .assumed = acc.assumed });
+            }
+        }
+        return summary;
+    }
+
+    fn materializeUpperBounds(self: *Pass, summary: *const RootBoundsSummary, node: Node, natural_hi: i128) ResourceError!MeetBounds {
+        var out: MeetBounds = .{};
+        var best: ?i128 = if (summary.has_reached_const) summary.reached_const_c + node.off_hi else null;
+        var best_assumed: u64 = summary.reached_const_assumed;
+        const own = self.nodes.items[node.root];
+        if (own.hi < natural_hi) {
+            const c = own.hi + node.off_hi;
+            if (best == null or c < best.?) {
+                best = c;
+                best_assumed = 0;
+            }
+        }
+        // The constant bound goes first: a meet keeps only a few bounds, and
+        // this is the one every edge can share.
+        if (best) |c| {
+            const zero = try self.constantRoot();
+            out.append(.{ .root = zero, .c = c, .assumed = best_assumed });
+        }
+        for (summary.nonconst.slice()) |bound| {
+            out.append(.{ .root = bound.root, .c = bound.c + node.off_hi, .assumed = bound.assumed });
+        }
+        return out;
+    }
+
+    fn summarizeLowerFromQuery(self: *const Pass) RootBoundsSummary {
+        const reached = self.query_reached.items[0..@min(self.query_reached.items.len, query_bound_cap)];
+        var summary: RootBoundsSummary = .{};
+        for (reached) |root_id| {
+            const acc = self.query_best.get(root_id).?;
+            const root = self.nodes.items[root_id];
+            if (root.lo == root.hi) {
+                const c = acc.c - root.lo;
+                if (!summary.has_reached_const or c < summary.reached_const_c) {
+                    summary.has_reached_const = true;
+                    summary.reached_const_c = c;
+                    summary.reached_const_assumed = acc.assumed;
+                }
+            } else {
+                summary.nonconst.append(.{ .root = root_id, .c = acc.c, .assumed = acc.assumed });
+            }
+        }
+        return summary;
+    }
+
+    fn materializeLowerBounds(self: *Pass, summary: *const RootBoundsSummary, node: Node) ResourceError!MeetBounds {
+        var out: MeetBounds = .{};
+        var best: ?i128 = if (summary.has_reached_const) summary.reached_const_c - node.off_lo else null;
+        var best_assumed: u64 = summary.reached_const_assumed;
+        // The node's own range floor is a constant lower bound too.
+        const own = self.nodes.items[node.root];
+        if (own.lo > 0) {
+            const c = -(own.lo + node.off_lo);
+            if (best == null or c < best.?) {
+                best = c;
+                best_assumed = 0;
+            }
+        }
+        // The constant bound goes first, as in `materializeUpperBounds`.
+        if (best) |c| {
+            const zero = try self.constantRoot();
+            out.append(.{ .root = zero, .c = c, .assumed = best_assumed });
+        }
+        for (summary.nonconst.slice()) |bound| {
+            out.append(.{ .root = bound.root, .c = bound.c - node.off_lo, .assumed = bound.assumed });
+        }
+        return out;
     }
 
     /// Upper bounds `value <= root + c` provable for a node from the current
@@ -6155,7 +6403,7 @@ const Pass = struct {
     fn reachableBounds(self: *Pass, node_id: NodeId, natural_hi: i128) ResourceError!MeetBounds {
         self.query_used = 0;
         const node = self.nodes.items[node_id];
-        if (!self.rootHasFacts(node.root) and !self.isSumEnd(node.root)) {
+        if (!self.rootHasDirectedFacts(node.root, .forward) and !self.isSumEnd(node.root)) {
             const root = self.nodes.items[node.root];
             var out: MeetBounds = .{};
             if (root.lo == root.hi) {
@@ -6180,8 +6428,36 @@ const Pass = struct {
             }
             return out;
         }
+        self.syncBoundsCache();
+        if (node.root < self.upper_bounds_cache.len()) {
+            if (self.upper_bounds_cache.get(node.root)) |idx| {
+                const summary = self.upper_bounds_entries.items[idx];
+                const out = try self.materializeUpperBounds(&summary, node, natural_hi);
+                if (builtin.mode == .debug) {
+                    const saved_work = self.work;
+                    const saved_ver = self.facts_version;
+                    defer self.work = saved_work;
+                    try self.relaxFresh(node.root, .forward);
+                    std.debug.assert(self.facts_version == saved_ver);
+                    const expected = try self.normalizeUpperBoundsFromQuery(node, natural_hi);
+                    std.debug.assert(expected.len == out.len);
+                    for (expected.slice(), out.slice()) |exp, act| {
+                        std.debug.assert(std.meta.eql(exp, act));
+                    }
+                }
+                return out;
+            }
+        }
         try self.relaxFresh(node.root, .forward);
-        return try self.normalizeUpperBoundsFromQuery(node, natural_hi);
+        const summary = self.summarizeUpperFromQuery();
+        self.syncBoundsCache();
+        if (node.root >= self.upper_bounds_cache.len()) {
+            try self.upper_bounds_cache.ensureLen(self.allocator, @max(node.root + 1, self.nodes.items.len));
+        }
+        const slot: u32 = @intCast(self.upper_bounds_entries.items.len);
+        try self.upper_bounds_entries.append(self.allocator, summary);
+        self.upper_bounds_cache.set(node.root, slot);
+        return try self.materializeUpperBounds(&summary, node, natural_hi);
     }
 
     /// Bounds against literal values are keyed by one shared constant root,
@@ -6277,7 +6553,7 @@ const Pass = struct {
     fn lenLowerBounds(self: *Pass, len_node: NodeId) ResourceError!MeetBounds {
         self.query_used = 0;
         const node = self.nodes.items[len_node];
-        if (!self.rootHasFacts(node.root) and !self.isSumEnd(node.root)) {
+        if (!self.rootHasDirectedFacts(node.root, .backward) and !self.isSumEnd(node.root)) {
             const root = self.nodes.items[node.root];
             var out: MeetBounds = .{};
             if (root.lo == root.hi) {
@@ -6302,8 +6578,36 @@ const Pass = struct {
             }
             return out;
         }
+        self.syncBoundsCache();
+        if (node.root < self.lower_bounds_cache.len()) {
+            if (self.lower_bounds_cache.get(node.root)) |idx| {
+                const summary = self.lower_bounds_entries.items[idx];
+                const out = try self.materializeLowerBounds(&summary, node);
+                if (builtin.mode == .debug) {
+                    const saved_work = self.work;
+                    const saved_ver = self.facts_version;
+                    defer self.work = saved_work;
+                    try self.relaxFresh(node.root, .backward);
+                    std.debug.assert(self.facts_version == saved_ver);
+                    const expected = try self.normalizeLowerBoundsFromQuery(node);
+                    std.debug.assert(expected.len == out.len);
+                    for (expected.slice(), out.slice()) |exp, act| {
+                        std.debug.assert(std.meta.eql(exp, act));
+                    }
+                }
+                return out;
+            }
+        }
         try self.relaxFresh(node.root, .backward);
-        return try self.normalizeLowerBoundsFromQuery(node);
+        const summary = self.summarizeLowerFromQuery();
+        self.syncBoundsCache();
+        if (node.root >= self.lower_bounds_cache.len()) {
+            try self.lower_bounds_cache.ensureLen(self.allocator, @max(node.root + 1, self.nodes.items.len));
+        }
+        const slot: u32 = @intCast(self.lower_bounds_entries.items.len);
+        try self.lower_bounds_entries.append(self.allocator, summary);
+        self.lower_bounds_cache.set(node.root, slot);
+        return try self.materializeLowerBounds(&summary, node);
     }
 
     /// Lower bounds `root <= value + c` of an integer local's value from
@@ -7102,7 +7406,7 @@ const Pass = struct {
         if (self.dyn_len_terms.contains(root)) return null;
         // The names the term goes by: the local it was last read from, and
         // the local it was first read from.
-        const names = [_]?LocalId{ self.len_readers.get(root), self.len_roots.get(root), self.path_len_roots.get(root) };
+        const names = [_]?LocalId{ self.len_readers.get(root), self.getLenRoot(root), self.getPathLenRoot(root) };
         for (names) |name| {
             const local = name orelse continue;
             if (!self.measures(local, root)) continue;
@@ -7128,7 +7432,7 @@ const Pass = struct {
     /// The integer local whose value `root` is throughout loop `join_id`,
     /// when the loop's entry can read it.
     fn hoistValueOf(self: *Pass, join_id: JoinPointId, root: NodeId) ResourceError!?LocalId {
-        const names = [_]?LocalId{ self.exact_ints.get(root), self.value_roots.get(root), self.path_value_roots.get(root) };
+        const names = [_]?LocalId{ self.exact_ints.get(root), self.getValueRoot(root), self.getPathValueRoot(root) };
         for (names) |name| {
             const local = name orelse continue;
             if (!self.holdsExactly(local, root)) continue;
@@ -8187,9 +8491,9 @@ const Pass = struct {
             try self.addFact(.{ .a = len_node, .b = count, .c = 0, .origin = .{ .definition = stmt } });
             try self.len_terms.put(list_node, len_node);
             if (self.isSingleAssign(target)) {
-                try self.len_roots.put(len_node, self.stableLocalOf(target));
+                try self.putLenRoot(len_node, self.stableLocalOf(target));
             } else {
-                try self.path_len_roots.put(len_node, target);
+                try self.putPathLenRoot(len_node, target);
             }
             try self.bind(target, .{ .node = list_node });
             return;
@@ -8278,9 +8582,9 @@ const Pass = struct {
                     try self.len_readers.put(len_node, list_local);
                     try self.len_terms.put(root, len_node);
                     if (self.isSingleAssign(list_local)) {
-                        try self.len_roots.put(len_node, self.stableLocalOf(list_local));
+                        try self.putLenRoot(len_node, self.stableLocalOf(list_local));
                     } else {
-                        try self.path_len_roots.put(len_node, list_local);
+                        try self.putPathLenRoot(len_node, list_local);
                     }
                     try self.bind(s.target, .{ .node = len_node });
                     return;
