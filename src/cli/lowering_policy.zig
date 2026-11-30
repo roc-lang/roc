@@ -201,6 +201,7 @@ pub fn checkedRuntimeLoweringConfig(
             .site_code_keys = siteCodeKeysForOpt(opt),
             .owned_proc_signatures = opt == .dev,
             .tag_reachability = tagReachabilityForOpt(opt),
+            .sink_pure = optimizeLirForOpt(opt),
             .reads_branch_expectations = readsBranchExpectationsForOpt(opt),
             .prove_ranges = proveRangesForOpt(opt),
             .reuse_boxes = optimizeLirForOpt(opt),

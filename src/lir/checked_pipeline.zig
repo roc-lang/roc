@@ -29,6 +29,7 @@ pub const CompletedErasedMembers = postcheck.CompletedErasedMembers;
 /// Which runtime specializations compile-time evaluation must lower.
 pub const LiteralDemand = postcheck.LiteralDemand;
 const TagReachability = @import("tag_reachability.zig");
+const SinkPure = @import("sink_pure.zig");
 const ReachableProcs = @import("reachable_procs.zig");
 const DebugPrint = @import("debug_print.zig");
 const LIR = core.LIR;
@@ -311,6 +312,10 @@ pub const TargetConfig = struct {
     /// is enabled for optimized builds and kept off for dev and compile-time
     /// evaluation.
     tag_reachability: bool = false,
+    /// Sink `PureTotal` statements into the single switch arm that consumes
+    /// them before ARC. Enabled for optimized builds and kept off for dev and
+    /// compile-time evaluation.
+    sink_pure: bool = false,
     /// The consumer reads the cold-default marks of switches on `bool_likely`
     /// conditions, so the `branch_expectation` pass runs. Only the LLVM
     /// backend reads them; dev builds, the interpreter and compile-time
@@ -925,6 +930,8 @@ pub const PassStep = enum {
     tag_reachability,
     /// Dropping procedures and data nothing references, before ARC.
     reachable_procs_before_arc,
+    /// Sinking `PureTotal` chains into single switch arms before ARC.
+    sink_pure,
     /// Solving which function parameters never outlive their call, and
     /// building the callables passed only to them in their frames.
     frame_callables,
@@ -1536,6 +1543,7 @@ pub const LirPolicy = struct {
     thread_confined_rc: bool,
     layout_request_const_plans: bool,
     tag_reachability: bool,
+    sink_pure: bool,
     reads_branch_expectations: bool,
     prove_ranges: bool,
 
@@ -2376,6 +2384,13 @@ fn finishLoweredOutput(
         try ReachableProcs.run(&lowered.lir_result);
     }
     reachable_scope.end();
+    if (target.sink_pure) {
+        var sink_pure_scope = PassStepScope.begin(target.timing, .sink_pure);
+        var guarded_reads = try @import("comptime_value_guards.zig").guardedSlots(allocator, &lowered.lir_result, if (frozen.*) |*data| data else null);
+        defer if (guarded_reads) |*set| set.deinit(allocator);
+        _ = try SinkPure.run(allocator, &lowered.lir_result.store, if (guarded_reads) |*set| set else null);
+        sink_pure_scope.end();
+    }
     // Every erased call names the allocation root its closure's unit belongs
     // to, reached through the representation-transparent aliases of the
     // final body: rewrites above (inlining, join forwarding and pruning) can
