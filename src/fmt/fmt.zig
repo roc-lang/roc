@@ -2958,7 +2958,11 @@ const Formatter = struct {
                         const line_indent = format_context.operator_chain_indent orelse operand_indent;
                         fmt.curr_indent = line_indent;
                         var pushed = false;
-                        if (try fmt.continueAfterMultilineStringLine(left)) {
+                        if (left.ends_with_multiline_string_line) {
+                            // The operator starts the line after the string,
+                            // following any comments between them.
+                            fmt.curr_indent += 1;
+                            try fmt.breakBefore(op.operator);
                             pushed = true;
                         } else if (multiline and try fmt.flushContinuationComments(op.operator)) {
                             try fmt.pushIndent();
@@ -10216,6 +10220,12 @@ test "pipe target keeps a grouping that the postfix after it would join differen
         defer std.testing.allocator.free(result);
         try std.testing.expectEqualStrings(case.expected, result);
     }
+}
+
+test "comments between a multiline string and a binary operator are kept" {
+    const result = try moduleFmtsStable(std.testing.allocator, "x =\n\t\\\\a\n\t# c1\n\t# c2\n\t/ y\n", false);
+    defer std.testing.allocator.free(result);
+    try std.testing.expectEqualStrings("x =\n\t\\\\a\n\t\t# c1\n\t\t# c2\n\t\t/ y\n", result);
 }
 
 test "issue 12302: no lone comma after a multiline string as the last call argument" {
