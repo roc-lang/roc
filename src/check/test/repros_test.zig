@@ -2215,3 +2215,95 @@ test "check - repro - issue 13372 - a construction typed through an alias owns i
         }
     }
 }
+
+test "check - repro - a type variable first written in an undeclared type's arguments is introduced again" {
+    // The undeclared `Q` leaves its arguments out of the annotation, so the
+    // `a` written in them introduces nothing; the later `a` is the method's
+    // own variable, not one the body-local type takes from its context.
+    var env = try TestEnv.init("Test",
+        \\f = |{}| {
+        \\    T := {}.{
+        \\        m : Q(a) -> a
+        \\        m = |_| 1
+        \\    }
+        \\    1
+        \\}
+    );
+    defer env.deinit();
+
+    const diagnostics = try env.module_env.getDiagnostics();
+    defer std.testing.allocator.free(diagnostics);
+    var undeclared_types: usize = 0;
+    for (diagnostics) |diagnostic| {
+        if (diagnostic == .undeclared_type) {
+            try std.testing.expectEqualStrings("Q", env.module_env.getIdent(diagnostic.undeclared_type.name));
+            undeclared_types += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), undeclared_types);
+}
+
+test "check - repro - a type variable first written in a duplicate tag's payload is introduced again" {
+    // The duplicate `A` is dropped before its payload is canonicalized, so the
+    // `b` written in it introduces nothing; the later `b` is the method's own
+    // variable, not one the body-local type takes from its context.
+    const sources = [_][]const u8{
+        \\f = |{}| {
+        \\    T := {}.{
+        \\        m : [A(a), A(b)] -> b
+        \\        m = |_| 1
+        \\    }
+        \\    1
+        \\}
+        ,
+        \\f = |{}| {
+        \\    T := {}.{
+        \\        m : [A(a), A(List(b))] -> List(b)
+        \\        m = |_| []
+        \\    }
+        \\    1
+        \\}
+    };
+    for (sources) |source| {
+        var env = try TestEnv.init("Test", source);
+        defer env.deinit();
+
+        const diagnostics = try env.module_env.getDiagnostics();
+        defer std.testing.allocator.free(diagnostics);
+        var duplicate_tags: usize = 0;
+        for (diagnostics) |diagnostic| {
+            if (diagnostic == .duplicate_tag) {
+                try std.testing.expectEqualStrings("A", env.module_env.getIdent(diagnostic.duplicate_tag.tag_name));
+                duplicate_tags += 1;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 1), duplicate_tags);
+    }
+}
+
+test "check - repro - a top-level type variable first written in a dropped annotation part stays rigid" {
+    // Each dropped part (an undeclared type's arguments, a duplicate tag's
+    // payload) introduces nothing, so the later `b` is the annotation's own
+    // rigid variable rather than a lookup of an introduction no annotation has.
+    const cases = [_]struct { source: []const u8, expected: []const u8 }{
+        .{
+            .source =
+            \\m : Q(b) -> List(b)
+            \\m = |_| []
+            ,
+            .expected = "Error -> List(b)",
+        },
+        .{
+            .source =
+            \\m : [A(a), A(b)] -> List(b)
+            \\m = |_| []
+            ,
+            .expected = "[A(a)] -> List(b)",
+        },
+    };
+    for (cases) |case| {
+        var env = try TestEnv.init("Test", case.source);
+        defer env.deinit();
+        try env.assertDefTypeOptions("m", case.expected, .{ .allow_type_errors = false, .allow_can_errors = true });
+    }
+}
