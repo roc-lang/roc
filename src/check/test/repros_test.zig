@@ -2216,6 +2216,17 @@ test "check - repro - issue 13372 - a construction typed through an alias owns i
     }
 }
 
+test "check - repro - a call of a rigid-typed parameter is rejected without an effect dependency" {
+    // Found by `fuzz-canonicalize`. The rejected call shape leaves the rigid
+    // `a` unpoisoned, so the call must not depend on it as a callee's effect.
+    var env = try TestEnv.init("Test",
+        \\apply : a, b -> b
+        \\apply = |x, y| x(y)
+    );
+    defer env.deinit();
+    try env.assertOneTypeError("Not A Function");
+}
+
 test "check - repro - a type variable first written in an undeclared type's arguments is introduced again" {
     // The undeclared `Q` leaves its arguments out of the annotation, so the
     // `a` written in them introduces nothing; the later `a` is the method's

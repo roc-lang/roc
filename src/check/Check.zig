@@ -37394,6 +37394,14 @@ fn resumeCallCheck(self: *Self, task: *ExprTask, state: *CallCheck, env: *Env, c
 
     _ = try self.unify(expr_var, state.shape_func.ret, env);
 
+    // A callee the call shape rejected for being no function (such as a
+    // rigid variable, which the rejected owned relation leaves as it was)
+    // has no effect to depend on: the call is a runtime error, so it
+    // contributes no effect and publishes no callable constraint, exactly
+    // as a rejected record builder. A function rejected for its arity
+    // keeps its effect.
+    if (state.shape_result.isProblem() and !self.varIsFunctionType(func_var)) return .done;
+
     // Argument unification above is the point at which an effect-polymorphic
     // callback can become pure or effectful. Resolve the directed formula
     // now, never from the pre-unification function tag.
