@@ -3826,6 +3826,10 @@ or return, grouping parentheses preserve it, and an `if` with an `else` or
 a `match` propagates it to its branch bodies. A return's operand also occupies
 that position. Bindings, operands of other expressions, conditions, guards,
 loops and `if` without `else` do not propagate it. Nested lambdas start their own independent result positions.
+A return in such a position is still not redundant when deleting its keyword
+would join its operand to a multiline string: the token before the keyword
+(after any redundant `return` keywords it follows) ends a multiline string
+line, and the operand starts with a multiline string, which would continue it.
 Canonicalization consumes this inventory to warn on redundant returns and to
 canonicalize each one to its operand, so a redundant `return` produces the same
 CIR, types and generated code as the program written without it; no later stage

@@ -10247,6 +10247,33 @@ test "unwrapped if condition ending on a multiline string line puts the then blo
     try std.testing.expectEqualStrings("x = if || \\\\a\n\t{\n\t\t1\n\t} else 2\n", lambda);
 }
 
+test "redundant return after a multiline string line keeps its keyword" {
+    // Without `return`, the value would continue the string before it.
+    const cases = [_][]const u8{
+        "f = || {\n\texpect \\\\a\n\treturn \\\\b\n}\n",
+        "f = || {\n\texpect \\\\a\n\t# c\n\treturn \\\\b\n}\n",
+        "f = || {\n\ty = \\\\a\n\treturn \\\\b\n}\n",
+        "f = || {\n\ty = \\\\a\n\treturn \\\\b + 1\n}\n",
+    };
+    for (cases) |input| {
+        const result = try moduleFmtsStablePreservingAst(std.testing.allocator, input, false);
+        defer std.testing.allocator.free(result);
+        try std.testing.expectEqualStrings(input, result);
+    }
+}
+
+test "redundant return after a multiline string line is dropped when its value starts no multiline string" {
+    const cases = [_]struct { input: []const u8, expected: []const u8 }{
+        .{ .input = "f = || {\n\texpect \\\\a\n\treturn 5\n}\n", .expected = "f = || {\n\texpect \\\\a\n\t5\n}\n" },
+        .{ .input = "f = || {\n\ty = \\\\a\n\treturn b\n}\n", .expected = "f = || {\n\ty = \\\\a\n\tb\n}\n" },
+    };
+    for (cases) |case| {
+        const result = try moduleFmtsStable(std.testing.allocator, case.input, false);
+        defer std.testing.allocator.free(result);
+        try std.testing.expectEqualStrings(case.expected, result);
+    }
+}
+
 test "comments between a multiline string and a binary operator are kept" {
     const result = try moduleFmtsStable(std.testing.allocator, "x =\n\t\\\\a\n\t# c1\n\t# c2\n\t/ y\n", false);
     defer std.testing.allocator.free(result);
