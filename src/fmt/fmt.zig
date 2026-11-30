@@ -2831,10 +2831,9 @@ const Formatter = struct {
                         try fmt.pushAll(kw(.KwIf));
                         f.locals = .{ .conditional = .{ .base_indent = fmt.curr_indent } };
                         const condition = fmt.ifCondition(i.condition, i.then);
-                        const cond_region = fmt.nodeRegion(@backingInt(switch (condition) {
-                            .as_written, .parenthesized => i.condition,
-                            .unwrapped => |inner| inner,
-                        }));
+                        // Comments before the condition precede its outermost
+                        // token, even when unwrapping drops that token.
+                        const cond_region = fmt.nodeRegion(@backingInt(i.condition));
                         try fmt.indentedBeforeOrSpace(cond_region.start);
                         f.phase = 1;
                         return call(switch (condition) {
@@ -9882,6 +9881,24 @@ test "inserted if condition parentheses expand around interior comments" {
         .{
             .input = "x = if if a # comment\n1 else 2 3 else 4\n",
             .expected = "x = if (\n\tif (a) # comment\n\t\t1 else 2\n) 3 else 4\n",
+        },
+    };
+    for (cases) |case| {
+        const result = try moduleFmtsStable(std.testing.allocator, case.input, false);
+        defer std.testing.allocator.free(result);
+        try std.testing.expectEqualStrings(case.expected, result);
+    }
+}
+
+test "comment before unwrapped if condition parentheses is kept" {
+    const cases = [_]struct { input: []const u8, expected: []const u8 }{
+        .{
+            .input = "x = if\n# comment\n(a) {\n\t1\n} else 2\n",
+            .expected = "x = if\n# comment\n\ta {\n\t\t1\n\t} else 2\n",
+        },
+        .{
+            .input = "x = if # comment\n((a)) {\n\t1\n} else 2\n",
+            .expected = "x = if # comment\n\ta {\n\t\t1\n\t} else 2\n",
         },
     };
     for (cases) |case| {
