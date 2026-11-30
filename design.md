@@ -8446,6 +8446,19 @@ validation, because runtime code can arrive there with any value of its type.
 Empirical validation decides only the sites that compile-time evaluation alone
 reaches.
 
+One site can be evaluated by more than one root. Every pattern root of a
+top-level destructure matches the shared right-hand side against the complete
+pattern, so a site the first of them replaces is evaluated by each: checked
+publication names all of them in the site's `compile_time_replaced_by_roots`
+policy, the first being the root that replaces the site's source occurrence,
+and any of them may decide it. Every instance root of a polymorphic constant
+runs the constant's body. (A function's sites are checked as runtime code, so
+checking reports a missing case there statically, and a root reaching it
+crashes.) The first failure reports the site's diagnostic; it stays pending,
+marked reported, so each later root's identical failure matches it and
+reports nothing more (`appendCompileTimeExhaustivenessProblem`). Pinned by
+`src/compile/test/shared_exhaustiveness_site_test.zig`.
+
 A requested callable binding root replaces its source occurrence too: runtime
 code reads the root's completed callable instead of computing it, so the
 destructure it extracts from, and every site its expression evaluates, runs

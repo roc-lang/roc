@@ -7992,7 +7992,8 @@ fn reportCompileTimeExhaustiveness(
 /// is the running compile-time root when that root belongs to `module`, and
 /// null otherwise: a root of another module cannot name this module's root
 /// ids, so it can never be the root a site's validation was explicitly
-/// delegated to.
+/// delegated to. Any root the site's policy names may decide it: each of
+/// them evaluates the site.
 fn comptimeSiteMayResolvePending(
     module: *const checked.CheckedModuleArtifact,
     root_id: ?checked.ComptimeRootId,
@@ -8001,7 +8002,13 @@ fn comptimeSiteMayResolvePending(
     const site = module.exhaustiveness_sites.get(checked_site);
     if (site.requires_pairing) return false;
     return switch (site.policy) {
-        .compile_time_replaced_by_root => |owner_root| if (root_id) |id| owner_root == id else false,
+        .compile_time_replaced_by_roots => |span| {
+            const id = root_id orelse return false;
+            for (module.exhaustiveness_sites.replacingRoots(span)) |replacing| {
+                if (replacing == id) return true;
+            }
+            return false;
+        },
         .compile_time_only => true,
         .runtime_reachable,
         .not_pending,
@@ -8038,11 +8045,17 @@ fn appendCompileTimeExhaustivenessProblem(
                 .runtime_reachable => {},
                 .not_pending,
                 .compile_time_only,
-                .compile_time_replaced_by_root,
+                .compile_time_replaced_by_roots,
                 => finalizationInvariant("compile-time exhaustiveness failure had an impossible site policy"),
             };
         }
-        const matched = try problem_store.appendEmpiricalExhaustivenessFailureRetaining(checked_site, owner.module.exhaustiveness_sites.get(checked_site).requires_pairing);
+        // More than one root can evaluate one site: each instance root of a
+        // polymorphic constant runs the constant's body, and each pattern
+        // root of a destructure runs its right-hand side and pattern. The
+        // first failure reports the site; the diagnostic stays pending, marked
+        // reported, so each later root's identical failure matches it
+        // without reporting it again. `finishPendingExhaustiveness` drops it.
+        const matched = try problem_store.appendEmpiricalExhaustivenessFailureRetaining(checked_site, true);
         if (!matched) {
             finalizationInvariant("empirical exhaustiveness failure had no pending static diagnostic");
         }
@@ -8067,7 +8080,7 @@ fn discardUnreachedRootComptimeSites(
             const site = owner.module.exhaustiveness_sites.get(checked_site);
             if (site.requires_pairing) continue;
             switch (site.policy) {
-                .compile_time_replaced_by_root,
+                .compile_time_replaced_by_roots,
                 .compile_time_only,
                 => problem_store.discardPendingStaticExhaustiveness(checked_site),
                 .runtime_reachable,
@@ -8098,7 +8111,8 @@ pub fn finishPendingExhaustiveness(module: *const checked.CheckedModuleArtifact,
             continue;
         }
         const decided_statically = if (site) |checked_site| switch (checked_site.policy) {
-            .compile_time_replaced_by_root => |root| switch (module.compile_time_roots.root(root).payload) {
+            // The first replacing root replaces the site's source occurrence.
+            .compile_time_replaced_by_roots => |span| switch (module.compile_time_roots.root(module.exhaustiveness_sites.replacingRoots(span)[0]).payload) {
                 .runtime => true,
                 .const_node, .fn_value, .discarded, .expect => false,
                 // A root this compilation never evaluated ran none of the

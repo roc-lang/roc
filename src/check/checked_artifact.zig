@@ -11339,7 +11339,14 @@ pub const CheckedComptimeSiteKind = enum {
 
 /// Describes whether an exhaustiveness site remains pending, can run at runtime, or is handled at compile time.
 pub const ExhaustivenessResolutionPolicy = union(enum) {
-    compile_time_replaced_by_root: ComptimeRootId,
+    /// The requested compile-time roots whose evaluation runs the site, in
+    /// the site table's `replacing_roots`
+    /// (`CheckedExhaustivenessSiteTable.replacingRoots`). The first is the
+    /// root whose source occurrence holds the site and which replaces it;
+    /// every pattern root of a top-level destructure matches the shared
+    /// right-hand side against the complete pattern, so the rest are that
+    /// destructure's other pattern roots, each evaluating the site too.
+    compile_time_replaced_by_roots: artifact_serialize.Span,
     compile_time_only,
     runtime_reachable,
     /// No checked body reaches the site, so no evaluation decides it and its
@@ -11392,11 +11399,18 @@ pub const CheckedExhaustivenessSiteTable = struct {
     /// For each destructure pattern a site names, the first such site, by
     /// pattern, ascending.
     sites_by_destructure_pattern: collections.SafeList(NodeExhaustivenessSite) = .{},
+    /// The roots each `compile_time_replaced_by_roots` policy names, by span.
+    replacing_roots: collections.SafeList(ComptimeRootId) = .{},
 
-    /// A table of `sites`, indexed for lookup. A site's id is its position
-    /// in `sites`. The table owns `sites` once this returns; on failure the
-    /// caller still does.
-    pub fn fromOwnedSites(allocator: Allocator, sites: []CheckedExhaustivenessSite) Allocator.Error!CheckedExhaustivenessSiteTable {
+    /// A table of `sites`, indexed for lookup, whose replacing-root policies
+    /// name spans of `replacing_roots`. A site's id is its position in
+    /// `sites`. The table owns `sites` and `replacing_roots` once this
+    /// returns; on failure the caller still does.
+    pub fn fromOwnedSites(allocator: Allocator, sites: []CheckedExhaustivenessSite, replacing_roots: []ComptimeRootId) Allocator.Error!CheckedExhaustivenessSiteTable {
+        if (builtin.mode == .debug) for (sites) |site| switch (site.policy) {
+            .compile_time_replaced_by_roots => |span| std.debug.assert(span.len != 0 and span.start + span.len <= replacing_roots.len),
+            .compile_time_only, .runtime_reachable, .not_pending => {},
+        };
         const by_match_expr = try nodeSiteIndex(allocator, sites, .match_expr);
         errdefer allocator.free(by_match_expr);
         const by_destructure_pattern = try nodeSiteIndex(allocator, sites, .destructure_pattern);
@@ -11404,7 +11418,16 @@ pub const CheckedExhaustivenessSiteTable = struct {
             .sites = .fromOwnedSlice(sites),
             .sites_by_match_expr = .fromOwnedSlice(by_match_expr),
             .sites_by_destructure_pattern = .fromOwnedSlice(by_destructure_pattern),
+            .replacing_roots = .fromOwnedSlice(replacing_roots),
         };
+    }
+
+    /// The roots a `compile_time_replaced_by_roots` policy names; the first
+    /// replaces the site's source occurrence.
+    pub fn replacingRoots(self: *const CheckedExhaustivenessSiteTable, span: artifact_serialize.Span) []const ComptimeRootId {
+        const roots = self.replacing_roots.items();
+        if (span.len == 0 or span.start + span.len > roots.len) checkedArtifactInvariant("exhaustiveness site replacing-root span out of range", .{});
+        return roots[span.start..][0..span.len];
     }
 
     const IndexedNode = enum { match_expr, destructure_pattern };
@@ -11469,6 +11492,7 @@ pub const CheckedExhaustivenessSiteTable = struct {
         sites: SerializedSlice(CheckedExhaustivenessSite) = .{},
         sites_by_match_expr: SerializedSlice(NodeExhaustivenessSite) = .{},
         sites_by_destructure_pattern: SerializedSlice(NodeExhaustivenessSite) = .{},
+        replacing_roots: SerializedSlice(ComptimeRootId) = .{},
 
         const Serde = artifact_serialize.SliceStoreSerde(CheckedExhaustivenessSiteTable, @This());
         pub const serialize = Serde.serialize;
@@ -18915,7 +18939,7 @@ pub const NestedProcSite = struct {
 };
 
 comptime {
-    std.debug.assert(@sizeOf(CheckedExhaustivenessSite) == 80);
+    std.debug.assert(@sizeOf(CheckedExhaustivenessSite) == 84);
     std.debug.assert(@sizeOf(NestedProcSite) == 84);
 }
 
@@ -30208,7 +30232,7 @@ fn publishCheckedExhaustivenessSites(
     const obligations = bodies.env.exhaustiveness_obligations.items();
     const sites = try allocator.alloc(CheckedExhaustivenessSite, obligations.len);
     errdefer allocator.free(sites);
-    if (obligations.len == 0) return CheckedExhaustivenessSiteTable.fromOwnedSites(allocator, sites);
+    if (obligations.len == 0) return CheckedExhaustivenessSiteTable.fromOwnedSites(allocator, sites, &.{});
 
     const node_count = bodies.env.store.nodes.len();
     const any_pattern_site = for (obligations) |obligation| switch (obligation.source) {
@@ -30220,9 +30244,19 @@ fn publishCheckedExhaustivenessSites(
     try claimTemplateTrees(allocator, bodies, templates, &template_owners);
     var root_owners = try CheckedTreeOwners.init(allocator, node_count, any_pattern_site);
     defer root_owners.deinit(allocator);
-    try claimReplacingRootTrees(allocator, bodies, compile_time_roots, root_requests, &root_owners);
+    const root_count = compile_time_roots.roots.items().len;
+    const next_destructure_root = try allocator.alloc(collections.OptionalU32, root_count);
+    defer allocator.free(next_destructure_root);
+    try claimReplacingRootTrees(allocator, bodies, compile_time_roots, root_requests, &root_owners, next_destructure_root);
     const root_pairing = try rootRequestPairing(allocator, compile_time_roots, root_requests);
     defer allocator.free(root_pairing);
+    // Per claimant root, by root id, the span of `replacing_roots` naming it
+    // and the other pattern roots of its destructure, once a site needs it.
+    const replacing_spans = try allocator.alloc(?artifact_serialize.Span, root_count);
+    defer allocator.free(replacing_spans);
+    @memset(replacing_spans, null);
+    var replacing_roots = std.ArrayList(ComptimeRootId).empty;
+    defer replacing_roots.deinit(allocator);
 
     for (obligations, sites, 0..) |obligation, *site, index| {
         const id: CheckedExhaustivenessSiteId = @fromBackingInt(@intCast(index));
@@ -30271,7 +30305,17 @@ fn publishCheckedExhaustivenessSites(
         else
             null;
         const policy: ExhaustivenessResolutionPolicy = if (replacing_root) |root|
-            .{ .compile_time_replaced_by_root = root.id }
+            .{ .compile_time_replaced_by_roots = replacing_spans[@backingInt(root.id)] orelse span: {
+                const start: u32 = @intCast(replacing_roots.items.len);
+                var member: ?u32 = @backingInt(root.id);
+                while (member) |member_index| : (member = next_destructure_root[member_index].get()) {
+                    std.debug.assert(@backingInt(compile_time_roots.roots.items()[member_index].id) == member_index);
+                    try replacing_roots.append(allocator, compile_time_roots.roots.items()[member_index].id);
+                }
+                const span: artifact_serialize.Span = .{ .start = start, .len = @as(u32, @intCast(replacing_roots.items.len)) - start };
+                replacing_spans[@backingInt(root.id)] = span;
+                break :span span;
+            } }
         else if (owner_template) |template_ref|
             if (reachability.templateIsRuntimeReachable(template_ref))
                 .runtime_reachable
@@ -30309,7 +30353,9 @@ fn publishCheckedExhaustivenessSites(
         };
     }
 
-    return CheckedExhaustivenessSiteTable.fromOwnedSites(allocator, sites);
+    const owned_roots = try replacing_roots.toOwnedSlice(allocator);
+    errdefer allocator.free(owned_roots);
+    return CheckedExhaustivenessSiteTable.fromOwnedSites(allocator, sites, owned_roots);
 }
 
 /// For every node of the checked trees claimed so far, the first claimant
@@ -30598,9 +30644,19 @@ fn claimReplacingRootTrees(
     compile_time_roots: *const CompileTimeRootTable,
     root_requests: *const RootRequestTable,
     owners: *CheckedTreeOwners,
+    /// Out, per root index: the next requested pattern root, in table order,
+    /// of the same top-level destructure, or none. A destructure's first
+    /// such root claims its trees; it and the roots this links after it all
+    /// evaluate every site those trees hold.
+    next_destructure_root: []collections.OptionalU32,
 ) Allocator.Error!void {
     var requested_roots = try requestedCompileTimeRoots(allocator, compile_time_roots, root_requests);
     defer requested_roots.deinit(allocator);
+    @memset(next_destructure_root, .none);
+    // Per destructure, by its right-hand side, its last pattern root so far.
+    const LastDestructureRoot = struct { claimant: u32, scrutinee_pattern: CIR.Pattern.Idx };
+    var last_destructure_root = std.AutoHashMapUnmanaged(CIR.Expr.Idx, LastDestructureRoot).empty;
+    defer last_destructure_root.deinit(allocator);
     for (compile_time_roots.roots.items(), 0..) |root, index| {
         const claimant: u32 = @intCast(index);
         const function_bodies: FunctionBodySearch = switch (compileTimeRootSourceReplacement(root.kind)) {
@@ -30620,6 +30676,15 @@ fn claimReplacingRootTrees(
                     .pattern_validation => |validation| .{ validation.base_expr, validation.scrutinee_pattern },
                     .expr, .pattern_error, .valueless_binding => unreachable, // the enclosing prong matches only pattern_extraction and pattern_validation
                 };
+                // Every pattern root of one destructure carries its
+                // right-hand side and complete pattern, so each runs the
+                // same sites; the first claims them.
+                const last = try last_destructure_root.getOrPut(allocator, base_expr);
+                if (last.found_existing) {
+                    std.debug.assert(last.value_ptr.scrutinee_pattern == exact_pattern);
+                    next_destructure_root[last.value_ptr.claimant] = .some(claimant);
+                }
+                last.value_ptr.* = .{ .claimant = claimant, .scrutinee_pattern = exact_pattern };
                 // Pattern roots evaluate both their match of the base
                 // expression against the pattern and the base expression
                 // itself. The pattern node alone stands for the former;
@@ -34621,7 +34686,7 @@ pub const CheckedModuleArtifact = struct {
             // POD inline `key`/`source_hash`/`module_identity` contribute 0. Fixed at
             // compile time, independent of stored data size. Bodies are the module's
             // CIR, so no body column contributes a pointer.
-            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 240);
+            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 241);
         }
 
         /// Every field but the inline POD `key`, `source_hash`, and
@@ -40728,7 +40793,7 @@ test "CheckedModuleArtifact.Serialized: round-trip preserves POD identity and su
         .region = base.Region.from_raw_offsets(11, 22),
         .owner = .{ .root = @fromBackingInt(@intCast(4)) },
         .checked_expr = .some(@fromBackingInt(@intCast(3))),
-        .policy = .{ .compile_time_replaced_by_root = @fromBackingInt(@intCast(4)) },
+        .policy = .{ .compile_time_replaced_by_roots = .{ .start = 0, .len = 2 } },
     });
     const destructure_site_id: CheckedExhaustivenessSiteId = @fromBackingInt(@intCast(@as(u32, @intCast(exhaustiveness_site_entries.items.len))));
     try exhaustiveness_site_entries.append(gpa, .{
@@ -40739,8 +40804,13 @@ test "CheckedModuleArtifact.Serialized: round-trip preserves POD identity and su
         .policy = .compile_time_only,
     });
     const owned_sites = try exhaustiveness_site_entries.toOwnedSlice(gpa);
-    var exhaustiveness_sites_src = CheckedExhaustivenessSiteTable.fromOwnedSites(gpa, owned_sites) catch |err| {
+    const owned_replacing_roots = gpa.dupe(ComptimeRootId, &.{ @fromBackingInt(@intCast(4)), @fromBackingInt(@intCast(6)) }) catch |err| {
         gpa.free(owned_sites);
+        return err;
+    };
+    var exhaustiveness_sites_src = CheckedExhaustivenessSiteTable.fromOwnedSites(gpa, owned_sites, owned_replacing_roots) catch |err| {
+        gpa.free(owned_sites);
+        gpa.free(owned_replacing_roots);
         return err;
     };
     defer exhaustiveness_sites_src.deinit(gpa);
@@ -40838,7 +40908,11 @@ test "CheckedModuleArtifact.Serialized: round-trip preserves POD identity and su
         .procedure_template => return error.TestExpectedEqual,
     }
     switch (match_site.policy) {
-        .compile_time_replaced_by_root => |root| try std.testing.expectEqual(@as(ComptimeRootId, @fromBackingInt(@intCast(4))), root),
+        .compile_time_replaced_by_roots => |span| try std.testing.expectEqualSlices(
+            ComptimeRootId,
+            &.{ @fromBackingInt(@intCast(4)), @fromBackingInt(@intCast(6)) },
+            loaded.exhaustiveness_sites.replacingRoots(span),
+        ),
         .compile_time_only, .runtime_reachable, .not_pending => return error.TestExpectedEqual,
     }
 
@@ -41015,7 +41089,7 @@ test "exhaustiveness site lookups find the first site naming a node" {
     sites[1] = .{ .id = @fromBackingInt(1), .kind = .match, .region = region, .checked_expr = .some(@fromBackingInt(5)), .policy = policy };
     sites[2] = .{ .id = @fromBackingInt(2), .kind = .destructure, .region = region, .checked_pattern = .some(@fromBackingInt(9)), .policy = policy };
     sites[3] = .{ .id = @fromBackingInt(3), .kind = .match, .region = region, .checked_expr = .some(@fromBackingInt(2)), .policy = policy };
-    var table = CheckedExhaustivenessSiteTable.fromOwnedSites(gpa, sites) catch |err| {
+    var table = CheckedExhaustivenessSiteTable.fromOwnedSites(gpa, sites, &.{}) catch |err| {
         gpa.free(sites);
         return err;
     };
@@ -41035,8 +41109,8 @@ test "SERIALIZED_VERSION_HASH golden value" {
     // `serialized_layout_version` only for semantic changes the structural hash
     // cannot observe, as documented at that discriminant.
     const golden: [32]u8 = .{
-        0xD9, 0xEA, 0x1F, 0xD4, 0xDB, 0x6A, 0x42, 0xC7, 0x6A, 0xB3, 0x75, 0x82, 0x0E, 0x26, 0x09, 0xA1,
-        0xCC, 0x96, 0xE3, 0x7E, 0x46, 0x2E, 0x08, 0xDD, 0x27, 0xBE, 0xF4, 0xE8, 0x84, 0x59, 0x8A, 0x56,
+        0xDD, 0x18, 0x32, 0xF9, 0x05, 0x92, 0x4C, 0xCC, 0xE3, 0xAF, 0xA6, 0xED, 0x2B, 0x0B, 0xA7, 0x9D,
+        0x0A, 0xF4, 0x2E, 0xA1, 0x8B, 0x8E, 0xA7, 0xAE, 0xC8, 0x95, 0xE6, 0x07, 0x27, 0xD5, 0xB1, 0xE7,
     };
     try std.testing.expectEqualSlices(u8, &golden, &CheckedModuleArtifact.SERIALIZED_VERSION_HASH);
 }
