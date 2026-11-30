@@ -5295,7 +5295,10 @@ const Formatter = struct {
         const owns_collection = expr_tag == .list or expr_tag == .tuple or expr_tag == .record or
             expr_tag == .record_builder or expr_tag == .apply or expr_tag == .method_call or
             expr_tag == .nominal_apply or expr_tag == .lambda;
-        if (owns_collection and fmt.regionHasInteriorComment(expr.to_tokenized_region())) return true;
+        // A comment always ends its line, and the parentheses the formatter
+        // writes around a grouped expression reparse as a tuple that its
+        // interior comments expand, so they expand it here as well.
+        if ((owns_collection or grouped) and fmt.regionHasInteriorComment(expr.to_tokenized_region())) return true;
         if (!grouped and !owns_collection and fmt.ast.regionIsMultiline(expr.to_tokenized_region())) return true;
 
         return switch (expr) {
@@ -9864,6 +9867,28 @@ test "if condition is parenthesized unless the then branch is a block" {
             "commented = |n| if (\n\tn < 0 # why\n) {\n\t-n\n} else n\n",
         result,
     );
+}
+
+test "inserted if condition parentheses expand around interior comments" {
+    const cases = [_]struct { input: []const u8, expected: []const u8 }{
+        .{
+            .input = "x = if a # comment\n.b 1 else 2\n",
+            .expected = "x = if (\n\ta # comment\n\t\t.b\n) 1 else 2\n",
+        },
+        .{
+            .input = "x = if a and # comment\nb 1 else 2\n",
+            .expected = "x = if (\n\ta and # comment\n\t\tb\n) 1 else 2\n",
+        },
+        .{
+            .input = "x = if if a # comment\n1 else 2 3 else 4\n",
+            .expected = "x = if (\n\tif (a) # comment\n\t\t1 else 2\n) 3 else 4\n",
+        },
+    };
+    for (cases) |case| {
+        const result = try moduleFmtsStable(std.testing.allocator, case.input, false);
+        defer std.testing.allocator.free(result);
+        try std.testing.expectEqualStrings(case.expected, result);
+    }
 }
 
 test "issue 12916: commented if conditions do not gain parentheses" {
