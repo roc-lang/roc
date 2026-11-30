@@ -2974,13 +2974,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 => {
                     std.debug.assert(args.len >= 1);
                     const src_loc = try self.emitValueLocal(GuardedList.at(args, 0));
-                    const src_reg = try self.ensureInGeneralReg(src_loc);
-                    // Sign-extend: shift left to put sign bit at bit 63, then arithmetic shift right
-                    const src_bits = srcBits(ll.op);
-                    const shift_amount: u8 = widths.scalar_bits - src_bits;
-                    try self.emitShiftImm(.shl, widths.scalar_width, src_reg, src_reg, shift_amount);
-                    try self.emitShiftImm(.sar, widths.scalar_width, src_reg, src_reg, shift_amount);
-                    return .{ .general_reg = src_reg };
+                    return self.generateIntExtend(ll.op, src_loc);
                 },
 
                 // Safe integer widening (unsigned source -> larger target)
@@ -2999,13 +2993,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 => {
                     std.debug.assert(args.len >= 1);
                     const src_loc = try self.emitValueLocal(GuardedList.at(args, 0));
-                    const src_reg = try self.ensureInGeneralReg(src_loc);
-                    // Zero-extend: mask off upper bits
-                    const src_bits = srcBits(ll.op);
-                    const shift_amount: u8 = widths.scalar_bits - src_bits;
-                    try self.emitShiftImm(.shl, widths.scalar_width, src_reg, src_reg, shift_amount);
-                    try self.emitShiftImm(.shr, widths.scalar_width, src_reg, src_reg, shift_amount);
-                    return .{ .general_reg = src_reg };
+                    return self.generateIntExtend(ll.op, src_loc);
                 },
 
                 // Wrapping conversions (truncation to smaller type)
@@ -3050,21 +3038,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 => {
                     std.debug.assert(args.len >= 1);
                     const src_loc = try self.emitValueLocal(GuardedList.at(args, 0));
-                    const src_reg = try self.ensureInGeneralReg(src_loc);
-                    // Truncation: just mask the relevant bits
-                    const dst_bits = numeric_conversion.getConversionSpec(ll.op).?.dst.bits();
-                    if (dst_bits < widths.scalar_bits) {
-                        const shift_amount: u8 = widths.scalar_bits - dst_bits;
-                        try self.emitShiftImm(.shl, widths.scalar_width, src_reg, src_reg, shift_amount);
-                        try self.emitShiftImm(.shr, widths.scalar_width, src_reg, src_reg, shift_amount);
-                    }
-                    // 64-bit wrapping is a no-op (reinterpret bits)
-                    return .{ .general_reg = src_reg };
+                    return self.generateIntWrap(ll.op, src_loc);
                 },
 
-                // ── Signed integer to float conversions ──
-                // Sign-extend the source value to 64 bits, then convert at the
-                // destination precision so F32 rounding happens exactly once.
+                // ── Integer to float conversions ──
                 .i8_to_f32,
                 .i8_to_f64,
                 .i16_to_f32,
@@ -3073,154 +3050,18 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .i32_to_f64,
                 .i64_to_f32,
                 .i64_to_f64,
-                => {
-                    expectMinArgCount(ll.op, args, 1);
-                    const src_loc = try self.emitValueLocal(GuardedList.at(args, 0));
-                    const src_reg = try self.ensureInGeneralReg(src_loc);
-
-                    // Sign-extend source to the full register
-                    const src_bits = srcBits(ll.op);
-                    if (src_bits < widths.scalar_bits) {
-                        const shift_amount: u8 = widths.scalar_bits - src_bits;
-                        try self.emitShiftImm(.shl, widths.scalar_width, src_reg, src_reg, shift_amount);
-                        try self.emitShiftImm(.sar, widths.scalar_width, src_reg, src_reg, shift_amount);
-                    }
-
-                    const is_f32 = ll.op == .i8_to_f32 or
-                        ll.op == .i16_to_f32 or
-                        ll.op == .i32_to_f32 or
-                        ll.op == .i64_to_f32;
-                    const freg = try self.allocTempFloat();
-                    switch (isa) {
-                        .arm32 => @compileError("arm32: generateLowLevel is not written yet"),
-                        .aarch64 => {
-                            try self.codegen.emit.scvtfFloatFromGen(if (is_f32) .single else .double, freg, src_reg, .w64);
-                        },
-                        .x86_64 => {
-                            if (is_f32) {
-                                try self.codegen.emit.cvtsi2ssRegReg(.w64, freg, src_reg);
-                            } else {
-                                try self.codegen.emit.cvtsi2sdRegReg(.w64, freg, src_reg);
-                            }
-                        },
-                    }
-                    self.codegen.freeGeneral(src_reg);
-                    return .{ .float_reg = .{ .reg = freg, .width = if (is_f32) .f32 else .f64 } };
-                },
-
-                // ── Unsigned integer (≤32-bit) to float conversions ──
-                // Zero-extend to 64 bits, then convert with signed instruction.
-                // All u32 values fit in the positive range of i64 so SCVTF/CVTSI2SD is correct.
                 .u8_to_f32,
                 .u8_to_f64,
                 .u16_to_f32,
                 .u16_to_f64,
                 .u32_to_f32,
                 .u32_to_f64,
-                => {
-                    expectMinArgCount(ll.op, args, 1);
-                    const src_loc = try self.emitValueLocal(GuardedList.at(args, 0));
-                    const src_reg = try self.ensureInGeneralReg(src_loc);
-
-                    // Zero-extend source to the full register
-                    const src_bits = srcBits(ll.op);
-                    const shift_amount: u8 = widths.scalar_bits - src_bits;
-                    try self.emitShiftImm(.shl, widths.scalar_width, src_reg, src_reg, shift_amount);
-                    try self.emitShiftImm(.shr, widths.scalar_width, src_reg, src_reg, shift_amount);
-
-                    const is_f32 = ll.op == .u8_to_f32 or
-                        ll.op == .u16_to_f32 or
-                        ll.op == .u32_to_f32;
-                    const freg = try self.allocTempFloat();
-                    switch (isa) {
-                        .arm32 => @compileError("arm32: generateLowLevel is not written yet"),
-                        .aarch64 => {
-                            try self.codegen.emit.scvtfFloatFromGen(if (is_f32) .single else .double, freg, src_reg, .w64);
-                        },
-                        .x86_64 => {
-                            if (is_f32) {
-                                try self.codegen.emit.cvtsi2ssRegReg(.w64, freg, src_reg);
-                            } else {
-                                try self.codegen.emit.cvtsi2sdRegReg(.w64, freg, src_reg);
-                            }
-                        },
-                    }
-                    self.codegen.freeGeneral(src_reg);
-                    return .{ .float_reg = .{ .reg = freg, .width = if (is_f32) .f32 else .f64 } };
-                },
-
-                // ── u64 to float conversions ──
-                // u64 may exceed i64 max, so we need unsigned conversion.
                 .u64_to_f32,
                 .u64_to_f64,
                 => {
                     expectMinArgCount(ll.op, args, 1);
                     const src_loc = try self.emitValueLocal(GuardedList.at(args, 0));
-                    const src_reg = try self.ensureInGeneralReg(src_loc);
-                    const freg = try self.allocTempFloat();
-                    const is_f32 = ll.op == .u64_to_f32;
-
-                    switch (isa) {
-                        .arm32 => @compileError("arm32: generateLowLevel is not written yet"),
-                        .aarch64 => {
-                            // UCVTF handles unsigned integers directly
-                            try self.codegen.emit.ucvtfFloatFromGen(if (is_f32) .single else .double, freg, src_reg, .w64);
-                        },
-                        .x86_64 => {
-                            // x86_64 has no unsigned int-to-float instruction.
-                            // If the high bit is clear (value < 2^63), CVTSI2SD works directly.
-                            // If set, we halve the value, convert, and double.
-                            //   test src, src
-                            //   js .large
-                            //   cvtsi2sd freg, src
-                            //   jmp .done
-                            // .large:
-                            //   mov tmp, src
-                            //   shr tmp, 1
-                            //   and src, 1
-                            //   or tmp, src
-                            //   cvtsi2sd freg, tmp
-                            //   addsd freg, freg
-                            // .done:
-
-                            // test src_reg, src_reg (sets SF if high bit is 1)
-                            try self.codegen.emit.testRegReg(.w64, src_reg, src_reg);
-                            // JS .large
-                            const large_patch = try self.emitCondJump(.sign);
-
-                            // Small path: value fits in i64
-                            if (is_f32)
-                                try self.codegen.emit.cvtsi2ssRegReg(.w64, freg, src_reg)
-                            else
-                                try self.codegen.emit.cvtsi2sdRegReg(.w64, freg, src_reg);
-                            const done_patch = try self.emitJump();
-
-                            // .large:
-                            try self.codegen.patchJump(large_patch, self.codegen.currentOffset());
-                            const tmp_reg = try self.allocTempGeneral();
-                            try self.codegen.emit.movRegReg(.w64, tmp_reg, src_reg);
-                            // shr tmp, 1
-                            try self.codegen.emit.shrRegImm8(.w64, tmp_reg, 1);
-                            // and src, 1
-                            try self.codegen.emit.andRegImm8(src_reg, 1);
-                            // or tmp, src
-                            try self.codegen.emit.orRegReg(.w64, tmp_reg, src_reg);
-                            // cvtsi2sd freg, tmp
-                            if (is_f32) {
-                                try self.codegen.emit.cvtsi2ssRegReg(.w64, freg, tmp_reg);
-                                try self.codegen.emit.addssRegReg(freg, freg);
-                            } else {
-                                try self.codegen.emit.cvtsi2sdRegReg(.w64, freg, tmp_reg);
-                                try self.codegen.emit.addsdRegReg(freg, freg);
-                            }
-                            self.codegen.freeGeneral(tmp_reg);
-
-                            // .done:
-                            try self.codegen.patchJump(done_patch, self.codegen.currentOffset());
-                        },
-                    }
-                    self.codegen.freeGeneral(src_reg);
-                    return .{ .float_reg = .{ .reg = freg, .width = if (is_f32) .f32 else .f64 } };
+                    return self.generateIntToFloat(ll.op, src_loc);
                 },
 
                 // ── Float-to-float conversions ──
@@ -4473,11 +4314,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
                         return .{ .stack_i128 = stack_offset };
                     } else {
-                        const src_reg = try self.ensureInGeneralReg(inner_loc);
-                        const result_reg = try self.allocTempGeneral();
-                        try self.codegen.emitNeg(widths.scalar_width, result_reg, src_reg);
-                        self.codegen.freeGeneral(src_reg);
-                        return .{ .general_reg = result_reg };
+                        return self.generateIntNegate(inner_loc, ll.ret_layout);
                     }
                 },
 
@@ -4503,11 +4340,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
                         return .{ .stack_i128 = stack_offset };
                     } else {
-                        const src_reg = try self.ensureInGeneralReg(inner_loc);
-                        const result_reg = try self.allocTempGeneral();
-                        try self.codegen.emitNot(widths.scalar_width, result_reg, src_reg);
-                        self.codegen.freeGeneral(src_reg);
-                        return .{ .general_reg = result_reg };
+                        return self.generateIntNot(inner_loc, ll.ret_layout);
                     }
                 },
 
@@ -6615,9 +6448,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             reg: GeneralReg,
             source_bits: u7,
         ) Allocator.Error!void {
-            const shift: u8 = @intCast(widths.scalar_bits - source_bits);
-            try self.emitShiftImm(.shl, widths.scalar_width, reg, reg, shift);
-            try self.emitShiftImm(.sar, widths.scalar_width, reg, reg, shift);
+            const shift: u8 = @intCast(widths.word_bits - source_bits);
+            try self.emitShiftImm(.shl, widths.word_width, reg, reg, shift);
+            try self.emitShiftImm(.sar, widths.word_width, reg, reg, shift);
         }
 
         fn generateSimdShift(self: *Self, ll: anytype, args: anytype) Allocator.Error!ValueLocation {
@@ -9410,19 +9243,26 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             return .{ .general_reg = result_reg };
         }
 
-        /// The compiler-rt functions arm32 divides with. They return the
-        /// quotient and then the remainder: in r0 and r1 for words, and in
-        /// r0:r1 and r2:r3 for 64-bit values.
+        /// The compiler-rt functions arm32 uses to divide, and to convert
+        /// 64-bit integers to floats. Division returns the quotient and then
+        /// the remainder: in r0 and r1 for words, and in r0:r1 and r2:r3 for
+        /// 64-bit values. A conversion returns an F32 in r0 or an F64 in
+        /// r0:r1, not in VFP registers.
         const AeabiFunction = enum {
             __aeabi_idivmod,
             __aeabi_uidivmod,
             __aeabi_ldivmod,
             __aeabi_uldivmod,
+            __aeabi_l2f,
+            __aeabi_ul2f,
+            __aeabi_l2d,
+            __aeabi_ul2d,
 
             fn paramWidths(self: AeabiFunction) ParamWidths {
                 return switch (self) {
                     .__aeabi_idivmod, .__aeabi_uidivmod => .{ .count = 2, .wide64 = 0 },
                     .__aeabi_ldivmod, .__aeabi_uldivmod => .{ .count = 2, .wide64 = 0b11 },
+                    .__aeabi_l2f, .__aeabi_ul2f, .__aeabi_l2d, .__aeabi_ul2d => .{ .count = 1, .wide64 = 0b1 },
                 };
             }
         };
@@ -11548,54 +11388,62 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             return .{ .reg = moved, .owned = true };
         }
 
-        /// dst = number of set bits in the full 64-bit value `src`.
-        fn emitPopcount64(self: *Self, dst: GeneralReg, src: GeneralReg) Allocator.Error!void {
+        /// dst = number of set bits in the register `src`.
+        fn emitWordPopcount(self: *Self, dst: GeneralReg, src: GeneralReg) Allocator.Error!void {
             // POPCNT is an SSE4.2-era instruction, so an x86 target at the
             // baseline CPU level counts bits the same way aarch64 does.
             switch (isa) {
-                .arm32 => @compileError("arm32: emitPopcount64 is not written yet"),
-                .aarch64 => try self.emitPopcount64Swar(dst, src),
+                .arm32, .aarch64 => try self.emitWordPopcountSwar(dst, src),
                 .x86_64 => if (self.cpu_level == .v1)
-                    try self.emitPopcount64Swar(dst, src)
+                    try self.emitWordPopcountSwar(dst, src)
                 else
                     try self.codegen.emit.popcntRegReg(.w64, dst, src),
             }
         }
 
-        /// `emitPopcount64` without a population-count instruction (aarch64 has
-        /// no scalar one): the classic SWAR sequence on general registers.
-        fn emitPopcount64Swar(self: *Self, dst: GeneralReg, src: GeneralReg) Allocator.Error!void {
+        /// An immediate with `byte` in each byte of a register.
+        fn repeatedByteImm(comptime byte: u8) i64 {
+            const eight_bytes = @as(u64, byte) * 0x0101_0101_0101_0101;
+            return @bitCast(eight_bytes >> (64 - widths.word_bits));
+        }
+
+        /// `emitWordPopcount` without a population-count instruction (arm32 and
+        /// aarch64 have no scalar one): the classic SWAR sequence on general registers.
+        fn emitWordPopcountSwar(self: *Self, dst: GeneralReg, src: GeneralReg) Allocator.Error!void {
             const t, const m = try self.allocTempGenerals(2);
             // x = src
-            try self.emitMovRegReg(widths.wide64_width, dst, src);
-            // x = x - ((x >> 1) & 0x5555555555555555)
-            try self.emitShiftImm(.shr, widths.wide64_width, t, dst, 1);
-            try self.emitLoadImm(widths.wide64_width, m, @bitCast(@as(u64, 0x5555555555555555)));
-            try self.codegen.emitAnd(widths.wide64_width, t, t, m);
-            try self.codegen.emitSub(widths.wide64_width, dst, dst, t);
+            try self.emitMovRegReg(widths.word_width, dst, src);
+            // x = x - ((x >> 1) & 0x5555...)
+            try self.emitShiftImm(.shr, widths.word_width, t, dst, 1);
+            try self.emitLoadImm(widths.word_width, m, repeatedByteImm(0x55));
+            try self.codegen.emitAnd(widths.word_width, t, t, m);
+            try self.codegen.emitSub(widths.word_width, dst, dst, t);
             // x = (x & 0x3333...) + ((x >> 2) & 0x3333...)
-            try self.emitLoadImm(widths.wide64_width, m, @bitCast(@as(u64, 0x3333333333333333)));
-            try self.codegen.emitAnd(widths.wide64_width, t, dst, m);
-            try self.emitShiftImm(.shr, widths.wide64_width, dst, dst, 2);
-            try self.codegen.emitAnd(widths.wide64_width, dst, dst, m);
-            try self.codegen.emitAdd(widths.wide64_width, dst, dst, t);
+            try self.emitLoadImm(widths.word_width, m, repeatedByteImm(0x33));
+            try self.codegen.emitAnd(widths.word_width, t, dst, m);
+            try self.emitShiftImm(.shr, widths.word_width, dst, dst, 2);
+            try self.codegen.emitAnd(widths.word_width, dst, dst, m);
+            try self.codegen.emitAdd(widths.word_width, dst, dst, t);
             // x = (x + (x >> 4)) & 0x0f0f...
-            try self.emitShiftImm(.shr, widths.wide64_width, t, dst, 4);
-            try self.codegen.emitAdd(widths.wide64_width, dst, dst, t);
-            try self.emitLoadImm(widths.wide64_width, m, @bitCast(@as(u64, 0x0f0f0f0f0f0f0f0f)));
-            try self.codegen.emitAnd(widths.wide64_width, dst, dst, m);
-            // count = (x * 0x0101...) >> 56
-            try self.emitLoadImm(widths.wide64_width, m, @bitCast(@as(u64, 0x0101010101010101)));
-            try self.codegen.emitMul(widths.wide64_width, dst, dst, m);
-            try self.emitShiftImm(.shr, widths.wide64_width, dst, dst, 56);
+            try self.emitShiftImm(.shr, widths.word_width, t, dst, 4);
+            try self.codegen.emitAdd(widths.word_width, dst, dst, t);
+            try self.emitLoadImm(widths.word_width, m, repeatedByteImm(0x0f));
+            try self.codegen.emitAnd(widths.word_width, dst, dst, m);
+            // count = (x * 0x0101...) >> (word bits - 8)
+            try self.emitLoadImm(widths.word_width, m, repeatedByteImm(0x01));
+            try self.codegen.emitMul(widths.word_width, dst, dst, m);
+            try self.emitShiftImm(.shr, widths.word_width, dst, dst, widths.word_bits - 8);
             self.freeGenerals(.{ t, m });
         }
 
-        /// dst = number of leading zero bits of the full 64-bit value `src`
-        /// (64 when `src` is zero).
-        fn emitClz64(self: *Self, dst: GeneralReg, src: GeneralReg) Allocator.Error!void {
+        /// dst = number of leading zero bits of the register `src` (its width
+        /// when `src` is zero).
+        fn emitWordClz(self: *Self, dst: GeneralReg, src: GeneralReg) Allocator.Error!void {
             switch (isa) {
-                .arm32 => @compileError("arm32: emitClz64 is not written yet"),
+                .arm32 => {
+                    try self.codegen.emit.clzRegReg(dst, src);
+                    return;
+                },
                 .aarch64 => {
                     try self.codegen.emit.clzRegReg(.w64, dst, src);
                     return;
@@ -11621,11 +11469,15 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.codegen.emit.lzcntRegReg(.w64, dst, src);
         }
 
-        /// dst = number of trailing zero bits of the full 64-bit value `src`
-        /// (64 when `src` is zero).
-        fn emitCtz64(self: *Self, dst: GeneralReg, src: GeneralReg) Allocator.Error!void {
+        /// dst = number of trailing zero bits of the register `src` (its width
+        /// when `src` is zero).
+        fn emitWordCtz(self: *Self, dst: GeneralReg, src: GeneralReg) Allocator.Error!void {
             switch (isa) {
-                .arm32 => @compileError("arm32: emitCtz64 is not written yet"),
+                .arm32 => {
+                    try self.codegen.emit.rbitRegReg(dst, src);
+                    try self.codegen.emit.clzRegReg(dst, dst);
+                    return;
+                },
                 .aarch64 => {
                     // No native ctz: reverse the bits, then count leading zeros.
                     try self.codegen.emit.rbitRegReg(.w64, dst, src);
@@ -11650,9 +11502,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         /// Lower a bit-count op on a scalar integer (width 8..64). The operand is
         /// masked to its width so a sign-extended narrow value cannot corrupt the
-        /// count; leading-zero subtracts the (64 - width) bits outside the
+        /// count; leading-zero subtracts the (word - width) bits outside the
         /// operand, and trailing-zero ORs a sentinel bit so a zero operand yields
-        /// the width rather than 64. The result is a U8 in a general register.
+        /// the width rather than the word size. At a 4-byte word, a 64-bit
+        /// operand uses `generateWide64BitCount`. The result is a U8 in a general register.
         fn generateBitCountScalar(self: *Self, op: lir.LowLevel, inner_loc: ValueLocation, operand_layout: layout.Idx) Allocator.Error!ValueLocation {
             const width: u8 = switch (operand_layout) {
                 .u8, .i8 => 8,
@@ -11661,43 +11514,376 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .u64, .i64 => 64,
                 .bool, .str, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => unreachable, // BuiltinLowLevel maps bit counts only onto integer types; the caller routes 128-bit operands to generateBitCount128
             };
+            if (widths.word_bits == 32) {
+                if (width == 64) return self.generateWide64BitCount(op, inner_loc, operand_layout);
+            }
             const src_reg = try self.ensureInGeneralReg(inner_loc);
             const work = try self.allocTempGeneral();
-            try self.emitMovRegReg(widths.scalar_width, work, src_reg);
+            try self.emitMovRegReg(widths.word_width, work, src_reg);
             self.codegen.freeGeneral(src_reg);
-            if (width < widths.scalar_bits) {
+            if (width < widths.word_bits) {
                 const mask_reg = try self.allocTempGeneral();
                 const mask: i64 = @bitCast((@as(u64, 1) << @intCast(width)) - 1);
-                try self.emitLoadImm(widths.scalar_width, mask_reg, mask);
-                try self.codegen.emitAnd(widths.scalar_width, work, work, mask_reg);
+                try self.emitLoadImm(widths.word_width, mask_reg, mask);
+                try self.codegen.emitAnd(widths.word_width, work, work, mask_reg);
                 self.codegen.freeGeneral(mask_reg);
             }
             const result = try self.allocTempGeneral();
             switch (narrowEnum(BitCountOp, op)) {
                 .num_count_one_bits => {
-                    try self.emitPopcount64(result, work);
+                    try self.emitWordPopcount(result, work);
                 },
                 .num_count_leading_zero_bits => {
-                    try self.emitClz64(result, work);
-                    if (width < widths.scalar_bits) {
+                    try self.emitWordClz(result, work);
+                    if (width < widths.word_bits) {
                         const adj = try self.allocTempGeneral();
-                        try self.emitLoadImm(widths.word_width, adj, @intCast(widths.scalar_bits - @as(u32, width)));
-                        try self.codegen.emitSub(widths.scalar_width, result, result, adj);
+                        try self.emitLoadImm(widths.word_width, adj, @intCast(widths.word_bits - @as(u32, width)));
+                        try self.codegen.emitSub(widths.word_width, result, result, adj);
                         self.codegen.freeGeneral(adj);
                     }
                 },
                 .num_count_trailing_zero_bits => {
-                    if (width < widths.scalar_bits) {
+                    if (width < widths.word_bits) {
                         const sent = try self.allocTempGeneral();
-                        try self.emitLoadImm(widths.scalar_width, sent, @bitCast(@as(u64, 1) << @intCast(width)));
-                        try self.codegen.emitOr(widths.scalar_width, work, work, sent);
+                        try self.emitLoadImm(widths.word_width, sent, @bitCast(@as(u64, 1) << @intCast(width)));
+                        try self.codegen.emitOr(widths.word_width, work, work, sent);
                         self.codegen.freeGeneral(sent);
                     }
-                    try self.emitCtz64(result, work);
+                    try self.emitWordCtz(result, work);
                 },
             }
             self.codegen.freeGeneral(work);
             return .{ .general_reg = result };
+        }
+
+        /// The layout of an integer type in a conversion.
+        fn intLayout(num: numeric_conversion.NumType) layout.Idx {
+            return switch (num) {
+                .i8 => .i8,
+                .i16 => .i16,
+                .i32 => .i32,
+                .i64 => .i64,
+                .u8 => .u8,
+                .u16 => .u16,
+                .u32 => .u32,
+                .u64 => .u64,
+                .i128, .u128, .f32, .f64, .dec => base.invariant(
+                    "LIR/codegen invariant violated: {t} is not an integer of at most 64 bits",
+                    .{num},
+                ),
+            };
+        }
+
+        /// Widen an integer of at most 32 bits, as its type says.
+        fn generateIntExtend(self: *Self, op: lir.LowLevel, src_loc: ValueLocation) Allocator.Error!ValueLocation {
+            const conversion = numeric_conversion.getConversionSpec(op).?;
+            if (widths.word_bits == 32) {
+                if (conversion.dst.bits() == 64) return self.generateIntToWide64(src_loc, conversion);
+            }
+            const src_reg = try self.ensureInGeneralReg(src_loc);
+            try self.normalizeIntegerWidthInReg(src_reg, conversion.src.bytes(), conversion.src.isSigned());
+            return .{ .general_reg = src_reg };
+        }
+
+        /// Keep the low bits of an integer that fit the destination type.
+        fn generateIntWrap(self: *Self, op: lir.LowLevel, src_loc: ValueLocation) Allocator.Error!ValueLocation {
+            const conversion = numeric_conversion.getConversionSpec(op).?;
+            if (widths.word_bits == 32) {
+                if (conversion.dst.bits() == 64) return self.generateIntToWide64(src_loc, conversion);
+            }
+            const src_reg = if (widths.word_bits == 32 and conversion.src.bits() == 64)
+                try self.loadWide64LowWord(src_loc, intLayout(conversion.src))
+            else
+                try self.ensureInGeneralReg(src_loc);
+            try self.normalizeIntegerWidthInReg(src_reg, conversion.dst.bytes(), false);
+            return .{ .general_reg = src_reg };
+        }
+
+        /// Convert an integer of at most 64 bits to a U64 or I64 at a 4-byte
+        /// word. The result never shares the source's stack slot.
+        fn generateIntToWide64(self: *Self, src_loc: ValueLocation, conversion: numeric_conversion.Conversion) Allocator.Error!ValueLocation {
+            if (widths.word_bits == 64) wide64InOneRegister("generateIntToWide64");
+            const src_layout = intLayout(conversion.src);
+            const dst_layout = intLayout(conversion.dst);
+            if (conversion.src.bits() == 64)
+                return self.storeWide64Pair(try self.loadWide64Pair(src_loc, src_layout), dst_layout);
+            return switch (try self.prepareWide64Arg(src_loc, src_layout)) {
+                .imm => |bits| .{ .immediate_i64 = @bitCast(bits) },
+                .stack => |offset| .{ .stack = .{ .offset = offset, .size = .qword, .layout_idx = dst_layout } },
+            };
+        }
+
+        /// Load the low word of a U64 or I64 at a 4-byte word.
+        fn loadWide64LowWord(self: *Self, loc: ValueLocation, layout_idx: layout.Idx) Allocator.Error!GeneralReg {
+            if (widths.word_bits == 64) wide64InOneRegister("loadWide64LowWord");
+            std.debug.assert(CheckedArithmetic.intBits(layout_idx) == 64);
+            const value = try self.prepareWide64Arg(loc, layout_idx);
+            const reg = try self.allocTempGeneral();
+            switch (value) {
+                .imm => |bits| try self.emitLoadImm(widths.word_width, reg, @as(u32, @truncate(bits))),
+                .stack => |offset| try self.codegen.emitLoadStack(widths.word_width, reg, offset),
+            }
+            return reg;
+        }
+
+        /// Convert an integer of at most 64 bits to a float. It is converted
+        /// straight to the destination's precision, so an F32 is rounded once.
+        fn generateIntToFloat(self: *Self, op: lir.LowLevel, src_loc: ValueLocation) Allocator.Error!ValueLocation {
+            const conversion = numeric_conversion.getConversionSpec(op).?;
+            const is_f32 = conversion.dst == .f32;
+            if (widths.word_bits == 32) {
+                if (conversion.src.bits() == 64) return self.generateWide64ToFloat(src_loc, conversion);
+            }
+            const src_reg = try self.ensureInGeneralReg(src_loc);
+            try self.normalizeIntegerWidthInReg(src_reg, conversion.src.bytes(), conversion.src.isSigned());
+            const freg = try self.allocTempFloat();
+            switch (isa) {
+                .arm32 => {
+                    // VFP converts a 32-bit integer held in an S register.
+                    const emit = &self.codegen.emit;
+                    const int = freg.sLow();
+                    try emit.vmovSFromCore(int, src_reg);
+                    if (conversion.src.isSigned()) {
+                        if (is_f32) try emit.vcvtF32FromS32(int, int) else try emit.vcvtF64FromS32(freg, int);
+                    } else {
+                        if (is_f32) try emit.vcvtF32FromU32(int, int) else try emit.vcvtF64FromU32(freg, int);
+                    }
+                },
+                .aarch64 => if (conversion.src == .u64) {
+                    // UCVTF handles unsigned integers directly
+                    try self.codegen.emit.ucvtfFloatFromGen(if (is_f32) .single else .double, freg, src_reg, .w64);
+                } else {
+                    // Every unsigned integer of at most 32 bits fits in an
+                    // I64, so a signed conversion is right for it too.
+                    try self.codegen.emit.scvtfFloatFromGen(if (is_f32) .single else .double, freg, src_reg, .w64);
+                },
+                .x86_64 => if (conversion.src == .u64) {
+                    // x86_64 has no unsigned int-to-float instruction.
+                    // If the high bit is clear (value < 2^63), CVTSI2SD works directly.
+                    // If set, we halve the value, convert, and double.
+                    //   test src, src
+                    //   js .large
+                    //   cvtsi2sd freg, src
+                    //   jmp .done
+                    // .large:
+                    //   mov tmp, src
+                    //   shr tmp, 1
+                    //   and src, 1
+                    //   or tmp, src
+                    //   cvtsi2sd freg, tmp
+                    //   addsd freg, freg
+                    // .done:
+
+                    // test src_reg, src_reg (sets SF if high bit is 1)
+                    try self.codegen.emit.testRegReg(.w64, src_reg, src_reg);
+                    // JS .large
+                    const large_patch = try self.emitCondJump(.sign);
+
+                    // Small path: value fits in i64
+                    if (is_f32)
+                        try self.codegen.emit.cvtsi2ssRegReg(.w64, freg, src_reg)
+                    else
+                        try self.codegen.emit.cvtsi2sdRegReg(.w64, freg, src_reg);
+                    const done_patch = try self.emitJump();
+
+                    // .large:
+                    try self.codegen.patchJump(large_patch, self.codegen.currentOffset());
+                    const tmp_reg = try self.allocTempGeneral();
+                    try self.codegen.emit.movRegReg(.w64, tmp_reg, src_reg);
+                    // shr tmp, 1
+                    try self.codegen.emit.shrRegImm8(.w64, tmp_reg, 1);
+                    // and src, 1
+                    try self.codegen.emit.andRegImm8(src_reg, 1);
+                    // or tmp, src
+                    try self.codegen.emit.orRegReg(.w64, tmp_reg, src_reg);
+                    // cvtsi2sd freg, tmp
+                    if (is_f32) {
+                        try self.codegen.emit.cvtsi2ssRegReg(.w64, freg, tmp_reg);
+                        try self.codegen.emit.addssRegReg(freg, freg);
+                    } else {
+                        try self.codegen.emit.cvtsi2sdRegReg(.w64, freg, tmp_reg);
+                        try self.codegen.emit.addsdRegReg(freg, freg);
+                    }
+                    self.codegen.freeGeneral(tmp_reg);
+
+                    // .done:
+                    try self.codegen.patchJump(done_patch, self.codegen.currentOffset());
+                } else if (is_f32) {
+                    // As on aarch64, a signed conversion is right here.
+                    try self.codegen.emit.cvtsi2ssRegReg(.w64, freg, src_reg);
+                } else {
+                    try self.codegen.emit.cvtsi2sdRegReg(.w64, freg, src_reg);
+                },
+            }
+            self.codegen.freeGeneral(src_reg);
+            return .{ .float_reg = .{ .reg = freg, .width = if (is_f32) .f32 else .f64 } };
+        }
+
+        /// Convert a U64 or I64 to a float at a 4-byte word. VFP cannot, so
+        /// this is a call.
+        fn generateWide64ToFloat(self: *Self, src_loc: ValueLocation, conversion: numeric_conversion.Conversion) Allocator.Error!ValueLocation {
+            switch (isa) {
+                .arm32 => {
+                    const is_f32 = conversion.dst == .f32;
+                    const signed = conversion.src.isSigned();
+                    const value = try self.prepareWide64Arg(src_loc, intLayout(conversion.src));
+                    var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                    defer builder.deinit();
+                    try addWide64Arg(&builder, value);
+                    const function: AeabiFunction = if (is_f32)
+                        (if (signed) .__aeabi_l2f else .__aeabi_ul2f)
+                    else
+                        (if (signed) .__aeabi_l2d else .__aeabi_ul2d);
+                    try self.callAeabiFunction(&builder, function);
+                    const freg = try self.allocTempFloat();
+                    if (is_f32)
+                        try self.codegen.emit.vmovSFromCore(freg.sLow(), .r0)
+                    else
+                        try self.codegen.emit.vmovDFromCorePair(freg, .r0, .r1);
+                    return .{ .float_reg = .{ .reg = freg, .width = if (is_f32) .f32 else .f64 } };
+                },
+                .aarch64, .x86_64 => @compileError("a 64-bit integer fits one register at an 8-byte word"),
+            }
+        }
+
+        /// Negate an integer of at most 64 bits, wrapping on overflow.
+        fn generateIntNegate(self: *Self, loc: ValueLocation, layout_idx: layout.Idx) Allocator.Error!ValueLocation {
+            switch (isa) {
+                .arm32 => if (layout_idx == .u64 or layout_idx == .i64) {
+                    const pair = try self.loadWide64Pair(loc, layout_idx);
+                    try self.codegen.emit.rsbsRegRegModImm(pair.low, pair.low, arm32.ModImm.of(0));
+                    try self.codegen.emit.rscRegRegModImm(pair.high, pair.high, arm32.ModImm.of(0));
+                    return self.storeWide64Pair(pair, layout_idx);
+                },
+                .aarch64, .x86_64 => {},
+            }
+            const src_reg = try self.ensureInGeneralReg(loc);
+            const result_reg = try self.allocTempGeneral();
+            try self.codegen.emitNeg(widths.word_width, result_reg, src_reg);
+            self.codegen.freeGeneral(src_reg);
+            return .{ .general_reg = result_reg };
+        }
+
+        /// Flip every bit of an integer of at most 64 bits.
+        fn generateIntNot(self: *Self, loc: ValueLocation, layout_idx: layout.Idx) Allocator.Error!ValueLocation {
+            if (widths.word_bits == 32) {
+                if (layout_idx == .u64 or layout_idx == .i64) {
+                    const pair = try self.loadWide64Pair(loc, layout_idx);
+                    try self.codegen.emitNot(widths.word_width, pair.low, pair.low);
+                    try self.codegen.emitNot(widths.word_width, pair.high, pair.high);
+                    return self.storeWide64Pair(pair, layout_idx);
+                }
+            }
+            const src_reg = try self.ensureInGeneralReg(loc);
+            const result_reg = try self.allocTempGeneral();
+            try self.codegen.emitNot(widths.word_width, result_reg, src_reg);
+            self.codegen.freeGeneral(src_reg);
+            return .{ .general_reg = result_reg };
+        }
+
+        /// Crash if an I64 is the lowest value, at a 4-byte word.
+        fn emitCheckedWide64LowestValue(self: *Self, loc: ValueLocation, message: []const u8) Allocator.Error!void {
+            switch (isa) {
+                .arm32 => {
+                    const value = try self.loadWide64Pair(loc, .i64);
+                    const emit = &self.codegen.emit;
+                    // With its sign bit flipped, only the lowest value is 0.
+                    try emit.eorRegRegModImm(value.high, value.high, arm32.ModImm.of(0x8000_0000));
+                    try emit.dataProc(.al, .orr, true, value.low, value.low, .{ .reg = value.high });
+                    self.freeWide64Pair(value);
+                    try self.emitCrashOnCond(condCode(.equal), message);
+                },
+                .aarch64, .x86_64 => @compileError("a 64-bit integer fits one register at an 8-byte word"),
+            }
+        }
+
+        /// The absolute value of an I64 at a 4-byte word. The lowest value
+        /// stays the same, as at an 8-byte word.
+        fn generateWide64Abs(self: *Self, loc: ValueLocation) Allocator.Error!ValueLocation {
+            switch (isa) {
+                .arm32 => {
+                    const value = try self.loadWide64Pair(loc, .i64);
+                    const mask = try self.allocTempGeneral();
+                    try self.codegen.emit.asrRegRegImm(mask, value.high, 31);
+                    try self.emitNegateWide64ByMask(value, mask);
+                    self.codegen.freeGeneral(mask);
+                    return self.storeWide64Pair(value, .i64);
+                },
+                .aarch64, .x86_64 => @compileError("a 64-bit integer fits one register at an 8-byte word"),
+            }
+        }
+
+        /// The absolute difference of two U64 or I64 values at a 4-byte word,
+        /// as a U64.
+        fn generateWide64AbsDiff(self: *Self, a_loc: ValueLocation, b_loc: ValueLocation, operand_layout: layout.Idx) Allocator.Error!ValueLocation {
+            switch (isa) {
+                .arm32 => {
+                    const emit = &self.codegen.emit;
+                    const a = try self.loadWide64Pair(a_loc, operand_layout);
+                    const b = try self.loadWide64Pair(b_loc, operand_layout);
+                    try emit.subsRegRegReg(a.low, a.low, b.low);
+                    try emit.sbcsRegRegReg(a.high, a.high, b.high);
+                    self.freeWide64Pair(b);
+                    // If a < b, negate the difference. The flags are right
+                    // even when the subtraction overflows.
+                    const mask = try self.allocTempGeneral();
+                    try emit.movRegModImm(mask, arm32.ModImm.of(0));
+                    try emit.dataProc(if (operand_layout == .i64) .lt else .lo, .mvn, false, mask, .r0, .{ .imm = arm32.ModImm.of(0) });
+                    try self.emitNegateWide64ByMask(a, mask);
+                    self.codegen.freeGeneral(mask);
+                    return self.storeWide64Pair(a, .u64);
+                },
+                .aarch64, .x86_64 => @compileError("a 64-bit integer fits one register at an 8-byte word"),
+            }
+        }
+
+        /// Negate `value` if `mask` is all ones, or keep it if `mask` is 0.
+        fn emitNegateWide64ByMask(self: *Self, value: Wide64Pair, mask: GeneralReg) Allocator.Error!void {
+            switch (isa) {
+                .arm32 => {
+                    const emit = &self.codegen.emit;
+                    try emit.eorRegRegReg(value.low, value.low, mask);
+                    try emit.eorRegRegReg(value.high, value.high, mask);
+                    try emit.subsRegRegReg(value.low, value.low, mask);
+                    try emit.sbcRegRegReg(value.high, value.high, mask);
+                },
+                .aarch64, .x86_64 => @compileError("a 64-bit integer fits one register at an 8-byte word"),
+            }
+        }
+
+        /// Lower a bit-count op on a U64 or I64 at a 4-byte word. Leading and
+        /// trailing counts add the second word's count only when the first
+        /// word is 0, so its count is 32. The result is a U8 in a register.
+        fn generateWide64BitCount(self: *Self, op: lir.LowLevel, inner_loc: ValueLocation, operand_layout: layout.Idx) Allocator.Error!ValueLocation {
+            switch (isa) {
+                .arm32 => {
+                    const value = try self.loadWide64Pair(inner_loc, operand_layout);
+                    const result, const second_count = try self.allocTempGenerals(2);
+                    switch (narrowEnum(BitCountOp, op)) {
+                        .num_count_one_bits => {
+                            try self.emitWordPopcount(result, value.low);
+                            try self.emitWordPopcount(second_count, value.high);
+                            try self.codegen.emit.addRegRegReg(result, result, second_count);
+                        },
+                        .num_count_leading_zero_bits => {
+                            try self.emitWordClz(result, value.high);
+                            try self.emitWordClz(second_count, value.low);
+                            try self.codegen.emit.cmpRegModImm(result, arm32.ModImm.of(32));
+                            try self.codegen.emit.dataProc(.eq, .add, false, result, result, .{ .reg = second_count });
+                        },
+                        .num_count_trailing_zero_bits => {
+                            try self.emitWordCtz(result, value.low);
+                            try self.emitWordCtz(second_count, value.high);
+                            try self.codegen.emit.cmpRegModImm(result, arm32.ModImm.of(32));
+                            try self.codegen.emit.dataProc(.eq, .add, false, result, result, .{ .reg = second_count });
+                        },
+                    }
+                    self.codegen.freeGeneral(second_count);
+                    self.freeWide64Pair(value);
+                    return .{ .general_reg = result };
+                },
+                .aarch64, .x86_64 => @compileError("a 64-bit integer fits one register at an 8-byte word"),
+            }
         }
 
         /// Lower a bit-count op on a 128-bit integer, composing the two 64-bit
@@ -11714,16 +11900,16 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             switch (narrowEnum(BitCountOp, op)) {
                 .num_count_one_bits => {
                     const hi_count = try self.allocTempGeneral();
-                    try self.emitPopcount64(result, parts.low);
-                    try self.emitPopcount64(hi_count, parts.high);
+                    try self.emitWordPopcount(result, parts.low);
+                    try self.emitWordPopcount(hi_count, parts.high);
                     try self.codegen.emitAdd(widths.wide64_width, result, result, hi_count);
                     self.codegen.freeGeneral(hi_count);
                 },
                 .num_count_leading_zero_bits => {
                     // result = clz(high) + (high == 0 ? clz(low) : 0)
                     const lz_low = try self.allocTempGeneral();
-                    try self.emitClz64(result, parts.high);
-                    try self.emitClz64(lz_low, parts.low);
+                    try self.emitWordClz(result, parts.high);
+                    try self.emitWordClz(lz_low, parts.low);
                     const is_zero, const zero_reg = try self.allocTempGenerals(2);
                     try self.emitLoadImm(widths.wide64_width, zero_reg, 0);
                     try self.codegen.emitCmp(widths.wide64_width, is_zero, parts.high, zero_reg, condCode(.equal));
@@ -11734,8 +11920,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .num_count_trailing_zero_bits => {
                     // result = ctz(low) + (low == 0 ? ctz(high) : 0)
                     const tz_high = try self.allocTempGeneral();
-                    try self.emitCtz64(result, parts.low);
-                    try self.emitCtz64(tz_high, parts.high);
+                    try self.emitWordCtz(result, parts.low);
+                    try self.emitWordCtz(tz_high, parts.high);
                     const is_zero, const zero_reg = try self.allocTempGenerals(2);
                     try self.emitLoadImm(widths.wide64_width, zero_reg, 0);
                     try self.codegen.emitCmp(widths.wide64_width, is_zero, parts.low, zero_reg, condCode(.equal));
@@ -27379,6 +27565,24 @@ test "the arm32 code generator can be built, with 4-byte-word layouts" {
     _ = &CG.emitCheckedSignedMinRemainderZero;
     _ = &CG.generateWide64DivRem;
     _ = &CG.generateIntBinop;
+    _ = &CG.emitWordPopcount;
+    _ = &CG.emitWordClz;
+    _ = &CG.emitWordCtz;
+    _ = &CG.generateBitCountScalar;
+    _ = &CG.generateWide64BitCount;
+    _ = &CG.generateIntExtend;
+    _ = &CG.generateIntWrap;
+    _ = &CG.generateIntToWide64;
+    _ = &CG.loadWide64LowWord;
+    _ = &CG.generateIntToFloat;
+    _ = &CG.generateWide64ToFloat;
+    _ = &CG.generateIntNegate;
+    _ = &CG.generateIntNot;
+    _ = &CG.emitCheckedWide64LowestValue;
+    _ = &CG.generateWide64Abs;
+    _ = &CG.generateWide64AbsDiff;
+    _ = &CG.emitNegateWide64ByMask;
+    _ = &CG.signExtendGeneral;
 }
 
 const Arm32CodeGen = LirCodeGen(.arm32_aapcs_vfp);
@@ -29374,6 +29578,407 @@ test "arm32 picks the code for each word and 64-bit integer operation" {
                         try want.generateWide64Compare(bin_op, lhs, rhs, idx);
                 }
             }.build);
+        }
+    }
+}
+
+/// Expect `run` to emit the same object code, relocations and symbols as
+/// `build`, and to free every register it uses once its result is freed.
+/// Returns where the result is.
+fn expectArm32Unary(
+    case: anytype,
+    run: fn (*Arm32CodeGen, @TypeOf(case)) Arm32TestError!Arm32CodeGen.ValueLocation,
+    build: fn (*Arm32CodeGen, @TypeOf(case)) Arm32TestError!void,
+) Arm32TestError!Arm32CodeGen.ValueLocation {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layout_store = try layout.Store.init(allocator, .u32);
+    defer layout_store.deinit();
+
+    var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
+    defer cg.deinit();
+    cg.generation_mode = .object_file;
+    const caller_saved = cg.codegen.free_general;
+    const callee_saved = cg.codegen.callee_saved_available;
+    const floats = cg.codegen.free_float;
+    const result = try run(&cg, case);
+    if (result == .general_reg) cg.codegen.freeGeneral(result.general_reg);
+    if (result == .float_reg) cg.codegen.freeFloat(result.float_reg.reg);
+    try std.testing.expectEqual(caller_saved, cg.codegen.free_general);
+    try std.testing.expectEqual(callee_saved, cg.codegen.callee_saved_available);
+    try std.testing.expectEqual(floats, cg.codegen.free_float);
+
+    var want = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
+    defer want.deinit();
+    want.generation_mode = .object_file;
+    try build(&want, case);
+    try std.testing.expectEqualSlices(u8, want.codegen.getCode(), cg.codegen.getCode());
+    try std.testing.expectEqualDeep(want.codegen.relocations.items, cg.codegen.relocations.items);
+    try std.testing.expectEqualDeep(want.codegen.symbols.names.items, cg.codegen.symbols.names.items);
+    try std.testing.expectEqualDeep(want.codegen.symbols.scopes.items, cg.codegen.symbols.scopes.items);
+    return result;
+}
+
+/// The operand of a unary test: a word in r0, or a 64-bit value at -16.
+fn arm32TestOperand(cg: *Arm32CodeGen, layout_idx: layout.Idx) Allocator.Error!Arm32CodeGen.ValueLocation {
+    if (CheckedArithmetic.intBits(layout_idx) == 64) return arm32TestWide64(-16, layout_idx);
+    return .{ .general_reg = try cg.allocTempGeneral() };
+}
+
+fn expectArm32Wide64Result(result: Arm32CodeGen.ValueLocation, layout_idx: layout.Idx) error{TestExpectedEqual}!void {
+    try std.testing.expectEqual(arm32TestWide64(firstArm32Slot(8), layout_idx), result);
+}
+
+/// Extend the low `bits` bits of `reg` to a whole register.
+fn extendArm32TestReg(emit: *Arm32CodeGen.EmitType, reg: arm32.GeneralReg, bits: u16, signed: bool) Allocator.Error!void {
+    if (bits == 32) return;
+    const unused: u5 = @intCast(32 - bits);
+    try emit.lslRegRegImm(reg, reg, unused);
+    if (signed) try emit.asrRegRegImm(reg, reg, unused) else try emit.lsrRegRegImm(reg, reg, unused);
+}
+
+const Arm32BitCountCase = struct { op: lir.LowLevel, layout_idx: layout.Idx };
+
+/// Count the set bits of `src`, with `t` and `m` as temporaries.
+fn arm32TestPopcount(emit: *Arm32CodeGen.EmitType, dst: arm32.GeneralReg, src: arm32.GeneralReg, t: arm32.GeneralReg, m: arm32.GeneralReg) Allocator.Error!void {
+    try emit.movRegReg(dst, src);
+    try emit.lsrRegRegImm(t, dst, 1);
+    try emit.movRegImm32(m, 0x5555_5555);
+    try emit.andRegRegReg(t, t, m);
+    try emit.subRegRegReg(dst, dst, t);
+    try emit.movRegImm32(m, 0x3333_3333);
+    try emit.andRegRegReg(t, dst, m);
+    try emit.lsrRegRegImm(dst, dst, 2);
+    try emit.andRegRegReg(dst, dst, m);
+    try emit.addRegRegReg(dst, dst, t);
+    try emit.lsrRegRegImm(t, dst, 4);
+    try emit.addRegRegReg(dst, dst, t);
+    try emit.movRegImm32(m, 0x0F0F_0F0F);
+    try emit.andRegRegReg(dst, dst, m);
+    try emit.movRegImm32(m, 0x0101_0101);
+    try emit.mulRegRegReg(dst, dst, m);
+    try emit.lsrRegRegImm(dst, dst, 24);
+}
+
+test "arm32 counts bits in words, and in both words of 64-bit values" {
+    for ([_]lir.LowLevel{ .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits }) |op| {
+        for ([_]layout.Idx{ .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64 }) |layout_idx| {
+            const result = try expectArm32Unary(Arm32BitCountCase{ .op = op, .layout_idx = layout_idx }, struct {
+                fn run(cg: *Arm32CodeGen, case: Arm32BitCountCase) Arm32TestError!Arm32CodeGen.ValueLocation {
+                    return cg.generateBitCountScalar(case.op, try arm32TestOperand(cg, case.layout_idx), case.layout_idx);
+                }
+            }.run, struct {
+                fn build(want: *Arm32CodeGen, case: Arm32BitCountCase) Arm32TestError!void {
+                    const emit = &want.codegen.emit;
+                    const bits = CheckedArithmetic.intBits(case.layout_idx);
+                    if (bits == 64) {
+                        try emit.ldrRegMem(.r0, .fp, -16);
+                        try emit.ldrRegMem(.r1, .fp, -12);
+                        if (case.op == .num_count_one_bits) {
+                            try arm32TestPopcount(emit, .r2, .r0, .r4, .r5);
+                            try arm32TestPopcount(emit, .r3, .r1, .r4, .r5);
+                            try emit.addRegRegReg(.r2, .r2, .r3);
+                            return;
+                        }
+                        if (case.op == .num_count_leading_zero_bits) {
+                            try emit.clzRegReg(.r2, .r1);
+                            try emit.clzRegReg(.r3, .r0);
+                        } else {
+                            try emit.rbitRegReg(.r2, .r0);
+                            try emit.clzRegReg(.r2, .r2);
+                            try emit.rbitRegReg(.r3, .r1);
+                            try emit.clzRegReg(.r3, .r3);
+                        }
+                        try emit.cmpRegModImm(.r2, arm32.ModImm.of(32));
+                        try emit.dataProc(.eq, .add, false, .r2, .r2, .{ .reg = .r3 });
+                        return;
+                    }
+                    // r1 holds the value, and r0 the mask and then the result.
+                    try emit.movRegReg(.r1, .r0);
+                    if (bits < 32) {
+                        try emit.movRegImm32(.r0, (@as(u32, 1) << @intCast(bits)) - 1);
+                        try emit.andRegRegReg(.r1, .r1, .r0);
+                    }
+                    if (case.op == .num_count_one_bits) {
+                        try arm32TestPopcount(emit, .r0, .r1, .r2, .r3);
+                    } else if (case.op == .num_count_leading_zero_bits) {
+                        try emit.clzRegReg(.r0, .r1);
+                        if (bits < 32) {
+                            try emit.movRegImm32(.r2, 32 - bits);
+                            try emit.subRegRegReg(.r0, .r0, .r2);
+                        }
+                    } else {
+                        if (bits < 32) {
+                            try emit.movRegImm32(.r2, @as(u32, 1) << @intCast(bits));
+                            try emit.orrRegRegReg(.r1, .r1, .r2);
+                        }
+                        try emit.rbitRegReg(.r0, .r1);
+                        try emit.clzRegReg(.r0, .r0);
+                    }
+                }
+            }.build);
+            try std.testing.expect(result == .general_reg);
+        }
+    }
+}
+
+test "arm32 sign-extends the low bits of a register" {
+    for ([_]u7{ 8, 16 }) |bits| {
+        _ = try expectArm32Unary(bits, struct {
+            fn run(cg: *Arm32CodeGen, source_bits: u7) Arm32TestError!Arm32CodeGen.ValueLocation {
+                const reg = try cg.allocTempGeneral();
+                try cg.signExtendGeneral(reg, source_bits);
+                return .{ .general_reg = reg };
+            }
+        }.run, struct {
+            fn build(want: *Arm32CodeGen, source_bits: u7) Arm32TestError!void {
+                try extendArm32TestReg(&want.codegen.emit, .r0, source_bits, true);
+            }
+        }.build);
+    }
+}
+
+const Arm32ConversionCase = struct { op: lir.LowLevel, conversion: numeric_conversion.Conversion };
+
+fn arm32TestIntLayout(num: numeric_conversion.NumType) ?layout.Idx {
+    return switch (num) {
+        .i8 => .i8,
+        .i16 => .i16,
+        .i32 => .i32,
+        .i64 => .i64,
+        .u8 => .u8,
+        .u16 => .u16,
+        .u32 => .u32,
+        .u64 => .u64,
+        .i128, .u128, .f32, .f64, .dec => null,
+    };
+}
+
+test "arm32 widens and wraps integers, and gives 64-bit results their own slot" {
+    var cases: usize = 0;
+    for (std.enums.values(lir.LowLevel)) |op| {
+        const conversion = numeric_conversion.getConversionSpec(op) orelse continue;
+        if (conversion.mode != .exact and conversion.mode != .wrap) continue;
+        if (arm32TestIntLayout(conversion.src) == null) continue;
+        const dst_layout = arm32TestIntLayout(conversion.dst) orelse continue;
+        cases += 1;
+        const result = try expectArm32Unary(Arm32ConversionCase{ .op = op, .conversion = conversion }, struct {
+            fn run(cg: *Arm32CodeGen, case: Arm32ConversionCase) Arm32TestError!Arm32CodeGen.ValueLocation {
+                const src = try arm32TestOperand(cg, arm32TestIntLayout(case.conversion.src).?);
+                return if (case.conversion.mode == .wrap)
+                    cg.generateIntWrap(case.op, src)
+                else
+                    cg.generateIntExtend(case.op, src);
+            }
+        }.run, struct {
+            fn build(want: *Arm32CodeGen, case: Arm32ConversionCase) Arm32TestError!void {
+                const emit = &want.codegen.emit;
+                const src = case.conversion.src;
+                const dst = case.conversion.dst;
+                const slot = firstArm32Slot(8);
+                if (dst.bits() == 64) {
+                    if (src.bits() == 64) {
+                        try emit.ldrRegMem(.r0, .fp, -16);
+                        try emit.ldrRegMem(.r1, .fp, -12);
+                        try emit.strRegMem(.r0, .fp, slot);
+                        try emit.strRegMem(.r1, .fp, slot + 4);
+                        return;
+                    }
+                    try extendArm32TestReg(emit, .r0, src.bits(), src.isSigned());
+                    if (src.isSigned()) {
+                        try emit.strRegMem(.r0, .fp, slot);
+                        try emit.asrRegRegImm(.r0, .r0, 31);
+                        try emit.strRegMem(.r0, .fp, slot + 4);
+                    } else {
+                        try want.emitStoreWordAsWide64(.fp, slot, .r0);
+                    }
+                    return;
+                }
+                if (src.bits() == 64) try emit.ldrRegMem(.r0, .fp, -16);
+                if (case.conversion.mode == .wrap)
+                    try extendArm32TestReg(emit, .r0, dst.bits(), false)
+                else
+                    try extendArm32TestReg(emit, .r0, src.bits(), src.isSigned());
+            }
+        }.build);
+        if (conversion.dst.bits() == 64)
+            try expectArm32Wide64Result(result, dst_layout)
+        else
+            try std.testing.expect(result == .general_reg);
+    }
+    // 18 that widen and 38 that wrap.
+    try std.testing.expectEqual(56, cases);
+}
+
+test "arm32 extends or truncates constants in integer conversions" {
+    const Case = struct { op: lir.LowLevel, value: i64, want: i64 };
+    for ([_]Case{
+        .{ .op = .i8_to_i64, .value = -5, .want = -5 },
+        .{ .op = .u8_to_u64, .value = 0xFB, .want = 0xFB },
+        .{ .op = .u32_to_i64, .value = 0xFFFF_FFFF, .want = 0xFFFF_FFFF },
+        .{ .op = .i32_to_u64_wrap, .value = -1, .want = -1 },
+        .{ .op = .u64_to_u32_wrap, .value = 0x1234_5678_9ABC_DEF0, .want = 0x9ABC_DEF0 },
+    }) |case| {
+        const result = try expectArm32Unary(case, struct {
+            fn run(cg: *Arm32CodeGen, c: Case) Arm32TestError!Arm32CodeGen.ValueLocation {
+                const src: Arm32CodeGen.ValueLocation = .{ .immediate_i64 = c.value };
+                return if (numeric_conversion.getConversionSpec(c.op).?.mode == .wrap)
+                    cg.generateIntWrap(c.op, src)
+                else
+                    cg.generateIntExtend(c.op, src);
+            }
+        }.run, struct {
+            fn build(want: *Arm32CodeGen, c: Case) Arm32TestError!void {
+                if (numeric_conversion.getConversionSpec(c.op).?.dst.bits() < 64)
+                    try want.codegen.emit.movRegImm32(.r0, @intCast(c.want));
+            }
+        }.build);
+        if (numeric_conversion.getConversionSpec(case.op).?.dst.bits() == 64)
+            try std.testing.expectEqual(Arm32CodeGen.ValueLocation{ .immediate_i64 = case.want }, result);
+    }
+}
+
+test "arm32 converts words to floats with VFP, and 64-bit integers with a call" {
+    var cases: usize = 0;
+    for (std.enums.values(lir.LowLevel)) |op| {
+        const conversion = numeric_conversion.getConversionSpec(op) orelse continue;
+        if (conversion.mode != .exact or (conversion.dst != .f32 and conversion.dst != .f64)) continue;
+        if (arm32TestIntLayout(conversion.src) == null) continue;
+        cases += 1;
+        const result = try expectArm32Unary(Arm32ConversionCase{ .op = op, .conversion = conversion }, struct {
+            fn run(cg: *Arm32CodeGen, case: Arm32ConversionCase) Arm32TestError!Arm32CodeGen.ValueLocation {
+                return cg.generateIntToFloat(case.op, try arm32TestOperand(cg, arm32TestIntLayout(case.conversion.src).?));
+            }
+        }.run, struct {
+            fn build(want: *Arm32CodeGen, case: Arm32ConversionCase) Arm32TestError!void {
+                const emit = &want.codegen.emit;
+                const src = case.conversion.src;
+                const signed = src.isSigned();
+                const is_f32 = case.conversion.dst == .f32;
+                const freg = try want.allocTempFloat();
+                if (src.bits() == 64) {
+                    try emit.ldrRegMem(.r0, .fp, -16);
+                    try emit.ldrRegMem(.r1, .fp, -12);
+                    if (is_f32) {
+                        try callArm32TestSymbol(want, if (signed) "__aeabi_l2f" else "__aeabi_ul2f");
+                        try emit.vmovSFromCore(freg.sLow(), .r0);
+                    } else {
+                        try callArm32TestSymbol(want, if (signed) "__aeabi_l2d" else "__aeabi_ul2d");
+                        try emit.vmovDFromCorePair(freg, .r0, .r1);
+                    }
+                    return;
+                }
+                try extendArm32TestReg(emit, .r0, src.bits(), signed);
+                try emit.vmovSFromCore(freg.sLow(), .r0);
+                if (is_f32 and signed) {
+                    try emit.vcvtF32FromS32(freg.sLow(), freg.sLow());
+                } else if (is_f32) {
+                    try emit.vcvtF32FromU32(freg.sLow(), freg.sLow());
+                } else if (signed) {
+                    try emit.vcvtF64FromS32(freg, freg.sLow());
+                } else {
+                    try emit.vcvtF64FromU32(freg, freg.sLow());
+                }
+            }
+        }.build);
+        try std.testing.expectEqual(if (conversion.dst == .f32) Arm32CodeGen.FloatWidth.f32 else .f64, result.float_reg.width);
+    }
+    try std.testing.expectEqual(16, cases);
+}
+
+test "arm32 negates and inverts words, and both words of 64-bit values" {
+    const Case = struct { negate: bool, layout_idx: layout.Idx };
+    for ([_]bool{ true, false }) |negate| {
+        for ([_]layout.Idx{ .i8, .i16, .i32, .u32, .u64, .i64 }) |layout_idx| {
+            const result = try expectArm32Unary(Case{ .negate = negate, .layout_idx = layout_idx }, struct {
+                fn run(cg: *Arm32CodeGen, case: Case) Arm32TestError!Arm32CodeGen.ValueLocation {
+                    const src = try arm32TestOperand(cg, case.layout_idx);
+                    return if (case.negate) cg.generateIntNegate(src, case.layout_idx) else cg.generateIntNot(src, case.layout_idx);
+                }
+            }.run, struct {
+                fn build(want: *Arm32CodeGen, case: Case) Arm32TestError!void {
+                    const emit = &want.codegen.emit;
+                    const slot = firstArm32Slot(8);
+                    if (CheckedArithmetic.intBits(case.layout_idx) < 64) {
+                        return if (case.negate)
+                            emit.rsbRegRegModImm(.r1, .r0, arm32.ModImm.of(0))
+                        else
+                            emit.mvnRegReg(.r1, .r0);
+                    }
+                    try emit.ldrRegMem(.r0, .fp, -16);
+                    try emit.ldrRegMem(.r1, .fp, -12);
+                    if (case.negate) {
+                        try emit.rsbsRegRegModImm(.r0, .r0, arm32.ModImm.of(0));
+                        try emit.rscRegRegModImm(.r1, .r1, arm32.ModImm.of(0));
+                    } else {
+                        try emit.mvnRegReg(.r0, .r0);
+                        try emit.mvnRegReg(.r1, .r1);
+                    }
+                    try emit.strRegMem(.r0, .fp, slot);
+                    try emit.strRegMem(.r1, .fp, slot + 4);
+                }
+            }.build);
+            if (CheckedArithmetic.intBits(layout_idx) == 64)
+                try expectArm32Wide64Result(result, layout_idx)
+            else
+                try std.testing.expect(result == .general_reg);
+        }
+    }
+}
+
+test "arm32 finds 64-bit absolute values, absolute differences and the lowest value" {
+    const Operation = union(enum) { abs, abs_diff: layout.Idx, lowest };
+    for ([_]Operation{ .abs, .{ .abs_diff = .u64 }, .{ .abs_diff = .i64 }, .lowest }) |operation| {
+        const result = try expectArm32Unary(operation, struct {
+            fn run(cg: *Arm32CodeGen, case: Operation) Arm32TestError!Arm32CodeGen.ValueLocation {
+                switch (case) {
+                    .abs => return cg.generateWide64Abs(arm32TestWide64(-16, .i64)),
+                    .abs_diff => |idx| return cg.generateWide64AbsDiff(arm32TestWide64(-16, idx), arm32TestWide64(-24, idx), idx),
+                    .lowest => {
+                        try cg.emitCheckedWide64LowestValue(arm32TestWide64(-16, .i64), "too low");
+                        return .noreturn;
+                    },
+                }
+            }
+        }.run, struct {
+            fn build(want: *Arm32CodeGen, case: Operation) Arm32TestError!void {
+                const emit = &want.codegen.emit;
+                const slot = firstArm32Slot(8);
+                const mask: arm32.GeneralReg = .r2;
+                switch (case) {
+                    .abs => {
+                        try emit.ldrRegMem(.r0, .fp, -16);
+                        try emit.ldrRegMem(.r1, .fp, -12);
+                        try emit.asrRegRegImm(mask, .r1, 31);
+                    },
+                    .abs_diff => |idx| {
+                        try loadArm32TestPairs(emit);
+                        try emit.subsRegRegReg(.r0, .r0, .r2);
+                        try emit.sbcsRegRegReg(.r1, .r1, .r3);
+                        try emit.movRegModImm(mask, arm32.ModImm.of(0));
+                        try emit.dataProc(if (idx == .i64) .lt else .lo, .mvn, false, mask, .r0, .{ .imm = arm32.ModImm.of(0) });
+                    },
+                    .lowest => {
+                        try emit.ldrRegMem(.r0, .fp, -16);
+                        try emit.ldrRegMem(.r1, .fp, -12);
+                        try emit.eorRegRegModImm(.r1, .r1, arm32.ModImm.of(0x8000_0000));
+                        try emit.dataProc(.al, .orr, true, .r0, .r0, .{ .reg = .r1 });
+                        return want.emitCrashOnCond(.eq, "too low");
+                    },
+                }
+                try emit.eorRegRegReg(.r0, .r0, mask);
+                try emit.eorRegRegReg(.r1, .r1, mask);
+                try emit.subsRegRegReg(.r0, .r0, mask);
+                try emit.sbcRegRegReg(.r1, .r1, mask);
+                try emit.strRegMem(.r0, .fp, slot);
+                try emit.strRegMem(.r1, .fp, slot + 4);
+            }
+        }.build);
+        switch (operation) {
+            .abs => try expectArm32Wide64Result(result, .i64),
+            .abs_diff => try expectArm32Wide64Result(result, .u64),
+            .lowest => {},
         }
     }
 }
