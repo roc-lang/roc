@@ -3070,28 +3070,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 => {
                     expectMinArgCount(ll.op, args, 1);
                     const src_loc = try self.emitValueLocal(GuardedList.at(args, 0));
-                    const src_width: FloatWidth = if (ll.op == .f32_to_f64) .f32 else .f64;
-                    const dst_width: FloatWidth = if (ll.op == .f32_to_f64) .f64 else .f32;
-                    const src_reg = try self.ensureInFloatReg(src_loc, src_width);
-                    const result_reg = try self.allocTempFloat();
-                    switch (isa) {
-                        .arm32 => @compileError("arm32: generateLowLevel is not written yet"),
-                        .aarch64 => {
-                            try self.codegen.emit.fcvtFloatFloat(
-                                if (dst_width == .f32) .single else .double,
-                                result_reg,
-                                if (src_width == .f32) .single else .double,
-                                src_reg,
-                            );
-                        },
-                        .x86_64 => if (dst_width == .f32) {
-                            try self.codegen.emit.cvtsd2ssRegReg(result_reg, src_reg);
-                        } else {
-                            try self.codegen.emit.cvtss2sdRegReg(result_reg, src_reg);
-                        },
-                    }
-                    self.codegen.freeFloat(src_reg);
-                    return .{ .float_reg = .{ .reg = result_reg, .width = dst_width } };
+                    return self.generateFloatToFloat(src_loc, if (ll.op == .f32_to_f64) .f64 else .f32);
                 },
 
                 // ── Float bit reinterpretations ──
@@ -3114,18 +3093,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .f64_to_bits => {
                     expectMinArgCount(ll.op, args, 1);
                     const src_loc = try self.emitValueLocal(GuardedList.at(args, 0));
-                    const reg = try self.ensureInGeneralReg(src_loc);
-                    try self.emitNormalizeNanBitsInReg(reg, .f64);
-                    return .{ .general_reg = reg };
+                    return self.generateF64ToBits(src_loc);
                 },
                 .f64_from_bits => {
                     expectMinArgCount(ll.op, args, 1);
                     const src_loc = try self.emitValueLocal(GuardedList.at(args, 0));
-                    const bits_reg = try self.ensureInGeneralReg(src_loc);
-                    const stack_offset = self.codegen.allocStackSlot(8);
-                    try self.codegen.emitStoreStack(widths.wide64_width, stack_offset, bits_reg);
-                    self.codegen.freeGeneral(bits_reg);
-                    return .{ .stack = .{ .offset = stack_offset, .size = .qword, .layout_idx = .f64 } };
+                    return self.generateF64FromBits(src_loc);
                 },
 
                 // ── Float-to-integer wrapping conversions ──
@@ -4491,41 +4464,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         );
                     }
 
-                    const width = FloatWidth.fromLayout(ll.ret_layout);
-                    const src_reg = try self.ensureInFloatReg(src_loc, width);
-                    const result_reg = try self.allocTempFloat();
-
-                    switch (ll.ret_layout) {
-                        .f32 => {
-                            switch (isa) {
-                                .arm32 => @compileError("arm32: generateLowLevel is not written yet"),
-                                .aarch64 => {
-                                    try self.codegen.emit.fsqrtRegReg(.single, result_reg, src_reg);
-                                },
-                                .x86_64 => {
-                                    try self.codegen.emit.sqrtssRegReg(result_reg, src_reg);
-                                },
-                            }
-                        },
-                        .f64 => {
-                            switch (isa) {
-                                .arm32 => @compileError("arm32: generateLowLevel is not written yet"),
-                                .aarch64 => {
-                                    try self.codegen.emit.fsqrtRegReg(.double, result_reg, src_reg);
-                                },
-                                .x86_64 => {
-                                    try self.codegen.emit.sqrtsdRegReg(result_reg, src_reg);
-                                },
-                            }
-                        },
-                        .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => base.invariant(
-                            "LirCodeGen invariant violated: num_sqrt received non-float return layout {s}",
-                            .{@tagName(ll.ret_layout)},
-                        ),
-                    }
-
-                    self.codegen.freeFloat(src_reg);
-                    return .{ .float_reg = .{ .reg = result_reg, .width = width } };
+                    return self.generateFloatSqrt(src_loc, FloatWidth.fromLayout(ll.ret_layout));
                 },
                 .num_pow => {
                     expectArgCount(ll.op, args, 2);
@@ -8039,16 +7978,25 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         fn callFloatToStr(self: *Self, value_loc: ValueLocation, is_f32: bool) Allocator.Error!ValueLocation {
             const result_offset = self.codegen.allocStackSlot(roc_str_size);
-            const bits_reg = if (is_f32)
-                try self.materializeF32BitsInGeneralReg(value_loc)
+            // The builtin takes 64 bits. An F32's bits are zero-extended.
+            const bits = if (widths.word_bits == 64)
+                (if (is_f32)
+                    try self.materializeF32BitsInGeneralReg(value_loc)
+                else
+                    try self.ensureInGeneralReg(value_loc))
+            else if (is_f32)
+                try self.prepareWide64Arg(.{ .general_reg = try self.materializeF32BitsInGeneralReg(value_loc) }, .u32)
             else
-                try self.ensureInGeneralReg(value_loc);
-            defer self.codegen.freeGeneral(bits_reg);
+                try self.prepareWide64Arg(value_loc, .f64);
+            defer if (widths.word_bits == 64) self.codegen.freeGeneral(bits);
 
             var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
             defer builder.deinit();
             try builder.addLeaArg(frame_ptr, result_offset);
-            try builder.addRegArgWide64(bits_reg);
+            if (widths.word_bits == 64)
+                try builder.addRegArgWide64(bits)
+            else
+                try addWide64Arg(&builder, bits);
             try builder.addImmArg(if (is_f32) @as(u8, 1) else @as(u8, 0));
             try self.callBuiltin(&builder, LowLevelBuiltins.numToStr(.float));
 
@@ -8397,15 +8345,18 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .f64 => builtins.float_bits.normalized_f64_nan_bits,
             };
 
-            try self.emitLoadImm(widths.scalar_width, masked_reg, @bitCast(signless_mask));
+            try self.emitLoadImm(widths.word_width, masked_reg, @bitCast(signless_mask));
             switch (width) {
                 .f32 => try self.codegen.emitAnd(.w32, masked_reg, masked_reg, bits_reg),
-                .f64 => try self.codegen.emitAnd(widths.wide64_width, masked_reg, masked_reg, bits_reg),
+                .f64 => if (widths.word_bits == 64)
+                    try self.codegen.emitAnd(widths.wide64_width, masked_reg, masked_reg, bits_reg)
+                else
+                    wide64InOneRegister("emitNormalizeNanBitsInReg"),
             }
-            try self.emitLoadImm(widths.scalar_width, infinity_reg, @bitCast(infinity_bits));
-            try self.emitCmpReg(widths.scalar_width, masked_reg, infinity_reg);
+            try self.emitLoadImm(widths.word_width, infinity_reg, @bitCast(infinity_bits));
+            try self.emitCmpReg(widths.word_width, masked_reg, infinity_reg);
             const not_nan_patch = try self.emitCondJump(condCode(.below_or_equal));
-            try self.emitLoadImm(widths.scalar_width, bits_reg, @bitCast(normalized_nan_bits));
+            try self.emitLoadImm(widths.word_width, bits_reg, @bitCast(normalized_nan_bits));
             try self.codegen.patchJump(not_nan_patch, self.codegen.currentOffset());
         }
 
@@ -10545,7 +10496,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
             const result_reg = try self.allocTempFloat();
             switch (isa) {
-                .arm32 => @compileError("arm32: callFloatUnaryBuiltin is not written yet"),
+                .arm32 => if (result_reg != .d0) {
+                    if (width == .f32)
+                        try self.codegen.emit.vmovF32(result_reg.sLow(), .s0)
+                    else
+                        try self.codegen.emit.vmovF64(result_reg, .d0);
+                },
                 .aarch64 => {
                     if (result_reg != .V0) {
                         try self.codegen.emit.fmovRegReg(if (width == .f32) .single else .double, result_reg, .V0);
@@ -10595,7 +10551,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
             const result_reg = try self.allocTempFloat();
             switch (isa) {
-                .arm32 => @compileError("arm32: callFloatBinaryBuiltin is not written yet"),
+                .arm32 => if (result_reg != .d0) {
+                    if (width == .f32)
+                        try self.codegen.emit.vmovF32(result_reg.sLow(), .s0)
+                    else
+                        try self.codegen.emit.vmovF64(result_reg, .d0);
+                },
                 .aarch64 => {
                     if (result_reg != .V0) {
                         try self.codegen.emit.fmovRegReg(if (width == .f32) .single else .double, result_reg, .V0);
@@ -12207,6 +12168,96 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             }
         }
 
+        /// Convert a float to the other precision.
+        fn generateFloatToFloat(self: *Self, src_loc: ValueLocation, dst_width: FloatWidth) Allocator.Error!ValueLocation {
+            const src_width: FloatWidth = if (dst_width == .f64) .f32 else .f64;
+            const src_reg = try self.ensureInFloatReg(src_loc, src_width);
+            const result_reg = try self.allocTempFloat();
+            switch (isa) {
+                .arm32 => if (dst_width == .f32) {
+                    try self.codegen.emit.vcvtF32FromF64(result_reg.sLow(), src_reg);
+                } else {
+                    try self.codegen.emit.vcvtF64FromF32(result_reg, src_reg.sLow());
+                },
+                .aarch64 => {
+                    try self.codegen.emit.fcvtFloatFloat(
+                        if (dst_width == .f32) .single else .double,
+                        result_reg,
+                        if (src_width == .f32) .single else .double,
+                        src_reg,
+                    );
+                },
+                .x86_64 => if (dst_width == .f32) {
+                    try self.codegen.emit.cvtsd2ssRegReg(result_reg, src_reg);
+                } else {
+                    try self.codegen.emit.cvtss2sdRegReg(result_reg, src_reg);
+                },
+            }
+            self.codegen.freeFloat(src_reg);
+            return .{ .float_reg = .{ .reg = result_reg, .width = dst_width } };
+        }
+
+        /// The square root of an F32 or F64.
+        fn generateFloatSqrt(self: *Self, src_loc: ValueLocation, width: FloatWidth) Allocator.Error!ValueLocation {
+            const src_reg = try self.ensureInFloatReg(src_loc, width);
+            const result_reg = try self.allocTempFloat();
+            switch (isa) {
+                .arm32 => if (width == .f32)
+                    try self.codegen.emit.vsqrtF32(result_reg.sLow(), src_reg.sLow())
+                else
+                    try self.codegen.emit.vsqrtF64(result_reg, src_reg),
+                .aarch64 => try self.codegen.emit.fsqrtRegReg(if (width == .f32) .single else .double, result_reg, src_reg),
+                .x86_64 => if (width == .f32)
+                    try self.codegen.emit.sqrtssRegReg(result_reg, src_reg)
+                else
+                    try self.codegen.emit.sqrtsdRegReg(result_reg, src_reg),
+            }
+            self.codegen.freeFloat(src_reg);
+            return .{ .float_reg = .{ .reg = result_reg, .width = width } };
+        }
+
+        /// The bits of an F64, with every NaN as the same bits.
+        fn generateF64ToBits(self: *Self, src_loc: ValueLocation) Allocator.Error!ValueLocation {
+            switch (isa) {
+                .arm32 => {
+                    const emit = &self.codegen.emit;
+                    const bits = try self.loadWide64Pair(src_loc, .f64);
+                    const temp = try self.allocTempGeneral();
+                    // Shift out the sign and set bit 0 if the low word is not
+                    // 0. Only a NaN is then above infinity's 0xFFE0_0000.
+                    try emit.lslRegRegImm(temp, bits.high, 1);
+                    try emit.cmpRegModImm(bits.low, arm32.ModImm.of(0));
+                    try emit.dataProc(.ne, .orr, false, temp, temp, .{ .imm = arm32.ModImm.of(1) });
+                    // The same flags as comparing with 0xFFE0_0000, which
+                    // cannot be encoded.
+                    try emit.cmnRegModImm(temp, arm32.ModImm.of(0x0020_0000));
+                    self.codegen.freeGeneral(temp);
+                    const not_nan_patch = try self.emitCondJump(condCode(.below_or_equal));
+                    const nan_bits = builtins.float_bits.normalized_f64_nan_bits;
+                    try self.emitLoadImm(widths.word_width, bits.low, @as(u32, @truncate(nan_bits)));
+                    try self.emitLoadImm(widths.word_width, bits.high, @as(u32, @truncate(nan_bits >> 32)));
+                    try self.codegen.patchJump(not_nan_patch, self.codegen.currentOffset());
+                    return self.storeWide64Pair(bits, .u64);
+                },
+                .aarch64, .x86_64 => {
+                    const reg = try self.ensureInGeneralReg(src_loc);
+                    try self.emitNormalizeNanBitsInReg(reg, .f64);
+                    return .{ .general_reg = reg };
+                },
+            }
+        }
+
+        /// The F64 with the given bits, in its own stack slot.
+        fn generateF64FromBits(self: *Self, src_loc: ValueLocation) Allocator.Error!ValueLocation {
+            if (widths.word_bits == 32)
+                return self.storeWide64Pair(try self.loadWide64Pair(src_loc, .u64), .f64);
+            const bits_reg = try self.ensureInGeneralReg(src_loc);
+            const stack_offset = self.codegen.allocStackSlot(8);
+            try self.codegen.emitStoreStack(widths.wide64_width, stack_offset, bits_reg);
+            self.codegen.freeGeneral(bits_reg);
+            return .{ .stack = .{ .offset = stack_offset, .size = .qword, .layout_idx = .f64 } };
+        }
+
         /// Generate floating-point binary operation
         fn generateFloatBinop(
             self: *Self,
@@ -12227,7 +12278,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             // On x86_64, UCOMISD sets PF=1 for NaN (unordered), so eq/neq/lt/lte
             // need special handling to produce correct results when either operand is NaN.
             switch (isa) {
-                .arm32 => @compileError("arm32: generateFloatBinop is not written yet"),
                 .x86_64 => {
                     switch (float_op) {
                         .num_is_eq => {
@@ -12298,7 +12348,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         => {},
                     }
                 },
-                .aarch64 => {
+                // These conditions are all false for NaN.
+                .arm32, .aarch64 => {
                     const float_cond = floatCondition(op);
                     if (float_cond) |cond| {
                         const result_reg = try self.allocTempGeneral();
@@ -12373,7 +12424,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         /// Map a LowLevel comparison to the appropriate float condition code.
         /// Returns null for non-comparison ops (arithmetic).
-        /// AArch64 FCMP and x86_64 UCOMISD set flags differently from integer CMP,
+        /// arm32 VCMP, AArch64 FCMP and x86_64 UCOMISD set flags differently from integer CMP,
         /// so float comparisons use unsigned/specific conditions rather than signed ones.
         fn floatCondition(op: lir.LowLevel) ?Condition {
             return switch (narrowEnum(IntBinOp, op)) {
@@ -27583,6 +27634,15 @@ test "the arm32 code generator can be built, with 4-byte-word layouts" {
     _ = &CG.generateWide64AbsDiff;
     _ = &CG.emitNegateWide64ByMask;
     _ = &CG.signExtendGeneral;
+    _ = &CG.emitNormalizeNanBitsInReg;
+    _ = &CG.callFloatUnaryBuiltin;
+    _ = &CG.callFloatBinaryBuiltin;
+    _ = &CG.generateFloatBinop;
+    _ = &CG.callFloatToStr;
+    _ = &CG.generateFloatToFloat;
+    _ = &CG.generateFloatSqrt;
+    _ = &CG.generateF64ToBits;
+    _ = &CG.generateF64FromBits;
 }
 
 const Arm32CodeGen = LirCodeGen(.arm32_aapcs_vfp);
@@ -29980,6 +30040,334 @@ test "arm32 finds 64-bit absolute values, absolute differences and the lowest va
             .abs_diff => try expectArm32Wide64Result(result, .u64),
             .lowest => {},
         }
+    }
+}
+
+/// A float at -16, or the second operand at -32.
+fn arm32TestFloat(width: Arm32CodeGen.FloatWidth, second: bool) Arm32CodeGen.ValueLocation {
+    const offset: i32 = if (second) -32 else -16;
+    return switch (width) {
+        .f32 => .{ .stack = .{ .offset = offset, .size = .dword, .layout_idx = .f32 } },
+        .f64 => .{ .stack = .{ .offset = offset, .size = .qword, .layout_idx = .f64 } },
+    };
+}
+
+/// Load the operands `arm32TestFloat` names into d0 and d2, the first two
+/// registers for scalar floats.
+fn loadArm32TestFloats(emit: *Arm32CodeGen.EmitType, width: Arm32CodeGen.FloatWidth, count: usize) Allocator.Error!void {
+    const regs = [_]arm32.DReg{ .d0, .d2 };
+    const offsets = [_]i32{ -16, -32 };
+    for (regs[0..count], offsets[0..count]) |reg, offset| {
+        switch (width) {
+            .f32 => try emit.vldrF32(reg.sLow(), .fp, offset),
+            .f64 => try emit.vldrF64(reg, .fp, offset),
+        }
+    }
+}
+
+const Arm32FloatCase = struct { op: lir.LowLevel, width: Arm32CodeGen.FloatWidth };
+
+test "arm32 compares floats with conditions that are false for NaN" {
+    for ([_]lir.LowLevel{ .num_is_eq, .num_is_lt, .num_is_lte, .num_is_gt, .num_is_gte }) |op| {
+        for ([_]Arm32CodeGen.FloatWidth{ .f32, .f64 }) |width| {
+            const result = try expectArm32Unary(Arm32FloatCase{ .op = op, .width = width }, struct {
+                fn run(cg: *Arm32CodeGen, case: Arm32FloatCase) Arm32TestError!Arm32CodeGen.ValueLocation {
+                    const layout_idx: layout.Idx = if (case.width == .f32) .f32 else .f64;
+                    return cg.generateFloatBinop(case.op, arm32TestFloat(case.width, false), arm32TestFloat(case.width, true), layout_idx);
+                }
+            }.run, struct {
+                fn build(want: *Arm32CodeGen, case: Arm32FloatCase) Arm32TestError!void {
+                    const emit = &want.codegen.emit;
+                    try loadArm32TestFloats(emit, case.width, 2);
+                    switch (case.width) {
+                        .f32 => try emit.vcmpF32(arm32.DReg.d0.sLow(), arm32.DReg.d2.sLow()),
+                        .f64 => try emit.vcmpF64(.d0, .d2),
+                    }
+                    try emit.vmrsApsrNzcv();
+                    // NaN clears N and Z, and sets C and V.
+                    const cond: arm32.Condition = if (case.op == .num_is_eq)
+                        .eq
+                    else if (case.op == .num_is_lt)
+                        .mi
+                    else if (case.op == .num_is_lte)
+                        .ls
+                    else if (case.op == .num_is_gt)
+                        .gt
+                    else
+                        .ge;
+                    try emit.movRegModImm(.r0, arm32.ModImm.of(0));
+                    try emit.movRegModImmCond(cond, .r0, arm32.ModImm.of(1));
+                }
+            }.build);
+            try std.testing.expect(result == .general_reg);
+        }
+    }
+}
+
+test "arm32 adds, subtracts, multiplies, divides and takes square roots of floats" {
+    for ([_]lir.LowLevel{ .num_plus, .num_minus, .num_times, .num_div_by, .num_sqrt }) |op| {
+        for ([_]Arm32CodeGen.FloatWidth{ .f32, .f64 }) |width| {
+            const result = try expectArm32Unary(Arm32FloatCase{ .op = op, .width = width }, struct {
+                fn run(cg: *Arm32CodeGen, case: Arm32FloatCase) Arm32TestError!Arm32CodeGen.ValueLocation {
+                    const lhs = arm32TestFloat(case.width, false);
+                    if (case.op == .num_sqrt) return cg.generateFloatSqrt(lhs, case.width);
+                    const layout_idx: layout.Idx = if (case.width == .f32) .f32 else .f64;
+                    return cg.generateFloatBinop(case.op, lhs, arm32TestFloat(case.width, true), layout_idx);
+                }
+            }.run, struct {
+                fn build(want: *Arm32CodeGen, case: Arm32FloatCase) Arm32TestError!void {
+                    const emit = &want.codegen.emit;
+                    const d0 = arm32.DReg.d0;
+                    const d2 = arm32.DReg.d2;
+                    const d4 = arm32.DReg.d4;
+                    const f32_width = case.width == .f32;
+                    try loadArm32TestFloats(emit, case.width, if (case.op == .num_sqrt) 1 else 2);
+                    if (case.op == .num_sqrt) {
+                        if (f32_width) try emit.vsqrtF32(d2.sLow(), d0.sLow()) else try emit.vsqrtF64(d2, d0);
+                    } else if (case.op == .num_plus) {
+                        if (f32_width) try emit.vaddF32(d4.sLow(), d0.sLow(), d2.sLow()) else try emit.vaddF64(d4, d0, d2);
+                    } else if (case.op == .num_minus) {
+                        if (f32_width) try emit.vsubF32(d4.sLow(), d0.sLow(), d2.sLow()) else try emit.vsubF64(d4, d0, d2);
+                    } else if (case.op == .num_times) {
+                        if (f32_width) try emit.vmulF32(d4.sLow(), d0.sLow(), d2.sLow()) else try emit.vmulF64(d4, d0, d2);
+                    } else {
+                        if (f32_width) try emit.vdivF32(d4.sLow(), d0.sLow(), d2.sLow()) else try emit.vdivF64(d4, d0, d2);
+                    }
+                }
+            }.build);
+            try std.testing.expectEqual(width, result.float_reg.width);
+        }
+    }
+}
+
+test "arm32 converts between F32 and F64" {
+    for ([_]Arm32CodeGen.FloatWidth{ .f32, .f64 }) |dst_width| {
+        const result = try expectArm32Unary(dst_width, struct {
+            fn run(cg: *Arm32CodeGen, dst: Arm32CodeGen.FloatWidth) Arm32TestError!Arm32CodeGen.ValueLocation {
+                return cg.generateFloatToFloat(arm32TestFloat(if (dst == .f32) .f64 else .f32, false), dst);
+            }
+        }.run, struct {
+            fn build(want: *Arm32CodeGen, dst: Arm32CodeGen.FloatWidth) Arm32TestError!void {
+                const emit = &want.codegen.emit;
+                switch (dst) {
+                    .f32 => {
+                        try emit.vldrF64(.d0, .fp, -16);
+                        try emit.vcvtF32FromF64(arm32.DReg.d2.sLow(), .d0);
+                    },
+                    .f64 => {
+                        try emit.vldrF32(arm32.DReg.d0.sLow(), .fp, -16);
+                        try emit.vcvtF64FromF32(.d2, arm32.DReg.d0.sLow());
+                    },
+                }
+            }
+        }.build);
+        try std.testing.expectEqual(dst_width, result.float_reg.width);
+    }
+}
+
+test "arm32 gives every NaN the same bits, and floats from bits their own slot" {
+    const Operation = enum { f32_to_bits, f64_to_bits, f64_from_bits };
+    for (std.enums.values(Operation)) |operation| {
+        const result = try expectArm32Unary(operation, struct {
+            fn run(cg: *Arm32CodeGen, case: Operation) Arm32TestError!Arm32CodeGen.ValueLocation {
+                switch (case) {
+                    .f32_to_bits => {
+                        const bits = try cg.allocTempGeneral();
+                        try cg.emitNormalizeNanBitsInReg(bits, .f32);
+                        return .{ .general_reg = bits };
+                    },
+                    .f64_to_bits => return cg.generateF64ToBits(arm32TestWide64(-16, .f64)),
+                    .f64_from_bits => return cg.generateF64FromBits(arm32TestWide64(-16, .u64)),
+                }
+            }
+        }.run, struct {
+            fn build(want: *Arm32CodeGen, case: Operation) Arm32TestError!void {
+                const cg = &want.codegen;
+                const emit = &want.codegen.emit;
+                const slot = firstArm32Slot(8);
+                if (case == .f32_to_bits) {
+                    try emit.movRegImm32(.r1, 0x7FFF_FFFF);
+                    try emit.andRegRegReg(.r1, .r1, .r0);
+                    try emit.movRegImm32(.r2, 0x7F80_0000);
+                    try emit.cmpRegReg(.r1, .r2);
+                    const not_nan = try cg.emitCondJump(.ls);
+                    try emit.movRegImm32(.r0, 0x7FC0_0000);
+                    try cg.patchJump(not_nan, cg.currentOffset());
+                    return;
+                }
+                try emit.ldrRegMem(.r0, .fp, -16);
+                try emit.ldrRegMem(.r1, .fp, -12);
+                if (case == .f64_to_bits) {
+                    try emit.lslRegRegImm(.r2, .r1, 1);
+                    try emit.cmpRegModImm(.r0, arm32.ModImm.of(0));
+                    try emit.dataProc(.ne, .orr, false, .r2, .r2, .{ .imm = arm32.ModImm.of(1) });
+                    try emit.cmnRegModImm(.r2, arm32.ModImm.of(0x0020_0000));
+                    const not_nan = try cg.emitCondJump(.ls);
+                    try emit.movRegImm32(.r0, 0);
+                    try emit.movRegImm32(.r1, 0x7FF8_0000);
+                    try cg.patchJump(not_nan, cg.currentOffset());
+                }
+                try emit.strRegMem(.r0, .fp, slot);
+                try emit.strRegMem(.r1, .fp, slot + 4);
+            }
+        }.build);
+        switch (operation) {
+            .f32_to_bits => try std.testing.expect(result == .general_reg),
+            .f64_to_bits => try expectArm32Wide64Result(result, .u64),
+            .f64_from_bits => try expectArm32Wide64Result(result, .f64),
+        }
+    }
+}
+
+test "arm32 float builtins take and return VFP registers" {
+    const Case = struct { width: Arm32CodeGen.FloatWidth, binary: bool, d0_is_used: bool };
+    for ([_]Arm32CodeGen.FloatWidth{ .f32, .f64 }) |width| {
+        for ([_]bool{ false, true }) |binary| {
+            for ([_]bool{ false, true }) |d0_is_used| {
+                _ = try expectArm32Unary(Case{ .width = width, .binary = binary, .d0_is_used = d0_is_used }, struct {
+                    fn run(cg: *Arm32CodeGen, case: Case) Arm32TestError!Arm32CodeGen.ValueLocation {
+                        const layout_idx: layout.Idx = if (case.width == .f32) .f32 else .f64;
+                        // With d0 in use, the result has to be moved.
+                        const used = if (case.d0_is_used) try cg.allocTempFloat() else null;
+                        defer if (used) |reg| cg.codegen.freeFloat(reg);
+                        const lhs = arm32TestFloat(case.width, false);
+                        return if (case.binary)
+                            cg.callFloatBinaryBuiltin(lhs, arm32TestFloat(case.width, true), layout_idx, LowLevelBuiltins.floatBinaryArith(.num_rem_by, case.width == .f32))
+                        else
+                            cg.callFloatUnaryBuiltin(lhs, layout_idx, LowLevelBuiltins.unaryMathFloat(.num_sin, case.width == .f32));
+                    }
+                }.run, struct {
+                    fn build(want: *Arm32CodeGen, case: Case) Arm32TestError!void {
+                        const cg = &want.codegen;
+                        const emit = &want.codegen.emit;
+                        const f32_width = case.width == .f32;
+                        const size: u32 = if (f32_width) 4 else 8;
+                        const first: arm32.DReg = if (case.d0_is_used) .d2 else .d0;
+                        const second: arm32.DReg = if (case.d0_is_used) .d4 else .d2;
+                        if (f32_width) try emit.vldrF32(first.sLow(), .fp, -16) else try emit.vldrF64(first, .fp, -16);
+                        if (case.binary) {
+                            if (f32_width) try emit.vldrF32(second.sLow(), .fp, -32) else try emit.vldrF64(second, .fp, -32);
+                            const lhs_slot = cg.allocStackSlot(size);
+                            const rhs_slot = cg.allocStackSlot(size);
+                            if (f32_width) {
+                                try emit.vstrF32(first.sLow(), .fp, lhs_slot);
+                                try emit.vstrF32(second.sLow(), .fp, rhs_slot);
+                                // Two F32 arguments share d0.
+                                try emit.vldrF32(.s0, .fp, lhs_slot);
+                                try emit.vldrF32(.s1, .fp, rhs_slot);
+                            } else {
+                                try emit.vstrF64(first, .fp, lhs_slot);
+                                try emit.vstrF64(second, .fp, rhs_slot);
+                                try emit.vldrF64(.d0, .fp, lhs_slot);
+                                try emit.vldrF64(.d1, .fp, rhs_slot);
+                            }
+                        } else if (case.d0_is_used) {
+                            if (f32_width) try emit.vmovF32(.s0, first.sLow()) else try emit.vmovF64(.d0, first);
+                        }
+                        try callArm32TestSymbol(want, (if (case.binary)
+                            LowLevelBuiltins.floatBinaryArith(.num_rem_by, f32_width)
+                        else
+                            LowLevelBuiltins.unaryMathFloat(.num_sin, f32_width)).symbolName());
+                        if (case.d0_is_used) {
+                            if (f32_width) try emit.vmovF32(first.sLow(), .s0) else try emit.vmovF64(first, .d0);
+                        }
+                    }
+                }.build);
+            }
+        }
+    }
+}
+
+test "arm32 passes a float's bits to float-to-string as 64 bits" {
+    for ([_]Arm32CodeGen.FloatWidth{ .f32, .f64 }) |width| {
+        _ = try expectArm32Unary(width, struct {
+            fn run(cg: *Arm32CodeGen, case: Arm32CodeGen.FloatWidth) Arm32TestError!Arm32CodeGen.ValueLocation {
+                return cg.callFloatToStr(arm32TestFloat(case, false), case == .f32);
+            }
+        }.run, struct {
+            fn build(want: *Arm32CodeGen, case: Arm32CodeGen.FloatWidth) Arm32TestError!void {
+                const emit = &want.codegen.emit;
+                const result = want.codegen.allocStackSlot(12);
+                var bits: i32 = -16;
+                if (case == .f32) {
+                    bits = want.codegen.allocStackSlot(8);
+                    try emit.ldrRegMem(.r0, .fp, -16);
+                    try emit.strRegMem(.r0, .fp, bits);
+                    try emit.movRegImm32(.r0, 0);
+                    try emit.strRegMem(.r0, .fp, bits + 4);
+                }
+                var builder = try Arm32CodeGen.Builder.init(emit, &want.codegen.stack_offset);
+                defer builder.deinit();
+                // The 64-bit argument skips r1 and takes r2:r3, so the flag
+                // is on the stack.
+                try builder.addLeaArg(.fp, result);
+                try builder.addMemArgWide64(.fp, bits);
+                try builder.addImmArg(@intFromBool(case == .f32));
+                try want.callBuiltin(&builder, .float_to_str);
+            }
+        }.build);
+    }
+}
+
+test "arm32 parses numbers with word-sized string and offset arguments" {
+    const allocator = std.testing.allocator;
+    for ([_]lir.LowLevel{ .u64_from_str, .f64_from_str, .dec_from_str }) |op| {
+        var store = LirStore.init(allocator);
+        defer store.deinit();
+        var layout_store = try layout.Store.init(allocator, .u32);
+        defer layout_store.deinit();
+        const spec = numeric_conversion.getNumericParseSpec(op).?;
+        const number: layout.Idx = switch (spec) {
+            .int => .u64,
+            .float => .f64,
+            .dec => .dec,
+        };
+        const union_layout = try layout_store.putTagUnion(&.{ .zst, number });
+        const union_data = layout_store.getTagUnionData(layout_store.getLayout(union_layout).getTagUnion().idx);
+        const size = union_data.size.get(layout_store.targetUsize());
+        const disc_offset = union_data.discriminant_offset.get(layout_store.targetUsize());
+
+        var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
+        defer cg.deinit();
+        cg.generation_mode = .object_file;
+        const arg = try addLocal(&store, .str);
+        try cg.setLocalLocation(@backingInt(arg), .{ .stack_str = -16 });
+        const args = store.getLocalSpan(try store.addLocalSpan(&.{arg}));
+        const caller_saved = cg.codegen.free_general;
+        const callee_saved = cg.codegen.callee_saved_available;
+        const result = try cg.generateNumFromStr(.{ .op = op, .ret_layout = union_layout }, args);
+        try std.testing.expectEqual(caller_saved, cg.codegen.free_general);
+        try std.testing.expectEqual(callee_saved, cg.codegen.callee_saved_available);
+
+        var want = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
+        defer want.deinit();
+        want.generation_mode = .object_file;
+        const slot = want.codegen.allocStackSlot(size);
+        try want.zeroStackArea(slot, size);
+        var builder = try Arm32CodeGen.Builder.init(&want.codegen.emit, &want.codegen.stack_offset);
+        defer builder.deinit();
+        try builder.addLeaArg(.fp, slot);
+        // Bytes, length and capacity. A RocStr stores its capacity before
+        // its length.
+        for ([_]i32{ -16, -8, -12 }) |offset| try builder.addMemArg(.fp, offset);
+        switch (spec) {
+            .int => {
+                try builder.addImmArg(8);
+                try builder.addImmArg(0);
+            },
+            .float => try builder.addImmArg(8),
+            .dec => {},
+        }
+        try builder.addImmArg(@intCast(disc_offset));
+        try want.callBuiltin(&builder, switch (spec) {
+            .int => .int_from_str,
+            .float => .float_from_str,
+            .dec => .dec_from_str,
+        });
+        try std.testing.expectEqual(slot, result.stack.offset);
+        try std.testing.expectEqualSlices(u8, want.codegen.getCode(), cg.codegen.getCode());
+        try std.testing.expectEqualDeep(want.codegen.relocations.items, cg.codegen.relocations.items);
+        try std.testing.expectEqualDeep(want.codegen.symbols.names.items, cg.codegen.symbols.names.items);
     }
 }
 
