@@ -1806,6 +1806,9 @@ checker recovery. The recovery rules:
   its binders are erroneous and the declaration is a runtime error.
 - An expression statement whose expression's checked type contains an error
   is a runtime error; it introduces no `{}` relation for that expression.
+  Likewise a reassignment whose value's checked type contains an error is a
+  runtime error and relates nothing to its `var`, so an uninitialized `var`
+  typed only by such reassignments keeps no erroneous type.
 - A pattern rejected while it is checked binds nothing. Each name it
   introduces is erroneous, and its solved class is marked `.err`: no owner has
   related the pattern to a value, an annotation, or a use yet, so that class

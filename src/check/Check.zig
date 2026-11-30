@@ -36278,6 +36278,21 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
             const reassign_pattern_var: Var = ModuleEnv.varFrom(reassign.pattern_idx);
             const reassign_expr_var: Var = ModuleEnv.varFrom(reassign.expr);
 
+            // A value whose checked type contains an error (`[undefined_name]`
+            // as well as `undefined_name`) has already reported that error
+            // and has no value to assign. The reassignment is rejected and
+            // relates nothing: relating the error to the binder would write
+            // it into the binder's own type, and an uninitialized `var` typed
+            // only by this reassignment would then reach post-check lowering
+            // with an erroneous type. The judgment is the expression
+            // statement's (`call_operand_type_error_exprs`).
+            if (self.call_operand_type_error_exprs.items[nodeSlot(reassign.expr)]) {
+                try self.markErroneousValueExpr(reassign.expr);
+                try self.erroneous_statements.put(self.gpa, stmt_idx, .some(reassign.expr));
+                try self.markErroneous(stmt_var);
+                return .done;
+            }
+
             // Unify the pattern with the expression
             //
             // TODO: if there's a mismatch here, the region of the error is
@@ -36290,9 +36305,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
                 .construction,
             );
 
-            if (reassign_pattern_result.isProblem() or
-                self.types.resolveVar(reassign_expr_var).desc.content == .err)
-            {
+            if (reassign_pattern_result.isProblem()) {
                 try self.markErroneousValueExpr(reassign.expr);
                 try self.erroneous_statements.put(self.gpa, stmt_idx, .some(reassign.expr));
             }
