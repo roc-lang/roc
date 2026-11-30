@@ -2338,12 +2338,15 @@ test "issue 13364: check frame views and closed slots beyond the RC prefix" {
     const frame = try store.addLocal(.{ .layout_idx = dynamic, .dyn = .{ .desc = desc, .storage = .frame } });
     for ([_]LIR.LocalId{ param, view, frame, target }, [_]LIR.FrameCall{ .forward, .relocate, .relocate, .relocate }) |source, expected| {
         args[args.len - 1] = source;
+        const call_args = try store.addLocalSpan(&args);
+        const ret = try store.addCFStmt(.{ .ret = .{ .value = target } }, .test_fixture);
+        const stmt = try store.addCFStmt(.{ .assign_call = .{ .target = target, .proc = proc, .args = call_args, .next = ret } }, .test_fixture);
         try std.testing.expectEqual(expected, tailFrameCall(&store, .{
             .caller = @backingInt(proc),
             .callee = proc,
-            .args = try store.addLocalSpan(&args),
+            .args = call_args,
             .target = target,
-            .stmt = @fromBackingInt(0),
+            .stmt = stmt,
             .tail = true,
         }));
     }

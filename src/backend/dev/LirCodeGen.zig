@@ -14110,7 +14110,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             const moved = try self.allocator.alloc(i32, if (call.frame_call == .relocate) arg_refs.len else 0);
             defer self.allocator.free(moved);
             const carry_arg: ?i32 = switch (call.frame_call) {
-                .ordinary => unreachable,
+                .ordinary => base.invariant("LIR/codegen invariant violated: an ordinary call reached frame replacement", .{}),
                 .forward => null,
                 .transfer => self.carry_slot.?,
                 .relocate => try self.emitTailCarry(arg_refs, param_refs, moved),
