@@ -1725,8 +1725,18 @@ checker recovery. The recovery rules:
   relation reads the items up to it, since an erroneous item poisons
   the item type every later item meets; and a conditional's or match's
   branch join reads that branch, and the branches before it only when every
-  one of them is erroneous, since an erroneous branch joins nothing. A
-  dispatch requirement records the relation whose checking queued it, and the
+  one of them is erroneous, since an erroneous branch joins nothing. A block
+  statement is no expression: every relation it makes once its child
+  expression is checked (an expression statement's value related to `{}`, a
+  reassigned or destructured binder, a loop condition, an `expect` body, a
+  returned value) belongs to that child expression, not to the block whose
+  frame resumes the statement, so a requirement such a relation makes
+  concrete fails at, and retires, that expression alone
+  (`Check.resumeBlockStatements`). A returned value's relation to its
+  function's result belongs to the returned expression wherever it runs,
+  including an inferred function's deferred returns, which relate in the
+  lambda's frame (`Check.checkReturnRelation`).
+  A dispatch requirement records the relation whose checking queued it, and the
   problems its resolution reports belong to that relation. An expression's own
   dispatch (an operator, a unary operator, or a method call) is the exception:
   when its receiver is still open as the expression is checked, the

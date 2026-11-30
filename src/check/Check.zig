@@ -35671,6 +35671,10 @@ const StatementCheck = struct {
     /// checking still finishes from the payload it started with.
     stmt: CIR.Statement,
     statement_expected: Expected,
+    /// The child expression the statement is suspended on. The relations the
+    /// statement makes when it resumes belong to that expression, not to the
+    /// block whose frame resumes the statement (`resumeBlockStatements`).
+    child_expr: CIR.Expr.Idx = undefined,
     phase: u8 = 0,
     kind: union(enum) {
         single,
@@ -35741,7 +35745,10 @@ fn stepBlockStatements(self: *Self, state: *BlockStatementsCheck, statements: CI
             else
                 base_statement_expected,
         };
-        if (try self.startStatement(state, &state.current.?, env, child_request) == .child) return .child;
+        if (try self.startStatement(state, &state.current.?, env, child_request) == .child) {
+            state.current.?.child_expr = child_request.*.?.expr;
+            return .child;
+        }
         self.completeStatement(state);
     }
     return .done;
@@ -35749,9 +35756,25 @@ fn stepBlockStatements(self: *Self, state: *BlockStatementsCheck, statements: CI
 
 /// Resume the suspended statement with its child's effect result, then keep
 /// stepping through the block's statements.
+///
+/// The statement resumes in its block's frame, but every relation it makes
+/// then (a value related to `{}`, a reassigned binder, a loop condition, an
+/// `expect` body, a returned value, a destructure) is owned by the child
+/// expression it was suspended on: a requirement such a relation makes
+/// concrete takes its failure owner from `instantiation_source_expr`, and a
+/// rejection retires that expression alone rather than the whole block.
 fn resumeBlockStatements(self: *Self, state: *BlockStatementsCheck, statements: CIR.Statement.Span, env: *Env, child_does_fx: bool, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
     state.does_fx = child_does_fx or state.does_fx;
-    if (try self.resumeStatement(state, &state.current.?, env, child_does_fx, child_request) == .child) return .child;
+    const step = step: {
+        const block_source_expr = self.instantiation_source_expr;
+        defer self.instantiation_source_expr = block_source_expr;
+        self.instantiation_source_expr = state.current.?.child_expr;
+        break :step try self.resumeStatement(state, &state.current.?, env, child_does_fx, child_request);
+    };
+    if (step == .child) {
+        state.current.?.child_expr = child_request.*.?.expr;
+        return .child;
+    }
     self.completeStatement(state);
     return try self.stepBlockStatements(state, statements, env, child_request);
 }
@@ -51254,6 +51277,14 @@ fn checkReturnRelation(
     env: *Env,
     target: ResultTarget,
 ) std.mem.Allocator.Error!void {
+    // A returned value's relation belongs to the returned expression, not to
+    // the frame that runs it: an inferred function relates its deferred
+    // returns in the lambda's frame (`processReturnConstraints`), and a
+    // requirement such a relation makes concrete fails at, and retires, the
+    // returned expression alone, as it does for an annotated `return`.
+    const frame_source_expr = self.instantiation_source_expr;
+    defer self.instantiation_source_expr = frame_source_expr;
+    self.instantiation_source_expr = actual_expr;
     if (try self.relateWidenedResultValue(expected, actual_expr, env, ctx, target)) |_| return;
     const result = try self.unifyReturnContribution(expected, ModuleEnv.varFrom(actual_expr), env, ctx);
     if (result.isProblem()) {
