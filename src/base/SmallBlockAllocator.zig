@@ -34,10 +34,8 @@
 //! - The page heap keeps freed slices resident up to `default_max_free_resident_bytes`,
 //!   so a block reused soon costs no page faults. A block freed while the
 //!   resident free total is at that bound is released to the operating system
-//!   with `MADV_DONTNEED`; its address range stays reserved for reuse. On
-//!   Windows, giving pages back means decommitting them, and a decommitted
-//!   page must be committed again before it is touched, so there the freed
-//!   slices stay resident.
+//!   with `MADV_DONTNEED` or, on Windows, by decommitting the pages. The
+//!   addresses stay reserved; Windows commits a cold block before reuse.
 //!
 //! Requests above 32 KiB, and requests aligned beyond a page, are mapped
 //! directly from the operating system. The compiler's default allocator puts
@@ -53,6 +51,36 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
 const PageAllocator = std.heap.PageAllocator;
+
+/// Request the alignment as part of the Windows reservation. Splitting
+/// placeholders and committing them as ordinary reservations is not valid.
+const WindowsPages = struct {
+    const w = std.os.windows;
+    const AddressRequirements = extern struct { lowest: usize = 0, highest: usize = 0, alignment: usize };
+    const ExtendedParameter = extern struct { kind: u64 align(8), value: u64 };
+    extern "ntdll" fn NtAllocateVirtualMemoryEx(process: w.HANDLE, address: *?*anyopaque, size: *usize, flags: w.MEM.ALLOCATE, protection: w.PAGE, parameters: *const ExtendedParameter, count: u32) callconv(.winapi) w.NTSTATUS;
+
+    fn map(len: usize, alignment: usize, commit: bool) ?[*]u8 {
+        const requirements = AddressRequirements{ .alignment = alignment };
+        const param = ExtendedParameter{ .kind = 1, .value = @intFromPtr(&requirements) }; // MemExtendedParameterAddressRequirements
+        var addr: ?*anyopaque = null;
+        var size = len;
+        if (NtAllocateVirtualMemoryEx(w.GetCurrentProcess(), &addr, &size, .{ .RESERVE = true, .COMMIT = commit }, .{ .READWRITE = true }, &param, 1) != .SUCCESS) return null;
+        return @ptrCast(addr);
+    }
+
+    fn commitPages(ptr: [*]u8, len: usize) bool {
+        var addr: *anyopaque = ptr;
+        var size = len;
+        return w.ntdll.NtAllocateVirtualMemory(w.GetCurrentProcess(), &addr, 0, &size, .{ .COMMIT = true }, .{ .READWRITE = true }) == .SUCCESS;
+    }
+
+    fn decommit(ptr: [*]u8, len: usize) bool {
+        var addr: *anyopaque = ptr;
+        var size = len;
+        return w.ntdll.NtFreeVirtualMemory(w.GetCurrentProcess(), &addr, &size, .{ .DECOMMIT = true }) == .SUCCESS;
+    }
+};
 
 const Self = @This();
 
@@ -339,7 +367,7 @@ const PageHeap = struct {
             while (found <= max_order and heap.free[found].first == null) found += 1;
             if (found <= max_order) break;
             heap.mutex.unlock();
-            const mem = PageAllocator.map(segment_size, .fromByteUnits(segment_size));
+            const mem = mapSegment();
             lock(&heap.mutex);
             heap.addSegment(@ptrCast(@alignCast(mem orelse return null)));
             found = order;
@@ -352,6 +380,11 @@ const PageHeap = struct {
         while (found > order) {
             found -= 1;
             heap.insertFree(seg, slice + (@as(u8, 1) << @intCast(found)), found);
+        }
+        const block_bytes = slice_size << @intCast(order);
+        if (builtin.os.tag == .windows and seg.residentBytes(slice, order) != block_bytes and !WindowsPages.commitPages(seg.base(slice), block_bytes)) {
+            heap.insertFree(seg, slice, order);
+            return null;
         }
         seg.resident |= Segment.residentMask(slice, order);
         desc.kind = .span;
@@ -370,7 +403,7 @@ const PageHeap = struct {
         lock(&heap.mutex);
         defer heap.mutex.unlock();
         const resident = seg.residentBytes(slice, order);
-        if (can_release_pages and resident > 0 and heap.free_resident_bytes + resident > heap.max_free_resident_bytes) {
+        if (resident > 0 and heap.free_resident_bytes + resident > heap.max_free_resident_bytes) {
             heap.mutex.unlock();
             const released = releasePages(seg.base(slice), slice_size << @intCast(order));
             lock(&heap.mutex);
@@ -420,15 +453,20 @@ const PageHeap = struct {
     }
 };
 
-/// Whether this target can give pages back while keeping their addresses
-/// mapped and usable. Windows can only decommit pages, which then must be
-/// committed again before use, so there freed slices stay resident.
-const can_release_pages = builtin.os.tag != .windows;
+/// Only the descriptor slice is live when the heap receives the segment.
+fn mapSegment() ?[*]u8 {
+    if (builtin.os.tag != .windows) return PageAllocator.map(segment_size, .fromByteUnits(segment_size));
+    const ptr = WindowsPages.map(segment_size, segment_size, false) orelse return null;
+    if (WindowsPages.commitPages(ptr, slice_size)) return ptr;
+    PageAllocator.unmap(@alignCast(ptr[0..segment_size]));
+    return null;
+}
 
 /// Gives the pages of `len` bytes at `ptr` back to the operating system,
 /// keeping the addresses mapped. False when the kernel refused, in which case
 /// the pages stay resident and are counted as such.
 fn releasePages(ptr: [*]u8, len: usize) bool {
+    if (builtin.os.tag == .windows) return WindowsPages.decommit(ptr, len);
     const aligned: [*]align(std.heap.page_size_min) u8 = @alignCast(ptr);
     std.posix.madvise(aligned, len, std.posix.MADV.DONTNEED) catch return false;
     return true;
@@ -529,6 +567,7 @@ fn alloc(ctx: *anyopaque, len: usize, alignment: Alignment, _: usize) ?[*]u8 {
     const self: *Self = @ptrCast(@alignCast(ctx));
     const class = classOf(len, alignment) orelse {
         @branchHint(.unlikely);
+        if (builtin.os.tag == .windows and alignment.toByteUnits() > 64 * 1024) return WindowsPages.map(len, alignment.toByteUnits(), true);
         return PageAllocator.map(len, alignment);
     };
     const slot = self.lockSlot();
