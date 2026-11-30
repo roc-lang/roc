@@ -5,6 +5,27 @@ const builtin = @import("builtin");
 const compile = @import("compile");
 
 const BuildEnv = compile.BuildEnv;
+const CoreCtx = compile.CoreCtx;
+
+/// Keep a fuzz iteration off the network. `BuildEnv.init` wires real HTTP
+/// downloads into its filesystem; a fuzzer that keeps them spends seconds per
+/// generated URL package header on DNS and TLS, which AFL++ reports as hangs.
+/// Without a fetcher, URL packages report a download failure like any other
+/// unreachable package.
+///
+/// The package cache moves too, to `<tmp_root>/<pid>-packages` beside the
+/// iteration's generated files, so an iteration neither stages downloads in
+/// the user's real cache nor resolves a URL package from it: every URL
+/// package is missing, whatever this machine has downloaded before.
+pub fn isolatePackages(build_env: *BuildEnv, tmp_root: []const u8) void {
+    build_env.filesystem.vtable.fetchUrl = &offlineFetchUrl;
+    std.debug.assert(build_env.package_cache_dir == null);
+    build_env.package_cache_dir = std.fmt.allocPrint(build_env.gpa, "{s}/{d}-packages", .{ tmp_root, currentProcessId() }) catch @panic("OOM setting the fuzz package cache");
+}
+
+fn offlineFetchUrl(_: ?*anyopaque, _: std.Io, _: std.mem.Allocator, _: []const u8, _: []const u8, _: ?u64) CoreCtx.FetchUrlError!u64 {
+    return error.Unsupported;
+}
 
 pub const GeneratedFile = struct {
     name: []const u8,
