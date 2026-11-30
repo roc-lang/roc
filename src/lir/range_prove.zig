@@ -2220,6 +2220,12 @@ const Pass = struct {
     proof_facts: std.ArrayList(Fact),
     last_claim: ?ProofClaim,
     read_counts: ?BodyClone.ReadCounts,
+    /// Current procedure body being transformed, used to compute `read_counts`
+    /// lazily only when a constant-chain fold needs it.
+    proc_body: ?CFStmtId,
+    /// Whether any CFG or read/def-changing rewrite has invalidated the
+    /// procedure prescan since `prescanProc` last ran.
+    prescan_dirty: bool,
     analysis: *BodyClone.AnalysisScratch,
     /// Identity source for the joins Bool-flag threading splits off.
     joins: *BodyClone.JoinParamIndex,
@@ -2316,6 +2322,8 @@ const Pass = struct {
             .proof_facts = .empty,
             .last_claim = null,
             .read_counts = null,
+            .proc_body = null,
+            .prescan_dirty = true,
             .analysis = undefined,
             .joins = undefined,
         };
@@ -2399,6 +2407,8 @@ const Pass = struct {
         self.nesting_successors.clearRetainingCapacity();
         if (self.read_counts) |*counts| counts.deinit();
         self.read_counts = null;
+        self.proc_body = null;
+        self.prescan_dirty = true;
         self.store = undefined;
         self.layouts = undefined;
         self.analysis = undefined;
@@ -2511,7 +2521,56 @@ const Pass = struct {
         if (self.read_counts) |*counts| counts.deinit();
     }
 
+    fn invalidatePrescan(self: *Pass) void {
+        self.prescan_dirty = true;
+        if (self.read_counts) |*counts| {
+            counts.deinit();
+            self.read_counts = null;
+        }
+    }
+
+    fn ensureReadCounts(self: *Pass) ResourceError!?*const BodyClone.ReadCounts {
+        if (self.read_counts == null) {
+            const body = self.proc_body orelse return null;
+            self.read_counts = try BodyClone.countReachableReadsWithScratch(self.store, body, self.analysis);
+        }
+        return &self.read_counts.?;
+    }
+
+    fn clearPrescan(self: *Pass) void {
+        self.assign_counts.clearRetainingCapacity();
+        self.alias_of.clearRetainingCapacity();
+        self.pred_counts.clearRetainingCapacity();
+        self.jump_counts.clearRetainingCapacity();
+        self.join_stmts.clearRetainingCapacity();
+        self.joins_in_order.clearRetainingCapacity();
+        self.jump_records.clearRetainingCapacity();
+        self.body_joins.clearRetainingCapacity();
+        self.shared_join_bodies.clearRetainingCapacity();
+        self.enclosing_join.clearRetainingCapacity();
+        self.join_parent.clearRetainingCapacity();
+        self.join_assigned.clearRetainingCapacity();
+        self.back_jumps.clearRetainingCapacity();
+        self.alias_defs.clearRetainingCapacity();
+        self.def_stmts.clearRetainingCapacity();
+        self.uninit_locals.clearRetainingCapacity();
+        self.cycle_of.clearRetainingCapacity();
+        self.enclosing_loops.clearRetainingCapacity();
+        self.body_defined.clearRetainingCapacity();
+        self.cycle_read.clearRetainingCapacity();
+        self.body_locals_ready.clearRetainingCapacity();
+        if (self.read_counts) |*counts| {
+            counts.deinit();
+            self.read_counts = null;
+        }
+    }
+
     fn resetRound(self: *Pass) void {
+        self.resetRoundState(false);
+        self.prescan_dirty = true;
+    }
+
+    fn resetRoundState(self: *Pass, keep_prescan: bool) void {
         self.assumption_count = 0;
         self.query_used = 0;
         self.nodes.clearRetainingCapacity();
@@ -2540,35 +2599,15 @@ const Pass = struct {
         self.path_env.clearRetainingCapacity();
         self.undo.clearRetainingCapacity();
         self.len_terms.clearRetainingCapacity();
-        self.assign_counts.clearRetainingCapacity();
-        self.alias_of.clearRetainingCapacity();
-        self.pred_counts.clearRetainingCapacity();
-        self.jump_counts.clearRetainingCapacity();
-        self.join_stmts.clearRetainingCapacity();
+        if (!keep_prescan) self.clearPrescan();
         self.visited.clearRetainingCapacity();
         self.region_seen.clearRetainingCapacity();
         self.regions.clearRetainingCapacity();
         self.frames.clearRetainingCapacity();
-        self.joins_in_order.clearRetainingCapacity();
-        self.jump_records.clearRetainingCapacity();
         self.retireMergeStates();
         self.meet_bounds_pool.clearRetainingCapacity();
-        self.body_joins.clearRetainingCapacity();
-        self.shared_join_bodies.clearRetainingCapacity();
-        self.enclosing_join.clearRetainingCapacity();
-        self.join_parent.clearRetainingCapacity();
-        self.join_assigned.clearRetainingCapacity();
-        self.back_jumps.clearRetainingCapacity();
-        self.alias_defs.clearRetainingCapacity();
-        self.def_stmts.clearRetainingCapacity();
-        self.uninit_locals.clearRetainingCapacity();
-        self.cycle_of.clearRetainingCapacity();
-        self.enclosing_loops.clearRetainingCapacity();
-        self.body_defined.clearRetainingCapacity();
-        self.cycle_read.clearRetainingCapacity();
         self.exact_ints.clearRetainingCapacity();
         self.len_readers.clearRetainingCapacity();
-        self.body_locals_ready.clearRetainingCapacity();
         self.shrinking_params.clearRetainingCapacity();
         self.dyn_len_terms.clearRetainingCapacity();
         self.hoist_demands.clearRetainingCapacity();
@@ -3738,10 +3777,18 @@ const Pass = struct {
         try self.loop_facts.ensureTotalCapacity(joins);
     }
 
+    fn stmtInsideJoin(self: *const Pass, stmt: CFStmtId, target: JoinPointId) bool {
+        var cur = self.enclosing_join.get(stmt);
+        while (cur) |join_id| {
+            if (join_id == target) return true;
+            cur = self.join_parent.get(join_id);
+        }
+        return false;
+    }
+
     fn prescanProc(self: *Pass, proc: LIR.LirProcSpec) ResourceError!void {
         if (self.read_counts) |*counts| counts.deinit();
         self.read_counts = null;
-        self.read_counts = if (proc.body.get()) |body| try BodyClone.countReachableReadsWithScratch(self.store, body, self.analysis) else null;
         const args = self.store.getLocalSpan(proc.args);
         for (0..GuardedList.borrowLen(args)) |i| {
             try self.bumpAssign(GuardedList.at(args, i));
@@ -3822,17 +3869,55 @@ const Pass = struct {
             try BodyClone.forEachFlowSuccessor(self.store, stmt, self, edgeTo);
         }
         try self.collectSharedJoinBodies();
-        try self.scanJoinNesting(proc.body.get().?);
-        if (self.body_joins.count() != 0) try self.buildLoopScan(proc.body.get().?);
-        var loop_it = self.body_joins.iterator();
-        while (loop_it.next()) |kv| try self.scanLoopAssigned(kv.value_ptr.*, kv.key_ptr.*);
-        var back_it = self.back_jumps.iterator();
-        while (back_it.next()) |kv| {
-            if (kv.value_ptr.* == 0) continue;
-            var outer = self.join_parent.get(kv.key_ptr.*);
-            while (outer) |join_id| {
-                if ((try self.enclosing_loops.getOrPut(join_id)).found_existing) break;
-                outer = self.join_parent.get(join_id);
+        if (self.join_stmts.count() != 0) try self.scanJoinNesting(proc.body.get().?);
+        if (self.body_joins.count() != 0) {
+            // Only joins with a reachable jump from inside their lexical body
+            // can form a loop. Skip building the reverse CFG entirely when the
+            // procedure has no loops, and scan only loop joins when it does.
+            self.scratch.clearRetainingCapacity();
+            for (self.jump_records.items) |record| {
+                if (!self.stmtInsideJoin(record.stmt, record.target)) continue;
+                const join_stmt = self.join_stmts.get(record.target) orelse continue;
+                const join_body = self.store.getCFStmtImmediate(join_stmt).join.body;
+                if (self.body_joins.get(join_body) != record.target) continue;
+                const gop = try self.back_jumps.getOrPut(record.target);
+                if (!gop.found_existing) {
+                    gop.value_ptr.* = 0;
+                    try self.scratch.append(self.allocator, join_body);
+                }
+            }
+            if (self.scratch.items.len != 0) {
+                try self.buildLoopScan(proc.body.get().?);
+                for (self.scratch.items) |join_body| {
+                    const join_id = self.body_joins.get(join_body).?;
+                    try self.scanLoopAssigned(join_id, join_body);
+                }
+                var back_it = self.back_jumps.iterator();
+                while (back_it.next()) |kv| {
+                    if (kv.value_ptr.* == 0) continue;
+                    var outer = self.join_parent.get(kv.key_ptr.*);
+                    while (outer) |join_id| {
+                        if ((try self.enclosing_loops.getOrPut(join_id)).found_existing) break;
+                        outer = self.join_parent.get(join_id);
+                    }
+                }
+            }
+            if (builtin.mode == .debug) {
+                if (self.scratch.items.len == 0) try self.buildLoopScan(proc.body.get().?);
+                const scan = &self.loop_scan;
+                var check_it = self.body_joins.iterator();
+                while (check_it.next()) |kv| {
+                    const join_id = kv.value_ptr.*;
+                    if ((self.back_jumps.get(join_id) orelse 0) != 0) continue;
+                    if (scan.jumps_to.getPtr(join_id)) |jumps| {
+                        for (jumps.items) |jump| {
+                            const owner = self.enclosing_join.get(scan.stmts.items[jump]) orelse continue;
+                            if (owner == join_id or scan.encloses(join_id, owner)) {
+                                invariant("loop pre-filter missed back-jump for join {d}", .{@backingInt(join_id)});
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -4121,6 +4206,9 @@ const Pass = struct {
         preds: std.ArrayList(u32) = .empty,
         jumps_to: collections.DenseMap(JoinPointId, std.ArrayList(u32)),
         join_order: collections.DenseMap(JoinPointId, JoinOrder),
+        join_children: collections.DenseMap(JoinPointId, std.ArrayList(JoinPointId)),
+        join_roots: std.ArrayList(JoinPointId) = .empty,
+        join_stack: std.ArrayList(NestingFrame) = .empty,
         /// The nodes on the current loop's cycle.
         mark: collections.EpochSet(u32, .stamps, .internal) = .{},
         pending: std.ArrayList(u32) = .empty,
@@ -4128,12 +4216,14 @@ const Pass = struct {
 
         const LoopEdge = struct { from: u32, to: u32 };
         const JoinOrder = struct { pre: u32, post: u32 };
+        const NestingFrame = struct { id: JoinPointId, next: u32 };
 
         fn init(allocator: Allocator) LoopScan {
             return .{
                 .index_of = collections.DenseMap(CFStmtId, u32).init(allocator),
                 .jumps_to = collections.DenseMap(JoinPointId, std.ArrayList(u32)).init(allocator),
                 .join_order = collections.DenseMap(JoinPointId, JoinOrder).init(allocator),
+                .join_children = collections.DenseMap(JoinPointId, std.ArrayList(JoinPointId)).init(allocator),
             };
         }
 
@@ -4148,6 +4238,10 @@ const Pass = struct {
             var jumps = self.jumps_to.iterator();
             while (jumps.next()) |entry| entry.value_ptr.clearRetainingCapacity();
             self.join_order.clearRetainingCapacity();
+            var kids = self.join_children.iterator();
+            while (kids.next()) |entry| entry.value_ptr.clearRetainingCapacity();
+            self.join_roots.clearRetainingCapacity();
+            self.join_stack.clearRetainingCapacity();
             self.pending.clearRetainingCapacity();
             self.cycle.clearRetainingCapacity();
         }
@@ -4158,6 +4252,9 @@ const Pass = struct {
             var jumps = self.jumps_to.iterator();
             while (jumps.next()) |entry| entry.value_ptr.deinit(allocator);
             self.jumps_to.clearRetainingCapacity();
+            var kids = self.join_children.iterator();
+            while (kids.next()) |entry| entry.value_ptr.deinit(allocator);
+            self.join_children.clearRetainingCapacity();
             self.clear();
         }
 
@@ -4172,6 +4269,11 @@ const Pass = struct {
             while (jumps.next()) |entry| entry.value_ptr.deinit(allocator);
             self.jumps_to.deinit();
             self.join_order.deinit();
+            var kids = self.join_children.iterator();
+            while (kids.next()) |entry| entry.value_ptr.deinit(allocator);
+            self.join_children.deinit();
+            self.join_roots.deinit(allocator);
+            self.join_stack.deinit(allocator);
             self.mark.deinit(allocator);
             self.pending.deinit(allocator);
             self.cycle.deinit(allocator);
@@ -4269,14 +4371,8 @@ const Pass = struct {
 
         // Number the join-nesting tree in depth-first order: a join's body
         // encloses exactly the joins numbered within its interval.
-        var children = collections.DenseMap(JoinPointId, std.ArrayList(JoinPointId)).init(gpa);
-        defer {
-            var it = children.iterator();
-            while (it.next()) |entry| entry.value_ptr.deinit(gpa);
-            children.deinit();
-        }
-        var roots = std.ArrayList(JoinPointId).empty;
-        defer roots.deinit(gpa);
+        const children = &scan.join_children;
+        const roots = &scan.join_roots;
         var joins = self.join_stmts.iterator();
         while (joins.next()) |entry| {
             const id = entry.key_ptr.*;
@@ -4288,9 +4384,7 @@ const Pass = struct {
                 try roots.append(gpa, id);
             }
         }
-        const NestingFrame = struct { id: JoinPointId, next: u32 };
-        var stack = std.ArrayList(NestingFrame).empty;
-        defer stack.deinit(gpa);
+        const stack = &scan.join_stack;
         var clock: u32 = 0;
         for (roots.items) |root| {
             try scan.join_order.put(root, .{ .pre = clock, .post = clock });
@@ -6445,6 +6539,7 @@ const Pass = struct {
 
             threaded += 1;
             self.rewrites += 1;
+            self.invalidatePrescan();
         }
         return threaded;
     }
@@ -6520,12 +6615,155 @@ const Pass = struct {
         }
     }
 
+    /// Debug-only: assert that skipping `prescanProc` and `threadBoolJoins`
+    /// on an unchanged-CFG round keeps every prescan table identical to a fresh
+    /// prescan of `proc`.
+    fn debugVerifyPrescan(self: *Pass, proc: LIR.LirProcSpec) ResourceError!void {
+        if (builtin.mode != .debug) return;
+        var fresh = Pass.init(self.allocator);
+        defer fresh.deinit();
+        fresh.store = self.store;
+        fresh.layouts = self.layouts;
+        fresh.analysis = self.analysis;
+        fresh.joins = self.joins;
+        try fresh.prescanProc(proc);
+
+        if (self.assign_counts.count() != fresh.assign_counts.count()) invariant("prescan reuse: assign_counts count mismatch", .{});
+        {
+            var it = fresh.assign_counts.iterator();
+            while (it.next()) |kv| {
+                if (self.assign_counts.get(kv.key_ptr.*) != kv.value_ptr.*) invariant("prescan reuse: assign_counts mismatch", .{});
+            }
+        }
+        if (self.alias_of.count() != fresh.alias_of.count()) invariant("prescan reuse: alias_of count mismatch", .{});
+        {
+            var it = fresh.alias_of.iterator();
+            while (it.next()) |kv| {
+                if (self.alias_of.get(kv.key_ptr.*) != kv.value_ptr.*) invariant("prescan reuse: alias_of mismatch", .{});
+            }
+        }
+        if (self.alias_defs.count() != fresh.alias_defs.count()) invariant("prescan reuse: alias_defs count mismatch", .{});
+        {
+            var it = fresh.alias_defs.iterator();
+            while (it.next()) |kv| {
+                if (self.alias_defs.get(kv.key_ptr.*) != kv.value_ptr.*) invariant("prescan reuse: alias_defs mismatch", .{});
+            }
+        }
+        if (self.uninit_locals.count() != fresh.uninit_locals.count()) invariant("prescan reuse: uninit_locals count mismatch", .{});
+        {
+            var it = fresh.uninit_locals.iterator();
+            while (it.next()) |kv| {
+                if (!self.uninit_locals.contains(kv.key_ptr.*)) invariant("prescan reuse: uninit_locals mismatch", .{});
+            }
+        }
+        if (self.def_stmts.count() != fresh.def_stmts.count()) invariant("prescan reuse: def_stmts count mismatch", .{});
+        {
+            var it = fresh.def_stmts.iterator();
+            while (it.next()) |kv| {
+                if (self.def_stmts.get(kv.key_ptr.*) != kv.value_ptr.*) invariant("prescan reuse: def_stmts mismatch", .{});
+            }
+        }
+        if (self.pred_counts.count() != fresh.pred_counts.count()) invariant("prescan reuse: pred_counts count mismatch", .{});
+        {
+            var it = fresh.pred_counts.iterator();
+            while (it.next()) |kv| {
+                if (self.pred_counts.get(kv.key_ptr.*) != kv.value_ptr.*) invariant("prescan reuse: pred_counts mismatch", .{});
+            }
+        }
+        if (self.jump_counts.count() != fresh.jump_counts.count()) invariant("prescan reuse: jump_counts count mismatch", .{});
+        {
+            var it = fresh.jump_counts.iterator();
+            while (it.next()) |kv| {
+                if (self.jump_counts.get(kv.key_ptr.*) != kv.value_ptr.*) invariant("prescan reuse: jump_counts mismatch", .{});
+            }
+        }
+        if (self.join_stmts.count() != fresh.join_stmts.count()) invariant("prescan reuse: join_stmts count mismatch", .{});
+        {
+            var it = fresh.join_stmts.iterator();
+            while (it.next()) |kv| {
+                if (self.join_stmts.get(kv.key_ptr.*) != kv.value_ptr.*) invariant("prescan reuse: join_stmts mismatch", .{});
+            }
+        }
+        if (!std.mem.eql(CFStmtId, self.joins_in_order.items, fresh.joins_in_order.items)) {
+            invariant("prescan reuse: joins_in_order mismatch", .{});
+        }
+        if (self.body_joins.count() != fresh.body_joins.count()) invariant("prescan reuse: body_joins count mismatch", .{});
+        {
+            var it = fresh.body_joins.iterator();
+            while (it.next()) |kv| {
+                if (self.body_joins.get(kv.key_ptr.*) != kv.value_ptr.*) invariant("prescan reuse: body_joins mismatch", .{});
+            }
+        }
+        if (self.shared_join_bodies.count() != fresh.shared_join_bodies.count()) invariant("prescan reuse: shared_join_bodies count mismatch", .{});
+        {
+            var it = fresh.shared_join_bodies.iterator();
+            while (it.next()) |kv| {
+                if (!self.shared_join_bodies.contains(kv.key_ptr.*)) invariant("prescan reuse: shared_join_bodies mismatch", .{});
+            }
+        }
+        if (self.enclosing_join.count() != fresh.enclosing_join.count()) invariant("prescan reuse: enclosing_join count mismatch", .{});
+        {
+            var it = fresh.enclosing_join.iterator();
+            while (it.next()) |kv| {
+                if (self.enclosing_join.get(kv.key_ptr.*) != kv.value_ptr.*) invariant("prescan reuse: enclosing_join mismatch", .{});
+            }
+        }
+        if (self.join_parent.count() != fresh.join_parent.count()) invariant("prescan reuse: join_parent count mismatch", .{});
+        {
+            var it = fresh.join_parent.iterator();
+            while (it.next()) |kv| {
+                if (self.join_parent.get(kv.key_ptr.*) != kv.value_ptr.*) invariant("prescan reuse: join_parent mismatch", .{});
+            }
+        }
+        if (self.cycle_of.count() != fresh.cycle_of.count()) invariant("prescan reuse: cycle_of count mismatch", .{});
+        {
+            var it = fresh.cycle_of.iterator();
+            while (it.next()) |kv| {
+                if (self.cycle_of.get(kv.key_ptr.*) != kv.value_ptr.*) invariant("prescan reuse: cycle_of mismatch", .{});
+            }
+        }
+        if (self.enclosing_loops.count() != fresh.enclosing_loops.count()) invariant("prescan reuse: enclosing_loops count mismatch", .{});
+        {
+            var it = fresh.enclosing_loops.iterator();
+            while (it.next()) |kv| {
+                if (!self.enclosing_loops.contains(kv.key_ptr.*)) invariant("prescan reuse: enclosing_loops mismatch", .{});
+            }
+        }
+        {
+            var it = fresh.back_jumps.iterator();
+            while (it.next()) |kv| {
+                if ((self.back_jumps.get(kv.key_ptr.*) orelse 0) != kv.value_ptr.*) invariant("prescan reuse: back_jumps mismatch", .{});
+            }
+            var it2 = self.back_jumps.iterator();
+            while (it2.next()) |kv| {
+                if ((fresh.back_jumps.get(kv.key_ptr.*) orelse 0) != kv.value_ptr.*) invariant("prescan reuse: back_jumps extra mismatch", .{});
+            }
+        }
+        if (self.join_assigned.nodes.items.len != fresh.join_assigned.nodes.items.len) {
+            invariant("prescan reuse: join_assigned count mismatch", .{});
+        }
+        for (fresh.join_assigned.nodes.items) |entry| {
+            if (!self.join_assigned.contains(entry.primary, entry.second)) invariant("prescan reuse: join_assigned mismatch", .{});
+        }
+        if (self.read_counts) |*cached| {
+            var fresh_reads = try BodyClone.countReachableReadsWithScratch(self.store, proc.body.get().?, self.analysis);
+            defer fresh_reads.deinit();
+            if (cached.counts.count() != fresh_reads.counts.count()) invariant("prescan reuse: read_counts count mismatch", .{});
+            var it = fresh_reads.counts.iterator();
+            while (it.next()) |kv| {
+                if (cached.get(kv.key_ptr.*) != kv.value_ptr.*) invariant("prescan reuse: read_counts mismatch", .{});
+            }
+        }
+    }
+
     // Proc driver
 
     fn transformProc(self: *Pass, proc_id: LIR.LirProcSpecId) ResourceError!void {
         self.work = .{};
         const proc = self.store.getProcSpec(proc_id);
-        if (proc.body == .none or proc.hosted.get() != null) return;
+        const body = proc.body.get() orelse return;
+        if (proc.hosted.get() != null) return;
+        self.proc_body = body;
 
         self.freePersisted();
         self.loop_bounds.clearRetainingCapacity();
@@ -6546,20 +6784,30 @@ const Pass = struct {
         // is revived once per epoch, which only those steps open.
         var persisted_size: usize = 0;
         var first = true;
+        self.invalidatePrescan();
         while (true) {
             self.work.rounds += 1;
-            self.resetRound();
-            try self.prescanProc(proc);
-            if (first) try self.reserveMergeStorage();
-            first = false;
-            // Threading restructures control flow, so a round that threads
-            // stops there and the next round re-derives the graph facts.
-            self.seeds_grew = false;
-            if (try self.threadBoolJoins(proc.body.get().?) != 0) {
+            const need_prescan = self.prescan_dirty;
+            self.resetRoundState(!need_prescan);
+            var threaded: u32 = 0;
+            if (need_prescan) {
+                try self.prescanProc(proc);
+                self.prescan_dirty = false;
+                if (first) try self.reserveMergeStorage();
+                first = false;
+                // Threading restructures control flow, so a round that threads
+                // stops there and the next round re-derives the graph facts.
+                self.seeds_grew = false;
+                threaded = try self.threadBoolJoins(body);
+            } else {
+                try self.debugVerifyPrescan(proc);
+                self.seeds_grew = false;
+            }
+            if (threaded != 0) {
                 self.work.thread_rounds += 1;
             } else {
-                try self.walkRegions(proc.body.get().?);
-                try self.certifyRound(proc.body.get().?);
+                try self.walkRegions(body);
+                try self.certifyRound(body);
                 try self.persistLoopBounds();
                 self.resolvePendingInvariants();
             }
@@ -6568,9 +6816,10 @@ const Pass = struct {
                 // in the procedure decides; guarding a loop adds a fact, so
                 // the proof starts over on the guarded procedure.
                 const withdrew = try self.settleGuards();
-                const guarded = try self.hoistLengthTests(proc.body.get().?);
+                const guarded = try self.hoistLengthTests(body);
                 if (!withdrew and !guarded) break;
                 self.work.restarts += 1;
+                self.invalidatePrescan();
                 self.freePersisted();
                 self.loop_bounds.clearRetainingCapacity();
                 self.loop_facts.clearRetainingCapacity();
@@ -7913,6 +8162,7 @@ const Pass = struct {
         const replacement = self.store.getCFStmt(survivor);
         self.store.getCFStmtPtr(stmt).* = replacement;
         self.rewrites += 1;
+        self.invalidatePrescan();
         return true;
     }
 
@@ -8745,6 +8995,7 @@ const Pass = struct {
                 .next = s.next,
             } };
             self.rewrites += 1;
+            self.invalidatePrescan();
             try self.bind(s.target, .{ .node = try self.constNode(truth) });
             return;
         }
@@ -8809,6 +9060,7 @@ const Pass = struct {
                     .next = s.next,
                 } };
                 self.rewrites += 1;
+                self.invalidatePrescan();
                 try self.bind(s.target, .{ .node = try self.constNode(truth) });
                 return;
             }
@@ -9106,7 +9358,7 @@ const Pass = struct {
         const inner = inner_stmt.assign_low_level;
         if (inner.target != inner_local) return false;
         const outer_literal_stmt = self.literalDefinitionOnPath(inner.next, stmt, outer_constant_local) orelse return false;
-        const read_counts = self.read_counts orelse return false;
+        const read_counts = (try self.ensureReadCounts()) orelse return false;
         if (read_counts.get(inner_local) != 1 or read_counts.get(outer_constant_local) != 1) return false;
         const inner_entry = CheckedArithmetic.classify(inner.op) orelse return false;
         if (inner_entry.operation != entry.operation or inner_entry.mode != .crash_on_overflow) return false;
@@ -9126,6 +9378,7 @@ const Pass = struct {
         const combined_args = try self.store.addLocalSpan(&.{ chain.base, outer_constant_local });
         self.store.getCFStmtPtr(stmt).assign_low_level.args = combined_args;
         self.rewrites += 1;
+        self.invalidatePrescan();
 
         const result = (try self.survivingFamilyResult(entry.operation, lhs, rhs)) orelse
             try self.unknownFor(self.localLayout(s.target));
@@ -9291,6 +9544,7 @@ const Pass = struct {
             .msg = .{ .literal = try self.store.insertString(message) },
         } };
         self.rewrites += 1;
+        self.invalidatePrescan();
     }
 
     fn mulConstExactNodes(self: *Pass, lhs: NodeId, rhs: NodeId, target_layout: layout_mod.Idx) ResourceError!?NodeId {
