@@ -8402,7 +8402,11 @@ right-hand side can be stored. After the pattern checks successfully, the
 checker selects one pattern-extraction root for each binder, carrying the shared
 right-hand side and complete scrutinee pattern. Those roots are emitted in
 dependency-first order and later lookups resolve through the selected binder,
-never as runtime-local pattern references.
+never as runtime-local pattern references. A top-level destructure whose
+pattern binds nothing (`Pair(_, _) = value`) has no extraction root, so when
+exhaustiveness leaves it for compile-time evaluation the checker selects a
+validation-only root for it instead (below): its demand, like a runtime
+destructure's, does not depend on whether the pattern contains a binder.
 
 These top-level extraction roots are required binding definitions, not optional
 runtime-body hoists. Post-solve pruning must retain every well-checked top-level

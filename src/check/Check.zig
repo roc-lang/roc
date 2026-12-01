@@ -7973,6 +7973,14 @@ fn ensureHoistedPatternExtractionRoot(
     return root_index;
 }
 
+fn ensureHoistedPatternValidationRoot(self: *Self, validation: HoistPatternValidation) Allocator.Error!u32 {
+    var transaction = HoistSelectionTransaction.init(self);
+    defer transaction.deinit();
+    const root_index = try transaction.stagePatternValidationRoot(validation, null);
+    try transaction.commit();
+    return root_index;
+}
+
 fn ensureHoistedExprRoot(self: *Self, expr: CIR.Expr.Idx, pattern: ?CIR.Pattern.Idx) Allocator.Error!u32 {
     var transaction = HoistSelectionTransaction.init(self);
     defer transaction.deinit();
@@ -23121,9 +23129,19 @@ fn finishDef(self: *Self, state: *DefActivity, def_does_fx: bool, env: *Env) std
             try self.bindSchemeAliasDestructs(expr_var, ModuleEnv.nodeIdxFrom(def_idx), env);
         }
         const def_region = self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(def.pattern));
-        _ = try self.checkDestructureExhaustiveness(def.pattern, def.expr, expr_var, env, def_region);
+        const needs_comptime_validation = try self.checkDestructureExhaustiveness(def.pattern, def.expr, expr_var, env, def_region);
         if (self.patternNodeTag(def.pattern) != .pattern_identifier) {
             try self.recordHoistPatternExtractionProvenanceHelp(def.pattern, def.expr, def.pattern, .immediate, null);
+            // Each binder's extraction root matches the right-hand side
+            // against the whole pattern. A pattern that binds nothing has no
+            // such root, so a validation-only root makes the same demand.
+            if (needs_comptime_validation and !try self.patternIntroducesValueBinding(def.pattern)) {
+                _ = try self.ensureHoistedPatternValidationRoot(.{
+                    .base_expr = def.expr,
+                    .scrutinee_pattern = def.pattern,
+                    .erase_runtime = true,
+                });
+            }
         }
     }
 

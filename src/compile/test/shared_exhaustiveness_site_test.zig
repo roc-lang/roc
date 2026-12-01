@@ -86,3 +86,21 @@ test "match in a function two compile-time roots call reports its missing case o
         \\}
     , .{ .allow_user_errors = true, .expected_report_title = "Non Exhaustive Match", .expected_report_count = 1 });
 }
+
+test "top-level destructure that binds nothing reports its missing case" {
+    // No binder means no extraction root; a validation-only root matches
+    // the right-hand side against the pattern instead.
+    try harness.expectLowersToLirWithOptions(
+        \\Element(_, _) = if 1 > 2 Element(1, 2) else E
+        \\
+        \\main! = |_args| Ok({})
+    , .{ .allow_user_errors = true, .expected_report_title = "Non Exhaustive Destructure", .expected_report_count = 1 });
+}
+
+test "top-level destructure that binds nothing accepts a value it matches" {
+    try harness.expectLowersToLir(
+        \\Element(_, _) = if 2 > 1 Element(1, 2) else E
+        \\
+        \\main! = |_args| Ok({})
+    );
+}
