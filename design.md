@@ -11359,6 +11359,7 @@ checked modules
   -> TRMC, join scalarization, box reuse, return-slot rewriting
   -> optional tag reachability
   -> reachable-procedure pruning
+  -> optional PureTotal single-arm sinking
   -> ARC insertion
   -> backend, interpreter, or LirImage
 ```
@@ -11648,6 +11649,43 @@ child tag-reachability data into a recursively unfolded tree:
 an iterator successor can change a tag nested below both a step payload and the
 loop-carried state record, while recursive values and shared constructor DAGs
 must keep analysis state bounded by the finite LIR graph.
+
+Optional `PureTotal` single-arm sinking (`src/lir/pure_total.zig` and
+`src/lir/sink_pure.zig`) runs in optimized builds (`--opt=speed` and
+`--opt=size`) after `ReachableProcs` and before `ErasedOwner` and ARC.
+`PureTotal` derives primitive totality from `base.LowLevel.totality()` (the
+single source of truth in `src/base/LowLevel.zig`'s `OpInfo` table, defaulting
+to `.partial` and separating layout-dependent `.total_non_dec` ops that crash
+on `Dec` while excluding all crashing, precondition-bearing, and mutating ops)
+and computes an exact bottom-up summary of acyclic, non-trapping, non-hosted,
+Roc-ABI procedures free of observable side effects or guarded compile-time
+reads via Kahn's topological sort in `O(procs + stmts + calls)` time.
+`SinkPure` skips procedures without `ProcShapes.switch_stmt` (verifying the
+superset property in Debug builds), builds each eligible procedure's exact
+structural DAG dominator tree in `O((V + E) log V)` time with binary-lifting
+LCA, and processes each `switch_stmt` once in reverse topological
+order—relinking any single-entry `PureTotal` statement chain preceding a
+`switch_stmt` directly to the entry of the one exclusive switch arm
+(`pred_count == 1`) that dominates all of its reads, while synchronizing
+`LirProcSpec.join_points` when sinking from a `join.body`. Backward chain
+collection steps across a `join` only from `join.remainder` (never `join.body`),
+which is a 1-to-1 fallthrough edge that no `jump` can target, preserving exact
+loop nesting depth even for merge joins inside outer loops, shared `jump` loops,
+and mutually recursive joins. It never sinks across joins with non-empty
+`JoinExtra` (`retained`, `maybe_uninitialized_*`), `.dyn` statements (with
+`.boxy` `Local.dyn.?.desc` and `ProductShape.descriptors` additionally pinned
+at entry so they never sink past `frame_alloc` or ARC product dismantling),
+writes to dynamic `.boxy` locals (`Local.dyn != null`, which overwrite frame
+buffers potentially aliased by `.view` locals), RC statements (`incref`,
+`decref`, `decref_if_initialized`, `free`), refcount-observing primitives
+(`LowLevel.observesRefcount()`, such as `list_owned_unique`,
+`list_slack_unique`, and `list_map_can_reuse`, so moving a consumer cannot
+shift ARC `incref` placement past a uniqueness check), memory mutations
+(`store_struct`, `store_tag`, non-`PureTotal`/special `assign_call`,
+`assign_call_erased`, or `LowLevel.mutatesMemory()`), or writes to its
+operands, and allocates zero new LIR statements or locals. Moving conditionally
+used allocations inside the cold arm before ARC lets ARC confine both the
+allocation and its RC traffic to that arm.
 
 `SolvedLirLower` computes the logical Lambda Mono callable, capture, procedure,
 and function-free type decisions while directly consuming Lambda Solved syntax.
@@ -11995,7 +12033,9 @@ when the copied body pays for itself. Three kinds of call always qualify: a
 wrapper whose body does less work than its
 call (the definition solved inline analysis uses, shared in `wrapper_body.zig`),
 that lies on no cycle of direct calls, where inlining it would only unroll the
-recursion, and that passes none of its own calls a value it builds itself where
+recursion, that is not a layout-resolved Builtin wrapper (`list_map_can_reuse`,
+`list_item_size_at_most`), which stays a direct call until LIR lowering folds
+its `match`, and that passes none of its own calls a value it builds itself where
 the callee consumes it; a call whose captures the context substituted,
 which cannot stay residual; and, in a callable worker's body, a call whose
 callee builds the worker's source function (below). A body like `|msg| for_each!(msg, Stdout.line!)`
