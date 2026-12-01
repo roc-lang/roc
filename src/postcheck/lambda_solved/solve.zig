@@ -622,7 +622,7 @@ const Solver = struct {
     /// solved.
     group_first_row: usize = 0,
     /// Whether `finishSolve` has given every erased callable its final
-    /// digest, and every member set its canonical order: an image expanded
+    /// digest, and every member set its lambda-symbol order: an image expanded
     /// from then on must arrive that way.
     digests_final: bool = false,
     members_ordered: bool = false,
