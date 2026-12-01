@@ -1492,19 +1492,22 @@ const ModuleViewData = struct {
     resolved_ref_index: ResolvedRefExprIndex = .empty,
 };
 
-/// O(1) per-module direct-indexed lookup tables over `ResolvedValueTable`,
-/// replacing repeated binary searches on every lookup and direct call expression.
+/// O(1) per-module direct-indexed lookup tables over `ResolvedValueTable` and
+/// `StaticDispatchPlanTable.site_evidence`, replacing repeated binary searches
+/// on every lookup, direct call, and polymorphic use site.
 const ResolvedRefExprIndex = struct {
     const none_sentinel: u32 = std.math.maxInt(u32);
 
     ref_by_expr: []const u32 = &.{},
     call_target_by_expr: []const u32 = &.{},
+    site_evidence_by_expr: []const u32 = &.{},
 
     const empty: ResolvedRefExprIndex = .{};
 
     fn build(
         allocator: Allocator,
         resolved_refs: *const checked.ResolvedValueTable,
+        static_dispatch_plans: *const static_dispatch.StaticDispatchPlanTable,
     ) Allocator.Error!ResolvedRefExprIndex {
         const records = resolved_refs.records.items();
         const ref_buf: []u32 = if (records.len != 0) blk: {
@@ -1532,16 +1535,32 @@ const ResolvedRefExprIndex = struct {
             }
             break :blk buf;
         } else &.{};
+        errdefer if (target_buf.len != 0) allocator.free(target_buf);
+
+        const site_entries = static_dispatch_plans.site_evidence.items();
+        const site_buf: []u32 = if (site_entries.len != 0) blk: {
+            const max_site = site_entries[site_entries.len - 1].key;
+            const buf = try allocator.alloc(u32, max_site + 1);
+            @memset(buf, none_sentinel);
+            for (site_entries, 0..) |entry, i| {
+                const raw = entry.key;
+                if (i > 0) std.debug.assert(site_entries[i - 1].key < raw);
+                buf[raw] = @intCast(i);
+            }
+            break :blk buf;
+        } else &.{};
 
         return .{
             .ref_by_expr = ref_buf,
             .call_target_by_expr = target_buf,
+            .site_evidence_by_expr = site_buf,
         };
     }
 
     fn deinit(self: *ResolvedRefExprIndex, allocator: Allocator) void {
         if (self.ref_by_expr.len != 0) allocator.free(self.ref_by_expr);
         if (self.call_target_by_expr.len != 0) allocator.free(self.call_target_by_expr);
+        if (self.site_evidence_by_expr.len != 0) allocator.free(self.site_evidence_by_expr);
         self.* = .empty;
     }
 
@@ -1563,6 +1582,27 @@ const ResolvedRefExprIndex = struct {
         const idx = self.call_target_by_expr[raw];
         if (idx == none_sentinel) return null;
         return table.call_direct_targets.items()[idx].target;
+    }
+
+    inline fn siteEvidenceEntry(
+        self: ResolvedRefExprIndex,
+        table: *const static_dispatch.StaticDispatchPlanTable,
+        expr: CIR.Expr.Idx,
+    ) ?static_dispatch.SiteEvidenceEntry {
+        const raw = @backingInt(expr);
+        if (raw >= self.site_evidence_by_expr.len) return null;
+        const idx = self.site_evidence_by_expr[raw];
+        if (idx == none_sentinel) return null;
+        return table.site_evidence.items()[idx];
+    }
+
+    inline fn siteSubstitution(
+        self: ResolvedRefExprIndex,
+        table: *const static_dispatch.StaticDispatchPlanTable,
+        expr: CIR.Expr.Idx,
+    ) ?[]const checked.CheckedTypeId {
+        const found = self.siteEvidenceEntry(table, expr) orelse return null;
+        return table.site_substitutions.items()[found.subst_start .. found.subst_start + found.subst_len];
     }
 };
 
@@ -6970,7 +7010,7 @@ const Builder = struct {
         for (self.module_views) |*view| {
             view.lowering_module = self.loweringModuleId(view.key);
             view.local_proc_methods = try LocalProcMethodIndex.build(self.allocator, view.method_registry, view.module_identity.module_idx);
-            view.resolved_ref_index = try ResolvedRefExprIndex.build(self.allocator, view.resolved_refs);
+            view.resolved_ref_index = try ResolvedRefExprIndex.build(self.allocator, view.resolved_refs, view.static_dispatch_plans);
         }
     }
 
@@ -11475,107 +11515,123 @@ const Builder = struct {
         // relation-production phase. Even a currently resolved request can
         // still be joined by later body/evidence relations, so it must not be
         // promoted to a durable TypeId before the single final seal.
+        //
+        // When this body draft has never seen `template_ref` before, no prior
+        // candidate can match; defer sealing/digesting the request type and
+        // populating `template_spec_lookup` until a second request for the same
+        // template arrives in this draft.
         var selection = DraftOpenCandidateSelection{};
-        const resolved_request_ty: ?Type.TypeId = try source_ctx.specializationLookupTypeForNode(request_fn_node);
-        // Closed requests—and requests whose only open cells have the explicit
-        // required field-kind default—key on an immutable structural view, so
-        // a repeat skips the graph-native recursive lookup below. The latter
-        // view does not mutate the live request; a hit joins the live
-        // interfaces below.
-        const lookup_prefix = try source_ctx.draft.template_spec_lookup.internPrefix(family, evidence_digest.bytes);
-        const resolved_lookup_address: ?DraftTemplateLookupAddress = if (resolved_request_ty) |request_fn_ty| .{
-            .digest = .{
-                .prefix = lookup_prefix,
-                .kind = .closed,
-                .digest = source_ctx.builder.specializationTypeDigestIn(source_ctx.typeStore(), source_ctx.nameStore(), request_fn_ty).bytes,
-            },
-        } else null;
-        if (resolved_lookup_address) |address| {
-            if (source_ctx.draft.template_spec_lookup.get(address)) |candidate_iterator| {
-                var candidates = candidate_iterator;
-                while (candidates.next()) |raw_spec| {
-                    const spec = &source_ctx.draft.template_specs.items[raw_spec];
-                    // Cheapest comparisons first; all four are pure.
-                    if (!optionalTypeDigestEql(spec.lexical_context_key, lexical_context_key)) continue;
-                    if (!draftCodecContractSpecializationEql(spec.codec_contract, codec_contract)) continue;
-                    if (!draftTemplateSpecVisibleFrom(source_ctx.draft, spec, source_ctx.draft.current_owner)) continue;
-                    if (!try specEvidenceVectorEql(self.allocator, spec.evidence, evidence)) continue;
-                    const spec_fn_ty = (try source_ctx.specializationLookupTypeForNode(draftTemplateSpecLookupRequestNode(spec))) orelse continue;
-                    if (!try source_ctx.typeStore().typeEql(source_ctx.nameStore(), spec_fn_ty, resolved_request_ty.?)) continue;
-                    selection.addExact(raw_spec);
-                }
+        var lookup_prefix: ?DraftTemplateSpecLookup.PrefixId = null;
+        var resolved_request_ty: ?Type.TypeId = null;
+        var resolved_lookup_address: ?DraftTemplateLookupAddress = null;
+        const existing_template_chain = source_ctx.draft.template_specs_by_template.getPtr(template_ref);
+        if (existing_template_chain) |chain| {
+            if (!chain.indexed) {
+                try self.indexDraftTemplateSpecLookup(source_ctx, chain.head);
+                chain.indexed = true;
             }
-        }
-        if (selection.selected() == null) {
-            const open_pairs = source_ctx.draft.template_spec_lookup.openPairs(lookup_prefix);
-            // A fresh prefix has no registrations. Avoid even collecting its
-            // interface: no open candidate can exist for this exact family.
-            if (open_pairs.len != 0) {
-                var seen_specs = std.AutoHashMap(u32, void).init(self.allocator);
-                defer seen_specs.deinit();
-                var interface_roots: std.ArrayList(NodeId) = .empty;
-                defer interface_roots.deinit(self.allocator);
-                var interface = try source_ctx.graph.functionInterfaceClassIterator(request_fn_node);
-                defer interface.deinit();
-                while (try interface.next()) |root| try interface_roots.append(self.allocator, root);
-                var candidates = DraftTemplateSpecLookup.OpenIterator{
-                    .pairs = open_pairs,
-                    .graph = source_ctx.graph,
-                    .interface_roots = interface_roots.items,
-                };
-                while (candidates.next()) |raw_spec| {
-                    const seen = try seen_specs.getOrPut(raw_spec);
-                    if (seen.found_existing) continue;
-                    const spec = &source_ctx.draft.template_specs.items[raw_spec];
-                    if (!optionalTypeDigestEql(spec.lexical_context_key, lexical_context_key)) continue;
-                    if (!draftCodecContractSpecializationEql(spec.codec_contract, codec_contract)) continue;
-                    if (!draftTemplateSpecVisibleFrom(source_ctx.draft, spec, source_ctx.draft.current_owner)) continue;
-                    if (!try specEvidenceVectorEql(self.allocator, spec.evidence, evidence)) continue;
-                    const exact_interface = (try source_ctx.graph.sameFunctionInterface(
-                        draftTemplateSpecLookupRequestNode(spec),
-                        request_fn_node,
-                    ));
-                    const active_recursive_edge = source_ctx.draft.ownerDescendsFromDraftFn(
-                        source_ctx.draft.current_owner,
-                        spec.fn_id,
-                    );
-                    const partial_recursive_allowed = active_recursive_edge and
-                        request_edge == .recursive_reference and
-                        substitutionsShareClasses(source_ctx.graph, spec.subst, edge.subst);
-                    if (!draftOpenCandidateQualifies(
-                        spec.state,
-                        exact_interface,
-                        active_recursive_edge,
-                        partial_recursive_allowed,
-                    )) continue;
-                    if (!selection.add(raw_spec, exact_interface)) {
-                        Common.invariant("draft template request matched more than one partial active recursive specialization");
+            resolved_request_ty = try source_ctx.specializationLookupTypeForNode(request_fn_node);
+            // Closed requests—and requests whose only open cells have the explicit
+            // required field-kind default—key on an immutable structural view, so
+            // a repeat skips the graph-native recursive lookup below. The latter
+            // view does not mutate the live request; a hit joins the live
+            // interfaces below.
+            const prefix = try source_ctx.draft.template_spec_lookup.internPrefix(family, evidence_digest.bytes);
+            lookup_prefix = prefix;
+            resolved_lookup_address = if (resolved_request_ty) |request_fn_ty| .{
+                .digest = .{
+                    .prefix = prefix,
+                    .kind = .closed,
+                    .digest = source_ctx.builder.specializationTypeDigestIn(source_ctx.typeStore(), source_ctx.nameStore(), request_fn_ty).bytes,
+                },
+            } else null;
+            if (resolved_lookup_address) |address| {
+                if (source_ctx.draft.template_spec_lookup.get(address)) |candidate_iterator| {
+                    var candidates = candidate_iterator;
+                    while (candidates.next()) |raw_spec| {
+                        const spec = &source_ctx.draft.template_specs.items[raw_spec];
+                        // Cheapest comparisons first; all four are pure.
+                        if (!optionalTypeDigestEql(spec.lexical_context_key, lexical_context_key)) continue;
+                        if (!draftCodecContractSpecializationEql(spec.codec_contract, codec_contract)) continue;
+                        if (!draftTemplateSpecVisibleFrom(source_ctx.draft, spec, source_ctx.draft.current_owner)) continue;
+                        if (!try specEvidenceVectorEql(self.allocator, spec.evidence, evidence)) continue;
+                        const spec_fn_ty = (try source_ctx.specializationLookupTypeForNode(draftTemplateSpecLookupRequestNode(spec))) orelse continue;
+                        if (!try source_ctx.typeStore().typeEql(source_ctx.nameStore(), spec_fn_ty, resolved_request_ty.?)) continue;
+                        selection.addExact(raw_spec);
                     }
                 }
             }
-            // Independently instantiated calls do not necessarily share graph
-            // cells with the specialization currently being lowered. Once both
-            // requests are closed or defaultable only by the declared required
-            // field-kind rule, exact structural type equality proves that they
-            // are the same specialization request. This scan retains graph-
-            // interface identity for active recursive and partially overlapping
-            // requests.
-            if (resolved_request_ty) |request_fn_ty| {
-                var spec_link: collections.OptionalU32 = if (source_ctx.draft.template_specs_by_template.get(template_ref)) |chain| .some(chain.head) else .none;
-                while (spec_link.get()) |raw_spec| : (spec_link = source_ctx.draft.template_specs.items[raw_spec].next_in_template) {
-                    const spec = &source_ctx.draft.template_specs.items[raw_spec];
-                    // The checked source root selects the template body, but it is
-                    // not part of a resolved specialization's identity. Recursive
-                    // calls can reach the same template through a different checked
-                    // root; exact interface, evidence, and lexical context prove
-                    // that they refer to the same active specialization.
-                    if (!optionalTypeDigestEql(spec.lexical_context_key, lexical_context_key)) continue;
-                    if (!draftCodecContractSpecializationEql(spec.codec_contract, codec_contract)) continue;
-                    if (!draftTemplateSpecVisibleFrom(source_ctx.draft, spec, source_ctx.draft.current_owner)) continue;
-                    if (!try specEvidenceVectorEql(self.allocator, spec.evidence, evidence)) continue;
-                    const spec_fn_ty = (try source_ctx.specializationLookupTypeForNode(draftTemplateSpecLookupRequestNode(spec))) orelse continue;
-                    if (!try source_ctx.typeStore().typeEql(source_ctx.nameStore(), spec_fn_ty, request_fn_ty)) continue;
-                    selection.addExact(raw_spec);
+            if (selection.selected() == null) {
+                const open_pairs = source_ctx.draft.template_spec_lookup.openPairs(prefix);
+                // A fresh prefix has no registrations. Avoid even collecting its
+                // interface: no open candidate can exist for this exact family.
+                if (open_pairs.len != 0) {
+                    var seen_specs = std.AutoHashMap(u32, void).init(self.allocator);
+                    defer seen_specs.deinit();
+                    var interface_roots: std.ArrayList(NodeId) = .empty;
+                    defer interface_roots.deinit(self.allocator);
+                    var interface = try source_ctx.graph.functionInterfaceClassIterator(request_fn_node);
+                    defer interface.deinit();
+                    while (try interface.next()) |root| try interface_roots.append(self.allocator, root);
+                    var candidates = DraftTemplateSpecLookup.OpenIterator{
+                        .pairs = open_pairs,
+                        .graph = source_ctx.graph,
+                        .interface_roots = interface_roots.items,
+                    };
+                    while (candidates.next()) |raw_spec| {
+                        const seen = try seen_specs.getOrPut(raw_spec);
+                        if (seen.found_existing) continue;
+                        const spec = &source_ctx.draft.template_specs.items[raw_spec];
+                        if (!optionalTypeDigestEql(spec.lexical_context_key, lexical_context_key)) continue;
+                        if (!draftCodecContractSpecializationEql(spec.codec_contract, codec_contract)) continue;
+                        if (!draftTemplateSpecVisibleFrom(source_ctx.draft, spec, source_ctx.draft.current_owner)) continue;
+                        if (!try specEvidenceVectorEql(self.allocator, spec.evidence, evidence)) continue;
+                        const exact_interface = (try source_ctx.graph.sameFunctionInterface(
+                            draftTemplateSpecLookupRequestNode(spec),
+                            request_fn_node,
+                        ));
+                        const active_recursive_edge = source_ctx.draft.ownerDescendsFromDraftFn(
+                            source_ctx.draft.current_owner,
+                            spec.fn_id,
+                        );
+                        const partial_recursive_allowed = active_recursive_edge and
+                            request_edge == .recursive_reference and
+                            substitutionsShareClasses(source_ctx.graph, spec.subst, edge.subst);
+                        if (!draftOpenCandidateQualifies(
+                            spec.state,
+                            exact_interface,
+                            active_recursive_edge,
+                            partial_recursive_allowed,
+                        )) continue;
+                        if (!selection.add(raw_spec, exact_interface)) {
+                            Common.invariant("draft template request matched more than one partial active recursive specialization");
+                        }
+                    }
+                }
+                // Independently instantiated calls do not necessarily share graph
+                // cells with the specialization currently being lowered. Once both
+                // requests are closed or defaultable only by the declared required
+                // field-kind rule, exact structural type equality proves that they
+                // are the same specialization request. This scan retains graph-
+                // interface identity for active recursive and partially overlapping
+                // requests.
+                if (resolved_request_ty) |request_fn_ty| {
+                    var spec_link: collections.OptionalU32 = .some(chain.head);
+                    while (spec_link.get()) |raw_spec| : (spec_link = source_ctx.draft.template_specs.items[raw_spec].next_in_template) {
+                        const spec = &source_ctx.draft.template_specs.items[raw_spec];
+                        // The checked source root selects the template body, but it is
+                        // not part of a resolved specialization's identity. Recursive
+                        // calls can reach the same template through a different checked
+                        // root; exact interface, evidence, and lexical context prove
+                        // that they refer to the same active specialization.
+                        if (!optionalTypeDigestEql(spec.lexical_context_key, lexical_context_key)) continue;
+                        if (!draftCodecContractSpecializationEql(spec.codec_contract, codec_contract)) continue;
+                        if (!draftTemplateSpecVisibleFrom(source_ctx.draft, spec, source_ctx.draft.current_owner)) continue;
+                        if (!try specEvidenceVectorEql(self.allocator, spec.evidence, evidence)) continue;
+                        const spec_fn_ty = (try source_ctx.specializationLookupTypeForNode(draftTemplateSpecLookupRequestNode(spec))) orelse continue;
+                        if (!try source_ctx.typeStore().typeEql(source_ctx.nameStore(), spec_fn_ty, request_fn_ty)) continue;
+                        selection.addExact(raw_spec);
+                    }
                 }
             }
         }
@@ -11703,19 +11759,21 @@ const Builder = struct {
             source_ctx.draft.template_specs.items[template_chain.value_ptr.tail].next_in_template = .some(@intCast(spec_index));
             template_chain.value_ptr.tail = @intCast(spec_index);
         } else {
-            template_chain.value_ptr.* = .{ .head = @intCast(spec_index), .tail = @intCast(spec_index) };
+            template_chain.value_ptr.* = .{ .head = @intCast(spec_index), .tail = @intCast(spec_index), .indexed = false };
         }
         try source_ctx.draft.template_spec_by_fn.put(fn_id, @intCast(spec_index));
-        try updateTemplateSpecInterfaceLookups(
-            source_ctx.draft,
-            self.allocator,
-            source_ctx.graph,
-            lookup_prefix,
-            request_fn_node,
-            @intCast(spec_index),
-        );
-        if (resolved_lookup_address) |address| {
-            try registerTemplateSpecLookup(source_ctx.draft, address, @intCast(spec_index));
+        if (lookup_prefix) |prefix| {
+            try updateTemplateSpecInterfaceLookups(
+                source_ctx.draft,
+                self.allocator,
+                source_ctx.graph,
+                prefix,
+                request_fn_node,
+                @intCast(spec_index),
+            );
+            if (resolved_lookup_address) |address| {
+                try registerTemplateSpecLookup(source_ctx.draft, address, @intCast(spec_index));
+            }
         }
         const owner_scope = try source_ctx.draft.enterOwner(.{ .draft_fn = fn_id });
         defer owner_scope.leave();
@@ -11829,18 +11887,79 @@ const Builder = struct {
         });
         source_ctx.draft.fns.items[@backingInt(fn_id)].source = completed_template;
         source_ctx.draft.template_specs.items[spec_index].request_fn_node = completed_fn_node;
-        try updateTemplateSpecInterfaceLookups(
-            source_ctx.draft,
-            self.allocator,
-            source_ctx.graph,
-            lookup_prefix,
-            completed_fn_node,
-            @intCast(spec_index),
-        );
+        if (source_ctx.draft.template_specs_by_template.get(template_ref)) |chain| {
+            if (chain.indexed) {
+                const prefix = lookup_prefix orelse try source_ctx.draft.template_spec_lookup.internPrefix(family, evidence_digest.bytes);
+                try updateTemplateSpecInterfaceLookups(
+                    source_ctx.draft,
+                    self.allocator,
+                    source_ctx.graph,
+                    prefix,
+                    completed_fn_node,
+                    @intCast(spec_index),
+                );
+            }
+        }
         source_ctx.draft.template_specs.items[spec_index].state = .lowered;
         source_ctx.draft.template_specs.items[spec_index].demand_end =
             @intCast(source_ctx.draft.runtime_value_demands.items.len);
         return .{ .local = .{ .draft = fn_id } };
+    }
+
+    /// Lazily populate `template_spec_lookup` for a draft template's initial
+    /// specialization when a second request for the same template arrives.
+    fn indexDraftTemplateSpecLookup(
+        self: *Builder,
+        source_ctx: *BodyContext,
+        raw_spec: u32,
+    ) Allocator.Error!void {
+        const spec = source_ctx.draft.template_specs.items[raw_spec];
+        const source = source_ctx.draft.fns.items[@backingInt(spec.fn_id)].source;
+        const prefix = try source_ctx.draft.template_spec_lookup.internPrefix(
+            DraftTemplateFamilyAddress.init(spec.template_ref, spec.source_fn_key),
+            source.evidence_digest.bytes,
+        );
+        try updateTemplateSpecInterfaceLookups(
+            source_ctx.draft,
+            self.allocator,
+            source_ctx.graph,
+            prefix,
+            spec.request_fn_node,
+            raw_spec,
+        );
+        if (spec.lookup_request_fn_node.get()) |lookup_node| {
+            if (lookup_node != spec.request_fn_node) {
+                try updateTemplateSpecInterfaceLookups(
+                    source_ctx.draft,
+                    self.allocator,
+                    source_ctx.graph,
+                    prefix,
+                    lookup_node,
+                    raw_spec,
+                );
+            }
+        }
+        const lookup_node = draftTemplateSpecLookupRequestNode(&spec);
+        if (try source_ctx.specializationLookupTypeForNode(lookup_node)) |spec_fn_ty| {
+            try registerTemplateSpecLookup(source_ctx.draft, .{
+                .digest = .{
+                    .prefix = prefix,
+                    .kind = .closed,
+                    .digest = source_ctx.builder.specializationTypeDigestIn(source_ctx.typeStore(), source_ctx.nameStore(), spec_fn_ty).bytes,
+                },
+            }, raw_spec);
+        }
+        if (spec.lookup_request_fn_node.get() != null and spec.request_fn_node != lookup_node) {
+            if (try source_ctx.specializationLookupTypeForNode(spec.request_fn_node)) |completed_ty| {
+                try registerTemplateSpecLookup(source_ctx.draft, .{
+                    .digest = .{
+                        .prefix = prefix,
+                        .kind = .closed,
+                        .digest = source_ctx.builder.specializationTypeDigestIn(source_ctx.typeStore(), source_ctx.nameStore(), completed_ty).bytes,
+                    },
+                }, raw_spec);
+            }
+        }
     }
 
     /// Lower one already-registered context-free specialization into the
@@ -11954,21 +12073,25 @@ const Builder = struct {
         });
         source_ctx.draft.fns.items[@backingInt(fn_id)].source = completed_template;
         source_ctx.draft.template_specs.items[spec_index].request_fn_node = completed_fn_node;
-        const lookup_prefix = try source_ctx.draft.template_spec_lookup.internPrefix(
-            DraftTemplateFamilyAddress.init(
-                spec.template_ref,
-                spec.source_fn_key,
-            ),
-            completed_template.evidence_digest.bytes,
-        );
-        try updateTemplateSpecInterfaceLookups(
-            source_ctx.draft,
-            self.allocator,
-            source_ctx.graph,
-            lookup_prefix,
-            completed_fn_node,
-            @intCast(spec_index),
-        );
+        if (source_ctx.draft.template_specs_by_template.get(spec.template_ref)) |chain| {
+            if (chain.indexed) {
+                const lookup_prefix = try source_ctx.draft.template_spec_lookup.internPrefix(
+                    DraftTemplateFamilyAddress.init(
+                        spec.template_ref,
+                        spec.source_fn_key,
+                    ),
+                    completed_template.evidence_digest.bytes,
+                );
+                try updateTemplateSpecInterfaceLookups(
+                    source_ctx.draft,
+                    self.allocator,
+                    source_ctx.graph,
+                    lookup_prefix,
+                    completed_fn_node,
+                    @intCast(spec_index),
+                );
+            }
+        }
         source_ctx.draft.template_specs.items[spec_index].state = .lowered;
         source_ctx.draft.template_specs.items[spec_index].demand_end =
             @intCast(source_ctx.draft.runtime_value_demands.items.len);
@@ -12250,6 +12373,7 @@ const Builder = struct {
     /// Lower a checked type. Each composite type is an explicit frame whose
     /// children lower in order, so type depth never becomes native call depth.
     fn lowerType(self: *Builder, view: ModuleView, checked_ty: checked.CheckedTypeId) Allocator.Error!Type.TypeId {
+        if (self.activeCheckedTypeCache().get(checkedTypeAddress(view, checked_ty))) |cached| return cached;
         var type_run = TypeLowerRun{};
         defer type_run.deinit(self.allocator);
         errdefer for (type_run.frames.items) |frame| {
@@ -12372,17 +12496,16 @@ const Builder = struct {
             => {},
             .alias => |alias| try type_run.ops.append(gpa, .{ .child = alias.backing }),
             .record => |record| {
-                var current_fields = record.fields;
+                for (0..record.fields.len()) |field_index| {
+                    const field = record.fields.get(field_index);
+                    try type_run.ops.append(gpa, .{ .child = field.ty });
+                    try type_run.ops.append(gpa, .{ .field = field });
+                }
+                if (view.types.payloadTag(record.ext) == .empty_record) return;
                 var current = record.ext;
                 var seen = collections.DenseMap(checked.CheckedTypeId, void).init(gpa);
                 defer seen.deinit();
                 while (true) {
-                    for (0..current_fields.len()) |field_index| {
-                        const field = current_fields.get(field_index);
-                        try type_run.ops.append(gpa, .{ .child = field.ty });
-                        try type_run.ops.append(gpa, .{ .field = field });
-                    }
-                    current_fields = .empty;
                     if (seen.contains(current)) break;
                     try seen.put(current, {});
                     switch (checkedPayload(view, current)) {
@@ -12393,7 +12516,11 @@ const Builder = struct {
                             Common.invariant("open non-record checked row reached Monotype record lowering");
                         },
                         .record => |ext_record| {
-                            current_fields = ext_record.fields;
+                            for (0..ext_record.fields.len()) |field_index| {
+                                const field = ext_record.fields.get(field_index);
+                                try type_run.ops.append(gpa, .{ .child = field.ty });
+                                try type_run.ops.append(gpa, .{ .field = field });
+                            }
                             current = ext_record.ext;
                         },
                         .pending, .field_kind, .err, .tuple, .nominal, .function, .tag_union, .empty_tag_union => Common.invariant("open or non-record checked row reached Monotype record lowering"),
@@ -12402,17 +12529,16 @@ const Builder = struct {
             },
             .tuple => |items| for (items) |item| try type_run.ops.append(gpa, .{ .child = item }),
             .tag_union => |tag_union| {
-                var current_tags = tag_union.tags;
+                for (0..tag_union.tags.len()) |tag_index| {
+                    const tag = tag_union.tags.get(tag_index);
+                    for (tag.args) |arg| try type_run.ops.append(gpa, .{ .child = arg });
+                    try type_run.ops.append(gpa, .{ .tag = tag });
+                }
+                if (view.types.payloadTag(tag_union.ext) == .empty_tag_union) return;
                 var current = tag_union.ext;
                 var seen = collections.DenseMap(checked.CheckedTypeId, void).init(gpa);
                 defer seen.deinit();
                 while (true) {
-                    for (0..current_tags.len()) |tag_index| {
-                        const tag = current_tags.get(tag_index);
-                        for (tag.args) |arg| try type_run.ops.append(gpa, .{ .child = arg });
-                        try type_run.ops.append(gpa, .{ .tag = tag });
-                    }
-                    current_tags = .empty;
                     if (seen.contains(current)) break;
                     try seen.put(current, {});
                     switch (checkedPayload(view, current)) {
@@ -12423,7 +12549,11 @@ const Builder = struct {
                             Common.invariant("open non-tag checked row reached Monotype tag-union lowering");
                         },
                         .tag_union => |ext_union| {
-                            current_tags = ext_union.tags;
+                            for (0..ext_union.tags.len()) |tag_index| {
+                                const tag = ext_union.tags.get(tag_index);
+                                for (tag.args) |arg| try type_run.ops.append(gpa, .{ .child = arg });
+                                try type_run.ops.append(gpa, .{ .tag = tag });
+                            }
                             current = ext_union.ext;
                         },
                         .pending, .field_kind, .err, .record, .tuple, .nominal, .function, .empty_record => Common.invariant("open or non-tag checked row reached Monotype tag-union lowering"),
@@ -18166,6 +18296,10 @@ const OptionalEagerTemplateResolution = collections.OptionalStruct(EagerTemplate
 const TemplateSpecChain = struct {
     head: u32,
     tail: u32,
+    /// True once specs in this chain have been registered in `template_spec_lookup`.
+    /// Single-call templates defer indexing (and sealing/digesting their request
+    /// type) until a second request for the same template arrives in the draft.
+    indexed: bool = false,
 };
 
 const DraftTemplateSpec = struct {
@@ -24197,13 +24331,25 @@ const BodyContext = struct {
         return try allRuntimeImpossibilityProof(self.draft, self.allocator, candidates);
     }
 
+    inline fn anyTwoImpossibilityProofs(
+        self: *BodyContext,
+        left: ?RuntimeImpossibilityProofId,
+        right: ?RuntimeImpossibilityProofId,
+    ) Allocator.Error!?RuntimeImpossibilityProofId {
+        if (left == null) return right;
+        if (right == null) return left;
+        if (left.? == right.?) return left;
+        return try self.anyImpossibilityProof(&.{ left, right });
+    }
+
     fn maybeNodesImpossibilityProof(
         self: *BodyContext,
         nodes: []const NodeId,
     ) Allocator.Error!?RuntimeImpossibilityProofId {
         var combined: ?RuntimeImpossibilityProofId = null;
         for (nodes) |node| {
-            combined = try self.anyImpossibilityProof(&.{ combined, try self.maybeNodeImpossibilityProof(node) });
+            const next = try self.maybeNodeImpossibilityProof(node) orelse continue;
+            combined = try self.anyTwoImpossibilityProofs(combined, next);
         }
         return combined;
     }
@@ -24219,10 +24365,10 @@ const BodyContext = struct {
         var frame_id = self.runtime_demand_guard_frames.head;
         while (frame_id.get()) |id| {
             const frame = runtimeDemandGuardFrame(self.draft, id);
-            combined = try self.anyImpossibilityProof(&.{ combined, frame.proof });
+            combined = try self.anyTwoImpossibilityProofs(combined, frame.proof);
             frame_id = frame.parent;
         }
-        return try self.anyImpossibilityProof(&.{ combined, expression_proof });
+        return try self.anyTwoImpossibilityProofs(combined, expression_proof);
     }
 
     fn exprImpossibilityProof(self: *BodyContext, expr: DraftExprId) ?RuntimeImpossibilityProofId {
@@ -24239,7 +24385,7 @@ const BodyContext = struct {
     ) Allocator.Error!?RuntimeImpossibilityProofId {
         var combined: ?RuntimeImpossibilityProofId = null;
         for (self.exprSpan(span)) |expr| {
-            combined = try self.anyImpossibilityProof(&.{ combined, self.exprImpossibilityProof(expr) });
+            combined = try self.anyTwoImpossibilityProofs(combined, self.exprImpossibilityProof(expr));
         }
         return combined;
     }
@@ -30895,23 +31041,23 @@ const BodyContext = struct {
     ) Allocator.Error!?*DirectCalleeExpansion {
         var edge = request_edge;
         const evidence_digest = stored_evidence.digest;
-        const expansion = try self.allocator.create(DirectCalleeExpansion);
-        expansion.* = .{
-            .caller = self,
-            .replay_state = replay_state,
-            .input_arena = self.graph.acquireArena(),
-        };
-        var expanding = false;
-        defer if (!expanding) expansion.destroy();
-        const request_roots = &expansion.request_roots;
-        try request_roots.append(self.allocator, request_fn_node);
+        var input_arena = self.graph.acquireArena();
+        var arena_transferred = false;
+        defer if (!arena_transferred) self.graph.releaseArena(input_arena);
+        var root_count: usize = 1;
+        for (edge.subst) |slot| {
+            if (slot == .node) root_count += 1;
+        }
+        const request_roots = try input_arena.allocator().alloc(NodeId, root_count);
+        request_roots[0] = request_fn_node;
+        var root_index_out: usize = 1;
         for (edge.subst) |slot| if (slot == .node) {
-            try request_roots.append(self.allocator, slot.node);
+            request_roots[root_index_out] = slot.node;
+            root_index_out += 1;
         };
-        const input_arena = &expansion.input_arena;
         const holes = try self.parametricRequestHoles(input_arena.allocator(), template_ref, callee_view, &template, edge.subst);
         const hole_classes = try input_arena.allocator().alloc(solve.MaybeNodeId, holes.nodes.len);
-        const input = try InterfaceConstraints.captureRequestWithHoles(self.graph, input_arena.allocator(), request_roots.items, holes.nodes, hole_classes);
+        const input = try InterfaceConstraints.captureRequestWithHoles(self.graph, input_arena.allocator(), request_roots, holes.nodes, hole_classes);
         for (hole_classes) |hole_class| if (hole_class != .none) {
             self.builder.count("interface_parametric_requests");
             break;
@@ -30944,7 +31090,7 @@ const BodyContext = struct {
                     if (replay_state.current) |current| {
                         replay_state.entries.items[current].lowlink = @min(replay_state.entries.items[current].lowlink, raw_entry);
                     }
-                    try self.relateInterfaceRoots(entry.roots, request_roots.items);
+                    try self.relateInterfaceRoots(entry.roots, request_roots);
                     return null;
                 },
                 .ready => {
@@ -30966,12 +31112,22 @@ const BodyContext = struct {
                     return null;
                 },
                 .constraints => |constraints| {
-                    try self.relateInterfaceRoots(try self.instantiateFoundConstraints(found.domain, constraints), request_roots.items);
+                    try self.relateInterfaceRoots(try self.instantiateFoundConstraints(found.domain, constraints), request_roots);
                     return null;
                 },
             }
         }
         self.builder.count("interface_summary_expansions");
+        const expansion = try self.allocator.create(DirectCalleeExpansion);
+        arena_transferred = true;
+        expansion.* = .{
+            .caller = self,
+            .replay_state = replay_state,
+            .input_arena = input_arena,
+            .request_roots = request_roots,
+        };
+        var expanding = false;
+        defer if (!expanding) expansion.destroy();
         // Expand on independent input cells. No unrelated caller refinement can
         // become a cached callee constraint while its dependencies are replayed.
         const roots = try input.instantiate(self.graph);
@@ -31052,7 +31208,7 @@ const BodyContext = struct {
         caller: *BodyContext,
         replay_state: *InterfaceReplayState,
         input_arena: base.SingleThreadArena,
-        request_roots: std.ArrayList(NodeId) = .empty,
+        request_roots: []const NodeId,
         callee_ctx: BodyContext = undefined,
         callee_ctx_live: bool = false,
         /// The callee's open checked relations, applied as a child scope
@@ -31090,7 +31246,6 @@ const BodyContext = struct {
             if (expansion.callee_ctx_live) expansion.callee_ctx.deinit();
             if (expansion.restores_current) expansion.replay_state.current = expansion.parent;
             expansion.caller.graph.releaseArena(expansion.input_arena);
-            expansion.request_roots.deinit(allocator);
             allocator.destroy(expansion);
         }
 
@@ -31103,7 +31258,7 @@ const BodyContext = struct {
             const replay_index = expansion.replay_index;
             const hole_classes = expansion.hole_classes;
             const roots = expansion.roots;
-            const request_roots = &expansion.request_roots;
+            const request_roots = expansion.request_roots;
             const parent = expansion.parent;
             // A component of one request is complete before it relates back to
             // that request. A parametric request's summary is therefore taken
@@ -31119,7 +31274,7 @@ const BodyContext = struct {
                 try InterfaceConstraints.capture(self.graph, component_scratch.allocator(), roots)
             else
                 null;
-            try self.relateInterfaceRoots(roots, request_roots.items);
+            try self.relateInterfaceRoots(roots, request_roots);
             replay_state.entries.items[replay_index].status = .expanded;
             const lowlink = replay_state.entries.items[replay_index].lowlink;
             if (parent) |parent_index| {
@@ -47925,7 +48080,7 @@ const BodyContext = struct {
         lookup: CIR.Expr.Idx,
         request_fn_node: NodeId,
     ) Allocator.Error!DraftFnSlot {
-        const target = self.view.resolved_refs.lookupIdByExpr(lookup) orelse
+        const target = self.view.resolved_ref_index.resolvedRef(lookup) orelse
             Common.invariant("forwarded procedure alias lookup had no resolved value");
         const lookup_ty = checkedExpr(self.view, ExprSite.read(lookup)).ty;
         try relateFunctionRequestInterface(self.graph, try self.instNode(lookup_ty), request_fn_node);
@@ -47968,7 +48123,7 @@ const BodyContext = struct {
                 => |proc| if (self.builder.forwardingCallableEvalForProcedureUse(proc)) |alias| {
                     view = alias.view;
                     const template = view.callable_eval_templates.templates[@backingInt(alias.template)];
-                    const lookup = view.resolved_refs.lookupIdByExpr(template.forwarded_lookup.get().?) orelse
+                    const lookup = view.resolved_ref_index.resolvedRef(template.forwarded_lookup.get().?) orelse
                         Common.invariant("forwarded procedure alias lookup had no resolved value");
                     record = view.resolved_refs.get(lookup);
                     continue;
@@ -47976,7 +48131,7 @@ const BodyContext = struct {
                 .platform_required_proc => |required| if (self.builder.forwardingCallableEvalForProcedureUse(required.procedure)) |alias| {
                     view = alias.view;
                     const template = view.callable_eval_templates.templates[@backingInt(alias.template)];
-                    const lookup = view.resolved_refs.lookupIdByExpr(template.forwarded_lookup.get().?) orelse
+                    const lookup = view.resolved_ref_index.resolvedRef(template.forwarded_lookup.get().?) orelse
                         Common.invariant("forwarded procedure alias lookup had no resolved value");
                     record = view.resolved_refs.get(lookup);
                     continue;
@@ -49448,29 +49603,33 @@ const BodyContext = struct {
         self.draft.fns.items[@backingInt(draft_fn)].source.mono_fn_ty = DraftTypeCell.fromGraphNode(completed_node);
         self.draft.template_specs.items[spec_index].request_fn_node = completed_node;
         const completed_spec = self.draft.template_specs.items[spec_index];
-        const completed_source = self.draft.fns.items[@backingInt(draft_fn)].source;
-        const lookup_prefix = try self.draft.template_spec_lookup.internPrefix(
-            DraftTemplateFamilyAddress.init(
-                completed_spec.template_ref,
-                completed_spec.source_fn_key,
-            ),
-            completed_source.evidence_digest.bytes,
-        );
-        try updateTemplateSpecInterfaceLookups(
-            self.draft,
-            self.allocator,
-            self.graph,
-            lookup_prefix,
-            completed_node,
-            @intCast(spec_index),
-        );
-        try registerTemplateSpecLookup(self.draft, .{
-            .digest = .{
-                .prefix = lookup_prefix,
-                .kind = .closed,
-                .digest = self.builder.specializationTypeDigestIn(self.typeStore(), self.nameStore(), completed_ty).bytes,
-            },
-        }, raw_spec);
+        if (self.draft.template_specs_by_template.get(completed_spec.template_ref)) |chain| {
+            if (chain.indexed) {
+                const completed_source = self.draft.fns.items[@backingInt(draft_fn)].source;
+                const lookup_prefix = try self.draft.template_spec_lookup.internPrefix(
+                    DraftTemplateFamilyAddress.init(
+                        completed_spec.template_ref,
+                        completed_spec.source_fn_key,
+                    ),
+                    completed_source.evidence_digest.bytes,
+                );
+                try updateTemplateSpecInterfaceLookups(
+                    self.draft,
+                    self.allocator,
+                    self.graph,
+                    lookup_prefix,
+                    completed_node,
+                    @intCast(spec_index),
+                );
+                try registerTemplateSpecLookup(self.draft, .{
+                    .digest = .{
+                        .prefix = lookup_prefix,
+                        .kind = .closed,
+                        .digest = self.builder.specializationTypeDigestIn(self.typeStore(), self.nameStore(), completed_ty).bytes,
+                    },
+                }, raw_spec);
+            }
+        }
         return completed_node;
     }
 
@@ -55890,7 +56049,7 @@ const BodyContext = struct {
     /// procedure's declaration scope's, or the const's evaluation entry
     /// template's.
     fn useSiteSchema(self: *BodyContext, expr: CIR.Expr.Idx) Allocator.Error!SchemeRequirements {
-        const ref_id = self.view.resolved_refs.lookupIdByExpr(expr) orelse return emptySchema(self.view);
+        const ref_id = self.view.resolved_ref_index.resolvedRef(expr) orelse return emptySchema(self.view);
         const record = resolvedRecord(self.view, .{ .source = ref_id });
         return switch (record.ref) {
             .top_level_proc, .imported_proc, .hosted_proc, .promoted_top_level_proc => |proc| self.procedureUseSchema(proc),
@@ -55967,7 +56126,7 @@ const BodyContext = struct {
         expr: CIR.Expr.Idx,
         schema: SchemeRequirements,
     ) Allocator.Error!?SpecSubstitution {
-        const recorded = site_view.static_dispatch_plans.siteSubstitution(expr);
+        const recorded = site_view.resolved_ref_index.siteSubstitution(site_view.static_dispatch_plans, expr);
         if (recorded == null and schema.params.len != 0) return null;
         const tys = recorded orelse &.{};
         return if (tys.len == schema.scheme_vars.len)
@@ -56023,8 +56182,15 @@ const BodyContext = struct {
         subst: SpecSubstitution,
         purpose: EvidenceMaterializationPurpose,
     ) Allocator.Error![]const SpecEvidence {
-        const tys = site_view.static_dispatch_plans.siteSubstitution(expr) orelse &.{};
-        const refs = site_view.static_dispatch_plans.siteEvidence(expr);
+        const entry = site_view.resolved_ref_index.siteEvidenceEntry(site_view.static_dispatch_plans, expr);
+        const tys = if (entry) |found|
+            site_view.static_dispatch_plans.site_substitutions.items()[found.subst_start .. found.subst_start + found.subst_len]
+        else
+            &.{};
+        const refs: ?[]const static_dispatch.CheckedEvidence = if (entry) |found|
+            site_view.static_dispatch_plans.evidence_refs.items()[found.start .. found.start + found.len]
+        else
+            null;
         return if (refs) |site_refs|
             try self.deriveSiteEvidenceVector(schema, subst, site_view, site_refs, tys, purpose)
         else
@@ -57573,7 +57739,7 @@ const BodyContext = struct {
                 try alias_ctx.siteEvidenceVector(view, lookup, lookup_schema, next, purpose)
             else
                 null;
-            const ref_id = view.resolved_refs.lookupIdByExpr(lookup) orelse
+            const ref_id = view.resolved_ref_index.resolvedRef(lookup) orelse
                 Common.invariant("forwarded procedure alias lookup had no resolved value");
             const done: AliasComposition = .{ .subst = next, .vector = next_vector };
             step = switch (view.resolved_refs.ref(ref_id)) {
