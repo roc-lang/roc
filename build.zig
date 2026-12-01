@@ -3480,6 +3480,31 @@ pub fn build(b: *std.Build) void {
         run_snapshot_tool_step,
         run_args,
     );
+    // Check-only benchmark: parse, canonicalize and type-check, nothing after.
+    // Build it with -Doptimize=ReleaseFast to measure; it is never part of the
+    // default install. `build-ci` builds it too, so it keeps compiling as the
+    // checker's API changes even though nothing in CI runs it.
+    const check_bench_exe = b.addExecutable(.{
+        .name = "check_bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/check_bench/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    configureBackend(check_bench_exe, target);
+    check_bench_exe.root_module.addImport("base", roc_modules.base);
+    check_bench_exe.root_module.addImport("parse", roc_modules.parse);
+    check_bench_exe.root_module.addImport("can", roc_modules.can);
+    check_bench_exe.root_module.addImport("check", roc_modules.check);
+    check_bench_exe.root_module.addImport("compiled_builtins", compiled_builtins_module);
+    check_bench_exe.step.dependOn(&write_compiled_builtins.step);
+    add_tracy(b, roc_modules.build_options, check_bench_exe, target, false, flag_enable_tracy);
+    const build_bench_check_step = b.step("build-bench-check", "Build the check-only benchmark (use -Doptimize=ReleaseFast)");
+    build_bench_check_step.dependOn(&b.addInstallArtifact(check_bench_exe, .{}).step);
+    build_ci_step.dependOn(build_bench_check_step);
+
     const check_snapshot_diff = CheckSnapshotDiffStep.create(b);
     check_snapshot_diff.step.dependOn(run_snapshot_tool_step);
     run_check_snapshots_step.dependOn(&check_snapshot_diff.step);
