@@ -1520,6 +1520,10 @@ const Frame = struct {
     facts_len: usize,
     no_overflow_facts_len: usize,
     undo_len: usize,
+    /// `nodes.items.len` at the branch point that pushed this frame (0 for the
+    /// initial region-head frame). Any local whose binding node id is strictly
+    /// below this value was already bound before the branch split.
+    branch_nodes_len: u32 = 0,
     /// Path fact asserted by the branch edge leading here, if any.
     edge_fact: ?EdgeFact,
 };
@@ -1756,6 +1760,11 @@ const EnvMeet = struct {
     off_lo: i128,
     off_hi: i128,
     valid: bool,
+    /// True when this merge is a complete simple-diamond merge and `local` was
+    /// already bound before the diamond split and is never modified on any arm
+    /// of the diamond. Subsequent edges share the exact same binding, so
+    /// per-edge bound queries are skipped.
+    unchanged: bool = false,
     bounds: MeetBounds,
     /// Lower bounds `root <= value + c` provable for an integer local on
     /// every captured edge, in the same fact form as `len_bounds`.
@@ -2325,9 +2334,19 @@ const Pass = struct {
     /// invariants die with no rewrites, the duplicate post-death clean round
     /// can be skipped directly into `settleGuards`/`hoistLengthTests`.
     testing_revived_invariants: bool = false,
+    /// Merge heads that walked before all incoming edges were captured in the
+    /// current round, and therefore consumed (and need updated) persisted
+    /// `merge_facts` / `merge_env`.
+    incomplete_heads: collections.DenseMap(CFStmtId, void),
+    /// `nodes.items.len` recorded by the active branch frame in `walkRegion`.
+    current_branch_nodes_len: u32 = 0,
     /// Whether any CFG or read/def-changing rewrite has invalidated the
     /// procedure prescan since `prescanProc` last ran.
     prescan_dirty: bool,
+    /// Whether a non-CFG rewrite changed operand reads since
+    /// `buildMergeLiveness` last ran (without invalidating the rest of the
+    /// prescan).
+    liveness_dirty: bool = true,
     analysis: *BodyClone.AnalysisScratch,
     /// Identity source for the joins Bool-flag threading splits off.
     joins: *BodyClone.JoinParamIndex,
@@ -2422,7 +2441,9 @@ const Pass = struct {
             .last_claim = null,
             .read_counts = null,
             .proc_body = null,
+            .incomplete_heads = collections.DenseMap(CFStmtId, void).init(allocator),
             .prescan_dirty = true,
+            .liveness_dirty = true,
             .analysis = undefined,
             .joins = undefined,
         };
@@ -2514,8 +2535,11 @@ const Pass = struct {
         if (self.read_counts) |*counts| counts.deinit();
         self.read_counts = null;
         self.proc_body = null;
+        self.incomplete_heads.clearRetainingCapacity();
+        self.current_branch_nodes_len = 0;
         self.testing_revived_invariants = false;
         self.prescan_dirty = true;
+        self.liveness_dirty = true;
         self.store = undefined;
         self.layouts = undefined;
         self.analysis = undefined;
@@ -2631,11 +2655,27 @@ const Pass = struct {
         self.nesting_successors.deinit(self.allocator);
         self.proof_records.deinit(self.allocator);
         self.proof_facts.deinit(self.allocator);
+        self.incomplete_heads.deinit();
         if (self.read_counts) |*counts| counts.deinit();
     }
 
     fn invalidatePrescan(self: *Pass) void {
         self.prescan_dirty = true;
+        self.liveness_dirty = true;
+        if (self.read_counts) |*counts| {
+            counts.deinit();
+            self.read_counts = null;
+        }
+    }
+
+    /// Invalidate read-dependent analyses without forcing a full CFG prescan
+    /// when a rewrite replaces a statement in place with the same `target` and
+    /// `next` (only changing which operands are read).
+    fn invalidateReads(self: *Pass) void {
+        self.liveness_dirty = true;
+        self.body_defined.clearRetainingCapacity();
+        self.cycle_read.clearRetainingCapacity();
+        self.body_locals_ready.clearRetainingCapacity();
         if (self.read_counts) |*counts| {
             counts.deinit();
             self.read_counts = null;
@@ -2725,6 +2765,7 @@ const Pass = struct {
         self.resetRoundState(false, false);
         self.testing_revived_invariants = false;
         self.prescan_dirty = true;
+        self.liveness_dirty = true;
     }
 
     fn resetRoundState(self: *Pass, keep_prescan: bool, keep_hoist: bool) void {
@@ -2763,6 +2804,8 @@ const Pass = struct {
         self.region_seen.clearRetainingCapacity();
         self.regions.clearRetainingCapacity();
         self.frames.clearRetainingCapacity();
+        self.incomplete_heads.clearRetainingCapacity();
+        self.current_branch_nodes_len = 0;
         self.retireMergeStates();
         self.meet_bounds_pool.clearRetainingCapacity();
         self.exact_ints.clearRetainingCapacity();
@@ -4355,14 +4398,6 @@ const Pass = struct {
         return (self.back_jumps.get(join_id) orelse 0) > 0;
     }
 
-    /// Whether merge head `head` lies on a loop cycle and can therefore walk
-    /// before all its incoming edges are captured.
-    fn headOnCycle(self: *const Pass, head: CFStmtId) bool {
-        if (self.cycle_of.contains(head)) return true;
-        if (self.body_joins.get(head)) |join_id| return self.isLoopJoin(join_id);
-        return false;
-    }
-
     /// Whether `local` is one of `join_id`'s parameters.
     fn isLoopParam(self: *const Pass, join_id: JoinPointId, local: LocalId) bool {
         const join_stmt = self.join_stmts.get(join_id) orelse return false;
@@ -4571,18 +4606,30 @@ const Pass = struct {
         word_count: usize = 0,
         use_bits: std.ArrayList(u64) = .empty,
         def_bits: std.ArrayList(u64) = .empty,
+        /// Superset of `def_bits` that also includes in-place `store_struct`/
+        /// `store_tag` destinations (every local `walkRegion` may rebind).
+        write_bits: std.ArrayList(u64) = .empty,
         live_in: std.ArrayList(u64) = .empty,
         pred_start: std.ArrayList(u32) = .empty,
         preds: std.ArrayList(u32) = .empty,
+        succ_count: std.ArrayList(u32) = .empty,
         worklist: std.ArrayList(u32) = .empty,
         in_queue: std.ArrayList(bool) = .empty,
         tmp_succs: std.ArrayList(CFStmtId) = .empty,
         tmp_edges: std.ArrayList(BlockEdge) = .empty,
+        /// For each simple-diamond merge head (every predecessor block is
+        /// either the split block `D` or a single-predecessor block whose sole
+        /// predecessor is `D`), maps head -> slot index into `diamond_blocked`
+        /// and `diamond_needs_branch_check`.
+        diamond_slot: collections.DenseMap(CFStmtId, u32),
+        diamond_blocked: std.ArrayList(u64) = .empty,
+        diamond_needs_branch_check: std.ArrayList(bool) = .empty,
 
         fn init(allocator: Allocator) MergeLiveness {
             return .{
                 .local_bit = collections.DenseMap(LocalId, u32).init(allocator),
                 .block_of = collections.DenseMap(CFStmtId, u32).init(allocator),
+                .diamond_slot = collections.DenseMap(CFStmtId, u32).init(allocator),
             };
         }
 
@@ -4593,13 +4640,18 @@ const Pass = struct {
             self.word_count = 0;
             self.use_bits.clearRetainingCapacity();
             self.def_bits.clearRetainingCapacity();
+            self.write_bits.clearRetainingCapacity();
             self.live_in.clearRetainingCapacity();
             self.pred_start.clearRetainingCapacity();
             self.preds.clearRetainingCapacity();
+            self.succ_count.clearRetainingCapacity();
             self.worklist.clearRetainingCapacity();
             self.in_queue.clearRetainingCapacity();
             self.tmp_succs.clearRetainingCapacity();
             self.tmp_edges.clearRetainingCapacity();
+            self.diamond_slot.clearRetainingCapacity();
+            self.diamond_blocked.clearRetainingCapacity();
+            self.diamond_needs_branch_check.clearRetainingCapacity();
         }
 
         fn deinit(self: *MergeLiveness, allocator: Allocator) void {
@@ -4608,13 +4660,18 @@ const Pass = struct {
             self.block_leaders.deinit(allocator);
             self.use_bits.deinit(allocator);
             self.def_bits.deinit(allocator);
+            self.write_bits.deinit(allocator);
             self.live_in.deinit(allocator);
             self.pred_start.deinit(allocator);
             self.preds.deinit(allocator);
+            self.succ_count.deinit(allocator);
             self.worklist.deinit(allocator);
             self.in_queue.deinit(allocator);
             self.tmp_succs.deinit(allocator);
             self.tmp_edges.deinit(allocator);
+            self.diamond_slot.deinit();
+            self.diamond_blocked.deinit(allocator);
+            self.diamond_needs_branch_check.deinit(allocator);
         }
 
         fn getOrCreateBlock(self: *MergeLiveness, allocator: Allocator, stmt: CFStmtId) ResourceError!u32 {
@@ -4625,6 +4682,7 @@ const Pass = struct {
                 try self.block_leaders.append(allocator, stmt);
                 try self.use_bits.appendNTimes(allocator, 0, self.word_count);
                 try self.def_bits.appendNTimes(allocator, 0, self.word_count);
+                try self.write_bits.appendNTimes(allocator, 0, self.word_count);
                 try self.worklist.append(allocator, id);
             }
             return gop.value_ptr.*;
@@ -4643,6 +4701,14 @@ const Pass = struct {
         const bit = ml.local_bit.get(local) orelse return true;
         const word = ml.live_in.items[@as(usize, block_id) * ml.word_count + (bit >> 6)];
         return (word & (@as(u64, 1) << @intCast(bit & 63))) != 0;
+    }
+
+    fn isDiamondUnchanged(self: *const Pass, d_slot: u32, local: LocalId, node_id: NodeId) bool {
+        const ml = &self.merge_liveness;
+        if (ml.diamond_needs_branch_check.items[d_slot] and node_id >= self.current_branch_nodes_len) return false;
+        const bit = ml.local_bit.get(local) orelse return false;
+        const word = ml.diamond_blocked.items[@as(usize, d_slot) * ml.word_count + (bit >> 6)];
+        return (word & (@as(u64, 1) << @intCast(bit & 63))) == 0;
     }
 
     fn buildMergeLiveness(self: *Pass, body: CFStmtId) ResourceError!void {
@@ -4702,6 +4768,7 @@ const Pass = struct {
             const base = @as(usize, block_id) * wc;
             const use_slice = ml.use_bits.items[base .. base + wc];
             const def_slice = ml.def_bits.items[base .. base + wc];
+            const write_slice = ml.write_bits.items[base .. base + wc];
             var read_ctx = ReadCtx{
                 .local_bit = &ml.local_bit,
                 .use_slice = use_slice,
@@ -4713,7 +4780,13 @@ const Pass = struct {
                 BodyClone.forEachStmtRead(self.store, stmt, &read_ctx, ReadCtx.note);
                 if (BodyClone.definedTarget(stmt)) |target| {
                     if (ml.local_bit.get(target)) |bit| {
-                        def_slice[bit >> 6] |= @as(u64, 1) << @intCast(bit & 63);
+                        const mask = @as(u64, 1) << @intCast(bit & 63);
+                        def_slice[bit >> 6] |= mask;
+                        write_slice[bit >> 6] |= mask;
+                    }
+                } else if (BodyClone.writtenLocal(stmt)) |dest| {
+                    if (ml.local_bit.get(dest)) |bit| {
+                        write_slice[bit >> 6] |= @as(u64, 1) << @intCast(bit & 63);
                     }
                 }
                 if (stmt == .jump) {
@@ -4753,9 +4826,15 @@ const Pass = struct {
 
         const block_count = ml.block_leaders.items.len;
         try ml.pred_start.resize(gpa, block_count + 1);
+        try ml.succ_count.resize(gpa, block_count);
         const pred_start = ml.pred_start.items;
+        const succ_count = ml.succ_count.items;
         @memset(pred_start, 0);
-        for (ml.tmp_edges.items) |edge| pred_start[edge.to + 1] += 1;
+        @memset(succ_count, 0);
+        for (ml.tmp_edges.items) |edge| {
+            pred_start[edge.to + 1] += 1;
+            succ_count[edge.from] += 1;
+        }
         for (1..block_count + 1) |i| pred_start[i] += pred_start[i - 1];
         try ml.preds.resize(gpa, ml.tmp_edges.items.len);
         const preds = ml.preds.items;
@@ -4766,6 +4845,59 @@ const Pass = struct {
         var b: usize = block_count;
         while (b > 0) : (b -= 1) pred_start[b] = pred_start[b - 1];
         pred_start[0] = 0;
+
+        // Identify simple-diamond merge heads whose every predecessor block is
+        // either a common split block `D` or a single-predecessor arm block
+        // whose sole predecessor is `D`. For any local not written on any arm
+        // (and not read on any multi-successor arm, or already bound before
+        // `D`'s branch), every incoming edge of the merge carries the exact
+        // same `NodeId`.
+        for (0..block_count) |bid_usize| {
+            const bid: u32 = @intCast(bid_usize);
+            const p_slice = preds[pred_start[bid]..pred_start[bid + 1]];
+            if (p_slice.len < 2) continue;
+            var cand_d: ?u32 = null;
+            for (p_slice) |p| {
+                const pp_begin = pred_start[p];
+                const pp_end = pred_start[p + 1];
+                if (pp_end - pp_begin == 1 and preds[pp_begin] != bid) {
+                    cand_d = preds[pp_begin];
+                    break;
+                }
+            }
+            if (cand_d == null and p_slice[0] != bid) cand_d = p_slice[0];
+            const d = cand_d orelse continue;
+            if (d == bid) continue;
+            var ok = true;
+            var any_multi_succ_arm = false;
+            for (p_slice) |p| {
+                if (p == d) continue;
+                const pp_begin = pred_start[p];
+                const pp_end = pred_start[p + 1];
+                if (pp_end - pp_begin != 1 or preds[pp_begin] != d) {
+                    ok = false;
+                    break;
+                }
+                if (succ_count[p] > 1) any_multi_succ_arm = true;
+            }
+            if (!ok) continue;
+            const head_stmt = ml.block_leaders.items[bid];
+            const slot: u32 = @intCast(ml.diamond_needs_branch_check.items.len);
+            try ml.diamond_slot.put(head_stmt, slot);
+            try ml.diamond_needs_branch_check.append(gpa, !any_multi_succ_arm);
+            const base_w = ml.diamond_blocked.items.len;
+            try ml.diamond_blocked.appendNTimes(gpa, 0, wc);
+            const blocked = ml.diamond_blocked.items[base_w .. base_w + wc];
+            for (p_slice) |p| {
+                if (p == d) continue;
+                const p_base = @as(usize, p) * wc;
+                if (any_multi_succ_arm) {
+                    for (0..wc) |w| blocked[w] |= ml.write_bits.items[p_base + w] | ml.use_bits.items[p_base + w];
+                } else {
+                    for (0..wc) |w| blocked[w] |= ml.write_bits.items[p_base + w];
+                }
+            }
+        }
 
         const total_words = block_count * wc;
         try ml.live_in.resize(gpa, total_words);
@@ -5287,7 +5419,8 @@ const Pass = struct {
         self.stable_index.clearRetainingCapacity();
         for (kept.items[0..kept.len], 0..) |fact, i| {
             const gop = try self.stable_index.getOrPut(stableFactKey(fact));
-            if (!gop.found_existing) gop.value_ptr.* = @intCast(i);
+            std.debug.assert(!gop.found_existing);
+            gop.value_ptr.* = @intCast(i);
         }
         self.term_cache.reset();
         if (self.nodes.items.len > self.term_cache.len()) {
@@ -5309,11 +5442,10 @@ const Pass = struct {
             matched_assumed[slot] |= fact.assumed;
         }
         var keep: usize = 0;
-        for (kept.items[0..kept.len]) |fact| {
-            const slot = self.stable_index.get(stableFactKey(fact)).?;
-            if (!matched[slot]) continue;
+        for (kept.items[0..kept.len], 0..) |fact, i| {
+            if (!matched[i]) continue;
             kept.items[keep] = fact;
-            kept.items[keep].assumed |= matched_assumed[slot];
+            kept.items[keep].assumed |= matched_assumed[i];
             keep += 1;
         }
         kept.len = keep;
@@ -5341,7 +5473,7 @@ const Pass = struct {
         if (self.shared_join_bodies.contains(head)) return;
         const head_join = self.body_joins.get(head);
         const loop_join: ?JoinPointId = if (head_join) |jid| (if (self.isLoopJoin(jid)) jid else null) else null;
-        if (head_join) |join_id| {
+        if (loop_join) |join_id| {
             if (!self.edgeEntersLoop(head)) try self.noteCarriedLengths(join_id);
         }
         const entry = try self.merge_states.getOrPut(head);
@@ -5401,14 +5533,53 @@ const Pass = struct {
         if (state.captures == 0) {
             try state.facts.ensureTotalCapacityPrecise(self.allocator, self.facts.items.len);
             state.facts.appendSliceAssumeCapacity(self.facts.items);
+            const diamond_slot: ?u32 = if (loop_join == null and !self.incomplete_heads.contains(head))
+                self.merge_liveness.diamond_slot.get(head)
+            else
+                null;
             var it = self.path_env.iterator();
             while (it.next()) |kv| {
                 if (state.env.items.len >= merge_env_cap) break;
                 const local = kv.key_ptr.*;
                 if (!self.isLiveAtMerge(head, local)) continue;
                 if (!self.captureWorthy(local, kv.value_ptr.node)) continue;
-                const track_any = if (loop_join) |jid| self.isLoopParam(jid, local) else false;
                 const node = self.nodes.items[kv.value_ptr.node];
+                if (diamond_slot) |d_slot| {
+                    if (self.isDiamondUnchanged(d_slot, local, kv.value_ptr.node)) {
+                        try state.env.append(self.allocator, .{
+                            .local = local,
+                            .root = node.root,
+                            .off_lo = node.off_lo,
+                            .off_hi = node.off_hi,
+                            .valid = true,
+                            .unchanged = true,
+                            .bounds = .{},
+                            .lower = .{},
+                        });
+                        var field_idx: u32 = 0;
+                        while (field_idx < max_struct_meet_fields) : (field_idx += 1) {
+                            const field = self.field_values.get(node.root, field_idx) orelse continue;
+                            if (!field.int) continue;
+                            const field_node = field.node;
+                            if (!self.captureWorthy(null, field_node)) continue;
+                            if (state.env.items.len >= merge_env_cap) break;
+                            const fnode = self.nodes.items[field_node];
+                            try state.env.append(self.allocator, .{
+                                .local = local,
+                                .field = field_idx,
+                                .root = fnode.root,
+                                .off_lo = fnode.off_lo,
+                                .off_hi = fnode.off_hi,
+                                .valid = true,
+                                .unchanged = true,
+                                .bounds = .{},
+                                .lower = .{},
+                            });
+                        }
+                        continue;
+                    }
+                }
+                const track_any = if (loop_join) |jid| self.isLoopParam(jid, local) else false;
                 const len_bounds = try self.localLenBounds(kv.value_ptr.node);
                 const local_lower = try self.valueLowerBounds(local, kv.value_ptr.node);
                 const local_bounds = try self.reachableBounds(kv.value_ptr.node, typeNaturalHi(self.localLayout(local)));
@@ -5478,12 +5649,27 @@ const Pass = struct {
             }
             state.facts.shrinkRetainingCapacity(keep);
 
-            // On the final edge of an acyclic merge, `seedEnvFromMeet` takes
-            // the `meet.valid` fast path directly and never reads `bounds`,
-            // `lower`, `len_bounds`, or non-constant edge bounds, nor does any
+            // On the final edge of a merge that has not walked incomplete and
+            // is not a loop header, `seedEnvFromMeet` takes the `meet.valid`
+            // fast path directly and never reads `bounds`, `lower`,
+            // `len_bounds`, or non-constant edge bounds, nor does any
             // persistence pass run on the merge.
-            const final_acyclic_edge = !self.headOnCycle(head) and state.captures + 1 == self.mergeExpected(head);
+            const final_complete_edge = loop_join == null and !self.incomplete_heads.contains(head) and state.captures + 1 == self.mergeExpected(head);
             for (state.env.items) |*meet| {
+                if (meet.unchanged) {
+                    if (builtin.mode == .debug) {
+                        const b = self.path_env.get(meet.local) orelse invariant("diamond unchanged local {d} missing on merge head {d}", .{ @backingInt(meet.local), @backingInt(head) });
+                        const nid: NodeId = if (meet.field) |field_idx|
+                            (self.field_values.get(self.rootOf(b.node), field_idx) orelse invariant("diamond unchanged field {d} missing on merge head {d}", .{ field_idx, @backingInt(head) })).node
+                        else
+                            b.node;
+                        const n = self.nodes.items[nid];
+                        if (n.root != meet.root or n.off_lo != meet.off_lo or n.off_hi != meet.off_hi) {
+                            invariant("diamond unchanged local {d} changed across merge head {d}", .{ @backingInt(meet.local), @backingInt(head) });
+                        }
+                    }
+                    continue;
+                }
                 const track_any = meet.field == null and loop_join != null and self.isLoopParam(loop_join.?, meet.local);
                 const has_len_bounds = self.pooledBoundsLen(meet.len_bounds) > 0;
                 const has_nonconst_bounds = self.pooledBoundsLen(meet.nonconst_bounds) > 0;
@@ -5515,7 +5701,7 @@ const Pass = struct {
                         if (node.root == meet.root) {
                             meet.off_lo = @min(meet.off_lo, node.off_lo);
                             meet.off_hi = @max(meet.off_hi, node.off_hi);
-                            if (final_acyclic_edge) continue;
+                            if (final_complete_edge) continue;
                         } else {
                             meet.valid = false;
                         }
@@ -5764,6 +5950,7 @@ const Pass = struct {
             // about a local's length or value lands on the node the region
             // will read, not on a throwaway.
             if (captures != self.jumpCount(join_id)) {
+                try self.incomplete_heads.put(head, {});
                 try self.seedMergeEnv(head);
                 if (self.join_stmts.get(join_id)) |join_stmt| {
                     const join = self.store.getCFStmtImmediate(join_stmt).join;
@@ -5804,12 +5991,14 @@ const Pass = struct {
             }
         }
         const state = self.liveMergeState(head) orelse {
+            try self.incomplete_heads.put(head, {});
             try self.seedMergeEnv(head);
             try self.seedMergeFacts(head);
             return;
         };
         const expected = self.mergeExpected(head);
         if (state.captures != expected or expected == 0) {
+            try self.incomplete_heads.put(head, {});
             try self.seedMergeEnv(head);
             try self.seedMergeFacts(head);
             return;
@@ -5822,7 +6011,8 @@ const Pass = struct {
         for (state.facts.items) |fact| try self.addFact(fact);
         try self.seedEnvFromMeet(state, null);
         try self.seedStableFacts(&state.stable);
-        if (!self.headOnCycle(head)) try self.recycleMergeState(head);
+        const is_loop_head = if (self.body_joins.get(head)) |jid| self.isLoopJoin(jid) else false;
+        if (!is_loop_head and !self.incomplete_heads.contains(head)) try self.recycleMergeState(head);
     }
 
     /// The node a met integer entry denotes in the region about to walk: the
@@ -6361,12 +6551,18 @@ const Pass = struct {
     /// next round can seed loop bodies, whose own walk always precedes their
     /// back-edge captures.
     fn persistLoopBounds(self: *Pass) ResourceError!void {
+        // When a CFG rewrite happened mid-round (`prescan_dirty`), downstream
+        // merges had stale `mergeExpected` counts and may have walked with
+        // incomplete/empty facts. Persisting from such a round can permanently
+        // weaken valid persisted bounds/facts to `dropped_slack`; the rewrite
+        // already forces another round with a fresh prescan.
+        if (self.prescan_dirty and !self.live_pending) return;
         var it = self.merge_states.iterator();
         while (it.next()) |entry| {
             const head = entry.key_ptr.*;
             const state = entry.value_ptr;
             if (!state.live) continue;
-            if (!self.live_pending and self.headOnCycle(head) and state.captures == self.mergeExpected(head) and state.captures >= 2) {
+            if (!self.live_pending and self.incomplete_heads.contains(head) and state.captures == self.mergeExpected(head) and state.captures >= 2) {
                 try self.persistMergeFacts(head, state);
                 try self.persistMergeEnv(head, state);
             }
@@ -7565,6 +7761,7 @@ const Pass = struct {
             if (need_prescan) {
                 try self.prescanProc(proc);
                 self.prescan_dirty = false;
+                self.liveness_dirty = false;
                 if (first) try self.reserveMergeStorage();
                 first = false;
                 // Threading restructures control flow, so a round that threads
@@ -7572,6 +7769,10 @@ const Pass = struct {
                 self.seeds_grew = false;
                 threaded = try self.threadBoolJoins(body);
             } else {
+                if (self.liveness_dirty) {
+                    try self.buildMergeLiveness(body);
+                    self.liveness_dirty = false;
+                }
                 try self.debugVerifyPrescan(proc);
                 self.seeds_grew = false;
             }
@@ -7776,7 +7977,7 @@ const Pass = struct {
     /// parameter it passes a list not proved at least as long as the one
     /// this pass through the body began with.
     fn noteCarriedLengths(self: *Pass, join_id: JoinPointId) ResourceError!void {
-        if (self.testing_revived_invariants) return;
+        if (!self.roundMayBeFixpoint()) return;
         if (self.hoisted_joins.contains(join_id) or self.enclosing_loops.contains(join_id)) return;
         const join_stmt = self.join_stmts.get(join_id) orelse return;
         const params = self.store.getLocalSpan(self.store.getCFStmtImmediate(join_stmt).join.params);
@@ -8655,6 +8856,7 @@ const Pass = struct {
     fn walkRegion(self: *Pass, head: CFStmtId) ResourceError!void {
         self.work.regions += 1;
         while (self.frames.pop()) |frame| {
+            self.current_branch_nodes_len = frame.branch_nodes_len;
             try self.rewindTo(frame.facts_len, frame.no_overflow_facts_len, frame.undo_len);
             if (frame.edge_fact) |fact| switch (fact) {
                 .ordering => |ordering| try self.addEdgeOrdering(ordering),
@@ -8817,6 +9019,7 @@ const Pass = struct {
             .facts_len = self.facts.items.len,
             .no_overflow_facts_len = self.no_overflow_facts.items.len,
             .undo_len = self.undo.items.len,
+            .branch_nodes_len = @intCast(self.nodes.items.len),
             .edge_fact = edge_fact,
         });
     }
@@ -9783,7 +9986,7 @@ const Pass = struct {
                 .next = s.next,
             } };
             self.rewrites += 1;
-            self.invalidatePrescan();
+            self.invalidateReads();
             try self.bind(s.target, .{ .node = try self.constNode(truth) });
             return;
         }
@@ -9848,7 +10051,7 @@ const Pass = struct {
                     .next = s.next,
                 } };
                 self.rewrites += 1;
-                self.invalidatePrescan();
+                self.invalidateReads();
                 try self.bind(s.target, .{ .node = try self.constNode(truth) });
                 return;
             }
@@ -10166,7 +10369,7 @@ const Pass = struct {
         const combined_args = try self.store.addLocalSpan(&.{ chain.base, outer_constant_local });
         self.store.getCFStmtPtr(stmt).assign_low_level.args = combined_args;
         self.rewrites += 1;
-        self.invalidatePrescan();
+        self.invalidateReads();
 
         const result = (try self.survivingFamilyResult(entry.operation, lhs, rhs)) orelse
             try self.unknownFor(self.localLayout(s.target));
