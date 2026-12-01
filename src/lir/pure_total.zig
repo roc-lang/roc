@@ -260,14 +260,14 @@ fn pushDfsSucc(ctx: *DfsPushCtx, succ: CFStmtId) void {
 }
 
 /// Whether a direct call's `CallExtra` metadata permits treating the call as
-/// an ordinary pure call (`is_cold` is allowed; `replaces_frame` and pending
+/// an ordinary pure call (`is_cold` is allowed; frame replacement and pending
 /// tail-drive calls are excluded).
 pub fn isCallExtraPure(store: *const LirStore, extra_id: LIR.StmtRowId(LIR.CallExtra)) bool {
     if (extra_id == .none) return true;
     const extra = store.stmtRowOrDefault(extra_id);
     // `is_cold` is a pure branch-frequency annotation; frame-replacing tail
     // calls and pending-drive calls are excluded.
-    return !extra.replaces_frame and extra.drive == .none;
+    return extra.frame_call == .ordinary and extra.drive == .none;
 }
 
 fn isLocallyPureProcStmt(
