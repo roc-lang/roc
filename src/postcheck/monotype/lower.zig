@@ -1183,9 +1183,13 @@ const BodyWorkTimingScope = struct {
     previous: ?BodyWorkTimingPhase = null,
     changed: bool = false,
 
-    fn begin(timing: ?*Timing, phase: BodyWorkTimingPhase) BodyWorkTimingScope {
+    inline fn begin(timing: ?*Timing, phase: BodyWorkTimingPhase) BodyWorkTimingScope {
         const active = timing orelse return .{};
         if (!active.body_work_timing_enabled) return .{};
+        return beginEnabled(active, phase);
+    }
+
+    fn beginEnabled(active: *Timing, phase: BodyWorkTimingPhase) BodyWorkTimingScope {
         if (active.active_procedure_phase != .body_lowering) return .{};
         const previous = active.active_body_work_phase;
         if (previous == phase) return .{};
@@ -1193,8 +1197,12 @@ const BodyWorkTimingScope = struct {
         return .{ .timing = active, .previous = previous, .changed = true };
     }
 
-    fn end(self: *BodyWorkTimingScope) void {
+    inline fn end(self: *BodyWorkTimingScope) void {
         if (!self.changed) return;
+        self.endEnabled();
+    }
+
+    fn endEnabled(self: *BodyWorkTimingScope) void {
         const timing = self.timing.?;
         timing.switchBodyWorkPhase(self.previous);
         self.timing = null;
@@ -1478,6 +1486,84 @@ const ModuleViewData = struct {
     /// Pre-indexed `.local_proc` entries from `method_registry`, built once per
     /// module in `seedProgramModuleTables` and shared read-only across workers.
     local_proc_methods: LocalProcMethodIndex = .empty,
+    /// Direct-indexed lookup tables for `resolved_refs` (expression -> ref id
+    /// and call expression -> direct target index), built once per module in
+    /// `seedProgramModuleTables` and shared read-only across workers.
+    resolved_ref_index: ResolvedRefExprIndex = .empty,
+};
+
+/// O(1) per-module direct-indexed lookup tables over `ResolvedValueTable`,
+/// replacing repeated binary searches on every lookup and direct call expression.
+const ResolvedRefExprIndex = struct {
+    const none_sentinel: u32 = std.math.maxInt(u32);
+
+    ref_by_expr: []const u32 = &.{},
+    call_target_by_expr: []const u32 = &.{},
+
+    const empty: ResolvedRefExprIndex = .{};
+
+    fn build(
+        allocator: Allocator,
+        resolved_refs: *const checked.ResolvedValueTable,
+    ) Allocator.Error!ResolvedRefExprIndex {
+        const records = resolved_refs.records.items();
+        const ref_buf: []u32 = if (records.len != 0) blk: {
+            const max_expr = @backingInt(records[records.len - 1].expr);
+            const buf = try allocator.alloc(u32, max_expr + 1);
+            @memset(buf, none_sentinel);
+            for (records, 0..) |record, i| {
+                const raw = @backingInt(record.expr);
+                if (i > 0) std.debug.assert(@backingInt(records[i - 1].expr) < raw);
+                buf[raw] = @intCast(i);
+            }
+            break :blk buf;
+        } else &.{};
+        errdefer if (ref_buf.len != 0) allocator.free(ref_buf);
+
+        const targets = resolved_refs.call_direct_targets.items();
+        const target_buf: []u32 = if (targets.len != 0) blk: {
+            const max_call = @backingInt(targets[targets.len - 1].call);
+            const buf = try allocator.alloc(u32, max_call + 1);
+            @memset(buf, none_sentinel);
+            for (targets, 0..) |entry, i| {
+                const raw = @backingInt(entry.call);
+                if (i > 0) std.debug.assert(@backingInt(targets[i - 1].call) < raw);
+                buf[raw] = @intCast(i);
+            }
+            break :blk buf;
+        } else &.{};
+
+        return .{
+            .ref_by_expr = ref_buf,
+            .call_target_by_expr = target_buf,
+        };
+    }
+
+    fn deinit(self: *ResolvedRefExprIndex, allocator: Allocator) void {
+        if (self.ref_by_expr.len != 0) allocator.free(self.ref_by_expr);
+        if (self.call_target_by_expr.len != 0) allocator.free(self.call_target_by_expr);
+        self.* = .empty;
+    }
+
+    inline fn resolvedRef(self: ResolvedRefExprIndex, expr: CIR.Expr.Idx) ?checked.ResolvedValueRefId {
+        const raw = @backingInt(expr);
+        if (raw >= self.ref_by_expr.len) return null;
+        const idx = self.ref_by_expr[raw];
+        if (idx == none_sentinel) return null;
+        return @fromBackingInt(@intCast(idx));
+    }
+
+    inline fn callDirectTarget(
+        self: ResolvedRefExprIndex,
+        table: *const checked.ResolvedValueTable,
+        call: CIR.Expr.Idx,
+    ) ?checked.ResolvedValueId {
+        const raw = @backingInt(call);
+        if (raw >= self.call_target_by_expr.len) return null;
+        const idx = self.call_target_by_expr[raw];
+        if (idx == none_sentinel) return null;
+        return table.call_direct_targets.items()[idx].target;
+    }
 };
 
 /// Compact per-module index of `.local_proc` method targets from
@@ -1888,7 +1974,7 @@ const Call = struct {
 
     /// The call's direct procedure target, when it has one.
     fn directTarget(self: Call, view: ModuleView) ?checked.ResolvedValueId {
-        return view.bodies.callDirectTarget(self.node);
+        return view.resolved_ref_index.callDirectTarget(view.resolved_refs, self.node);
     }
 
     /// The call's function constraint type.
@@ -2029,7 +2115,7 @@ const ResolvedRecord = struct {
 
 fn resolvedRecord(view: ModuleView, resolved: ResolvedUse) ResolvedRecord {
     switch (resolved) {
-        .lookup => |expr| return resolvedRecord(view, .{ .source = view.bodies.resolvedRef(expr) orelse Common.invariant("checked lookup had no resolved value ref") }),
+        .lookup => |expr| return resolvedRecord(view, .{ .source = view.resolved_ref_index.resolvedRef(expr) orelse Common.invariant("checked lookup had no resolved value ref") }),
         .source => |id| {
             const raw = @backingInt(id);
             if (raw >= view.resolved_refs.len()) Common.invariant("checked lookup referenced a missing resolved value ref");
@@ -6876,6 +6962,7 @@ const Builder = struct {
         for (self.module_views) |*view| {
             view.lowering_module = self.loweringModuleId(view.key);
             view.local_proc_methods = try LocalProcMethodIndex.build(self.allocator, view.method_registry, view.module_identity.module_idx);
+            view.resolved_ref_index = try ResolvedRefExprIndex.build(self.allocator, view.resolved_refs);
         }
     }
 
@@ -7070,7 +7157,10 @@ const Builder = struct {
         self.checked_span_ground.deinit();
         self.evidence_arena.deinit();
         // Workers borrow these views, so they go last.
-        for (self.module_views) |*view| view.local_proc_methods.deinit(self.allocator);
+        for (self.module_views) |*view| {
+            view.local_proc_methods.deinit(self.allocator);
+            view.resolved_ref_index.deinit(self.allocator);
+        }
         self.allocator.free(self.module_views);
     }
 

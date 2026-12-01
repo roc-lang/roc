@@ -2867,9 +2867,25 @@ pub const InstGraph = struct {
     /// named type whose backing has not been recorded) answers `true`
     /// conservatively.
     pub fn mayFinalizeAsUninhabited(self: *InstGraph, raw_node: NodeId) Allocator.Error!bool {
+        const node = self.find(raw_node);
+        switch (self.nodes.items[@backingInt(node)]) {
+            .redirect => unreachable, // find returns a union-find root, never a redirect
+            .primitive, .list, .func, .empty_record, .erased, .zst, .hole => return false,
+            .empty_tag_union => return true,
+            .unresolved => |variable| return variable.numeric_default_phase == null,
+            .leaf => |leaf| return try self.typeProvenUninhabited(leaf.ty, .may),
+            .named => |named| if (named.backing.get() == null) return true,
+            .tag_union => |tag_union| {
+                for (tag_union.tags) |tag| {
+                    if (tag.payloads.len == 0) return false;
+                }
+            },
+            .box, .tuple, .record => {},
+        }
+        if (self.never_uninhabited.contains(node)) return false;
         var visiting = self.node_set_pool.acquire();
         defer self.node_set_pool.release(&visiting);
-        return try self.mayFinalizeAsUninhabitedInner(self.find(raw_node), &visiting);
+        return try self.mayFinalizeAsUninhabitedInner(node, &visiting);
     }
 
     /// Whether a finished type is proven uninhabited under `policy`.
@@ -2964,9 +2980,30 @@ pub const InstGraph = struct {
     /// while lowering a branch; it never manufactures a durable type view.
     pub fn finalizesAsUninhabited(self: *InstGraph, raw_node: NodeId) Allocator.Error!bool {
         self.requireFrozenRelations();
+        const node = self.find(raw_node);
+        switch (self.nodes.items[@backingInt(node)]) {
+            .redirect => unreachable, // find returns a union-find root, never a redirect
+            .primitive, .list, .func, .empty_record, .erased, .zst, .hole => return false,
+            .empty_tag_union => return true,
+            .leaf => |leaf| return try self.typeProvenUninhabited(leaf.ty, .inspectable_only),
+            .unresolved => |variable| {
+                if (variable.numeric_default_phase != null) return false;
+                if (variable.row_default) |row_default| return row_default == .empty_tag_union;
+                return switch (variable.origin) {
+                    .checked_variable => true,
+                    .row_extension => Common.invariant("row extension reached final inhabitance validation without row default"),
+                    .placeholder, .field_slot, .interface_parameter => Common.invariant("instantiation placeholder reached final inhabitance validation"),
+                };
+            },
+            .named => |named| {
+                const backing = named.backing.get() orelse return false;
+                if (backing.use != .inspectable) return false;
+            },
+            .box, .tuple, .record, .tag_union => {},
+        }
         var visiting = self.node_set_pool.acquire();
         defer self.node_set_pool.release(&visiting);
-        return try self.finalizesAsUninhabitedInner(self.find(raw_node), &visiting);
+        return try self.finalizesAsUninhabitedInner(node, &visiting);
     }
 
     fn finalizesAsUninhabitedInner(
