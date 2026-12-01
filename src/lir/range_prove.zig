@@ -1724,26 +1724,9 @@ const LoopBounds = struct {
     }
 };
 
-/// Fixed-capacity list of synthesized bounds.
 /// Roots a bounds query can reach before normalization; wider than a meet
 /// keeps, so the constant bound among them is never crowded out.
 const query_bound_cap: usize = 32;
-
-const QueryBounds = struct {
-    items: [query_bound_cap]MeetBound = undefined,
-    len: usize = 0,
-
-    fn append(self: *QueryBounds, bound: MeetBound) void {
-        if (self.len < query_bound_cap) {
-            self.items[self.len] = bound;
-            self.len += 1;
-        }
-    }
-
-    fn slice(self: *const QueryBounds) []const MeetBound {
-        return self.items[0..self.len];
-    }
-};
 
 const MeetBounds = struct {
     items: [meet_bound_cap]MeetBound = undefined,
@@ -2202,6 +2185,11 @@ const Pass = struct {
     /// Positions of stable facts by identity, for the stabilizations and
     /// the merge meets. Scratch, cleared by each user.
     stable_index: std.AutoHashMap(StableFactKey, u32),
+    /// Per-root `stabilizeTermFor` cache within one stabilization or edge
+    /// intersection, cleared in O(1) via epoch bump.
+    term_cache: collections.EpochColumn(NodeId, ?StableTerm, .internal) = .{},
+    /// Scratch local-to-index map for O(N) `persistMergeEnv`.
+    persist_env_index: collections.EpochColumn(LocalId, u32, .internal) = .{},
     /// A stabilization's qualifying facts before the cap applies.
     stable_candidates: std.ArrayList(StableFact),
     /// The identities a head persisted last round, while a stabilization
@@ -2394,6 +2382,8 @@ const Pass = struct {
         self.fact_seen.clearRetainingCapacity();
         self.seeding = false;
         self.stable_index.clearRetainingCapacity();
+        self.term_cache.reset();
+        self.persist_env_index.reset();
         self.stable_candidates.clearRetainingCapacity();
         self.previous_keys.clearRetainingCapacity();
         self.candidate_order.clearRetainingCapacity();
@@ -2499,6 +2489,8 @@ const Pass = struct {
         self.bwd_heads.deinit(self.allocator);
         self.fact_seen.deinit();
         self.stable_index.deinit();
+        self.term_cache.deinit(self.allocator);
+        self.persist_env_index.deinit(self.allocator);
         self.stable_candidates.deinit(self.allocator);
         self.previous_keys.deinit();
         self.candidate_order.deinit(self.allocator);
@@ -3926,6 +3918,29 @@ const Pass = struct {
         return self.rootHasFacts(node.root);
     }
 
+    /// Whether `join_id` has at least one back edge (is an actual loop join).
+    fn isLoopJoin(self: *const Pass, join_id: JoinPointId) bool {
+        return (self.back_jumps.get(join_id) orelse 0) > 0;
+    }
+
+    /// Whether merge head `head` lies on a loop cycle and can therefore walk
+    /// before all its incoming edges are captured.
+    fn headOnCycle(self: *const Pass, head: CFStmtId) bool {
+        if (self.cycle_of.contains(head)) return true;
+        if (self.body_joins.get(head)) |join_id| return self.isLoopJoin(join_id);
+        return false;
+    }
+
+    /// Whether `local` is one of `join_id`'s parameters.
+    fn isLoopParam(self: *const Pass, join_id: JoinPointId, local: LocalId) bool {
+        const join_stmt = self.join_stmts.get(join_id) orelse return false;
+        const params = self.store.getLocalSpan(self.store.getCFStmtImmediate(join_stmt).join.params);
+        for (0..GuardedList.borrowLen(params)) |i| {
+            if (GuardedList.at(params, i) == local) return true;
+        }
+        return false;
+    }
+
     /// Whether the edge being captured into `head` comes from outside the
     /// loop `head` begins. A jump from any region inside the loop body is a
     /// back edge, so the regions of joins nested in that body count as
@@ -4338,10 +4353,6 @@ const Pass = struct {
         return self.join_assigned.contains(local, @backingInt(join_id));
     }
 
-    fn stabilizeLoopTerm(self: *const Pass, root: NodeId, join_id: JoinPointId) ?StableTerm {
-        return self.stabilizeTermFor(root, join_id);
-    }
-
     /// Stabilize the facts an entry edge carries into loop `join_id`,
     /// keeping the facts the loop persisted last round ahead of new ones
     /// when the cap bites.
@@ -4363,19 +4374,28 @@ const Pass = struct {
     /// holding or room opens, rather than with the order the walk happens
     /// to put the facts in, which a seed's position can shift from round
     /// to round without any fact changing.
+    fn stabilizeTermCached(self: *Pass, root: NodeId, loop_join: ?JoinPointId) ?StableTerm {
+        if (self.term_cache.get(root)) |cached| return cached;
+        const term = self.stabilizeTermFor(root, loop_join);
+        self.term_cache.set(root, term);
+        return term;
+    }
+
     fn stabilizeInto(self: *Pass, stable: *LoopFacts, facts: []const Fact, scope: StabilizeScope, previous: ?*const LoopFacts) ResourceError!void {
         stable.len = 0;
         self.stable_index.clearRetainingCapacity();
+        self.term_cache.reset();
+        if (self.nodes.items.len > self.term_cache.len()) {
+            try self.term_cache.ensureLen(self.allocator, self.nodes.items.len);
+        }
         self.stable_candidates.clearRetainingCapacity();
+        const loop_join: ?JoinPointId = switch (scope) {
+            .path => null,
+            .loop => |join_id| join_id,
+        };
         for (facts) |fact| {
-            const a = (switch (scope) {
-                .path => self.stabilizeTerm(fact.a),
-                .loop => |join_id| self.stabilizeLoopTerm(fact.a, join_id),
-            }) orelse continue;
-            const b = (switch (scope) {
-                .path => self.stabilizeTerm(fact.b),
-                .loop => |join_id| self.stabilizeLoopTerm(fact.b, join_id),
-            }) orelse continue;
+            const a = self.stabilizeTermCached(fact.a, loop_join) orelse continue;
+            const b = self.stabilizeTermCached(fact.b, loop_join) orelse continue;
             if (a == .constant and b == .constant) continue;
             const candidate = StableFact{ .a = a, .b = b, .c = fact.c, .assumed = fact.assumed };
             const gop = try self.stable_index.getOrPut(stableFactKey(candidate));
@@ -4510,12 +4530,78 @@ const Pass = struct {
         kept.len = keep;
     }
 
+    /// Intersect an existing stable fact set `kept` directly against `facts`
+    /// when `facts.len <= loop_fact_cap` (which guarantees `stabilizeInto`
+    /// would neither drop implied candidates nor truncate to `loop_fact_cap`).
+    /// Probes only the `kept.len` keys already in `kept`, avoiding building
+    /// `stable_candidates` or copying into scratch storage.
+    fn intersectPathFacts(self: *Pass, kept: *LoopFacts, facts: []const Fact, scope: StabilizeScope) ResourceError!void {
+        std.debug.assert(facts.len <= loop_fact_cap);
+        if (kept.len == 0) return;
+
+        var debug_before: [loop_fact_cap]StableFact = undefined;
+        const debug_before_len = kept.len;
+        if (builtin.mode == .debug) {
+            @memcpy(debug_before[0..debug_before_len], kept.items[0..debug_before_len]);
+        }
+
+        self.stable_index.clearRetainingCapacity();
+        for (kept.items[0..kept.len], 0..) |fact, i| {
+            const gop = try self.stable_index.getOrPut(stableFactKey(fact));
+            if (!gop.found_existing) gop.value_ptr.* = @intCast(i);
+        }
+        self.term_cache.reset();
+        if (self.nodes.items.len > self.term_cache.len()) {
+            try self.term_cache.ensureLen(self.allocator, self.nodes.items.len);
+        }
+        var matched: [loop_fact_cap]bool = @splat(false);
+        var matched_assumed: [loop_fact_cap]u64 = @splat(0);
+        const loop_join: ?JoinPointId = switch (scope) {
+            .path => null,
+            .loop => |join_id| join_id,
+        };
+        for (facts) |fact| {
+            const a = self.stabilizeTermCached(fact.a, loop_join) orelse continue;
+            const b = self.stabilizeTermCached(fact.b, loop_join) orelse continue;
+            if (a == .constant and b == .constant) continue;
+            const slot = self.stable_index.get(.{ .a = a, .b = b, .c = fact.c }) orelse continue;
+            matched[slot] = true;
+            matched_assumed[slot] |= fact.assumed;
+        }
+        var keep: usize = 0;
+        for (kept.items[0..kept.len]) |fact| {
+            const slot = self.stable_index.get(stableFactKey(fact)).?;
+            if (!matched[slot]) continue;
+            kept.items[keep] = fact;
+            kept.items[keep].assumed |= matched_assumed[slot];
+            keep += 1;
+        }
+        kept.len = keep;
+
+        if (builtin.mode == .debug) {
+            var expected: LoopFacts = .{};
+            defer expected.deinit(self.allocator);
+            try expected.ensureCapacity(self.allocator, debug_before_len);
+            @memcpy(expected.items[0..debug_before_len], debug_before[0..debug_before_len]);
+            expected.len = debug_before_len;
+            const mine = &self.stable_scratch;
+            try self.stabilizeInto(mine, facts, scope, null);
+            try self.intersectStableFacts(&expected, mine);
+            std.debug.assert(expected.len == kept.len);
+            for (expected.items[0..expected.len], kept.items[0..kept.len]) |exp, act| {
+                std.debug.assert(std.meta.eql(exp, act));
+            }
+        }
+    }
+
     /// Capture the current path state into a merge head's meet: facts keep
     /// only what every captured edge established, and each path-bound local
     /// keeps a common root with a widened offset window.
     fn captureMergeEdge(self: *Pass, head: CFStmtId) ResourceError!void {
         if (self.shared_join_bodies.contains(head)) return;
-        if (self.body_joins.get(head)) |join_id| {
+        const head_join = self.body_joins.get(head);
+        const loop_join: ?JoinPointId = if (head_join) |jid| (if (self.isLoopJoin(jid)) jid else null) else null;
+        if (head_join) |join_id| {
             if (!self.edgeEntersLoop(head)) try self.noteCarriedLengths(join_id);
         }
         const entry = try self.merge_states.getOrPut(head);
@@ -4530,27 +4616,36 @@ const Pass = struct {
         }
         const state = entry.value_ptr;
 
-        // An edge arriving from outside the loop is an entry edge; its facts
-        // meet separately so loop-invariant relations survive the back
+        // An edge arriving from outside a real loop is an entry edge; its
+        // facts meet separately so loop-invariant relations survive the back
         // edge's inability to derive them before its region is seeded.
         const mine_stable = &self.stable_scratch;
-        try self.stabilizeFacts(mine_stable, self.facts.items, head);
         if (state.captures == 0) {
+            try self.stabilizeFacts(mine_stable, self.facts.items, head);
             try state.stable.assign(self.allocator, mine_stable);
-        } else {
-            try self.intersectStableFacts(&state.stable, mine_stable);
-        }
-        if (self.edgeEntersLoop(head)) {
-            const entry_mine = if (self.body_joins.get(head)) |join_id| blk: {
-                try self.stabilizeLoopFacts(&self.entry_scratch, self.facts.items, join_id);
-                break :blk &self.entry_scratch;
-            } else mine_stable;
-            if (state.entry_captures == 0) {
-                try state.entry_stable.assign(self.allocator, entry_mine);
+        } else if (state.stable.len > 0) {
+            if (self.facts.items.len <= loop_fact_cap) {
+                try self.intersectPathFacts(&state.stable, self.facts.items, .path);
             } else {
-                try self.intersectStableFacts(&state.entry_stable, entry_mine);
+                try self.stabilizeFacts(mine_stable, self.facts.items, head);
+                try self.intersectStableFacts(&state.stable, mine_stable);
             }
-            state.entry_captures += 1;
+        }
+        if (loop_join) |join_id| {
+            if (self.edgeEntersLoop(head)) {
+                if (state.entry_captures == 0) {
+                    try self.stabilizeLoopFacts(&self.entry_scratch, self.facts.items, join_id);
+                    try state.entry_stable.assign(self.allocator, &self.entry_scratch);
+                } else if (state.entry_stable.len > 0) {
+                    if (self.facts.items.len <= loop_fact_cap) {
+                        try self.intersectPathFacts(&state.entry_stable, self.facts.items, .{ .loop = join_id });
+                    } else {
+                        try self.stabilizeLoopFacts(&self.entry_scratch, self.facts.items, join_id);
+                        try self.intersectStableFacts(&state.entry_stable, &self.entry_scratch);
+                    }
+                }
+                state.entry_captures += 1;
+            }
         }
 
         if (state.captures == 0) {
@@ -4560,21 +4655,23 @@ const Pass = struct {
             while (it.next()) |kv| {
                 if (state.env.items.len >= merge_env_cap) break;
                 if (!self.captureWorthy(kv.value_ptr.node)) continue;
+                const local = kv.key_ptr.*;
+                const track_any = if (loop_join) |jid| self.isLoopParam(jid, local) else false;
                 const node = self.nodes.items[kv.value_ptr.node];
                 const len_bounds = try self.localLenBounds(kv.value_ptr.node);
-                const local_lower = try self.valueLowerBounds(kv.key_ptr.*, kv.value_ptr.node);
+                const local_lower = try self.valueLowerBounds(local, kv.value_ptr.node);
                 const local_bounds = try self.reachableBounds(kv.value_ptr.node);
                 try state.env.append(self.allocator, .{
-                    .local = kv.key_ptr.*,
+                    .local = local,
                     .root = node.root,
                     .off_lo = node.off_lo,
                     .off_hi = node.off_hi,
                     .valid = true,
                     .bounds = local_bounds,
                     .lower = local_lower,
-                    .lower_any = local_lower,
+                    .lower_any = if (track_any) local_lower else .{},
                     .len_bounds = len_bounds,
-                    .len_bounds_any = len_bounds,
+                    .len_bounds_any = if (track_any) len_bounds else .{},
                 });
                 self.noteEdgeValue(&state.env.items[state.env.items.len - 1], kv.value_ptr.node, local_bounds, local_lower);
                 // A struct's integer fields meet like locals of their own, so
@@ -4592,7 +4689,7 @@ const Pass = struct {
                     const fnode = self.nodes.items[field_node];
                     const lower = try self.valueLowerBoundsNode(field_node);
                     try state.env.append(self.allocator, .{
-                        .local = kv.key_ptr.*,
+                        .local = local,
                         .field = field_idx,
                         .root = fnode.root,
                         .off_lo = fnode.off_lo,
@@ -4600,7 +4697,7 @@ const Pass = struct {
                         .valid = true,
                         .bounds = try self.reachableBounds(field_node),
                         .lower = lower,
-                        .lower_any = lower,
+                        .lower_any = .{},
                         .len_bounds = .{},
                         .len_bounds_any = .{},
                     });
@@ -4630,9 +4727,9 @@ const Pass = struct {
             }
             state.facts.shrinkRetainingCapacity(keep);
 
-            const seed_join = self.body_joins.get(head);
             for (state.env.items) |*meet| {
-                if (!meet.valid and meet.bounds.len == 0 and meet.lower.len == 0 and meet.lower_any.len == 0 and meet.len_bounds.len == 0 and meet.len_bounds_any.len == 0 and
+                const track_any = meet.field == null and loop_join != null and self.isLoopParam(loop_join.?, meet.local);
+                if (!meet.valid and meet.bounds.len == 0 and meet.lower.len == 0 and !track_any and meet.len_bounds.len == 0 and
                     (meet.const_unusable or (meet.nonconst_edges and meet.nonconst_bounds.len == 0 and meet.nonconst_lower.len == 0))) continue;
                 const binding = self.path_env.get(meet.local);
                 const node_id: ?NodeId = if (binding) |b|
@@ -4646,7 +4743,7 @@ const Pass = struct {
                     // describes it. Any other merge meets every edge, since
                     // its other edges may carry narrower values.
                     if (meet.field == null) {
-                        if (seed_join) |join_id| {
+                        if (head_join) |join_id| {
                             if (self.seeded_param_roots.get(join_id, @backingInt(meet.local))) |seed_node| {
                                 const seeded = self.nodes.items[seed_node];
                                 const arriving = self.nodes.items[nid];
@@ -4663,70 +4760,90 @@ const Pass = struct {
                             meet.valid = false;
                         }
                     }
+                    const is_tracked_int = meet.field == null and trackedIntMax(self.localLayout(meet.local)) != null;
+                    const note_nonconst = meet.field == null and !meet.const_unusable and is_tracked_int and self.constValueOf(nid) == null;
                     // Keep only the upper bounds this edge can also prove,
                     // widened to cover both edges.
-                    const mine = try self.reachableBounds(nid);
-                    var kept: MeetBounds = .{};
-                    for (meet.bounds.slice()) |bound| {
-                        for (mine.slice()) |candidate| {
-                            if (candidate.root == bound.root) {
-                                kept.append(.{ .root = bound.root, .c = @max(bound.c, candidate.c), .assumed = bound.assumed | candidate.assumed });
-                                break;
+                    const need_upper = meet.bounds.len > 0 or (note_nonconst and (!meet.nonconst_edges or meet.nonconst_bounds.len > 0));
+                    const mine: MeetBounds = if (need_upper) try self.reachableBounds(nid) else .{};
+                    if (meet.bounds.len > 0) {
+                        var kept: MeetBounds = .{};
+                        for (meet.bounds.slice()) |bound| {
+                            for (mine.slice()) |candidate| {
+                                if (candidate.root == bound.root) {
+                                    kept.append(.{ .root = bound.root, .c = @max(bound.c, candidate.c), .assumed = bound.assumed | candidate.assumed });
+                                    break;
+                                }
                             }
                         }
+                        meet.bounds = kept;
                     }
-                    meet.bounds = kept;
-                    const mine_lower = if (meet.field != null) try self.valueLowerBoundsNode(nid) else try self.valueLowerBounds(meet.local, nid);
-                    var kept_lower: MeetBounds = .{};
-                    for (meet.lower.slice()) |bound| {
-                        for (mine_lower.slice()) |candidate| {
-                            if (candidate.root == bound.root) {
-                                kept_lower.append(.{ .root = bound.root, .c = @max(bound.c, candidate.c), .assumed = bound.assumed | candidate.assumed });
-                                break;
+                    const need_lower = meet.lower.len > 0 or (track_any and is_tracked_int) or (note_nonconst and (!meet.nonconst_edges or meet.nonconst_lower.len > 0));
+                    const mine_lower: MeetBounds = if (need_lower)
+                        (if (meet.field != null) try self.valueLowerBoundsNode(nid) else try self.valueLowerBounds(meet.local, nid))
+                    else
+                        .{};
+                    if (meet.lower.len > 0) {
+                        var kept_lower: MeetBounds = .{};
+                        for (meet.lower.slice()) |bound| {
+                            for (mine_lower.slice()) |candidate| {
+                                if (candidate.root == bound.root) {
+                                    kept_lower.append(.{ .root = bound.root, .c = @max(bound.c, candidate.c), .assumed = bound.assumed | candidate.assumed });
+                                    break;
+                                }
                             }
                         }
+                        meet.lower = kept_lower;
                     }
-                    meet.lower = kept_lower;
                     if (meet.field == null) self.noteEdgeValue(meet, nid, mine, mine_lower);
-                    for (mine_lower.slice()) |candidate| {
-                        var merged = false;
-                        for (meet.lower_any.items[0..meet.lower_any.len]) |*have| {
-                            if (have.root == candidate.root) {
-                                have.c = @min(have.c, candidate.c);
-                                have.assumed |= candidate.assumed;
-                                merged = true;
-                                break;
+                    if (track_any and is_tracked_int) {
+                        for (mine_lower.slice()) |candidate| {
+                            var merged = false;
+                            for (meet.lower_any.items[0..meet.lower_any.len]) |*have| {
+                                if (have.root == candidate.root) {
+                                    have.c = @min(have.c, candidate.c);
+                                    have.assumed |= candidate.assumed;
+                                    merged = true;
+                                    break;
+                                }
                             }
+                            if (!merged) meet.lower_any.append(candidate);
                         }
-                        if (!merged) meet.lower_any.append(candidate);
                     }
                     // Same meet for length lower bounds: keep what this edge
                     // also proves, weakened (larger c) to cover both edges.
-                    const mine_len = try self.localLenBounds(nid);
-                    var kept_len: MeetBounds = .{};
-                    for (meet.len_bounds.slice()) |bound| {
-                        for (mine_len.slice()) |candidate| {
-                            if (candidate.root == bound.root) {
-                                kept_len.append(.{ .root = bound.root, .c = @max(bound.c, candidate.c), .assumed = bound.assumed | candidate.assumed });
-                                break;
+                    const need_len = meet.len_bounds.len > 0 or (track_any and !is_tracked_int);
+                    if (need_len) {
+                        const mine_len = try self.localLenBounds(nid);
+                        if (meet.len_bounds.len > 0) {
+                            var kept_len: MeetBounds = .{};
+                            for (meet.len_bounds.slice()) |bound| {
+                                for (mine_len.slice()) |candidate| {
+                                    if (candidate.root == bound.root) {
+                                        kept_len.append(.{ .root = bound.root, .c = @max(bound.c, candidate.c), .assumed = bound.assumed | candidate.assumed });
+                                        break;
+                                    }
+                                }
+                            }
+                            meet.len_bounds = kept_len;
+                        }
+                        if (track_any and !is_tracked_int) {
+                            // The any-edge union keeps the smallest c seen for a
+                            // root on any edge: the tightest bound any single edge
+                            // proves.
+                            for (mine_len.slice()) |candidate| {
+                                var merged = false;
+                                for (meet.len_bounds_any.items[0..meet.len_bounds_any.len]) |*have| {
+                                    if (have.root == candidate.root) {
+                                        have.c = @min(have.c, candidate.c);
+                                        have.assumed |= candidate.assumed;
+                                        merged = true;
+                                        break;
+                                    }
+                                }
+                                if (!merged) meet.len_bounds_any.append(candidate);
                             }
                         }
-                    }
-                    meet.len_bounds = kept_len;
-                    // The any-edge union keeps the smallest c seen for a
-                    // root on any edge: the tightest bound any single edge
-                    // proves.
-                    for (mine_len.slice()) |candidate| {
-                        var merged = false;
-                        for (meet.len_bounds_any.items[0..meet.len_bounds_any.len]) |*have| {
-                            if (have.root == candidate.root) {
-                                have.c = @min(have.c, candidate.c);
-                                have.assumed |= candidate.assumed;
-                                merged = true;
-                                break;
-                            }
-                        }
-                        if (!merged) meet.len_bounds_any.append(candidate);
                     }
                 } else {
                     meet.valid = false;
@@ -5174,16 +5291,10 @@ const Pass = struct {
 
     /// Round-stable form of a fact endpoint root, or null: a
     /// single-assignment local's value or length, a constant, or a
-    /// reassignable local currently bound to the root. A fact about the
-    /// value a reassignable local holds on an edge is a fact about whichever
-    /// of those values the merge takes, so the meet over edges stays sound.
-    fn stabilizeTerm(self: *const Pass, root: NodeId) ?StableTerm {
-        return self.stabilizeTermFor(root, null);
-    }
-
-    /// As `stabilizeTerm`, but for facts entering the loop `loop_join`: a
-    /// reassignable local qualifies only when no path around the loop
-    /// assigns it, so its value at entry is its value throughout the loop.
+    /// reassignable local currently bound to the root. When `loop_join` is
+    /// set (for facts entering a loop), a reassignable local qualifies only
+    /// when no path around the loop assigns it, so its value at entry is its
+    /// value throughout the loop.
     fn stabilizeTermFor(self: *const Pass, root: NodeId, loop_join: ?JoinPointId) ?StableTerm {
         if (self.len_roots.get(root)) |list_local| return .{ .len_of = list_local };
         if (self.value_roots.get(root)) |scalar_local| return .{ .value_of = scalar_local };
@@ -5289,22 +5400,41 @@ const Pass = struct {
         const entry = try self.merge_env.getOrPut(head);
         if (!entry.found_existing) entry.value_ptr.* = .{};
         const stored = entry.value_ptr;
+
+        self.persist_env_index.reset();
+        var max_local: usize = 0;
+        for (state.env.items) |*meet| {
+            if (meet.field != null) continue;
+            max_local = @max(max_local, @as(usize, @backingInt(meet.local)) + 1);
+        }
         for (stored.items[0..stored.len]) |*have| {
-            const this_round = if (findLocalMeet(state, have.local)) |meet| self.derivedBounds(meet) else DerivedBounds{};
+            max_local = @max(max_local, @as(usize, @backingInt(have.local)) + 1);
+        }
+        if (max_local > self.persist_env_index.len()) {
+            try self.persist_env_index.ensureLen(self.allocator, max_local);
+        }
+        for (state.env.items, 0..) |*meet, i| {
+            if (meet.field != null) continue;
+            if (!self.persist_env_index.contains(meet.local)) {
+                self.persist_env_index.set(meet.local, @intCast(i));
+            }
+        }
+        for (stored.items[0..stored.len]) |*have| {
+            const this_round = if (self.persist_env_index.get(have.local)) |idx|
+                self.derivedBounds(&state.env.items[idx])
+            else
+                DerivedBounds{};
             if (weakenBounds(&have.bounds, &have.len, this_round.upper[0..this_round.upper_len])) self.seeds_grew = true;
             if (weakenBounds(&have.lower, &have.lower_len, this_round.lower[0..this_round.lower_len])) self.seeds_grew = true;
+        }
+        self.persist_env_index.reset();
+        for (stored.items[0..stored.len], 0..) |have, i| {
+            self.persist_env_index.set(have.local, @intCast(i));
         }
         for (state.env.items) |*meet| {
             if (meet.field != null) continue;
             if (stored.len == merge_env_persist_cap) break;
-            var known = false;
-            for (stored.items[0..stored.len]) |have| {
-                if (have.local == meet.local) {
-                    known = true;
-                    break;
-                }
-            }
-            if (known) continue;
+            if (self.persist_env_index.contains(meet.local)) continue;
             const this_round = self.derivedBounds(meet);
             var admitted = StoredEnvBound{ .local = meet.local, .bounds = undefined, .len = 0, .lower = undefined, .lower_len = 0 };
             _ = weakenBounds(&admitted.bounds, &admitted.len, this_round.upper[0..this_round.upper_len]);
@@ -5312,6 +5442,7 @@ const Pass = struct {
             if (admitted.len == 0 and admitted.lower_len == 0) continue;
             try stored.ensureCapacity(self.allocator, stored.len + 1);
             stored.items[stored.len] = admitted;
+            self.persist_env_index.set(meet.local, @intCast(stored.len));
             stored.len += 1;
             self.seeds_grew = true;
         }
@@ -5446,11 +5577,12 @@ const Pass = struct {
             const head = entry.key_ptr.*;
             const state = entry.value_ptr;
             if (!state.live) continue;
-            if (!self.live_pending and state.captures == self.mergeExpected(head) and state.captures >= 2) {
+            if (!self.live_pending and self.headOnCycle(head) and state.captures == self.mergeExpected(head) and state.captures >= 2) {
                 try self.persistMergeFacts(head, state);
                 try self.persistMergeEnv(head, state);
             }
             const join_id = self.body_joins.get(head) orelse continue;
+            if (!self.isLoopJoin(join_id)) continue;
             if (!self.live_pending) try self.persistLoopFacts(join_id, state);
             if (state.captures != self.jumpCount(join_id) or state.captures < 2) continue;
             // Only the join's parameters are seeded from these bounds, so
@@ -5811,14 +5943,33 @@ const Pass = struct {
     fn reachableBounds(self: *Pass, node_id: NodeId) ResourceError!MeetBounds {
         self.query_used = 0;
         const node = self.nodes.items[node_id];
-        try self.relaxFresh(node.root, .forward);
-        // One bound per reached root, at the tightest slack the walk found.
-        var bounds: QueryBounds = .{};
-        for (self.query_reached.items) |root| {
-            const acc = self.query_best.get(root).?;
-            bounds.append(.{ .root = root, .c = acc.c + node.off_hi, .assumed = acc.assumed });
+        if (!self.rootHasFacts(node.root) and !self.isSumEnd(node.root)) {
+            const root = self.nodes.items[node.root];
+            var out: MeetBounds = .{};
+            if (root.lo == root.hi) {
+                const zero = try self.constantRoot();
+                out.append(.{ .root = zero, .c = root.lo + node.off_hi, .assumed = 0 });
+            } else {
+                if (root.hi < std.math.maxInt(u64)) {
+                    const zero = try self.constantRoot();
+                    out.append(.{ .root = zero, .c = root.hi + node.off_hi, .assumed = 0 });
+                }
+                out.append(.{ .root = node.root, .c = node.off_hi, .assumed = 0 });
+            }
+            if (builtin.mode == .debug) {
+                const saved_work = self.work;
+                defer self.work = saved_work;
+                try self.relaxFresh(node.root, .forward);
+                const expected = try self.normalizeUpperBoundsFromQuery(node);
+                std.debug.assert(expected.len == out.len);
+                for (expected.slice(), out.slice()) |exp, act| {
+                    std.debug.assert(std.meta.eql(exp, act));
+                }
+            }
+            return out;
         }
-        return try self.normalizeUpperBounds(bounds, node);
+        try self.relaxFresh(node.root, .forward);
+        return try self.normalizeUpperBoundsFromQuery(node);
     }
 
     /// Bounds against literal values are keyed by one shared constant root,
@@ -5832,24 +5983,26 @@ const Pass = struct {
         return id;
     }
 
-    fn normalizeUpperBounds(self: *Pass, bounds: QueryBounds, node: Node) ResourceError!MeetBounds {
+    fn normalizeUpperBoundsFromQuery(self: *Pass, node: Node) ResourceError!MeetBounds {
+        const reached = self.query_reached.items[0..@min(self.query_reached.items.len, query_bound_cap)];
         var out: MeetBounds = .{};
         const zero = try self.constantRoot();
         var best: ?i128 = null;
         var best_assumed: u64 = 0;
-        for (bounds.slice()) |bound| {
-            const root = self.nodes.items[bound.root];
+        for (reached) |root_id| {
+            const acc = self.query_best.get(root_id).?;
+            const root = self.nodes.items[root_id];
             if (root.lo == root.hi) {
-                const c = root.lo + bound.c;
+                const c = root.lo + acc.c + node.off_hi;
                 if (best == null or c < best.?) {
                     best = c;
-                    best_assumed = bound.assumed;
+                    best_assumed = acc.assumed;
                 }
             }
         }
-        const root = self.nodes.items[node.root];
-        if (root.hi < std.math.maxInt(u64)) {
-            const c = root.hi + node.off_hi;
+        const own = self.nodes.items[node.root];
+        if (own.hi < std.math.maxInt(u64)) {
+            const c = own.hi + node.off_hi;
             if (best == null or c < best.?) {
                 best = c;
                 best_assumed = 0;
@@ -5858,25 +6011,30 @@ const Pass = struct {
         // The constant bound goes first: a meet keeps only a few bounds, and
         // this is the one every edge can share.
         if (best) |c| out.append(.{ .root = zero, .c = c, .assumed = best_assumed });
-        for (bounds.slice()) |bound| {
-            const bound_root = self.nodes.items[bound.root];
-            if (bound_root.lo != bound_root.hi) out.append(bound);
+        for (reached) |root_id| {
+            const bound_root = self.nodes.items[root_id];
+            if (bound_root.lo != bound_root.hi) {
+                const acc = self.query_best.get(root_id).?;
+                out.append(.{ .root = root_id, .c = acc.c + node.off_hi, .assumed = acc.assumed });
+            }
         }
         return out;
     }
 
-    fn normalizeLowerBounds(self: *Pass, bounds: QueryBounds, node: Node) ResourceError!MeetBounds {
+    fn normalizeLowerBoundsFromQuery(self: *Pass, node: Node) ResourceError!MeetBounds {
+        const reached = self.query_reached.items[0..@min(self.query_reached.items.len, query_bound_cap)];
         var out: MeetBounds = .{};
         const zero = try self.constantRoot();
         var best: ?i128 = null;
         var best_assumed: u64 = 0;
-        for (bounds.slice()) |bound| {
-            const root = self.nodes.items[bound.root];
+        for (reached) |root_id| {
+            const acc = self.query_best.get(root_id).?;
+            const root = self.nodes.items[root_id];
             if (root.lo == root.hi) {
-                const c = bound.c - root.lo;
+                const c = acc.c - node.off_lo - root.lo;
                 if (best == null or c < best.?) {
                     best = c;
-                    best_assumed = bound.assumed;
+                    best_assumed = acc.assumed;
                 }
             }
         }
@@ -5889,11 +6047,14 @@ const Pass = struct {
                 best_assumed = 0;
             }
         }
-        // The constant bound goes first, as in `normalizeUpperBounds`.
+        // The constant bound goes first, as in `normalizeUpperBoundsFromQuery`.
         if (best) |c| out.append(.{ .root = zero, .c = c, .assumed = best_assumed });
-        for (bounds.slice()) |bound| {
-            const bound_root = self.nodes.items[bound.root];
-            if (bound_root.lo != bound_root.hi) out.append(bound);
+        for (reached) |root_id| {
+            const bound_root = self.nodes.items[root_id];
+            if (bound_root.lo != bound_root.hi) {
+                const acc = self.query_best.get(root_id).?;
+                out.append(.{ .root = root_id, .c = acc.c - node.off_lo, .assumed = acc.assumed });
+            }
         }
         return out;
     }
@@ -5904,14 +6065,33 @@ const Pass = struct {
     fn lenLowerBounds(self: *Pass, len_node: NodeId) ResourceError!MeetBounds {
         self.query_used = 0;
         const node = self.nodes.items[len_node];
-        try self.relaxFresh(node.root, .backward);
-        // One bound per reached root, at the tightest slack the walk found.
-        var bounds: QueryBounds = .{};
-        for (self.query_reached.items) |root| {
-            const acc = self.query_best.get(root).?;
-            bounds.append(.{ .root = root, .c = acc.c - node.off_lo, .assumed = acc.assumed });
+        if (!self.rootHasFacts(node.root) and !self.isSumEnd(node.root)) {
+            const root = self.nodes.items[node.root];
+            var out: MeetBounds = .{};
+            if (root.lo == root.hi) {
+                const zero = try self.constantRoot();
+                out.append(.{ .root = zero, .c = -(root.lo + node.off_lo), .assumed = 0 });
+            } else {
+                if (root.lo > 0) {
+                    const zero = try self.constantRoot();
+                    out.append(.{ .root = zero, .c = -(root.lo + node.off_lo), .assumed = 0 });
+                }
+                out.append(.{ .root = node.root, .c = -node.off_lo, .assumed = 0 });
+            }
+            if (builtin.mode == .debug) {
+                const saved_work = self.work;
+                defer self.work = saved_work;
+                try self.relaxFresh(node.root, .backward);
+                const expected = try self.normalizeLowerBoundsFromQuery(node);
+                std.debug.assert(expected.len == out.len);
+                for (expected.slice(), out.slice()) |exp, act| {
+                    std.debug.assert(std.meta.eql(exp, act));
+                }
+            }
+            return out;
         }
-        return try self.normalizeLowerBounds(bounds, node);
+        try self.relaxFresh(node.root, .backward);
+        return try self.normalizeLowerBoundsFromQuery(node);
     }
 
     /// Lower bounds `root <= value + c` of an integer local's value from
