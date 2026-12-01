@@ -1475,6 +1475,145 @@ const ModuleViewData = struct {
     /// This module's dense id among the lowering input's modules, seeded
     /// once with the program's module tables.
     lowering_module: ?Common.LoweringModuleId = null,
+    /// Pre-indexed `.local_proc` entries from `method_registry`, built once per
+    /// module in `seedProgramModuleTables` and shared read-only across workers.
+    local_proc_methods: LocalProcMethodIndex = .empty,
+};
+
+/// Compact per-module index of `.local_proc` method targets from
+/// `method_registry`, avoiding linear scans of the full method registry on
+/// every block statement and closure capture.
+const LocalProcMethodIndex = struct {
+    /// All `.local_proc` entries from `method_registry`, sorted by
+    /// `(context_anchor, order)` so anchor lookups are O(log K) and preserve
+    /// original registry order.
+    by_anchor: []const AnchorEntry = &.{},
+    /// Sorted, deduplicated binders of `.local_proc` entries whose
+    /// `target.module_idx` matches this module's `module_idx`.
+    own_binders: []const BinderId = &.{},
+
+    const empty: LocalProcMethodIndex = .{};
+
+    const AnchorEntry = struct {
+        context_anchor: CIR.Statement.Idx,
+        order: u32,
+        binder: BinderId,
+        expr: CIR.Expr.Idx,
+
+        fn lessThan(_: void, a: AnchorEntry, b: AnchorEntry) bool {
+            const a_anchor = @backingInt(a.context_anchor);
+            const b_anchor = @backingInt(b.context_anchor);
+            if (a_anchor != b_anchor) return a_anchor < b_anchor;
+            return a.order < b.order;
+        }
+    };
+
+    fn build(
+        allocator: Allocator,
+        method_registry: *const static_dispatch.MethodRegistry,
+        own_module_idx: u32,
+    ) Allocator.Error!LocalProcMethodIndex {
+        var anchor_count: usize = 0;
+        var own_count: usize = 0;
+        for (method_registry.entries.items()) |entry| {
+            const target = entry.target orelse continue;
+            switch (target.kind) {
+                .local_proc => {
+                    anchor_count += 1;
+                    if (target.module_idx == own_module_idx) own_count += 1;
+                },
+                .procedure, .structural, .callable_binding => {},
+            }
+        }
+        if (anchor_count == 0) return .empty;
+
+        const by_anchor = try allocator.alloc(AnchorEntry, anchor_count);
+        errdefer allocator.free(by_anchor);
+        const own_binders_buf: []BinderId = if (own_count != 0) try allocator.alloc(BinderId, own_count) else &.{};
+        errdefer if (own_binders_buf.len != 0) allocator.free(own_binders_buf);
+
+        var ai: usize = 0;
+        var oi: usize = 0;
+        for (method_registry.entries.items(), 0..) |entry, order| {
+            const target = entry.target orelse continue;
+            switch (target.kind) {
+                .local_proc => |local| {
+                    by_anchor[ai] = .{
+                        .context_anchor = local.context_anchor,
+                        .order = @intCast(order),
+                        .binder = local.binder,
+                        .expr = local.expr,
+                    };
+                    ai += 1;
+                    if (target.module_idx == own_module_idx) {
+                        own_binders_buf[oi] = local.binder;
+                        oi += 1;
+                    }
+                },
+                .procedure, .structural, .callable_binding => {},
+            }
+        }
+
+        std.sort.pdq(AnchorEntry, by_anchor, {}, AnchorEntry.lessThan);
+        if (own_binders_buf.len > 1) {
+            const BinderOrder = struct {
+                fn lessThan(_: void, a: BinderId, b: BinderId) bool {
+                    return @backingInt(a) < @backingInt(b);
+                }
+            };
+            std.sort.pdq(BinderId, own_binders_buf, {}, BinderOrder.lessThan);
+        }
+        return .{
+            .by_anchor = by_anchor,
+            .own_binders = own_binders_buf,
+        };
+    }
+
+    fn deinit(self: *LocalProcMethodIndex, allocator: Allocator) void {
+        if (self.by_anchor.len != 0) allocator.free(self.by_anchor);
+        if (self.own_binders.len != 0) allocator.free(self.own_binders);
+        self.* = .empty;
+    }
+
+    fn forAnchor(self: *const LocalProcMethodIndex, anchor: CIR.Statement.Idx) []const AnchorEntry {
+        const items = self.by_anchor;
+        if (items.len == 0) return &.{};
+        const target = @backingInt(anchor);
+        var lo: usize = 0;
+        var hi: usize = items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (@backingInt(items[mid].context_anchor) < target) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if (lo >= items.len or items[lo].context_anchor != anchor) return &.{};
+        var end = lo + 1;
+        while (end < items.len and items[end].context_anchor == anchor) : (end += 1) {}
+        return items[lo..end];
+    }
+
+    fn hasOwnBinder(self: *const LocalProcMethodIndex, binder: BinderId) bool {
+        const items = self.own_binders;
+        if (items.len == 0) return false;
+        const target = @backingInt(binder);
+        var lo: usize = 0;
+        var hi: usize = items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const cur = @backingInt(items[mid]);
+            if (cur < target) {
+                lo = mid + 1;
+            } else if (cur > target) {
+                hi = mid;
+            } else {
+                return true;
+            }
+        }
+        return false;
+    }
 };
 
 /// The reader over a checked module's bodies (`check.CheckedBodies`).
@@ -6714,7 +6853,10 @@ const Builder = struct {
             const module_id = try self.program.addLoweringModule(seed.key);
             self.lowering_module_ids.putAssumeCapacity(seed.key.bytes, module_id);
         }
-        for (self.module_views) |*view| view.lowering_module = self.loweringModuleId(view.key);
+        for (self.module_views) |*view| {
+            view.lowering_module = self.loweringModuleId(view.key);
+            view.local_proc_methods = try LocalProcMethodIndex.build(self.allocator, view.method_registry, view.module_identity.module_idx);
+        }
     }
 
     fn sourceFileIds(self: *const Builder) *const SourceFileIds {
@@ -6908,6 +7050,7 @@ const Builder = struct {
         self.checked_span_ground.deinit();
         self.evidence_arena.deinit();
         // Workers borrow these views, so they go last.
+        for (self.module_views) |*view| view.local_proc_methods.deinit(self.allocator);
         self.allocator.free(self.module_views);
     }
 
@@ -47519,15 +47662,7 @@ const BodyContext = struct {
     /// function bodies that is a local procedure: the checked method
     /// registry names it as a `.local_proc` target of this module.
     fn bindsLocalMethod(view: ModuleView, binder: BinderId) bool {
-        for (view.method_registry.entries.items()) |entry| {
-            const target = entry.target orelse continue;
-            if (target.module_idx != view.module_identity.module_idx) continue;
-            switch (target.kind) {
-                .local_proc => |local| if (local.binder == binder) return true,
-                .procedure, .structural, .callable_binding => {},
-            }
-        }
-        return false;
+        return view.local_proc_methods.hasOwnBinder(binder);
     }
 
     /// The untyped declaration-context entry for `binder`. Context entries
@@ -68384,22 +68519,19 @@ const BodyContext = struct {
         statement_id: CIR.Statement.Idx,
         snapshots: *std.ArrayList(DraftStmtId),
     ) Allocator.Error!void {
+        const entries = self.view.local_proc_methods.forAnchor(statement_id);
+        if (entries.len == 0) return;
         var timing_scope = BodyWorkTimingScope.begin(self.builder.timing, .local_proc_context);
         defer timing_scope.end();
-        for (self.view.method_registry.entries.items()) |entry| switch ((entry.target orelse continue).kind) {
-            .local_proc => |local| {
-                if (local.context_anchor == statement_id) {
-                    try self.registerLocalProcDeclaration(.{
-                        .module = self.view.key.bytes,
-                        .binder = local.binder,
-                        .expr = local.expr,
-                        .context_anchor = local.context_anchor,
-                        .method = true,
-                    }, snapshots);
-                }
-            },
-            .procedure, .structural, .callable_binding => {},
-        };
+        for (entries) |local| {
+            try self.registerLocalProcDeclaration(.{
+                .module = self.view.key.bytes,
+                .binder = local.binder,
+                .expr = local.expr,
+                .context_anchor = local.context_anchor,
+                .method = true,
+            }, snapshots);
+        }
     }
 
     /// Register a local procedure's declaration context. A closure's
@@ -68507,17 +68639,14 @@ const BodyContext = struct {
         const restored = self.restored_local_proc_scope orelse
             Common.invariant("local procedure use reached Monotype before its declaration context");
         var context_anchor: ?CIR.Statement.Idx = null;
-        for (view.method_registry.entries.items()) |entry| switch ((entry.target orelse continue).kind) {
-            .local_proc => |local| {
-                if (local.binder != binder or local.expr != expr) continue;
-                if (context_anchor) |existing| {
-                    if (existing != local.context_anchor) {
-                        Common.invariant("restored local procedure had conflicting checked declaration anchors");
-                    }
-                } else context_anchor = local.context_anchor;
-            },
-            .procedure, .structural, .callable_binding => {},
-        };
+        for (view.local_proc_methods.by_anchor) |local| {
+            if (local.binder != binder or local.expr != expr) continue;
+            if (context_anchor) |existing| {
+                if (existing != local.context_anchor) {
+                    Common.invariant("restored local procedure had conflicting checked declaration anchors");
+                }
+            } else context_anchor = local.context_anchor;
+        }
 
         const declaration = DraftLocalProcDeclaration{
             .module = view.key.bytes,
@@ -76017,4 +76146,71 @@ test "module identity index retains first current view and rejects absent owners
     try std.testing.expect(builder.moduleForIdentityHash(&@as([32]u8, @splat(2))).? == &views[1]);
     try std.testing.expect(builder.moduleForIdentityHash(&@as([32]u8, @splat(3))).? == &views[3]);
     try std.testing.expect(builder.moduleForIdentityHash(&@as([32]u8, @splat(4))) == null);
+}
+
+test "local proc method index filters own binders and preserves anchor order" {
+    const allocator = std.testing.allocator;
+    var registry: static_dispatch.MethodRegistry = .{};
+    defer registry.entries.deinit(allocator);
+
+    var empty_index = try LocalProcMethodIndex.build(allocator, &registry, 7);
+    defer empty_index.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), empty_index.by_anchor.len);
+    try std.testing.expectEqual(@as(usize, 0), empty_index.own_binders.len);
+    try std.testing.expectEqual(@as(usize, 0), empty_index.forAnchor(@fromBackingInt(@as(u32, 10))).len);
+    try std.testing.expect(!empty_index.hasOwnBinder(@fromBackingInt(@as(u32, 1))));
+
+    const anchor_a: CIR.Statement.Idx = @fromBackingInt(@as(u32, 20));
+    const anchor_b: CIR.Statement.Idx = @fromBackingInt(@as(u32, 5));
+    const binder_1: BinderId = @fromBackingInt(@as(u32, 30));
+    const binder_2: BinderId = @fromBackingInt(@as(u32, 10));
+    const binder_other_mod: BinderId = @fromBackingInt(@as(u32, 40));
+
+    const dummy_key: static_dispatch.MethodKey = undefined;
+    _ = try registry.entries.append(allocator, .{ .key = dummy_key, .target = null });
+    _ = try registry.entries.append(allocator, .{
+        .key = dummy_key,
+        .target = .{
+            .module_idx = 7,
+            .def_idx = @fromBackingInt(@as(u32, 0)),
+            .kind = .{ .local_proc = .{ .binder = binder_1, .expr = @fromBackingInt(@as(u32, 101)), .context_anchor = anchor_a } },
+            .callable_ty = @fromBackingInt(@as(u32, 0)),
+        },
+    });
+    _ = try registry.entries.append(allocator, .{
+        .key = dummy_key,
+        .target = .{
+            .module_idx = 9,
+            .def_idx = @fromBackingInt(@as(u32, 1)),
+            .kind = .{ .local_proc = .{ .binder = binder_other_mod, .expr = @fromBackingInt(@as(u32, 102)), .context_anchor = anchor_b } },
+            .callable_ty = @fromBackingInt(@as(u32, 0)),
+        },
+    });
+    _ = try registry.entries.append(allocator, .{
+        .key = dummy_key,
+        .target = .{
+            .module_idx = 7,
+            .def_idx = @fromBackingInt(@as(u32, 2)),
+            .kind = .{ .local_proc = .{ .binder = binder_2, .expr = @fromBackingInt(@as(u32, 103)), .context_anchor = anchor_a } },
+            .callable_ty = @fromBackingInt(@as(u32, 0)),
+        },
+    });
+
+    var index = try LocalProcMethodIndex.build(allocator, &registry, 7);
+    defer index.deinit(allocator);
+
+    const hits_a = index.forAnchor(anchor_a);
+    try std.testing.expectEqual(@as(usize, 2), hits_a.len);
+    try std.testing.expectEqual(binder_1, hits_a[0].binder);
+    try std.testing.expectEqual(binder_2, hits_a[1].binder);
+
+    const hits_b = index.forAnchor(anchor_b);
+    try std.testing.expectEqual(@as(usize, 1), hits_b.len);
+    try std.testing.expectEqual(binder_other_mod, hits_b[0].binder);
+    try std.testing.expectEqual(@as(usize, 0), index.forAnchor(@fromBackingInt(@as(u32, 99))).len);
+
+    try std.testing.expect(index.hasOwnBinder(binder_1));
+    try std.testing.expect(index.hasOwnBinder(binder_2));
+    try std.testing.expect(!index.hasOwnBinder(binder_other_mod));
+    try std.testing.expect(!index.hasOwnBinder(@fromBackingInt(@as(u32, 999))));
 }
