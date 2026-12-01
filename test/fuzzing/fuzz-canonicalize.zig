@@ -45,7 +45,9 @@ const FuzzHarness = @import("FuzzHarness.zig");
 const BuildEnv = compile.BuildEnv;
 
 /// Hook for AFL++ to initialize the fuzz test environment.
-pub export fn zig_fuzz_init() void {}
+pub export fn zig_fuzz_init() void {
+    FuzzHarness.installCrashHandling();
+}
 
 /// Hook for AFL++ to run the fuzz test.
 pub export fn zig_fuzz_test(buf: [*]u8, len: isize) void {
@@ -69,10 +71,11 @@ pub fn zig_fuzz_test_inner(buf: [*]u8, len: isize, debug: bool) void {
     }
 
     const fuzz_io = std.Io.Threaded.global_single_threaded.io();
+    const tmp_root = "/tmp/roc-fuzz-canonicalize";
     const generated_files = [_]FuzzHarness.GeneratedFile{
         .{ .name = "fuzz_input.roc", .source = input },
     };
-    const abs_paths = FuzzHarness.writeGeneratedFiles(gpa, fuzz_io, "/tmp/roc-fuzz-canonicalize", &generated_files) catch return;
+    const abs_paths = FuzzHarness.writeGeneratedFiles(gpa, fuzz_io, tmp_root, &generated_files) catch return;
     defer FuzzHarness.freeGeneratedPaths(gpa, abs_paths);
 
     // Process the input through BuildEnv
@@ -81,6 +84,7 @@ pub fn zig_fuzz_test_inner(buf: [*]u8, len: isize, debug: bool) void {
     defer gpa.free(cwd);
     var build_env = BuildEnv.init(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, fuzz_io, .lss) catch @panic("OOM during BuildEnv init");
     defer build_env.deinit();
+    FuzzHarness.isolatePackages(&build_env, tmp_root);
 
     build_env.build(abs_paths[0]) catch |err| {
         switch (err) {

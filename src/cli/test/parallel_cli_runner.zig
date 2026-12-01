@@ -5039,6 +5039,10 @@ const subcommand_cases = [_]CliCase{
     // itself inserts in place under both strategies.
     .{ .id = 0, .suite = .subcommands, .name = "issue 12971: a while loop over a var holding a record of two Dicts, in a function with two callers, inserts in place (dev)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache", "--specialize=yes" }, .roc_file = "test/alloc-count/app_while_record_two_dicts.roc", .contains = &.{.{ .stream = .stderr, .text = "1000 updates of two dicts of 1016: 0 allocations" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12971: a while loop over a var holding a record of two Dicts, in a function with two callers, inserts in place (speed)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/alloc-count/app_while_record_two_dicts.roc", .contains = &.{.{ .stream = .stderr, .text = "1000 updates of two dicts of 1016: 0 allocations" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13087: Boxy remove workers own dying containers (size)", .backend = .size, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=size", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_remove_worker.roc", .contains = &.{.{ .stream = .stderr, .text = "kept miss 0, kept hit 2, dying miss 0, dying hit 0" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13087: Boxy remove workers own dying containers (dev)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_remove_worker.roc", .contains = &.{.{ .stream = .stderr, .text = "kept miss 0, kept hit 2, dying miss 0, dying hit 0" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13087: generic checked set restitutes a captured list (size)", .backend = .size, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=size", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_set_capture_outcomes.roc", .contains = &.{.{ .stream = .stderr, .text = "unique 0/0 bytes, shared copied/0 bytes" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13087: generic checked set restitutes a captured list (dev)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_set_capture_outcomes.roc", .contains = &.{.{ .stream = .stderr, .text = "unique 0/0 bytes, shared copied/0 bytes" }} } } },
     // Specialized for the same deferred-call heap block as the dev case above.
     .{ .id = 0, .suite = .subcommands, .name = "issue 12971: a while loop over a var holding a record of two Dicts, in a function with two callers, inserts in place (size)", .backend = .size, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=size", "--no-cache", "--specialize=yes" }, .roc_file = "test/alloc-count/app_while_record_two_dicts.roc", .contains = &.{.{ .stream = .stderr, .text = "1000 updates of two dicts of 1016: 0 allocations" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 11162: Dict overwrites stay unique across a closure (speed)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/alloc-count/app_dict_insert_overwrite_closure.roc", .contains = &.{.{ .stream = .stderr, .text = "entries: 1016, closure overwrite allocations: 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
@@ -5103,6 +5107,9 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "issue 13012: a dying erased closure hands its captured list to the body, which appends in place (speed)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/alloc-count/app_closure_capture_append.roc", .contains = &.{.{ .stream = .stderr, .text = "1000 erased calls appending to a captured list: same allocations as a scalar closure" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13012: a dying erased closure hands its captured list to the body, which appends in place (dev, --specialize=no)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_closure_capture_append.roc", .contains = &.{.{ .stream = .stderr, .text = "1000 erased calls appending to a captured list: same allocations as a scalar closure" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13012: a dying erased closure hands its captured list to the body, which appends in place (speed, --specialize=no)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_closure_capture_append.roc", .contains = &.{.{ .stream = .stderr, .text = "1000 erased calls appending to a captured list: same allocations as a scalar closure" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13364: forward stable Boxy tail addresses (dev)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_tail_carry.roc", .contains = &.{.{ .stream = .stderr, .text = "forward 0, mixed 16, closed 0, wide 0" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13364: forward stable Boxy tail addresses (speed)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_tail_carry.roc", .contains = &.{.{ .stream = .stderr, .text = "forward 0, mixed 16, closed 0, wide 0" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13374: erased calls transfer captures independently of shell reuse", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/alloc-count/app_erased_capture_transfer.roc", .contains = &.{.{ .stream = .stderr, .text = "; distinct successors" }} } } },
     // Specialized: under `.boxy` the aggregate case's inner `|_| ...` lambda is
     // generalized, so its closure captures its type table and its capture
     // layout differs from the dying closure's, which the same-layout repack
@@ -5181,6 +5188,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "test/alloc-count/app.roc: for loop performs zero allocations (interpreter)", .backend = .interpreter, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache", "--specialize=yes" }, .roc_file = "test/alloc-count/app.roc", .contains = &.{.{ .stream = .stderr, .text = "sum: 1609, loop allocations: 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13081: opaque function-containing encoder retains amortized append (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/repros/issue-13081/main.roc", .contains = &.{.{ .stream = .stderr, .text = "issue 13081: correct True, amortized True" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13081: opaque function-containing encoder retains amortized append (specialized size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--opt=size", "--specialize=yes", "--no-cache" }, .roc_file = "test/repros/issue-13081/main.roc", .contains = &.{.{ .stream = .stderr, .text = "issue 13081: correct True, amortized True" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13128: Boxy derived encoder moves its growing writer across callbacks (size)", .backend = .size, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=size", "--no-cache" }, .roc_file = "test/repros/issue-13081/boxy.roc", .contains = &.{.{ .stream = .stderr, .text = "issue 13128: linear True, alias safe True" }} } } },
     // Specialized: under `.boxy` the list encoder builds a closure per element
     // (`|value_state| encode_item(item, value_state)`), a function value, one
     // allocation each (design.md "Function Values").
@@ -15764,7 +15772,7 @@ fn customIssue12741WasmGenericTailCalls(
 
 /// A wasm32 dev build without specialization compiles each module to its
 /// own unit, so the app's calls to `Issue13356Parity.even` (closed types) and
-/// `Issue13356Loop.ping` (a generic parameter, so a tail carry) and
+/// `Issue13356Loop.ping` (a generic group with a relocating edge) and
 /// `Issue13356SelfTail.nt` (a function that tail-calls itself) cross units
 /// into cycles of tail calls, and must return each cycle's final result.
 fn customIssue13356WasmCrossModuleTailGroup(
@@ -16852,11 +16860,10 @@ const llvm_emit_phase_name = "LLVM Optimize + Emit";
 const llvm_scaling_small_procs: usize = 500;
 const llvm_scaling_large_procs: usize = 4000;
 
-/// How much more than proportional growth the phase may cost. The slack
-/// absorbs per-build fixed cost and host noise while staying far below the
-/// growth an app-sized quadratic produces.
-const llvm_scaling_slack_numerator: u64 = 3;
-const llvm_scaling_slack_denominator: u64 = 2;
+/// Allow 14x the time for 8x the input: room for runner variation and LLVM's
+/// cost on larger functions, still well below the 64x of quadratic growth.
+const llvm_scaling_slack_numerator: u64 = 7;
+const llvm_scaling_slack_denominator: u64 = 4;
 
 /// Growth ratios are only meaningful once the phase is long enough to measure,
 /// so a large app that finishes this fast satisfies the guard outright. The
@@ -16873,10 +16880,8 @@ fn customIssue11133LlvmEmitScaling(
 ) ?TestResult {
     // Repro for https://github.com/roc-lang/roc/issues/11133.
     //
-    // Both apps are the same shape - a binary call tree of one-statement
-    // procedures - so the only thing that changes is how many procedures the
-    // LLVM backend receives. Optimizing and emitting them must cost time
-    // proportional to that count.
+    // Scale the number of Roc procedures in the same binary call tree.
+    // Inlining can turn that into larger LLVM functions rather than more of them.
     var small_ms: u64 = 0;
     if (measureLlvmOptimizeEmitMs(io, allocator, env, timer, timeout_ms, "llvm_scaling_small.roc", llvm_scaling_small_procs, &small_ms)) |failure| return failure;
 

@@ -22,7 +22,9 @@ const TypedCodeGenerator = @import("TypedCodeGenerator.zig");
 
 const BuildEnv = compile.BuildEnv;
 
-pub export fn zig_fuzz_init() void {}
+pub export fn zig_fuzz_init() void {
+    FuzzHarness.installCrashHandling();
+}
 
 pub export fn zig_fuzz_test(buf: [*]u8, len: isize) void {
     zig_fuzz_test_inner(buf, len, false);
@@ -55,7 +57,8 @@ pub fn zig_fuzz_test_inner(buf: [*]u8, len: isize, debug: bool) void {
     }
 
     const fuzz_io = std.Io.Threaded.global_single_threaded.io();
-    const abs_paths = FuzzHarness.writeGeneratedFiles(gpa, fuzz_io, "/tmp/roc-fuzz-typecheck", generated_files) catch @panic("failed to write generated typecheck fuzz source");
+    const tmp_root = "/tmp/roc-fuzz-typecheck";
+    const abs_paths = FuzzHarness.writeGeneratedFiles(gpa, fuzz_io, tmp_root, generated_files) catch @panic("failed to write generated typecheck fuzz source");
     defer FuzzHarness.freeGeneratedPaths(gpa, abs_paths);
 
     const cwd = std.Io.Dir.cwd().realPathFileAlloc(fuzz_io, ".", gpa) catch @panic("failed to resolve cwd");
@@ -63,6 +66,8 @@ pub fn zig_fuzz_test_inner(buf: [*]u8, len: isize, debug: bool) void {
 
     var build_env = BuildEnv.init(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, fuzz_io, .lss) catch @panic("OOM during BuildEnv init");
     defer build_env.deinit();
+
+    FuzzHarness.isolatePackages(&build_env, tmp_root);
     build_env.setPostCheckPublicationMode(.none);
 
     build_env.build(abs_paths[generator.mainModule()]) catch |err| switch (err) {

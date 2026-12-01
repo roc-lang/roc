@@ -1540,6 +1540,11 @@ fn globalDefIntroducesValueBinding(
 }
 
 /// Register a method on its owner declaration.
+///
+/// Only a nominal declaration owns methods. An alias or where-alias with an
+/// associated block was already reported by the parser; its items remain
+/// ordinary associated values reachable through the alias's name, but the
+/// alias owns no methods (design.md: an alias cannot have an associated block).
 fn registerAssociatedMethodIdent(
     self: *Self,
     owner_stmt_idx: Statement.Idx,
@@ -1547,6 +1552,7 @@ fn registerAssociatedMethodIdent(
     qualified_ident: Ident.Idx,
     binding: ModuleEnv.MethodBinding,
 ) std.mem.Allocator.Error!void {
+    if (self.env.store.getStatement(owner_stmt_idx) != .s_nominal_decl) return;
     // The associated-value duplicate check rejects a second declaration of one
     // method, so each owner-and-name pair is registered once.
     try self.env.appendMethodForMethodOwner(ModuleEnv.MethodOwner.initSelf(owner_stmt_idx), method_ident, qualified_ident, binding);
@@ -18811,6 +18817,10 @@ const TypeAnnoKernelApplyArgsNextWork = struct {
     args: AST.TypeAnno.Span,
     next: usize,
     scratch_top: u32,
+    /// Set when the base names no type constructor, so the application is
+    /// not kept and its arguments are canonicalized only for their
+    /// diagnostics: the type-variable change-log position to forget back to.
+    dropped_args_type_var_top: ?usize,
 };
 const TypeAnnoKernelApplyArgsAfterWork = struct {
     region: Region,
@@ -18818,6 +18828,7 @@ const TypeAnnoKernelApplyArgsAfterWork = struct {
     args: AST.TypeAnno.Span,
     next: usize,
     scratch_top: u32,
+    dropped_args_type_var_top: ?usize,
 };
 const TypeAnnoKernelTupleNextWork = struct {
     region: Region,
@@ -18996,12 +19007,25 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
                     } orelse continue :typeannokernel_loop .dispatch;
 
                     const scratch_top = self.env.store.scratchTypeAnnoTop();
+                    // A base that is no type constructor lookup (an undeclared
+                    // or otherwise malformed name, or a type variable) leaves
+                    // the base alone as the annotation and drops the arguments.
+                    // They are still canonicalized for their diagnostics, and
+                    // the type variables first written inside them are
+                    // forgotten when they are dropped: a later occurrence
+                    // would otherwise look up an introduction that is part of
+                    // no annotation.
+                    const dropped_args_type_var_top: ?usize = if (self.env.store.typeAnnoAs(base_anno_idx, .lookup) == null)
+                        self.type_var_scopes.changeTop()
+                    else
+                        null;
                     try stacks.push(.apply_args_next, frame_allocator, .{
                         .region = region,
                         .base_anno_idx = base_anno_idx,
                         .args = apply.args,
                         .next = 1,
                         .scratch_top = scratch_top,
+                        .dropped_args_type_var_top = dropped_args_type_var_top,
                     });
                 },
                 .ty_var => |ty_var| {
@@ -19102,6 +19126,20 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
                     }
                 },
                 .record => |record| {
+                    // An open record is rejected outside a local annotation,
+                    // and its fields are dropped before they are canonicalized,
+                    // as an open tag union's tags in a type declaration are:
+                    // a type variable first written in them would otherwise
+                    // stay in scope with no annotation introducing it.
+                    if (record.ext == .open and type_anno_ctx.type != .local_anno) {
+                        const open_tok = record.ext.open;
+                        last = try self.env.pushMalformed(TypeAnno.Idx, Diagnostic{
+                            .open_ext_not_allowed_in_type_decl = .{
+                                .region = self.parse_ir.tokenizedRegionToRegion(.{ .start = open_tok, .end = open_tok + 1 }),
+                            },
+                        });
+                        continue :typeannokernel_loop .dispatch;
+                    }
                     const is_nominal_backing = if (type_anno_ctx.nominal_backing_anno) |backing|
                         backing == current_idx
                     else
@@ -19218,7 +19256,10 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
                         self.retargetDeferredRefToApply(ty.base.pending.ref, apply_anno_idx);
                     }
                     last = apply_anno_idx;
-                } else last = state.base_anno_idx;
+                } else {
+                    self.type_var_scopes.forgetIntroducedSince(state.dropped_args_type_var_top.?);
+                    last = state.base_anno_idx;
+                }
             } else {
                 try stacks.push(.apply_args_after, frame_allocator, .{
                     .region = state.region,
@@ -19226,6 +19267,7 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
                     .args = state.args,
                     .next = state.next,
                     .scratch_top = state.scratch_top,
+                    .dropped_args_type_var_top = state.dropped_args_type_var_top,
                 });
                 try stacks.push(.parse, frame_allocator, args_slice[state.next]);
             }
@@ -19242,6 +19284,7 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
                 .args = state.args,
                 .next = state.next + 1,
                 .scratch_top = state.scratch_top,
+                .dropped_args_type_var_top = state.dropped_args_type_var_top,
             });
 
             continue :typeannokernel_loop .dispatch;
@@ -19299,29 +19342,18 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
                             .ext = null,
                         } }, state.region);
                     },
-                    .open => |open_tok| {
-                        switch (type_anno_ctx.type) {
-                            .local_anno => {
-                                const ext = try self.env.addTypeAnno(.{ .rigid_var = .{
-                                    .name = self.env.idents.open_ext,
-                                } }, state.region);
-                                self.env.store.clearScratchAnnoRecordFieldsFrom(state.scratch_top);
-                                self.scratch_seen_record_fields.clearFrom(state.scratch_seen_record_fields_top);
-                                last = try self.env.addTypeAnno(.{ .record = .{
-                                    .fields = field_anno_idxs,
-                                    .ext = ext,
-                                } }, state.region);
-                            },
-                            .type_decl_anno, .for_clause_anno => {
-                                self.env.store.clearScratchAnnoRecordFieldsFrom(state.scratch_top);
-                                self.scratch_seen_record_fields.clearFrom(state.scratch_seen_record_fields_top);
-                                last = try self.env.pushMalformed(TypeAnno.Idx, Diagnostic{
-                                    .open_ext_not_allowed_in_type_decl = .{
-                                        .region = self.parse_ir.tokenizedRegionToRegion(.{ .start = open_tok, .end = open_tok + 1 }),
-                                    },
-                                });
-                            },
-                        }
+                    .open => {
+                        // The parse step rejects an open record outside a local annotation.
+                        std.debug.assert(type_anno_ctx.type == .local_anno);
+                        const ext = try self.env.addTypeAnno(.{ .rigid_var = .{
+                            .name = self.env.idents.open_ext,
+                        } }, state.region);
+                        self.env.store.clearScratchAnnoRecordFieldsFrom(state.scratch_top);
+                        self.scratch_seen_record_fields.clearFrom(state.scratch_seen_record_fields_top);
+                        last = try self.env.addTypeAnno(.{ .record = .{
+                            .fields = field_anno_idxs,
+                            .ext = ext,
+                        } }, state.region);
                     },
                     .named => |named| {
                         try stacks.push(.record_after_named_ext, frame_allocator, .{
@@ -19520,6 +19552,28 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
                     .ext = state.ext,
                 } }, state.region);
             } else {
+                // A duplicate tag is reported and dropped before its payload
+                // is canonicalized, as a duplicate record field is: a type
+                // variable first written in the payload would otherwise stay
+                // in scope with no annotation introducing it.
+                if (try self.astTagHead(tags[state.next])) |head| {
+                    if (try self.scratch_seen_tags.addOrFind(self.env.gpa, state.scratch_seen_tags_top, head.name, head.region)) |original_region| {
+                        try self.env.pushDiagnostic(Diagnostic{ .duplicate_tag = .{
+                            .tag_name = head.name,
+                            .duplicate_region = head.region,
+                            .original_region = original_region,
+                        } });
+                        try stacks.push(.tag_union_tags_next, frame_allocator, .{
+                            .tag_union = state.tag_union,
+                            .region = state.region,
+                            .ext = state.ext,
+                            .next = state.next + 1,
+                            .scratch_top = state.scratch_top,
+                            .scratch_seen_tags_top = state.scratch_seen_tags_top,
+                        });
+                        continue :typeannokernel_loop .dispatch;
+                    }
+                }
                 try stacks.push(.tag_union_tag_after, frame_allocator, .{
                     .tag_union = state.tag_union,
                     .region = state.region,
@@ -19536,23 +19590,7 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
         .tag_union_tag_after => {
             const state = stacks.take(.tag_union_tag_after);
             const tag_idx = last orelse unreachable; // every .tag_parse item sets `last` before the work pushed beneath it resumes
-            var found_duplicate = false;
-            const tag_anno = self.env.store.typeAnnoAs(tag_idx, .tag);
-            if (tag_anno != null) {
-                const tag = tag_anno.?;
-                const tag_region = self.env.store.getTypeAnnoRegion(tag_idx);
-                if (try self.scratch_seen_tags.addOrFind(self.env.gpa, state.scratch_seen_tags_top, tag.name, tag_region)) |original_region| {
-                    try self.env.pushDiagnostic(Diagnostic{ .duplicate_tag = .{
-                        .tag_name = tag.name,
-                        .duplicate_region = tag_region,
-                        .original_region = original_region,
-                    } });
-                    found_duplicate = true;
-                }
-            }
-            if (!found_duplicate) {
-                try self.env.store.addScratchTypeAnno(tag_idx);
-            }
+            try self.env.store.addScratchTypeAnno(tag_idx);
             try stacks.push(.tag_union_tags_next, frame_allocator, .{
                 .tag_union = state.tag_union,
                 .region = state.region,
@@ -19567,56 +19605,24 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
         .tag_parse => {
             const tag_idx = stacks.take(.tag_parse);
             const ast_anno = self.parse_ir.store.getTypeAnno(tag_idx);
+            const head = try self.astTagHead(tag_idx) orelse {
+                last = try self.env.pushMalformed(TypeAnno.Idx, Diagnostic{
+                    .malformed_type_annotation = .{ .region = self.parse_ir.tokenizedRegionToRegion(ast_anno.to_tokenized_region()) },
+                });
+                continue :typeannokernel_loop .dispatch;
+            };
             switch (ast_anno) {
-                .ty => |ty| {
-                    const region = self.parse_ir.tokenizedRegionToRegion(ty.region);
-                    const ident_idx = if (self.parse_ir.tokens.resolveIdentifier(ty.token)) |ident|
-                        ident
-                    else
-                        try self.env.insertIdent(base.Ident.for_text(self.parse_ir.resolve(ty.token)));
-
-                    last = try self.env.addTypeAnno(.{ .tag = .{
-                        .name = ident_idx,
-                        .args = .{ .span = DataSpan.empty() },
-                    } }, region);
-                },
-                .apply => |apply| {
-                    const region = self.parse_ir.tokenizedRegionToRegion(apply.region);
-                    const args_slice = self.parse_ir.store.typeAnnoSlice(apply.args);
-                    if (args_slice.len == 0) {
-                        last = try self.env.pushMalformed(TypeAnno.Idx, Diagnostic{ .malformed_type_annotation = .{ .region = region } });
-                        continue :typeannokernel_loop .dispatch;
-                    }
-                    const base_type = self.parse_ir.store.getTypeAnno(args_slice[0]);
-                    const type_name = switch (base_type) {
-                        .ty => |ty| if (self.parse_ir.tokens.resolveIdentifier(ty.token)) |ident|
-                            ident
-                        else
-                            try self.env.insertIdent(base.Ident.for_text(self.parse_ir.resolve(ty.token))),
-                        .apply,
-                        .ty_var,
-                        .underscore_type_var,
-                        .underscore,
-                        .tag_union,
-                        .tuple,
-                        .record,
-                        .@"fn",
-                        .parens,
-                        .malformed,
-                        => blk: {
-                            last = try self.env.pushMalformed(TypeAnno.Idx, Diagnostic{ .malformed_type_annotation = .{ .region = region } });
-                            break :blk null;
-                        },
-                    } orelse continue :typeannokernel_loop .dispatch;
-
-                    try stacks.push(.tag_args_next, frame_allocator, .{
-                        .region = region,
-                        .name = type_name,
-                        .args = apply.args,
-                        .next = 1,
-                        .scratch_top = self.env.store.scratchTypeAnnoTop(),
-                    });
-                },
+                .apply => |apply| try stacks.push(.tag_args_next, frame_allocator, .{
+                    .region = head.region,
+                    .name = head.name,
+                    .args = apply.args,
+                    .next = 1,
+                    .scratch_top = self.env.store.scratchTypeAnnoTop(),
+                }),
+                .ty => last = try self.env.addTypeAnno(.{ .tag = .{
+                    .name = head.name,
+                    .args = .{ .span = DataSpan.empty() },
+                } }, head.region),
                 .ty_var,
                 .underscore_type_var,
                 .underscore,
@@ -19626,11 +19632,7 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
                 .@"fn",
                 .parens,
                 .malformed,
-                => {
-                    last = try self.env.pushMalformed(TypeAnno.Idx, Diagnostic{
-                        .malformed_type_annotation = .{ .region = self.parse_ir.tokenizedRegionToRegion(ast_anno.to_tokenized_region()) },
-                    });
-                },
+                => unreachable, // astTagHead returns a head only for a `.ty` or `.apply` tag
             }
 
             continue :typeannokernel_loop .dispatch;
@@ -19726,6 +19728,55 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
     return last orelse try self.env.pushMalformed(TypeAnno.Idx, Diagnostic{ .malformed_type_annotation = .{
         .region = Region.zero(),
     } });
+}
+
+/// The name and region of a tag written in a tag union annotation.
+const AstTagHead = struct { name: Ident.Idx, region: Region };
+
+/// The head of the tag a tag union annotation writes at `ast_tag_idx`, or
+/// null for a shape that is no tag (canonicalized as malformed). The duplicate
+/// check reads it before canonicalizing the tag, so both agree on its name.
+fn astTagHead(self: *Self, ast_tag_idx: AST.TypeAnno.Idx) std.mem.Allocator.Error!?AstTagHead {
+    const ast_anno = self.parse_ir.store.getTypeAnno(ast_tag_idx);
+    const name_ty = switch (ast_anno) {
+        .ty => |ty| ty,
+        .apply => |apply| blk: {
+            const args_slice = self.parse_ir.store.typeAnnoSlice(apply.args);
+            if (args_slice.len == 0) return null;
+            break :blk switch (self.parse_ir.store.getTypeAnno(args_slice[0])) {
+                .ty => |ty| ty,
+                .apply,
+                .ty_var,
+                .underscore_type_var,
+                .underscore,
+                .tag_union,
+                .tuple,
+                .record,
+                .@"fn",
+                .parens,
+                .malformed,
+                => return null,
+            };
+        },
+        .ty_var,
+        .underscore_type_var,
+        .underscore,
+        .tag_union,
+        .tuple,
+        .record,
+        .@"fn",
+        .parens,
+        .malformed,
+        => return null,
+    };
+    const name = if (self.parse_ir.tokens.resolveIdentifier(name_ty.token)) |ident|
+        ident
+    else
+        try self.env.insertIdent(base.Ident.for_text(self.parse_ir.resolve(name_ty.token)));
+    return .{
+        .name = name,
+        .region = self.parse_ir.tokenizedRegionToRegion(ast_anno.to_tokenized_region()),
+    };
 }
 
 /// Handle basic type lookup (Bool, Str, Num, etc.)
@@ -20554,19 +20605,29 @@ const TypeVarScopes = struct {
 
     fn exit(self: *TypeVarScopes, scope_idx: TypeVarScopeIdx) void {
         std.debug.assert(self.depth == scope_idx.depth + 1);
-        std.debug.assert(self.changes.items.len >= scope_idx.change_top);
-
-        while (self.changes.items.len > scope_idx.change_top) {
-            const ident = self.changes.pop().?;
-            const removed = self.active.remove(ident);
-            std.debug.assert(removed);
-        }
-
+        self.forgetIntroducedSince(scope_idx.change_top);
         self.depth = scope_idx.depth;
     }
 
     fn lookup(self: *const TypeVarScopes, ident: Ident.Idx) ?CIR.TypeAnno.Idx {
         return self.active.get(ident);
+    }
+
+    /// The change-log position, for `forgetIntroducedSince`.
+    fn changeTop(self: *const TypeVarScopes) usize {
+        return self.changes.items.len;
+    }
+
+    /// Forget the variables introduced since `change_top` without leaving
+    /// the current scope, for annotation parts canonicalized only for their
+    /// diagnostics and then dropped.
+    fn forgetIntroducedSince(self: *TypeVarScopes, change_top: usize) void {
+        std.debug.assert(self.changes.items.len >= change_top);
+        while (self.changes.items.len > change_top) {
+            const ident = self.changes.pop().?;
+            const removed = self.active.remove(ident);
+            std.debug.assert(removed);
+        }
     }
 
     fn introduce(

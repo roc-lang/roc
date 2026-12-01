@@ -187,12 +187,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # ratchet:actions/checkout@v6.0.2
 
-      # temp fix, see https://roc.zulipchat.com/#narrow/channel/395097-compiler-development/topic/CI/near/542085291
-      - name: delete llvm-config
-        if: runner.os == 'Linux' && runner.arch == 'ARM64'
-        run: |
-          sudo rm /usr/lib/llvm-18/bin/llvm-config
-
       # arm64 Linux is the one host where `run-coverage-parser` runs kcov, and
       # `build-ci` builds kcov from source against these libraries. The shards
       # install them too: kcov loads them at run time, and the restored cache
@@ -242,12 +236,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # ratchet:actions/checkout@v6.0.2
 
-      # See the same steps in `minici-build-linux-arm`.
-      - name: delete llvm-config
-        if: runner.os == 'Linux' && runner.arch == 'ARM64'
-        run: |
-          sudo rm /usr/lib/llvm-18/bin/llvm-config
-
+      # See the same step in `minici-build-linux-arm`.
       - name: Install kcov dependencies
         if: runner.os == 'Linux' && runner.arch == 'ARM64'
         run: |
@@ -382,13 +371,6 @@ jobs:
           key: zig-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}
           restore-keys: |
             zig-deps-${{ runner.os }}-${{ runner.arch }}-
-      # temp fix, see https://roc.zulipchat.com/#narrow/channel/395097-compiler-development/topic/CI/near/542085291
-      - &zig_tests_delete_llvm_config
-        name: delete llvm-config
-        if: startsWith(matrix.os, 'ubuntu') && endsWith(matrix.os, '-arm')
-        run: |
-          sudo rm /usr/lib/llvm-18/bin/llvm-config
-
       - name: build roc + release test binaries
         uses: ./.github/actions/flaky-retry
         with:
@@ -492,7 +474,6 @@ jobs:
       - *zig_tests_enlarge_swap
       - *zig_tests_setup_zig
       - *zig_tests_cache_deps
-      - *zig_tests_delete_llvm_config
       - *zig_tests_setup_msvc
 
       - name: zig snapshot tests

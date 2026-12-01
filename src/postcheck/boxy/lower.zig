@@ -4164,7 +4164,10 @@ pub const Program = struct {
     /// `ty` (design.md "Polymorphic Constants"), for a read whose instance
     /// no checked edge names: a frame deriving its literal arguments from
     /// its types, or a dictionary entry. Every root of one constant at one
-    /// type holds one value, so any of them serves.
+    /// type holds one value, so any of them serves. A sealed root is one of
+    /// them: its type's variables no use fixes take their one sealed type
+    /// here, as they do in the reading frame (design.md "Literal
+    /// Arguments").
     pub fn constantInstance(self: *Program, site: checked.LiteralSite, ty: TypeId) Allocator.Error!?RootSlotKey {
         std.debug.assert(site.kind == .constant_instance);
         if (self.constant_instances == null) {
@@ -4173,7 +4176,7 @@ pub const Program = struct {
             for (self.modules.views.items) |*view| {
                 for (view.view.compile_time_roots.roots.items()) |root| {
                     const argument = root.literal_argument orelse continue;
-                    if (argument.site.kind != .constant_instance or argument.sealed) continue;
+                    if (argument.site.kind != .constant_instance) continue;
                     const root_ty = try self.converter().convert(view.index, root.checked_type, .{ .module = view.index, .vars = &.{}, .bound = &.{} });
                     const entry = try instances.getOrPut(self.allocator, .{ .module = argument.site.module.bytes, .constant = argument.site.node, .ty = root_ty });
                     if (!entry.found_existing) entry.value_ptr.* = .{ .module = view.index, .root = root.id };
@@ -5073,14 +5076,12 @@ pub fn run(allocator: Allocator, input: Input) Allocator.Error!Output {
     }
 
     if (input.timing) |timing| step_started = timing.lap(step_started, .requests);
-    // A program's worker of a kind a module unit exports publishes its
-    // outcome variant as that unit's export does, so a call from another
-    // module may demand it here exactly as it may of the module's object
-    // (design.md "Outcome-Conditioned Argument Restitution").
+    // The worker's cross-unit ownership contract is independent of whether
+    // this lowering produces separate objects or one program.
     if (program.moduleUnit() == null) {
         for (program.workers.items) |worker| {
             if (!Program.exportableKind(worker.key)) continue;
-            program.result.store.getProcSpecPtr(worker.proc).outcome_publisher = true;
+            program.result.store.getProcSpecPtr(worker.proc).module_worker = true;
         }
     }
     if (program.moduleUnit() != null and !input.compile_time) {
@@ -5209,7 +5210,7 @@ fn seedUnitWorkers(program: *Program) Allocator.Error!void {
         if (worker.imported or !worker.lowered or !Program.exportableKind(worker.key)) continue;
         const spec = program.result.store.getProcSpecPtr(worker.proc);
         spec.exported = true;
-        spec.outcome_publisher = true;
+        spec.module_worker = true;
         try program.result.exported_procs.append(program.allocator, worker.proc);
     }
     try recordExports(program, stored_value_workers.items);

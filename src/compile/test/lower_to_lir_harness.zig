@@ -204,6 +204,9 @@ pub const LirLoweringOptions = struct {
     /// program uses this to pin that it reports its diagnostic and still
     /// lowers to a checked crash.
     expected_report_title: ?[]const u8 = null,
+    /// With `expected_report_title`, require exactly this many reports with
+    /// that title, rather than at least one.
+    expected_report_count: ?usize = null,
     /// Receives the expression count of the lifted program handed to lambda-set
     /// solving, for tests that assert on post-check program growth.
     lifted_expr_count_out: ?*usize = null,
@@ -1317,13 +1320,17 @@ fn lowerAppPathToLir(
         try std.testing.expect(!coord.hasUserErrors());
     }
     if (opts.expected_report_title) |title| {
-        var found = false;
+        var found: usize = 0;
         var reports = coord.iterReports();
         while (reports.next()) |entry| {
-            if (std.mem.eql(u8, entry.report.title, title)) found = true;
+            if (std.mem.eql(u8, entry.report.title, title)) found += 1;
         }
-        try std.testing.expect(found);
-    }
+        if (opts.expected_report_count) |count| {
+            try std.testing.expectEqual(count, found);
+        } else {
+            try std.testing.expect(found != 0);
+        }
+    } else std.debug.assert(opts.expected_report_count == null);
 
     const root = coord.executableRootCheckedArtifact();
     const imports = try coord.collectImportedArtifactViews(arena, root);
