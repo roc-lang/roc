@@ -1495,7 +1495,7 @@ test "SinkPure treats RC statements, impure CallExtra, and dyn set_local as barr
         try testing.expectEqual(@as(usize, 0), stats.sunk_stmts);
     }
 
-    // 11b. Impure `CallExtra` (`replaces_frame = true`) acts as a barrier.
+    // 11b. A frame-replacing call acts as a barrier.
     {
         var store = LirStore.init(testing.allocator);
         defer store.deinit();
@@ -1513,7 +1513,7 @@ test "SinkPure treats RC statements, impure CallExtra, and dyn set_local as barr
         const r2 = try store.addCFStmt(.{ .ret = .{ .value = s_val } }, .test_fixture);
         const br = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = r1 }});
         const sw = try store.addCFStmt(.{ .switch_stmt = .{ .cond = cond, .branches = br, .default_branch = r2 } }, .test_fixture);
-        const bad_extra = try store.addStmtRow(LIR.CallExtra, .{ .replaces_frame = true });
+        const bad_extra = try store.addStmtRow(LIR.CallExtra, .{ .frame_call = .forward });
         const call = try store.addCFStmt(.{ .assign_call = .{
             .target = tmp,
             .proc = pure_callee,
