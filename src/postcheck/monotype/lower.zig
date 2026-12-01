@@ -6542,6 +6542,11 @@ const Builder = struct {
     /// Live contexts that will return a node map to `node_map_pool`; the pool
     /// keeps capacity for each, so returning one never allocates.
     node_map_pool_outstanding: usize = 0,
+    /// Reusable non-forking maps and stacks of finished instantiation contexts.
+    inst_maps_pool: std.ArrayList(TypeInstantiationContext.PooledMaps) = .empty,
+    /// Live contexts that will return maps to `inst_maps_pool`; the pool keeps
+    /// capacity for each, so returning them in `deinit` never allocates.
+    inst_maps_pool_outstanding: usize = 0,
     /// The per-body memo maps of finished body contexts, emptied with their
     /// pages kept: a body's keys are scattered over a large graph, so a fresh
     /// map would open new pages for nearly every entry.
@@ -7081,6 +7086,8 @@ const Builder = struct {
         self.decl_scope_pool.deinit(self.allocator);
         for (self.node_map_pool.items) |*node_map| node_map.deinit();
         self.node_map_pool.deinit(self.allocator);
+        for (self.inst_maps_pool.items) |*maps| maps.deinit(self.allocator);
+        self.inst_maps_pool.deinit(self.allocator);
         for (self.body_memo_pool.items) |*memos| memos.deinit(self.allocator);
         self.body_memo_pool.deinit(self.allocator);
         self.task_storage.deinit(self.allocator);
@@ -22730,18 +22737,25 @@ const InstantiatingNode = union(enum) {
 /// placeholders belong only to the exact instantiation scope that created them.
 const InstantiatingNodeMap = struct {
     const Completed = collections.VersionedDenseMap(checked.CheckedTypeId, NodeId);
+    const BuildingEntry = struct {
+        key: checked.CheckedTypeId,
+        value: ?NodeId,
+    };
+    const inline_building_cap = 8;
+
     completed: Completed,
-    building: collections.DenseMap(checked.CheckedTypeId, ?NodeId),
+    building_inline: [inline_building_cap]BuildingEntry = undefined,
+    building_len: u32 = 0,
+    building_overflow: std.ArrayListUnmanaged(BuildingEntry) = .empty,
 
     fn init(allocator: Allocator) InstantiatingNodeMap {
         return .{
             .completed = Completed.init(allocator),
-            .building = collections.DenseMap(checked.CheckedTypeId, ?NodeId).init(allocator),
         };
     }
 
     fn deinit(self: *InstantiatingNodeMap) void {
-        self.building.deinit();
+        self.building_overflow.deinit(self.completed.allocator);
         self.completed.deinit();
     }
 
@@ -22752,19 +22766,40 @@ const InstantiatingNodeMap = struct {
 
     /// Empty an unforked map, keeping its storage.
     fn clearRetainingCapacity(self: *InstantiatingNodeMap) void {
-        self.building.clearRetainingCapacity();
+        self.building_len = 0;
+        self.building_overflow.clearRetainingCapacity();
         self.completed.clearRetainingCapacity();
     }
 
     fn forkCompleted(self: *const InstantiatingNodeMap) InstantiatingNodeMap {
         return .{
             .completed = self.completed.fork(),
-            .building = collections.DenseMap(checked.CheckedTypeId, ?NodeId).init(self.completed.allocator),
         };
     }
 
+    inline fn usingOverflow(self: *const InstantiatingNodeMap) bool {
+        return self.building_overflow.items.len != 0;
+    }
+
+    inline fn buildingSlice(self: *const InstantiatingNodeMap) []const BuildingEntry {
+        if (self.usingOverflow()) return self.building_overflow.items;
+        return self.building_inline[0..self.building_len];
+    }
+
+    inline fn buildingSliceMut(self: *InstantiatingNodeMap) []BuildingEntry {
+        if (self.usingOverflow()) return self.building_overflow.items;
+        return self.building_inline[0..self.building_len];
+    }
+
     fn get(self: *const InstantiatingNodeMap, key: checked.CheckedTypeId) ?InstantiatingNode {
-        if (self.building.get(key)) |reserved| return .{ .building = reserved };
+        if (self.building_len != 0) {
+            const slice = self.buildingSlice();
+            var i = slice.len;
+            while (i > 0) {
+                i -= 1;
+                if (slice[i].key == key) return .{ .building = slice[i].value };
+            }
+        }
         return .{ .node = self.completed.get(key) orelse return null };
     }
 
@@ -22772,41 +22807,106 @@ const InstantiatingNodeMap = struct {
         return self.get(key) != null;
     }
 
+    fn putBuilding(self: *InstantiatingNodeMap, key: checked.CheckedTypeId, reserved: ?NodeId) Allocator.Error!void {
+        const slice = self.buildingSliceMut();
+        var i = slice.len;
+        while (i > 0) {
+            i -= 1;
+            if (slice[i].key == key) {
+                slice[i].value = reserved;
+                return;
+            }
+        }
+        if (self.usingOverflow()) {
+            try self.building_overflow.append(self.completed.allocator, .{ .key = key, .value = reserved });
+            self.building_len += 1;
+            return;
+        }
+        if (self.building_len < inline_building_cap) {
+            self.building_inline[self.building_len] = .{ .key = key, .value = reserved };
+            self.building_len += 1;
+            return;
+        }
+        try self.building_overflow.ensureTotalCapacity(self.completed.allocator, inline_building_cap + 1);
+        self.building_overflow.appendSliceAssumeCapacity(self.building_inline[0..inline_building_cap]);
+        self.building_overflow.appendAssumeCapacity(.{ .key = key, .value = reserved });
+        self.building_len += 1;
+    }
+
+    fn removeBuilding(self: *InstantiatingNodeMap, key: checked.CheckedTypeId) bool {
+        if (self.building_len == 0) return false;
+        if (self.usingOverflow()) {
+            const items = self.building_overflow.items;
+            var i = items.len;
+            while (i > 0) {
+                i -= 1;
+                if (items[i].key == key) {
+                    _ = self.building_overflow.swapRemove(i);
+                    self.building_len -= 1;
+                    return true;
+                }
+            }
+            return false;
+        }
+        var i: usize = self.building_len;
+        while (i > 0) {
+            i -= 1;
+            if (self.building_inline[i].key == key) {
+                self.building_len -= 1;
+                if (i != self.building_len) {
+                    self.building_inline[i] = self.building_inline[self.building_len];
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
     fn put(self: *InstantiatingNodeMap, key: checked.CheckedTypeId, value: InstantiatingNode) Allocator.Error!void {
         switch (value) {
             .building => |reserved| {
                 std.debug.assert(!self.completed.contains(key));
-                try self.building.put(key, reserved);
+                try self.putBuilding(key, reserved);
             },
             .node => |node| {
                 try self.completed.putPermanent(key, node);
-                _ = self.building.remove(key);
+                _ = self.removeBuilding(key);
             },
         }
     }
 
+    /// Record a completed node that was never registered as `.building`.
+    fn putCompletedOnly(self: *InstantiatingNodeMap, key: checked.CheckedTypeId, node: NodeId) Allocator.Error!void {
+        if (std.debug.runtime_safety) {
+            for (self.buildingSlice()) |entry| std.debug.assert(entry.key != key);
+        }
+        try self.completed.putPermanent(key, node);
+    }
+
     fn remove(self: *InstantiatingNodeMap, key: checked.CheckedTypeId) bool {
         std.debug.assert(!self.completed.contains(key));
-        return self.building.remove(key);
+        return self.removeBuilding(key);
     }
 
     const ValueIterator = struct {
         completed: Completed.Iterator,
-        building: collections.DenseMap(checked.CheckedTypeId, ?NodeId).ValueIterator,
+        building: []const BuildingEntry,
+        building_index: usize = 0,
         value: InstantiatingNode = undefined,
 
         fn next(self: *ValueIterator) ?*const InstantiatingNode {
             if (self.completed.next()) |entry| {
                 self.value = .{ .node = entry.value_ptr.* };
-            } else if (self.building.next()) |entry| {
-                self.value = .{ .building = entry.* };
+            } else if (self.building_index < self.building.len) {
+                self.value = .{ .building = self.building[self.building_index].value };
+                self.building_index += 1;
             } else return null;
             return &self.value;
         }
     };
 
     fn valueIterator(self: *InstantiatingNodeMap) ValueIterator {
-        return .{ .completed = self.completed.iterator(), .building = self.building.valueIterator() };
+        return .{ .completed = self.completed.iterator(), .building = self.buildingSlice() };
     }
 };
 
@@ -22831,31 +22931,63 @@ const ClosedTypeInstantiation = union(enum) {
 };
 
 const TypeInstantiationContext = struct {
+    const PooledMaps = struct {
+        field_kind_map: collections.DenseMapUnmanaged(checked.CheckedTypeId, InstantiatedFieldKind) = .empty,
+        direct_call_requests: std.AutoHashMapUnmanaged(ExprSite, DirectCallRequest) = .empty,
+        expr_type_reads: std.AutoHashMapUnmanaged(ExprSite, NodeId) = .empty,
+        pure_nodes: collections.DenseMapUnmanaged(NodeId, void) = .empty,
+        decl_scopes: std.ArrayList(*InstantiatingNodeMap) = .empty,
+        field_kind_decl_scopes: std.ArrayList(*collections.DenseMap(checked.CheckedTypeId, InstantiatedFieldKind)) = .empty,
+        measured: std.ArrayList(solve.ClosedTypeBuild) = .empty,
+
+        fn clearRetainingCapacity(self: *PooledMaps) void {
+            self.field_kind_map.clearRetainingCapacity();
+            self.direct_call_requests.clearRetainingCapacity();
+            self.expr_type_reads.clearRetainingCapacity();
+            self.pure_nodes.clearRetainingCapacity();
+            self.decl_scopes.clearRetainingCapacity();
+            self.field_kind_decl_scopes.clearRetainingCapacity();
+            self.measured.clearRetainingCapacity();
+        }
+
+        fn deinit(self: *PooledMaps, allocator: Allocator) void {
+            self.pure_nodes.deinit(allocator);
+            self.measured.deinit(allocator);
+            self.decl_scopes.deinit(allocator);
+            self.field_kind_decl_scopes.deinit(allocator);
+            self.field_kind_map.deinit(allocator);
+            self.direct_call_requests.deinit(allocator);
+            self.expr_type_reads.deinit(allocator);
+        }
+    };
+
     allocator: Allocator,
     id: InstantiationScopeId,
     module_bytes: [32]u8,
     node_map: InstantiatingNodeMap,
-    field_kind_map: collections.DenseMap(checked.CheckedTypeId, InstantiatedFieldKind),
+    field_kind_map: collections.DenseMapUnmanaged(checked.CheckedTypeId, InstantiatedFieldKind) = .empty,
     /// A direct call's request belongs to the same instantiation as its checked
     /// argument cells. Default materializations must not reuse a caller's or
     /// another materialization's request, even for the same checked expression.
-    direct_call_requests: collections.DenseMap(ExprSite, DirectCallRequest),
+    direct_call_requests: std.AutoHashMapUnmanaged(ExprSite, DirectCallRequest) = .empty,
     /// Result-type reads belong to this checked-type instantiation. Imported
     /// defaults and other instantiations use independent expression-read maps.
-    expr_type_reads: collections.DenseMap(ExprSite, NodeId),
+    expr_type_reads: std.AutoHashMapUnmanaged(ExprSite, NodeId) = .empty,
     /// Innermost-last stack of nominal-instance instantiation scopes; see
     /// instNominalBackingNode.
     decl_scopes: std.ArrayList(*InstantiatingNodeMap) = .empty,
     field_kind_decl_scopes: std.ArrayList(*collections.DenseMap(checked.CheckedTypeId, InstantiatedFieldKind)) = .empty,
     /// Nodes this scope instantiated as pure instances under its evidence
     /// (see `BodyContext.recordPureInstance`).
-    pure_nodes: collections.DenseMap(NodeId, void),
+    pure_nodes: collections.DenseMapUnmanaged(NodeId, void) = .empty,
     closed_types: ClosedTypeInstantiation = .structure,
     /// Closed checked types a `.measuring` context built, each with its node,
     /// in the order their builds finished.
     measured: std.ArrayList(solve.ClosedTypeBuild) = .empty,
     /// The builder whose pool `node_map` returns to, when it is one.
     node_map_pool_owner: ?*Builder = null,
+    /// The builder whose `inst_maps_pool` the non-forking maps return to.
+    maps_pool_owner: ?*Builder = null,
 
     fn init(
         allocator: Allocator,
@@ -22867,24 +22999,38 @@ const TypeInstantiationContext = struct {
             .id = id,
             .module_bytes = module_bytes,
             .node_map = InstantiatingNodeMap.init(allocator),
-            .field_kind_map = collections.DenseMap(checked.CheckedTypeId, InstantiatedFieldKind).init(allocator),
-            .direct_call_requests = collections.DenseMap(ExprSite, DirectCallRequest).init(allocator),
-            .expr_type_reads = collections.DenseMap(ExprSite, NodeId).init(allocator),
-            .pure_nodes = collections.DenseMap(NodeId, void).init(allocator),
         };
     }
 
-    /// A context whose node map comes from, and returns to, `builder`'s pool.
+    /// A context whose node map and auxiliary maps come from, and return to,
+    /// `builder`'s pools.
     fn initPooled(builder: *Builder, id: InstantiationScopeId, module_bytes: [32]u8) Allocator.Error!TypeInstantiationContext {
-        var context = init(builder.allocator, id, module_bytes);
-        if (builder.node_map_pool.pop()) |node_map| {
-            context.node_map.deinit();
-            context.node_map = node_map;
-        } else {
+        if (builder.node_map_pool.items.len == 0) {
             try builder.node_map_pool.ensureTotalCapacity(builder.allocator, builder.node_map_pool_outstanding + 1);
         }
+        if (builder.inst_maps_pool.items.len == 0) {
+            try builder.inst_maps_pool.ensureTotalCapacity(builder.allocator, builder.inst_maps_pool_outstanding + 1);
+        }
+        const node_map = builder.node_map_pool.pop() orelse InstantiatingNodeMap.init(builder.allocator);
         builder.node_map_pool_outstanding += 1;
-        context.node_map_pool_owner = builder;
+        builder.inst_maps_pool_outstanding += 1;
+        var context: TypeInstantiationContext = .{
+            .allocator = builder.allocator,
+            .id = id,
+            .module_bytes = module_bytes,
+            .node_map = node_map,
+            .node_map_pool_owner = builder,
+            .maps_pool_owner = builder,
+        };
+        if (builder.inst_maps_pool.pop()) |maps| {
+            context.field_kind_map = maps.field_kind_map;
+            context.direct_call_requests = maps.direct_call_requests;
+            context.expr_type_reads = maps.expr_type_reads;
+            context.pure_nodes = maps.pure_nodes;
+            context.decl_scopes = maps.decl_scopes;
+            context.field_kind_decl_scopes = maps.field_kind_decl_scopes;
+            context.measured = maps.measured;
+        }
         return context;
     }
 
@@ -22907,14 +23053,24 @@ const TypeInstantiationContext = struct {
     }
 
     fn deinit(self: *TypeInstantiationContext) void {
-        self.pure_nodes.deinit();
-        self.measured.deinit(self.allocator);
-        self.decl_scopes.deinit(self.allocator);
-        self.field_kind_decl_scopes.deinit(self.allocator);
         self.releaseNodeMap();
-        self.field_kind_map.deinit();
-        self.direct_call_requests.deinit();
-        self.expr_type_reads.deinit();
+        var maps: PooledMaps = .{
+            .field_kind_map = self.field_kind_map,
+            .direct_call_requests = self.direct_call_requests,
+            .expr_type_reads = self.expr_type_reads,
+            .pure_nodes = self.pure_nodes,
+            .decl_scopes = self.decl_scopes,
+            .field_kind_decl_scopes = self.field_kind_decl_scopes,
+            .measured = self.measured,
+        };
+        if (self.maps_pool_owner) |builder| {
+            self.maps_pool_owner = null;
+            builder.inst_maps_pool_outstanding -= 1;
+            maps.clearRetainingCapacity();
+            builder.inst_maps_pool.appendAssumeCapacity(maps);
+            return;
+        }
+        maps.deinit(self.allocator);
     }
 };
 
@@ -27156,7 +27312,7 @@ const BodyContext = struct {
         } else try self.nestedRelationBase();
         child.instantiation.replaceNodeMap(relation_base.ctx.instantiation.node_map.forkCompleted());
         var kinds = relation_base.ctx.instantiation.field_kind_map.iterator();
-        while (kinds.next()) |entry| try child.instantiation.field_kind_map.put(entry.key_ptr.*, entry.value_ptr.*);
+        while (kinds.next()) |entry| try child.instantiation.field_kind_map.put(child.allocator, entry.key_ptr.*, entry.value_ptr.*);
         child.evidence = switch (evidence.origin) {
             .specialization => evidence,
             .stored_function => try child.instantiateStoredEvidence(evidence),
@@ -29009,15 +29165,30 @@ const BodyContext = struct {
     };
 
     /// The node `task`'s checked type already has in its scope; null, with
-    /// the task marked probed, when it must be instantiated.
+    /// the task marked probed and `task.scoped_ty`/`task.scoped_map` populated,
+    /// when it must be instantiated.
     fn probeInstNode(self: *BodyContext, task: *InstNodeTask) Allocator.Error!?NodeId {
         self.builder.countBodyDiagnostic("checked_node_requests");
-        task.scoped_ty = try self.nodeMapType(self.scopedCheckedType(task.checked_ty));
-        if (try self.scopedNode(task.scoped_ty)) |existing| {
+        const scoped_ty = try self.nodeMapType(self.scopedCheckedType(task.checked_ty));
+        task.scoped_ty = scoped_ty;
+        const map = try self.scopedNodeMap(scoped_ty);
+        task.scoped_map = map;
+        if (map.get(scoped_ty)) |existing| {
+            var entry = existing;
+            const node = switch (entry) {
+                .node => |n| n,
+                .building => blk: {
+                    const n = try entry.get(self.graph);
+                    try map.put(scoped_ty, entry);
+                    break :blk n;
+                },
+            };
             self.builder.countBodyDiagnostic("checked_node_cache_hits");
-            return existing;
+            return node;
         }
-        if (try self.closedTypeLeaf(task.scoped_ty, .shared)) |leaf| return leaf;
+        if (self.instantiation.closed_types != .structure) {
+            if (try self.closedTypeLeaf(scoped_ty, .shared)) |leaf| return leaf;
+        }
         task.probed = true;
         return null;
     }
@@ -29075,16 +29246,15 @@ const BodyContext = struct {
                 // An owned closed occurrence neither reads nor registers
                 // the scope's cell for its type.
                 task.scoped_ty = try self.nodeMapType(self.scopedCheckedType(task.checked_ty));
-                if (try self.closedTypeLeaf(task.scoped_ty, .owned)) |leaf| return .{ .ret = .{ .node = leaf } };
+                if (self.instantiation.closed_types != .structure) {
+                    if (try self.closedTypeLeaf(task.scoped_ty, .owned)) |leaf| return .{ .ret = .{ .node = leaf } };
+                }
             } else {
                 task.occurrence = .shared;
                 if (!task.probed) {
                     if (try self.probeInstNode(task)) |existing| return .{ .ret = .{ .node = existing } };
                 }
                 self.builder.countBodyDiagnostic("checked_node_cache_misses");
-                task.scoped_map = try self.scopedNodeMap(task.scoped_ty);
-                try task.scoped_map.put(task.scoped_ty, .{ .building = null });
-                task.reserved = true;
             }
             frame.cursor = 1;
         }
@@ -29137,7 +29307,8 @@ const BodyContext = struct {
                 .list_elem => break :built try self.graph.newNode(.{ .list = result.get(.node) }),
                 .box_elem => break :built try self.graph.newNode(.{ .box = result.get(.node) }),
             };
-            switch (checkedPayload(self.view, task.checked_ty)) {
+            const payload = checkedPayload(self.view, task.checked_ty);
+            switch (payload) {
                 .pending => Common.invariant("pending checked type reached Monotype instantiation"),
                 .field_kind, .err => Common.invariant("erroneous checked type reached Monotype instantiation"),
                 .flex, .rigid => |variable| {
@@ -29157,6 +29328,21 @@ const BodyContext = struct {
                 },
                 .empty_record => break :built try self.graph.newNode(.empty_record),
                 .empty_tag_union => break :built try self.graph.newNode(.empty_tag_union),
+                .nominal => |nominal| {
+                    if (nominal.representation == .builtin and checked.builtinRuntimeEncoding(nominal.representation.builtin) == .primitive) {
+                        break :built try self.graph.newNode(.{ .primitive = checked.builtinRuntimeEncoding(nominal.representation.builtin).primitive });
+                    }
+                },
+                .alias, .record, .tuple, .function, .tag_union => {},
+            }
+            // Only compound types that descend into children can re-enter
+            // `task.scoped_ty`; reserve `.building` lazily before pushing.
+            if (task.occurrence == .shared) {
+                try task.scoped_map.put(task.scoped_ty, .{ .building = null });
+                task.reserved = true;
+            }
+            switch (payload) {
+                .pending, .field_kind, .err, .flex, .rigid, .empty_record, .empty_tag_union => unreachable, // leaf payloads broke out above
                 // Aliases are checked views, not value identities. Instantiate
                 // their parameter cells in this scope, then use the explicit
                 // backing cell, just as alias-transparent unification does.
@@ -29183,7 +29369,7 @@ const BodyContext = struct {
                 },
                 .nominal => |nominal| {
                     if (nominal.representation == .builtin) switch (checked.builtinRuntimeEncoding(nominal.representation.builtin)) {
-                        .primitive => |primitive| break :built try self.graph.newNode(.{ .primitive = primitive }),
+                        .primitive => unreachable, // primitive nominal broke out above
                         .list, .box => {
                             if (nominal.args.len != 1) Common.invariant("checked builtin container must have exactly one type argument");
                             task.next = if (checked.builtinRuntimeEncoding(nominal.representation.builtin) == .list) .list_elem else .box_elem;
@@ -29197,11 +29383,17 @@ const BodyContext = struct {
             }
         };
         if (task.occurrence == .owned) return .{ .ret = .{ .node = built } };
-        const map = try self.scopedNodeMap(task.scoped_ty);
-        var entry = map.get(task.scoped_ty).?;
-        const node = try entry.finish(self.graph, built);
-        try map.put(task.scoped_ty, entry);
-        task.reserved = false;
+        const map = task.scoped_map;
+        const node = if (task.reserved) blk: {
+            var entry = map.get(task.scoped_ty).?;
+            const resolved = try entry.finish(self.graph, built);
+            try map.put(task.scoped_ty, entry);
+            task.reserved = false;
+            break :blk resolved;
+        } else blk: {
+            try map.putCompletedOnly(task.scoped_ty, built);
+            break :blk built;
+        };
         if (self.instantiation.decl_scopes.items.len == 0 and try self.instantiatedNodeIsPure(task.scoped_ty)) {
             try self.recordPureInstance(task.scoped_ty, node);
         }
@@ -29227,33 +29419,32 @@ const BodyContext = struct {
     // class that already holds one adds nothing to that class.
 
     fn instantiatedNodeIsPure(self: *BodyContext, checked_ty: checked.CheckedTypeId) Allocator.Error!bool {
-        return switch (checkedPayload(self.view, checked_ty)) {
-            .function => |function| {
+        return switch (self.view.types.payloadTag(checked_ty)) {
+            .empty_record, .empty_tag_union => true,
+            .flex, .rigid, .alias, .record, .tag_union, .pending, .field_kind, .err => false,
+            .function => {
+                const function = checkedPayload(self.view, checked_ty).function;
                 for (function.args) |arg| {
                     if (!try self.instantiatedChildIsPure(arg)) return false;
                 }
                 return try self.instantiatedChildIsPure(function.ret);
             },
-            .tuple => |items| {
-                for (items) |item| {
+            .tuple => {
+                for (checkedPayload(self.view, checked_ty).tuple) |item| {
                     if (!try self.instantiatedChildIsPure(item)) return false;
                 }
                 return true;
             },
-            .empty_record, .empty_tag_union => true,
-            .nominal => |nominal| switch (nominal.representation) {
+            .nominal => switch (checkedPayload(self.view, checked_ty).nominal.representation) {
                 .builtin => |builtin| checked.builtinRuntimeEncoding(builtin) == .primitive,
                 .local_declaration, .imported_declaration, .local_box_payload_capability, .imported_box_payload_capability, .opaque_without_backing => false,
             },
-            // A variable is pure exactly when it is its evidence binding,
-            // which `instantiatedChildIsPure` reads directly.
-            .flex, .rigid, .alias, .record, .tag_union, .pending, .field_kind, .err => false,
         };
     }
 
     fn instantiatedChildIsPure(self: *BodyContext, checked_ty: checked.CheckedTypeId) Allocator.Error!bool {
         const node = (try self.scopedNode(checked_ty)) orelse return false;
-        return switch (checkedPayload(self.view, checked_ty)) {
+        return switch (self.view.types.payloadTag(checked_ty)) {
             .flex, .rigid => {
                 const bound = (try self.evidenceBinding(checked_ty)) orelse return false;
                 return self.graph.sameClass(bound, node);
@@ -29278,7 +29469,7 @@ const BodyContext = struct {
     }
 
     fn recordPureInstance(self: *BodyContext, checked_ty: checked.CheckedTypeId, node: NodeId) Allocator.Error!void {
-        try self.instantiation.pure_nodes.put(node, {});
+        try self.instantiation.pure_nodes.put(self.allocator, node, {});
         try self.graph.recordPureInstance(self.pureInstanceKey(checked_ty), node);
     }
 
@@ -29295,7 +29486,7 @@ const BodyContext = struct {
     /// this context's evidence, as this context's instance of that type.
     fn adoptPureInstance(self: *BodyContext, checked_ty: checked.CheckedTypeId, node: NodeId) Allocator.Error!void {
         try self.putScopedNode(self.scopedCheckedType(checked_ty), node);
-        try self.instantiation.pure_nodes.put(node, {});
+        try self.instantiation.pure_nodes.put(self.allocator, node, {});
     }
 
     const InstSliceTask = struct {
@@ -29733,7 +29924,6 @@ const BodyContext = struct {
     /// holds for it and instantiates once per scope (design.md "Synthesized
     /// Types").
     fn nodeMapType(self: *BodyContext, checked_ty: checked.CheckedTypeId) Allocator.Error!checked.CheckedTypeId {
-        if (!try self.checkedTypeIsClosed(checked_ty)) return checked_ty;
         return try self.view.types.canonicalId(checked_ty);
     }
 
@@ -29780,7 +29970,7 @@ const BodyContext = struct {
     ) Allocator.Error!void {
         const scopes = self.instantiation.field_kind_decl_scopes.items;
         if (scopes.len == 0 or try self.checkedTypeIsClosed(checked_ty)) {
-            try self.instantiation.field_kind_map.put(checked_ty, field_kind);
+            try self.instantiation.field_kind_map.put(self.allocator, checked_ty, field_kind);
             return;
         }
         try scopes[scopes.len - 1].put(checked_ty, field_kind);
@@ -33207,7 +33397,7 @@ const BodyContext = struct {
 
     fn recordExprTypeRead(self: *BodyContext, expr_id: ExprSite, node: NodeId) Allocator.Error!void {
         if (try self.graph.containsGeneratedPrivate(node)) return;
-        try self.instantiation.expr_type_reads.put(expr_id, node);
+        try self.instantiation.expr_type_reads.put(self.allocator, expr_id, node);
     }
 
     fn isDispatchExpr(expr: CheckedExpr) bool {
@@ -33728,7 +33918,7 @@ const BodyContext = struct {
             1 => return .{ .ret = input.? },
             else => {
                 const fn_node = input.?.nodeValue();
-                try self.instantiation.direct_call_requests.put(task.expr, .{ .fn_node = fn_node });
+                try self.instantiation.direct_call_requests.put(self.allocator, task.expr, .{ .fn_node = fn_node });
                 return .{ .ret = .{ .node = fn_node } };
             },
         }
