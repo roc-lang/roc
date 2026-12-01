@@ -19572,7 +19572,12 @@ is filed per strategy only because of its stored images, Stored Images).
   argument root's, which the root's wrapper restores for every reader. A
   sealed root is always requested, although its type is not concrete. A
   polymorphic constant's instance at such a type is a sealed root too, and
-  reads restore it: a constant is never `.unbound`. A
+  reads restore it: a constant is never `.unbound`. Monotype relates such
+  a read to the root's type with each variable no use fixes at the one type
+  it gives an unresolved checked variable (`constantInstanceRootMono`),
+  which is the type the root's own request lowers to and the one a reading
+  body's relation freeze gives the same variable; measuring it as a closed
+  type would find none. A
   template's `literal_argument_demand` lists the
   roots its edges read, so compile-time evaluation orders them before any
   evaluation of the template.

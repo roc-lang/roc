@@ -49088,7 +49088,7 @@ const BodyContext = struct {
             for (self.builder.literalArgumentRootIndex().instanceRootsOf(.{ .module = view.key.bytes, .node = @backingInt(constant), .kind = .constant_instance })) |candidate| {
                 const root_view = &self.builder.moduleViews()[candidate.view];
                 const argument = root_view.compile_time_roots.root(candidate.root).literal_argument orelse Common.invariant("a constant instance index entry named a root that is no instance");
-                const root_ty = try self.closedCheckedMonoOf(root_view, argument.ty);
+                const root_ty = try self.constantInstanceRootMono(root_view, argument);
                 if (root_ty != ty and !try self.typeStore().typeEql(self.nameStore(), root_ty, ty)) continue;
                 if (try self.readConstantInstanceRoot(root_view, candidate.root, request_node)) |restored| return restored;
                 Common.invariant("a polymorphic constant's instance root is not evaluated before a program that reads it");
@@ -49098,6 +49098,17 @@ const BodyContext = struct {
             .open_inspect_override => null,
             .named => Common.invariantFmt("a read of polymorphic constant root {d} names no instance (edge {s})", .{ @backingInt(constant), if (edge) |use_edge| @tagName(use_edge) else "none" }),
         };
+    }
+
+    /// The Monotype of the type of a polymorphic constant's instance root
+    /// `argument` of `view`. A sealed root's type still names the variables
+    /// no use fixes (design.md "Literal Arguments"); each takes the one type
+    /// Monotype gives an unresolved checked variable, as it does in the
+    /// root's own request and in every reading body's relation freeze. Any
+    /// other root's type is closed.
+    fn constantInstanceRootMono(self: *BodyContext, view: ModuleView, argument: checked.LiteralArgumentRoot) Allocator.Error!Type.TypeId {
+        if (argument.sealed) return try self.lowerTypeFromView(view, argument.ty);
+        return try self.closedCheckedMonoOf(view, argument.ty);
     }
 
     /// The value of instance root `root_id` of `root_view` at `request_node`:
@@ -49111,7 +49122,7 @@ const BodyContext = struct {
             // closed type, which the read relates to its request as a read
             // of a monomorphic constant's stored value does.
             .const_node => |node| blk: {
-                const stored_node = try self.relateCheckedNodeToProducedValue(request_node, try self.graph.importMonoIndependent(try self.closedCheckedMonoOf(root_view, argument.ty)));
+                const stored_node = try self.relateCheckedNodeToProducedValue(request_node, try self.graph.importMonoIndependent(try self.constantInstanceRootMono(root_view, argument)));
                 try relateRequestComponent(self.graph, request_node, stored_node);
                 break :blk if (root_view.const_store.imageOf(node)) |image|
                     try self.restoredRootImage(root_view, node, image, argument.ty, stored_node)
@@ -49163,7 +49174,7 @@ const BodyContext = struct {
             .discarded, .expect, .runtime => false,
         };
         if (!readable) return null;
-        try relateRequestComponent(self.graph, request_node, try self.graph.importMonoIndependent(try self.closedCheckedMonoOf(self.view, argument.ty)));
+        try relateRequestComponent(self.graph, request_node, try self.graph.importMonoIndependent(try self.constantInstanceRootMono(self.view, argument)));
         return try self.readConstantInstanceRoot(self.view, root_id, request_node);
     }
 
