@@ -25992,10 +25992,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             var marks: MarkRun = .{};
 
             // Incoming C-ABI pieces that arrive on the caller's stack. On
-            // x86_64 they are copied in the body ([rbp + fixed offset]); on
-            // aarch64 the offset from the frame pointer depends on the final
-            // frame size, so the copies are emitted right after the prologue,
-            // once that size is known.
+            // x86_64 and arm32 they are copied in the body, from a fixed offset
+            // from the frame pointer; on aarch64 that offset depends on the
+            // final frame size, so the copies are emitted right after the
+            // prologue, once that size is known.
             var incoming_stack_copies = std.ArrayList(EntryStackCopy).empty;
             defer incoming_stack_copies.deinit(self.allocator);
 
@@ -26384,7 +26384,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             // Capture the sret pointer before anything else can clobber it.
             if (lowered.ret == .indirect) {
                 switch (isa) {
-                    .arm32 => @compileError("arm32: generateEntrypointBodyCAbi is not written yet"),
+                    // AAPCS32 passes the result pointer in r0 (A.4).
+                    .arm32 => try self.codegen.emit.movRegReg(sret_reg, int_param_regs[0]),
                     .aarch64 => {
                         try self.codegen.emit.movRegReg(.w64, sret_reg, .XR);
                     },
@@ -26445,23 +26446,36 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                             .num_regs = self.calcArgRegCount(loc, arg_layout),
                         });
                     },
-                    .split => unreachable, // only layout.abi.Target.arm32 splits a value, and this path does not compile for arm32 yet
+                    .split => |split| switch (isa) {
+                        .arm32 => {
+                            // The registers fill the start of the slot, and
+                            // the stack bytes follow them.
+                            const size = split.value_offset + split.stack.size;
+                            const slot = self.codegen.allocStackSlot(@max(self.entrypointParamSlotSize(arg_layout), std.mem.alignForward(u32, size, target_ptr_size)));
+                            for (split.registers) |assigned| {
+                                try reg_captures.append(self.allocator, .{
+                                    .dest_off = slot + @as(i32, @intCast(assigned.piece.offset)),
+                                    .width = target_ptr_size,
+                                    .reg_index = assigned.register_index,
+                                    .is_float = false,
+                                });
+                            }
+                            try self.appendEntryStackValue(incoming_stack_copies, slot + split.value_offset, split.stack.offset, split.stack.size);
+                            const loc = self.stackLocationForLayout(arg_layout, slot);
+                            try self.scratch_arg_infos.append(.{
+                                .loc = loc,
+                                .layout_idx = arg_layout,
+                                .num_regs = self.calcArgRegCount(loc, arg_layout),
+                            });
+                        },
+                        .aarch64, .x86_64 => unreachable, // only layout.abi.Target.arm32 splits a value
+                    },
                     .stack_value => |stack_value| {
                         const runtime_layout = self.runtimeRepresentationLayoutIdx(arg_layout);
                         const raw_size = self.layout_store.layoutSizeAlign(self.layout_store.getLayout(runtime_layout)).size;
                         const slot_size = @max(self.entrypointParamSlotSize(arg_layout), std.mem.alignForward(u32, raw_size, target_ptr_size));
                         const slot = self.codegen.allocStackSlot(slot_size);
-                        var copied: u32 = 0;
-                        while (copied < raw_size) {
-                            const remaining = raw_size - copied;
-                            const piece_size: u8 = if (remaining >= target_ptr_size) target_ptr_size else if (remaining >= 4) 4 else if (remaining >= 2) 2 else 1;
-                            try incoming_stack_copies.append(self.allocator, .{
-                                .dest_off = slot + @as(i32, @intCast(copied)),
-                                .incoming_byte_offset = stack_value.offset + copied,
-                                .kind = .{ .value = piece_size },
-                            });
-                            copied += piece_size;
-                        }
+                        try self.appendEntryStackValue(incoming_stack_copies, slot, stack_value.offset, raw_size);
                         const loc = self.stackLocationForLayout(arg_layout, slot);
                         try self.scratch_arg_infos.append(.{
                             .loc = loc,
@@ -26522,12 +26536,25 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 }
             }
 
-            // Pass 2: x86_64 reads the caller's stack slots at a fixed frame
-            // offset, so its copies happen here in the body. (On aarch64 the
+            // Pass 2: x86_64 and arm32 read the caller's stack slots at a fixed
+            // frame offset, so their copies happen here in the body. (On aarch64 the
             // offset depends on the final frame size; those copies are emitted
             // by emitEntryIncomingStackCopies right after the prologue.)
             switch (isa) {
-                .arm32 => @compileError("arm32: generateEntrypointBodyCAbi is not written yet"),
+                .arm32 => {
+                    for (incoming_stack_copies.items) |copy| {
+                        const src_off = incoming_stack_arg_base_offset + @as(i32, @intCast(copy.incoming_byte_offset));
+                        switch (copy.kind) {
+                            .value => |width| {
+                                const size = ValueSize.fromByteCount(width);
+                                try self.emitSizedLoadMem(scratch_reg, frame_ptr, src_off, size);
+                                try self.emitSizedStoreMem(frame_ptr, copy.dest_off, scratch_reg, size);
+                            },
+                            .deref => base.invariant("LIR/codegen invariant violated: AAPCS32 passes every argument by value", .{}),
+                        }
+                    }
+                    incoming_stack_copies.clearRetainingCapacity();
+                },
                 .x86_64 => {
                     for (incoming_stack_copies.items) |copy| {
                         const src_off = incoming_stack_arg_base_offset + @as(i32, @intCast(copy.incoming_byte_offset));
@@ -26576,8 +26603,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         try self.storeResultToSavedPtr(result_loc, ret_layout, sret_reg);
                     }
                     // Both SysV and Win64 require the sret pointer back in RAX.
+                    // AAPCS32 does not need it in r0.
                     switch (isa) {
-                        .arm32 => @compileError("arm32: generateEntrypointBodyCAbi is not written yet"),
+                        .arm32 => {},
                         .x86_64 => {
                             try self.codegen.emit.movRegReg(.w64, .RAX, sret_reg);
                         },
@@ -26595,7 +26623,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                             .integer => {
                                 const reg: GeneralReg = if (gp_i == 0) ret_reg_0 else ret_reg_1;
                                 gp_i += 1;
-                                if (piece.size <= 4) {
+                                if (widths.word_bits == 32) {
+                                    try self.loadEntryResultWord(reg, src_off, piece);
+                                } else if (piece.size <= 4) {
                                     try self.emitLoad(.w32, reg, frame_ptr, src_off);
                                 } else {
                                     try self.emitLoad(widths.word_width, reg, frame_ptr, src_off);
@@ -26608,6 +26638,40 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         }
                     }
                 },
+            }
+        }
+
+        /// Add copies for `size` bytes of an argument on the caller's stack.
+        fn appendEntryStackValue(
+            self: *Self,
+            copies: *std.ArrayList(EntryStackCopy),
+            dest_off: i32,
+            incoming_byte_offset: u32,
+            size: u32,
+        ) Allocator.Error!void {
+            var copied: u32 = 0;
+            while (copied < size) {
+                const remaining = size - copied;
+                const piece_size: u8 = if (remaining >= target_ptr_size) target_ptr_size else if (remaining >= 4) 4 else if (remaining >= 2) 2 else 1;
+                try copies.append(self.allocator, .{
+                    .dest_off = dest_off + @as(i32, @intCast(copied)),
+                    .incoming_byte_offset = incoming_byte_offset + copied,
+                    .kind = .{ .value = piece_size },
+                });
+                copied += piece_size;
+            }
+        }
+
+        /// At a 4-byte word, load one register of an entry point's result. A
+        /// narrow integer is extended as `layout.abi` says, because AAPCS32
+        /// has the function that returns it do that.
+        fn loadEntryResultWord(self: *Self, reg: GeneralReg, offset: i32, piece: layout.abi.RegPiece) Allocator.Error!void {
+            comptime std.debug.assert(widths.word_bits == 32);
+            try self.emitSizedLoadMem(reg, frame_ptr, offset, ValueSize.fromByteCount(piece.size));
+            switch (piece.extend) {
+                // The load already zero-extends a byte or halfword.
+                .none, .zero => {},
+                .sign => try self.normalizeIntegerWidthInReg(reg, piece.size, true),
             }
         }
 
@@ -28449,6 +28513,9 @@ test "the arm32 code generator can be built, with 4-byte-word layouts" {
     _ = &CG.freeI128Arg;
     _ = &CG.emitWide128Words;
     _ = &CG.generateWide128AddSub;
+    _ = &CG.generateEntrypointBodyCAbi;
+    _ = &CG.appendEntryStackValue;
+    _ = &CG.loadEntryResultWord;
     _ = &CG.prepareHasherState;
     _ = &CG.freeHasherArgs;
     _ = &CG.callHasherWriteU64;
@@ -32773,6 +32840,273 @@ test "64-bit hashing frees its operands' registers" {
             try std.testing.expectEqual(caller_saved, cg.codegen.free_general);
             try std.testing.expectEqual(callee_saved, cg.codegen.callee_saved_available);
         }
+    }
+}
+
+/// Generate the body of an entry point that calls a procedure at offset 0.
+/// The result pointer is saved in r10. Returns the code, which `cg` owns.
+fn generateArm32TestEntry(cg: *Arm32CodeGen, store: *LirStore, args: []const layout.Idx, ret: layout.Idx) Arm32TestError![]const u8 {
+    cg.generation_mode = .object_file;
+    cg.codegen.callee_saved_available &= ~(@as(u32, 1) << @backingInt(arm32.GeneralReg.r10));
+    const proc = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = lir.LIR.ProcIdentity.forTest(3),
+        .args = LocalSpan.empty(),
+        .ret_layout = ret,
+    }, .none);
+    try cg.proc_registry.put(@backingInt(proc), .{
+        .id = proc,
+        .code_start = .some(0),
+        .code_end = 4,
+        .name = store.getProcSpec(proc).name,
+        .args = store.getProcSpec(proc).args,
+    });
+    const caller_saved = cg.codegen.free_general;
+    const callee_saved = cg.codegen.callee_saved_available;
+    var copies = std.ArrayList(Arm32CodeGen.EntryStackCopy).empty;
+    defer copies.deinit(cg.allocator);
+    try cg.generateEntrypointBodyCAbi(proc, args, ret, .r10, &copies);
+    try std.testing.expectEqual(0, copies.items.len);
+    try std.testing.expectEqual(caller_saved, cg.codegen.free_general);
+    try std.testing.expectEqual(callee_saved, cg.codegen.callee_saved_available);
+    return cg.codegen.getCode();
+}
+
+test "arm32 entry points save arguments from registers, the stack or both" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layout_store = try layout.Store.init(allocator, .u32);
+    defer layout_store.deinit();
+    const list = try layout_store.insertList(.u8);
+    const bytes13 = try arm32TestBytes(&layout_store, 13);
+    const bytes15 = try arm32TestBytes(&layout_store, 15);
+
+    // Where part of an argument comes from, and its place in the argument.
+    const Part = struct {
+        arg: usize,
+        at: i32 = 0,
+        from: union(enum) {
+            core: arm32.GeneralReg,
+            s: arm32.SReg,
+            d: arm32.FloatReg,
+            /// Bytes after the saved fp and lr, and how many to copy.
+            stack: struct { i32, u8 },
+        },
+    };
+    const Case = struct { args: []const layout.Idx, ret: layout.Idx = .u32, parts: []const Part };
+    const cases = [_]Case{
+        // A U64 cannot use only r3, so it goes on the stack (C.3).
+        .{ .args = &.{ .u8, .i16, .u32, .u64 }, .parts = &.{
+            .{ .arg = 0, .from = .{ .core = .r0 } },
+            .{ .arg = 1, .from = .{ .core = .r1 } },
+            .{ .arg = 2, .from = .{ .core = .r2 } },
+            .{ .arg = 3, .from = .{ .stack = .{ 0, 4 } } },
+            .{ .arg = 3, .at = 4, .from = .{ .stack = .{ 4, 4 } } },
+        } },
+        // A U64 starts at an even register.
+        .{ .args = &.{ .u32, .u64 }, .parts = &.{
+            .{ .arg = 0, .from = .{ .core = .r0 } },
+            .{ .arg = 1, .from = .{ .core = .r2 } },
+            .{ .arg = 1, .at = 4, .from = .{ .core = .r3 } },
+        } },
+        // The second F32 fills the gap before the F64.
+        .{ .args = &.{ .f32, .f64, .f32, .u32 }, .parts = &.{
+            .{ .arg = 0, .from = .{ .s = .s0 } },
+            .{ .arg = 1, .from = .{ .d = .d1 } },
+            .{ .arg = 2, .from = .{ .s = .s1 } },
+            .{ .arg = 3, .from = .{ .core = .r0 } },
+        } },
+        // The ninth F64 goes on the stack.
+        .{ .args = &.{ .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64, .f64 }, .parts = &.{
+            .{ .arg = 0, .from = .{ .d = .d0 } },
+            .{ .arg = 1, .from = .{ .d = .d1 } },
+            .{ .arg = 2, .from = .{ .d = .d2 } },
+            .{ .arg = 3, .from = .{ .d = .d3 } },
+            .{ .arg = 4, .from = .{ .d = .d4 } },
+            .{ .arg = 5, .from = .{ .d = .d5 } },
+            .{ .arg = 6, .from = .{ .d = .d6 } },
+            .{ .arg = 7, .from = .{ .d = .d7 } },
+            .{ .arg = 8, .from = .{ .stack = .{ 0, 4 } } },
+            .{ .arg = 8, .at = 4, .from = .{ .stack = .{ 4, 4 } } },
+        } },
+        // Narrow arguments each take 4 bytes of the stack.
+        .{ .args = &.{ .u32, .u32, .u32, .u32, .u8, .i16, .u64 }, .parts = &.{
+            .{ .arg = 0, .from = .{ .core = .r0 } },
+            .{ .arg = 1, .from = .{ .core = .r1 } },
+            .{ .arg = 2, .from = .{ .core = .r2 } },
+            .{ .arg = 3, .from = .{ .core = .r3 } },
+            .{ .arg = 4, .from = .{ .stack = .{ 0, 1 } } },
+            .{ .arg = 5, .from = .{ .stack = .{ 4, 2 } } },
+            .{ .arg = 6, .from = .{ .stack = .{ 8, 4 } } },
+            .{ .arg = 6, .at = 4, .from = .{ .stack = .{ 12, 4 } } },
+        } },
+        // Structs whose sizes are not multiples of 4 (C.5).
+        .{ .args = &.{ .u32, .u32, bytes13 }, .parts = &.{
+            .{ .arg = 0, .from = .{ .core = .r0 } },
+            .{ .arg = 1, .from = .{ .core = .r1 } },
+            .{ .arg = 2, .from = .{ .core = .r2 } },
+            .{ .arg = 2, .at = 4, .from = .{ .core = .r3 } },
+            .{ .arg = 2, .at = 8, .from = .{ .stack = .{ 0, 4 } } },
+            .{ .arg = 2, .at = 12, .from = .{ .stack = .{ 4, 1 } } },
+        } },
+        .{ .args = &.{ .u32, .u32, .u32, bytes15 }, .parts = &.{
+            .{ .arg = 0, .from = .{ .core = .r0 } },
+            .{ .arg = 1, .from = .{ .core = .r1 } },
+            .{ .arg = 2, .from = .{ .core = .r2 } },
+            .{ .arg = 3, .from = .{ .core = .r3 } },
+            .{ .arg = 3, .at = 4, .from = .{ .stack = .{ 0, 4 } } },
+            .{ .arg = 3, .at = 8, .from = .{ .stack = .{ 4, 4 } } },
+            .{ .arg = 3, .at = 12, .from = .{ .stack = .{ 8, 2 } } },
+            .{ .arg = 3, .at = 14, .from = .{ .stack = .{ 10, 1 } } },
+        } },
+        // A string splits, and the next argument follows its stack bytes.
+        .{ .args = &.{ .u32, .u32, .str, .u32 }, .parts = &.{
+            .{ .arg = 0, .from = .{ .core = .r0 } },
+            .{ .arg = 1, .from = .{ .core = .r1 } },
+            .{ .arg = 2, .from = .{ .core = .r2 } },
+            .{ .arg = 2, .at = 4, .from = .{ .core = .r3 } },
+            .{ .arg = 2, .at = 8, .from = .{ .stack = .{ 0, 4 } } },
+            .{ .arg = 3, .from = .{ .stack = .{ 4, 4 } } },
+        } },
+        // The result pointer is in r0, so the arguments start at r1.
+        .{ .args = &.{ .u32, list }, .ret = .str, .parts = &.{
+            .{ .arg = 0, .from = .{ .core = .r1 } },
+            .{ .arg = 1, .from = .{ .core = .r2 } },
+            .{ .arg = 1, .at = 4, .from = .{ .core = .r3 } },
+            .{ .arg = 1, .at = 8, .from = .{ .stack = .{ 0, 4 } } },
+        } },
+    };
+    // 128-bit values start at r2 here, and split the same way.
+    const wide_parts = [_]Part{
+        .{ .arg = 0, .from = .{ .core = .r0 } },
+        .{ .arg = 1, .from = .{ .core = .r2 } },
+        .{ .arg = 1, .at = 4, .from = .{ .core = .r3 } },
+        .{ .arg = 1, .at = 8, .from = .{ .stack = .{ 0, 4 } } },
+        .{ .arg = 1, .at = 12, .from = .{ .stack = .{ 4, 4 } } },
+    };
+    for (cases ++ [_]Case{
+        .{ .args = &.{ .u32, .dec }, .parts = &wide_parts },
+        .{ .args = &.{ .u32, .i128 }, .parts = &wide_parts },
+        .{ .args = &.{ .u32, .u128 }, .parts = &wide_parts },
+    }) |case| {
+        var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
+        defer cg.deinit();
+        const code = try generateArm32TestEntry(&cg, &store, case.args, case.ret);
+
+        var want = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
+        defer want.deinit();
+        const emit = &want.codegen.emit;
+        var slots: [9]i32 = undefined;
+        for (case.args, slots[0..case.args.len]) |arg, *slot|
+            slot.* = want.codegen.allocStackSlot(layout_store.layoutSizeAlign(layout_store.getLayout(arg)).size);
+        if (case.ret == .str) try emit.movRegReg(.r10, .r0);
+        // Every register is saved before any stack bytes are copied.
+        for ([_]bool{ false, true }) |on_stack| {
+            for (case.parts) |part| {
+                if ((part.from == .stack) != on_stack) continue;
+                const to = slots[part.arg] + part.at;
+                switch (part.from) {
+                    .core => |reg| try emit.strRegMem(reg, .fp, to),
+                    .s => |reg| try emit.vstrF32(reg, .fp, to),
+                    .d => |reg| try emit.vstrF64(reg, .fp, to),
+                    .stack => |stack| {
+                        const from = 8 + stack[0];
+                        switch (stack[1]) {
+                            1 => {
+                                try emit.ldrbRegMem(.r12, .fp, from);
+                                try emit.strbRegMem(.r12, .fp, to);
+                            },
+                            2 => {
+                                try emit.ldrhRegMem(.r12, .fp, from);
+                                try emit.strhRegMem(.r12, .fp, to);
+                            },
+                            4 => {
+                                try emit.ldrRegMem(.r12, .fp, from);
+                                try emit.strRegMem(.r12, .fp, to);
+                            },
+                            else => unreachable, // the parts above copy 1, 2 or 4 bytes
+                        }
+                    },
+                }
+            }
+        }
+        // Pass each saved argument to the procedure, and return its result.
+        var arg_infos: [9]Arm32CodeGen.ArgInfo = undefined;
+        for (case.args, slots[0..case.args.len], arg_infos[0..case.args.len]) |arg, slot, *info| {
+            const loc = want.stackLocationForLayout(arg, slot);
+            info.* = .{ .loc = loc, .layout_idx = arg, .num_regs = want.calcArgRegCount(loc, arg) };
+        }
+        var procs = cg.proc_registry.valueIterator();
+        const result = try want.callCompiledOffsetWithArgInfos(procs.next().?.*, arg_infos[0..case.args.len], case.ret);
+        if (case.ret == .str)
+            try want.storeResultToSavedPtr(result, .str, .r10)
+        else
+            try emit.ldrRegMem(.r0, .fp, result.stack.offset);
+        try std.testing.expectEqualSlices(u8, want.codegen.getCode(), code);
+    }
+}
+
+test "arm32 entry points return each result as its layout says" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layout_store = try layout.Store.init(allocator, .u32);
+    defer layout_store.deinit();
+    const f32_pair = try layout_store.putTuple(&.{ layout_store.getLayout(.f32), layout_store.getLayout(.f32) });
+    const bytes1 = try arm32TestBytes(&layout_store, 1);
+    const bytes3 = try arm32TestBytes(&layout_store, 3);
+    const bytes5 = try arm32TestBytes(&layout_store, 5);
+    for ([_]layout.Idx{ .bool, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .f32, .f64, f32_pair, bytes1, bytes3, bytes5 }) |ret| {
+        var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
+        defer cg.deinit();
+        const code = try generateArm32TestEntry(&cg, &store, &.{}, ret);
+
+        var want = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
+        defer want.deinit();
+        const emit = &want.codegen.emit;
+        const size = layout_store.layoutSizeAlign(layout_store.getLayout(ret)).size;
+        const slot = firstArm32Slot(8);
+        // A struct over 4 bytes is returned through a pointer, unless it is
+        // made of floats.
+        if (ret == bytes5) try emit.movRegReg(.r10, .r0);
+        _ = try want.codegen.emitDirectCall(0);
+        // Save the procedure's result.
+        if (ret == .f32) {
+            try emit.vstrF32(.s0, .fp, slot);
+        } else if (ret == .f64) {
+            try emit.vstrF64(.d0, .fp, slot);
+        } else {
+            try emit.strRegMem(.r0, .fp, slot);
+            if (size > 4) try emit.strRegMem(.r1, .fp, slot + 4);
+        }
+        // Return it as C expects. A narrow integer fills all of r0.
+        if (ret == .f32) {
+            try emit.vldrF32(.s0, .fp, slot);
+        } else if (ret == .f64) {
+            try emit.vldrF64(.d0, .fp, slot);
+        } else if (ret == f32_pair) {
+            try emit.vldrF32(.s0, .fp, slot);
+            try emit.vldrF32(.s1, .fp, slot + 4);
+        } else if (ret == bytes5) {
+            try want.copyChunked(.r0, .fp, slot, .r10, 0, 5);
+        } else switch (size) {
+            1 => {
+                try emit.ldrbRegMem(.r0, .fp, slot);
+                if (ret == .i8) try extendArm32TestReg(emit, .r0, 8, true);
+            },
+            2 => {
+                try emit.ldrhRegMem(.r0, .fp, slot);
+                if (ret == .i16) try extendArm32TestReg(emit, .r0, 16, true);
+            },
+            3, 4 => try emit.ldrRegMem(.r0, .fp, slot),
+            8 => {
+                try emit.ldrRegMem(.r0, .fp, slot);
+                try emit.ldrRegMem(.r1, .fp, slot + 4);
+            },
+            else => unreachable, // the layouts above have no other sizes
+        }
+        try std.testing.expectEqualSlices(u8, want.codegen.getCode(), code);
     }
 }
 
