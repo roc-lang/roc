@@ -3137,6 +3137,18 @@ const Pass = struct {
         return 2;
     }
 
+    /// Whether any sum touching `root` currently needs refreshing.
+    fn rootHasStaleSum(self: *const Pass, root: NodeId) bool {
+        if (root >= self.sum_heads.len()) return false;
+        var cursor = self.sum_heads.get(root);
+        while (cursor) |index| {
+            const sum = self.sums.items[index];
+            if (!self.isSumFresh(sum)) return true;
+            cursor = sum.prev[sumSlot(sum, root)].get();
+        }
+        return false;
+    }
+
     /// State the facts of the stale sums touching any of `roots`.
     fn refreshSumsTouching(self: *Pass, roots: []const NodeId) ResourceError!void {
         try self.beginRefreshSet();
@@ -3491,19 +3503,58 @@ const Pass = struct {
     }
 
     fn relaxFrom(self: *Pass, start: NodeId, direction: Direction) ResourceError!void {
+        switch (direction) {
+            .forward => try self.relaxFromDir(start, .forward),
+            .backward => try self.relaxFromDir(start, .backward),
+        }
+    }
+
+    inline fn relaxEdge(self: *Pass, comptime direction: Direction, acc_c: i128, acc_assumed: u64, fact_index: u32) ResourceError!void {
+        const fact = self.facts.items[fact_index];
+        const other = switch (direction) {
+            .forward => fact.b,
+            .backward => fact.a,
+        };
+        const next_acc = clampSlack(acc_c + fact.c);
+        if (self.query_best.contains(other)) {
+            const known = self.query_best.ptr(other);
+            if (next_acc >= known.c) return;
+            known.c = next_acc;
+            known.assumed = acc_assumed | fact.assumed;
+            self.query_used |= fact.assumed;
+            if (known.queued) return;
+            known.queued = true;
+        } else {
+            if (self.query_reached.items.len >= query_visit_cap) return;
+            self.query_best.set(other, .{ .c = next_acc, .assumed = acc_assumed | fact.assumed, .queued = true });
+            self.query_reached.appendAssumeCapacity(other);
+            self.query_used |= fact.assumed;
+            if (self.isSumEnd(other)) self.reached_sum_end = true;
+        }
+        try self.query_queue.append(self.allocator, other);
+    }
+
+    fn relaxFromDir(self: *Pass, start: NodeId, comptime direction: Direction) ResourceError!void {
         self.query_best.reset();
         if (self.nodes.items.len > self.query_best.len()) {
-            try self.query_best.ensureLen(self.allocator, self.nodes.items.len);
+            const cur = self.query_best.len();
+            try self.query_best.ensureLen(self.allocator, @max(self.nodes.items.len, cur + cur / 2 + 16));
         }
         self.query_reached.clearRetainingCapacity();
+        try self.query_reached.ensureTotalCapacity(self.allocator, query_visit_cap);
         self.query_queue.clearRetainingCapacity();
         self.query_best.set(start, .{ .c = 0, .queued = true });
-        try self.query_reached.append(self.allocator, start);
+        self.query_reached.appendAssumeCapacity(start);
         try self.query_queue.append(self.allocator, start);
         self.reached_sum_end = self.isSumEnd(start);
         self.work.walks += 1;
         var next: usize = 0;
         defer self.work.walk_roots += next;
+        const heads = switch (direction) {
+            .forward => self.fwd_heads.items,
+            .backward => self.bwd_heads.items,
+        };
+        const links = self.fact_links.items;
         while (next < self.query_queue.items.len) : (next += 1) {
             const node = self.query_queue.items[next];
             const acc = self.query_best.ptr(node);
@@ -3512,46 +3563,52 @@ const Pass = struct {
             if (acc.visits > self.query_reached.items.len) return;
             const acc_c = acc.c;
             const acc_assumed = acc.assumed;
-            if (node >= self.fwd_heads.items.len) continue;
-            // The links run newest first; gather them to walk oldest first.
-            self.query_edges.clearRetainingCapacity();
-            var cursor = switch (direction) {
-                .forward => self.fwd_heads.items[node],
-                .backward => self.bwd_heads.items[node],
+            if (node >= heads.len) continue;
+            const first = heads[node].get() orelse continue;
+            const second_opt = switch (direction) {
+                .forward => links[first].fwd_prev,
+                .backward => links[first].bwd_prev,
             };
-            while (cursor.get()) |index| {
-                try self.query_edges.append(self.allocator, index);
-                const link = self.fact_links.items[index];
-                cursor = switch (direction) {
-                    .forward => link.fwd_prev,
-                    .backward => link.bwd_prev,
-                };
+            if (second_opt == .none) {
+                try self.relaxEdge(direction, acc_c, acc_assumed, first);
+                continue;
             }
-            var edge = self.query_edges.items.len;
-            while (edge > 0) {
-                edge -= 1;
-                const fact = self.facts.items[self.query_edges.items[edge]];
-                const other = switch (direction) {
-                    .forward => fact.b,
-                    .backward => fact.a,
-                };
-                const next_acc = clampSlack(acc_c + fact.c);
-                if (self.query_best.contains(other)) {
-                    const known = self.query_best.ptr(other);
-                    if (next_acc >= known.c) continue;
-                    known.c = next_acc;
-                    known.assumed = acc_assumed | fact.assumed;
-                    self.query_used |= fact.assumed;
-                    if (known.queued) continue;
-                    known.queued = true;
+            // The links run newest first; gather them to walk oldest first.
+            var small_edges: [16]u32 = undefined;
+            small_edges[0] = first;
+            var small_len: usize = 1;
+            var cursor = second_opt;
+            while (cursor.get()) |index| {
+                if (small_len < small_edges.len) {
+                    small_edges[small_len] = index;
+                    small_len += 1;
+                    cursor = switch (direction) {
+                        .forward => links[index].fwd_prev,
+                        .backward => links[index].bwd_prev,
+                    };
                 } else {
-                    if (self.query_reached.items.len >= query_visit_cap) continue;
-                    self.query_best.set(other, .{ .c = next_acc, .assumed = acc_assumed | fact.assumed, .queued = true });
-                    try self.query_reached.append(self.allocator, other);
-                    self.query_used |= fact.assumed;
-                    if (self.isSumEnd(other)) self.reached_sum_end = true;
+                    self.query_edges.clearRetainingCapacity();
+                    try self.query_edges.appendSlice(self.allocator, small_edges[0..small_len]);
+                    var spill_cursor: OptionalU32 = .some(index);
+                    while (spill_cursor.get()) |spill_idx| {
+                        try self.query_edges.append(self.allocator, spill_idx);
+                        spill_cursor = switch (direction) {
+                            .forward => links[spill_idx].fwd_prev,
+                            .backward => links[spill_idx].bwd_prev,
+                        };
+                    }
+                    var edge = self.query_edges.items.len;
+                    while (edge > 0) {
+                        edge -= 1;
+                        try self.relaxEdge(direction, acc_c, acc_assumed, self.query_edges.items[edge]);
+                    }
+                    small_len = 0;
+                    break;
                 }
-                try self.query_queue.append(self.allocator, other);
+            }
+            while (small_len > 0) {
+                small_len -= 1;
+                try self.relaxEdge(direction, acc_c, acc_assumed, small_edges[small_len]);
             }
         }
     }
@@ -3562,13 +3619,29 @@ const Pass = struct {
     /// extend a walk that reaches no root of it. The sums touching the
     /// start are stated before the first walk.
     fn relaxFresh(self: *Pass, start: NodeId, direction: Direction) ResourceError!void {
-        if (!self.refreshing_sums) try self.refreshSumsTouching(&.{start});
+        if (!self.refreshing_sums and self.isSumEnd(start)) {
+            if (builtin.mode == .debug or self.rootHasStaleSum(start)) {
+                try self.refreshSumsTouching(&.{start});
+            }
+        }
         const used_before = self.query_used;
         while (true) {
             try self.relaxFrom(start, direction);
             if (self.refreshing_sums or !self.reached_sum_end) return;
+            var any_stale = builtin.mode == .debug;
+            if (!any_stale) {
+                for (self.query_reached.items) |root| {
+                    if (self.rootHasStaleSum(root)) {
+                        any_stale = true;
+                        break;
+                    }
+                }
+            }
+            if (!any_stale) return;
             try self.beginRefreshSet();
-            for (self.query_reached.items) |root| try self.gatherStaleSums(root);
+            for (self.query_reached.items) |root| {
+                if (self.isSumEnd(root)) try self.gatherStaleSums(root);
+            }
             if (self.refresh_set.items.len == 0) return;
             try self.refreshSums();
             self.query_used = used_before;
@@ -4704,8 +4777,12 @@ const Pass = struct {
     /// holding or room opens, rather than with the order the walk happens
     /// to put the facts in, which a seed's position can shift from round
     /// to round without any fact changing.
-    fn stabilizeTermCached(self: *Pass, root: NodeId, loop_join: ?JoinPointId) ResourceError!?StableTerm {
+    inline fn stabilizeTermCached(self: *Pass, root: NodeId, loop_join: ?JoinPointId) ResourceError!?StableTerm {
         if (self.term_cache.get(root)) |cached| return cached;
+        return self.stabilizeTermCacheMiss(root, loop_join);
+    }
+
+    fn stabilizeTermCacheMiss(self: *Pass, root: NodeId, loop_join: ?JoinPointId) ResourceError!?StableTerm {
         const term = try self.stabilizeTermFor(root, loop_join);
         self.term_cache.set(root, term);
         return term;
@@ -4716,7 +4793,8 @@ const Pass = struct {
         self.stable_index.clearRetainingCapacity();
         self.term_cache.reset();
         if (self.nodes.items.len > self.term_cache.len()) {
-            try self.term_cache.ensureLen(self.allocator, self.nodes.items.len);
+            const cur = self.term_cache.len();
+            try self.term_cache.ensureLen(self.allocator, @max(self.nodes.items.len, cur + cur / 2 + 16));
         }
         self.stable_candidates.clearRetainingCapacity();
         const loop_join: ?JoinPointId = switch (scope) {
@@ -4882,7 +4960,8 @@ const Pass = struct {
         }
         self.term_cache.reset();
         if (self.nodes.items.len > self.term_cache.len()) {
-            try self.term_cache.ensureLen(self.allocator, self.nodes.items.len);
+            const cur = self.term_cache.len();
+            try self.term_cache.ensureLen(self.allocator, @max(self.nodes.items.len, cur + cur / 2 + 16));
         }
         var matched: [loop_fact_cap]bool = @splat(false);
         var matched_assumed: [loop_fact_cap]u64 = @splat(0);
@@ -5067,6 +5146,11 @@ const Pass = struct {
             }
             state.facts.shrinkRetainingCapacity(keep);
 
+            // On the final edge of an acyclic merge, `seedEnvFromMeet` takes
+            // the `meet.valid` fast path directly and never reads `bounds`,
+            // `lower`, `len_bounds`, or non-constant edge bounds, nor does any
+            // persistence pass run on the merge.
+            const final_acyclic_edge = !self.headOnCycle(head) and state.captures + 1 == self.mergeExpected(head);
             for (state.env.items) |*meet| {
                 const track_any = meet.field == null and loop_join != null and self.isLoopParam(loop_join.?, meet.local);
                 const has_len_bounds = self.pooledBoundsLen(meet.len_bounds) > 0;
@@ -5099,6 +5183,7 @@ const Pass = struct {
                         if (node.root == meet.root) {
                             meet.off_lo = @min(meet.off_lo, node.off_lo);
                             meet.off_hi = @max(meet.off_hi, node.off_hi);
+                            if (final_acyclic_edge) continue;
                         } else {
                             meet.valid = false;
                         }
@@ -6431,8 +6516,8 @@ const Pass = struct {
         self.syncBoundsCache();
         if (node.root < self.upper_bounds_cache.len()) {
             if (self.upper_bounds_cache.get(node.root)) |idx| {
-                const summary = self.upper_bounds_entries.items[idx];
-                const out = try self.materializeUpperBounds(&summary, node, natural_hi);
+                const summary = &self.upper_bounds_entries.items[idx];
+                const out = try self.materializeUpperBounds(summary, node, natural_hi);
                 if (builtin.mode == .debug) {
                     const saved_work = self.work;
                     const saved_ver = self.facts_version;
@@ -6449,15 +6534,15 @@ const Pass = struct {
             }
         }
         try self.relaxFresh(node.root, .forward);
-        const summary = self.summarizeUpperFromQuery();
         self.syncBoundsCache();
         if (node.root >= self.upper_bounds_cache.len()) {
             try self.upper_bounds_cache.ensureLen(self.allocator, @max(node.root + 1, self.nodes.items.len));
         }
         const slot: u32 = @intCast(self.upper_bounds_entries.items.len);
-        try self.upper_bounds_entries.append(self.allocator, summary);
+        const summary = try self.upper_bounds_entries.addOne(self.allocator);
+        summary.* = self.summarizeUpperFromQuery();
         self.upper_bounds_cache.set(node.root, slot);
-        return try self.materializeUpperBounds(&summary, node, natural_hi);
+        return try self.materializeUpperBounds(summary, node, natural_hi);
     }
 
     /// Bounds against literal values are keyed by one shared constant root,
@@ -6581,8 +6666,8 @@ const Pass = struct {
         self.syncBoundsCache();
         if (node.root < self.lower_bounds_cache.len()) {
             if (self.lower_bounds_cache.get(node.root)) |idx| {
-                const summary = self.lower_bounds_entries.items[idx];
-                const out = try self.materializeLowerBounds(&summary, node);
+                const summary = &self.lower_bounds_entries.items[idx];
+                const out = try self.materializeLowerBounds(summary, node);
                 if (builtin.mode == .debug) {
                     const saved_work = self.work;
                     const saved_ver = self.facts_version;
@@ -6599,15 +6684,15 @@ const Pass = struct {
             }
         }
         try self.relaxFresh(node.root, .backward);
-        const summary = self.summarizeLowerFromQuery();
         self.syncBoundsCache();
         if (node.root >= self.lower_bounds_cache.len()) {
             try self.lower_bounds_cache.ensureLen(self.allocator, @max(node.root + 1, self.nodes.items.len));
         }
         const slot: u32 = @intCast(self.lower_bounds_entries.items.len);
-        try self.lower_bounds_entries.append(self.allocator, summary);
+        const summary = try self.lower_bounds_entries.addOne(self.allocator);
+        summary.* = self.summarizeLowerFromQuery();
         self.lower_bounds_cache.set(node.root, slot);
-        return try self.materializeLowerBounds(&summary, node);
+        return try self.materializeLowerBounds(summary, node);
     }
 
     /// Lower bounds `root <= value + c` of an integer local's value from
@@ -6620,14 +6705,16 @@ const Pass = struct {
 
     /// `valueLowerBounds` for a node already known to hold an integer.
     fn valueLowerBoundsNode(self: *Pass, node: NodeId) ResourceError!MeetBounds {
-        const all = try self.lenLowerBounds(node);
-        var kept: MeetBounds = .{};
+        var all = try self.lenLowerBounds(node);
+        var kept: usize = 0;
         for (all.slice()) |bound| {
             const root = self.nodes.items[bound.root];
             if (root.lo == root.hi and root.lo - bound.c < 1) continue;
-            kept.append(bound);
+            all.items[kept] = bound;
+            kept += 1;
         }
-        return kept;
+        all.len = kept;
+        return all;
     }
 
     /// This round's length lower bounds for a local, when its value is a
@@ -6636,14 +6723,16 @@ const Pass = struct {
     /// list without a real invariant never engages the merge machinery.
     fn localLenBounds(self: *Pass, node: NodeId) ResourceError!MeetBounds {
         const len_term = self.len_terms.get(self.rootOf(node)) orelse return .{};
-        const all = try self.lenLowerBounds(len_term);
-        var kept: MeetBounds = .{};
+        var all = try self.lenLowerBounds(len_term);
+        var kept: usize = 0;
         for (all.slice()) |bound| {
             const root = self.nodes.items[bound.root];
             if (root.lo == root.hi and root.lo - bound.c < 1) continue;
-            kept.append(bound);
+            all.items[kept] = bound;
+            kept += 1;
         }
-        return kept;
+        all.len = kept;
+        return all;
     }
 
     /// Thread joins whose single Bool parameter is immediately re-tested by
