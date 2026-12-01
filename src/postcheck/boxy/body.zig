@@ -11543,6 +11543,15 @@ pub const Builder = struct {
         const payload_layout = try self.variantPayloadLayout(union_ty, variant);
         const whole = LIR.RefOp.tagPayloadStruct(value, @intCast(variant), @intCast(variant));
         if (payloads.len == 1) return try self.readSlotInto(target, whole, payloads[0], payload_layout);
+        if (payload_layout == .zst) {
+            // A variant whose payloads are all zero-sized commits a
+            // zero-sized payload struct, which has no stored fields to read:
+            // each payload is the zero-sized value of its type, as a field
+            // of a zero-sized record is (`readFieldInto`).
+            if (self.store.getLocal(target).layout_idx != .zst) invariant("a zero-sized variant payload has a payload with storage");
+            try self.emitLinear(.{ .assign_struct = .{ .target = target, .fields = LIR.LocalSpan.empty(), .next = undefined } });
+            return;
+        }
         const payload_struct = try self.closedLocal(payload_layout);
         try self.emitLinear(.{ .assign_ref = .{ .target = payload_struct, .op = whole, .next = undefined } });
         const field_layout = self.structFieldLayout(payload_layout, @intCast(index));
