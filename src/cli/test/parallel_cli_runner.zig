@@ -16852,11 +16852,10 @@ const llvm_emit_phase_name = "LLVM Optimize + Emit";
 const llvm_scaling_small_procs: usize = 500;
 const llvm_scaling_large_procs: usize = 4000;
 
-/// How much more than proportional growth the phase may cost. The slack
-/// absorbs per-build fixed cost and host noise while staying far below the
-/// growth an app-sized quadratic produces.
-const llvm_scaling_slack_numerator: u64 = 3;
-const llvm_scaling_slack_denominator: u64 = 2;
+/// Allow 14x the time for 8x the input: room for runner variation and LLVM's
+/// cost on larger functions, still well below the 64x of quadratic growth.
+const llvm_scaling_slack_numerator: u64 = 7;
+const llvm_scaling_slack_denominator: u64 = 4;
 
 /// Growth ratios are only meaningful once the phase is long enough to measure,
 /// so a large app that finishes this fast satisfies the guard outright. The
@@ -16873,10 +16872,8 @@ fn customIssue11133LlvmEmitScaling(
 ) ?TestResult {
     // Repro for https://github.com/roc-lang/roc/issues/11133.
     //
-    // Both apps are the same shape - a binary call tree of one-statement
-    // procedures - so the only thing that changes is how many procedures the
-    // LLVM backend receives. Optimizing and emitting them must cost time
-    // proportional to that count.
+    // Scale the number of Roc procedures in the same binary call tree.
+    // Inlining can turn that into larger LLVM functions rather than more of them.
     var small_ms: u64 = 0;
     if (measureLlvmOptimizeEmitMs(io, allocator, env, timer, timeout_ms, "llvm_scaling_small.roc", llvm_scaling_small_procs, &small_ms)) |failure| return failure;
 
