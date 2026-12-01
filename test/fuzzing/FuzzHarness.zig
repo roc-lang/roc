@@ -2,9 +2,84 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const base = @import("base");
 const compile = @import("compile");
 
 const BuildEnv = compile.BuildEnv;
+const CoreCtx = compile.CoreCtx;
+const signal_handler = base.signal_handler;
+
+/// Install the compiler's fault handling on the fuzzing thread, as the CLI's
+/// `main` and every compile worker thread do. A single-threaded `BuildEnv`
+/// runs compile-time evaluation on the calling thread, and a Roc program's
+/// own stack overflow there is caught by the evaluation's crash boundary only
+/// through the installed guard-page handler; without it the overflow takes
+/// the process down as a segmentation fault instead of becoming the
+/// program's reported crash.
+///
+/// Every fault the handler does not recover from aborts, so AFL++ still sees
+/// the process die on a signal: the CLI's callbacks exit with a status
+/// instead, which AFL++ would not count as a crash.
+///
+/// Failing to install is an environment failure, not a finding: fuzzing
+/// without the handler would report a Roc program's caught stack overflow as
+/// a compiler crash, so the harness stops instead.
+pub fn installCrashHandling() void {
+    if (!signal_handler.installForCurrentThread(.{
+        .stack_overflow = abortOnCompilerStackOverflow,
+        .access_violation = abortOnAccessViolation,
+        .arithmetic_error = abortOnArithmeticError,
+    })) {
+        @panic("fuzz harness could not install the compiler's fault handling on this thread");
+    }
+}
+
+fn writeStderr(bytes: []const u8) void {
+    _ = std.c.write(std.posix.STDERR_FILENO, bytes.ptr, bytes.len);
+}
+
+fn abortOnCompilerStackOverflow() noreturn {
+    writeStderr("\nThe Roc compiler overflowed its stack memory.\n");
+    std.process.abort();
+}
+
+fn abortOnAccessViolation(fault_addr: usize, context: signal_handler.AccessViolationContext) noreturn {
+    var addr_buf: [18]u8 = undefined;
+    writeStderr("\nSegmentation fault in the Roc compiler at address ");
+    writeStderr(base.memory_fault.formatHex(fault_addr, &addr_buf));
+    writeStderr("\n");
+    if (comptime signal_handler.AccessViolationContext != void) {
+        if (context) |cpu_context| {
+            std.debug.dumpCurrentStackTrace(.{ .context = cpu_context, .allow_unsafe_unwind = true });
+        }
+    }
+    std.process.abort();
+}
+
+fn abortOnArithmeticError() noreturn {
+    writeStderr("\nThe Roc compiler divided by zero.\n");
+    std.process.abort();
+}
+
+/// Keep a fuzz iteration off the network. `BuildEnv.init` wires real HTTP
+/// downloads into its filesystem; a fuzzer that keeps them spends seconds per
+/// generated URL package header on DNS and TLS, which AFL++ reports as hangs.
+/// Without a fetcher, URL packages report a download failure like any other
+/// unreachable package.
+///
+/// The package cache moves too, to `<tmp_root>/<pid>-packages` beside the
+/// iteration's generated files, so an iteration neither stages downloads in
+/// the user's real cache nor resolves a URL package from it: every URL
+/// package is missing, whatever this machine has downloaded before.
+pub fn isolatePackages(build_env: *BuildEnv, tmp_root: []const u8) void {
+    build_env.filesystem.vtable.fetchUrl = &offlineFetchUrl;
+    std.debug.assert(build_env.package_cache_dir == null);
+    build_env.package_cache_dir = std.fmt.allocPrint(build_env.gpa, "{s}/{d}-packages", .{ tmp_root, currentProcessId() }) catch @panic("OOM setting the fuzz package cache");
+}
+
+fn offlineFetchUrl(_: ?*anyopaque, _: std.Io, _: std.mem.Allocator, _: []const u8, _: []const u8, _: ?u64) CoreCtx.FetchUrlError!u64 {
+    return error.Unsupported;
+}
 
 pub const GeneratedFile = struct {
     name: []const u8,

@@ -67,21 +67,12 @@ in
 # so AFL dependencies are supplied only when fuzzing is explicitly requested.
 linkFarm name (map unpackZig (lib.optionals includeFuzzingDependencies [
   {
-    name = "afl_kit-0.1.0-NdJ3csgfAABGuiQ4P99kFuaVSy4DHMilISiGF_VKX3xl.tar.gz";
+    name = "afl_kit-0.1.0-NdJ3ctQfAACNK1UANoF4pwkWOdW-JGLXHby9OE9-xMPq.tar.gz";
     path = fetchZig {
       name = "afl_kit";
-      packageHash = "afl_kit-0.1.0-NdJ3csgfAABGuiQ4P99kFuaVSy4DHMilISiGF_VKX3xl";
-      url = "git+https://github.com/bhansconnect/zig-afl-kit.git#c1f7353e006cf326ffab0a35b6e454cb5d8a5d7b";
-      hash = "sha256-sVnskL0JQgqPWEZxj3XyZSj+0iMK7LY4+CV2ppv0O4U=";
-    };
-  }
-  {
-    name = "AFLplusplus-4.21.0-aA1y4ZlxAAAHcA1GykLz0bBAGR5RbAZqUvr3SJ38JaZX.tar.gz";
-    path = fetchZig {
-      name = "AFLplusplus";
-      packageHash = "AFLplusplus-4.21.0-aA1y4ZlxAAAHcA1GykLz0bBAGR5RbAZqUvr3SJ38JaZX";
-      url = "https://github.com/bhansconnect/AFLplusplus/archive/106e7b61a85b0ee4b226a73c7a6fa0e9361a1664.tar.gz";
-      hash = "sha256-12dlYYCRjDMUd7fuD5BNEl9CNtXcIhgPf0OEhYwdQQc=";
+      packageHash = "afl_kit-0.1.0-NdJ3ctQfAACNK1UANoF4pwkWOdW-JGLXHby9OE9-xMPq";
+      url = "https://github.com/kristoff-it/zig-afl-kit/archive/e9b5dfc14c06133786a09214709316dc9fb54bd9.tar.gz";
+      hash = "sha256-JJDENjtCJYlmVJdRZQGCj3L1G2jIjUcAia2OcLHjnXk=";
     };
   }
   {

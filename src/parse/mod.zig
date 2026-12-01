@@ -79,7 +79,7 @@ fn runTokenDispatch(gpa: Allocator, env: *CommonEnv, parserCall: *const fn (*Par
         .parse_diagnostics = parser.diagnostics,
     };
 
-    ast.redundant_returns = try ast.store.collectRedundantReturns();
+    ast.redundant_returns = try ast.store.collectRedundantReturns(&ast.tokens);
     return ast;
 }
 
@@ -1701,5 +1701,38 @@ test "a header that fails at end of file spans its tokens, so tokenizer errors i
         try std.testing.expect(file_header == .malformed);
         try std.testing.expect(ast.tokenize_diagnostics.items[0].region.start.offset < ast.headerEndOffset(file_header));
         try std.testing.expect(ast.headerHasTokenizeErrors(file_header));
+    }
+}
+
+test "a return whose removal would join its value to a multiline string is not redundant" {
+    const gpa = std.testing.allocator;
+    // Whether each return is redundant, in the source order of the keywords.
+    const cases = [_]struct { source: []const u8, redundant: []const bool }{
+        .{ .source = "f = || {\n\ty = \\\\a\n\treturn \\\\b\n}", .redundant = &.{false} },
+        .{ .source = "f = || {\n\ty = \\\\a\n\t# c\n\treturn \\\\b + 1\n}", .redundant = &.{false} },
+        .{ .source = "f = || {\n\ty = \\\\a\n\treturn return \\\\b\n}", .redundant = &.{ true, false } },
+        .{ .source = "f = || {\n\tdbg 1\n\treturn return \\\\b\n}", .redundant = &.{ true, true } },
+        .{ .source = "f = || {\n\texpect \\\\a\n\treturn 5\n}", .redundant = &.{true} },
+        .{ .source = "f = || {\n\ty = 1\n\treturn \\\\b\n}", .redundant = &.{true} },
+        .{ .source = "f = || {\n\ty = \"a\"\n\treturn \\\\b\n}", .redundant = &.{true} },
+    };
+    for (cases) |case| {
+        var env = try CommonEnv.init(gpa, case.source);
+        defer env.deinit(gpa);
+        const ast = try file(gpa, &env);
+        defer ast.deinit();
+        try std.testing.expectEqual(@as(usize, 0), ast.parse_diagnostics.items.len);
+
+        var found: usize = 0;
+        for (ast.tokens.tokens.items(.tag), 0..) |token_tag, token| {
+            if (token_tag != .KwReturn) continue;
+            const tags = ast.store.nodes.field(.tag);
+            const node = for (tags, ast.store.nodes.field(.region), 0..) |tag, region, i| {
+                if ((tag == .@"return" or tag == .return_expr) and region.start == token) break i;
+            } else return error.TestUnexpectedResult;
+            try std.testing.expectEqual(case.redundant[found], ast.redundant_returns.isSet(node));
+            found += 1;
+        }
+        try std.testing.expectEqual(case.redundant.len, found);
     }
 }

@@ -850,10 +850,13 @@ erroneous_statements: collections.DenseMapUnmanaged(CIR.Statement.Idx, collectio
 /// up front would: the loop binds nothing and never iterates, so it evaluates
 /// its iterable and crashes.
 late_rejectable_for_loops: std.ArrayListUnmanaged(LateRejectableForLoop) = .empty,
-/// Top-level destructuring definitions whose pattern a judgment made after
-/// the pattern was checked rejected (see `rejectPatternFailureOwner`). The
-/// erroneous-value sweep retires each through `rejectTopLevelDestructure`.
-rejected_destructure_defs: collections.DenseMapUnmanaged(CIR.Def.Idx, void) = .empty,
+/// Top-level destructuring definitions whose pattern was rejected, and
+/// whether each is already retired. A judgment made after the pattern was
+/// checked (see `rejectPatternFailureOwner`) records a `pending` one, which
+/// the erroneous-value sweep retires through `rejectTopLevelDestructure`; a
+/// definition retired while it was checked is recorded `retired`, so no sweep
+/// retires it twice.
+rejected_destructure_defs: collections.DenseMapUnmanaged(CIR.Def.Idx, DestructureRetirement) = .empty,
 /// Tracks unannotated expression identities whose checked value type contains
 /// an error and therefore cannot be used to introduce a parent call relation.
 call_operand_type_error_exprs: std.ArrayListUnmanaged(bool),
@@ -7966,6 +7969,14 @@ fn ensureHoistedPatternExtractionRoot(
     var transaction = HoistSelectionTransaction.init(self);
     defer transaction.deinit();
     const root_index = try transaction.stagePatternExtractionRoot(pattern, extraction);
+    try transaction.commit();
+    return root_index;
+}
+
+fn ensureHoistedPatternValidationRoot(self: *Self, validation: HoistPatternValidation) Allocator.Error!u32 {
+    var transaction = HoistSelectionTransaction.init(self);
+    defer transaction.deinit();
+    const root_index = try transaction.stagePatternValidationRoot(validation, null);
     try transaction.commit();
     return root_index;
 }
@@ -16953,9 +16964,15 @@ fn pruneSelectedHoistedRootsAfterSolving(self: *Self) Allocator.Error!void {
     for (self.selected_hoisted_roots.items, 0..) |*root, i| {
         keep_oracle.current_root_index = i;
         reads.clearRetainingCapacity();
+        // A top-level extraction is a top-level root: it is evaluated whether
+        // or not its evaluation can reach code checking rejected, and the
+        // evaluation itself decides (design.md "Top-level roots are requested
+        // and evaluated whether or not ..."). Dropping it would leave its
+        // name bound by nothing.
+        const top_level_extraction = root.body == .pattern_extraction and self.selectedHoistedRootIsTopLevel(root.*);
         const intrinsic = !self.selectedHoistedRootNamesRetiredBinder(root.*) and
             (root.body == .pattern_error or root.body == .valueless_binding or !self.hoistExprInvalidated(root.expr)) and
-            !reaches_rejected[i] and
+            (top_level_extraction or !reaches_rejected[i]) and
             try self.hoistedRootIsIntrinsicallyKept(root, &concreteness);
         // Top-level extractions define names; they are not optional hoists.
         // Like ordinary top-level constants, their complete checked bodies
@@ -19434,7 +19451,7 @@ fn rejectPatternFailureOwner(self: *Self, owner: CIR.Node.Idx) Allocator.Error!v
     if (tag == .def) {
         const def_idx: CIR.Def.Idx = @fromBackingInt(@intCast(@backingInt(owner)));
         try self.poisonPatternBindings(self.cir.store.getDef(def_idx).pattern);
-        try self.rejected_destructure_defs.put(self.gpa, def_idx, {});
+        _ = try self.rejected_destructure_defs.getOrPutValue(self.gpa, def_idx, .pending);
         return;
     }
 
@@ -19459,7 +19476,9 @@ fn rejectPatternFailureOwner(self: *Self, owner: CIR.Node.Idx) Allocator.Error!v
 fn rejectTopLevelDestructure(self: *Self, def: CIR.Def, diagnostic: CIR.Diagnostic.Idx) Allocator.Error!void {
     try self.markErroneousValuePattern(def.pattern);
     try self.retirePatternMetadata(def.pattern, diagnostic);
-    try self.replaceExprWithRuntimeError(def.expr, diagnostic);
+    // An RHS that canonicalization already made a runtime error keeps the
+    // diagnostic that reports its own malformed source.
+    if (self.cir.store.exprKind(def.expr) != .e_runtime_error) try self.replaceExprWithRuntimeError(def.expr, diagnostic);
     try self.markErroneousValueExpr(def.expr);
     // Extraction/validation roots synthesize a match over this RHS.
     // A rejected destructure has no pattern evaluation to select.
@@ -23090,6 +23109,7 @@ fn finishDef(self: *Self, state: *DefActivity, def_does_fx: bool, env: *Env) std
             .region = self.cir.store.getExprRegion(def.expr),
         } });
         try self.rejectTopLevelDestructure(def, diagnostic);
+        try self.rejected_destructure_defs.put(self.gpa, def_idx, .retired);
     }
 
     // Unify the def and ptrn
@@ -23109,9 +23129,19 @@ fn finishDef(self: *Self, state: *DefActivity, def_does_fx: bool, env: *Env) std
             try self.bindSchemeAliasDestructs(expr_var, ModuleEnv.nodeIdxFrom(def_idx), env);
         }
         const def_region = self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(def.pattern));
-        _ = try self.checkDestructureExhaustiveness(def.pattern, def.expr, expr_var, env, def_region);
+        const needs_comptime_validation = try self.checkDestructureExhaustiveness(def.pattern, def.expr, expr_var, env, def_region);
         if (self.patternNodeTag(def.pattern) != .pattern_identifier) {
             try self.recordHoistPatternExtractionProvenanceHelp(def.pattern, def.expr, def.pattern, .immediate, null);
+            // Each binder's extraction root matches the right-hand side
+            // against the whole pattern. A pattern that binds nothing has no
+            // such root, so a validation-only root makes the same demand.
+            if (needs_comptime_validation and !try self.patternIntroducesValueBinding(def.pattern)) {
+                _ = try self.ensureHoistedPatternValidationRoot(.{
+                    .base_expr = def.expr,
+                    .scrutinee_pattern = def.pattern,
+                    .erase_runtime = true,
+                });
+            }
         }
     }
 
@@ -35659,6 +35689,10 @@ const StatementCheck = struct {
     /// checking still finishes from the payload it started with.
     stmt: CIR.Statement,
     statement_expected: Expected,
+    /// The child expression the statement is suspended on. The relations the
+    /// statement makes when it resumes belong to that expression, not to the
+    /// block whose frame resumes the statement (`resumeBlockStatements`).
+    child_expr: CIR.Expr.Idx = undefined,
     phase: u8 = 0,
     kind: union(enum) {
         single,
@@ -35729,7 +35763,10 @@ fn stepBlockStatements(self: *Self, state: *BlockStatementsCheck, statements: CI
             else
                 base_statement_expected,
         };
-        if (try self.startStatement(state, &state.current.?, env, child_request) == .child) return .child;
+        if (try self.startStatement(state, &state.current.?, env, child_request) == .child) {
+            state.current.?.child_expr = child_request.*.?.expr;
+            return .child;
+        }
         self.completeStatement(state);
     }
     return .done;
@@ -35737,9 +35774,25 @@ fn stepBlockStatements(self: *Self, state: *BlockStatementsCheck, statements: CI
 
 /// Resume the suspended statement with its child's effect result, then keep
 /// stepping through the block's statements.
+///
+/// The statement resumes in its block's frame, but every relation it makes
+/// then (a value related to `{}`, a reassigned binder, a loop condition, an
+/// `expect` body, a returned value, a destructure) is owned by the child
+/// expression it was suspended on: a requirement such a relation makes
+/// concrete takes its failure owner from `instantiation_source_expr`, and a
+/// rejection retires that expression alone rather than the whole block.
 fn resumeBlockStatements(self: *Self, state: *BlockStatementsCheck, statements: CIR.Statement.Span, env: *Env, child_does_fx: bool, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
     state.does_fx = child_does_fx or state.does_fx;
-    if (try self.resumeStatement(state, &state.current.?, env, child_does_fx, child_request) == .child) return .child;
+    const step = step: {
+        const block_source_expr = self.instantiation_source_expr;
+        defer self.instantiation_source_expr = block_source_expr;
+        self.instantiation_source_expr = state.current.?.child_expr;
+        break :step try self.resumeStatement(state, &state.current.?, env, child_does_fx, child_request);
+    };
+    if (step == .child) {
+        state.current.?.child_expr = child_request.*.?.expr;
+        return .child;
+    }
     self.completeStatement(state);
     return try self.stepBlockStatements(state, statements, env, child_request);
 }
@@ -36243,6 +36296,21 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
             const reassign_pattern_var: Var = ModuleEnv.varFrom(reassign.pattern_idx);
             const reassign_expr_var: Var = ModuleEnv.varFrom(reassign.expr);
 
+            // A value whose checked type contains an error (`[undefined_name]`
+            // as well as `undefined_name`) has already reported that error
+            // and has no value to assign. The reassignment is rejected and
+            // relates nothing: relating the error to the binder would write
+            // it into the binder's own type, and an uninitialized `var` typed
+            // only by this reassignment would then reach post-check lowering
+            // with an erroneous type. The judgment is the expression
+            // statement's (`call_operand_type_error_exprs`).
+            if (self.call_operand_type_error_exprs.items[nodeSlot(reassign.expr)]) {
+                try self.markErroneousValueExpr(reassign.expr);
+                try self.erroneous_statements.put(self.gpa, stmt_idx, .some(reassign.expr));
+                try self.markErroneous(stmt_var);
+                return .done;
+            }
+
             // Unify the pattern with the expression
             //
             // TODO: if there's a mismatch here, the region of the error is
@@ -36255,9 +36323,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
                 .construction,
             );
 
-            if (reassign_pattern_result.isProblem() or
-                self.types.resolveVar(reassign_expr_var).desc.content == .err)
-            {
+            if (reassign_pattern_result.isProblem()) {
                 try self.markErroneousValueExpr(reassign.expr);
                 try self.erroneous_statements.put(self.gpa, stmt_idx, .some(reassign.expr));
             }
@@ -36395,6 +36461,10 @@ const IteratorLoopExpr = struct {
     expr_idx: CIR.Expr.Idx,
     expr_var: Var,
 };
+
+/// Whether a rejected top-level destructure (`rejected_destructure_defs`)
+/// still awaits `rejectTopLevelDestructure`.
+const DestructureRetirement = enum { pending, retired };
 
 /// A `for` loop whose iterable a later judgment may still reject (see
 /// `late_rejectable_for_loops`).
@@ -37341,6 +37411,14 @@ fn resumeCallCheck(self: *Self, task: *ExprTask, state: *CallCheck, env: *Env, c
     }
 
     _ = try self.unify(expr_var, state.shape_func.ret, env);
+
+    // A callee the call shape rejected for being no function (such as a
+    // rigid variable, which the rejected owned relation leaves as it was)
+    // has no effect to depend on: the call is a runtime error, so it
+    // contributes no effect and publishes no callable constraint, exactly
+    // as a rejected record builder. A function rejected for its arity
+    // keeps its effect.
+    if (state.shape_result.isProblem() and !self.varIsFunctionType(func_var)) return .done;
 
     // Argument unification above is the point at which an effect-polymorphic
     // callback can become pure or effectful. Resolve the directed formula
@@ -44624,12 +44702,11 @@ fn retireErroneousLookupOccurrence(self: *Self, expr_idx: CIR.Expr.Idx) Allocato
 fn poisonErroneousValueExprs(self: *Self) Allocator.Error!void {
     try self.retireForLoopsOverLateRejectedIterables();
 
-    var rejected_defs = self.rejected_destructure_defs.keyIterator();
-    while (rejected_defs.next()) |def_idx| {
-        const def = self.cir.store.getDef(def_idx.*);
-        // A definition whose RHS is already a runtime error was retired
-        // when that RHS was rejected.
-        if (self.cir.store.exprKind(def.expr) == .e_runtime_error) continue;
+    var rejected_defs = self.rejected_destructure_defs.iterator();
+    while (rejected_defs.next()) |entry| {
+        if (entry.value_ptr.* == .retired) continue;
+        entry.value_ptr.* = .retired;
+        const def = self.cir.store.getDef(entry.key_ptr.*);
         const diagnostic = try self.cir.addDiagnostic(.{ .erroneous_value_expr = .{
             .region = self.cir.store.getExprRegion(def.expr),
         } });
@@ -51239,6 +51316,14 @@ fn checkReturnRelation(
     env: *Env,
     target: ResultTarget,
 ) std.mem.Allocator.Error!void {
+    // A returned value's relation belongs to the returned expression, not to
+    // the frame that runs it: an inferred function relates its deferred
+    // returns in the lambda's frame (`processReturnConstraints`), and a
+    // requirement such a relation makes concrete fails at, and retires, the
+    // returned expression alone, as it does for an annotated `return`.
+    const frame_source_expr = self.instantiation_source_expr;
+    defer self.instantiation_source_expr = frame_source_expr;
+    self.instantiation_source_expr = actual_expr;
     if (try self.relateWidenedResultValue(expected, actual_expr, env, ctx, target)) |_| return;
     const result = try self.unifyReturnContribution(expected, ModuleEnv.varFrom(actual_expr), env, ctx);
     if (result.isProblem()) {
@@ -61578,6 +61663,25 @@ test "literal pattern recovery preserves a generalized definition after a reject
         found_generalized_pattern = true;
     }
     try std.testing.expect(found_generalized_pattern);
+}
+
+test "literal pattern recovery retires a rejected destructure whose malformed RHS is already a runtime error" {
+    const TestEnv = @import("test/TestEnv.zig");
+    // The binding has no right-hand side, so canonicalization makes it a
+    // runtime error before checking rejects the out-of-range pattern literal.
+    var test_env = try TestEnv.init("Repro",
+        \\{ a: 1000.U8 } =
+    );
+    defer test_env.deinit();
+    try std.testing.expect(test_env.checker.problems.len() != 0);
+    for (test_env.module_env.store.literalDispatchPlans()) |plan| {
+        try std.testing.expect(plan.patternFailureOwner(&test_env.module_env.store) == null);
+    }
+    var retired_patterns: usize = 0;
+    for (test_env.checker.retired_literal_dispatch_plans.items) |plan| {
+        if (plan.patternFailureOwner(&test_env.module_env.store) != null) retired_patterns += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), retired_patterns);
 }
 
 test "literal dispatch finalization records builtin direct resolution" {

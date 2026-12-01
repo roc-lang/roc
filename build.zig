@@ -2306,8 +2306,7 @@ pub fn build(b: *std.Build) void {
         .system_llvm
     else
         .downloaded_bundle;
-    // Since zig afl is broken currently, default to system afl.
-    const use_system_afl = b.option(bool, "system-afl", "Attempt to automatically detect and use system installed afl++") orelse true;
+    const use_system_afl = b.option(bool, "system-afl", "Use the system's AFL++ for fuzzing instead of building AFL++ from source") orelse true;
 
     if (user_llvm_path) |path| {
         // Even if the llvm backend is not enabled, still add the llvm path.
@@ -5234,6 +5233,17 @@ pub fn build(b: *std.Build) void {
 
     const fuzz = b.option(bool, "fuzz", "Build fuzz targets including AFL++ and tooling") orelse false;
     const is_windows = target.result.os.tag == .windows;
+    // A distro AFL++'s afl-compiler-rt.o is built against glibc (it calls
+    // glibc's fortified `__snprintf_chk`), so it cannot link into a musl
+    // fuzz executable, the default Linux target.
+    if (fuzz and use_system_afl and !no_bin and isNativeishOrMusl(target) and
+        target.result.os.tag == .linux and target.result.abi.isMusl())
+    {
+        std.log.err("-Dfuzz with system AFL++ needs a glibc target on Linux: the system's afl-compiler-rt.o " ++
+            "cannot link into a musl executable. Pass -Dtarget=native-native-gnu (or -Dsystem-afl=false " ++
+            "to build AFL++ from source).", .{});
+        std.process.exit(1);
+    }
 
     // fx platform effectful functions test - only run when not cross-compiling
     if (isNativeishOrMusl(target)) {
@@ -5547,19 +5557,15 @@ pub fn build(b: *std.Build) void {
         std.log.warn("Cross compilation does not support fuzzing (Only building repro executables)", .{});
     } else if (is_windows) {
         // Windows does not support fuzzing - only build repro executables
-    } else if (use_system_afl) {
-        // If we have system afl, no need for llvm-config.
-        build_afl = true;
     } else {
-        // AFL++ does not work with our prebuilt static llvm.
-        // Check for llvm-config program in user_llvm_path or on the system.
-        // If found, let AFL++ use that.
-        if (b.findProgram(.{ .names = &.{"llvm-config"} })) |_| {
-            build_afl = true;
-        } else {
-            std.log.warn("AFL++ requires a full version of llvm from the system or passed in via -Dllvm-path, but `llvm-config` was not found (Only building repro executables)", .{});
-        }
+        build_afl = true;
     }
+    // Built once and shared by every fuzz target. Null until the lazy AFL++
+    // dependencies have been fetched.
+    const vendored_afl: ?VendoredAfl = if (fuzz and build_afl and !no_bin and !use_system_afl)
+        addVendoredAfl(b, target)
+    else
+        null;
 
     const names: []const []const u8 = &.{
         "tokenize",
@@ -5576,6 +5582,7 @@ pub fn build(b: *std.Build) void {
             fuzz,
             build_afl,
             use_system_afl,
+            vendored_afl,
             no_bin,
             run_args,
             target,
@@ -5739,6 +5746,7 @@ fn add_fuzz_target(
     fuzz: bool,
     build_afl: bool,
     use_system_afl: bool,
+    vendored_afl: ?VendoredAfl,
     no_bin: bool,
     run_args: []const []const u8,
     target: ResolvedTarget,
@@ -5798,80 +5806,141 @@ fn add_fuzz_target(
         const fuzz_step = b.step(b.fmt("build-fuzz-{s}", .{name}), b.fmt("Build fuzz executable for {s}", .{name}));
         b.default_step.dependOn(fuzz_step);
 
-        const fuzz_exe = if (target.result.os.tag == .macos)
-            addMacosAflFuzzExe(b, target, .safe, use_system_afl, fuzz_obj) orelse return
-        else
-            addAflFuzzExe(b, target, .safe, use_system_afl, fuzz_obj) orelse return;
+        // Both paths link Zig's own pc-guard instrumentation against
+        // afl-compiler-rt.o, so no afl-cc has to read Zig's LLVM bitcode
+        // (distro AFL++ builds lag Zig's LLVM version). With system AFL++ on
+        // Linux, the build requires the gnu ABI (`-Dtarget=native-native-gnu`)
+        // so the distro's glibc afl-compiler-rt.o links.
+        const fuzz_exe = if (use_system_afl)
+            addSystemAflFuzzExe(b, target, .safe, fuzz_obj) orelse return
+        else blk: {
+            const afl = vendored_afl orelse return;
+            fuzz_step.dependOn(afl.tools);
+            break :blk linkAflFuzzExe(b, target, .safe, afl.afl_kit, afl.compiler_rt, fuzz_obj);
+        };
         const install_fuzz = b.addInstallBinFile(fuzz_exe, name_exe);
         fuzz_step.dependOn(&install_fuzz.step);
         b.getInstallStep().dependOn(&install_fuzz.step);
     }
 }
 
-fn addAflFuzzExe(
-    b: *std.Build,
-    target: ResolvedTarget,
-    optimize: OptimizeMode,
-    use_system_afl: bool,
-    fuzz_obj: *Step.Compile,
-) ?std.Build.LazyPath {
+/// AFL++ built from source (`-Dsystem-afl=false`), so fuzzing needs neither
+/// AFL++ nor LLVM installed on the system.
+///
+/// AFL++'s compiler wrapper and LLVM passes are not built: Zig instruments
+/// the fuzz objects itself, so the fuzz executables need only AFL++'s runtime
+/// (`afl-compiler-rt`), which is plain C. Building the passes would require a
+/// system LLVM whose version could read the bitcode of the Zig in use.
+const VendoredAfl = struct {
+    afl_kit: *std.Build.Dependency,
+    compiler_rt: std.Build.LazyPath,
+    /// Installs `afl-fuzz` and the other AFL++ command line tools to
+    /// `zig-out/AFLplusplus/bin`.
+    tools: *Step,
+};
+
+/// Returns null until the lazy AFL++ dependencies have been fetched.
+fn addVendoredAfl(b: *std.Build, target: ResolvedTarget) ?VendoredAfl {
     const afl_kit = b.lazyDependency("afl_kit", .{}) orelse return null;
+    const afl_src = b.lazyDependency("afl_plusplus", .{}) orelse return null;
 
-    var run_afl_cc: *Step.Run = undefined;
-    if (use_system_afl) {
-        run_afl_cc = b.addSystemCommand(&.{
-            b.findProgram(.{ .names = &.{"afl-cc"} }) orelse @panic("Could not find 'afl-cc', which is required to build"),
-            "-O3",
-        });
-    } else {
-        const afl = afl_kit.builder.lazyDependency("AFLplusplus", .{
+    // Compiled as AFL++'s GNUmakefile.llvm compiles afl-compiler-rt.o.
+    const compiler_rt = b.addObject(.{
+        .name = "afl-compiler-rt",
+        .root_module = b.createModule(.{
             .target = target,
-            .optimize = optimize,
-            .@"llvm-config-path" = &[_][]const u8{},
-        }) orelse return null;
+            .optimize = .fast,
+            .pic = true,
+            .link_libc = true,
+        }),
+    });
+    compiler_rt.root_module.addCSourceFile(.{
+        .file = afl_src.path("instrumentation/afl-compiler-rt.o.c"),
+        .flags = &.{ "-Wno-unused-result", "-Wno-pointer-sign" },
+    });
+    compiler_rt.root_module.addIncludePath(afl_src.path("include"));
+    compiler_rt.root_module.addIncludePath(afl_src.path("instrumentation"));
 
-        const install_tools = b.addInstallDirectory(.{
-            .source_dir = .{ .relative = .{ .base = .install_prefix } },
-            .install_dir = .prefix,
-            .install_subdir = "AFLplusplus",
+    // The tools run on the build host, whatever the fuzz target is. Their
+    // sources and flags follow AFL++'s GNUmakefile (without Python and zlib).
+    const tools = b.step("build-afl-tools", "Build the AFL++ command line tools into zig-out/AFLplusplus/bin");
+    const bin_dir = "AFLplusplus/bin";
+    const tool_flags: []const []const u8 = &.{
+        "-Wno-pointer-sign",
+        "-Wno-variadic-macros",
+        "-Wno-pointer-arith",
+        "-Wno-shift-count-overflow",
+        "-fno-sanitize=undefined",
+        // The install prefix is not known while configuring, so no install
+        // paths are compiled in: the tools find their helpers next to
+        // themselves or through `AFL_PATH`, as AFL++ documents.
+        "-DAFL_PATH=\"\"",
+        "-DBIN_PATH=\"\"",
+        "-DDOC_PATH=\"\"",
+    };
+    const common_sources: []const []const u8 = &.{ "afl-common.c", "afl-sharedmem.c", "afl-forkserver.c", "afl-performance.c" };
+    const fuzz_sources: []const []const u8 = &.{
+        "afl-fuzz.c",       "afl-fuzz-bitmap.c",   "afl-fuzz-cmplog.c", "afl-fuzz-extras.c",
+        "afl-fuzz-init.c",  "afl-fuzz-mutators.c", "afl-fuzz-one.c",    "afl-fuzz-python.c",
+        "afl-fuzz-queue.c", "afl-fuzz-redqueen.c", "afl-fuzz-run.c",    "afl-fuzz-skipdet.c",
+        "afl-fuzz-state.c", "afl-fuzz-stats.c",    "afl-fuzz-statsd.c", "hashmap.c",
+    };
+    const ToolSpec = struct { name: []const u8, sources: []const []const u8 };
+    const tool_specs = [_]ToolSpec{
+        .{ .name = "afl-fuzz", .sources = fuzz_sources },
+        .{ .name = "afl-showmap", .sources = &.{ "afl-showmap.c", "afl-fuzz-mutators.c", "afl-fuzz-python.c" } },
+        .{ .name = "afl-tmin", .sources = &.{"afl-tmin.c"} },
+        .{ .name = "afl-analyze", .sources = &.{"afl-analyze.c"} },
+    };
+    for (tool_specs) |spec| {
+        const tool = b.addExecutable(.{
+            .name = spec.name,
+            .root_module = b.createModule(.{
+                .target = hostToolTarget(b, .fast),
+                .optimize = .fast,
+                .link_libc = true,
+            }),
         });
-
-        install_tools.step.dependOn(afl.builder.getInstallStep());
-        run_afl_cc = Step.Run.create(b, "run afl-cc");
-        run_afl_cc.addFileArg(.{ .relative = .{ .base = .install_bin, .sub_path = "afl-cc" } });
-        run_afl_cc.addArg("-O3");
-        run_afl_cc.step.dependOn(&afl.builder.top_level_steps.get("llvm_exes").?.step);
-        run_afl_cc.step.dependOn(&install_tools.step);
+        tool.root_module.addCSourceFiles(.{ .root = afl_src.path("src"), .files = spec.sources, .flags = tool_flags });
+        tool.root_module.addCSourceFiles(.{ .root = afl_src.path("src"), .files = common_sources, .flags = tool_flags });
+        tool.root_module.addIncludePath(afl_src.path("include"));
+        tool.root_module.linkSystemLibrary("m", .{});
+        const install_tool = b.addInstallArtifact(tool, .{ .dest_dir = .{ .override = .{ .custom = bin_dir } } });
+        tools.dependOn(&install_tool.step);
     }
 
-    run_afl_cc.addArg("-o");
-    const fuzz_exe = run_afl_cc.addOutputFileArg(fuzz_obj.name);
-    run_afl_cc.addFileArg(afl_kit.path("afl.c"));
-    run_afl_cc.addFileArg(bitcodeWithoutObject(fuzz_obj));
-    // ELF linkers resolve libraries left-to-right, so math libraries must follow the bitcode.
-    run_afl_cc.addArg("-lm");
-    run_afl_cc.addArg("-lquadmath");
-
-    return fuzz_exe;
+    return .{
+        .afl_kit = afl_kit,
+        .compiler_rt = compiler_rt.getEmittedBin(),
+        .tools = tools,
+    };
 }
 
-fn addMacosAflFuzzExe(
+fn addSystemAflFuzzExe(
     b: *std.Build,
     target: ResolvedTarget,
     optimize: OptimizeMode,
-    use_system_afl: bool,
     fuzz_obj: *Step.Compile,
 ) ?std.Build.LazyPath {
-    if (!use_system_afl) {
-        std.log.warn("Vendored AFL++ does not currently support macOS fuzz executable linking; use system AFL++", .{});
-        return null;
-    }
-
     const afl_kit = b.lazyDependency("afl_kit", .{}) orelse return null;
     const afl_cc = b.findProgram(.{ .names = &.{"afl-cc"} }) orelse @panic("Could not find 'afl-cc', which is required to build");
     const afl_bin_dir = std.fs.path.dirname(afl_cc) orelse @panic("Could not determine afl-cc directory");
     const afl_compiler_rt = std.Build.LazyPath{ .cwd_relative = b.pathJoin(&.{ afl_bin_dir, "..", "lib", "afl", "afl-compiler-rt.o" }) };
 
+    return linkAflFuzzExe(b, target, optimize, afl_kit, afl_compiler_rt, fuzz_obj);
+}
+
+/// Links a fuzz executable from the fuzz object, instrumented by Zig with
+/// `sanitize_coverage_trace_pc_guard`, AFL++'s runtime, and afl-kit's
+/// `afl.c` driver.
+fn linkAflFuzzExe(
+    b: *std.Build,
+    target: ResolvedTarget,
+    optimize: OptimizeMode,
+    afl_kit: *std.Build.Dependency,
+    afl_compiler_rt: std.Build.LazyPath,
+    fuzz_obj: *Step.Compile,
+) std.Build.LazyPath {
     fuzz_obj.root_module.fuzz = true;
     fuzz_obj.root_module.link_libc = true;
     fuzz_obj.sanitize_coverage_trace_pc_guard = true;

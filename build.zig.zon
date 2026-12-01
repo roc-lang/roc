@@ -27,8 +27,15 @@
     .dependencies = .{
         // Fuzzing only, and lazy, so it never reaches a release binary.
         .afl_kit = .{
-            .url = "https://github.com/bhansconnect/zig-afl-kit/archive/c1f7353e006cf326ffab0a35b6e454cb5d8a5d7b.tar.gz",
-            .hash = "afl_kit-0.1.0-NdJ3csgfAABGuiQ4P99kFuaVSy4DHMilISiGF_VKX3xl",
+            .url = "https://github.com/kristoff-it/zig-afl-kit/archive/e9b5dfc14c06133786a09214709316dc9fb54bd9.tar.gz",
+            .hash = "afl_kit-0.1.0-NdJ3ctQfAACNK1UANoF4pwkWOdW-JGLXHby9OE9-xMPq",
+            .lazy = true,
+        },
+        // AFL++ sources, built by build.zig for the vendored (`-Dsystem-afl=false`)
+        // fuzzing path. Fuzzing only, and lazy, so it never reaches a release binary.
+        .afl_plusplus = .{
+            .url = "https://github.com/AFLplusplus/AFLplusplus/archive/v4.21c.tar.gz",
+            .hash = "N-V-__8AAKE4uAAJZgEcPdaXnWqoj-IwYf3G2h9YSm-x92gg",
             .lazy = true,
         },
         // The `roc_deps_*` archives below carry prebuilt LLVM, LLD, Binaryen and

@@ -10019,7 +10019,7 @@ pub const Builder = struct {
         if (values.len != 0) {
             const record_layout = try self.captureLayout(capture_types, words.len);
             const record = try self.closedLocal(record_layout);
-            try self.emitLinear(.{ .assign_struct = .{ .target = record, .fields = try self.store.addLocalSpan(values), .next = undefined } });
+            try self.emitStruct(record, values);
             capture = record;
             capture_layout = record_layout;
             const layouts = &self.program.result.layouts;
@@ -10128,7 +10128,7 @@ pub const Builder = struct {
             if (self.store.localDyn(local)) |dyn| {
                 try self.emitDyn(local, .{ .record = .{ .desc = dyn.desc, .fields = try self.store.addLocalSpan(args) } });
             } else {
-                try self.emitLinear(.{ .assign_struct = .{ .target = local, .fields = try self.store.addLocalSpan(args), .next = undefined } });
+                try self.emitStruct(local, args);
             }
             record = local;
         }
@@ -10323,6 +10323,15 @@ pub const Builder = struct {
         try self.pushValue(try self.buildStruct(ty, slots));
     }
 
+    /// Assign `target` the struct of `fields`. A struct whose committed
+    /// layout is zero-sized stores no fields, so its `assign_struct` names
+    /// none, as every LIR producer writes it and every consumer reads it.
+    fn emitStruct(self: *Builder, target: LocalId, fields: []const LocalId) Allocator.Error!void {
+        const stored = self.program.result.layouts.getLayout(self.store.getLocal(target).layout_idx).tag != .zst;
+        const span = if (stored) try self.store.addLocalSpan(fields) else LIR.LocalSpan.empty();
+        try self.emitLinear(.{ .assign_struct = .{ .target = target, .fields = span, .next = undefined } });
+    }
+
     /// A record or tuple of `ty` from its fields in checked field order.
     pub fn buildStruct(self: *Builder, ty: TypeId, fields: []const LocalId) Allocator.Error!LocalId {
         const target = try self.localOf(ty, .frame);
@@ -10338,7 +10347,7 @@ pub const Builder = struct {
                 else
                     field;
             }
-            try self.emitLinear(.{ .assign_struct = .{ .target = target, .fields = try self.store.addLocalSpan(slots), .next = undefined } });
+            try self.emitStruct(target, slots);
         } else {
             try self.emitDyn(target, .{ .record = .{ .desc = try self.descOf(ty), .fields = try self.store.addLocalSpan(fields) } });
         }
@@ -10406,7 +10415,7 @@ pub const Builder = struct {
                 slot.* = try self.intoSlot(value, payload_ty, self.structFieldLayout(payload_layout, @intCast(index)));
             }
             const payload_struct = try self.closedLocal(payload_layout);
-            try self.emitLinear(.{ .assign_struct = .{ .target = payload_struct, .fields = try self.store.addLocalSpan(slots), .next = undefined } });
+            try self.emitStruct(payload_struct, slots);
             break :blk payload_struct;
         };
         if (committed.tag != .tag_union) {
@@ -11543,6 +11552,15 @@ pub const Builder = struct {
         const payload_layout = try self.variantPayloadLayout(union_ty, variant);
         const whole = LIR.RefOp.tagPayloadStruct(value, @intCast(variant), @intCast(variant));
         if (payloads.len == 1) return try self.readSlotInto(target, whole, payloads[0], payload_layout);
+        if (payload_layout == .zst) {
+            // A variant whose payloads are all zero-sized commits a
+            // zero-sized payload struct, which has no stored fields to read:
+            // each payload is the zero-sized value of its type, as a field
+            // of a zero-sized record is (`readFieldInto`).
+            if (self.store.getLocal(target).layout_idx != .zst) invariant("a zero-sized variant payload has a payload with storage");
+            try self.emitLinear(.{ .assign_struct = .{ .target = target, .fields = LIR.LocalSpan.empty(), .next = undefined } });
+            return;
+        }
         const payload_struct = try self.closedLocal(payload_layout);
         try self.emitLinear(.{ .assign_ref = .{ .target = payload_struct, .op = whole, .next = undefined } });
         const field_layout = self.structFieldLayout(payload_layout, @intCast(index));

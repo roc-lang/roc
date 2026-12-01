@@ -1783,4 +1783,76 @@ pub const tests = [_]TestCase{
         ,
         .expected = .{ .inspect_str = "120345" },
     },
+    .{
+        // Found by `fuzz-canonicalize`. The request's result is uninhabited
+        // (`Try([], [B([])])`), and the body's own row is narrower than the
+        // composed `?` result, so the body must not be equated with it.
+        .name = "composed try result requested at an uninhabited row lowers its diverging body",
+        .source_kind = .module,
+        .source =
+        \\t = |r| {
+        \\    _ = r ? B
+        \\    crash "x"
+        \\}
+        \\
+        \\main = t(Ok({}))
+        ,
+        .expected = .{ .crash = {} },
+    },
+    .{
+        .name = "composed mapped try result requested at an uninhabited row lowers its diverging body",
+        .source_kind = .module,
+        .source =
+        \\t = |r| {
+        \\    _ = r ? |e| B(e)
+        \\    crash "x"
+        \\}
+        \\
+        \\main = t(Ok({}))
+        ,
+        .expected = .{ .crash = {} },
+    },
+    .{
+        // Found by `fuzz-canonicalize`. `items` reads `elem` at
+        // `[Elemm, Element(p, a)]`: `a` is `items`'s own variable, which each
+        // instance fixes, and `p`, the `_` payload, is decided. Each instance
+        // of `items` reads `elem`'s instance at `p`'s one instantiation.
+        .name = "polymorphic constant read at a decided payload variable restores its instance",
+        .source_kind = .module,
+        .source =
+        \\elem : [Elemm, Element(_b, _a)]
+        \\elem = Elemm
+        \\
+        \\items = match elem {
+        \\    Element(_, x) => [x]
+        \\    Elemm => []
+        \\}
+        \\
+        \\count : List(U64)
+        \\count = items
+        \\
+        \\main = count.len()
+        ,
+        .expected = .{ .inspect_str = "0" },
+    },
+    .{
+        // The scrutinee's row is open past the patterns' tags, and that
+        // tail is decided.
+        .name = "polymorphic constant read at a decided row tail restores its instance",
+        .source_kind = .module,
+        .source =
+        \\elem = Elemm
+        \\
+        \\items = match elem {
+        \\    Element(x) => [x]
+        \\    _ => []
+        \\}
+        \\
+        \\count : List(U64)
+        \\count = items
+        \\
+        \\main = count.len()
+        ,
+        .expected = .{ .inspect_str = "0" },
+    },
 };

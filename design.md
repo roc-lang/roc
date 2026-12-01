@@ -1725,8 +1725,18 @@ checker recovery. The recovery rules:
   relation reads the items up to it, since an erroneous item poisons
   the item type every later item meets; and a conditional's or match's
   branch join reads that branch, and the branches before it only when every
-  one of them is erroneous, since an erroneous branch joins nothing. A
-  dispatch requirement records the relation whose checking queued it, and the
+  one of them is erroneous, since an erroneous branch joins nothing. A block
+  statement is no expression: every relation it makes once its child
+  expression is checked (an expression statement's value related to `{}`, a
+  reassigned or destructured binder, a loop condition, an `expect` body, a
+  returned value) belongs to that child expression, not to the block whose
+  frame resumes the statement, so a requirement such a relation makes
+  concrete fails at, and retires, that expression alone
+  (`Check.resumeBlockStatements`). A returned value's relation to its
+  function's result belongs to the returned expression wherever it runs,
+  including an inferred function's deferred returns, which relate in the
+  lambda's frame (`Check.checkReturnRelation`).
+  A dispatch requirement records the relation whose checking queued it, and the
   problems its resolution reports belong to that relation. An expression's own
   dispatch (an operator, a unary operator, or a method call) is the exception:
   when its receiver is still open as the expression is checked, the
@@ -1796,6 +1806,9 @@ checker recovery. The recovery rules:
   its binders are erroneous and the declaration is a runtime error.
 - An expression statement whose expression's checked type contains an error
   is a runtime error; it introduces no `{}` relation for that expression.
+  Likewise a reassignment whose value's checked type contains an error is a
+  runtime error and relates nothing to its `var`, so an uninitialized `var`
+  typed only by such reassignments keeps no erroneous type.
 - A pattern rejected while it is checked binds nothing. Each name it
   introduces is erroneous, and its solved class is marked `.err`: no owner has
   related the pattern to a value, an annotation, or a use yet, so that class
@@ -3813,6 +3826,10 @@ or return, grouping parentheses preserve it, and an `if` with an `else` or
 a `match` propagates it to its branch bodies. A return's operand also occupies
 that position. Bindings, operands of other expressions, conditions, guards,
 loops and `if` without `else` do not propagate it. Nested lambdas start their own independent result positions.
+A return in such a position is still not redundant when deleting its keyword
+would join its operand to a multiline string: the token before the keyword
+(after any redundant `return` keywords it follows) ends a multiline string
+line, and the operand starts with a multiline string, which would continue it.
 Canonicalization consumes this inventory to warn on redundant returns and to
 canonicalize each one to its operand, so a redundant `return` produces the same
 CIR, types and generated code as the program written without it; no later stage
@@ -7244,7 +7261,14 @@ lowered at a use of a name it binds, is named by that use's edge
 (`BodyContext.destructured_alias_use`). A forwarded use in a specialization of
 a top-level scheme reads the instance its closed type names: the variables
 the instance is forwarded over are the scheme's, which the specialization
-fixes. A read that finds no instance is a compiler bug, with one exception:
+fixes, and every other variable of the read's type is decided (Decided
+Variables), which checking sealed the instance's root at its one
+instantiation. The read takes that instantiation for those variables before
+it compares types (`InstGraph.specializationChoiceTypeViewForNode`), as the
+graph's relation freeze would give them; `items = match node { Leaf(_, x)
+=> [x], Empty => [] }` reads `node` at `Leaf`'s `_` payload, which no
+instance of `items` fixes. A read that finds no instance is a compiler bug,
+with one exception:
 inspection's call of a `to_inspect` override whose owner takes type arguments
 (`T(a) -> Str`) computes the binding it is bound to in place
 (`InstanceRead.open_inspect_override`). Inspection reaches the owner at
@@ -8378,7 +8402,11 @@ right-hand side can be stored. After the pattern checks successfully, the
 checker selects one pattern-extraction root for each binder, carrying the shared
 right-hand side and complete scrutinee pattern. Those roots are emitted in
 dependency-first order and later lookups resolve through the selected binder,
-never as runtime-local pattern references.
+never as runtime-local pattern references. A top-level destructure whose
+pattern binds nothing (`Pair(_, _) = value`) has no extraction root, so when
+exhaustiveness leaves it for compile-time evaluation the checker selects a
+validation-only root for it instead (below): its demand, like a runtime
+destructure's, does not depend on whether the pattern contains a binder.
 
 These top-level extraction roots are required binding definitions, not optional
 runtime-body hoists. Post-solve pruning must retain every well-checked top-level
@@ -8421,6 +8449,19 @@ code can reach is decided statically even when it was classified for empirical
 validation, because runtime code can arrive there with any value of its type.
 Empirical validation decides only the sites that compile-time evaluation alone
 reaches.
+
+One site can be evaluated by more than one root. Every pattern root of a
+top-level destructure matches the shared right-hand side against the complete
+pattern, so a site the first of them replaces is evaluated by each: checked
+publication names all of them in the site's `compile_time_replaced_by_roots`
+policy, the first being the root that replaces the site's source occurrence,
+and any of them may decide it. Every instance root of a polymorphic constant
+runs the constant's body. (A function's sites are checked as runtime code, so
+checking reports a missing case there statically, and a root reaching it
+crashes.) The first failure reports the site's diagnostic; it stays pending,
+marked reported, so each later root's identical failure matches it and
+reports nothing more (`appendCompileTimeExhaustivenessProblem`). Pinned by
+`src/compile/test/shared_exhaustiveness_site_test.zig`.
 
 A requested callable binding root replaces its source occurrence too: runtime
 code reads the root's completed callable instead of computing it, so the
@@ -19556,12 +19597,21 @@ is filed per strategy only because of its stored images, Stored Images).
   its one instantiation, so `_made = make("good")` with `make : Str ->
   Sql(a)` and nothing else fixing `a` has a root at `Sql([])`. An
   instantiation at an open type, one naming a variable that a scheme around
-  the edge quantifies and otherwise only decided variables, is forwarded:
-  the value is one of the enclosing scheme's own literal arguments
-  (`.forwarded`). An instantiation at a type naming a variable that no scheme
-  around the edge quantifies and that is not decided (a use's constrained or
-  numeric-default copy that nothing relates to the program) is fixed by no
-  use. When the literal's own type is that copy, as in `_ = local` for a
+  the edge quantifies, is forwarded: the value is one of the enclosing
+  scheme's own literal arguments (`.forwarded`), because each instantiation
+  of that scheme fixes the variable. This holds whatever else the type
+  names. A variable beside it that is not decided stays in the forwarded
+  type, and the edge where every quantified variable is fixed seals it as
+  below; sealing it at the inner edge would give every instantiation of the
+  enclosing scheme one root at a type still naming that scheme's variable,
+  which no evaluation can close (`items = match tagged(node) { Branch(_,
+  x) => [x], _ => [] }`, where a where clause of `tagged` constrains
+  `Branch`'s first payload, reads `node` at `[Branch(p, x), ..]`:
+  `items` quantifies `x`, and nothing quantifies or decides `p`). An
+  instantiation at a type naming no variable a scheme
+  around the edge quantifies but one that is not decided (a use's
+  constrained or numeric-default copy that nothing relates to the program)
+  is fixed by no use. When the literal's own type is that copy, as in `_ = local` for a
   generalized local function nothing calls, the copy is the conversion's
   dispatcher, which checking left undefaulted, so no value reaches the
   conversion (the unpinned-dispatch rule, `unpinnedDispatchResolution`)
@@ -19575,7 +19625,12 @@ is filed per strategy only because of its stored images, Stored Images).
   argument root's, which the root's wrapper restores for every reader. A
   sealed root is always requested, although its type is not concrete. A
   polymorphic constant's instance at such a type is a sealed root too, and
-  reads restore it: a constant is never `.unbound`. A
+  reads restore it: a constant is never `.unbound`. Monotype relates such
+  a read to the root's type with each variable no use fixes at the one type
+  it gives an unresolved checked variable (`constantInstanceRootMono`),
+  which is the type the root's own request lowers to and the one a reading
+  body's relation freeze gives the same variable; measuring it as a closed
+  type would find none. A
   template's `literal_argument_demand` lists the
   roots its edges read, so compile-time evaluation orders them before any
   evaluation of the template.

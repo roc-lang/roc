@@ -11128,7 +11128,7 @@ fn hashExhaustivenessSitesForView(
         hashOptionalU32IntoSha256(hasher, if (site.checked_expr.get()) |expr| @backingInt(expr) else null);
         hashOptionalU32IntoSha256(hasher, if (site.checked_pattern.get()) |pattern| @backingInt(pattern) else null);
         hashExhaustivenessOwnerIntoSha256(hasher, site.owner);
-        hashExhaustivenessPolicyIntoSha256(hasher, site.policy);
+        hashExhaustivenessPolicyIntoSha256(hasher, view.exhaustiveness_sites, site.policy);
     }
 }
 
@@ -11163,12 +11163,15 @@ fn hashExhaustivenessOwnerIntoSha256(
 
 fn hashExhaustivenessPolicyIntoSha256(
     hasher: *base.Sha256,
+    sites: *const check.CheckedArtifact.CheckedExhaustivenessSiteTable,
     policy: check.CheckedArtifact.ExhaustivenessResolutionPolicy,
 ) void {
     switch (policy) {
-        .compile_time_replaced_by_root => |root| {
+        .compile_time_replaced_by_roots => |span| {
+            const roots = sites.replacingRoots(span);
             hashU32IntoSha256(hasher, 0);
-            hashU32IntoSha256(hasher, @backingInt(root));
+            hashU32IntoSha256(hasher, @intCast(roots.len));
+            for (roots) |root| hashU32IntoSha256(hasher, @backingInt(root));
         },
         .compile_time_only => hashU32IntoSha256(hasher, 1),
         .runtime_reachable => hashU32IntoSha256(hasher, 2),

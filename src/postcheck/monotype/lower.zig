@@ -32160,12 +32160,18 @@ const BodyContext = struct {
         }
 
         lowering.declared_ret_node = try ret_cell.toGraphNode(self.graph);
-        // A runtime error body produces no value, and its checked type can
-        // contain the error it was retired for, so it takes the declared
-        // result's cell like any other consumer's representation.
+        // A request at an uninhabited result is completed by the lambda's own
+        // checked result. That is the function's result, not the body's: a
+        // composed `?` result includes the body's row rather than equals it
+        // (design.md "Try Return-Row Composition"), and every return of the
+        // lambda, the body's included, targets it. A runtime error body
+        // produces no value, and its checked type can contain the error it
+        // was retired for, so it takes the declared result's cell like any
+        // other consumer's representation.
+        const fn_ret_ty = self.checkedFunctionType(checkedExpr(self.view, lambda_id).ty).ret;
         lowering.body_ret_cell = if (checkedExpr(self.view, ExprSite.read(checked_body)).data != .runtime_error and
             try self.nodeIsProvenUninhabited(lowering.declared_ret_node))
-            DraftTypeCell.fromGraphNode(try self.lowerTypeNode(checkedExpr(self.view, ExprSite.read(checked_body)).ty))
+            DraftTypeCell.fromGraphNode(try self.lowerTypeNode(fn_ret_ty))
         else
             ret_cell;
         const body_ret_cell = lowering.body_ret_cell;
@@ -32192,7 +32198,6 @@ const BodyContext = struct {
             return lowering;
         }
         const body_ty = checkedExpr(self.view, ExprSite.read(checked_body)).ty;
-        const fn_ret_ty = self.checkedFunctionType(checkedExpr(self.view, lambda_id).ty).ret;
         if (resolvedPayload(self.view, body_ty).root == resolvedPayload(self.view, fn_ret_ty).root or
             try self.coercedValueTakesRow(ExprSite.read(checked_body), lowering.declared_ret_node))
         {
@@ -49049,7 +49054,8 @@ const BodyContext = struct {
     /// polymorphic (design.md "Polymorphic Constants"): the instance root
     /// the read's edge names, through the edges of the scopes it forwards
     /// the instance to, or the one the read's closed type names, as a
-    /// literal's root is read (`restoredLiteralArgument`). Null, and the
+    /// literal's root is read (`restoredLiteralArgument`), each decided
+    /// variable of that type at its one instantiation. Null, and the
     /// reader computes the constant at the read, exactly for a monomorphic
     /// constant (which has no instances), for the instance root's own
     /// evaluation, and for a `.open_inspect_override` read. Any other read
@@ -49069,12 +49075,20 @@ const BodyContext = struct {
         // root, in this body's module, whatever the request's type is
         // resolved to yet.
         if (edge) |use_edge| if (try self.restoredEdgeConstantInstance(view, constant, request_node, use_edge)) |restored| return restored;
-        if (try self.graph.typeIsResolved(request_node)) {
-            const ty = try self.activeTypeFromNode(request_node);
+        // The read's type is closed but for variables no specialization input
+        // reaches: each is decided (design.md "Decided Variables"), and the
+        // instance is the one at its one instantiation, which checking
+        // sealed the instance root's type at. The live cells take that
+        // instantiation before the instance is read at them.
+        if (try self.graph.typeIsSpecializationChoiceDefaultable(request_node)) {
+            const ty = try self.graph.specializationChoiceTypeViewForNode(request_node);
+            if (!try self.graph.typeIsResolved(request_node)) {
+                try relateRequestComponent(self.graph, request_node, try self.graph.importMonoIndependent(ty));
+            }
             for (self.builder.literalArgumentRootIndex().instanceRootsOf(.{ .module = view.key.bytes, .node = @backingInt(constant), .kind = .constant_instance })) |candidate| {
                 const root_view = &self.builder.moduleViews()[candidate.view];
                 const argument = root_view.compile_time_roots.root(candidate.root).literal_argument orelse Common.invariant("a constant instance index entry named a root that is no instance");
-                const root_ty = try self.closedCheckedMonoOf(root_view, argument.ty);
+                const root_ty = try self.constantInstanceRootMono(root_view, argument);
                 if (root_ty != ty and !try self.typeStore().typeEql(self.nameStore(), root_ty, ty)) continue;
                 if (try self.readConstantInstanceRoot(root_view, candidate.root, request_node)) |restored| return restored;
                 Common.invariant("a polymorphic constant's instance root is not evaluated before a program that reads it");
@@ -49084,6 +49098,17 @@ const BodyContext = struct {
             .open_inspect_override => null,
             .named => Common.invariantFmt("a read of polymorphic constant root {d} names no instance (edge {s})", .{ @backingInt(constant), if (edge) |use_edge| @tagName(use_edge) else "none" }),
         };
+    }
+
+    /// The Monotype of the type of a polymorphic constant's instance root
+    /// `argument` of `view`. A sealed root's type still names the variables
+    /// no use fixes (design.md "Literal Arguments"); each takes the one type
+    /// Monotype gives an unresolved checked variable, as it does in the
+    /// root's own request and in every reading body's relation freeze. Any
+    /// other root's type is closed.
+    fn constantInstanceRootMono(self: *BodyContext, view: ModuleView, argument: checked.LiteralArgumentRoot) Allocator.Error!Type.TypeId {
+        if (argument.sealed) return try self.lowerTypeFromView(view, argument.ty);
+        return try self.closedCheckedMonoOf(view, argument.ty);
     }
 
     /// The value of instance root `root_id` of `root_view` at `request_node`:
@@ -49097,7 +49122,7 @@ const BodyContext = struct {
             // closed type, which the read relates to its request as a read
             // of a monomorphic constant's stored value does.
             .const_node => |node| blk: {
-                const stored_node = try self.relateCheckedNodeToProducedValue(request_node, try self.graph.importMonoIndependent(try self.closedCheckedMonoOf(root_view, argument.ty)));
+                const stored_node = try self.relateCheckedNodeToProducedValue(request_node, try self.graph.importMonoIndependent(try self.constantInstanceRootMono(root_view, argument)));
                 try relateRequestComponent(self.graph, request_node, stored_node);
                 break :blk if (root_view.const_store.imageOf(node)) |image|
                     try self.restoredRootImage(root_view, node, image, argument.ty, stored_node)
@@ -49149,7 +49174,7 @@ const BodyContext = struct {
             .discarded, .expect, .runtime => false,
         };
         if (!readable) return null;
-        try relateRequestComponent(self.graph, request_node, try self.graph.importMonoIndependent(try self.closedCheckedMonoOf(self.view, argument.ty)));
+        try relateRequestComponent(self.graph, request_node, try self.graph.importMonoIndependent(try self.constantInstanceRootMono(self.view, argument)));
         return try self.readConstantInstanceRoot(self.view, root_id, request_node);
     }
 

@@ -1716,6 +1716,8 @@ pub const CFStmt = union(enum) {
     },
     assign_struct: struct {
         target: LocalId,
+        /// One per field in checked field order; none when the target's
+        /// layout is zero-sized, which stores no field.
         fields: LocalSpan,
         next: CFStmtId,
     },

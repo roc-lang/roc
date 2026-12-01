@@ -88,10 +88,11 @@ pub fn run(buf: [*]u8, len: isize, debug: bool, mode: Mode) void {
     }
 
     const fuzz_io = std.Io.Threaded.global_single_threaded.io();
-    const abs_paths = FuzzHarness.writeGeneratedFiles(gpa, fuzz_io, switch (mode) {
+    const tmp_root = switch (mode) {
         .well_typed => "/tmp/roc-fuzz-build",
         .type_errors => "/tmp/roc-fuzz-build-errors",
-    }, generated_files) catch @panic("failed to write generated build fuzz source");
+    };
+    const abs_paths = FuzzHarness.writeGeneratedFiles(gpa, fuzz_io, tmp_root, generated_files) catch @panic("failed to write generated build fuzz source");
     defer FuzzHarness.freeGeneratedPaths(gpa, abs_paths);
 
     const cwd = std.Io.Dir.cwd().realPathFileAlloc(fuzz_io, ".", gpa) catch @panic("failed to resolve cwd");
@@ -99,6 +100,8 @@ pub fn run(buf: [*]u8, len: isize, debug: bool, mode: Mode) void {
 
     var build_env = BuildEnv.init(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, fuzz_io, .lss) catch @panic("OOM during BuildEnv init");
     defer build_env.deinit();
+
+    FuzzHarness.isolatePackages(&build_env, tmp_root);
 
     build_env.discoverDependencies(abs_paths[app_index]) catch |err| switch (err) {
         error.OutOfMemory => @panic("OOM during generated app discovery"),
