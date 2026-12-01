@@ -4893,6 +4893,7 @@ fn ScratchSlot(comptime T: type) type {
 /// the builder's allocator, so any context may release what another took.
 const TaskStorage = struct {
     inst_frames: std.ArrayList(std.ArrayList(BodyContext.InstFrame)) = .empty,
+    evidence_frames: std.ArrayList(std.ArrayList(BodyContext.EvidenceFrame)) = .empty,
     contexts: BoxPool(BodyContext) = .{},
     blocks: BoxPool(BodyContext.BlockTask) = .{},
     nested_fns: BoxPool(BodyContext.NestedFnTask) = .{},
@@ -4902,6 +4903,21 @@ const TaskStorage = struct {
     nominals: BoxPool(BodyContext.InstNominalTask) = .{},
     declared_orders: BoxPool(BodyContext.InstDeclaredOrderTask) = .{},
     decl_backings: BoxPool(BodyContext.InstDeclBackingTask) = .{},
+    produced_values: BoxPool(BodyContext.ProducedValueTask) = .{},
+    relates: BoxPool(BodyContext.RelateTask) = .{},
+    dispatch_results: BoxPool(BodyContext.DispatchResultTask) = .{},
+    instantiate_calls: BoxPool(BodyContext.InstantiateCallTask) = .{},
+    instantiate_dispatches: BoxPool(BodyContext.InstantiateDispatchTask) = .{},
+    interpolations: BoxPool(BodyContext.InterpolationLowerTask) = .{},
+    matches: BoxPool(BodyContext.MatchTask) = .{},
+    closed_procedures: BoxPool(BodyContext.ClosedProcedureTask) = .{},
+    calls: BoxPool(BodyContext.CallLowerTask) = .{},
+    ifs: BoxPool(BodyContext.IfTask) = .{},
+    constructors: BoxPool(BodyContext.ConstructorTask) = .{},
+    materializes: BoxPool(BodyContext.MaterializeTask) = .{},
+    dispatches: BoxPool(BodyContext.DispatchLowerTask) = .{},
+    draft_callables: BoxPool(BodyContext.DraftCallablesTask) = .{},
+    callsite_intrinsics: BoxPool(BodyContext.CallsiteIntrinsicTask) = .{},
 
     const info = @typeInfo(TaskStorage).@"struct";
 
@@ -4915,8 +4931,12 @@ const TaskStorage = struct {
     fn deinit(self: *TaskStorage, allocator: Allocator) void {
         for (self.inst_frames.items) |*frames| frames.deinit(allocator);
         self.inst_frames.deinit(allocator);
+        for (self.evidence_frames.items) |*frames| frames.deinit(allocator);
+        self.evidence_frames.deinit(allocator);
         inline for (info.field_names, info.field_types) |name, FieldType| {
-            if (FieldType != @TypeOf(self.inst_frames)) @field(self, name).deinit(allocator);
+            if (FieldType != @TypeOf(self.inst_frames) and FieldType != @TypeOf(self.evidence_frames)) {
+                @field(self, name).deinit(allocator);
+            }
         }
     }
 };
@@ -15173,14 +15193,14 @@ const Builder = struct {
             defer frozen_field_defaults.deinit(self.allocator);
             ctx.frozen_field_defaults = &frozen_field_defaults;
 
-            const lowered = (try ctx.runLower(.{ .callsite_intrinsic = .{
+            const lowered = (try ctx.runLower(.{ .callsite_intrinsic = try ctx.boxLowerTask(BodyContext.CallsiteIntrinsicTask, .{
                 .intrinsic = boundary.intrinsic,
                 .checked_expr_id = boundary.checked_expr_id,
                 .source_fn_ty = boundary.source_fn_ty,
                 .operands = boundary.operands,
                 .callable_node = boundary.callable_node,
                 .deferred_body = .{ .pre_lowered_args = boundary.pre_lowered_args },
-            } })).exprValue();
+            }) })).exprValue();
             var lowered_expr = body_draft.exprs.items[@backingInt(lowered)];
             const reserved_cell = body_draft.exprs.items[@backingInt(boundary.expr)].ty;
             const reserved_ty = try reserved_cell.seal(graph, sealer);
@@ -23793,11 +23813,7 @@ const BodyContext = struct {
         self.pattern_literal_guards.deinit(self.allocator);
         self.optional_destruct_binds.deinit(self.allocator);
         self.loop_contexts.deinit(self.allocator);
-        self.analysis_memo.deinit(self.allocator);
-        self.completion_scratch.deinit(self.allocator);
         self.releaseMemos();
-        self.node_uninhabited_scratch.deinit(self.allocator);
-        self.pattern_uninhabited_scratch.deinit(self.allocator);
         self.instantiation.deinit();
         self.local_proc_contexts.deinit();
         self.typed_binders.deinit();
@@ -28695,9 +28711,13 @@ const BodyContext = struct {
         ret: InstResult,
     };
 
-    /// The per-body memo maps the builder pools across body contexts.
+    /// The per-body memo maps and scratch buffers the builder pools across body contexts.
     const Memos = struct {
         explicit_binding_memo: collections.DenseMapUnmanaged(CIR.Pattern.Idx, bool) = .empty,
+        analysis_memo: AnalysisMemo = .{},
+        completion_scratch: CompletionScratch = .{},
+        node_uninhabited_scratch: NodeUninhabitedScan.Evaluation.Scratch = .{},
+        pattern_uninhabited_scratch: PatternUninhabitedScan.Evaluation.Scratch = .{},
 
         /// The chunk-directory span past which a released map gives up its
         /// pages instead of keeping them for the next body.
@@ -28705,23 +28725,44 @@ const BodyContext = struct {
 
         fn deinit(self: *Memos, allocator: Allocator) void {
             self.explicit_binding_memo.deinit(allocator);
+            self.analysis_memo.deinit(allocator);
+            self.completion_scratch.deinit(allocator);
+            self.node_uninhabited_scratch.deinit(allocator);
+            self.pattern_uninhabited_scratch.deinit(allocator);
         }
     };
 
     fn installMemos(self: *BodyContext, memos: Memos) void {
         self.explicit_binding_memo = memos.explicit_binding_memo;
+        self.analysis_memo = memos.analysis_memo;
+        self.completion_scratch = memos.completion_scratch;
+        self.node_uninhabited_scratch = memos.node_uninhabited_scratch;
+        self.pattern_uninhabited_scratch = memos.pattern_uninhabited_scratch;
     }
 
-    /// Empty this body's memo maps and return them to the builder's pool.
+    /// Empty this body's memo maps and scratch buffers and return them to the builder's pool.
     fn releaseMemos(self: *BodyContext) void {
+        const allocator = self.builder.allocator;
         var memos: Memos = .{
             .explicit_binding_memo = self.explicit_binding_memo,
+            .analysis_memo = self.analysis_memo,
+            .completion_scratch = self.completion_scratch,
+            .node_uninhabited_scratch = self.node_uninhabited_scratch,
+            .pattern_uninhabited_scratch = self.pattern_uninhabited_scratch,
         };
+        self.explicit_binding_memo = .empty;
+        self.analysis_memo = .{};
+        self.completion_scratch = .{};
+        self.node_uninhabited_scratch = .{};
+        self.pattern_uninhabited_scratch = .{};
         // A pooled map keeps the pages of a body-sized key range, not every
         // page any body ever touched.
-        const allocator = self.builder.allocator;
         memos.explicit_binding_memo.clearRetainingAtMost(allocator, Memos.retained_chunks);
-        self.builder.body_memo_pool.append(self.builder.allocator, memos) catch memos.deinit(self.builder.allocator);
+        memos.analysis_memo.proofs.resetForReuse(allocator);
+        memos.analysis_memo.dependencies.clearRetainingCapacity();
+        memos.analysis_memo.entries.clearRetainingCapacity();
+        memos.analysis_memo.depth = 0;
+        self.builder.body_memo_pool.append(allocator, memos) catch memos.deinit(allocator);
     }
 
     fn runInst(self: *BodyContext, root: InstTask) Allocator.Error!InstResult {
@@ -32467,13 +32508,19 @@ const BodyContext = struct {
     };
 
     fn hostedEvidenceTask(self: *BodyContext, root: EvidenceTask) Allocator.Error!LowerTask {
+        errdefer {
+            var unstarted: EvidenceFrame = .{ .ctx = self, .task = root };
+            self.releaseEvidenceFrame(&unstarted);
+        }
         return .{ .hosted_evidence = try self.boxLowerTask(HostedEvidenceTask, .{ .root = root }) };
     }
 
     fn stepHostedEvidence(self: *BodyContext, task: *HostedEvidenceTask) Allocator.Error!LowerStep {
         if (!task.started) {
-            task.started = true;
+            const spare = &self.builder.task_storage.evidence_frames;
+            task.frames = spare.pop() orelse .empty;
             try task.frames.append(self.allocator, .{ .ctx = self, .task = task.root });
+            task.started = true;
         }
         return switch (try self.driveEvidence(&task.frames)) {
             .done => |result| .{ .ret = .{ .evidence = result } },
@@ -32500,7 +32547,7 @@ const BodyContext = struct {
 
     /// Draft the listed callables, then run `then`. Takes ownership of
     /// `drafts`.
-    fn draftCallablesThen(self: *BodyContext, drafts: []DraftNestedCallable, then: @FieldType(DraftCallablesTask, "then")) LowerStep {
+    fn draftCallablesThen(self: *BodyContext, drafts: []DraftNestedCallable, then: @FieldType(DraftCallablesTask, "then")) Allocator.Error!LowerStep {
         if (drafts.len == 0) {
             self.allocator.free(drafts);
             if (then) |task| return requestLowerTask(self, switch (task) {
@@ -32508,7 +32555,8 @@ const BodyContext = struct {
                 .uninhabited_dispatch => |uninhabited| .{ .uninhabited_dispatch = uninhabited },
             });
         }
-        return requestLowerTask(self, .{ .draft_callables = .{ .drafts = drafts, .then = then } });
+        errdefer self.allocator.free(drafts);
+        return try requestLowerBoxed(self, .draft_callables, DraftCallablesTask{ .drafts = drafts, .then = then });
     }
 
     fn stepDraftCallables(self: *BodyContext, frame: *LowerFrame, task: *DraftCallablesTask) Allocator.Error!LowerStep {
@@ -32525,6 +32573,7 @@ const BodyContext = struct {
         self.allocator.free(task.drafts);
         task.drafts = &.{};
         const next = then orelse return .{ .ret = .{ .evidence = .none } };
+        self.destroyLowerTaskBox(task);
         frame.cursor = 0;
         frame.task = switch (next) {
             .prepared_operands => |prepared| .{ .prepared_operands = prepared },
@@ -32618,7 +32667,7 @@ const BodyContext = struct {
                     .immediate_result => break :blk null,
                     .materialized => |request| {
                         task.stage = .body;
-                        return requestLowerTask(draft.nested_ctx, .{ .materialize = .{ .root = request } });
+                        return try requestLowerBoxed(draft.nested_ctx, .materialize, MaterializeTask{ .root = request });
                     },
                     .child => |child| {
                         task.stage = .body;
@@ -32695,11 +32744,15 @@ const BodyContext = struct {
         /// `exprCallArgumentEvidenceNode`
         argument_evidence: struct { expr: ExprSite, argument_node: NodeId = undefined },
         /// `exprProducedValueEvidenceNode`
-        produced_value: ProducedValueTask,
+        /// Stored by pointer: frames copy their task, and this variant is far
+        /// larger than every other evidence task.
+        produced_value: *ProducedValueTask,
         /// `dispatchResultTypeNodeInPhase`, including its callable relation.
-        dispatch_result: DispatchResultTask,
+        /// Stored by pointer.
+        dispatch_result: *DispatchResultTask,
         /// `callableDispatchResultTypeNodeInPhase`
-        callable_dispatch_result: DispatchResultTask,
+        /// Stored by pointer.
+        callable_dispatch_result: *DispatchResultTask,
         /// An interpolation's value: the result of the assembler its
         /// conversion's dispatch returns.
         interpolation_result: InterpolationResultTask,
@@ -32710,9 +32763,11 @@ const BodyContext = struct {
         /// `directCallTypeNode`
         direct_call_type: DirectCallTask,
         /// `instantiateCallNodeFromCallerAtNode`, run on the callee context.
-        instantiate_call: InstantiateCallTask,
+        /// Stored by pointer.
+        instantiate_call: *InstantiateCallTask,
         /// `instantiateCallableDispatchPlanCallNodeFromCallerAtNode`, run on the callee context.
-        instantiate_dispatch: InstantiateDispatchTask,
+        /// Stored by pointer.
+        instantiate_dispatch: *InstantiateDispatchTask,
         /// `fieldAccessTypeNode`
         field_access: struct { checked_ty: checked.CheckedTypeId, access: CheckedFieldAccess, expected_ty: ?Type.TypeId },
         /// `tupleAccessTypeNode`
@@ -32724,7 +32779,8 @@ const BodyContext = struct {
         /// Expressions related to their request nodes.
         prepare_span: PrepareArgsTask,
         /// `relateExprAtNode`
-        relate: RelateTask,
+        /// Stored by pointer.
+        relate: *RelateTask,
     };
 
     const ProducedValueTask = struct {
@@ -32866,17 +32922,44 @@ const BodyContext = struct {
         draft_nested: DraftNestedCallable,
     };
 
+    fn boxEvidenceTask(ctx: *BodyContext, comptime T: type, task: T) Allocator.Error!*T {
+        const boxed = try ctx.builder.task_storage.pool(T).create(ctx.allocator);
+        boxed.* = task;
+        return boxed;
+    }
+
+    fn destroyEvidenceTaskBox(ctx: *BodyContext, task: anytype) void {
+        ctx.builder.task_storage.pool(@TypeOf(task.*)).destroy(ctx.allocator, task);
+    }
+
     fn evidenceCall(ctx: *BodyContext, task: EvidenceTask) EvidenceStep {
         return .{ .call = .{ .ctx = ctx, .task = task } };
+    }
+
+    fn evidenceCallBoxed(ctx: *BodyContext, comptime tag: std.meta.Tag(EvidenceTask), task: anytype) Allocator.Error!EvidenceStep {
+        return evidenceCall(ctx, @unionInit(EvidenceTask, @tagName(tag), try ctx.boxEvidenceTask(@TypeOf(task), task)));
     }
 
     /// Run an evidence computation to completion on an explicit frame stack,
     /// drafting each nested callable it needs in place.
     fn runEvidence(self: *BodyContext, root: EvidenceTask) Allocator.Error!EvidenceResult {
-        var frames: std.ArrayList(EvidenceFrame) = .empty;
-        defer frames.deinit(self.allocator);
+        const spare = &self.builder.task_storage.evidence_frames;
+        spare.ensureUnusedCapacity(self.allocator, 1) catch |err| {
+            var unstarted: EvidenceFrame = .{ .ctx = self, .task = root };
+            self.releaseEvidenceFrame(&unstarted);
+            return err;
+        };
+        var frames: std.ArrayList(EvidenceFrame) = spare.pop() orelse .empty;
+        defer {
+            frames.clearRetainingCapacity();
+            spare.appendAssumeCapacity(frames);
+        }
         errdefer releaseEvidenceFrames(&frames);
-        try frames.append(self.allocator, .{ .ctx = self, .task = root });
+        frames.append(self.allocator, .{ .ctx = self, .task = root }) catch |err| {
+            var unstarted: EvidenceFrame = .{ .ctx = self, .task = root };
+            self.releaseEvidenceFrame(&unstarted);
+            return err;
+        };
         while (true) switch (try self.driveEvidence(&frames)) {
             .done => |result| return result,
             .draft_nested => |request| try request.ctx.ensureNestedCallableAtNode(request.expr, request.request_fn_node),
@@ -32925,16 +33008,18 @@ const BodyContext = struct {
     fn releaseEvidenceFrame(self: *BodyContext, frame: *EvidenceFrame) void {
         switch (frame.task) {
             .type_node => |*task| task.timing.end(),
-            .relate => |*task| {
+            .relate => |task| {
                 if (task.call_ctx) |call_ctx| self.destroyCallContext(call_ctx);
                 task.call_ctx = null;
                 if (task.construction) |*construction| construction.deinit(self.allocator);
                 task.construction = null;
                 task.timing.end();
+                self.destroyEvidenceTaskBox(task);
             },
-            .dispatch_result, .callable_dispatch_result => |*task| {
+            .dispatch_result, .callable_dispatch_result => |task| {
                 if (task.call_ctx) |call_ctx| self.destroyCallContext(call_ctx);
                 task.call_ctx = null;
+                self.destroyEvidenceTaskBox(task);
             },
             .call_result => |*task| {
                 if (task.call_ctx) |call_ctx| self.destroyCallContext(call_ctx);
@@ -32944,7 +33029,7 @@ const BodyContext = struct {
                 if (task.call_ctx) |call_ctx| self.destroyCallContext(call_ctx);
                 task.call_ctx = null;
             },
-            .produced_value => |*task| {
+            .produced_value => |task| {
                 self.allocator.free(task.produced_nodes);
                 task.produced_nodes = &.{};
                 self.allocator.free(task.produced_fields);
@@ -32953,11 +33038,12 @@ const BodyContext = struct {
                 task.record_labels = null;
                 if (task.base_construction) |*base_fields| base_fields.deinit(self.allocator);
                 task.base_construction = null;
+                self.destroyEvidenceTaskBox(task);
             },
+            .instantiate_call => |task| self.destroyEvidenceTaskBox(task),
+            .instantiate_dispatch => |task| self.destroyEvidenceTaskBox(task),
             .call_evidence,
             .argument_evidence,
-            .instantiate_call,
-            .instantiate_dispatch,
             .field_access,
             .tuple_access,
             .completed_result,
@@ -32994,21 +33080,21 @@ const BodyContext = struct {
             .type_node => |*task| return self.stepTypeNode(frame, task, input),
             .call_evidence => |*task| return self.stepCallEvidence(frame, task.expr, task.expected_ty, input),
             .argument_evidence => |*task| return self.stepArgumentEvidence(frame, task, input),
-            .produced_value => |*task| return self.stepProducedValue(frame, task, input),
-            .dispatch_result => |*task| return self.stepDispatchResult(frame, task, input, true),
-            .callable_dispatch_result => |*task| return self.stepDispatchResult(frame, task, input, false),
+            .produced_value => |task| return self.stepProducedValue(frame, task, input),
+            .dispatch_result => |task| return self.stepDispatchResult(frame, task, input, true),
+            .callable_dispatch_result => |task| return self.stepDispatchResult(frame, task, input, false),
             .interpolation_result => |*task| return self.stepInterpolationResult(frame, task, input),
             .call_result => |*task| return self.stepCallResult(frame, task, input),
             .direct_call_request => |*task| return self.stepDirectCallRequest(frame, task, input),
             .direct_call_type => |*task| return self.stepDirectCallType(frame, task, input),
-            .instantiate_call => |*task| return self.stepInstantiateCall(frame, task, input),
-            .instantiate_dispatch => |*task| return self.stepInstantiateDispatch(frame, task, input),
+            .instantiate_call => |task| return self.stepInstantiateCall(frame, task, input),
+            .instantiate_dispatch => |task| return self.stepInstantiateDispatch(frame, task, input),
             .field_access => |task| return self.stepFieldAccess(frame, task.checked_ty, task.access, task.expected_ty, input),
             .tuple_access => |task| return self.stepTupleAccess(frame, task.checked_ty, task.tuple, task.elem_index, task.expected_ty, input),
             .completed_result => |task| return self.stepCompletedResult(frame, task),
             .prepare_direct_args => |*task| return self.stepPrepareArgs(frame, task, true),
             .prepare_span => |*task| return self.stepPrepareArgs(frame, task, false),
-            .relate => |*task| return self.stepRelate(frame, task, input),
+            .relate => |task| return self.stepRelate(frame, task, input),
         }
     }
 
@@ -33056,9 +33142,9 @@ const BodyContext = struct {
         }
         const next: EvidenceTask = switch (expr.data) {
             .call => |call| .{ .call_result = .{ .expr = expr_id, .checked_ret_ty = expr.ty, .call = call, .expected_ret_ty = null } },
-            .dispatch_call => |plan_node| .{ .dispatch_result = .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_node = null, .phase = .expression_lowering } },
+            .dispatch_call => |plan_node| .{ .dispatch_result = try self.boxEvidenceTask(DispatchResultTask, .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_node = null, .phase = .expression_lowering }) },
             .interpolation => |interpolation| .{ .interpolation_result = .{ .maybe_plan = self.view.bodies.dispatchPlan(@backingInt(interpolation.node)), .expected_ret_node = null } },
-            .type_dispatch_call, .method_eq => |plan_node| .{ .dispatch_result = .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_node = null, .phase = .expression_lowering } },
+            .type_dispatch_call, .method_eq => |plan_node| .{ .dispatch_result = try self.boxEvidenceTask(DispatchResultTask, .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_node = null, .phase = .expression_lowering }) },
             .field_access => |field| .{ .field_access = .{ .checked_ty = expr.ty, .access = field, .expected_ty = null } },
             .tuple_access => |access| .{ .tuple_access = .{ .checked_ty = expr.ty, .tuple = ExprSite.read(access.tuple), .elem_index = access.elem_index, .expected_ty = null } },
             .lookup_local => |lookup| return try self.finishTypeNodeLeaf(task, try self.lookupExprTypeNode(expr.ty, lookup.resolved)),
@@ -33127,7 +33213,7 @@ const BodyContext = struct {
             },
             .dispatch_call => |plan_node| {
                 frame.cursor = if (expected_ty == null) 4 else 2;
-                return evidenceCall(self, .{ .dispatch_result = .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_node = expected_node, .phase = .expression_lowering } });
+                return try evidenceCallBoxed(self, .dispatch_result, DispatchResultTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_node = expected_node, .phase = .expression_lowering });
             },
             .interpolation => |interpolation| {
                 frame.cursor = if (expected_ty == null) 4 else 2;
@@ -33135,11 +33221,11 @@ const BodyContext = struct {
             },
             .type_dispatch_call => |plan_node| {
                 frame.cursor = if (expected_ty == null) 4 else 2;
-                return evidenceCall(self, .{ .dispatch_result = .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_node = expected_node, .phase = .expression_lowering } });
+                return try evidenceCallBoxed(self, .dispatch_result, DispatchResultTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_node = expected_node, .phase = .expression_lowering });
             },
             .method_eq => |plan_node| {
                 frame.cursor = if (expected_ty == null) 4 else 2;
-                return evidenceCall(self, .{ .dispatch_result = .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_node = expected_node, .phase = .expression_lowering } });
+                return try evidenceCallBoxed(self, .dispatch_result, DispatchResultTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_node = expected_node, .phase = .expression_lowering });
             },
             .field_access => |field| {
                 frame.cursor = 2;
@@ -33177,7 +33263,7 @@ const BodyContext = struct {
                 }
                 task.argument_node = try self.freshInstNode(expr.ty);
                 frame.cursor = 2;
-                return evidenceCall(self, .{ .produced_value = .{ .expr = task.expr, .request_node = task.argument_node } });
+                return try evidenceCallBoxed(self, .produced_value, ProducedValueTask{ .expr = task.expr, .request_node = task.argument_node });
             },
             else => {
                 const produced = input.?.maybeNodeValue() orelse return .{ .ret = .{ .maybe_node = null } };
@@ -33220,10 +33306,10 @@ const BodyContext = struct {
                         if (record.ext) |base_expr| {
                             // The base evidence is requested before any field.
                             frame.cursor = 3;
-                            return evidenceCall(self, .{ .produced_value = .{
+                            return try evidenceCallBoxed(self, .produced_value, ProducedValueTask{
                                 .expr = ExprSite.read(base_expr),
                                 .request_node = try self.freshInstNode(checkedExpr(self.view, ExprSite.read(base_expr)).ty),
-                            } });
+                            });
                         }
                     },
                     .list => task.current_child_node = try self.graph.listElementNode(request_node),
@@ -33236,7 +33322,7 @@ const BodyContext = struct {
                         const backing = named.backing.get() orelse
                             Common.invariant("nominal value evidence graph node had no backing");
                         task.current_child_node = backing.node;
-                        return evidenceCall(self, .{ .produced_value = .{ .expr = ExprSite.read(nominal.backing_expr), .request_node = backing.node } });
+                        return try evidenceCallBoxed(self, .produced_value, ProducedValueTask{ .expr = ExprSite.read(nominal.backing_expr), .request_node = backing.node });
                     },
                     .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .empty_list, .match_, .if_, .empty_record, .block, .zero_argument_tag, .call, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => return .{ .ret = .{ .maybe_node = null } },
                 }
@@ -33330,7 +33416,7 @@ const BodyContext = struct {
             .tuple => |items| {
                 if (task.index < items.len) {
                     task.current_child_node = task.child_nodes[task.index];
-                    return evidenceCall(self, .{ .produced_value = .{ .expr = ExprSite.read(items[task.index]), .request_node = task.current_child_node } });
+                    return try evidenceCallBoxed(self, .produced_value, ProducedValueTask{ .expr = ExprSite.read(items[task.index]), .request_node = task.current_child_node });
                 }
                 if (!task.requires_distinct_witness) return .{ .ret = .{ .maybe_node = null } };
                 const structural_node = try self.graph.newNode(.{
@@ -33342,7 +33428,7 @@ const BodyContext = struct {
             .tag => |tag| {
                 if (task.index < tag.args.len) {
                     task.current_child_node = try self.graph.tagConstructionPayloadNode(request_node, task.name, task.index);
-                    return evidenceCall(self, .{ .produced_value = .{ .expr = ExprSite.read(tag.args[task.index]), .request_node = task.current_child_node } });
+                    return try evidenceCallBoxed(self, .produced_value, ProducedValueTask{ .expr = ExprSite.read(tag.args[task.index]), .request_node = task.current_child_node });
                 }
                 if (!task.requires_distinct_witness) return .{ .ret = .{ .maybe_node = null } };
                 const structural_node = try self.graph.tagValueNodeWithPayloads(request_node, task.name, task.produced_nodes);
@@ -33368,7 +33454,7 @@ const BodyContext = struct {
                         continue;
                     };
                     task.current_child_node = self.graph.rootNode(field.value_ty.get() orelse field.ty);
-                    return evidenceCall(self, .{ .produced_value = .{ .expr = field_value, .request_node = task.current_child_node } });
+                    return try evidenceCallBoxed(self, .produced_value, ProducedValueTask{ .expr = field_value, .request_node = task.current_child_node });
                 }
                 if (!task.requires_distinct_witness) return .{ .ret = .{ .maybe_node = null } };
                 const structural_node = try self.graph.newNode(.{ .record = .{
@@ -33380,7 +33466,7 @@ const BodyContext = struct {
             },
             .list => |items| {
                 if (task.index < items.len) {
-                    return evidenceCall(self, .{ .produced_value = .{ .expr = ExprSite.read(items[task.index]), .request_node = task.current_child_node } });
+                    return try evidenceCallBoxed(self, .produced_value, ProducedValueTask{ .expr = ExprSite.read(items[task.index]), .request_node = task.current_child_node });
                 }
                 const element_witness = task.produced_element orelse return .{ .ret = .{ .maybe_node = null } };
                 const structural_node = try self.graph.newNode(.{ .list = element_witness });
@@ -33441,13 +33527,13 @@ const BodyContext = struct {
         const call_ctx = try self.createCallContext();
         task.call_ctx = call_ctx;
         frame.cursor = 1;
-        return evidenceCall(call_ctx, .{ .instantiate_dispatch = .{
+        return try evidenceCallBoxed(call_ctx, .instantiate_dispatch, InstantiateDispatchTask{
             .callable_plan = task.callable_plan,
             .caller = self,
             .checked_ret_ty = task.checked_ret_ty,
             .expected_ret_node = task.expected_ret_node,
             .phase = task.phase,
-        } });
+        });
     }
 
     /// An interpolation's conversion returns `Try(assembler, err)`; the
@@ -33465,7 +33551,7 @@ const BodyContext = struct {
             break :blk try_node;
         } else null;
         frame.cursor = 1;
-        return evidenceCall(self, .{ .dispatch_result = .{ .checked_ret_ty = try_ty, .maybe_plan = task.maybe_plan, .expected_ret_node = expected_try_node, .phase = .expression_lowering } });
+        return try evidenceCallBoxed(self, .dispatch_result, DispatchResultTask{ .checked_ret_ty = try_ty, .maybe_plan = task.maybe_plan, .expected_ret_node = expected_try_node, .phase = .expression_lowering });
     }
 
     fn stepCallResult(self: *BodyContext, frame: *EvidenceFrame, task: *CallResultTask, input: ?EvidenceResult) Allocator.Error!EvidenceStep {
@@ -33513,14 +33599,14 @@ const BodyContext = struct {
             const call_ctx = try self.createCallContext();
             task.call_ctx = call_ctx;
             frame.cursor = 1;
-            return evidenceCall(call_ctx, .{ .instantiate_call = .{
+            return try evidenceCallBoxed(call_ctx, .instantiate_call, InstantiateCallTask{
                 .source_fn_ty = call.sourceFnTy(self.view),
                 .caller = self,
                 .checked_ret_ty = checked_ret_ty,
                 .checked_args = call.args,
                 .expected_ret_node = if (expected_ret_ty) |expected| try self.activeNodeFromType(expected) else null,
                 .capture_constructor_argument_evidence = false,
-            } });
+            });
         }
 
         const target = call.directTarget(self.view).?;
@@ -33590,14 +33676,14 @@ const BodyContext = struct {
         const call_ctx = try self.createCallContext();
         task.call_ctx = call_ctx;
         frame.cursor = 1;
-        return evidenceCall(call_ctx, .{ .instantiate_call = .{
+        return try evidenceCallBoxed(call_ctx, .instantiate_call, InstantiateCallTask{
             .source_fn_ty = task.source_fn_ty,
             .caller = self,
             .checked_ret_ty = task.checked_ret_ty,
             .checked_args = call.args,
             .expected_ret_node = task.expected_ret_node,
             .capture_constructor_argument_evidence = false,
-        } });
+        });
     }
 
     /// Instantiate a callee's checked function type from the caller's
@@ -33958,7 +34044,7 @@ const BodyContext = struct {
         }
         if (frame.cursor == 1) {
             if (task.index < task.checked_exprs.len) {
-                return evidenceCall(self, .{ .relate = .{ .expr = ExprSite.read(task.checked_exprs[task.index]), .expected_node = task.nodes[task.index] } });
+                return try evidenceCallBoxed(self, .relate, RelateTask{ .expr = ExprSite.read(task.checked_exprs[task.index]), .expected_node = task.nodes[task.index] });
             }
             frame.cursor = 2;
             task.index = 0;
@@ -34010,9 +34096,9 @@ const BodyContext = struct {
                 .lookup_local => |lookup| try self.relateLookupExprAtNode(checked_expr, lookup.resolved, expected_node),
                 .lookup_external, .lookup_required => |resolved| try self.relateLookupExprAtNode(checked_expr, resolved, expected_node),
                 .call => |call| return try self.beginRelateCall(frame, task, expr.ty, call),
-                .dispatch_call => |plan_node| return evidenceCall(self, .{ .dispatch_result = .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_node = expected_node, .phase = .expression_lowering } }),
+                .dispatch_call => |plan_node| return try evidenceCallBoxed(self, .dispatch_result, DispatchResultTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_node = expected_node, .phase = .expression_lowering }),
                 .interpolation => |interpolation| return evidenceCall(self, .{ .interpolation_result = .{ .maybe_plan = self.view.bodies.dispatchPlan(@backingInt(interpolation.node)), .expected_ret_node = expected_node } }),
-                .type_dispatch_call, .method_eq => |plan_node| return evidenceCall(self, .{ .dispatch_result = .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_node = expected_node, .phase = .expression_lowering } }),
+                .type_dispatch_call, .method_eq => |plan_node| return try evidenceCallBoxed(self, .dispatch_result, DispatchResultTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_node = expected_node, .phase = .expression_lowering }),
                 .field_access => |field| return evidenceCall(self, .{ .field_access = .{ .checked_ty = expr.ty, .access = field, .expected_ty = null } }),
                 .tag => |tag| {
                     task.name = try bodyTagName(self.nameStoreMut(), self.view, tag.name);
@@ -34028,7 +34114,7 @@ const BodyContext = struct {
                     const backing_node = (named.backing orelse
                         Common.invariant("nominal constructor graph node had no backing")).node;
                     task.index = 1;
-                    return evidenceCall(self, .{ .relate = .{ .expr = ExprSite.read(nominal.backing_expr), .expected_node = backing_node } });
+                    return try evidenceCallBoxed(self, .relate, RelateTask{ .expr = ExprSite.read(nominal.backing_expr), .expected_node = backing_node });
                 },
                 .tuple => |items| {
                     const item_nodes = try self.graph.tupleItemNodes(expected_node);
@@ -34088,30 +34174,30 @@ const BodyContext = struct {
         switch (expr.data) {
             .tag => |tag| {
                 if (task.index < tag.args.len) {
-                    return evidenceCall(self, .{ .relate = .{
+                    return try evidenceCallBoxed(self, .relate, RelateTask{
                         .expr = ExprSite.read(tag.args[task.index]),
                         .expected_node = try self.graph.tagConstructionPayloadNode(expected_node, task.name, task.index),
-                    } });
+                    });
                 }
             },
             .tuple => |items| {
                 if (task.index < items.len) {
-                    return evidenceCall(self, .{ .relate = .{ .expr = ExprSite.read(items[task.index]), .expected_node = task.child_nodes[task.index] } });
+                    return try evidenceCallBoxed(self, .relate, RelateTask{ .expr = ExprSite.read(items[task.index]), .expected_node = task.child_nodes[task.index] });
                 }
             },
             .list => |items| {
                 if (task.index < items.len) {
-                    return evidenceCall(self, .{ .relate = .{ .expr = ExprSite.read(items[task.index]), .expected_node = task.fn_node } });
+                    return try evidenceCallBoxed(self, .relate, RelateTask{ .expr = ExprSite.read(items[task.index]), .expected_node = task.fn_node });
                 }
             },
             .record => |record| {
                 if (task.index < record.fields.len) {
                     const field = self.view.bodies.recordField(record.fields[task.index]);
                     const construction_field = task.construction.?.get(try recordFieldName(self.nameStoreMut(), self.view, field.label));
-                    return evidenceCall(self, .{ .relate = .{
+                    return try evidenceCallBoxed(self, .relate, RelateTask{
                         .expr = ExprSite.read(field.value),
                         .expected_node = self.graph.rootNode(construction_field.value_ty.get() orelse construction_field.ty),
-                    } });
+                    });
                 }
             },
             .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .empty_list, .match_, .if_, .empty_record, .block, .zero_argument_tag, .call, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level, .nominal => unreachable, // nextRelateChild is called only for tag, tuple, list, and record expressions
@@ -34143,14 +34229,14 @@ const BodyContext = struct {
         else
             call.sourceFnTy(self.view);
         frame.cursor = 3;
-        return evidenceCall(call_ctx, .{ .instantiate_call = .{
+        return try evidenceCallBoxed(call_ctx, .instantiate_call, InstantiateCallTask{
             .source_fn_ty = source_fn_ty,
             .caller = self,
             .checked_ret_ty = checked_ret_ty,
             .checked_args = call.args,
             .expected_ret_node = null,
             .capture_constructor_argument_evidence = false,
-        } });
+        });
     }
 
     /// Continue relating a call: after its request node, relate each
@@ -34178,7 +34264,7 @@ const BodyContext = struct {
             },
         }
         if (task.index < call.args.len) {
-            return evidenceCall(self, .{ .relate = .{ .expr = ExprSite.read(call.args[task.index]), .expected_node = task.child_nodes[task.index] } });
+            return try evidenceCallBoxed(self, .relate, RelateTask{ .expr = ExprSite.read(call.args[task.index]), .expected_node = task.child_nodes[task.index] });
         }
         if (frame.cursor == 4) {
             if (self.instantiation.direct_call_requests.getPtr(task.expr)) |request| {
@@ -34187,7 +34273,7 @@ const BodyContext = struct {
         }
         if (frame.cursor == 5 and call.directTarget(self.view) == null) {
             frame.cursor = 6;
-            return evidenceCall(self, .{ .relate = .{ .expr = ExprSite.read(call.func), .expected_node = task.fn_node } });
+            return try evidenceCallBoxed(self, .relate, RelateTask{ .expr = ExprSite.read(call.func), .expected_node = task.fn_node });
         }
         if (task.call_ctx) |call_ctx| self.destroyCallContext(call_ctx);
         task.call_ctx = null;
@@ -34394,7 +34480,7 @@ const BodyContext = struct {
         /// `lowerRecordExpr` at a sealed record type.
         record_at_type: RecordAtTypeTask,
         /// `lowerDispatchExprAtType`
-        dispatch: DispatchLowerTask,
+        dispatch: *DispatchLowerTask,
         /// `lowerClosedDirectLowLevelDispatch`
         closed_low_level: struct {
             plan: static_dispatch.StaticDispatchCallPlan,
@@ -34402,7 +34488,7 @@ const BodyContext = struct {
             expected_ret_cell: DraftTypeCell,
         },
         /// `lowerClosedDirectProcedureDispatch`
-        closed_procedure: ClosedProcedureTask,
+        closed_procedure: *ClosedProcedureTask,
         /// `lowerClosedDispatchOperandsAtTypes`
         closed_operands_at_types: ClosedOperandsAtTypesTask,
         /// `lowerClosedDispatchOperandsAtNode`
@@ -34429,19 +34515,19 @@ const BodyContext = struct {
         /// `lowerListExpr`
         list_span: SpanTask,
         /// `lowerCallAtExpectedNode`
-        call: CallLowerTask,
+        call: *CallLowerTask,
         /// `lowerCallExprAtNode`
         call_expr_at_node: struct { expr: ExprSite, expected_node: NodeId, producer_request: ?NodeId = null },
         /// `lowerCallExpr`
         call_expr: struct { expr: ExprSite, checked_ret_ty: checked.CheckedTypeId, call: CheckedCall },
-        constructor: ConstructorTask,
+        constructor: *ConstructorTask,
         /// A block.
         /// Stored by pointer, like `loop`.
         block: *BlockTask,
         /// An `if`.
-        if_task: IfTask,
+        if_task: *IfTask,
         /// A `match`.
-        match_task: MatchTask,
+        match_task: *MatchTask,
         /// `lowerLambdaExprAtNode` and `lowerClosureAtNode`
         /// Stored by pointer, like `loop`: frames copy their task, and these
         /// two are far larger than every other task.
@@ -34452,7 +34538,7 @@ const BodyContext = struct {
         hosted_evidence: *HostedEvidenceTask,
         /// Lambda and closure operands drafted at their slots, each as a
         /// child task.
-        draft_callables: DraftCallablesTask,
+        draft_callables: *DraftCallablesTask,
         /// A control-flow branch body lowered for its output.
         branch_body: BranchBodyTask,
         /// A branch value composed into the enclosing branch state.
@@ -34475,7 +34561,7 @@ const BodyContext = struct {
         /// than every other task.
         iterator_dispatch: *IteratorDispatchTask,
         /// A pattern binding before its continuation.
-        materialize: MaterializeTask,
+        materialize: *MaterializeTask,
         /// A field access whose receiver lowers as a child.
         field_access: FieldAccessTask,
         /// A string's segments concatenated in order.
@@ -34489,10 +34575,10 @@ const BodyContext = struct {
         /// A use of a name a destructuring scheme alias binds.
         destructured_alias: DestructuredAliasTask,
         /// A call-site intrinsic's arguments, then its generated body.
-        callsite_intrinsic: CallsiteIntrinsicTask,
+        callsite_intrinsic: *CallsiteIntrinsicTask,
         /// An interpolation: its compile-time conversion, then its assembler
         /// called with the parts' values.
-        interpolation: InterpolationLowerTask,
+        interpolation: *InterpolationLowerTask,
         /// A value-form expression its body keeps, read as static data.
         inline_literal: InlineLiteralTask,
     };
@@ -35516,7 +35602,7 @@ const BodyContext = struct {
                         .merge_binders = task.nested_merge_binders,
                     } };
                 };
-                return self.controlFlowOutputStep(body, task.result_cell, output);
+                return try self.controlFlowOutputStep(body, task.result_cell, output);
             },
             .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .hosted_lambda, .run_low_level => {
                 task.stage = .value;
@@ -35527,22 +35613,22 @@ const BodyContext = struct {
 
     /// Lower a checked `if` or `match` for an explicit output, without
     /// selecting a shared value representation.
-    fn controlFlowOutputStep(self: *BodyContext, expr_id: ExprSite, result_cell: DraftTypeCell, output: BranchOutput) LowerStep {
+    fn controlFlowOutputStep(self: *BodyContext, expr_id: ExprSite, result_cell: DraftTypeCell, output: BranchOutput) Allocator.Error!LowerStep {
         return switch (checkedExpr(self.view, expr_id).data) {
-            .if_ => |if_| requestLowerTask(self, .{ .if_task = .{
+            .if_ => |if_| try requestLowerBoxed(self, .if_task, IfTask{
                 .expr_id = expr_id,
                 .if_ = if_,
                 .result_cell = result_cell,
                 .output = output,
                 .select = false,
-            } }),
-            .match_ => |match| requestLowerTask(self, .{ .match_task = .{
+            }),
+            .match_ => |match| try requestLowerBoxed(self, .match_task, MatchTask{
                 .expr_id = expr_id,
                 .match = match,
                 .result_cell = result_cell,
                 .output = output,
                 .select = false,
-            } }),
+            }),
             .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => unreachable, // every caller passes an if or match expression
         };
     }
@@ -35597,7 +35683,7 @@ const BodyContext = struct {
                 if (task.merge_binders.len != 0) {
                     task.state_cell = try self.stateOnlyTypeCell(task.merge_binders);
                     task.stage = .state_only;
-                    return self.controlFlowOutputStep(expr_id, task.state_cell, .{ .state_only = .{
+                    return try self.controlFlowOutputStep(expr_id, task.state_cell, .{ .state_only = .{
                         .state_cell = task.state_cell,
                         .merge_binders = task.merge_binders,
                     } });
@@ -35731,7 +35817,7 @@ const BodyContext = struct {
                     .merge_binders = task.merge_binders,
                 } };
                 return switch (checkedExpr(self.view, ExprSite.read(child)).data) {
-                    .if_, .match_ => self.controlFlowOutputStep(ExprSite.read(child), task.state_cell, output),
+                    .if_, .match_ => try self.controlFlowOutputStep(ExprSite.read(child), task.state_cell, output),
                     .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => branchBodyStep(self, ExprSite.read(child), output),
                 };
             },
@@ -35981,14 +36067,14 @@ const BodyContext = struct {
                         task.finish = .{ .effect_at_cell = cell };
                         return divergentStep(self, match.cond, .{ .at_type = try self.unitType() });
                     }
-                    return requestLowerTask(self, .{ .match_task = .{ .expr_id = expr_id, .match = match, .result_cell = cell } });
+                    return try requestLowerBoxed(self, .match_task, MatchTask{ .expr_id = expr_id, .match = match, .result_cell = cell });
                 },
                 .if_ => |if_| {
                     if (if_.branches.len > 0 and try self.checkedExprDivergesInLoweredRuntime(ExprSite.read(self.view.bodies.ifBranch(if_.branches[0]).cond))) {
                         task.finish = .{ .effect_at_cell = cell };
                         return divergentStep(self, ExprSite.read(self.view.bodies.ifBranch(if_.branches[0]).cond), .{ .at_type = try self.unitType() });
                     }
-                    return requestLowerTask(self, .{ .if_task = .{ .expr_id = expr_id, .if_ = if_, .result_cell = cell } });
+                    return try requestLowerBoxed(self, .if_task, IfTask{ .expr_id = expr_id, .if_ = if_, .result_cell = cell });
                 },
                 .block => |block| return requestLowerTask(self, .{ .block = try self.boxLowerTask(BlockTask, .{
                     .statements = block.statements,
@@ -36007,14 +36093,14 @@ const BodyContext = struct {
                             task.finish = .{ .add_expr = ty };
                             return divergentStep(self, match.cond, .{ .effect_data = ty });
                         }
-                        return requestLowerTask(self, .{ .match_task = .{ .expr_id = expr_id, .match = match, .result_cell = .{ .sealed = ty } } });
+                        return try requestLowerBoxed(self, .match_task, MatchTask{ .expr_id = expr_id, .match = match, .result_cell = .{ .sealed = ty } });
                     },
                     .if_ => |if_| {
                         if (if_.branches.len > 0 and try self.checkedExprDivergesInLoweredRuntime(ExprSite.read(self.view.bodies.ifBranch(if_.branches[0]).cond))) {
                             task.finish = .{ .add_expr = ty };
                             return divergentStep(self, ExprSite.read(self.view.bodies.ifBranch(if_.branches[0]).cond), .{ .effect_data = ty });
                         }
-                        return requestLowerTask(self, .{ .if_task = .{ .expr_id = expr_id, .if_ = if_, .result_cell = .{ .sealed = ty } } });
+                        return try requestLowerBoxed(self, .if_task, IfTask{ .expr_id = expr_id, .if_ = if_, .result_cell = .{ .sealed = ty } });
                     },
                     .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => {},
                 }
@@ -36221,11 +36307,11 @@ const BodyContext = struct {
             }) }),
             .match_ => |match| {
                 task.finish = .expr_as_data;
-                return requestLowerTask(self, .{ .match_task = .{ .expr_id = expr_id, .match = match, .result_cell = .{ .sealed = ty } } });
+                return try requestLowerBoxed(self, .match_task, MatchTask{ .expr_id = expr_id, .match = match, .result_cell = .{ .sealed = ty } });
             },
             .if_ => |if_| {
                 task.finish = .expr_as_data;
-                return requestLowerTask(self, .{ .if_task = .{ .expr_id = expr_id, .if_ = if_, .result_cell = .{ .sealed = ty } } });
+                return try requestLowerBoxed(self, .if_task, IfTask{ .expr_id = expr_id, .if_ = if_, .result_cell = .{ .sealed = ty } });
             },
             .call => |call| return try self.divergentOperandsStep(call.func, call.args, ty),
             .record => |record| {
@@ -36564,7 +36650,7 @@ const BodyContext = struct {
         const local = item_local orelse return try self.loopBodyStep(for_.body, task.loop_cell, rest_expr, task.carries);
         const item_expr = try self.addExprWithTypeCell(item_cell, .{ .local = local });
         const miss = try self.addExprWithTypeCell(task.loop_cell, .{ .crash = try self.addStringLiteral("pattern match failed") });
-        return requestLowerTask(self, .{ .materialize = .{ .root = .{
+        return try requestLowerBoxed(self, .materialize, MaterializeTask{ .root = .{
             .pattern = for_.pattern,
             .value = item_expr,
             .value_cell = item_cell,
@@ -36578,7 +36664,7 @@ const BodyContext = struct {
             .miss = miss,
             .success_guard = null,
             .mode = .then_root,
-        } } });
+        } });
     }
 
     fn finishIteratorLoop(self: *BodyContext, task: *LoopTask) Allocator.Error!LowerStep {
@@ -36957,6 +37043,10 @@ const BodyContext = struct {
         return .{ .call = .{ .ctx = ctx, .task = task } };
     }
 
+    fn requestLowerBoxed(ctx: *BodyContext, comptime tag: std.meta.Tag(LowerTask), task: anytype) Allocator.Error!LowerStep {
+        return requestLowerTask(ctx, @unionInit(LowerTask, @tagName(tag), try ctx.boxLowerTask(@TypeOf(task), task)));
+    }
+
     /// Run a lowering computation to completion on an explicit frame stack.
     fn runLower(self: *BodyContext, root: LowerTask) Allocator.Error!LowerResult {
         const frames_allocator = self.builder.allocator;
@@ -36971,7 +37061,11 @@ const BodyContext = struct {
                 owned.ctx.releaseLowerFrame(&owned);
             }
         }
-        try frames.append(frames_allocator, .{ .ctx = self, .task = root });
+        frames.append(frames_allocator, .{ .ctx = self, .task = root }) catch |err| {
+            var unstarted: LowerFrame = .{ .ctx = self, .task = root };
+            self.releaseLowerFrame(&unstarted);
+            return err;
+        };
         var input: ?LowerResult = null;
         while (true) {
             const frame = &frames.items[frames.items.len - 1];
@@ -37064,8 +37158,8 @@ const BodyContext = struct {
         task.produced = &.{};
     }
 
-    fn constructorStep(ctx: *BodyContext, task: ConstructorTask) LowerStep {
-        return requestLowerTask(ctx, .{ .constructor = task });
+    fn constructorStep(ctx: *BodyContext, task: ConstructorTask) Allocator.Error!LowerStep {
+        return try requestLowerBoxed(ctx, .constructor, task);
     }
 
     fn recordConstructorStep(
@@ -37073,8 +37167,8 @@ const BodyContext = struct {
         checked_expr: ExprSite,
         record: CheckedRecordConstruction,
         record_node: NodeId,
-    ) LowerStep {
-        return constructorStep(ctx, .{
+    ) Allocator.Error!LowerStep {
+        return try constructorStep(ctx, .{
             .kind = .{ .record = .{ .expr = checked_expr, .record = record } },
             .node = record_node,
             .children = &.{},
@@ -37095,7 +37189,7 @@ const BodyContext = struct {
             const drafts = try self.beginConstructor(task);
             if (drafts.len != 0) {
                 frame.cursor = constructor_drafts_cursor;
-                return self.draftCallablesThen(drafts, null);
+                return try self.draftCallablesThen(drafts, null);
             }
             self.allocator.free(drafts);
             frame.cursor = 1;
@@ -37351,18 +37445,21 @@ const BodyContext = struct {
         switch (frame.task) {
             inline .at_type_cell, .expr_inner, .with_type => |*task| self.restoreSourceLocation(&task.saved),
             .record_at_type => |*task| task.deinit(self.allocator),
-            .dispatch => |*task| {
+            .dispatch => |task| {
                 task.pre_lowered.deinit(self.allocator);
                 task.pre_lowered = .empty;
                 if (task.call_ctx) |call_ctx| self.destroyCallContext(call_ctx);
                 task.call_ctx = null;
                 task.timing.end();
+                self.destroyLowerTaskBox(task);
             },
-            .call => |*task| {
+            .call => |task| {
                 if (task.call_ctx) |call_ctx| self.destroyCallContext(call_ctx);
                 task.call_ctx = null;
                 task.timing.end();
+                self.destroyLowerTaskBox(task);
             },
+            .closed_procedure => |task| self.destroyLowerTaskBox(task),
             .closed_operands_at_types => |*task| {
                 if (task.reserving) self.draft.expr_ids.shrinkRetainingCapacity(task.reserved.span.start);
                 task.reserving = false;
@@ -37375,26 +37472,46 @@ const BodyContext = struct {
             },
             .span, .prepared_span, .span_at_types, .list_span => |*task| self.releaseSpanTask(task),
             .str => |*task| self.releaseStrTask(task),
-            .interpolation => |*task| self.releaseInterpolationTask(task),
-            .constructor => |*task| self.releaseConstructorTask(task),
+            .interpolation => |task| {
+                self.releaseInterpolationTask(task);
+                self.destroyLowerTaskBox(task);
+            },
+            .constructor => |task| {
+                self.releaseConstructorTask(task);
+                self.destroyLowerTaskBox(task);
+            },
             .block => |task| {
                 self.releaseBlockTask(task);
                 self.destroyLowerTaskBox(task);
             },
-            .if_task => |*task| self.releaseIfTask(task),
-            .match_task => |*task| self.releaseMatchTask(task),
+            .if_task => |task| {
+                self.releaseIfTask(task);
+                self.destroyLowerTaskBox(task);
+            },
+            .match_task => |task| {
+                self.releaseMatchTask(task);
+                self.destroyLowerTaskBox(task);
+            },
             .nested_fn => |task| {
                 self.releaseNestedFnTask(task);
                 self.destroyLowerTaskBox(task);
             },
             .hosted_evidence => |task| {
+                if (!task.started) {
+                    var unstarted: EvidenceFrame = .{ .ctx = self, .task = task.root };
+                    self.releaseEvidenceFrame(&unstarted);
+                }
                 releaseEvidenceFrames(&task.frames);
-                task.frames.deinit(self.allocator);
+                const spare = &self.builder.task_storage.evidence_frames;
+                task.frames.clearRetainingCapacity();
+                spare.append(self.allocator, task.frames) catch task.frames.deinit(self.allocator);
+                task.frames = .empty;
                 self.destroyLowerTaskBox(task);
             },
-            .draft_callables => |*task| {
+            .draft_callables => |task| {
                 self.allocator.free(task.drafts);
                 task.drafts = &.{};
+                self.destroyLowerTaskBox(task);
             },
             .value_then_state => |*task| self.releaseValueThenStateTask(task),
             .discarded => |*task| self.releaseDiscardedTask(task),
@@ -37408,13 +37525,17 @@ const BodyContext = struct {
                 self.releaseIteratorDispatchTask(task);
                 self.destroyLowerTaskBox(task);
             },
-            .materialize => |*task| self.releaseMaterializeTask(task),
+            .materialize => |task| {
+                self.releaseMaterializeTask(task);
+                self.destroyLowerTaskBox(task);
+            },
             .branch_body, .return_value, .inspected, .divergent, .field_access, .direct_structural, .inspect_only => {},
             .scheme_alias => |*task| self.restoreSchemeAliasScope(task),
             .destructured_alias => |*task| self.restoreDestructuredAliasScope(task),
-            .callsite_intrinsic => |*task| {
+            .callsite_intrinsic => |task| {
                 self.allocator.free(task.args);
                 task.args = &.{};
+                self.destroyLowerTaskBox(task);
             },
             .prepared_operands => |*task| {
                 if (task.reserving) self.draft.expr_ids.shrinkRetainingCapacity(task.reserved.span.start);
@@ -37425,7 +37546,6 @@ const BodyContext = struct {
             .expr,
             .inline_literal,
             .closed_low_level,
-            .closed_procedure,
             .closed_operands_at_node,
             .operand_at_type,
             .call_expr_at_node,
@@ -37443,9 +37563,9 @@ const BodyContext = struct {
             .expr_inner => |*task| return self.stepExprInner(frame, task, input),
             .with_type => |*task| return self.stepWithType(frame, task, input),
             .record_at_type => |*task| return self.stepRecordAtType(task, input),
-            .dispatch => |*task| return self.stepDispatchLower(frame, task, input),
+            .dispatch => |task| return self.stepDispatchLower(frame, task, input),
             .closed_low_level => |*task| return self.stepClosedLowLevel(frame, task, input),
-            .closed_procedure => |*task| return self.stepClosedProcedure(frame, task, input),
+            .closed_procedure => |task| return self.stepClosedProcedure(frame, task, input),
             .closed_operands_at_types => |*task| return self.stepClosedOperandsAtTypes(frame, task, input),
             .closed_operands_at_node => |*task| return self.stepClosedOperandsAtNode(frame, task, input),
             .prepared_operands => |*task| return self.stepPreparedOperands(frame, task, input),
@@ -37456,16 +37576,16 @@ const BodyContext = struct {
             .prepared_span => |*task| return self.stepSpan(frame, task, input, .at_nodes),
             .span_at_types => |*task| return self.stepSpan(frame, task, input, .at_types),
             .list_span => |*task| return self.stepSpan(frame, task, input, .list_elements),
-            .call => |*task| return self.stepCallLower(frame, task, input),
+            .call => |task| return self.stepCallLower(frame, task, input),
             .call_expr_at_node => |*task| return self.stepCallExprAtNode(frame, task, input),
             .call_expr => |*task| return self.stepCallExpr(frame, task, input),
-            .constructor => |*task| return self.stepConstructor(frame, task, input),
+            .constructor => |task| return self.stepConstructor(frame, task, input),
             .block => |task| return self.stepBlock(task, input),
-            .if_task => |*task| return self.stepIf(task, input),
-            .match_task => |*task| return self.stepMatch(task, input),
+            .if_task => |task| return self.stepIf(task, input),
+            .match_task => |task| return self.stepMatch(task, input),
             .nested_fn => |task| return self.stepNestedFn(task, input),
             .hosted_evidence => |task| return self.stepHostedEvidence(task),
-            .draft_callables => |*task| return self.stepDraftCallables(frame, task),
+            .draft_callables => |task| return self.stepDraftCallables(frame, task),
             .branch_body => |*task| return self.stepBranchBody(frame, task, input),
             .value_then_state => |*task| return self.stepValueThenState(task, input),
             .discarded => |*task| return self.stepDiscarded(task, input),
@@ -37476,15 +37596,15 @@ const BodyContext = struct {
             .operand_sequence => |*task| return self.stepOperandSequence(task, input),
             .loop => |task| return self.stepLoop(task, input),
             .iterator_dispatch => |task| return self.stepIteratorDispatch(frame, task, input),
-            .materialize => |*task| return self.stepMaterialize(task, input),
+            .materialize => |task| return self.stepMaterialize(task, input),
             .field_access => |*task| return self.stepFieldAccessLower(task, input),
             .str => |*task| return self.stepStr(task, input),
             .direct_structural => |*task| return self.stepDirectStructural(task, input),
             .inspect_only => |*task| return self.stepInspectOnly(task, input),
             .scheme_alias => |*task| return self.stepSchemeAlias(task, input),
             .destructured_alias => |*task| return self.stepDestructuredAlias(task, input),
-            .callsite_intrinsic => |*task| return self.stepCallsiteIntrinsic(task, input),
-            .interpolation => |*task| return self.stepInterpolationLower(task, input),
+            .callsite_intrinsic => |task| return self.stepCallsiteIntrinsic(task, input),
+            .interpolation => |task| return self.stepInterpolationLower(task, input),
             .inline_literal => |*task| return self.stepInlineLiteral(frame, task, input),
         }
     }
@@ -37582,7 +37702,7 @@ const BodyContext = struct {
                 };
                 if (result_is_str) {
                     task.stage = .str_conversion;
-                    return self.interpolationConversionStep(task);
+                    return try self.interpolationConversionStep(task);
                 }
                 const plan_id = self.view.bodies.iteratorForPlan(@backingInt(interpolation.node)) orelse
                     Common.invariant("checked interpolation reached Monotype without an iterator plan");
@@ -37679,7 +37799,7 @@ const BodyContext = struct {
             const callee = try self.addExprWithTypeCell(DraftTypeCell.fromGraphNode(task.request_fn), .{ .checked_error = try self.addStringLiteral(message) });
             return loweredExprStep(try self.callInterpolationAssembler(task, callee));
         }
-        return self.interpolationConversionStep(task);
+        return try self.interpolationConversionStep(task);
     }
 
     /// The interpolation's value: the assembler `callee` called with the
@@ -37740,13 +37860,13 @@ const BodyContext = struct {
     /// Lower the interpolation's literal conversion. It runs during
     /// compile-time evaluation; its operands are the literal segments, so
     /// nothing else lowers until it returns.
-    fn interpolationConversionStep(self: *BodyContext, task: *InterpolationLowerTask) LowerStep {
+    fn interpolationConversionStep(self: *BodyContext, task: *InterpolationLowerTask) Allocator.Error!LowerStep {
         self.draft.evaluation_depth += 1;
-        return requestLowerTask(self, .{ .dispatch = .{
+        return try requestLowerBoxed(self, .dispatch, DispatchLowerTask{
             .checked_ret_ty = task.try_ty,
             .maybe_plan = task.maybe_plan,
             .expected_ret_cell = DraftTypeCell.fromGraphNode(task.try_node),
-        } });
+        });
     }
 
     /// Bind `value` to a fresh local the interpolation's expression nests a
@@ -37882,18 +38002,18 @@ const BodyContext = struct {
             .lambda => return requestLowerTask(self, .{ .nested_fn = try self.boxLowerTask(NestedFnTask, .{ .expr_id = checked_expr, .request_fn_node = expected_node }) }),
             .closure => |closure| return requestLowerTask(self, .{ .nested_fn = try self.boxLowerTask(NestedFnTask, .{ .expr_id = checked_expr, .request_fn_node = expected_node, .closure = closure }) }),
             .field_access => return requestLowerTask(self, .{ .field_access = .{ .expr = checked_expr, .target = .{ .node = expected_node } } }),
-            .tag => |tag| return constructorStep(self, .{ .kind = .{ .tag = tag.name }, .node = expected_node, .children = tag.args }),
+            .tag => |tag| return try constructorStep(self, .{ .kind = .{ .tag = tag.name }, .node = expected_node, .children = tag.args }),
             .zero_argument_tag => |tag| return loweredExprStep(try self.addConstructorExprAtNode(expected_node, .{ .tag = .{
                 .name = try bodyTagName(self.nameStoreMut(), self.view, tag.name),
                 .payloads = .empty(),
             } })),
-            .nominal => |nominal| return constructorStep(self, .{
+            .nominal => |nominal| return try constructorStep(self, .{
                 .kind = .{ .nominal = nominal.backing_expr },
                 .node = (try self.constructorRepresentationNode(expected_node)),
                 .children = &.{},
             }),
-            .tuple => |items| return constructorStep(self, .{ .kind = .tuple, .node = expected_node, .children = items }),
-            .list => |items| return constructorStep(self, .{ .kind = .list, .node = expected_node, .children = items }),
+            .tuple => |items| return try constructorStep(self, .{ .kind = .tuple, .node = expected_node, .children = items }),
+            .list => |items| return try constructorStep(self, .{ .kind = .list, .node = expected_node, .children = items }),
             .empty_list => return loweredExprStep(try self.addExprWithTypeCell(
                 DraftTypeCell.fromGraphNode(expected_node),
                 .{ .list = .empty() },
@@ -37902,39 +38022,39 @@ const BodyContext = struct {
             // through the record path so the demanded row's DEFAULTED fields
             // materialize their defaults into the inline slots (design.md
             // "Defaulted Fields").
-            .empty_record => return recordConstructorStep(self, checked_expr, .{
+            .empty_record => return try recordConstructorStep(self, checked_expr, .{
                 .fields = &.{},
                 .unsets = &.{},
                 .ext = null,
             }, expected_node),
-            .record => |record| return recordConstructorStep(self, checked_expr, record, expected_node),
+            .record => |record| return try recordConstructorStep(self, checked_expr, record, expected_node),
             .call => return requestLowerTask(self, .{ .call_expr_at_node = .{ .expr = checked_expr, .expected_node = expected_node } }),
             .numeral, .str_from_quote => |node| if (self.view.bodies.literalConversionRoot(node)) |root_id| {
                 return loweredExprStep(try self.lowerLiteralConversionAtNode(checked_expr, root_id, expected_node));
             },
             .dispatch_call => |plan_node| {
                 try self.selectExprRepresentationAtNode(checked_expr, expected_node);
-                return requestLowerTask(self, .{ .dispatch = .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_cell = cell } });
+                return try requestLowerBoxed(self, .dispatch, DispatchLowerTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_cell = cell });
             },
             .interpolation => |interpolation| {
                 try self.selectExprRepresentationAtNode(checked_expr, expected_node);
-                return requestLowerTask(self, .{ .interpolation = .{ .expr = checked_expr, .maybe_plan = self.view.bodies.dispatchPlan(@backingInt(interpolation.node)), .value_node = expected_node } });
+                return try requestLowerBoxed(self, .interpolation, InterpolationLowerTask{ .expr = checked_expr, .maybe_plan = self.view.bodies.dispatchPlan(@backingInt(interpolation.node)), .value_node = expected_node });
             },
             .type_dispatch_call => |plan_node| {
                 try self.selectExprRepresentationAtNode(checked_expr, expected_node);
-                return requestLowerTask(self, .{ .dispatch = .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_cell = cell } });
+                return try requestLowerBoxed(self, .dispatch, DispatchLowerTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_cell = cell });
             },
             .method_eq => |plan_node| {
                 try self.selectExprRepresentationAtNode(checked_expr, expected_node);
-                return requestLowerTask(self, .{ .dispatch = .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_cell = cell } });
+                return try requestLowerBoxed(self, .dispatch, DispatchLowerTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_cell = cell });
             },
             .block => |block| return requestLowerTask(self, .{ .block = try self.boxLowerTask(BlockTask, .{
                 .statements = block.statements,
                 .final_expr = ExprSite.read(block.final_expr),
                 .result_cell = cell,
             }) }),
-            .match_ => |match| return requestLowerTask(self, .{ .match_task = .{ .expr_id = checked_expr, .match = match, .result_cell = cell } }),
-            .if_ => |if_| return requestLowerTask(self, .{ .if_task = .{ .expr_id = checked_expr, .if_ = if_, .result_cell = cell } }),
+            .match_ => |match| return try requestLowerBoxed(self, .match_task, MatchTask{ .expr_id = checked_expr, .match = match, .result_cell = cell }),
+            .if_ => |if_| return try requestLowerBoxed(self, .if_task, IfTask{ .expr_id = checked_expr, .if_ = if_, .result_cell = cell }),
             .runtime_error => |runtime_error| {
                 if (runtime_error.evaluated.len != 0) return divergentStep(self, checked_expr, .{ .at_cell = cell });
                 return loweredExprStep(try self.addExprWithTypeCell(cell, .{ .checked_error = try self.addStringLiteral("runtime error") }));
@@ -38063,29 +38183,29 @@ const BodyContext = struct {
                 }
                 try self.constrainKnownType(expr.ty, ty);
                 frame.cursor = 2;
-                return requestLowerTask(self, .{ .call = .{
+                return try requestLowerBoxed(self, .call, CallLowerTask{
                     .expr = checked_expr,
                     .checked_ret_ty = expr.ty,
                     .call = call,
                     .expected_ret_node = try self.activeNodeFromType(ty),
                     .expected_ret_ty = ty,
-                } });
+                });
             },
             .dispatch_call => |plan_node| {
                 frame.cursor = 3;
-                return requestLowerTask(self, .{ .dispatch = .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_cell = .{ .sealed = ty } } });
+                return try requestLowerBoxed(self, .dispatch, DispatchLowerTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_cell = .{ .sealed = ty } });
             },
             .interpolation => |interpolation| {
                 frame.cursor = 3;
-                return requestLowerTask(self, .{ .interpolation = .{ .expr = checked_expr, .maybe_plan = self.view.bodies.dispatchPlan(@backingInt(interpolation.node)), .value_node = try self.activeNodeFromType(ty) } });
+                return try requestLowerBoxed(self, .interpolation, InterpolationLowerTask{ .expr = checked_expr, .maybe_plan = self.view.bodies.dispatchPlan(@backingInt(interpolation.node)), .value_node = try self.activeNodeFromType(ty) });
             },
             .type_dispatch_call => |plan_node| {
                 frame.cursor = 3;
-                return requestLowerTask(self, .{ .dispatch = .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_cell = .{ .sealed = ty } } });
+                return try requestLowerBoxed(self, .dispatch, DispatchLowerTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_cell = .{ .sealed = ty } });
             },
             .method_eq => |plan_node| {
                 frame.cursor = 3;
-                return requestLowerTask(self, .{ .dispatch = .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_cell = .{ .sealed = ty } } });
+                return try requestLowerBoxed(self, .dispatch, DispatchLowerTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_cell = .{ .sealed = ty } });
             },
             .lookup_local => |lookup| {
                 frame.cursor = 3;
@@ -38228,7 +38348,7 @@ const BodyContext = struct {
             .tag => |tag| {
                 const expr_node = try self.lowerExprTypeNode(expr_id);
                 frame.cursor = 1;
-                return constructorStep(self, .{ .kind = .{ .tag = tag.name }, .node = expr_node, .children = tag.args });
+                return try constructorStep(self, .{ .kind = .{ .tag = tag.name }, .node = expr_node, .children = tag.args });
             },
             .zero_argument_tag => |tag| {
                 const expr_node = try self.lowerExprTypeNode(expr_id);
@@ -38240,7 +38360,7 @@ const BodyContext = struct {
             .nominal => |nominal| {
                 const expr_node = try self.lowerExprTypeNode(expr_id);
                 frame.cursor = 1;
-                return constructorStep(self, .{
+                return try constructorStep(self, .{
                     .kind = .{ .nominal = nominal.backing_expr },
                     .node = (try self.constructorRepresentationNode(expr_node)),
                     .children = &.{},
@@ -38249,17 +38369,17 @@ const BodyContext = struct {
             .tuple => |items| {
                 const expr_node = try self.lowerExprTypeNode(expr_id);
                 frame.cursor = 1;
-                return constructorStep(self, .{ .kind = .tuple, .node = expr_node, .children = items });
+                return try constructorStep(self, .{ .kind = .tuple, .node = expr_node, .children = items });
             },
             .list => |items| {
                 const expr_node = try self.lowerExprTypeNode(expr_id);
                 frame.cursor = 1;
-                return constructorStep(self, .{ .kind = .list, .node = expr_node, .children = items });
+                return try constructorStep(self, .{ .kind = .list, .node = expr_node, .children = items });
             },
             .record => |record| {
                 const expr_node = try self.lowerExprTypeNode(expr_id);
                 frame.cursor = 1;
-                return recordConstructorStep(self, expr_id, record, expr_node);
+                return try recordConstructorStep(self, expr_id, record, expr_node);
             },
             .empty_list, .empty_record => {
                 const expr_node = try self.lowerExprTypeNode(expr_id);
@@ -38288,22 +38408,22 @@ const BodyContext = struct {
             .dispatch_call => |plan_node| {
                 if (try self.restoredHoistedExprAtNode(expr_id, expr_node)) |restored| return self.exprInnerDone(task, restored);
                 frame.cursor = 1;
-                return requestLowerTask(self, .{ .dispatch = .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_cell = DraftTypeCell.fromGraphNode(expr_node) } });
+                return try requestLowerBoxed(self, .dispatch, DispatchLowerTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_cell = DraftTypeCell.fromGraphNode(expr_node) });
             },
             .interpolation => |interpolation| {
                 if (try self.restoredHoistedExprAtNode(expr_id, expr_node)) |restored| return self.exprInnerDone(task, restored);
                 frame.cursor = 1;
-                return requestLowerTask(self, .{ .interpolation = .{ .expr = expr_id, .maybe_plan = self.view.bodies.dispatchPlan(@backingInt(interpolation.node)), .value_node = expr_node } });
+                return try requestLowerBoxed(self, .interpolation, InterpolationLowerTask{ .expr = expr_id, .maybe_plan = self.view.bodies.dispatchPlan(@backingInt(interpolation.node)), .value_node = expr_node });
             },
             .type_dispatch_call => |plan_node| {
                 if (try self.restoredHoistedExprAtNode(expr_id, expr_node)) |restored| return self.exprInnerDone(task, restored);
                 frame.cursor = 1;
-                return requestLowerTask(self, .{ .dispatch = .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_cell = DraftTypeCell.fromGraphNode(expr_node) } });
+                return try requestLowerBoxed(self, .dispatch, DispatchLowerTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_cell = DraftTypeCell.fromGraphNode(expr_node) });
             },
             .method_eq => |plan_node| {
                 if (try self.restoredHoistedExprAtNode(expr_id, expr_node)) |restored| return self.exprInnerDone(task, restored);
                 frame.cursor = 1;
-                return requestLowerTask(self, .{ .dispatch = .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_cell = DraftTypeCell.fromGraphNode(expr_node) } });
+                return try requestLowerBoxed(self, .dispatch, DispatchLowerTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_cell = DraftTypeCell.fromGraphNode(expr_node) });
             },
             // A coercion's row can be open with nothing in this body to
             // close it, as when every use matches its error with `Err(_)`. It
@@ -38467,7 +38587,7 @@ const BodyContext = struct {
                     // The nominal edge owns the complete representation even
                     // when its checked tag child retains only a selected row.
                     frame.cursor = 2;
-                    return constructorStep(self, .{
+                    return try constructorStep(self, .{
                         .kind = .{ .nominal = nominal.backing_expr },
                         .node = try self.activeNodeFromType(layer.named),
                         .children = &.{},
@@ -38522,8 +38642,8 @@ const BodyContext = struct {
                 try relateRequestComponent(self.graph, try self.graph.importMono(ty), item_nodes[access.elem_index]);
                 return requestLowerChild(self, ExprSite.read(access.tuple), DraftTypeCell.fromGraphNode(tuple_node));
             },
-            .match_ => |match| return requestLowerTask(self, .{ .match_task = .{ .expr_id = expr_id, .match = match, .result_cell = .{ .sealed = ty } } }),
-            .if_ => |if_| return requestLowerTask(self, .{ .if_task = .{ .expr_id = expr_id, .if_ = if_, .result_cell = .{ .sealed = ty } } }),
+            .match_ => |match| return try requestLowerBoxed(self, .match_task, MatchTask{ .expr_id = expr_id, .match = match, .result_cell = .{ .sealed = ty } }),
+            .if_ => |if_| return try requestLowerBoxed(self, .if_task, IfTask{ .expr_id = expr_id, .if_ = if_, .result_cell = .{ .sealed = ty } }),
             .block => |block| return requestLowerTask(self, .{ .block = try self.boxLowerTask(BlockTask, .{
                 .statements = block.statements,
                 .final_expr = ExprSite.read(block.final_expr),
@@ -38669,13 +38789,13 @@ const BodyContext = struct {
                             const representation = try self.closedCallRepresentation(plan.callable_ty, true);
                             if (!representation.result_depends and !representation.arguments_depend.?) {
                                 frame.cursor = 4;
-                                return requestLowerTask(self, .{ .closed_procedure = .{
+                                return try requestLowerBoxed(self, .closed_procedure, ClosedProcedureTask{
                                     .checked_ret_ty = checked_ret_ty,
                                     .plan = plan,
                                     .evidence_id = direct.evidence,
                                     .procedure = procedure,
                                     .expected_ret_cell = expected_ret_cell,
-                                } });
+                                });
                             }
                         },
                         .intrinsic => {},
@@ -38745,14 +38865,14 @@ const BodyContext = struct {
                 Common.invariant("call-site intrinsic dispatch had a non-value result mode");
             }
             frame.cursor = 4;
-            return requestLowerTask(self, .{ .callsite_intrinsic = .{
+            return try requestLowerBoxed(self, .callsite_intrinsic, CallsiteIntrinsicTask{
                 .intrinsic = intrinsic,
                 .checked_expr_id = dispatchPlanSite(self.view, plan_id),
                 .source_fn_ty = plan.callable_ty,
                 .operands = .{ .dispatch = plan_args },
                 .callable_node = callable_node,
                 .expected_ret_ty = expected_ret_ty,
-            } });
+            });
         }
         const callable_graph = switch ((try self.graph.content(callable_node))) {
             .func => |function| function,
@@ -38878,7 +38998,7 @@ const BodyContext = struct {
         if (task.direct_parametric_low_level != null) {
             const drafts = try self.relateDispatchOperandsAtNodes(plan_args, task.callable_args, pre_lowered);
             frame.cursor = 3;
-            return self.draftCallablesThen(drafts, .{ .prepared_operands = .{
+            return try self.draftCallablesThen(drafts, .{ .prepared_operands = .{
                 .operands = plan_args,
                 .nodes = task.callable_args,
                 .pre_lowered = pre_lowered,
@@ -38899,7 +39019,7 @@ const BodyContext = struct {
         const fn_nodes = try self.graph.functionNodes(callable_node);
         const operands = plan.argsSlice(self.view.static_dispatch_plans);
         const drafts = try self.relateDispatchOperandsAtNodes(operands, fn_nodes.args, pre_lowered);
-        return self.draftCallablesThen(drafts, .{ .prepared_operands = .{
+        return try self.draftCallablesThen(drafts, .{ .prepared_operands = .{
             .operands = operands,
             .nodes = fn_nodes.args,
             .pre_lowered = pre_lowered,
@@ -39184,7 +39304,7 @@ const BodyContext = struct {
                 task.arg_nodes = function.args;
                 const drafts = try self.relateDispatchOperandsAtNodes(task.operands, function.args, &.{});
                 frame.cursor = 1;
-                return self.draftCallablesThen(drafts, .{ .uninhabited_dispatch = .{
+                return try self.draftCallablesThen(drafts, .{ .uninhabited_dispatch = .{
                     .operands = task.operands,
                     .arg_nodes = function.args,
                     .ret_cell = task.expected_ret_cell,
@@ -39676,13 +39796,13 @@ const BodyContext = struct {
         // flows into (design.md "Closed Result Rows At Template Boundaries").
         const widens_closed_result = try self.directCallWidensClosedResult(checked_expr, call, expected_node);
         frame.cursor = 1;
-        return requestLowerTask(self, .{ .call = .{
+        return try requestLowerBoxed(self, .call, CallLowerTask{
             .expr = checked_expr,
             .checked_ret_ty = expr.ty,
             .call = call,
             .expected_ret_node = if (widens_closed_result) expected_node else producer_request,
             .expected_ret_ty = null,
-        } });
+        });
     }
 
     /// Whether a direct call's callee has a closed result row that
@@ -39787,13 +39907,13 @@ const BodyContext = struct {
                 return requestLowerTask(self, intrinsic);
             }
             frame.cursor = 1;
-            return requestLowerTask(self, .{ .call = .{
+            return try requestLowerBoxed(self, .call, CallLowerTask{
                 .expr = checked_expr_id,
                 .checked_ret_ty = checked_ret_ty,
                 .call = task.call,
                 .expected_ret_node = null,
                 .expected_ret_ty = null,
-            } });
+            });
         }
         // A call-site intrinsic lowered by its own frame.
         if (frame.cursor == 2) return .{ .ret = input.? };
@@ -40246,14 +40366,14 @@ const BodyContext = struct {
         const target = call.directTarget(self.view) orelse return null;
         const intrinsic = self.callsiteIntrinsicForResolvedTarget(target) orelse return null;
         const source_fn_ty = self.directCallInstantiationSourceFnType(target, call.sourceFnTy(self.view));
-        return .{ .callsite_intrinsic = .{
+        return .{ .callsite_intrinsic = try self.boxLowerTask(CallsiteIntrinsicTask, .{
             .intrinsic = intrinsic,
             .checked_expr_id = checked_expr_id,
             .source_fn_ty = source_fn_ty,
             .operands = .{ .direct_call = call.args },
             .callable_node = try self.directCallTypeNode(checked_ret_ty, call, source_fn_ty, expected_ret_node),
             .expected_ret_ty = expected_ret_ty,
-        } };
+        }) };
     }
 
     /// Return checked expression operands for a call-site intrinsic without
@@ -46813,7 +46933,7 @@ const BodyContext = struct {
         expected_ret_node: ?NodeId,
         capture_constructor_argument_evidence: bool,
     ) Allocator.Error!NodeId {
-        return (try self.runEvidence(.{ .instantiate_call = .{ .source_fn_ty = source_fn_ty, .caller = caller, .checked_ret_ty = checked_ret_ty, .checked_args = checked_args, .expected_ret_node = expected_ret_node, .capture_constructor_argument_evidence = capture_constructor_argument_evidence, .callee_value = true } })).nodeValue();
+        return (try self.runEvidence(.{ .instantiate_call = try self.boxEvidenceTask(InstantiateCallTask, .{ .source_fn_ty = source_fn_ty, .caller = caller, .checked_ret_ty = checked_ret_ty, .checked_args = checked_args, .expected_ret_node = expected_ret_node, .capture_constructor_argument_evidence = capture_constructor_argument_evidence, .callee_value = true }) })).nodeValue();
     }
 
     fn instantiateCallableDispatchPlanCallNodeFromCallerAtNode(
@@ -46824,7 +46944,7 @@ const BodyContext = struct {
         expected_ret_node: ?NodeId,
         phase: DispatchInstantiationPhase,
     ) Allocator.Error!NodeId {
-        return (try self.runEvidence(.{ .instantiate_dispatch = .{ .callable_plan = callable_plan, .caller = caller, .checked_ret_ty = checked_ret_ty, .expected_ret_node = expected_ret_node, .phase = phase } })).nodeValue();
+        return (try self.runEvidence(.{ .instantiate_dispatch = try self.boxEvidenceTask(InstantiateDispatchTask, .{ .callable_plan = callable_plan, .caller = caller, .checked_ret_ty = checked_ret_ty, .expected_ret_node = expected_ret_node, .phase = phase }) })).nodeValue();
     }
 
     fn instantiateTargetFromPlanNode(
@@ -46925,7 +47045,7 @@ const BodyContext = struct {
         checked_expr: ExprSite,
         request_node: NodeId,
     ) Allocator.Error!?NodeId {
-        return (try self.runEvidence(.{ .produced_value = .{ .expr = checked_expr, .request_node = request_node } })).maybeNodeValue();
+        return (try self.runEvidence(.{ .produced_value = try self.boxEvidenceTask(ProducedValueTask, .{ .expr = checked_expr, .request_node = request_node }) })).maybeNodeValue();
     }
 
     fn lookupCallArgumentEvidenceNode(
@@ -51251,7 +51371,7 @@ const BodyContext = struct {
         checked_expr: ExprSite,
         expected_node: NodeId,
     ) Allocator.Error!void {
-        _ = try self.runEvidence(.{ .relate = .{ .expr = checked_expr, .expected_node = expected_node } });
+        _ = try self.runEvidence(.{ .relate = try self.boxEvidenceTask(RelateTask, .{ .expr = checked_expr, .expected_node = expected_node }) });
     }
 
     /// Relate each constructor child to its slot, and list the lambda and
@@ -53390,7 +53510,7 @@ const BodyContext = struct {
         maybe_plan: ?static_dispatch.StaticDispatchPlanId,
         expected_ret_cell: DraftTypeCell,
     ) Allocator.Error!DraftExprId {
-        return (try self.runLower(.{ .dispatch = .{ .checked_ret_ty = checked_ret_ty, .maybe_plan = maybe_plan, .expected_ret_cell = expected_ret_cell } })).exprValue();
+        return (try self.runLower(.{ .dispatch = try self.boxLowerTask(DispatchLowerTask, .{ .checked_ret_ty = checked_ret_ty, .maybe_plan = maybe_plan, .expected_ret_cell = expected_ret_cell }) })).exprValue();
     }
 
     const ClosedDispatchOperands = union(enum) {
@@ -54524,7 +54644,7 @@ const BodyContext = struct {
         expected_ret_node: ?NodeId,
         phase: DispatchInstantiationPhase,
     ) Allocator.Error!NodeId {
-        return (try self.runEvidence(.{ .dispatch_result = .{ .checked_ret_ty = checked_ret_ty, .maybe_plan = maybe_plan, .expected_ret_node = expected_ret_node, .phase = phase } })).nodeValue();
+        return (try self.runEvidence(.{ .dispatch_result = try self.boxEvidenceTask(DispatchResultTask, .{ .checked_ret_ty = checked_ret_ty, .maybe_plan = maybe_plan, .expected_ret_node = expected_ret_node, .phase = phase }) })).nodeValue();
     }
 
     /// Consume a CheckedModule-proved closed direct call without constructing a
@@ -54648,7 +54768,7 @@ const BodyContext = struct {
         expected_ret_node: ?NodeId,
         phase: DispatchInstantiationPhase,
     ) Allocator.Error!NodeId {
-        return (try self.runEvidence(.{ .callable_dispatch_result = .{ .checked_ret_ty = checked_ret_ty, .maybe_plan = null, .callable_plan = callable_plan, .expected_ret_node = expected_ret_node, .phase = phase } })).nodeValue();
+        return (try self.runEvidence(.{ .callable_dispatch_result = try self.boxEvidenceTask(DispatchResultTask, .{ .checked_ret_ty = checked_ret_ty, .maybe_plan = null, .callable_plan = callable_plan, .expected_ret_node = expected_ret_node, .phase = phase }) })).nodeValue();
     }
 
     /// Restore the evidence topology of `fn_value`, a function in
@@ -65450,7 +65570,7 @@ const BodyContext = struct {
     }
 
     fn runMaterialize(self: *BodyContext, root: MaterializeRequest) Allocator.Error!DraftExprId {
-        return (try self.runLower(.{ .materialize = .{ .root = root } })).exprValue();
+        return (try self.runLower(.{ .materialize = try self.boxLowerTask(MaterializeTask, .{ .root = root }) })).exprValue();
     }
 
     /// Bind a pattern and every descendant plan it materializes. Each
@@ -67490,7 +67610,7 @@ const BodyContext = struct {
                 .merge_binders = merge_binders,
             } });
         }
-        return self.controlFlowOutputStep(expr_id, value_cell, .{ .state_result = .{
+        return try self.controlFlowOutputStep(expr_id, value_cell, .{ .state_result = .{
             .result_cell = value_cell,
             .state_cell = state_cell,
             .merge_binders = merge_binders,
