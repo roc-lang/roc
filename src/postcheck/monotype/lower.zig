@@ -6550,7 +6550,10 @@ const Builder = struct {
     /// The per-body memo maps of finished body contexts, emptied with their
     /// pages kept: a body's keys are scattered over a large graph, so a fresh
     /// map would open new pages for nearly every entry.
-    body_memo_pool: std.ArrayList(BodyContext.Memos) = .empty,
+    body_memo_pool: std.ArrayList(*BodyContext.Memos) = .empty,
+    /// Live bodies holding a `*BodyContext.Memos` that will return to
+    /// `body_memo_pool`; the pool keeps capacity for each so `deinit` never allocates.
+    body_memo_pool_outstanding: usize = 0,
     /// Instantiation frame stacks, boxed tasks, and boxed child contexts that
     /// body contexts released, kept for the next context to take.
     task_storage: TaskStorage = .{},
@@ -7088,7 +7091,10 @@ const Builder = struct {
         self.node_map_pool.deinit(self.allocator);
         for (self.inst_maps_pool.items) |*maps| maps.deinit(self.allocator);
         self.inst_maps_pool.deinit(self.allocator);
-        for (self.body_memo_pool.items) |*memos| memos.deinit(self.allocator);
+        for (self.body_memo_pool.items) |memos| {
+            memos.deinit(self.allocator);
+            self.allocator.destroy(memos);
+        }
         self.body_memo_pool.deinit(self.allocator);
         self.task_storage.deinit(self.allocator);
         self.local_proc_context_scratch.deinit(self.allocator);
@@ -23034,6 +23040,38 @@ const TypeInstantiationContext = struct {
         return context;
     }
 
+    /// A context using an already-constructed (e.g. forked) `node_map`, while
+    /// pooling its non-forking auxiliary maps from `builder`.
+    fn initPooledWithNodeMap(
+        builder: *Builder,
+        id: InstantiationScopeId,
+        module_bytes: [32]u8,
+        node_map: InstantiatingNodeMap,
+    ) Allocator.Error!TypeInstantiationContext {
+        if (builder.inst_maps_pool.items.len == 0) {
+            try builder.inst_maps_pool.ensureTotalCapacity(builder.allocator, builder.inst_maps_pool_outstanding + 1);
+        }
+        builder.inst_maps_pool_outstanding += 1;
+        var context: TypeInstantiationContext = .{
+            .allocator = builder.allocator,
+            .id = id,
+            .module_bytes = module_bytes,
+            .node_map = node_map,
+            .node_map_pool_owner = null,
+            .maps_pool_owner = builder,
+        };
+        if (builder.inst_maps_pool.pop()) |maps| {
+            context.field_kind_map = maps.field_kind_map;
+            context.direct_call_requests = maps.direct_call_requests;
+            context.expr_type_reads = maps.expr_type_reads;
+            context.pure_nodes = maps.pure_nodes;
+            context.decl_scopes = maps.decl_scopes;
+            context.field_kind_decl_scopes = maps.field_kind_decl_scopes;
+            context.measured = maps.measured;
+        }
+        return context;
+    }
+
     /// Give up this context's node map: to the pool when no fork shares it,
     /// in the capacity the pool kept for this context.
     fn releaseNodeMap(self: *TypeInstantiationContext) void {
@@ -23126,11 +23164,9 @@ const BodyContext = struct {
     /// This specialization's type solver, shared by every instantiation
     /// context created while lowering the same specialization.
     graph: *InstGraph,
-    analysis_memo: AnalysisMemo = .{},
-    completion_scratch: CompletionScratch = .{},
-    /// The stacks the uninhabitedness scans run on, kept between scans.
-    node_uninhabited_scratch: NodeUninhabitedScan.Evaluation.Scratch = .{},
-    pattern_uninhabited_scratch: PatternUninhabitedScan.Evaluation.Scratch = .{},
+    /// Lazily-acquired pooled memo maps and uninhabitedness/completion scratch
+    /// buffers, returned to `builder.body_memo_pool` on `deinit`.
+    memos: ?*Memos = null,
     /// Draft body output owned by this specialization graph.
     draft: *BodyDraftStore,
     /// Checked-type cache and declaration-scope stack for this exact
@@ -23188,32 +23224,12 @@ const BodyContext = struct {
     /// The subsequent pattern pass must attach those exact locals to the
     /// emitted patterns instead of allocating replacements.
     reuse_pre_registered_pattern_binders: bool = false,
-    /// `patternNeedsExplicitBinding` answers, memoized per pattern: pattern
-    /// lowering asks it at every level of a pattern tree.
-    explicit_binding_memo: collections.DenseMapUnmanaged(CIR.Pattern.Idx, bool) = .empty,
     /// Match branches have their own complete pattern engine. Other callers
     /// must route recursive materialization through the shell/plan lowering.
     allow_recursive_pattern_lowering_for_match: bool = false,
-    /// Structural equality types currently being expanded in this context.
-    /// Seeing the same type again is a real recursive edge, which lowers to a
-    /// reserved generated equality helper instead of recursively expanding AST.
-    equality_expansion_stack: collections.DenseMap(Type.TypeId, void),
-    /// Structural hash types currently being expanded in this context.
-    /// Seeing the same type again is a real recursive edge, which lowers to a
-    /// reserved generated hash helper instead of recursively expanding AST.
-    hash_expansion_stack: collections.DenseMap(Type.TypeId, void),
-    /// Types on the current path of a structural codec support check. A
-    /// recursive nominal reaches its own type again inside its backing; that
-    /// occurrence is the recursive reference, so the check answers for it
-    /// from the rest of the cycle rather than walking the backing again.
-    codec_support_path: collections.DenseMap(Type.TypeId, void),
-    /// Frame stacks of finished instantiation runs, reused by later runs so
-    /// a deep type does not regrow a stack for every instantiation.
-    inspect_defs: std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry),
-    equality_defs: std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry),
-    hash_defs: std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry),
-    encoder_defs: std.AutoHashMap(GeneratedEncoderDefAddress, DraftGeneratedHelperDefEntry),
-    parser_defs: std.AutoHashMap(GeneratedParserDefAddress, DraftGeneratedHelperDefEntry),
+    /// Lazily-allocated expansion stacks and helper-def caches for structural
+    /// inspect, equality, hash, encoder, and parser derivation.
+    generated_helpers: ?*GeneratedHelperState = null,
     /// Frozen Phase-B lookup from each sealed equality component with an exact
     /// method to the procedure slot reserved while relations were still being
     /// produced.
@@ -23971,6 +23987,52 @@ const BodyContext = struct {
         }
     }
 
+    const GeneratedHelperState = struct {
+        /// Structural equality types currently being expanded in this context.
+        equality_expansion_stack: collections.DenseMap(Type.TypeId, void),
+        /// Structural hash types currently being expanded in this context.
+        hash_expansion_stack: collections.DenseMap(Type.TypeId, void),
+        /// Types on the current path of a structural codec support check.
+        codec_support_path: collections.DenseMap(Type.TypeId, void),
+        inspect_defs: std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry),
+        equality_defs: std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry),
+        hash_defs: std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry),
+        encoder_defs: std.AutoHashMap(GeneratedEncoderDefAddress, DraftGeneratedHelperDefEntry),
+        parser_defs: std.AutoHashMap(GeneratedParserDefAddress, DraftGeneratedHelperDefEntry),
+
+        fn init(allocator: Allocator) GeneratedHelperState {
+            return .{
+                .equality_expansion_stack = collections.DenseMap(Type.TypeId, void).init(allocator),
+                .hash_expansion_stack = collections.DenseMap(Type.TypeId, void).init(allocator),
+                .codec_support_path = collections.DenseMap(Type.TypeId, void).init(allocator),
+                .inspect_defs = std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry).init(allocator),
+                .equality_defs = std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry).init(allocator),
+                .hash_defs = std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry).init(allocator),
+                .encoder_defs = std.AutoHashMap(GeneratedEncoderDefAddress, DraftGeneratedHelperDefEntry).init(allocator),
+                .parser_defs = std.AutoHashMap(GeneratedParserDefAddress, DraftGeneratedHelperDefEntry).init(allocator),
+            };
+        }
+
+        fn deinit(self: *GeneratedHelperState) void {
+            self.parser_defs.deinit();
+            self.encoder_defs.deinit();
+            self.hash_defs.deinit();
+            self.equality_defs.deinit();
+            self.inspect_defs.deinit();
+            self.hash_expansion_stack.deinit();
+            self.equality_expansion_stack.deinit();
+            self.codec_support_path.deinit();
+        }
+    };
+
+    fn ensureGeneratedHelpers(self: *BodyContext) Allocator.Error!*GeneratedHelperState {
+        if (self.generated_helpers) |helpers| return helpers;
+        const helpers = try self.allocator.create(GeneratedHelperState);
+        helpers.* = GeneratedHelperState.init(self.allocator);
+        self.generated_helpers = helpers;
+        return helpers;
+    }
+
     fn init(
         allocator: Allocator,
         builder: *Builder,
@@ -23979,32 +24041,46 @@ const BodyContext = struct {
         graph: *InstGraph,
         draft: *BodyDraftStore,
     ) Allocator.Error!BodyContext {
-        var ctx = try initBodyState(allocator, builder, view, owner_template, graph, draft);
-        errdefer ctx.deinit();
-        std.debug.assert(allocator.ptr == builder.allocator.ptr);
-        if (builder.body_memo_pool.pop()) |memos| ctx.installMemos(memos);
-        ctx.source_file_id = builder.sourceFileId(view);
+        var ctx: BodyContext = undefined;
+        try initInto(&ctx, allocator, builder, view, owner_template, graph, draft);
         return ctx;
     }
 
-    /// Construct the operational state for a body-lowering context. Dense
-    /// binder state remains lazy, and fresh type-only work uses
-    /// `TypeInstantiationContext` directly.
-    fn initBodyState(
+    fn initInto(
+        out: *BodyContext,
         allocator: Allocator,
         builder: *Builder,
         view: ModuleView,
         owner_template: names.ProcTemplate,
         graph: *InstGraph,
         draft: *BodyDraftStore,
-    ) Allocator.Error!BodyContext {
+    ) Allocator.Error!void {
+        try initBodyStateInto(out, allocator, builder, view, owner_template, graph, draft, builder.sourceFileId(view));
+    }
+
+    /// Construct the operational state for a body-lowering context directly in
+    /// `out` so pooled call contexts avoid returning `BodyContext` by value.
+    fn initBodyStateInto(
+        out: *BodyContext,
+        allocator: Allocator,
+        builder: *Builder,
+        view: ModuleView,
+        owner_template: names.ProcTemplate,
+        graph: *InstGraph,
+        draft: *BodyDraftStore,
+        source_file_id: ?u32,
+    ) Allocator.Error!void {
+        std.debug.assert(allocator.ptr == builder.allocator.ptr);
         builder.countBodyDiagnostic("body_contexts_created");
         if (draft.sequencing_origin == null) draft.sequencing_origin = .{ .view = view, .owner_template = owner_template };
-        return .{
+        var binders = try BinderMap.init(allocator, view.bodies.nodeCount());
+        errdefer binders.deinit();
+        const instantiation = try TypeInstantiationContext.initPooled(builder, builder.allocateInstantiationScope(), view.key.bytes);
+        out.* = .{
             .allocator = allocator,
             .builder = builder,
             .view = view,
-            .source_file_id = null,
+            .source_file_id = source_file_id,
             .owner_template = owner_template,
             .owner_context_fn_key = .{},
             .current_fn_key = .{},
@@ -24012,23 +24088,15 @@ const BodyContext = struct {
             .generated_encoder_source_fn_ty = null,
             .generated_encoder_source_expr = null,
             .generated_encoder_lambda_index = 0,
-            .binders = try BinderMap.init(allocator, view.bodies.nodeCount()),
+            .binders = binders,
             .typed_binders = TypedBinders.init(allocator),
             .local_proc_contexts = LocalProcContexts.init(allocator),
             .graph = graph,
             .draft = draft,
             .evidence = rootEvidence(owner_template, &.{}),
-            .instantiation = try TypeInstantiationContext.initPooled(builder, builder.allocateInstantiationScope(), view.key.bytes),
+            .instantiation = instantiation,
             .loop_contexts = .empty,
             .pattern_literal_guards = .empty,
-            .equality_expansion_stack = collections.DenseMap(Type.TypeId, void).init(allocator),
-            .codec_support_path = collections.DenseMap(Type.TypeId, void).init(allocator),
-            .hash_expansion_stack = collections.DenseMap(Type.TypeId, void).init(allocator),
-            .inspect_defs = std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry).init(allocator),
-            .equality_defs = std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry).init(allocator),
-            .hash_defs = std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry).init(allocator),
-            .encoder_defs = std.AutoHashMap(GeneratedEncoderDefAddress, DraftGeneratedHelperDefEntry).init(allocator),
-            .parser_defs = std.AutoHashMap(GeneratedParserDefAddress, DraftGeneratedHelperDefEntry).init(allocator),
             .frozen_equality_method_calls = null,
             .frozen_codec_calls = null,
             .instantiated_codec_calls = .empty,
@@ -24045,14 +24113,11 @@ const BodyContext = struct {
         if (self.owns_specialization_pattern_plan_crashes) {
             self.allocator.free(self.specialization_pattern_plan_crashes.?);
         }
-        self.parser_defs.deinit();
-        self.encoder_defs.deinit();
-        self.hash_defs.deinit();
-        self.equality_defs.deinit();
-        self.inspect_defs.deinit();
-        self.hash_expansion_stack.deinit();
-        self.equality_expansion_stack.deinit();
-        self.codec_support_path.deinit();
+        if (self.generated_helpers) |helpers| {
+            helpers.deinit();
+            self.allocator.destroy(helpers);
+            self.generated_helpers = null;
+        }
         self.codec_contract_expansion_stack.deinit(self.allocator);
         self.instantiated_codec_calls.deinit(self.allocator);
         self.related_constructors.deinit(self.allocator);
@@ -26699,10 +26764,11 @@ const BodyContext = struct {
                         .value_ty = @backingInt(def.value_ty),
                         .result_ty = @backingInt(str_ty),
                     };
-                    if (self.inspect_defs.get(address)) |entry| return .{ .done = .{ .def = entry.id() } };
+                    const helpers = try self.ensureGeneratedHelpers();
+                    if (helpers.inspect_defs.get(address)) |entry| return .{ .done = .{ .def = entry.id() } };
 
                     def.def_id = try self.draft.reserveDef(self.draft.current_owner);
-                    try self.inspect_defs.put(address, .{ .reserved = def.def_id });
+                    try helpers.inspect_defs.put(address, .{ .reserved = def.def_id });
 
                     def.acc_local = try self.addLocal(self.builder.symbols.fresh(), str_ty);
                     def.arg_local = try self.addLocal(self.builder.symbols.fresh(), def.value_ty);
@@ -26722,7 +26788,8 @@ const BodyContext = struct {
                     .body = .{ .roc = input.?.expr },
                     .ret = try self.draftTypeCell(str_ty),
                 });
-                try self.inspect_defs.put(.{
+                const helpers = try self.ensureGeneratedHelpers();
+                try helpers.inspect_defs.put(.{
                     .value_ty = @backingInt(def.value_ty),
                     .result_ty = @backingInt(str_ty),
                 }, .{ .ready = def.def_id });
@@ -27209,10 +27276,9 @@ const BodyContext = struct {
         return true;
     }
 
-    fn childContext(self: *BodyContext, current_fn_key: names.TypeDigest) Allocator.Error!BodyContext {
-        var child = try self.childContextWithTypeCells(current_fn_key, true);
-        child.current_return_target = self.current_return_target;
-        return child;
+    fn childContextInto(self: *BodyContext, out: *BodyContext, current_fn_key: names.TypeDigest) Allocator.Error!void {
+        try self.childContextWithTypeCellsInto(out, current_fn_key, true);
+        out.current_return_target = self.current_return_target;
     }
 
     fn inheritFrozenEmissionContext(self: *BodyContext, parent: *const BodyContext) void {
@@ -27540,51 +27606,84 @@ const BodyContext = struct {
         current_fn_key: names.TypeDigest,
         copy_type_cells: bool,
     ) Allocator.Error!BodyContext {
-        var child = try BodyContext.init(self.allocator, self.builder, self.view, self.owner_template, self.graph, self.draft);
-        child.evidence = self.evidence;
-        errdefer child.deinit();
-        child.owner_context_fn_key = self.owner_context_fn_key;
-        child.owner_fn_node = self.owner_fn_node;
-        child.current_fn_key = current_fn_key;
-        child.comptime_exhaustiveness_context = self.comptime_exhaustiveness_context;
-        child.generated_encoder_source_fn_ty = self.generated_encoder_source_fn_ty;
-        child.generated_encoder_source_expr = self.generated_encoder_source_expr;
-        child.generated_encoder_lambda_index = self.generated_encoder_lambda_index;
-        child.inheritFrozenEmissionContext(self);
-        try child.inheritActiveCodecContract(self);
-        child.source_region_override = self.source_region_override;
-        child.current_entry_root = self.current_entry_root;
-        child.in_deferred_body = self.in_deferred_body;
-        child.active_const_binding = self.active_const_binding;
-        child.runtime_demand_guard_frames = self.runtime_demand_guard_frames;
-        child.function_entry_demand_guards = self.function_entry_demand_guards;
-        child.propagate_constructor_value_evidence = self.propagate_constructor_value_evidence;
-        child.restored_local_proc_scope = self.restored_local_proc_scope;
-        child.restored_const_fn = self.restored_const_fn;
-        child.restored_declaring_evidence = self.restored_declaring_evidence;
-        child.may_see_other_template_local_procs = self.may_see_other_template_local_procs;
-        child.visible_local_method_contexts = self.visible_local_method_contexts;
-        child.in_default_expr = self.in_default_expr;
-        child.specialization_dispatch_crashes = self.specialization_dispatch_crashes;
-        child.owns_specialization_dispatch_crashes = false;
-        child.specialization_pattern_plan_crashes = self.specialization_pattern_plan_crashes;
-        child.owns_specialization_pattern_plan_crashes = false;
-        child.borrowed_specialization_dispatch_divergence = self.specializationDispatchDivergence();
-
-        child.binders.deinit();
-        child.binders = self.binders.fork();
-        child.typed_binders.deinit();
-        child.typed_binders = self.typed_binders.fork();
-        child.local_proc_contexts.deinit();
-        child.local_proc_contexts = self.local_proc_contexts.fork();
-
-        if (copy_type_cells) {
-            child.instantiation.replaceNodeMap(self.instantiation.node_map.forkCompleted());
-        }
-
-        try child.loop_contexts.appendSlice(child.allocator, self.loop_contexts.items);
-
+        var child: BodyContext = undefined;
+        try self.childContextWithTypeCellsInto(&child, current_fn_key, copy_type_cells);
         return child;
+    }
+
+    fn childContextWithTypeCellsInto(
+        self: *BodyContext,
+        out: *BodyContext,
+        current_fn_key: names.TypeDigest,
+        copy_type_cells: bool,
+    ) Allocator.Error!void {
+        std.debug.assert(self.allocator.ptr == self.builder.allocator.ptr);
+        self.builder.countBodyDiagnostic("body_contexts_created");
+        if (self.draft.sequencing_origin == null) self.draft.sequencing_origin = .{ .view = self.view, .owner_template = self.owner_template };
+        const instantiation = if (copy_type_cells)
+            try TypeInstantiationContext.initPooledWithNodeMap(
+                self.builder,
+                self.builder.allocateInstantiationScope(),
+                self.view.key.bytes,
+                self.instantiation.node_map.forkCompleted(),
+            )
+        else
+            try TypeInstantiationContext.initPooled(
+                self.builder,
+                self.builder.allocateInstantiationScope(),
+                self.view.key.bytes,
+            );
+        out.* = .{
+            .allocator = self.allocator,
+            .builder = self.builder,
+            .view = self.view,
+            .source_file_id = self.source_file_id,
+            .owner_template = self.owner_template,
+            .owner_context_fn_key = self.owner_context_fn_key,
+            .owner_fn_node = self.owner_fn_node,
+            .current_fn_key = current_fn_key,
+            .comptime_exhaustiveness_context = self.comptime_exhaustiveness_context,
+            .generated_encoder_source_fn_ty = self.generated_encoder_source_fn_ty,
+            .generated_encoder_source_expr = self.generated_encoder_source_expr,
+            .generated_encoder_lambda_index = self.generated_encoder_lambda_index,
+            .binders = self.binders.fork(),
+            .typed_binders = self.typed_binders.fork(),
+            .local_proc_contexts = self.local_proc_contexts.fork(),
+            .restored_local_proc_scope = self.restored_local_proc_scope,
+            .restored_const_fn = self.restored_const_fn,
+            .restored_declaring_evidence = self.restored_declaring_evidence,
+            .may_see_other_template_local_procs = self.may_see_other_template_local_procs,
+            .visible_local_method_contexts = self.visible_local_method_contexts,
+            .in_default_expr = self.in_default_expr,
+            .graph = self.graph,
+            .draft = self.draft,
+            .instantiation = instantiation,
+            .loop_contexts = .empty,
+            .pattern_literal_guards = .empty,
+            .runtime_demand_guard_frames = self.runtime_demand_guard_frames,
+            .function_entry_demand_guards = self.function_entry_demand_guards,
+            .propagate_constructor_value_evidence = self.propagate_constructor_value_evidence,
+            .frozen_equality_method_calls = null,
+            .frozen_codec_calls = null,
+            .instantiated_codec_calls = .empty,
+            .codec_contract_expansion_stack = .empty,
+            .source_region_override = self.source_region_override,
+            .current_entry_root = self.current_entry_root,
+            .in_deferred_body = self.in_deferred_body,
+            .active_const_binding = self.active_const_binding,
+            .evidence = self.evidence,
+            .specialization_dispatch_crashes = self.specialization_dispatch_crashes,
+            .owns_specialization_dispatch_crashes = false,
+            .specialization_pattern_plan_crashes = self.specialization_pattern_plan_crashes,
+            .owns_specialization_pattern_plan_crashes = false,
+            .borrowed_specialization_dispatch_divergence = self.specializationDispatchDivergence(),
+        };
+        errdefer out.deinit();
+        out.inheritFrozenEmissionContext(self);
+        try out.inheritActiveCodecContract(self);
+        if (self.loop_contexts.items.len != 0) {
+            try out.loop_contexts.appendSlice(out.allocator, self.loop_contexts.items);
+        }
     }
 
     fn enterRestoredLocalProcScope(
@@ -28978,29 +29077,28 @@ const BodyContext = struct {
         }
     };
 
-    fn installMemos(self: *BodyContext, memos: Memos) void {
-        self.explicit_binding_memo = memos.explicit_binding_memo;
-        self.analysis_memo = memos.analysis_memo;
-        self.completion_scratch = memos.completion_scratch;
-        self.node_uninhabited_scratch = memos.node_uninhabited_scratch;
-        self.pattern_uninhabited_scratch = memos.pattern_uninhabited_scratch;
+    fn ensureMemos(self: *BodyContext) Allocator.Error!*Memos {
+        if (self.memos) |memos| return memos;
+        const builder = self.builder;
+        if (builder.body_memo_pool.items.len == 0) {
+            try builder.body_memo_pool.ensureTotalCapacity(builder.allocator, builder.body_memo_pool_outstanding + 1);
+        }
+        const memos = builder.body_memo_pool.pop() orelse blk: {
+            const created = try builder.allocator.create(Memos);
+            created.* = .{};
+            break :blk created;
+        };
+        builder.body_memo_pool_outstanding += 1;
+        self.memos = memos;
+        return memos;
     }
 
     /// Empty this body's memo maps and scratch buffers and return them to the builder's pool.
     fn releaseMemos(self: *BodyContext) void {
-        const allocator = self.builder.allocator;
-        var memos: Memos = .{
-            .explicit_binding_memo = self.explicit_binding_memo,
-            .analysis_memo = self.analysis_memo,
-            .completion_scratch = self.completion_scratch,
-            .node_uninhabited_scratch = self.node_uninhabited_scratch,
-            .pattern_uninhabited_scratch = self.pattern_uninhabited_scratch,
-        };
-        self.explicit_binding_memo = .empty;
-        self.analysis_memo = .{};
-        self.completion_scratch = .{};
-        self.node_uninhabited_scratch = .{};
-        self.pattern_uninhabited_scratch = .{};
+        const memos = self.memos orelse return;
+        self.memos = null;
+        const builder = self.builder;
+        const allocator = builder.allocator;
         // A pooled map keeps the pages of a body-sized key range, not every
         // page any body ever touched.
         memos.explicit_binding_memo.clearRetainingAtMost(allocator, Memos.retained_chunks);
@@ -29008,7 +29106,8 @@ const BodyContext = struct {
         memos.analysis_memo.dependencies.clearRetainingCapacity();
         memos.analysis_memo.entries.clearRetainingCapacity();
         memos.analysis_memo.depth = 0;
-        self.builder.body_memo_pool.append(allocator, memos) catch memos.deinit(allocator);
+        builder.body_memo_pool_outstanding -= 1;
+        builder.body_memo_pool.appendAssumeCapacity(memos);
     }
 
     fn runInst(self: *BodyContext, root: InstTask) Allocator.Error!InstResult {
@@ -30337,7 +30436,8 @@ const BodyContext = struct {
                     // variables is the same at every instantiation.
                     const recursive_use = frame.active_local_scopes.contains(local_scope);
                     const local_ctx = try self.allocator.create(BodyContext);
-                    local_ctx.* = BodyContext.init(
+                    BodyContext.initInto(
+                        local_ctx,
                         self.allocator,
                         self.builder,
                         self.view,
@@ -30908,7 +31008,8 @@ const BodyContext = struct {
         expansion.restores_current = true;
         try replay_state.buckets.append(self.allocator, address, @intCast(replay_index));
 
-        expansion.callee_ctx = try BodyContext.init(
+        try BodyContext.initInto(
+            &expansion.callee_ctx,
             self.allocator,
             self.builder,
             callee_view,
@@ -31542,7 +31643,14 @@ const BodyContext = struct {
     ) Allocator.Error!bool {
         var timing_scope = BodyWorkTimingScope.begin(self.builder.timing, .type_graph);
         defer timing_scope.end();
-        return (try self.requestCompletionRelation(request_ret_node, produced_ret_node, &self.analysis_memo)) == .completed;
+        const request_root = self.graph.rootNode(request_ret_node);
+        const produced_root = self.graph.rootNode(produced_ret_node);
+        if (request_root == produced_root) {
+            self.graph.countDiagnostic("completion_queries");
+            return false;
+        }
+        const memos = try self.ensureMemos();
+        return (try self.requestCompletionRelation(request_root, produced_root, &memos.analysis_memo)) == .completed;
     }
 
     fn relateCheckedNodeToProducedValue(
@@ -32153,9 +32261,10 @@ const BodyContext = struct {
         const request_root = self.graph.rootNode(request_node);
         const produced_root = self.graph.rootNode(produced_node);
         if (request_root == produced_root) return .unchanged;
-        const recording = self.analysis_memo.begin(self);
-        defer self.analysis_memo.end(recording);
-        const scratch = &self.completion_scratch;
+        const memos = try self.ensureMemos();
+        const recording = memos.analysis_memo.begin(self);
+        defer memos.analysis_memo.end(recording);
+        const scratch = &memos.completion_scratch;
         std.debug.assert(scratch.pairs.items.len == 0);
         defer {
             scratch.pairs.clearRetainingCapacity();
@@ -32218,8 +32327,9 @@ const BodyContext = struct {
             self.graph.countDiagnostic("completion_memo_hits");
             return relation;
         };
-        try self.analysis_memo.read(self, request_root);
-        try self.analysis_memo.read(self, produced_root);
+        const analysis_memo = &self.memos.?.analysis_memo;
+        try analysis_memo.read(self, request_root);
+        try analysis_memo.read(self, produced_root);
         if (request_root == produced_root) return .unchanged;
         if (try self.nodeIsProvenUninhabited(request_root) and
             !try self.nodeIsProvenUninhabited(produced_root))
@@ -32271,8 +32381,8 @@ const BodyContext = struct {
                     .func => |produced_fn| blk: {
                         if (request_fn.args.len != produced_fn.args.len) break :blk .mismatch;
                         for (request_fn.args, produced_fn.args) |request_arg, produced_arg| {
-                            try self.analysis_memo.read(self, request_arg);
-                            try self.analysis_memo.read(self, produced_arg);
+                            try analysis_memo.read(self, request_arg);
+                            try analysis_memo.read(self, produced_arg);
                             if (!self.graph.sameClass(request_arg, produced_arg)) break :blk .mismatch;
                         }
                         try ops.append(gpa, .{ .request = request_fn.ret, .produced = produced_fn.ret, .combine = .fold });
@@ -33347,7 +33457,7 @@ const BodyContext = struct {
         const contexts = &self.builder.task_storage.contexts;
         const call_ctx = try contexts.create(self.allocator);
         errdefer contexts.destroy(self.allocator, call_ctx);
-        call_ctx.* = try BodyContext.init(self.allocator, self.builder, self.view, self.owner_template, self.graph, self.draft);
+        try BodyContext.initBodyStateInto(call_ctx, self.allocator, self.builder, self.view, self.owner_template, self.graph, self.draft, self.source_file_id);
         call_ctx.evidence = self.evidence;
         call_ctx.owner_context_fn_key = self.owner_context_fn_key;
         call_ctx.current_fn_key = self.current_fn_key;
@@ -35146,7 +35256,7 @@ const BodyContext = struct {
         const contexts = &self.builder.task_storage.contexts;
         const branch_ctx = try contexts.create(self.allocator);
         errdefer contexts.destroy(self.allocator, branch_ctx);
-        branch_ctx.* = try self.childContext(self.current_fn_key);
+        try self.childContextInto(branch_ctx, self.current_fn_key);
         return branch_ctx;
     }
 
@@ -40530,14 +40640,16 @@ const BodyContext = struct {
     ) Allocator.Error!bool {
         self.graph.countDiagnostic("inhabitation_queries");
         const root = self.graph.rootNode(node);
-        const memo = &self.analysis_memo;
-        if (memo.depth == 0) {
+        const memo_depth = if (self.memos) |m| m.analysis_memo.depth else 0;
+        if (memo_depth == 0) {
             const policy: solve.UninhabitedPolicy = switch (backing_access) {
                 .inspectable_only => .inspectable_only,
                 .runtime_layout => .runtime_layout,
             };
             if (self.graph.peekTrivialUninhabited(root, policy)) |answer| return answer;
         }
+        const memos = try self.ensureMemos();
+        const memo = &memos.analysis_memo;
         const recording = memo.begin(self);
         const epoch = self.graph.analysis_changes.epoch;
         var ended = false;
@@ -40552,7 +40664,7 @@ const BodyContext = struct {
         }
         memo.entries.clearRetainingCapacity();
         var scan = NodeUninhabitedScan{ .body = self, .backing_access = backing_access };
-        const answer = try NodeUninhabitedScan.Evaluation.runWith(self.allocator, &self.node_uninhabited_scratch, &scan, node);
+        const answer = try NodeUninhabitedScan.Evaluation.runWith(self.allocator, &memos.node_uninhabited_scratch, &scan, node);
         if (epoch == self.graph.analysis_changes.epoch and memo.proofs.epoch == epoch) {
             try memo.proofs.commit(self.allocator, memo.entries.items, memo.dependencies.items[recording..]);
             memo.recordStats(self);
@@ -40583,8 +40695,9 @@ const BodyContext = struct {
     }
 
     fn checkedPatternIsProvenUninhabited(self: *BodyContext, pattern_id: CIR.Pattern.Idx) Allocator.Error!bool {
+        const memos = try self.ensureMemos();
         var scan = PatternUninhabitedScan{ .body = self };
-        return try PatternUninhabitedScan.Evaluation.runWith(self.allocator, &self.pattern_uninhabited_scratch, &scan, pattern_id);
+        return try PatternUninhabitedScan.Evaluation.runWith(self.allocator, &memos.pattern_uninhabited_scratch, &scan, pattern_id);
     }
 
     fn stepStr(self: *BodyContext, task: *StrTask, input: ?LowerResult) Allocator.Error!LowerStep {
@@ -44780,10 +44893,11 @@ const BodyContext = struct {
             .state_ty = @backingInt(state_ty),
             .result = self.typeStore().typeDigestCached(self.nameStore(), ret_ty, null),
         };
-        if (self.parser_defs.get(address)) |entry| return entry.id();
+        const helpers = try self.ensureGeneratedHelpers();
+        if (helpers.parser_defs.get(address)) |entry| return entry.id();
 
         const def_id = try self.draft.reserveDef(self.draft.current_owner);
-        try self.parser_defs.put(address, .{ .reserved = def_id });
+        try helpers.parser_defs.put(address, .{ .reserved = def_id });
 
         var plan_inputs = try self.serializationPlanInputs(.parser, shape_ty, precomputed_plan);
         defer plan_inputs.deinit(self.allocator);
@@ -44823,7 +44937,7 @@ const BodyContext = struct {
             .body = .{ .roc = body },
             .ret = try self.draftTypeCell(ret_ty),
         });
-        try self.parser_defs.put(address, .{ .ready = def_id });
+        try helpers.parser_defs.put(address, .{ .ready = def_id });
         return def_id;
     }
 
@@ -60079,11 +60193,12 @@ const BodyContext = struct {
             .state_ty = @backingInt(task.state_ty),
             .result = self.typeStore().typeDigestCached(self.nameStore(), task.ret_ty, null),
         };
+        const helpers = try self.ensureGeneratedHelpers();
         if (stage == 0) {
-            if (self.encoder_defs.get(address)) |entry| return .{ .done = .{ .def = entry.id() } };
+            if (helpers.encoder_defs.get(address)) |entry| return .{ .done = .{ .def = entry.id() } };
 
             task.def_id = try self.draft.reserveDef(self.draft.current_owner);
-            try self.encoder_defs.put(address, .{ .reserved = task.def_id });
+            try helpers.encoder_defs.put(address, .{ .reserved = task.def_id });
 
             const plan_inputs = try self.allocator.create(SerializationPlanInputs);
             plan_inputs.* = self.serializationPlanInputs(.encoder, task.value_ty, task.inputs.precomputed_plan) catch |err| {
@@ -60143,7 +60258,7 @@ const BodyContext = struct {
             .body = .{ .roc = body },
             .ret = try self.draftTypeCell(task.ret_ty),
         });
-        try self.encoder_defs.put(address, .{ .ready = task.def_id });
+        try helpers.encoder_defs.put(address, .{ .ready = task.def_id });
         return .{ .done = .{ .def = task.def_id } };
     }
 
@@ -61248,8 +61363,9 @@ const BodyContext = struct {
 
     /// Take every type the unfinished steps hold back off the support path.
     fn abandonCodecSupportCheck(self: *BodyContext, pending: []const CodecSupportStep) void {
+        const helpers = self.generated_helpers orelse return;
         for (pending) |step| switch (step) {
-            .leave => |ty| _ = self.codec_support_path.remove(ty),
+            .leave => |ty| _ = helpers.codec_support_path.remove(ty),
             .check, .field => {},
         };
     }
@@ -61283,6 +61399,7 @@ const BodyContext = struct {
     /// Whether a structural codec of `kind` supports `root_ty`. A parser
     /// field may be missing exactly when `root_allow_missing` holds.
     fn codecFieldTypeIsSupported(self: *BodyContext, comptime kind: CodecKind, root_ty: Type.TypeId, root_allow_missing: bool) Allocator.Error!bool {
+        const helpers = try self.ensureGeneratedHelpers();
         var pending = std.ArrayList(CodecSupportStep).empty;
         defer pending.deinit(self.allocator);
         errdefer self.abandonCodecSupportCheck(pending.items);
@@ -61295,7 +61412,7 @@ const BodyContext = struct {
                     .encoder => .{ .ty = try self.encodeRecordFieldPayloadType(field_ty) },
                 },
                 .leave => |ty| {
-                    _ = self.codec_support_path.remove(ty);
+                    _ = helpers.codec_support_path.remove(ty);
                     continue;
                 },
             };
@@ -61314,10 +61431,11 @@ const BodyContext = struct {
             .parser => "parse_",
             .encoder => "encode_",
         };
-        if (self.codec_support_path.contains(ty)) return true;
-        try self.codec_support_path.put(ty, {});
+        const helpers = self.generated_helpers.?;
+        if (helpers.codec_support_path.contains(ty)) return true;
+        try helpers.codec_support_path.put(ty, {});
         pending.append(self.allocator, .{ .leave = ty }) catch |err| {
-            _ = self.codec_support_path.remove(ty);
+            _ = helpers.codec_support_path.remove(ty);
             return err;
         };
         // An encoder never runs on a value of a proven-uninhabited type: the
@@ -65132,6 +65250,7 @@ const BodyContext = struct {
         operand: D.Operand,
         ctx: DerivationCtx,
     ) Allocator.Error!DraftExprId {
+        _ = try self.ensureGeneratedHelpers();
         const Frame = struct { task: DerivationTask(D), stage: u8 = 0 };
         var frames = std.ArrayList(Frame).empty;
         defer {
@@ -65517,7 +65636,8 @@ const BodyContext = struct {
     const ExplicitBindingVisit = struct { pattern: CIR.Pattern.Idx, children_done: bool };
 
     fn patternNeedsExplicitBinding(self: *BodyContext, root: CIR.Pattern.Idx) Allocator.Error!bool {
-        if (self.explicit_binding_memo.get(root)) |known| return known;
+        const memo = &(try self.ensureMemos()).explicit_binding_memo;
+        if (memo.get(root)) |known| return known;
         const scratch = &self.builder.explicit_binding_scratch;
         var pending = scratch.visits.take();
         defer scratch.visits.give(self.allocator, &pending);
@@ -65525,13 +65645,13 @@ const BodyContext = struct {
         defer scratch.children.give(self.allocator, &children);
         try pending.append(self.allocator, .{ .pattern = root, .children_done = false });
         while (pending.pop()) |visit| {
-            if (self.explicit_binding_memo.contains(visit.pattern)) continue;
+            if (memo.contains(visit.pattern)) continue;
             children.clearRetainingCapacity();
             try self.appendExplicitBindingChildren(visit.pattern, &children);
             if (!visit.children_done) {
                 try pending.append(self.allocator, .{ .pattern = visit.pattern, .children_done = true });
                 for (children.items) |child| {
-                    if (!self.explicit_binding_memo.contains(child)) {
+                    if (!memo.contains(child)) {
                         try pending.append(self.allocator, .{ .pattern = child, .children_done = false });
                     }
                 }
@@ -65539,11 +65659,11 @@ const BodyContext = struct {
             }
             var needs = try self.patternRequiresOwnMaterialization(visit.pattern);
             for (children.items) |child| {
-                if (self.explicit_binding_memo.get(child).?) needs = true;
+                if (memo.get(child).?) needs = true;
             }
-            try self.explicit_binding_memo.put(self.allocator, visit.pattern, needs);
+            try memo.put(self.allocator, visit.pattern, needs);
         }
-        return self.explicit_binding_memo.get(root).?;
+        return memo.get(root).?;
     }
 
     /// The subpatterns whose explicit-binding need a pattern inherits.
@@ -70549,25 +70669,27 @@ const CompletionAnalysisFixture = struct {
     }
 
     fn expectRelation(self: *@This(), expected: BodyContext.RequestCompletion, request: NodeId, produced: NodeId) (Allocator.Error || error{TestExpectedEqual})!void {
+        const memos = try self.ctx.ensureMemos();
         for (0..2) |_| {
-            try std.testing.expectEqual(expected, try self.ctx.requestCompletionRelation(request, produced, &self.ctx.analysis_memo));
+            try std.testing.expectEqual(expected, try self.ctx.requestCompletionRelation(request, produced, &memos.analysis_memo));
         }
         // Compare against a new dependency scope.
         var fresh: BodyContext.AnalysisMemo = .{};
-        std.mem.swap(BodyContext.AnalysisMemo, &fresh, &self.ctx.analysis_memo);
+        std.mem.swap(BodyContext.AnalysisMemo, &fresh, &memos.analysis_memo);
         defer {
-            std.mem.swap(BodyContext.AnalysisMemo, &fresh, &self.ctx.analysis_memo);
+            std.mem.swap(BodyContext.AnalysisMemo, &fresh, &memos.analysis_memo);
             fresh.deinit(self.allocator);
         }
         try std.testing.expectEqual(expected, try self.ctx.requestCompletionRelation(request, produced, null));
     }
 
     fn expectUninhabited(self: *@This(), node: NodeId, access: BodyContext.UninhabitedBackingAccess, expected: bool) (Allocator.Error || error{TestExpectedEqual})!void {
+        const memos = try self.ctx.ensureMemos();
         for (0..2) |_| try std.testing.expectEqual(expected, try self.ctx.nodeIsProvenUninhabitedInner(node, access));
         var fresh: BodyContext.AnalysisMemo = .{};
-        std.mem.swap(BodyContext.AnalysisMemo, &fresh, &self.ctx.analysis_memo);
+        std.mem.swap(BodyContext.AnalysisMemo, &fresh, &memos.analysis_memo);
         defer {
-            std.mem.swap(BodyContext.AnalysisMemo, &fresh, &self.ctx.analysis_memo);
+            std.mem.swap(BodyContext.AnalysisMemo, &fresh, &memos.analysis_memo);
             fresh.deinit(self.allocator);
         }
         try std.testing.expectEqual(expected, try self.ctx.nodeIsProvenUninhabitedInner(node, access));
@@ -70603,7 +70725,7 @@ test "completion analysis shared subgraph work" {
     }
     try std.testing.expectEqual(@as(u64, 17), diagnostics.completion_pair_expansions);
     try std.testing.expectEqual(@as(u64, 18), diagnostics.inhabitation_node_expansions);
-    try std.testing.expectEqual(@as(usize, 36), ctx.analysis_memo.proofs.proven.count());
+    try std.testing.expectEqual(@as(usize, 36), ctx.memos.?.analysis_memo.proofs.proven.count());
 
     try std.testing.expectEqual(@as(u64, 127), diagnostics.completion_memo_hits);
     try std.testing.expect(counting.allocations > allocations_before);
@@ -70653,8 +70775,8 @@ test "completion relation preserves recursive and shared DAG outcomes" {
         const produced = try graph.newNode(.{ .tuple = produced_siblings });
         try fixture.expectRelation(expected, request, produced);
         // Every recursive equation is settled together, including enclosing pairs.
-        try std.testing.expect(fixture.ctx.analysis_memo.proofs.proven.contains(.{ .completion = .{ .request = request, .produced = produced } }));
-        try std.testing.expect(fixture.ctx.analysis_memo.proofs.proven.contains(.{ .completion = .{ .request = request_tuple, .produced = produced_tuple } }));
+        try std.testing.expect(fixture.ctx.memos.?.analysis_memo.proofs.proven.contains(.{ .completion = .{ .request = request, .produced = produced } }));
+        try std.testing.expect(fixture.ctx.memos.?.analysis_memo.proofs.proven.contains(.{ .completion = .{ .request = request_tuple, .produced = produced_tuple } }));
         try std.testing.expect(fixture.diagnostics.completion_repeated_pairs > 0);
     }
 }
@@ -70698,13 +70820,14 @@ test "completion analysis retires facts across lazy expansion and tag reordering
     const request = try graph.importMonoIndependent(boxed);
     const produced = try graph.newNode(.{ .box = try graph.newNode(.{ .primitive = .i64 }) });
     const epoch = graph.structure_epoch;
-    try std.testing.expectEqual(.unchanged, try fixture.ctx.requestCompletionRelation(request, produced, &fixture.ctx.analysis_memo));
+    const memos = try fixture.ctx.ensureMemos();
+    try std.testing.expectEqual(.unchanged, try fixture.ctx.requestCompletionRelation(request, produced, &memos.analysis_memo));
     try std.testing.expect(graph.structure_epoch != epoch);
     // This traversal expanded leaves. Its outer answer cannot be published
     // as though the whole walk had observed the final epoch.
-    try std.testing.expect(!fixture.ctx.analysis_memo.proofs.proven.contains(.{ .completion = .{ .request = request, .produced = produced } }));
+    try std.testing.expect(!memos.analysis_memo.proofs.proven.contains(.{ .completion = .{ .request = request, .produced = produced } }));
     try fixture.expectRelation(.unchanged, request, produced);
-    try std.testing.expect(fixture.ctx.analysis_memo.proofs.proven.contains(.{ .completion = .{ .request = request, .produced = produced } }));
+    try std.testing.expect(memos.analysis_memo.proofs.proven.contains(.{ .completion = .{ .request = request, .produced = produced } }));
 
     const first = try fixture.name_store.internTagLabel("A");
     const last = try fixture.name_store.internTagLabel("Z");
@@ -70796,7 +70919,7 @@ test "completion analysis does not publish a recursive inhabitation assumption" 
     try std.testing.expect(try fixture.ctx.nodeIsProvenUninhabited(outer));
     // The empty sibling propagates through the back edge before either
     // recursive node becomes a reusable fact.
-    try std.testing.expectEqual(true, (fixture.ctx.analysis_memo.proofs.get(.{ .inhabitation = .{ .node = inner, .access = .inspectable_only } }).?.value != 0));
+    try std.testing.expectEqual(true, (fixture.ctx.memos.?.analysis_memo.proofs.get(.{ .inhabitation = .{ .node = inner, .access = .inspectable_only } }).?.value != 0));
     try fixture.expectUninhabited(inner, .inspectable_only, true);
 }
 
@@ -70828,8 +70951,10 @@ test "completion analysis scratch and partial memos survive every allocation fai
         failing.fail_index = failing.alloc_index + fail_offset;
         const result = Probe.run(&fixture.ctx, inhabited, request, produced) catch |err| {
             try std.testing.expectEqual(error.OutOfMemory, err);
-            try std.testing.expectEqual(@as(usize, 0), fixture.ctx.completion_scratch.pairs.items.len);
-            try std.testing.expectEqual(@as(usize, 0), fixture.ctx.completion_scratch.ops.items.len);
+            if (fixture.ctx.memos) |memos| {
+                try std.testing.expectEqual(@as(usize, 0), memos.completion_scratch.pairs.items.len);
+                try std.testing.expectEqual(@as(usize, 0), memos.completion_scratch.ops.items.len);
+            }
             failing.fail_index = std.math.maxInt(usize);
             try std.testing.expect(try Probe.run(&fixture.ctx, inhabited, request, produced));
             continue;
@@ -70998,8 +71123,9 @@ const TestLowering = struct {
     /// pool slot its memos return to is reserved here, so releasing it
     /// allocates nothing an allocation-failure sweep would see dropped.
     fn bodyContext(self: *TestLowering, graph: *InstGraph) Allocator.Error!BodyContext {
-        try self.builder.body_memo_pool.ensureUnusedCapacity(self.builder.allocator, 1);
-        return BodyContext.initBodyState(self.builder.allocator, &self.builder, &self.view_data, std.mem.zeroes(names.ProcTemplate), graph, &self.draft);
+        var ctx: BodyContext = undefined;
+        try BodyContext.initBodyStateInto(&ctx, self.builder.allocator, &self.builder, &self.view_data, std.mem.zeroes(names.ProcTemplate), graph, &self.draft, null);
+        return ctx;
     }
 };
 
@@ -72256,11 +72382,11 @@ const EqDeriver = struct {
     const forward = false;
 
     fn expansionStack(self: *BodyContext) *collections.DenseMap(Type.TypeId, void) {
-        return &self.equality_expansion_stack;
+        return &self.generated_helpers.?.equality_expansion_stack;
     }
 
     fn defCache(self: *BodyContext) *std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry) {
-        return &self.equality_defs;
+        return &self.generated_helpers.?.equality_defs;
     }
 
     fn defAddress(value_ty: Type.TypeId, result_ty: Type.TypeId) GeneratedHelperDefAddress {
@@ -72507,11 +72633,11 @@ const HashDeriver = struct {
     const forward = true;
 
     fn expansionStack(self: *BodyContext) *collections.DenseMap(Type.TypeId, void) {
-        return &self.hash_expansion_stack;
+        return &self.generated_helpers.?.hash_expansion_stack;
     }
 
     fn defCache(self: *BodyContext) *std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry) {
-        return &self.hash_defs;
+        return &self.generated_helpers.?.hash_defs;
     }
 
     fn defAddress(value_ty: Type.TypeId, result_ty: Type.TypeId) GeneratedHelperDefAddress {
@@ -73363,12 +73489,13 @@ const NodeUninhabitedScan = struct {
         const body = self.body;
         const root = body.graph.rootNode(node);
         body.graph.countDiagnostic("inhabitation_node_entries");
+        const analysis_memo = &body.memos.?.analysis_memo;
         const key: BodyContext.AnalysisKey = .{ .inhabitation = .{ .node = root, .access = self.backing_access } };
-        if (try body.analysis_memo.lookup(body, key)) |answer| {
+        if (try analysis_memo.lookup(body, key)) |answer| {
             body.graph.countDiagnostic("inhabitation_memo_hits");
             return .{ .value = answer != 0 };
         }
-        try body.analysis_memo.read(body, root);
+        try analysis_memo.read(body, root);
         body.graph.countDiagnostic("inhabitation_node_expansions");
         // An unread leaf is exactly its immutable finished type. This query
         // does not expand graph content or change the epoch.
@@ -73432,8 +73559,9 @@ const NodeUninhabitedScan = struct {
         const body = self.body;
         const root = body.graph.rootNode(node);
         const key: BodyContext.AnalysisKey = .{ .inhabitation = .{ .node = root, .access = self.backing_access } };
-        if (result) |answer| if (!body.analysis_memo.proofs.proven.contains(key)) {
-            try body.analysis_memo.entries.append(body.allocator, .{ .key = key, .value = @intFromBool(answer) });
+        const analysis_memo = &body.memos.?.analysis_memo;
+        if (result) |answer| if (!analysis_memo.proofs.proven.contains(key)) {
+            try analysis_memo.entries.append(body.allocator, .{ .key = key, .value = @intFromBool(answer) });
         };
     }
 };
@@ -76374,13 +76502,14 @@ test "issue 12616 recursive completion and inhabitation survive interleaving and
     const other_b = try graph.newNode(.{ .box = scalar });
     const live_before = allocations.allocated_bytes - allocations.freed_bytes;
     const allocations_before = allocations.allocations;
-    try std.testing.expectEqual(.mismatch, try fixture.ctx.requestCompletionRelation(request, produced, &fixture.ctx.analysis_memo));
-    try std.testing.expectEqual(.unchanged, try fixture.ctx.requestCompletionRelation(other_a, other_b, &fixture.ctx.analysis_memo));
+    const memos = try fixture.ctx.ensureMemos();
+    try std.testing.expectEqual(.mismatch, try fixture.ctx.requestCompletionRelation(request, produced, &memos.analysis_memo));
+    try std.testing.expectEqual(.unchanged, try fixture.ctx.requestCompletionRelation(other_a, other_b, &memos.analysis_memo));
     const initial = fixture.diagnostics;
-    const bytes = fixture.ctx.analysis_memo.proofs.retainedPayloadBytes();
+    const bytes = memos.analysis_memo.proofs.retainedPayloadBytes();
     const allocated = allocations.allocations;
     const total_allocated_bytes = allocations.allocated_bytes;
-    std.debug.print("12616 monotype: pairs={d} inhabitation_nodes={d} facts={d} payload_bytes={d} query_owned_bytes={d} query_allocations={d}; 512 A/B repetitions allocate and expand nothing\n", .{ initial.completion_pair_expansions, initial.inhabitation_node_expansions, fixture.ctx.analysis_memo.proofs.proven.count(), bytes, allocations.allocated_bytes - allocations.freed_bytes - live_before, allocated - allocations_before });
+    std.debug.print("12616 monotype: pairs={d} inhabitation_nodes={d} facts={d} payload_bytes={d} query_owned_bytes={d} query_allocations={d}; 512 A/B repetitions allocate and expand nothing\n", .{ initial.completion_pair_expansions, initial.inhabitation_node_expansions, memos.analysis_memo.proofs.proven.count(), bytes, allocations.allocated_bytes - allocations.freed_bytes - live_before, allocated - allocations_before });
     for (0..512) |_| {
         try std.testing.expect(!try fixture.ctx.resultCompletesRequest(request, produced));
         try std.testing.expect(!try fixture.ctx.resultCompletesRequest(other_a, other_b));
@@ -76388,7 +76517,7 @@ test "issue 12616 recursive completion and inhabitation survive interleaving and
     }
     try std.testing.expectEqual(initial.completion_pair_expansions, fixture.diagnostics.completion_pair_expansions);
     try std.testing.expectEqual(initial.inhabitation_node_expansions, fixture.diagnostics.inhabitation_node_expansions);
-    try std.testing.expectEqual(bytes, fixture.ctx.analysis_memo.proofs.retainedPayloadBytes());
+    try std.testing.expectEqual(bytes, memos.analysis_memo.proofs.retainedPayloadBytes());
     try std.testing.expectEqual(allocated, allocations.allocations);
     try std.testing.expectEqual(total_allocated_bytes, allocations.allocated_bytes);
     const unrelated = try graph.newNode(.{ .unresolved = InstVariable.placeholder() });
@@ -76415,7 +76544,7 @@ test "issue 12616 deep completion and emptiness are iterative" {
     }
     try fixture.expectRelation(.unchanged, request, produced);
     try fixture.expectUninhabited(request, .inspectable_only, false);
-    try std.testing.expectEqual(@as(usize, 0), fixture.ctx.completion_scratch.pairs.items.len);
+    if (fixture.ctx.memos) |memos| try std.testing.expectEqual(@as(usize, 0), memos.completion_scratch.pairs.items.len);
 }
 
 test "issue 12616 aliased inhabitation children publish one canonical fact" {
@@ -76428,7 +76557,7 @@ test "issue 12616 aliased inhabitation children publish one canonical fact" {
     try graph.unify(alias, empty);
     const tuple = try graph.newNode(.{ .tuple = try graph.arena().dupe(NodeId, &.{ empty, alias }) });
     try std.testing.expect(try fixture.ctx.nodeIsProvenUninhabited(tuple));
-    try std.testing.expectEqual(@as(usize, 2), fixture.ctx.analysis_memo.proofs.proven.count());
+    try std.testing.expectEqual(@as(usize, 2), fixture.ctx.memos.?.analysis_memo.proofs.proven.count());
     try std.testing.expect(try fixture.ctx.nodeIsProvenUninhabited(alias));
 }
 

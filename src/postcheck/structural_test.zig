@@ -1116,7 +1116,7 @@ test "Monotype inspect-only unresolved values defer until final graph sealing" {
         "fn runtimeDemandGuardsForPattern(",
     );
     try expectNotContains(frame_addresses, "function_entry_demand_guards");
-    try expectContains(lower_source, "child.function_entry_demand_guards = self.function_entry_demand_guards");
+    try expectContains(lower_source, ".function_entry_demand_guards = self.function_entry_demand_guards");
     try expectContains(lower_source, "child.function_entry_demand_guards = &.{}");
 
     const seal_source = sourceSliceBetween(
