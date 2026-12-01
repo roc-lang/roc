@@ -2873,10 +2873,54 @@ pub const InstGraph = struct {
     }
 
     /// Whether a finished type is proven uninhabited under `policy`.
+    /// Fast-path inhabitation answer for a root node whose content is
+    /// immediately decided with no child traversal, without expanding leaves.
+    pub fn peekTrivialUninhabited(self: *const InstGraph, root: NodeId, policy: UninhabitedPolicy) ?bool {
+        return switch (self.nodes.items[@backingInt(root)]) {
+            .leaf => |leaf| self.peekTrivialTypeUninhabited(leaf.ty, policy),
+            .empty_tag_union => true,
+            .unresolved, .primitive, .list, .func, .empty_record, .erased, .zst, .hole => false,
+            .named => |named| blk: {
+                const backing = named.backing.get() orelse break :blk false;
+                if (backing.use != .inspectable and policy != .runtime_layout) break :blk false;
+                break :blk null;
+            },
+            .tag_union => |tag_union| blk: {
+                for (tag_union.tags) |tag| if (tag.payloads.len == 0) break :blk false;
+                break :blk null;
+            },
+            .redirect, .box, .tuple, .record => null,
+        };
+    }
+
+    fn peekTrivialTypeUninhabited(self: *const InstGraph, ty: Type.TypeId, policy: UninhabitedPolicy) ?bool {
+        const types = self.types;
+        return switch (types.get(ty)) {
+            .primitive, .list, .func, .erased, .zst, .hole => false,
+            .record => |fields| if (fields.len == 0) false else null,
+            .tuple => |elems| if (elems.len == 0) false else null,
+            .tag_union => |tags| blk: {
+                if (tags.len == 0) break :blk true;
+                const tag_span = types.tagSpan(tags);
+                for (0..GuardedList.borrowLen(tag_span)) |tag_index| {
+                    if (GuardedList.at(tag_span, tag_index).payloads.len == 0) break :blk false;
+                }
+                break :blk null;
+            },
+            .named => |named| blk: {
+                const backing = named.backing.get() orelse break :blk policy == .may;
+                if (policy == .inspectable_only and backing.use != .inspectable) break :blk false;
+                break :blk null;
+            },
+            .box => null,
+        };
+    }
+
     pub fn typeProvenUninhabited(self: *InstGraph, ty: Type.TypeId, policy: UninhabitedPolicy) Allocator.Error!bool {
         if (base.dev_diagnostics.isSet(.fresh_type_analysis)) {
             for (&self.proven_uninhabited_types) |*memo| memo.clearRetainingCapacity();
         }
+        if (self.peekTrivialTypeUninhabited(ty, policy)) |answer| return answer;
         const answers = &self.proven_uninhabited_types[@backingInt(policy)];
         if (answers.get(ty)) |cached| return cached;
         var scan = TypeUninhabitedScan{ .graph = self, .policy = policy };

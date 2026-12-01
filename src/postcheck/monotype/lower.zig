@@ -31211,9 +31211,13 @@ const BodyContext = struct {
             try self.dependencies.append(ctx.allocator, .{ .node = ctx.graph.rootNode(node) });
         }
 
-        fn lookup(self: *AnalysisMemo, ctx: *BodyContext, key: AnalysisKey) Allocator.Error!?u2 {
+        fn lookupFact(self: *AnalysisMemo, ctx: *BodyContext, key: AnalysisKey) ?AnalysisProofs.Proven {
             if (self.proofs.epoch != ctx.graph.analysis_changes.epoch) return null;
-            const fact = self.proofs.get(key) orelse return null;
+            return self.proofs.get(key);
+        }
+
+        fn lookup(self: *AnalysisMemo, ctx: *BodyContext, key: AnalysisKey) Allocator.Error!?u2 {
+            const fact = self.lookupFact(ctx, key) orelse return null;
             if (self.depth > 0) try self.dependencies.append(ctx.allocator, .{ .proof = fact.proof });
             return fact.value;
         }
@@ -31866,6 +31870,9 @@ const BodyContext = struct {
         memo: ?*AnalysisMemo,
     ) Allocator.Error!RequestCompletion {
         self.graph.countDiagnostic("completion_queries");
+        const request_root = self.graph.rootNode(request_node);
+        const produced_root = self.graph.rootNode(produced_node);
+        if (request_root == produced_root) return .unchanged;
         const recording = self.analysis_memo.begin(self);
         defer self.analysis_memo.end(recording);
         const scratch = &self.completion_scratch;
@@ -31877,7 +31884,7 @@ const BodyContext = struct {
             scratch.ops.clearRetainingCapacity();
         }
         const epoch = self.graph.analysis_changes.epoch;
-        const root_pair: RequestCompletionPair = .{ .request = self.graph.rootNode(request_node), .produced = self.graph.rootNode(produced_node) };
+        const root_pair: RequestCompletionPair = .{ .request = request_root, .produced = produced_root };
         if (memo) |m| if (try m.get(self, root_pair)) |answer| {
             self.graph.countDiagnostic("completion_memo_hits");
             return answer;
@@ -40242,19 +40249,26 @@ const BodyContext = struct {
         backing_access: UninhabitedBackingAccess,
     ) Allocator.Error!bool {
         self.graph.countDiagnostic("inhabitation_queries");
+        const root = self.graph.rootNode(node);
         const memo = &self.analysis_memo;
+        if (memo.depth == 0) {
+            const policy: solve.UninhabitedPolicy = switch (backing_access) {
+                .inspectable_only => .inspectable_only,
+                .runtime_layout => .runtime_layout,
+            };
+            if (self.graph.peekTrivialUninhabited(root, policy)) |answer| return answer;
+        }
         const recording = memo.begin(self);
         const epoch = self.graph.analysis_changes.epoch;
         var ended = false;
         defer if (!ended) memo.end(recording);
-        const key: AnalysisKey = .{ .inhabitation = .{ .node = self.graph.rootNode(node), .access = backing_access } };
-        if (try memo.lookup(self, key)) |answer| {
+        const key: AnalysisKey = .{ .inhabitation = .{ .node = root, .access = backing_access } };
+        if (memo.lookupFact(self, key)) |fact| {
             self.graph.countDiagnostic("inhabitation_memo_hits");
-            const fact = memo.proofs.get(key).?;
             memo.end(recording);
             ended = true;
             if (memo.depth > 0) try memo.dependencies.append(self.allocator, .{ .proof = fact.proof });
-            return answer != 0;
+            return fact.value != 0;
         }
         memo.entries.clearRetainingCapacity();
         var scan = NodeUninhabitedScan{ .body = self, .backing_access = backing_access };
@@ -40262,10 +40276,12 @@ const BodyContext = struct {
         if (epoch == self.graph.analysis_changes.epoch and memo.proofs.epoch == epoch) {
             try memo.proofs.commit(self.allocator, memo.entries.items, memo.dependencies.items[recording..]);
             memo.recordStats(self);
-            const fact = memo.proofs.get(key).?;
             memo.end(recording);
             ended = true;
-            if (memo.depth > 0) try memo.dependencies.append(self.allocator, .{ .proof = fact.proof });
+            if (memo.depth > 0) {
+                const fact = memo.proofs.get(key).?;
+                try memo.dependencies.append(self.allocator, .{ .proof = fact.proof });
+            }
         }
         return answer;
     }
