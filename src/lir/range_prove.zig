@@ -1463,11 +1463,20 @@ const SumRoot = struct {
     /// The previous sum touching this sum's root, `a`, and `b`, in that
     /// order, under `Pass.sum_heads`; absent ends each chain.
     prev: [3]OptionalU32 = @splat(.none),
-    /// `Pass.fact_epoch` when this sum's facts were last stated on the
-    /// path; another value means they may be missing or stale.
-    fresh: u32 = 0,
+    /// The `Pass.closure_group_valid` index under which this sum's facts were
+    /// last stated on the path; absent or pointing to `false` means they may
+    /// be missing or stale.
+    fresh_group: OptionalU32 = .none,
 };
 const OptionalU32 = collections.OptionalU32;
+
+/// One entry in a root's intrusive watch chain: a `ClosureGroup` whose
+/// `boundSumRoots` closure included this root, invalidated when a fact on
+/// this root is pushed or popped.
+const RootWatch = struct {
+    group: u32,
+    next: OptionalU32,
+};
 
 /// Constant bounds of a root under the path facts, with the assumptions
 /// each bound's derivation touched.
@@ -2035,12 +2044,19 @@ const Pass = struct {
     /// Per sum, the `refresh_stamp` under which it joined `refresh_set`.
     refresh_marks: std.ArrayList(u32),
     refresh_stamp: u32 = 0,
-    /// Counts the changes to the path's facts (a fact added outside a
-    /// refresh, or the path rewound) that can date a sum's stated facts.
-    fact_epoch: u32 = 1,
+    /// Per refresh closure group, whether no fact touching any non-constant
+    /// root of its closure has been pushed or popped since it was stated.
+    closure_group_valid: std.ArrayList(bool) = .empty,
+    /// Intrusive watch chains from each watched root to the closure groups
+    /// depending on it; cleared in O(1) on first invalidation and per round.
+    root_watches: std.ArrayList(RootWatch) = .empty,
+    watch_heads: collections.EpochColumn(NodeId, OptionalU32, .internal) = .{},
+    /// Whether `addFact` dropped a fact at `max_facts` since the last time the
+    /// stack was below the cap.
+    facts_hit_cap: bool = false,
     /// Per root in the sums' closure, its position in the closure, which
     /// indexes `query_queue` and `closure_bounds`.
-    closure_positions: collections.DenseMap(NodeId, u32),
+    closure_positions: collections.EpochColumn(NodeId, u32, .internal) = .{},
     /// Per closure position, the root's bounds from `boundSumRoots`.
     closure_bounds: std.ArrayList(RootBounds) = .empty,
     /// The path facts between closure roots, in the order gathered, and the
@@ -2155,7 +2171,11 @@ const Pass = struct {
     nesting_successors: std.ArrayList(CFStmtId) = .empty,
     /// Reachable statements and predecessors for the loop-cycle scans.
     loop_scan: LoopScan,
-    query_best: collections.DenseMap(NodeId, QueryBest),
+    /// Best slack reached per root in the current `relaxFrom` walk, indexed
+    /// directly by `NodeId` and cleared in O(1) via epoch bump, together with
+    /// the dense list of roots reached during that walk.
+    query_best: collections.EpochColumn(NodeId, QueryBest, .internal) = .{},
+    query_reached: std.ArrayList(NodeId) = .empty,
     /// The slacks one operand's walk reached, kept while `relateSumsByOperands`
     /// walks from the other operand.
     operand_slack: collections.DenseMap(NodeId, QueryBest),
@@ -2260,7 +2280,6 @@ const Pass = struct {
             .sum_heads = .{},
             .refresh_set = .empty,
             .refresh_marks = .empty,
-            .closure_positions = collections.DenseMap(NodeId, u32).init(allocator),
             .edge_gather_marks = .empty,
             .sums = .empty,
             .path_value_roots = collections.DenseMap(NodeId, LocalId).init(allocator),
@@ -2292,7 +2311,6 @@ const Pass = struct {
             .prescan_seen = collections.DenseMap(CFStmtId, void).init(allocator),
             .nesting_seen = collections.DenseMap(CFStmtId, void).init(allocator),
             .loop_scan = LoopScan.init(allocator),
-            .query_best = collections.DenseMap(NodeId, QueryBest).init(allocator),
             .operand_slack = collections.DenseMap(NodeId, QueryBest).init(allocator),
             .query_queue = .empty,
             .query_edges = .empty,
@@ -2346,8 +2364,11 @@ const Pass = struct {
         self.sum_heads.reset();
         self.refresh_set.clearRetainingCapacity();
         self.refresh_stamp = 0;
-        self.fact_epoch = 1;
-        self.closure_positions.clearRetainingCapacity();
+        self.closure_group_valid.clearRetainingCapacity();
+        self.root_watches.clearRetainingCapacity();
+        self.watch_heads.reset();
+        self.facts_hit_cap = false;
+        self.closure_positions.reset();
         self.closure_bounds.clearRetainingCapacity();
         self.closure_facts.clearRetainingCapacity();
         self.closure_sums.clearRetainingCapacity();
@@ -2363,7 +2384,8 @@ const Pass = struct {
         self.guard_switches.clearRetainingCapacity();
         self.guard_trials.clearRetainingCapacity();
         self.loop_scan.release(self.allocator);
-        self.query_best.clearRetainingCapacity();
+        self.query_best.reset();
+        self.query_reached.clearRetainingCapacity();
         self.query_queue.clearRetainingCapacity();
         self.query_edges.clearRetainingCapacity();
         self.fact_links.clearRetainingCapacity();
@@ -2432,7 +2454,10 @@ const Pass = struct {
         self.sum_heads.deinit(self.allocator);
         self.refresh_set.deinit(self.allocator);
         self.refresh_marks.deinit(self.allocator);
-        self.closure_positions.deinit();
+        self.closure_group_valid.deinit(self.allocator);
+        self.root_watches.deinit(self.allocator);
+        self.watch_heads.deinit(self.allocator);
+        self.closure_positions.deinit(self.allocator);
         self.closure_bounds.deinit(self.allocator);
         self.closure_facts.deinit(self.allocator);
         self.closure_sums.deinit(self.allocator);
@@ -2464,7 +2489,8 @@ const Pass = struct {
         self.join_parent.deinit();
         self.scratch.deinit(self.allocator);
         self.loop_scan.deinit(self.allocator);
-        self.query_best.deinit();
+        self.query_best.deinit(self.allocator);
+        self.query_reached.deinit(self.allocator);
         self.operand_slack.deinit();
         self.query_queue.deinit(self.allocator);
         self.query_edges.deinit(self.allocator);
@@ -2508,6 +2534,10 @@ const Pass = struct {
         self.refresh_marks.clearRetainingCapacity();
         self.edge_gather_marks.clearRetainingCapacity();
         self.sum_heads.reset();
+        self.closure_group_valid.clearRetainingCapacity();
+        self.root_watches.clearRetainingCapacity();
+        self.watch_heads.reset();
+        self.facts_hit_cap = false;
         self.path_value_roots.clearRetainingCapacity();
         self.path_len_roots.clearRetainingCapacity();
         self.global_env.clearRetainingCapacity();
@@ -2725,6 +2755,153 @@ const Pass = struct {
     /// states each sum's facts at their tightest. Only the sums a query
     /// reaches are stated: a round's sums come from every region walked,
     /// and most touch nothing on the current path.
+    fn isSumFresh(self: *const Pass, sum: SumRoot) bool {
+        const group = sum.fresh_group.get() orelse return false;
+        return self.closure_group_valid.items[group];
+    }
+
+    fn watchRoot(self: *Pass, root: NodeId, group_id: u32) ResourceError!void {
+        if (root >= self.watch_heads.len()) try self.watch_heads.ensureLen(self.allocator, root + 1);
+        const prev = self.watch_heads.get(root) orelse .none;
+        const watch_index: u32 = @intCast(self.root_watches.items.len);
+        try self.root_watches.append(self.allocator, .{ .group = group_id, .next = prev });
+        self.watch_heads.set(root, .some(watch_index));
+    }
+
+    fn invalidateRoot(self: *Pass, root: NodeId) void {
+        if (root >= self.watch_heads.len()) return;
+        var cursor = self.watch_heads.get(root) orelse return;
+        if (cursor == .none) return;
+        self.watch_heads.set(root, .none);
+        while (cursor.get()) |watch_index| {
+            const watch = self.root_watches.items[watch_index];
+            self.closure_group_valid.items[watch.group] = false;
+            cursor = watch.next;
+        }
+    }
+
+    fn invalidateAllSumGroups(self: *Pass) void {
+        @memset(self.closure_group_valid.items, false);
+        self.root_watches.clearRetainingCapacity();
+        self.watch_heads.reset();
+    }
+
+    fn hasFactAtLeastAsTight(self: *const Pass, a: NodeId, b: NodeId, c: i128) bool {
+        if (a >= self.fwd_heads.items.len) return false;
+        var cursor = self.fwd_heads.items[a];
+        while (cursor.get()) |index| {
+            const have = self.facts.items[index];
+            if (have.b == b and have.c <= c) return true;
+            cursor = self.fact_links.items[index].fwd_prev;
+        }
+        return false;
+    }
+
+    /// Debug builds only: when a sum is skipped as fresh under its closure
+    /// group, re-derive its standalone closure bounds from the current path
+    /// facts (without mutating `work`) and assert that all four sum facts are
+    /// already present on the path at least as tightly.
+    fn assertSumFreshOracle(self: *Pass, sum_index: u32) ResourceError!void {
+        if (self.facts_hit_cap) return;
+        self.closure_positions.reset();
+        if (self.nodes.items.len > self.closure_positions.len()) {
+            try self.closure_positions.ensureLen(self.allocator, self.nodes.items.len);
+        }
+        self.closure_bounds.clearRetainingCapacity();
+        self.closure_facts.clearRetainingCapacity();
+        self.closure_sums.clearRetainingCapacity();
+        self.query_queue.clearRetainingCapacity();
+        self.edge_gather_stamp +%= 1;
+        if (self.edge_gather_stamp == 0) {
+            @memset(self.edge_gather_marks.items, 0);
+            self.edge_gather_stamp = 1;
+        }
+        if (self.edge_gather_marks.items.len < self.facts.items.len) {
+            try self.edge_gather_marks.appendNTimes(self.allocator, 0, self.facts.items.len - self.edge_gather_marks.items.len);
+        }
+        const sum = self.sums.items[sum_index];
+        const pos_root = try self.closurePosition(sum.root);
+        const pos_a = try self.closurePosition(sum.a);
+        const pos_b = try self.closurePosition(sum.b);
+        try self.closure_sums.append(self.allocator, .{ .root = pos_root, .a = pos_a, .b = pos_b });
+        var next: u32 = 0;
+        while (next < self.query_queue.items.len) : (next += 1) {
+            const node = self.query_queue.items[next];
+            const own = self.nodes.items[node];
+            if (own.lo == own.hi) continue;
+            if (node >= self.fwd_heads.items.len) continue;
+            for ([_]Direction{ .forward, .backward }) |direction| {
+                var cursor = switch (direction) {
+                    .forward => self.fwd_heads.items[node],
+                    .backward => self.bwd_heads.items[node],
+                };
+                while (cursor.get()) |fact_index| {
+                    const fact = self.facts.items[fact_index];
+                    const link = self.fact_links.items[fact_index];
+                    const other = try self.closurePosition(switch (direction) {
+                        .forward => fact.b,
+                        .backward => fact.a,
+                    });
+                    cursor = switch (direction) {
+                        .forward => link.fwd_prev,
+                        .backward => link.bwd_prev,
+                    };
+                    if (self.edge_gather_marks.items[fact_index] != self.edge_gather_stamp) {
+                        self.edge_gather_marks.items[fact_index] = self.edge_gather_stamp;
+                        try self.closure_facts.append(self.allocator, switch (direction) {
+                            .forward => .{ .a = next, .b = other, .c = fact.c, .assumed = fact.assumed },
+                            .backward => .{ .a = other, .b = next, .c = fact.c, .assumed = fact.assumed },
+                        });
+                    }
+                }
+            }
+        }
+        const bounds = self.closure_bounds.items;
+        var passes: usize = 0;
+        var changed = true;
+        while (changed and passes < query_visit_cap) : (passes += 1) {
+            changed = false;
+            for (self.closure_facts.items) |fact| {
+                const a_bounds = bounds[fact.a];
+                const b_bounds = bounds[fact.b];
+                const hi_through = clampSlack(b_bounds.hi + fact.c);
+                if (hi_through < a_bounds.hi) {
+                    bounds[fact.a].hi = hi_through;
+                    bounds[fact.a].hi_assumed = b_bounds.hi_assumed | fact.assumed;
+                    changed = true;
+                }
+                const lo_through = clampSlack(a_bounds.lo - fact.c);
+                if (lo_through > b_bounds.lo) {
+                    bounds[fact.b].lo = lo_through;
+                    bounds[fact.b].lo_assumed = a_bounds.lo_assumed | fact.assumed;
+                    changed = true;
+                }
+            }
+            if (relaxSum(bounds, self.closure_sums.items[0], 0)) changed = true;
+        }
+        // Contradiction (negative cycle hitting the pass cap, or an empty
+        // interval `lo > hi` saturating toward `±slack_limit`): an infeasible
+        // path has no unique finite fixpoint across repeated relaxations.
+        if (changed) return;
+        for (bounds) |row| {
+            if (row.lo > row.hi) return;
+        }
+        const a = bounds[pos_a];
+        const b = bounds[pos_b];
+        if (!self.hasFactAtLeastAsTight(sum.a, sum.root, -b.lo)) {
+            invariant("assertSumFreshOracle: missing a<=root-b.lo (sum={d}, a={d}, b={d}, root={d}, -b.lo={d})", .{ sum_index, sum.a, sum.b, sum.root, -b.lo });
+        }
+        if (!self.hasFactAtLeastAsTight(sum.b, sum.root, -a.lo)) {
+            invariant("assertSumFreshOracle: missing b<=root-a.lo (sum={d}, a={d}, b={d}, root={d}, -a.lo={d})", .{ sum_index, sum.a, sum.b, sum.root, -a.lo });
+        }
+        if (!self.hasFactAtLeastAsTight(sum.root, sum.a, b.hi)) {
+            invariant("assertSumFreshOracle: missing root<=a+b.hi (sum={d}, a={d}, b={d}, root={d}, b.hi={d})", .{ sum_index, sum.a, sum.b, sum.root, b.hi });
+        }
+        if (!self.hasFactAtLeastAsTight(sum.root, sum.b, a.hi)) {
+            invariant("assertSumFreshOracle: missing root<=b+a.hi (sum={d}, a={d}, b={d}, root={d}, a.hi={d})", .{ sum_index, sum.a, sum.b, sum.root, a.hi });
+        }
+    }
+
     fn refreshSums(self: *Pass) ResourceError!void {
         self.refreshing_sums = true;
         defer self.refreshing_sums = false;
@@ -2739,7 +2916,19 @@ const Pass = struct {
             _ = try self.addFactOnce(.{ .a = sum.b, .b = sum.root, .c = -a.lo, .origin = .meet, .assumed = a.lo_assumed });
             _ = try self.addFactOnce(.{ .a = sum.root, .b = sum.a, .c = b.hi, .origin = .meet, .assumed = b.hi_assumed });
             _ = try self.addFactOnce(.{ .a = sum.root, .b = sum.b, .c = a.hi, .origin = .meet, .assumed = a.hi_assumed });
-            sum.fresh = self.fact_epoch;
+        }
+        const group_id: u32 = @intCast(self.closure_group_valid.items.len);
+        try self.closure_group_valid.append(self.allocator, true);
+        for (self.query_queue.items) |root| {
+            const own = self.nodes.items[root];
+            if (own.lo == own.hi) continue;
+            try self.watchRoot(root, group_id);
+        }
+        for (self.refresh_set.items) |index| {
+            const sum = &self.sums.items[index];
+            const own = self.nodes.items[sum.root];
+            if (own.lo == own.hi) try self.watchRoot(sum.root, group_id);
+            sum.fresh_group = .some(group_id);
         }
     }
 
@@ -2758,7 +2947,9 @@ const Pass = struct {
         var cursor = self.sum_heads.get(root);
         while (cursor) |index| {
             const sum = self.sums.items[index];
-            if (sum.fresh != self.fact_epoch and self.refresh_marks.items[index] != self.refresh_stamp) {
+            if (self.isSumFresh(sum)) {
+                if (builtin.mode == .debug) try self.assertSumFreshOracle(index);
+            } else if (self.refresh_marks.items[index] != self.refresh_stamp) {
                 self.refresh_marks.items[index] = self.refresh_stamp;
                 try self.refresh_set.append(self.allocator, index);
             }
@@ -2801,7 +2992,10 @@ const Pass = struct {
     /// find the bounds it left and move nothing, so a pass relaxes only the
     /// others, in the same order as a pass that relaxed them all.
     fn boundSumRoots(self: *Pass) ResourceError!void {
-        self.closure_positions.clearRetainingCapacity();
+        self.closure_positions.reset();
+        if (self.nodes.items.len > self.closure_positions.len()) {
+            try self.closure_positions.ensureLen(self.allocator, self.nodes.items.len);
+        }
         self.closure_bounds.clearRetainingCapacity();
         self.closure_facts.clearRetainingCapacity();
         self.closure_sums.clearRetainingCapacity();
@@ -3005,14 +3199,13 @@ const Pass = struct {
     /// A root's position in the sum closure, entering it at its own window
     /// when it is new.
     fn closurePosition(self: *Pass, root: NodeId) ResourceError!u32 {
-        const gop = try self.closure_positions.getOrPut(root);
-        if (!gop.found_existing) {
-            gop.value_ptr.* = @intCast(self.query_queue.items.len);
-            try self.query_queue.append(self.allocator, root);
-            const node = self.nodes.items[root];
-            try self.closure_bounds.append(self.allocator, .{ .lo = node.lo, .hi = node.hi, .lo_assumed = 0, .hi_assumed = 0 });
-        }
-        return gop.value_ptr.*;
+        if (self.closure_positions.get(root)) |pos| return pos;
+        const pos: u32 = @intCast(self.query_queue.items.len);
+        self.closure_positions.set(root, pos);
+        try self.query_queue.append(self.allocator, root);
+        const node = self.nodes.items[root];
+        try self.closure_bounds.append(self.allocator, .{ .lo = node.lo, .hi = node.hi, .lo_assumed = 0, .hi_assumed = 0 });
+        return pos;
     }
 
     /// Fact form of `value(a) <= value(b) + k`, normalized to roots. The
@@ -3045,9 +3238,11 @@ const Pass = struct {
             const gop = try self.fact_seen.getOrPut(.{ .a = fact.a, .b = fact.b, .c = fact.c, .assumed = fact.assumed });
             if (gop.found_existing) return;
         }
-        if (self.facts.items.len >= max_facts) return;
+        if (self.facts.items.len >= max_facts) {
+            self.facts_hit_cap = true;
+            return;
+        }
         try self.pushFact(fact);
-        if (!self.refreshing_sums) self.fact_epoch +%= 1;
     }
 
     /// Append a fact to the path and link it under both of its roots.
@@ -3065,16 +3260,23 @@ const Pass = struct {
         });
         self.fwd_heads.items[fact.a] = .some(index);
         self.bwd_heads.items[fact.b] = .some(index);
+        self.invalidateRoot(fact.a);
+        self.invalidateRoot(fact.b);
     }
 
     /// Drop the facts above `len`, unlinking each from its roots.
     fn truncateFacts(self: *Pass, len: usize) void {
-        if (self.facts.items.len > len) self.fact_epoch +%= 1;
         while (self.facts.items.len > len) {
             const fact = self.facts.pop().?;
             const link = self.fact_links.pop().?;
             self.fwd_heads.items[fact.a] = link.fwd_prev;
             self.bwd_heads.items[fact.b] = link.bwd_prev;
+            self.invalidateRoot(fact.a);
+            self.invalidateRoot(fact.b);
+        }
+        if (self.facts_hit_cap and self.facts.items.len < max_facts) {
+            self.facts_hit_cap = false;
+            self.invalidateAllSumGroups();
         }
     }
 
@@ -3099,10 +3301,20 @@ const Pass = struct {
     /// root coming off more times than that means the facts hold a
     /// negative cycle (no execution satisfies them together), and the
     /// walk ends there with the slacks it has.
+    inline fn queryBestGet(self: *const Pass, root: NodeId) ?QueryBest {
+        if (root >= self.query_best.len()) return null;
+        return self.query_best.get(root);
+    }
+
     fn relaxFrom(self: *Pass, start: NodeId, direction: Direction) ResourceError!void {
-        self.query_best.clearRetainingCapacity();
+        self.query_best.reset();
+        if (self.nodes.items.len > self.query_best.len()) {
+            try self.query_best.ensureLen(self.allocator, self.nodes.items.len);
+        }
+        self.query_reached.clearRetainingCapacity();
         self.query_queue.clearRetainingCapacity();
-        try self.query_best.put(start, .{ .c = 0, .queued = true });
+        self.query_best.set(start, .{ .c = 0, .queued = true });
+        try self.query_reached.append(self.allocator, start);
         try self.query_queue.append(self.allocator, start);
         self.reached_sum_end = self.isSumEnd(start);
         self.work.walks += 1;
@@ -3110,10 +3322,10 @@ const Pass = struct {
         defer self.work.walk_roots += next;
         while (next < self.query_queue.items.len) : (next += 1) {
             const node = self.query_queue.items[next];
-            const acc = self.query_best.getPtr(node).?;
+            const acc = self.query_best.ptr(node);
             acc.queued = false;
             acc.visits += 1;
-            if (acc.visits > self.query_best.count()) return;
+            if (acc.visits > self.query_reached.items.len) return;
             const acc_c = acc.c;
             const acc_assumed = acc.assumed;
             if (node >= self.fwd_heads.items.len) continue;
@@ -3140,7 +3352,8 @@ const Pass = struct {
                     .backward => fact.a,
                 };
                 const next_acc = clampSlack(acc_c + fact.c);
-                if (self.query_best.getPtr(other)) |known| {
+                if (self.query_best.contains(other)) {
+                    const known = self.query_best.ptr(other);
                     if (next_acc >= known.c) continue;
                     known.c = next_acc;
                     known.assumed = acc_assumed | fact.assumed;
@@ -3148,8 +3361,9 @@ const Pass = struct {
                     if (known.queued) continue;
                     known.queued = true;
                 } else {
-                    if (self.query_best.count() >= query_visit_cap) continue;
-                    try self.query_best.put(other, .{ .c = next_acc, .assumed = acc_assumed | fact.assumed, .queued = true });
+                    if (self.query_reached.items.len >= query_visit_cap) continue;
+                    self.query_best.set(other, .{ .c = next_acc, .assumed = acc_assumed | fact.assumed, .queued = true });
+                    try self.query_reached.append(self.allocator, other);
                     self.query_used |= fact.assumed;
                     if (self.isSumEnd(other)) self.reached_sum_end = true;
                 }
@@ -3170,8 +3384,7 @@ const Pass = struct {
             try self.relaxFrom(start, direction);
             if (self.refreshing_sums or !self.reached_sum_end) return;
             try self.beginRefreshSet();
-            var it = self.query_best.iterator();
-            while (it.next()) |entry| try self.gatherStaleSums(entry.key_ptr.*);
+            for (self.query_reached.items) |root| try self.gatherStaleSums(root);
             if (self.refresh_set.items.len == 0) return;
             try self.refreshSums();
             self.query_used = used_before;
@@ -3182,9 +3395,9 @@ const Pass = struct {
     /// walk reached: the least window ceiling plus slack.
     fn hiConstReached(self: *Pass, start: NodeId) i128 {
         var best: i128 = self.nodes.items[start].hi;
-        var it = self.query_best.iterator();
-        while (it.next()) |entry| {
-            const through = clampSlack(self.nodes.items[entry.key_ptr.*].hi + entry.value_ptr.c);
+        for (self.query_reached.items) |root| {
+            const acc = self.query_best.get(root).?;
+            const through = clampSlack(self.nodes.items[root].hi + acc.c);
             if (through < best) best = through;
         }
         return best;
@@ -3195,9 +3408,9 @@ const Pass = struct {
     fn loConstOfRoot(self: *Pass, start: NodeId) ResourceError!i128 {
         try self.relaxFresh(start, .backward);
         var best: i128 = self.nodes.items[start].lo;
-        var it = self.query_best.iterator();
-        while (it.next()) |entry| {
-            const through = clampSlack(self.nodes.items[entry.key_ptr.*].lo - entry.value_ptr.c);
+        for (self.query_reached.items) |root| {
+            const acc = self.query_best.get(root).?;
+            const through = clampSlack(self.nodes.items[root].lo - acc.c);
             if (through > best) best = through;
         }
         return best;
@@ -3222,7 +3435,7 @@ const Pass = struct {
 
         // Reach rb from ra along fact edges with accumulated slack <= m.
         try self.relaxFresh(ra, .forward);
-        if (self.query_best.get(rb)) |acc| {
+        if (self.queryBestGet(rb)) |acc| {
             if (acc.c <= m) return true;
         }
 
@@ -3246,19 +3459,6 @@ const Pass = struct {
         const before = self.facts.items.len;
         try self.addFact(fact);
         return self.facts.items.len != before;
-    }
-
-    /// Least `c` with `value(a) <= value(b) + c` provable through fact
-    /// edges, or null when no fact path relates the two roots.
-    fn slackLe(self: *Pass, a: NodeId, b: NodeId) ResourceError!?i128 {
-        self.query_used = 0;
-        const ra = self.rootOf(a);
-        const rb = self.rootOf(b);
-        const shift = self.offHiOf(a) - self.offLoOf(b);
-        if (ra == rb) return shift;
-        try self.relaxFresh(ra, .forward);
-        const acc = self.query_best.get(rb) orelse return null;
-        return acc.c + shift;
     }
 
     /// Link the sum at `index` under one of its roots.
@@ -3285,13 +3485,27 @@ const Pass = struct {
         for ([_]Direction{ .forward, .backward }) |direction| {
             try self.relaxFresh(ra, direction);
             self.operand_slack.clearRetainingCapacity();
-            var reached = self.query_best.iterator();
-            while (reached.next()) |entry| try self.operand_slack.put(entry.key_ptr.*, .{ .c = entry.value_ptr.c, .assumed = entry.value_ptr.assumed });
+            for (self.query_reached.items) |p| {
+                if (p >= self.sum_heads.len()) continue;
+                var has_other = false;
+                var check = self.sum_heads.get(p);
+                while (check) |index| {
+                    const other = self.sums.items[index];
+                    check = other.prev[sumSlot(other, p)].get();
+                    if (other.root != root and other.root != p) {
+                        has_other = true;
+                        break;
+                    }
+                }
+                if (!has_other) continue;
+                const acc = self.query_best.get(p).?;
+                try self.operand_slack.put(p, .{ .c = acc.c, .assumed = acc.assumed });
+            }
+            if (self.operand_slack.count() == 0) continue;
             try self.relaxFresh(rb, direction);
             var from_a = self.operand_slack.iterator();
             while (from_a.next()) |entry| {
                 const p = entry.key_ptr.*;
-                if (p >= self.sum_heads.len()) continue;
                 var cursor = self.sum_heads.get(p);
                 while (cursor) |index| {
                     const other = self.sums.items[index];
@@ -3299,7 +3513,7 @@ const Pass = struct {
                     // Under `p` as the sum's own root, not one of its operands.
                     if (other.root == root or other.root == p) continue;
                     const q = if (other.a == p) other.b else other.a;
-                    const to_b = self.query_best.get(q) orelse continue;
+                    const to_b = self.queryBestGet(q) orelse continue;
                     const c = clampSlack(entry.value_ptr.c + to_b.c);
                     const assumed = entry.value_ptr.assumed | to_b.assumed;
                     _ = try self.addFactOnce(switch (direction) {
@@ -3336,31 +3550,9 @@ const Pass = struct {
             break :blk root;
         };
         try self.refreshSumsTouching(&.{ root, ra, rb });
-        // The sums sharing an operand are the ones chained under `ra` or
-        // `rb` as an operand; one chained under both is this sum itself.
-        for ([_]NodeId{ ra, rb }) |shared| {
-            var cursor = self.sum_heads.get(shared);
-            while (cursor) |index| {
-                const other = self.sums.items[index];
-                cursor = other.prev[sumSlot(other, shared)].get();
-                if (other.root == root or other.root == shared) continue;
-                const pair: [2]NodeId = if (other.a == ra)
-                    .{ rb, other.b }
-                else if (other.b == ra)
-                    .{ rb, other.a }
-                else if (other.a == rb)
-                    .{ ra, other.b }
-                else
-                    .{ ra, other.a };
-                if (try self.slackLe(pair[0], pair[1])) |c| {
-                    _ = try self.addFactOnce(.{ .a = root, .b = other.root, .c = c, .origin = .meet, .assumed = self.query_used });
-                }
-                if (try self.slackLe(pair[1], pair[0])) |c| {
-                    _ = try self.addFactOnce(.{ .a = other.root, .b = root, .c = c, .origin = .meet, .assumed = self.query_used });
-                }
-            }
+        if (self.sums.items.len > 1) {
+            try self.relateSumsByOperands(root, ra, rb);
         }
-        try self.relateSumsByOperands(root, ra, rb);
         const off_lo = self.offLoOf(lhs) + self.offLoOf(rhs);
         const off_hi = self.offHiOf(lhs) + self.offHiOf(rhs);
         if (off_lo == 0 and off_hi == 0) return root;
@@ -5622,9 +5814,9 @@ const Pass = struct {
         try self.relaxFresh(node.root, .forward);
         // One bound per reached root, at the tightest slack the walk found.
         var bounds: QueryBounds = .{};
-        var it = self.query_best.iterator();
-        while (it.next()) |entry| {
-            bounds.append(.{ .root = entry.key_ptr.*, .c = entry.value_ptr.c + node.off_hi, .assumed = entry.value_ptr.assumed });
+        for (self.query_reached.items) |root| {
+            const acc = self.query_best.get(root).?;
+            bounds.append(.{ .root = root, .c = acc.c + node.off_hi, .assumed = acc.assumed });
         }
         return try self.normalizeUpperBounds(bounds, node);
     }
@@ -5715,9 +5907,9 @@ const Pass = struct {
         try self.relaxFresh(node.root, .backward);
         // One bound per reached root, at the tightest slack the walk found.
         var bounds: QueryBounds = .{};
-        var it = self.query_best.iterator();
-        while (it.next()) |entry| {
-            bounds.append(.{ .root = entry.key_ptr.*, .c = entry.value_ptr.c - node.off_lo, .assumed = entry.value_ptr.assumed });
+        for (self.query_reached.items) |root| {
+            const acc = self.query_best.get(root).?;
+            bounds.append(.{ .root = root, .c = acc.c - node.off_lo, .assumed = acc.assumed });
         }
         return try self.normalizeLowerBounds(bounds, node);
     }
@@ -6454,11 +6646,11 @@ const Pass = struct {
         // no step passes.
         var ceiling: i128 = max;
         {
-            var it = self.query_best.iterator();
-            while (it.next()) |entry| {
-                const hi = self.nodes.items[entry.key_ptr.*].hi;
+            for (self.query_reached.items) |root_id| {
+                const acc = self.query_best.get(root_id).?;
+                const hi = self.nodes.items[root_id].hi;
                 if (hi >= max) continue;
-                ceiling = @min(ceiling, clampSlack(hi + entry.value_ptr.c + bounded.off_hi));
+                ceiling = @min(ceiling, clampSlack(hi + acc.c + bounded.off_hi));
             }
         }
         if (ceiling < 0 or ceiling >= max) return false;
@@ -6476,17 +6668,17 @@ const Pass = struct {
         self.work.demand_walks += 1;
         try self.relaxFresh(other.root, .forward);
         {
-            var it = self.query_best.iterator();
-            while (it.next()) |entry| {
-                const root = self.nodes.items[entry.key_ptr.*];
+            for (self.query_reached.items) |root_id| {
+                const acc = self.query_best.get(root_id).?;
+                const root = self.nodes.items[root_id];
                 if (root.lo == root.hi) continue;
                 const value_base: HoistBase = value_base: {
-                    if (try self.hoistValueOf(join_id, entry.key_ptr.*)) |local| break :value_base .{ .local = local };
-                    const term = (try self.hoistLengthOf(join_id, entry.key_ptr.*)) orelse continue;
+                    if (try self.hoistValueOf(join_id, root_id)) |local| break :value_base .{ .local = local };
+                    const term = (try self.hoistLengthOf(join_id, root_id)) orelse continue;
                     if (term.carried) continue;
                     break :value_base .{ .length = term.list };
                 };
-                const found: HoistValue = .{ .base = value_base, .root = entry.key_ptr.*, .c = entry.value_ptr.c + other.off_hi };
+                const found: HoistValue = .{ .base = value_base, .root = root_id, .c = acc.c + other.off_hi };
                 for (values[0..values_len]) |*have| {
                     if (std.meta.eql(have.base, found.base)) {
                         if (found.c < have.c) have.* = found;
@@ -6586,10 +6778,9 @@ const Pass = struct {
         var lengths_len: usize = 0;
         try self.relaxFresh(y.root, .backward);
         {
-            var it = self.query_best.iterator();
-            while (it.next()) |entry| {
-                const root = entry.key_ptr.*;
-                const c = entry.value_ptr.c - y.off_lo;
+            for (self.query_reached.items) |root| {
+                const acc = self.query_best.get(root).?;
+                const c = acc.c - y.off_lo;
                 switch (floors) {
                     .lengths => {},
                     .values => {
@@ -6620,18 +6811,18 @@ const Pass = struct {
         self.work.demand_walks += 1;
         try self.relaxFresh(x.root, .forward);
         {
-            var it = self.query_best.iterator();
-            while (it.next()) |entry| {
-                const root = self.nodes.items[entry.key_ptr.*];
-                const c = entry.value_ptr.c + x.off_hi;
+            for (self.query_reached.items) |root_id| {
+                const acc = self.query_best.get(root_id).?;
+                const root = self.nodes.items[root_id];
+                const c = acc.c + x.off_hi;
                 const base: HoistBase = base: {
                     if (root.lo == root.hi) break :base .constant;
-                    if (try self.hoistValueOf(join_id, entry.key_ptr.*)) |local| break :base .{ .local = local };
-                    const term = (try self.hoistLengthOf(join_id, entry.key_ptr.*)) orelse continue;
+                    if (try self.hoistValueOf(join_id, root_id)) |local| break :base .{ .local = local };
+                    const term = (try self.hoistLengthOf(join_id, root_id)) orelse continue;
                     if (term.carried) continue;
                     break :base .{ .length = term.list };
                 };
-                const found: HoistValue = .{ .base = base, .root = entry.key_ptr.*, .c = c };
+                const found: HoistValue = .{ .base = base, .root = root_id, .c = c };
                 for (values[0..values_len]) |*have| {
                     if (std.meta.eql(have.base, found.base)) {
                         if (self.nodes.items[found.root].lo + found.c < self.nodes.items[have.root].lo + have.c) have.* = found;
@@ -8268,6 +8459,7 @@ const Pass = struct {
     const ArithmeticProof = struct {
         proven: bool = false,
         result: ?NodeId = null,
+        exact_sum: ?NodeId = null,
     };
 
     fn modelFamilyArith(self: *Pass, stmt: CFStmtId, s: anytype, args: anytype, arg_count: usize) ResourceError!void {
@@ -8290,7 +8482,8 @@ const Pass = struct {
                 if (builtin.mode == .debug) self.last_claim = .{ .no_overflow = fact };
                 proof = .{
                     .proven = true,
-                    .result = try self.survivingFamilyResult(entry.operation, lhs, rhs),
+                    .result = proof.exact_sum orelse try self.survivingFamilyResult(entry.operation, lhs, rhs),
+                    .exact_sum = proof.exact_sum,
                 };
             }
         }
@@ -8329,7 +8522,7 @@ const Pass = struct {
                 .rhs = rhs,
                 .operand_layout = operand_layout,
                 .predicate_stmt = stmt,
-                .holds_fact = try self.overflowHoldsFact(entry.operation, lhs, rhs, max.?),
+                .holds_fact = try self.overflowHoldsFact(entry.operation, lhs, rhs, max.?, proof.exact_sum),
             } });
             return;
         }
@@ -8351,7 +8544,7 @@ const Pass = struct {
         if (result == null and entry.mode == .crash_on_overflow) {
             // Continuing past a surviving checked operation proves its result
             // exact even if its input ranges did not prove safety beforehand.
-            result = try self.survivingFamilyResult(entry.operation, lhs, rhs);
+            result = proof.exact_sum orelse try self.survivingFamilyResult(entry.operation, lhs, rhs);
         }
         const result_node = result orelse try self.unknownFor(self.localLayout(s.target));
         try self.bind(s.target, .{
@@ -8528,14 +8721,14 @@ const Pass = struct {
     /// product by a positive constant when the other operand exceeds the
     /// maximum divided by that constant. A product of two dynamic values has
     /// no such ordering. The origin is replaced by the switch that asserts it.
-    fn overflowHoldsFact(self: *Pass, operation: CheckedArithmetic.Operation, lhs: NodeId, rhs: NodeId, max: i128) ResourceError!?Fact {
+    fn overflowHoldsFact(self: *Pass, operation: CheckedArithmetic.Operation, lhs: NodeId, rhs: NodeId, max: i128, exact_sum: ?NodeId) ResourceError!?Fact {
         const zero = try self.constantRoot();
         switch (operation) {
             .sub => return self.orderingFact(lhs, rhs, -1, .meet),
             .add => {
                 if (self.constValueOf(rhs)) |constant| return self.orderingFact(zero, lhs, constant - max - 1, .meet);
                 if (self.constValueOf(lhs)) |constant| return self.orderingFact(zero, rhs, constant - max - 1, .meet);
-                const sum = (try self.sumNode(lhs, rhs)) orelse return null;
+                const sum = exact_sum orelse (try self.sumNode(lhs, rhs)) orelse return null;
                 return self.orderingFact(zero, sum, -max - 1, .meet);
             },
             .mul => {
@@ -8703,7 +8896,8 @@ const Pass = struct {
                     // bound it, typically through another sum of a shared
                     // operand that a guard already placed below a length.
                     if (try self.sumNode(lhs, rhs)) |sum| {
-                        if (try self.proveLe(sum, try self.constNode(max), 0)) return .{ .proven = true, .result = sum };
+                        if (try self.proveLe(sum, try self.constNode(max), 0)) return .{ .proven = true, .result = sum, .exact_sum = sum };
+                        return .{ .exact_sum = sum };
                     }
                 }
             },
