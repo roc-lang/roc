@@ -2052,6 +2052,10 @@ const Pass = struct {
     /// `StableTerm.constant`, cleared alongside persisted `LoopFacts`.
     stable_consts: std.ArrayList(i128) = .empty,
     stable_const_map: std.HashMap(i128, u32, I128Context, std.hash_map.default_max_load_percentage),
+    /// Round-scoped cache mapping non-zero `stable_consts` index -> shared
+    /// constant `NodeId`, so seeding stable facts reuses constant nodes and
+    /// `fact_seen` deduplicates them across sequential merges.
+    stable_const_nodes: collections.EpochColumn(u32, NodeId, .internal) = .{},
     body_joins: collections.DenseMap(CFStmtId, JoinPointId),
     /// Join bodies other paths also arrive at without a jump.
     shared_join_bodies: collections.DenseMap(CFStmtId, void),
@@ -2536,6 +2540,7 @@ const Pass = struct {
         self.freePersisted();
         self.stable_consts.deinit(self.allocator);
         self.stable_const_map.deinit();
+        self.stable_const_nodes.deinit(self.allocator);
         self.loop_bounds.deinit();
         self.loop_facts.deinit();
         self.merge_facts.deinit();
@@ -2711,6 +2716,7 @@ const Pass = struct {
         self.query_used = 0;
         self.nodes.clearRetainingCapacity();
         self.zero_node = null;
+        self.stable_const_nodes.reset();
         // The shared zero root, which merge captures may make.
         self.node_allowance = 1;
         self.nonzero_bounds.clearRetainingCapacity();
@@ -3509,32 +3515,45 @@ const Pass = struct {
         }
     }
 
-    inline fn relaxEdge(self: *Pass, comptime direction: Direction, acc_c: i128, acc_assumed: u64, fact_index: u32) ResourceError!void {
+    inline fn relaxEdge(
+        self: *Pass,
+        comptime direction: Direction,
+        acc_c: i128,
+        acc_assumed: u64,
+        fact_index: u32,
+        queue: *[query_visit_cap]NodeId,
+        q_tail: *usize,
+    ) void {
         const fact = self.facts.items[fact_index];
         const other = switch (direction) {
             .forward => fact.b,
             .backward => fact.a,
         };
         const next_acc = clampSlack(acc_c + fact.c);
+        const other_node = self.nodes.items[other];
+        const is_const = other_node.lo == other_node.hi;
         if (self.query_best.contains(other)) {
             const known = self.query_best.ptr(other);
             if (next_acc >= known.c) return;
             known.c = next_acc;
             known.assumed = acc_assumed | fact.assumed;
             self.query_used |= fact.assumed;
-            if (known.queued) return;
+            if (is_const or known.queued) return;
             known.queued = true;
         } else {
             if (self.query_reached.items.len >= query_visit_cap) return;
-            self.query_best.set(other, .{ .c = next_acc, .assumed = acc_assumed | fact.assumed, .queued = true });
+            self.query_best.set(other, .{ .c = next_acc, .assumed = acc_assumed | fact.assumed, .queued = !is_const });
             self.query_reached.appendAssumeCapacity(other);
             self.query_used |= fact.assumed;
             if (self.isSumEnd(other)) self.reached_sum_end = true;
+            if (is_const) return;
         }
-        try self.query_queue.append(self.allocator, other);
+        queue[q_tail.* & (query_visit_cap - 1)] = other;
+        q_tail.* += 1;
     }
 
     fn relaxFromDir(self: *Pass, start: NodeId, comptime direction: Direction) ResourceError!void {
+        comptime std.debug.assert(std.math.isPowerOfTwo(query_visit_cap));
         self.query_best.reset();
         if (self.nodes.items.len > self.query_best.len()) {
             const cur = self.query_best.len();
@@ -3542,21 +3561,23 @@ const Pass = struct {
         }
         self.query_reached.clearRetainingCapacity();
         try self.query_reached.ensureTotalCapacity(self.allocator, query_visit_cap);
-        self.query_queue.clearRetainingCapacity();
         self.query_best.set(start, .{ .c = 0, .queued = true });
         self.query_reached.appendAssumeCapacity(start);
-        try self.query_queue.append(self.allocator, start);
+        var queue: [query_visit_cap]NodeId = undefined;
+        queue[0] = start;
+        var q_head: usize = 0;
+        var q_tail: usize = 1;
         self.reached_sum_end = self.isSumEnd(start);
         self.work.walks += 1;
-        var next: usize = 0;
-        defer self.work.walk_roots += next;
+        defer self.work.walk_roots += q_head;
         const heads = switch (direction) {
             .forward => self.fwd_heads.items,
             .backward => self.bwd_heads.items,
         };
         const links = self.fact_links.items;
-        while (next < self.query_queue.items.len) : (next += 1) {
-            const node = self.query_queue.items[next];
+        while (q_head < q_tail) {
+            const node = queue[q_head & (query_visit_cap - 1)];
+            q_head += 1;
             const acc = self.query_best.ptr(node);
             acc.queued = false;
             acc.visits += 1;
@@ -3570,7 +3591,7 @@ const Pass = struct {
                 .backward => links[first].bwd_prev,
             };
             if (second_opt == .none) {
-                try self.relaxEdge(direction, acc_c, acc_assumed, first);
+                self.relaxEdge(direction, acc_c, acc_assumed, first, &queue, &q_tail);
                 continue;
             }
             // The links run newest first; gather them to walk oldest first.
@@ -3600,7 +3621,7 @@ const Pass = struct {
                     var edge = self.query_edges.items.len;
                     while (edge > 0) {
                         edge -= 1;
-                        try self.relaxEdge(direction, acc_c, acc_assumed, self.query_edges.items[edge]);
+                        self.relaxEdge(direction, acc_c, acc_assumed, self.query_edges.items[edge], &queue, &q_tail);
                     }
                     small_len = 0;
                     break;
@@ -3608,7 +3629,7 @@ const Pass = struct {
             }
             while (small_len > 0) {
                 small_len -= 1;
-                try self.relaxEdge(direction, acc_c, acc_assumed, small_edges[small_len]);
+                self.relaxEdge(direction, acc_c, acc_assumed, small_edges[small_len], &queue, &q_tail);
             }
         }
     }
@@ -5800,7 +5821,18 @@ const Pass = struct {
                 }
                 return fresh;
             },
-            .constant => |idx| return try self.constNode(self.stable_consts.items[idx]),
+            .constant => |idx| {
+                const value = self.stable_consts.items[idx];
+                if (value == 0) return try self.constantRoot();
+                if (idx < self.stable_const_nodes.len()) {
+                    if (self.stable_const_nodes.get(idx)) |node| return node;
+                } else {
+                    try self.stable_const_nodes.ensureLen(self.allocator, @max(idx + 1, self.stable_consts.items.len));
+                }
+                const node = try self.constNode(value);
+                self.stable_const_nodes.set(idx, node);
+                return node;
+            },
         }
     }
 
@@ -6293,7 +6325,7 @@ const Pass = struct {
                     const v = try self.valueOf(scalar_local);
                     break :blk .{ .root = self.rootOf(v), .c = item.c - self.offLoOf(v) };
                 },
-                .constant => .{ .root = try self.constNode(0), .c = item.c },
+                .constant => .{ .root = try self.constantRoot(), .c = item.c },
             };
             if (item.status == .pending) {
                 self.live_pending = true;
@@ -6359,7 +6391,7 @@ const Pass = struct {
                     // root: root <= value - off_lo <= len + c - off_lo.
                     break :blk .{ .root = self.rootOf(v), .c = item.c - self.offLoOf(v) };
                 },
-                .constant => .{ .root = try self.constNode(0), .c = item.c },
+                .constant => .{ .root = try self.constantRoot(), .c = item.c },
             };
             item.assume_bit = 0;
             item.hit_deps = 0;
