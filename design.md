@@ -25577,7 +25577,9 @@ longer the delayed image it was made as, because it was expanded or joined
 another class (`Polymorphism.related`). A chain that reads a scheme node
 through a recorded prefix reads the recorded node through the rest of the
 chain instead (`Polymorphism.relatedPrefix`): an instantiation reads the
-instantiated group's types as that group left them. Because nothing expands or relates an
+instantiated group's types as that group left them. The shortest proper
+prefix wins, so the lookup follows the chain's bases in order and never
+compares unrelated callers' chains. Because nothing expands or relates an
 image in a generalized group's types after that record is taken, the record
 is complete, and a chain with no recorded prefix denotes an image no group in
 between ever touched.

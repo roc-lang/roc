@@ -1161,9 +1161,9 @@ const Solver = struct {
                     }
                 },
             }
-            if (poly.relatedPrefix(types, node, chain)) |related| {
+            if (poly.relatedPrefix(node, chain)) |related| {
                 current_ty = related.image;
-                current_inst = poly.suffix(chain, related.len).?;
+                current_inst = related.rest;
                 continue;
             }
             const key = Ast.Polymorphism.pairKey(@backingInt(chain), @backingInt(node));
@@ -1490,11 +1490,7 @@ const Solver = struct {
                 next = entry.next;
                 const root = types.rootCompressed(entry.image);
                 if (root == entry.image and types.get(root) == .image) continue;
-                const key = Ast.Polymorphism.pairKey(@backingInt(entry.node), @backingInt(row.head));
-                const slot = try poly.related.getOrPut(self.allocator, key);
-                if (!slot.found_existing) slot.value_ptr.* = 0;
-                try poly.related_prefixes.append(self.allocator, .{ .chain = @fromBackingInt(@as(u32, @intCast(row_index))), .next = slot.value_ptr.* });
-                slot.value_ptr.* = @intCast(poly.related_prefixes.items.len);
+                try poly.recordPrefix(self.allocator, entry.node, @fromBackingInt(@as(u32, @intCast(row_index))), entry.image);
             }
         }
     }
@@ -1905,7 +1901,7 @@ const Solver = struct {
                 .erased => |erased| try self.appendCallableCaptureTypes(erased.members, &pending),
                 .lambda_set => |members| try self.appendCallableCaptureTypes(members, &pending),
                 .func => |func| {
-                    if (types.get(types.rootCompressed(func.callable)) != .erased) {
+                    if ((try self.resolvedContent(func.callable)) != .erased) {
                         Common.invariant("erasure boundary reached a function value with a finite lambda set");
                     }
                     for (0..func.args.count()) |index| try pending.append(self.allocator, types.spanItem(func.args, index));
@@ -3063,7 +3059,7 @@ const Solver = struct {
                 .erased => |erased| try self.appendCallableCaptureTypes(erased.members, &pending),
                 .func => |func| {
                     // An erased callable already has this marking's effect.
-                    if (std.meta.activeTag(types.get(types.rootCompressed(func.callable))) != .erased) {
+                    if ((try self.resolvedContent(func.callable)) != .erased) {
                         const erased = try types.add(.{ .erased = .{
                             .source_fn_ty = try self.solvedTypeDigest(root),
                             .members = .empty(),

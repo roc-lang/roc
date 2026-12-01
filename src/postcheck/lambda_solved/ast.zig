@@ -84,14 +84,6 @@ pub const ImageEntry = struct {
     next: u32,
 };
 
-/// One chain a scheme node has an expanded or related image under, in a
-/// generalized group's types.
-pub const RelatedPrefix = struct {
-    chain: Type.InstId,
-    /// The next entry for the same node and innermost base, plus one.
-    next: u32,
-};
-
 /// A binding group's scheme: the nodes of its function types that every
 /// reference reads through its instantiation (design.md "Lambda Set
 /// Generalization"). Empty for a monomorphic group, whose references unify
@@ -129,8 +121,9 @@ pub const Polymorphism = struct {
     /// groups' types under which the node's image was expanded or related
     /// when its group was generalized. A longer chain reads the node through
     /// that image instead of through the node.
-    related: std.AutoHashMapUnmanaged(u64, u32) = .empty,
-    related_prefixes: std.ArrayList(RelatedPrefix) = .empty,
+    related: std.AutoHashMapUnmanaged(PrefixEdge, u32) = .empty,
+    prefix_images: std.ArrayList(collections.OptionalId(Type.TypeVarId)) = .empty,
+
     /// One capture span per original span per instantiation, so every copy
     /// of one member carries one span.
     capture_spans: std.AutoHashMapUnmanaged(u64, Type.Span) = .empty,
@@ -140,11 +133,13 @@ pub const Polymorphism = struct {
     /// The binding group of each lifted function.
     fn_groups: std.ArrayList(u32) = .empty,
 
+    const PrefixEdge = struct { parent: u32, base: Type.InstId, first: bool };
+
     pub fn deinit(self: *Polymorphism, allocator: std.mem.Allocator) void {
         self.fn_groups.deinit(allocator);
         self.expr_insts.deinit(allocator);
         self.capture_spans.deinit(allocator);
-        self.related_prefixes.deinit(allocator);
+        self.prefix_images.deinit(allocator);
         self.related.deinit(allocator);
         self.entries.deinit(allocator);
         self.images.deinit(allocator);
@@ -188,44 +183,37 @@ pub const Polymorphism = struct {
         return self.images.get(pairKey(@backingInt(inst), @backingInt(node)));
     }
 
-    /// Whether `prefix`'s bases are the first bases of `chain`.
-    pub fn isPrefix(self: *const Polymorphism, prefix: Type.InstId, chain: Type.InstId) bool {
-        var left: ?Type.InstId = prefix;
-        var right: ?Type.InstId = chain;
-        while (left) |l| {
-            const r = right orelse return false;
-            if (self.row(l).head != self.row(r).head) return false;
-            left = self.outer(l);
-            right = self.outer(r);
+    /// Index the bases in read order. A shorter recorded prefix always wins,
+    /// so neither insertion nor lookup needs to visit its descendants.
+    pub fn recordPrefix(self: *Polymorphism, allocator: std.mem.Allocator, node: Type.TypeVarId, chain: Type.InstId, image_id: Type.TypeVarId) std.mem.Allocator.Error!void {
+        var parent = @backingInt(node);
+        var current = chain;
+        while (true) {
+            const entry = try self.related.getOrPut(allocator, .{ .parent = parent, .base = self.row(current).head, .first = current == chain });
+            if (!entry.found_existing) {
+                entry.value_ptr.* = @intCast(self.prefix_images.items.len);
+                try self.prefix_images.append(allocator, .none);
+            }
+            parent = entry.value_ptr.*;
+            if (self.prefix_images.items[parent].get() != null) return;
+            current = self.outer(current) orelse break;
         }
-        return true;
-    }
-
-    /// `chain` without its first `count` bases; null when none are left.
-    pub fn suffix(self: *const Polymorphism, chain: Type.InstId, count: u32) ?Type.InstId {
-        var current: ?Type.InstId = chain;
-        for (0..count) |_| current = self.outer(current.?);
-        return current;
+        self.prefix_images.items[parent] = .some(image_id);
     }
 
     /// The image `node`, read through the chain `chain`, is read through
     /// instead: the image of `node` under the shortest proper prefix of
     /// `chain` that was expanded or related in a generalized group's types,
-    /// and how many bases that prefix holds.
-    pub fn relatedPrefix(self: *const Polymorphism, types: *const Type.Store, node: Type.TypeVarId, chain: Type.InstId) ?struct { image: Type.TypeVarId, len: u32 } {
-        var next = self.related.get(pairKey(@backingInt(node), @backingInt(self.row(chain).head))) orelse return null;
-        const chain_len = self.row(chain).len;
-        var best: ?Type.InstId = null;
-        while (next != 0) {
-            const item = self.related_prefixes.items[next - 1];
-            next = item.next;
-            const len = self.row(item.chain).len;
-            if (len >= chain_len) continue;
-            if (best) |found| if (self.row(found).len <= len) continue;
-            if (self.isPrefix(item.chain, chain)) best = item.chain;
+    /// and the unread suffix. The full chain itself is not a proper prefix.
+    pub fn relatedPrefix(self: *const Polymorphism, node: Type.TypeVarId, chain: Type.InstId) ?struct { image: Type.TypeVarId, rest: Type.InstId } {
+        var current = chain;
+        var parent = @backingInt(node);
+        while (self.outer(current)) |rest| {
+            parent = self.related.get(.{ .parent = parent, .base = self.row(current).head, .first = current == chain }) orelse return null;
+            if (self.prefix_images.items[parent].get()) |found| return .{ .image = found, .rest = rest };
+            current = rest;
         }
-        const prefix = best orelse return null;
-        return .{ .image = types.root(self.image(prefix, node).?), .len = self.row(prefix).len };
+        return null;
     }
 };
 
