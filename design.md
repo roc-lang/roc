@@ -11387,6 +11387,7 @@ checked modules
   -> TRMC, join scalarization, box reuse, return-slot rewriting
   -> optional tag reachability
   -> reachable-procedure pruning
+  -> optional pre-ARC scoped GVN / value numbering
   -> optional PureTotal single-arm sinking
   -> ARC insertion
   -> backend, interpreter, or LirImage
@@ -11678,9 +11679,35 @@ an iterator successor can change a tag nested below both a step payload and the
 loop-carried state record, while recursive values and shared constructor DAGs
 must keep analysis state bounded by the finite LIR graph.
 
+Optional pre-ARC scoped GVN (`src/lir/scoped_gvn.zig`) runs under `--opt=speed`
+and `--opt=size` after `ReachableProcs` and before `SinkPure`, `ErasedOwner`,
+and ARC insertion. Over each rewritable non-static-initializer procedure's exact
+structural DAG dominator tree (built in `O((V + E) log V)` with binary-lifting
+LCA), it runs an iterative pre-order walk with scoped undo trails performing
+five deterministic rewrites on single-definition non-dynamic SSA locals
+(`def_count == 1`, not a `join` parameter, not a `store_struct`/`store_tag`
+destination, and `local.dyn == null and local.product == .none`):
+1. copy propagation (`assign_ref(.local)` with matching layout and `extra == .none`);
+2. scoped value numbering for unguarded non-refcounted literals, structs, tags,
+   pure total non-mutating non-refcount-observing low-levels (backed by
+   `base.LowLevel.totality()`, `mutatesMemory()`, and `observesRefcount()`,
+   excluding `box_unbox`), and `assign_ref` field/payload reads (`extra == .none`),
+   preserving ARC static uniqueness on refcounted containers;
+3. struct-field and tag discriminant/payload beta-reduction;
+4. constant and branch-dominance `switch_stmt` folding (`continuation == null`);
+5. single-jump non-loop `join` inlining (converting each param's sole
+   `set_local(.initialize_join_param)` to `assign_ref(.local)`), uniform
+   `join`-parameter collapse, and worklist dead pure-definition / unreachable
+   `join` / dead `join`-parameter elimination (pinning guarded `static_data`
+   reads, `Local.dyn.?.desc`, `ProductShape.descriptors`, `JoinExtra`,
+   `switch_initialized_payload.payload`, and hidden ABI parameters).
+Follow-up rounds repeat strictly when a switch folds, a single-jump join is
+inlined, or a uniform join parameter collapses, guaranteeing finite monotonic
+termination with zero heuristic caps.
+
 Optional `PureTotal` single-arm sinking (`src/lir/pure_total.zig` and
 `src/lir/sink_pure.zig`) runs in optimized builds (`--opt=speed` and
-`--opt=size`) after `ReachableProcs` and before `ErasedOwner` and ARC.
+`--opt=size`) after `ScopedGvn` and before `ErasedOwner` and ARC.
 `PureTotal` derives primitive totality from `base.LowLevel.totality()` (the
 single source of truth in `src/base/LowLevel.zig`'s `OpInfo` table, defaulting
 to `.partial` and separating layout-dependent `.total_non_dec` ops that crash

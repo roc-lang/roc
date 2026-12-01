@@ -29,6 +29,7 @@ pub const CompletedErasedMembers = postcheck.CompletedErasedMembers;
 /// Which runtime specializations compile-time evaluation must lower.
 pub const LiteralDemand = postcheck.LiteralDemand;
 const TagReachability = @import("tag_reachability.zig");
+const ScopedGvn = @import("scoped_gvn.zig");
 const SinkPure = @import("sink_pure.zig");
 const ReachableProcs = @import("reachable_procs.zig");
 const DebugPrint = @import("debug_print.zig");
@@ -312,6 +313,11 @@ pub const TargetConfig = struct {
     /// is enabled for optimized builds and kept off for dev and compile-time
     /// evaluation.
     tag_reachability: bool = false,
+    /// Run pre-ARC scoped GVN, copy propagation, aggregate beta-reduction,
+    /// constant/branch-dominance switch folding, and dead pure-def cleanup.
+    /// Enabled for optimized builds (`--opt=speed`, `--opt=size`) and kept off
+    /// for dev and compile-time evaluation.
+    scoped_gvn: bool = false,
     /// Sink `PureTotal` statements into the single switch arm that consumes
     /// them before ARC. Enabled for optimized builds and kept off for dev and
     /// compile-time evaluation.
@@ -930,6 +936,8 @@ pub const PassStep = enum {
     tag_reachability,
     /// Dropping procedures and data nothing references, before ARC.
     reachable_procs_before_arc,
+    /// Pre-ARC scoped GVN, beta-reduction, switch folding, and dead-code cleanup.
+    scoped_gvn,
     /// Sinking `PureTotal` chains into single switch arms before ARC.
     sink_pure,
     /// Solving which function parameters never outlive their call, and
@@ -1543,6 +1551,7 @@ pub const LirPolicy = struct {
     thread_confined_rc: bool,
     layout_request_const_plans: bool,
     tag_reachability: bool,
+    scoped_gvn: bool,
     sink_pure: bool,
     reads_branch_expectations: bool,
     prove_ranges: bool,
@@ -2384,6 +2393,13 @@ fn finishLoweredOutput(
         try ReachableProcs.run(&lowered.lir_result);
     }
     reachable_scope.end();
+    if (target.scoped_gvn) {
+        var scoped_gvn_scope = PassStepScope.begin(target.timing, .scoped_gvn);
+        var guarded_reads = try @import("comptime_value_guards.zig").guardedSlots(allocator, &lowered.lir_result, if (frozen.*) |*data| data else null);
+        defer if (guarded_reads) |*set| set.deinit(allocator);
+        _ = try ScopedGvn.run(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts, if (guarded_reads) |*set| set else null);
+        scoped_gvn_scope.end();
+    }
     if (target.sink_pure) {
         var sink_pure_scope = PassStepScope.begin(target.timing, .sink_pure);
         var guarded_reads = try @import("comptime_value_guards.zig").guardedSlots(allocator, &lowered.lir_result, if (frozen.*) |*data| data else null);
