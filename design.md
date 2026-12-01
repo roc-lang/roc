@@ -25622,7 +25622,11 @@ instance). A lambda held once on each side compares directly; otherwise each
 candidate pairing is a trial, compared to completion under the assumptions
 already made, and a failed trial takes back everything it assumed. Any other
 difference fails the whole comparison, so equality is exact: the assumed
-pairs are a bisimulation. Equal occurrences are one instance, and
+pairs are a bisimulation. To avoid comparing every distinct callback passed
+to a method with every earlier one, discovery indexes occurrences by their
+scheme nodes' outer constructors and distinct lambda symbols. Those must
+agree for equal occurrences; a matching index key never establishes equality.
+Equal occurrences are one instance, and
 each pair of types their comparison related becomes one class.
 
 A group's first instance belongs to the global environment, which every type

@@ -831,14 +831,29 @@ const Discovery = struct {
         // numbered instances.
         var classes: std.ArrayList(u32) = .empty;
         defer classes.deinit(self.allocator);
+        var buckets: std.AutoHashMapUnmanaged(u64, std.ArrayList(u32)) = .empty;
+        defer {
+            var lists = buckets.valueIterator();
+            while (lists.next()) |list| list.deinit(self.allocator);
+            buckets.deinit(self.allocator);
+        }
         for (self.group_occs[group].items) |occ| {
-            const class = for (reps.items, 0..) |rep, class_index| {
+            if (self.group_occs[group].items.len == 1) {
+                try reps.append(self.allocator, occ);
+                try classes.append(self.allocator, 0);
+                break;
+            }
+            const bucket = try buckets.getOrPut(self.allocator, try self.occurrenceKey(group, occ));
+            if (!bucket.found_existing) bucket.value_ptr.* = .empty;
+            const class = for (bucket.value_ptr.items) |class_index| {
                 const merges_before = self.merges.items.len;
-                if (try self.instancesEqual(rep, occ)) break class_index;
+                if (try self.instancesEqual(reps.items[class_index], occ)) break class_index;
                 self.merges.shrinkRetainingCapacity(merges_before);
             } else blk: {
+                const class_index: u32 = @intCast(reps.items.len);
+                try bucket.value_ptr.append(self.allocator, class_index);
                 try reps.append(self.allocator, occ);
-                break :blk reps.items.len - 1;
+                break :blk class_index;
             };
             try classes.append(self.allocator, @intCast(class));
         }
@@ -977,6 +992,34 @@ const Discovery = struct {
     }
 
     // Equality of occurrences as infinite types.
+
+    /// Equal occurrences agree on every scheme node's outer constructor and
+    /// on the lambda symbols in each callable set. Index those necessary
+    /// conditions once per occurrence; captures, nested types, instantiations
+    /// and hash collisions are still decided by `instancesEqual`.
+    fn occurrenceKey(self: *Discovery, group: u32, occ: Occ) Allocator.Error!u64 {
+        const chain = try self.occChain(occ);
+        const poly_ = self.poly();
+        var hash = std.hash.Wyhash.init(0);
+        for (poly_.schemeNodes(poly_.schemes.items[group])) |node| {
+            const ref = try self.resolved(try self.chainImage(chain, node));
+            const value = self.types().get(ref.ty);
+            std.hash.autoHash(&hash, std.meta.activeTag(value));
+            const members = switch (value) {
+                .lambda_set => |span| span,
+                .erased => |erased| erased.members,
+                else => continue,
+            };
+            // Multiplicity of a lambda is not a discriminator: members at
+            // equivalent instantiations count once (`membersMatch`).
+            var i: usize = 0;
+            while (i < members.count()) {
+                std.hash.autoHash(&hash, self.types().memberItem(members, i).lambda);
+                i = lambdaRunEnd(self.types(), members, i);
+            }
+        }
+        return hash.final();
+    }
 
     /// Whether `rep` and `other`, two occurrences of one group's
     /// instantiations, give every scheme node equal images. Each pair of
