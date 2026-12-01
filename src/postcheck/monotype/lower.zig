@@ -1492,15 +1492,17 @@ const ModuleViewData = struct {
     resolved_ref_index: ResolvedRefExprIndex = .empty,
 };
 
-/// O(1) per-module direct-indexed lookup tables over `ResolvedValueTable` and
-/// `StaticDispatchPlanTable.site_evidence`, replacing repeated binary searches
-/// on every lookup, direct call, and polymorphic use site.
+/// O(1) per-module direct-indexed lookup tables over `ResolvedValueTable`,
+/// `StaticDispatchPlanTable`, and `row_coerced_results`, replacing repeated
+/// binary searches on every expression, lookup, call, and dispatch site.
 const ResolvedRefExprIndex = struct {
     const none_sentinel: u32 = std.math.maxInt(u32);
 
     ref_by_expr: []const u32 = &.{},
     call_target_by_expr: []const u32 = &.{},
     site_evidence_by_expr: []const u32 = &.{},
+    dispatch_plan_by_node: []const u32 = &.{},
+    row_coercion_by_expr: []const u32 = &.{},
 
     const empty: ResolvedRefExprIndex = .{};
 
@@ -1508,6 +1510,8 @@ const ResolvedRefExprIndex = struct {
         allocator: Allocator,
         resolved_refs: *const checked.ResolvedValueTable,
         static_dispatch_plans: *const static_dispatch.StaticDispatchPlanTable,
+        module_env: *const can.ModuleEnv,
+        bodies: checked.CheckedBodies,
     ) Allocator.Error!ResolvedRefExprIndex {
         const records = resolved_refs.records.items();
         const ref_buf: []u32 = if (records.len != 0) blk: {
@@ -1549,11 +1553,43 @@ const ResolvedRefExprIndex = struct {
             }
             break :blk buf;
         } else &.{};
+        errdefer if (site_buf.len != 0) allocator.free(site_buf);
+
+        const plan_nodes = static_dispatch_plans.by_node.items();
+        const plan_buf: []u32 = if (plan_nodes.len != 0) blk: {
+            const max_node = plan_nodes[plan_nodes.len - 1].key;
+            const buf = try allocator.alloc(u32, max_node + 1);
+            @memset(buf, none_sentinel);
+            for (plan_nodes, 0..) |entry, i| {
+                const raw = entry.key;
+                if (i > 0) std.debug.assert(plan_nodes[i - 1].key < raw);
+                buf[raw] = entry.val;
+            }
+            break :blk buf;
+        } else &.{};
+        errdefer if (plan_buf.len != 0) allocator.free(plan_buf);
+
+        const coercions = module_env.row_coerced_results.items();
+        const coercion_buf: []u32 = if (coercions.len != 0) blk: {
+            const max_node = coercions[coercions.len - 1].node_idx;
+            const buf = try allocator.alloc(u32, max_node + 1);
+            @memset(buf, none_sentinel);
+            for (coercions, 0..) |entry, i| {
+                const raw = entry.node_idx;
+                if (i > 0) std.debug.assert(coercions[i - 1].node_idx < raw);
+                const wide = bodies.rowCoercion(@fromBackingInt(raw)).?;
+                std.debug.assert(@backingInt(wide) != none_sentinel);
+                buf[raw] = @backingInt(wide);
+            }
+            break :blk buf;
+        } else &.{};
 
         return .{
             .ref_by_expr = ref_buf,
             .call_target_by_expr = target_buf,
             .site_evidence_by_expr = site_buf,
+            .dispatch_plan_by_node = plan_buf,
+            .row_coercion_by_expr = coercion_buf,
         };
     }
 
@@ -1561,6 +1597,8 @@ const ResolvedRefExprIndex = struct {
         if (self.ref_by_expr.len != 0) allocator.free(self.ref_by_expr);
         if (self.call_target_by_expr.len != 0) allocator.free(self.call_target_by_expr);
         if (self.site_evidence_by_expr.len != 0) allocator.free(self.site_evidence_by_expr);
+        if (self.dispatch_plan_by_node.len != 0) allocator.free(self.dispatch_plan_by_node);
+        if (self.row_coercion_by_expr.len != 0) allocator.free(self.row_coercion_by_expr);
         self.* = .empty;
     }
 
@@ -1603,6 +1641,21 @@ const ResolvedRefExprIndex = struct {
     ) ?[]const checked.CheckedTypeId {
         const found = self.siteEvidenceEntry(table, expr) orelse return null;
         return table.site_substitutions.items()[found.subst_start .. found.subst_start + found.subst_len];
+    }
+
+    inline fn dispatchPlan(self: ResolvedRefExprIndex, raw_node: u32) ?static_dispatch.StaticDispatchPlanId {
+        if (raw_node >= self.dispatch_plan_by_node.len) return null;
+        const val = self.dispatch_plan_by_node[raw_node];
+        if (val == none_sentinel) return null;
+        return @fromBackingInt(@intCast(val));
+    }
+
+    inline fn rowCoercion(self: ResolvedRefExprIndex, expr: CIR.Expr.Idx) ?checked.CheckedTypeId {
+        const raw = @backingInt(expr);
+        if (raw >= self.row_coercion_by_expr.len) return null;
+        const val = self.row_coercion_by_expr[raw];
+        if (val == none_sentinel) return null;
+        return @fromBackingInt(val);
     }
 };
 
@@ -1790,7 +1843,7 @@ const ExprSite = enum(u32) {
     /// names (a dispatch plan's expression, a compile-time root's
     /// expression), as opposed to a parent's read of it.
     fn own(view: ModuleView, source: CIR.Expr.Idx) ExprSite {
-        return if (view.bodies.rowCoercion(source) != null) coercedValue(source) else read(source);
+        return if (view.resolved_ref_index.rowCoercion(source) != null) coercedValue(source) else read(source);
     }
 
     fn hoistedRoot(root_id: checked.ComptimeRootId) ExprSite {
@@ -2213,7 +2266,7 @@ fn resolvedRecord(view: ModuleView, resolved: ResolvedUse) ResolvedRecord {
 /// for a hoisted root construct.
 fn exprSourceNode(view: ModuleView, ref: ExprSite) ?CIR.Expr.Idx {
     return switch (ref.kind()) {
-        .read => if (view.bodies.rowCoercion(ref.node()) != null) null else ref.node(),
+        .read => if (view.resolved_ref_index.rowCoercion(ref.node()) != null) null else ref.node(),
         .coerced_value => ref.node(),
         .hoisted_root, .hoisted_result, .literal_guard, .literal_value, .literal_conversion => null,
     };
@@ -2228,7 +2281,7 @@ fn checkedExpr(view: ModuleView, ref: ExprSite) CheckedExpr {
     switch (ref.kind()) {
         .read => {
             const source = ref.node();
-            if (view.bodies.rowCoercion(source)) |wide| {
+            if (view.resolved_ref_index.rowCoercion(source)) |wide| {
                 return .{
                     .id = ref,
                     .ty = wide,
@@ -6794,6 +6847,9 @@ const Builder = struct {
     /// The stored form `constFnEvidence` last produced for each innermost
     /// evidence vector, which callers lowering one request pass repeatedly.
     const_evidence_memo: std.AutoHashMap(ConstEvidenceMemoKey, StoredConstFnEvidence),
+    /// Cached stored form of the common empty root evidence chain (no parent,
+    /// empty vector, `.root` lexical scope), avoiding per-call scratch work.
+    empty_root_const_fn_evidence: ?StoredConstFnEvidence = null,
     /// Stored conversions by `Ast.fnEvidenceBucket`, each checked for exact
     /// equality before reuse.
     const_evidence_by_content: std.AutoHashMap(u64, StoredConstFnEvidence),
@@ -7010,7 +7066,7 @@ const Builder = struct {
         for (self.module_views) |*view| {
             view.lowering_module = self.loweringModuleId(view.key);
             view.local_proc_methods = try LocalProcMethodIndex.build(self.allocator, view.method_registry, view.module_identity.module_idx);
-            view.resolved_ref_index = try ResolvedRefExprIndex.build(self.allocator, view.resolved_refs, view.static_dispatch_plans);
+            view.resolved_ref_index = try ResolvedRefExprIndex.build(self.allocator, view.resolved_refs, view.static_dispatch_plans, view.module_env, view.bodies);
         }
     }
 
@@ -9347,58 +9403,102 @@ const Builder = struct {
     /// compile-time function value can restore that vector without resolving
     /// its requirements again.
     fn constFnEvidence(self: *Builder, evidence: EvidenceChain) Allocator.Error!StoredConstFnEvidence {
+        if (evidence.parent == null and evidence.vector.len == 0 and evidence.scope.lexical == .root) {
+            if (self.empty_root_const_fn_evidence) |cached| return cached;
+            const single_frame = [_]check.ConstStore.ConstFnEvidenceFrame{
+                check.ConstStore.ConstFnEvidenceFrame.init(.root, null, 0, 0),
+            };
+            const stored = StoredConstFnEvidence.init(
+                .{ .nodes = &.{}, .targets = &.{}, .structurals = &.{} },
+                try self.evidence_arena.allocator().dupe(check.ConstStore.ConstFnEvidenceFrame, &single_frame),
+                0,
+            );
+            self.empty_root_const_fn_evidence = stored;
+            return stored;
+        }
         var nodes: check.ConstStore.ConstFnEvidenceBuilder = .{};
         defer nodes.deinit(self.allocator);
-        var chain = std.ArrayList(*const EvidenceChain).empty;
-        defer chain.deinit(self.allocator);
+        var inline_chain: [8]*const EvidenceChain = undefined;
+        var chain_overflow = std.ArrayList(*const EvidenceChain).empty;
+        defer chain_overflow.deinit(self.allocator);
+        var chain_len: usize = 0;
         var current: ?*const EvidenceChain = &evidence;
         while (current) |frame| : (current = frame.parent) {
-            try chain.append(self.allocator, frame);
+            if (chain_overflow.items.len != 0) {
+                try chain_overflow.append(self.allocator, frame);
+            } else if (chain_len < inline_chain.len) {
+                inline_chain[chain_len] = frame;
+            } else {
+                try chain_overflow.ensureTotalCapacity(self.allocator, inline_chain.len + 1);
+                chain_overflow.appendSliceAssumeCapacity(&inline_chain);
+                chain_overflow.appendAssumeCapacity(frame);
+            }
+            chain_len += 1;
         }
-        var frames = std.ArrayList(check.ConstStore.ConstFnEvidenceFrame).empty;
-        defer frames.deinit(self.allocator);
-        var index = chain.items.len;
+        const chain_slice: []const *const EvidenceChain = if (chain_overflow.items.len != 0)
+            chain_overflow.items
+        else
+            inline_chain[0..chain_len];
+
+        var inline_frames: [8]check.ConstStore.ConstFnEvidenceFrame = undefined;
+        var frames_overflow = std.ArrayList(check.ConstStore.ConstFnEvidenceFrame).empty;
+        defer frames_overflow.deinit(self.allocator);
+        if (chain_len > inline_frames.len) {
+            try frames_overflow.ensureTotalCapacity(self.allocator, chain_len);
+        }
+        var frames_len: usize = 0;
+        var index = chain_slice.len;
         var parent: ?u32 = null;
         while (index > 0) {
             index -= 1;
-            const frame = chain.items[index];
+            const frame = chain_slice[index];
             const roots_start: u32 = @intCast(nodes.nodes.items.len);
             try self.appendConstFnEvidence(&nodes, frame.vector);
             const scope: check.ConstStore.ConstFnEvidenceScope = switch (frame.scope.lexical) {
                 .root => .root,
                 .generalized => |scope_id| .{ .generalized = @backingInt(scope_id) },
             };
-            try frames.append(self.allocator, check.ConstStore.ConstFnEvidenceFrame.init(
+            const built_frame = check.ConstStore.ConstFnEvidenceFrame.init(
                 scope,
                 parent,
                 roots_start,
                 @intCast(frame.vector.len),
-            ));
-            parent = @intCast(frames.items.len - 1);
+            );
+            if (chain_len > inline_frames.len) {
+                frames_overflow.appendAssumeCapacity(built_frame);
+            } else {
+                inline_frames[frames_len] = built_frame;
+            }
+            frames_len += 1;
+            parent = @intCast(frames_len - 1);
         }
+        const frames_slice: []const check.ConstStore.ConstFnEvidenceFrame = if (chain_len > inline_frames.len)
+            frames_overflow.items
+        else
+            inline_frames[0..frames_len];
         // The same request's lowering converts one chain several times. A
         // repeated conversion equal to the last stored form for its innermost
         // vector is that stored form, with its digest already computed.
         const key: ConstEvidenceMemoKey = .{
             .vector = @intFromPtr(evidence.vector.ptr),
             .len = evidence.vector.len,
-            .frames = frames.items.len,
+            .frames = frames_slice.len,
         };
         if (self.const_evidence_memo.get(key)) |stored| {
-            if (Ast.fnEvidenceEql(stored.entries, stored.frames, stored.head, nodes.vector(), frames.items, parent)) return stored;
+            if (Ast.fnEvidenceEql(stored.entries, stored.frames, stored.head, nodes.vector(), frames_slice, parent)) return stored;
         }
         // Another request with equal evidence (uses checking replayed from
         // one source) already stored this conversion and its digest.
-        const bucket = Ast.fnEvidenceBucket(nodes.vector(), frames.items, parent);
+        const bucket = Ast.fnEvidenceBucket(nodes.vector(), frames_slice, parent);
         if (self.const_evidence_by_content.get(bucket)) |stored| {
-            if (Ast.fnEvidenceEql(stored.entries, stored.frames, stored.head, nodes.vector(), frames.items, parent)) {
+            if (Ast.fnEvidenceEql(stored.entries, stored.frames, stored.head, nodes.vector(), frames_slice, parent)) {
                 try self.const_evidence_memo.put(key, stored);
                 return stored;
             }
         }
         const stored = StoredConstFnEvidence.init(
             try nodes.dupe(self.evidence_arena.allocator()),
-            try self.evidence_arena.allocator().dupe(check.ConstStore.ConstFnEvidenceFrame, frames.items),
+            try self.evidence_arena.allocator().dupe(check.ConstStore.ConstFnEvidenceFrame, frames_slice),
             parent,
         );
         try self.const_evidence_memo.put(key, stored);
@@ -33694,9 +33794,9 @@ const BodyContext = struct {
         }
         const next: EvidenceTask = switch (expr.data) {
             .call => |call| .{ .call_result = .{ .expr = expr_id, .checked_ret_ty = expr.ty, .call = call, .expected_ret_ty = null } },
-            .dispatch_call => |plan_node| .{ .dispatch_result = try self.boxEvidenceTask(DispatchResultTask, .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_node = null, .phase = .expression_lowering }) },
-            .interpolation => |interpolation| .{ .interpolation_result = .{ .maybe_plan = self.view.bodies.dispatchPlan(@backingInt(interpolation.node)), .expected_ret_node = null } },
-            .type_dispatch_call, .method_eq => |plan_node| .{ .dispatch_result = try self.boxEvidenceTask(DispatchResultTask, .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_node = null, .phase = .expression_lowering }) },
+            .dispatch_call => |plan_node| .{ .dispatch_result = try self.boxEvidenceTask(DispatchResultTask, .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.resolved_ref_index.dispatchPlan(plan_node), .expected_ret_node = null, .phase = .expression_lowering }) },
+            .interpolation => |interpolation| .{ .interpolation_result = .{ .maybe_plan = self.view.resolved_ref_index.dispatchPlan(@backingInt(interpolation.node)), .expected_ret_node = null } },
+            .type_dispatch_call, .method_eq => |plan_node| .{ .dispatch_result = try self.boxEvidenceTask(DispatchResultTask, .{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.resolved_ref_index.dispatchPlan(plan_node), .expected_ret_node = null, .phase = .expression_lowering }) },
             .field_access => |field| .{ .field_access = .{ .checked_ty = expr.ty, .access = field, .expected_ty = null } },
             .tuple_access => |access| .{ .tuple_access = .{ .checked_ty = expr.ty, .tuple = ExprSite.read(access.tuple), .elem_index = access.elem_index, .expected_ty = null } },
             .lookup_local => |lookup| return try self.finishTypeNodeLeaf(task, try self.lookupExprTypeNode(expr.ty, lookup.resolved)),
@@ -33765,19 +33865,19 @@ const BodyContext = struct {
             },
             .dispatch_call => |plan_node| {
                 frame.cursor = if (expected_ty == null) 4 else 2;
-                return try evidenceCallBoxed(self, .dispatch_result, DispatchResultTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_node = expected_node, .phase = .expression_lowering });
+                return try evidenceCallBoxed(self, .dispatch_result, DispatchResultTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.resolved_ref_index.dispatchPlan(plan_node), .expected_ret_node = expected_node, .phase = .expression_lowering });
             },
             .interpolation => |interpolation| {
                 frame.cursor = if (expected_ty == null) 4 else 2;
-                return evidenceCall(self, .{ .interpolation_result = .{ .maybe_plan = self.view.bodies.dispatchPlan(@backingInt(interpolation.node)), .expected_ret_node = expected_node } });
+                return evidenceCall(self, .{ .interpolation_result = .{ .maybe_plan = self.view.resolved_ref_index.dispatchPlan(@backingInt(interpolation.node)), .expected_ret_node = expected_node } });
             },
             .type_dispatch_call => |plan_node| {
                 frame.cursor = if (expected_ty == null) 4 else 2;
-                return try evidenceCallBoxed(self, .dispatch_result, DispatchResultTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_node = expected_node, .phase = .expression_lowering });
+                return try evidenceCallBoxed(self, .dispatch_result, DispatchResultTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.resolved_ref_index.dispatchPlan(plan_node), .expected_ret_node = expected_node, .phase = .expression_lowering });
             },
             .method_eq => |plan_node| {
                 frame.cursor = if (expected_ty == null) 4 else 2;
-                return try evidenceCallBoxed(self, .dispatch_result, DispatchResultTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_node = expected_node, .phase = .expression_lowering });
+                return try evidenceCallBoxed(self, .dispatch_result, DispatchResultTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.resolved_ref_index.dispatchPlan(plan_node), .expected_ret_node = expected_node, .phase = .expression_lowering });
             },
             .field_access => |field| {
                 frame.cursor = 2;
@@ -34648,9 +34748,9 @@ const BodyContext = struct {
                 .lookup_local => |lookup| try self.relateLookupExprAtNode(checked_expr, lookup.resolved, expected_node),
                 .lookup_external, .lookup_required => |resolved| try self.relateLookupExprAtNode(checked_expr, resolved, expected_node),
                 .call => |call| return try self.beginRelateCall(frame, task, expr.ty, call),
-                .dispatch_call => |plan_node| return try evidenceCallBoxed(self, .dispatch_result, DispatchResultTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_node = expected_node, .phase = .expression_lowering }),
-                .interpolation => |interpolation| return evidenceCall(self, .{ .interpolation_result = .{ .maybe_plan = self.view.bodies.dispatchPlan(@backingInt(interpolation.node)), .expected_ret_node = expected_node } }),
-                .type_dispatch_call, .method_eq => |plan_node| return try evidenceCallBoxed(self, .dispatch_result, DispatchResultTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_node = expected_node, .phase = .expression_lowering }),
+                .dispatch_call => |plan_node| return try evidenceCallBoxed(self, .dispatch_result, DispatchResultTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.resolved_ref_index.dispatchPlan(plan_node), .expected_ret_node = expected_node, .phase = .expression_lowering }),
+                .interpolation => |interpolation| return evidenceCall(self, .{ .interpolation_result = .{ .maybe_plan = self.view.resolved_ref_index.dispatchPlan(@backingInt(interpolation.node)), .expected_ret_node = expected_node } }),
+                .type_dispatch_call, .method_eq => |plan_node| return try evidenceCallBoxed(self, .dispatch_result, DispatchResultTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.resolved_ref_index.dispatchPlan(plan_node), .expected_ret_node = expected_node, .phase = .expression_lowering }),
                 .field_access => |field| return evidenceCall(self, .{ .field_access = .{ .checked_ty = expr.ty, .access = field, .expected_ty = null } }),
                 .tag => |tag| {
                     task.name = try bodyTagName(self.nameStoreMut(), self.view, tag.name);
@@ -34844,9 +34944,9 @@ const BodyContext = struct {
             // supplies the exact expected type through lowerExprAtType.
             .runtime_error => try self.unitType(),
             .call => |call| (try self.callResultMonoType(expr_id, expr.ty, call, null)) orelse try self.lowerTypeView(expr.ty),
-            .dispatch_call => |plan_node| (try self.dispatchResultMonoType(expr.ty, self.view.bodies.dispatchPlan(plan_node), null)) orelse try self.lowerTypeView(expr.ty),
-            .interpolation => |interpolation| try self.activeTypeFromNode(try self.interpolationResultTypeNode(self.view.bodies.dispatchPlan(@backingInt(interpolation.node)), null)),
-            .type_dispatch_call, .method_eq => |plan_node| (try self.dispatchResultMonoType(expr.ty, self.view.bodies.dispatchPlan(plan_node), null)) orelse try self.lowerTypeView(expr.ty),
+            .dispatch_call => |plan_node| (try self.dispatchResultMonoType(expr.ty, self.view.resolved_ref_index.dispatchPlan(plan_node), null)) orelse try self.lowerTypeView(expr.ty),
+            .interpolation => |interpolation| try self.activeTypeFromNode(try self.interpolationResultTypeNode(self.view.resolved_ref_index.dispatchPlan(@backingInt(interpolation.node)), null)),
+            .type_dispatch_call, .method_eq => |plan_node| (try self.dispatchResultMonoType(expr.ty, self.view.resolved_ref_index.dispatchPlan(plan_node), null)) orelse try self.lowerTypeView(expr.ty),
             .lookup_local => |lookup| try self.lookupExprMonoType(expr.ty, lookup.resolved),
             .lookup_external, .lookup_required => |resolved| try self.lookupExprMonoType(expr.ty, resolved),
             .lambda => |lambda| try self.lambdaFunctionType(expr.ty, lambda),
@@ -36899,18 +36999,18 @@ const BodyContext = struct {
                 task.finish = .{ .low_level = low_level.op };
                 return requestLowerTask(self, .{ .span = .{ .exprs = low_level.args } });
             },
-            .dispatch_call => |plan_node| return try self.divergentDispatchStep(self.view.bodies.dispatchPlan(plan_node), ty),
+            .dispatch_call => |plan_node| return try self.divergentDispatchStep(self.view.resolved_ref_index.dispatchPlan(plan_node), ty),
             .interpolation => |interpolation| {
                 // A custom interpolation's conversion is a dispatch, which
                 // can crash once its operands, the segments and values, have
                 // evaluated.
-                if (self.view.bodies.dispatchPlan(@backingInt(interpolation.node))) |plan| return try self.divergentDispatchStep(plan, ty);
+                if (self.view.resolved_ref_index.dispatchPlan(@backingInt(interpolation.node))) |plan| return try self.divergentDispatchStep(plan, ty);
                 var operands: std.ArrayList(ExprSite) = .empty;
                 defer operands.deinit(self.allocator);
                 try appendInterpolationOperands(self.allocator, &operands, interpolation);
                 return try self.divergentOperandRefsStep(operands.items, ty);
             },
-            .method_eq, .type_dispatch_call => |plan_node| return try self.divergentDispatchStep(self.view.bodies.dispatchPlan(plan_node), ty),
+            .method_eq, .type_dispatch_call => |plan_node| return try self.divergentDispatchStep(self.view.resolved_ref_index.dispatchPlan(plan_node), ty),
             .numeral => |node| return try self.divergentDispatchStep(self.view.bodies.numeralPlan(node), ty),
             .str_from_quote => |node| return try self.divergentDispatchStep(self.view.bodies.quotePlan(node), ty),
             inline .str_segment,
@@ -38586,19 +38686,19 @@ const BodyContext = struct {
             },
             .dispatch_call => |plan_node| {
                 try self.selectExprRepresentationAtNode(checked_expr, expected_node);
-                return try requestLowerBoxed(self, .dispatch, DispatchLowerTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_cell = cell });
+                return try requestLowerBoxed(self, .dispatch, DispatchLowerTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.resolved_ref_index.dispatchPlan(plan_node), .expected_ret_cell = cell });
             },
             .interpolation => |interpolation| {
                 try self.selectExprRepresentationAtNode(checked_expr, expected_node);
-                return try requestLowerBoxed(self, .interpolation, InterpolationLowerTask{ .expr = checked_expr, .maybe_plan = self.view.bodies.dispatchPlan(@backingInt(interpolation.node)), .value_node = expected_node });
+                return try requestLowerBoxed(self, .interpolation, InterpolationLowerTask{ .expr = checked_expr, .maybe_plan = self.view.resolved_ref_index.dispatchPlan(@backingInt(interpolation.node)), .value_node = expected_node });
             },
             .type_dispatch_call => |plan_node| {
                 try self.selectExprRepresentationAtNode(checked_expr, expected_node);
-                return try requestLowerBoxed(self, .dispatch, DispatchLowerTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_cell = cell });
+                return try requestLowerBoxed(self, .dispatch, DispatchLowerTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.resolved_ref_index.dispatchPlan(plan_node), .expected_ret_cell = cell });
             },
             .method_eq => |plan_node| {
                 try self.selectExprRepresentationAtNode(checked_expr, expected_node);
-                return try requestLowerBoxed(self, .dispatch, DispatchLowerTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_cell = cell });
+                return try requestLowerBoxed(self, .dispatch, DispatchLowerTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.resolved_ref_index.dispatchPlan(plan_node), .expected_ret_cell = cell });
             },
             .block => |block| return requestLowerTask(self, .{ .block = try self.boxLowerTask(BlockTask, .{
                 .statements = block.statements,
@@ -38745,19 +38845,19 @@ const BodyContext = struct {
             },
             .dispatch_call => |plan_node| {
                 frame.cursor = 3;
-                return try requestLowerBoxed(self, .dispatch, DispatchLowerTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_cell = .{ .sealed = ty } });
+                return try requestLowerBoxed(self, .dispatch, DispatchLowerTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.resolved_ref_index.dispatchPlan(plan_node), .expected_ret_cell = .{ .sealed = ty } });
             },
             .interpolation => |interpolation| {
                 frame.cursor = 3;
-                return try requestLowerBoxed(self, .interpolation, InterpolationLowerTask{ .expr = checked_expr, .maybe_plan = self.view.bodies.dispatchPlan(@backingInt(interpolation.node)), .value_node = try self.activeNodeFromType(ty) });
+                return try requestLowerBoxed(self, .interpolation, InterpolationLowerTask{ .expr = checked_expr, .maybe_plan = self.view.resolved_ref_index.dispatchPlan(@backingInt(interpolation.node)), .value_node = try self.activeNodeFromType(ty) });
             },
             .type_dispatch_call => |plan_node| {
                 frame.cursor = 3;
-                return try requestLowerBoxed(self, .dispatch, DispatchLowerTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_cell = .{ .sealed = ty } });
+                return try requestLowerBoxed(self, .dispatch, DispatchLowerTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.resolved_ref_index.dispatchPlan(plan_node), .expected_ret_cell = .{ .sealed = ty } });
             },
             .method_eq => |plan_node| {
                 frame.cursor = 3;
-                return try requestLowerBoxed(self, .dispatch, DispatchLowerTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_cell = .{ .sealed = ty } });
+                return try requestLowerBoxed(self, .dispatch, DispatchLowerTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.resolved_ref_index.dispatchPlan(plan_node), .expected_ret_cell = .{ .sealed = ty } });
             },
             .lookup_local => |lookup| {
                 frame.cursor = 3;
@@ -38960,22 +39060,22 @@ const BodyContext = struct {
             .dispatch_call => |plan_node| {
                 if (try self.restoredHoistedExprAtNode(expr_id, expr_node)) |restored| return self.exprInnerDone(task, restored);
                 frame.cursor = 1;
-                return try requestLowerBoxed(self, .dispatch, DispatchLowerTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_cell = DraftTypeCell.fromGraphNode(expr_node) });
+                return try requestLowerBoxed(self, .dispatch, DispatchLowerTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.resolved_ref_index.dispatchPlan(plan_node), .expected_ret_cell = DraftTypeCell.fromGraphNode(expr_node) });
             },
             .interpolation => |interpolation| {
                 if (try self.restoredHoistedExprAtNode(expr_id, expr_node)) |restored| return self.exprInnerDone(task, restored);
                 frame.cursor = 1;
-                return try requestLowerBoxed(self, .interpolation, InterpolationLowerTask{ .expr = expr_id, .maybe_plan = self.view.bodies.dispatchPlan(@backingInt(interpolation.node)), .value_node = expr_node });
+                return try requestLowerBoxed(self, .interpolation, InterpolationLowerTask{ .expr = expr_id, .maybe_plan = self.view.resolved_ref_index.dispatchPlan(@backingInt(interpolation.node)), .value_node = expr_node });
             },
             .type_dispatch_call => |plan_node| {
                 if (try self.restoredHoistedExprAtNode(expr_id, expr_node)) |restored| return self.exprInnerDone(task, restored);
                 frame.cursor = 1;
-                return try requestLowerBoxed(self, .dispatch, DispatchLowerTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_cell = DraftTypeCell.fromGraphNode(expr_node) });
+                return try requestLowerBoxed(self, .dispatch, DispatchLowerTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.resolved_ref_index.dispatchPlan(plan_node), .expected_ret_cell = DraftTypeCell.fromGraphNode(expr_node) });
             },
             .method_eq => |plan_node| {
                 if (try self.restoredHoistedExprAtNode(expr_id, expr_node)) |restored| return self.exprInnerDone(task, restored);
                 frame.cursor = 1;
-                return try requestLowerBoxed(self, .dispatch, DispatchLowerTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.bodies.dispatchPlan(plan_node), .expected_ret_cell = DraftTypeCell.fromGraphNode(expr_node) });
+                return try requestLowerBoxed(self, .dispatch, DispatchLowerTask{ .checked_ret_ty = expr.ty, .maybe_plan = self.view.resolved_ref_index.dispatchPlan(plan_node), .expected_ret_cell = DraftTypeCell.fromGraphNode(expr_node) });
             },
             // A coercion's row can be open with nothing in this body to
             // close it, as when every use matches its error with `Err(_)`. It
@@ -55224,11 +55324,11 @@ const BodyContext = struct {
     /// continue through the relation path below.
     fn closedDirectGraphFreeResultNode(
         self: *BodyContext,
-        checked_ret_ty: checked.CheckedTypeId,
+        _: checked.CheckedTypeId,
         plan: static_dispatch.StaticDispatchCallPlan,
         expected_ret_node: ?NodeId,
     ) Allocator.Error!?NodeId {
-        const ret_ty = (try self.closedDirectGraphFreeResultType(checked_ret_ty, plan)) orelse return null;
+        const ret_ty = (try self.closedDirectGraphFreeResultType(plan)) orelse return null;
         const ret_node = try self.activeNodeFromType(ret_ty);
         if (expected_ret_node) |expected| {
             try relateRequestComponent(self.graph, ret_node, expected);
@@ -55274,7 +55374,6 @@ const BodyContext = struct {
     /// created here.
     fn closedDirectGraphFreeResultType(
         self: *BodyContext,
-        _: checked.CheckedTypeId,
         plan: static_dispatch.StaticDispatchCallPlan,
     ) Allocator.Error!?Type.TypeId {
         const direct = switch (plan.resolution) {
@@ -55319,15 +55418,28 @@ const BodyContext = struct {
         // that dispatch's graph-free classification does not describe the
         // restored value's type cell.
         if (self.restoredHoistedConstEntry(expr_id) != null) return null;
-        const expr = checkedExpr(self.view, expr_id);
-        const plan_id = switch (expr.data) {
-            .dispatch_call => |plan_node| self.view.bodies.dispatchPlan(plan_node),
-            .type_dispatch_call, .method_eq => |plan_node| self.view.bodies.dispatchPlan(plan_node),
-            // An interpolation's value is its conversion result's `Ok` payload.
-            .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .interpolation, .structural_eq, .structural_hash, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => return null,
-        } orelse return null;
+        const plan_node: u32 = switch (expr_id.kind()) {
+            .read => blk: {
+                const source = expr_id.node();
+                if (self.view.resolved_ref_index.rowCoercion(source) != null) return null;
+                switch (self.view.bodies.exprDataKind(source)) {
+                    .dispatch_call, .type_dispatch_call, .method_eq => break :blk @backingInt(source),
+                    .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .interpolation, .structural_eq, .structural_hash, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => return null,
+                }
+            },
+            .coerced_value => blk: {
+                const source = expr_id.node();
+                switch (self.view.bodies.exprDataKind(source)) {
+                    .dispatch_call, .type_dispatch_call, .method_eq => break :blk @backingInt(source),
+                    .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .interpolation, .structural_eq, .structural_hash, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => return null,
+                }
+            },
+            .literal_guard => @backingInt(expr_id.literalPattern()),
+            .hoisted_root, .hoisted_result, .literal_value, .literal_conversion => return null,
+        };
+        const plan_id = self.view.resolved_ref_index.dispatchPlan(plan_node) orelse return null;
         const plan = self.view.static_dispatch_plans.plans.items()[@backingInt(plan_id)];
-        return try self.closedDirectGraphFreeResultType(expr.ty, plan);
+        return try self.closedDirectGraphFreeResultType(plan);
     }
 
     fn callableDispatchResultTypeNodeInPhase(
@@ -65047,9 +65159,9 @@ const BodyContext = struct {
         const expr = checkedExpr(self.view, expr_id);
         return switch (expr.data) {
             .call => |call| try self.callResultTypeNode(expr_id, expr.ty, call, null),
-            .dispatch_call => |plan_node| try self.dispatchResultTypeNode(expr.ty, self.view.bodies.dispatchPlan(plan_node), null),
-            .interpolation => |interpolation| try self.interpolationResultTypeNode(self.view.bodies.dispatchPlan(@backingInt(interpolation.node)), null),
-            .type_dispatch_call, .method_eq => |plan_node| try self.dispatchResultTypeNode(expr.ty, self.view.bodies.dispatchPlan(plan_node), null),
+            .dispatch_call => |plan_node| try self.dispatchResultTypeNode(expr.ty, self.view.resolved_ref_index.dispatchPlan(plan_node), null),
+            .interpolation => |interpolation| try self.interpolationResultTypeNode(self.view.resolved_ref_index.dispatchPlan(@backingInt(interpolation.node)), null),
+            .type_dispatch_call, .method_eq => |plan_node| try self.dispatchResultTypeNode(expr.ty, self.view.resolved_ref_index.dispatchPlan(plan_node), null),
             .lookup_local => |lookup| try self.lookupExprTypeNode(expr.ty, lookup.resolved),
             .lookup_external, .lookup_required => |resolved| try self.lookupExprTypeNode(expr.ty, resolved),
             .field_access => |field| try self.fieldAccessTypeNode(expr.ty, field, null),
@@ -67347,20 +67459,20 @@ const BodyContext = struct {
             },
             .dispatch_call => |plan_node| try self.dispatchResultTypeNodeInPhase(
                 expr.ty,
-                self.view.bodies.dispatchPlan(plan_node),
+                self.view.resolved_ref_index.dispatchPlan(plan_node),
                 expected_node,
                 .expression_lowering,
             ),
-            .interpolation => |interpolation| try self.interpolationResultTypeNode(self.view.bodies.dispatchPlan(@backingInt(interpolation.node)), expected_node),
+            .interpolation => |interpolation| try self.interpolationResultTypeNode(self.view.resolved_ref_index.dispatchPlan(@backingInt(interpolation.node)), expected_node),
             .type_dispatch_call => |plan_node| try self.dispatchResultTypeNodeInPhase(
                 expr.ty,
-                self.view.bodies.dispatchPlan(plan_node),
+                self.view.resolved_ref_index.dispatchPlan(plan_node),
                 expected_node,
                 .expression_lowering,
             ),
             .method_eq => |plan_node| try self.dispatchResultTypeNodeInPhase(
                 expr.ty,
-                self.view.bodies.dispatchPlan(plan_node),
+                self.view.resolved_ref_index.dispatchPlan(plan_node),
                 expected_node,
                 .expression_lowering,
             ),
@@ -73545,8 +73657,8 @@ fn dispatchPlanForRuntimeExpr(view: ModuleView, expr_id: CIR.Expr.Idx) static_di
 fn dispatchPlanIdForRuntimeExpr(view: ModuleView, expr_id: CIR.Expr.Idx) static_dispatch.StaticDispatchPlanId {
     const expr = checkedExpr(view, ExprSite.read(expr_id));
     const plan_id = switch (expr.data) {
-        .dispatch_call => |node| view.bodies.dispatchPlan(node) orelse Common.invariant("stored serialization dispatch expression had no dispatch plan"),
-        .type_dispatch_call => |node| view.bodies.dispatchPlan(node) orelse Common.invariant("stored serialization type dispatch expression had no dispatch plan"),
+        .dispatch_call => |node| view.resolved_ref_index.dispatchPlan(node) orelse Common.invariant("stored serialization dispatch expression had no dispatch plan"),
+        .type_dispatch_call => |node| view.resolved_ref_index.dispatchPlan(node) orelse Common.invariant("stored serialization type dispatch expression had no dispatch plan"),
         .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .interpolation, .structural_eq, .structural_hash, .method_eq, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => Common.invariant("stored serialization runtime function did not reference a dispatch expression"),
     };
     const plan_raw = @backingInt(plan_id);
