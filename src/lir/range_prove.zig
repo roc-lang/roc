@@ -2236,6 +2236,9 @@ const Pass = struct {
     nesting_successors: std.ArrayList(CFStmtId) = .empty,
     /// Reachable statements and predecessors for the loop-cycle scans.
     loop_scan: LoopScan,
+    /// Exact backward liveness of multi-assign locals at merge heads, built in
+    /// `prescanProc` and reused across unchanged-CFG rounds.
+    merge_liveness: MergeLiveness,
     /// Best slack reached per root in the current `relaxFrom` walk, indexed
     /// directly by `NodeId` and cleared in O(1) via epoch bump, together with
     /// the dense list of roots reached during that walk.
@@ -2315,6 +2318,13 @@ const Pass = struct {
     /// Current procedure body being transformed, used to compute `read_counts`
     /// lazily only when a constant-chain fold needs it.
     proc_body: ?CFStmtId,
+    /// Whether the current round is an assumption-test round immediately
+    /// following a clean fixpoint round that only revived dead invariants.
+    /// While set, `hoist_demands` and `shrinking_params` from that clean
+    /// fixpoint round are preserved untouched so that if all revived
+    /// invariants die with no rewrites, the duplicate post-death clean round
+    /// can be skipped directly into `settleGuards`/`hoistLengthTests`.
+    testing_revived_invariants: bool = false,
     /// Whether any CFG or read/def-changing rewrite has invalidated the
     /// procedure prescan since `prescanProc` last ran.
     prescan_dirty: bool,
@@ -2392,6 +2402,7 @@ const Pass = struct {
             .prescan_seen = collections.DenseMap(CFStmtId, void).init(allocator),
             .nesting_seen = collections.DenseMap(CFStmtId, void).init(allocator),
             .loop_scan = LoopScan.init(allocator),
+            .merge_liveness = MergeLiveness.init(allocator),
             .operand_slack = collections.DenseMap(NodeId, QueryBest).init(allocator),
             .query_queue = .empty,
             .query_edges = .empty,
@@ -2468,6 +2479,7 @@ const Pass = struct {
         self.guard_switches.clearRetainingCapacity();
         self.guard_trials.clearRetainingCapacity();
         self.loop_scan.release(self.allocator);
+        self.merge_liveness.clear();
         self.query_best.reset();
         self.query_reached.clearRetainingCapacity();
         self.query_queue.clearRetainingCapacity();
@@ -2502,6 +2514,7 @@ const Pass = struct {
         if (self.read_counts) |*counts| counts.deinit();
         self.read_counts = null;
         self.proc_body = null;
+        self.testing_revived_invariants = false;
         self.prescan_dirty = true;
         self.store = undefined;
         self.layouts = undefined;
@@ -2588,6 +2601,7 @@ const Pass = struct {
         self.join_parent.deinit();
         self.scratch.deinit(self.allocator);
         self.loop_scan.deinit(self.allocator);
+        self.merge_liveness.deinit(self.allocator);
         self.query_best.deinit(self.allocator);
         self.query_reached.deinit(self.allocator);
         self.operand_slack.deinit();
@@ -2658,6 +2672,7 @@ const Pass = struct {
         self.body_defined.clearRetainingCapacity();
         self.cycle_read.clearRetainingCapacity();
         self.body_locals_ready.clearRetainingCapacity();
+        self.merge_liveness.clear();
         if (self.read_counts) |*counts| {
             counts.deinit();
             self.read_counts = null;
@@ -2707,11 +2722,12 @@ const Pass = struct {
     }
 
     fn resetRound(self: *Pass) void {
-        self.resetRoundState(false);
+        self.resetRoundState(false, false);
+        self.testing_revived_invariants = false;
         self.prescan_dirty = true;
     }
 
-    fn resetRoundState(self: *Pass, keep_prescan: bool) void {
+    fn resetRoundState(self: *Pass, keep_prescan: bool, keep_hoist: bool) void {
         self.assumption_count = 0;
         self.query_used = 0;
         self.nodes.clearRetainingCapacity();
@@ -2751,9 +2767,9 @@ const Pass = struct {
         self.meet_bounds_pool.clearRetainingCapacity();
         self.exact_ints.clearRetainingCapacity();
         self.len_readers.clearRetainingCapacity();
-        self.shrinking_params.clearRetainingCapacity();
+        if (!keep_hoist) self.shrinking_params.clearRetainingCapacity();
         self.dyn_len_terms.clearRetainingCapacity();
-        self.hoist_demands.clearRetainingCapacity();
+        if (!keep_hoist) self.hoist_demands.clearRetainingCapacity();
         self.len_roots.reset();
         self.value_roots.reset();
         self.scratch.clearRetainingCapacity();
@@ -4164,6 +4180,7 @@ const Pass = struct {
                 }
             }
         }
+        try self.buildMergeLiveness(proc.body.get().?);
     }
 
     /// Lowering may let a join body be a statement another path also arrives
@@ -4539,6 +4556,299 @@ const Pass = struct {
             return o.pre <= i.pre and i.post <= o.post;
         }
     };
+
+    /// Exact backward liveness of multi-assign locals at basic-block leaders
+    /// (including every merge head), computed once per unchanged-CFG phase in
+    /// `prescanProc`. Dead multi-assign locals cannot be read on any path from
+    /// a merge head, so pruning them at merge entry prevents O(loops^2) carry
+    /// of dead locals across sequential loops and branches.
+    const MergeLiveness = struct {
+        const BlockEdge = struct { from: u32, to: u32 };
+
+        local_bit: collections.DenseMap(LocalId, u32),
+        block_of: collections.DenseMap(CFStmtId, u32),
+        block_leaders: std.ArrayList(CFStmtId) = .empty,
+        word_count: usize = 0,
+        use_bits: std.ArrayList(u64) = .empty,
+        def_bits: std.ArrayList(u64) = .empty,
+        live_in: std.ArrayList(u64) = .empty,
+        pred_start: std.ArrayList(u32) = .empty,
+        preds: std.ArrayList(u32) = .empty,
+        worklist: std.ArrayList(u32) = .empty,
+        in_queue: std.ArrayList(bool) = .empty,
+        tmp_succs: std.ArrayList(CFStmtId) = .empty,
+        tmp_edges: std.ArrayList(BlockEdge) = .empty,
+
+        fn init(allocator: Allocator) MergeLiveness {
+            return .{
+                .local_bit = collections.DenseMap(LocalId, u32).init(allocator),
+                .block_of = collections.DenseMap(CFStmtId, u32).init(allocator),
+            };
+        }
+
+        fn clear(self: *MergeLiveness) void {
+            self.local_bit.clearRetainingCapacity();
+            self.block_of.clearRetainingCapacity();
+            self.block_leaders.clearRetainingCapacity();
+            self.word_count = 0;
+            self.use_bits.clearRetainingCapacity();
+            self.def_bits.clearRetainingCapacity();
+            self.live_in.clearRetainingCapacity();
+            self.pred_start.clearRetainingCapacity();
+            self.preds.clearRetainingCapacity();
+            self.worklist.clearRetainingCapacity();
+            self.in_queue.clearRetainingCapacity();
+            self.tmp_succs.clearRetainingCapacity();
+            self.tmp_edges.clearRetainingCapacity();
+        }
+
+        fn deinit(self: *MergeLiveness, allocator: Allocator) void {
+            self.local_bit.deinit();
+            self.block_of.deinit();
+            self.block_leaders.deinit(allocator);
+            self.use_bits.deinit(allocator);
+            self.def_bits.deinit(allocator);
+            self.live_in.deinit(allocator);
+            self.pred_start.deinit(allocator);
+            self.preds.deinit(allocator);
+            self.worklist.deinit(allocator);
+            self.in_queue.deinit(allocator);
+            self.tmp_succs.deinit(allocator);
+            self.tmp_edges.deinit(allocator);
+        }
+
+        fn getOrCreateBlock(self: *MergeLiveness, allocator: Allocator, stmt: CFStmtId) ResourceError!u32 {
+            const gop = try self.block_of.getOrPut(stmt);
+            if (!gop.found_existing) {
+                const id: u32 = @intCast(self.block_leaders.items.len);
+                gop.value_ptr.* = id;
+                try self.block_leaders.append(allocator, stmt);
+                try self.use_bits.appendNTimes(allocator, 0, self.word_count);
+                try self.def_bits.appendNTimes(allocator, 0, self.word_count);
+                try self.worklist.append(allocator, id);
+            }
+            return gop.value_ptr.*;
+        }
+    };
+
+    fn isLiveAtMerge(self: *const Pass, head: CFStmtId, local: LocalId) bool {
+        const ml = &self.merge_liveness;
+        if (ml.word_count == 0) return true;
+        const block_id = ml.block_of.get(head) orelse {
+            if (builtin.mode == .debug) {
+                invariant("merge liveness missing block for merge head {d}", .{@backingInt(head)});
+            }
+            return true;
+        };
+        const bit = ml.local_bit.get(local) orelse return true;
+        const word = ml.live_in.items[@as(usize, block_id) * ml.word_count + (bit >> 6)];
+        return (word & (@as(u64, 1) << @intCast(bit & 63))) != 0;
+    }
+
+    fn buildMergeLiveness(self: *Pass, body: CFStmtId) ResourceError!void {
+        const ml = &self.merge_liveness;
+        const gpa = self.allocator;
+        ml.clear();
+
+        var has_merge = self.body_joins.count() != 0;
+        if (!has_merge) {
+            var pred_it = self.pred_counts.iterator();
+            while (pred_it.next()) |kv| {
+                if (kv.value_ptr.* > 1) {
+                    has_merge = true;
+                    break;
+                }
+            }
+        }
+        if (!has_merge) return;
+
+        var bit_count: u32 = 0;
+        var assign_it = self.assign_counts.iterator();
+        while (assign_it.next()) |kv| {
+            if (kv.value_ptr.* > 1) {
+                try ml.local_bit.put(kv.key_ptr.*, bit_count);
+                bit_count += 1;
+            }
+        }
+        if (bit_count == 0) return;
+
+        ml.word_count = (bit_count + 63) / 64;
+        const wc = ml.word_count;
+
+        const ReadCtx = struct {
+            local_bit: *const collections.DenseMap(LocalId, u32),
+            use_slice: []u64,
+            def_slice: []const u64,
+
+            fn note(ctx: *@This(), local: LocalId) void {
+                const bit = ctx.local_bit.get(local) orelse return;
+                const w = bit >> 6;
+                const mask = @as(u64, 1) << @intCast(bit & 63);
+                if ((ctx.def_slice[w] & mask) == 0) ctx.use_slice[w] |= mask;
+            }
+        };
+        const SuccCtx = struct {
+            list: *std.ArrayList(CFStmtId),
+            allocator: Allocator,
+
+            fn visit(ctx: *@This(), stmt: CFStmtId) Allocator.Error!void {
+                try ctx.list.append(ctx.allocator, stmt);
+            }
+        };
+
+        _ = try ml.getOrCreateBlock(gpa, body);
+        while (ml.worklist.pop()) |block_id| {
+            var cur = ml.block_leaders.items[block_id];
+            const base = @as(usize, block_id) * wc;
+            const use_slice = ml.use_bits.items[base .. base + wc];
+            const def_slice = ml.def_bits.items[base .. base + wc];
+            var read_ctx = ReadCtx{
+                .local_bit = &ml.local_bit,
+                .use_slice = use_slice,
+                .def_slice = def_slice,
+            };
+
+            while (true) {
+                const stmt = self.store.getCFStmt(cur);
+                BodyClone.forEachStmtRead(self.store, stmt, &read_ctx, ReadCtx.note);
+                if (BodyClone.definedTarget(stmt)) |target| {
+                    if (ml.local_bit.get(target)) |bit| {
+                        def_slice[bit >> 6] |= @as(u64, 1) << @intCast(bit & 63);
+                    }
+                }
+                if (stmt == .jump) {
+                    if (self.join_stmts.get(stmt.jump.target)) |join_stmt| {
+                        const target_body = self.store.getCFStmtImmediate(join_stmt).join.body;
+                        const succ_id = try ml.getOrCreateBlock(gpa, target_body);
+                        try ml.tmp_edges.append(gpa, .{ .from = block_id, .to = succ_id });
+                    }
+                    break;
+                }
+                ml.tmp_succs.clearRetainingCapacity();
+                var succ_ctx = SuccCtx{ .list = &ml.tmp_succs, .allocator = gpa };
+                try BodyClone.forEachFlowSuccessor(self.store, stmt, &succ_ctx, SuccCtx.visit);
+                if (ml.tmp_succs.items.len == 0) break;
+                if (ml.tmp_succs.items.len == 1) {
+                    const next = ml.tmp_succs.items[0];
+                    if (next != body and
+                        self.predCount(next) <= 1 and
+                        !self.body_joins.contains(next) and
+                        !self.shared_join_bodies.contains(next) and
+                        !ml.block_of.contains(next))
+                    {
+                        cur = next;
+                        continue;
+                    }
+                    const succ_id = try ml.getOrCreateBlock(gpa, next);
+                    try ml.tmp_edges.append(gpa, .{ .from = block_id, .to = succ_id });
+                    break;
+                }
+                for (ml.tmp_succs.items) |next| {
+                    const succ_id = try ml.getOrCreateBlock(gpa, next);
+                    try ml.tmp_edges.append(gpa, .{ .from = block_id, .to = succ_id });
+                }
+                break;
+            }
+        }
+
+        const block_count = ml.block_leaders.items.len;
+        try ml.pred_start.resize(gpa, block_count + 1);
+        const pred_start = ml.pred_start.items;
+        @memset(pred_start, 0);
+        for (ml.tmp_edges.items) |edge| pred_start[edge.to + 1] += 1;
+        for (1..block_count + 1) |i| pred_start[i] += pred_start[i - 1];
+        try ml.preds.resize(gpa, ml.tmp_edges.items.len);
+        const preds = ml.preds.items;
+        for (ml.tmp_edges.items) |edge| {
+            preds[pred_start[edge.to]] = edge.from;
+            pred_start[edge.to] += 1;
+        }
+        var b: usize = block_count;
+        while (b > 0) : (b -= 1) pred_start[b] = pred_start[b - 1];
+        pred_start[0] = 0;
+
+        const total_words = block_count * wc;
+        try ml.live_in.resize(gpa, total_words);
+        @memcpy(ml.live_in.items, ml.use_bits.items);
+
+        try ml.in_queue.resize(gpa, block_count);
+        @memset(ml.in_queue.items, false);
+        ml.worklist.clearRetainingCapacity();
+
+        // Seed blocks whose `use` set is non-empty in reverse block order.
+        var seed: usize = block_count;
+        while (seed > 0) {
+            seed -= 1;
+            const slice = ml.live_in.items[seed * wc .. (seed + 1) * wc];
+            var nonzero = false;
+            for (slice) |w| {
+                if (w != 0) {
+                    nonzero = true;
+                    break;
+                }
+            }
+            if (nonzero) {
+                ml.in_queue.items[seed] = true;
+                try ml.worklist.append(gpa, @intCast(seed));
+            }
+        }
+
+        const live_in = ml.live_in.items;
+        const def_bits = ml.def_bits.items;
+        while (ml.worklist.pop()) |succ_id| {
+            ml.in_queue.items[succ_id] = false;
+            const s_base = @as(usize, succ_id) * wc;
+            const p_begin = pred_start[succ_id];
+            const p_end = pred_start[succ_id + 1];
+            for (preds[p_begin..p_end]) |pred_id| {
+                const p_base = @as(usize, pred_id) * wc;
+                var changed = false;
+                for (0..wc) |w| {
+                    const add = live_in[s_base + w] & ~def_bits[p_base + w];
+                    const old = live_in[p_base + w];
+                    const next_word = old | add;
+                    if (next_word != old) {
+                        live_in[p_base + w] = next_word;
+                        changed = true;
+                    }
+                }
+                if (changed and !ml.in_queue.items[pred_id]) {
+                    ml.in_queue.items[pred_id] = true;
+                    try ml.worklist.append(gpa, pred_id);
+                }
+            }
+        }
+
+        if (builtin.mode == .debug) {
+            const expected = try gpa.alloc(u64, total_words);
+            defer gpa.free(expected);
+            @memcpy(expected, ml.use_bits.items);
+            for (ml.tmp_edges.items) |edge| {
+                const p_base = @as(usize, edge.from) * wc;
+                const s_base = @as(usize, edge.to) * wc;
+                for (0..wc) |w| {
+                    expected[p_base + w] |= live_in[s_base + w] & ~def_bits[p_base + w];
+                }
+            }
+            for (0..total_words) |i| {
+                if (expected[i] != live_in[i]) {
+                    invariant("merge liveness fixpoint violated at word {d}", .{i});
+                }
+            }
+            var bj_it = self.body_joins.iterator();
+            while (bj_it.next()) |kv| {
+                if (!ml.block_of.contains(kv.key_ptr.*)) {
+                    invariant("merge liveness missing join body {d}", .{@backingInt(kv.key_ptr.*)});
+                }
+            }
+            var pc_it = self.pred_counts.iterator();
+            while (pc_it.next()) |kv| {
+                if (kv.value_ptr.* > 1 and !ml.block_of.contains(kv.key_ptr.*)) {
+                    invariant("merge liveness missing merge head {d}", .{@backingInt(kv.key_ptr.*)});
+                }
+            }
+        }
+    }
 
     /// Build `loop_scan` for a procedure whose join nesting is recorded.
     fn buildLoopScan(self: *Pass, body: CFStmtId) ResourceError!void {
@@ -5095,6 +5405,7 @@ const Pass = struct {
             while (it.next()) |kv| {
                 if (state.env.items.len >= merge_env_cap) break;
                 const local = kv.key_ptr.*;
+                if (!self.isLiveAtMerge(head, local)) continue;
                 if (!self.captureWorthy(local, kv.value_ptr.node)) continue;
                 const track_any = if (loop_join) |jid| self.isLoopParam(jid, local) else false;
                 const node = self.nodes.items[kv.value_ptr.node];
@@ -5911,6 +6222,7 @@ const Pass = struct {
         for (state.env.items) |*meet| {
             if (meet.field != null) continue;
             if (stored.len == merge_env_persist_cap) break;
+            if (!self.isLiveAtMerge(head, meet.local)) continue;
             if (self.persist_env_index.contains(meet.local)) continue;
             const this_round = self.derivedBounds(meet);
             var admitted = StoredEnvBound{ .local = meet.local, .bounds = undefined, .len = 0, .lower = undefined, .lower_len = 0 };
@@ -6200,6 +6512,12 @@ const Pass = struct {
         return false;
     }
 
+    const InvariantResolution = struct {
+        revived: bool = false,
+        verified: u32 = 0,
+        still_pending: u32 = 0,
+    };
+
     /// Resolution of the assumed invariants at round end. In an assumption
     /// round, the assumptions re-derived on every edge stand together
     /// (simultaneous induction): failures die, one resting on a fallen
@@ -6207,18 +6525,19 @@ const Pass = struct {
     /// the rounds after a round that made progress reach their fixpoint,
     /// assumptions that died under an earlier epoch's facts are seeded
     /// again, since a failure only means unprovable under those facts.
-    fn resolvePendingInvariants(self: *Pass) void {
+    fn resolvePendingInvariants(self: *Pass) InvariantResolution {
         if (!self.live_pending) {
             // A round that rewrote statements or seeds_grew the persisted
             // state opens a new epoch; the rounds after it run to their
             // fixpoint first.
             if (self.rewrites > 0 or self.seeds_grew) {
                 self.progress_epoch += 1;
-                return;
+                return .{};
             }
             // At the fixpoint, an assumption that failed under an earlier
             // epoch's facts is worth one more try against the stronger ones;
             // one that failed under these very facts is not.
+            var revived = false;
             var revive_it = self.loop_bounds.values();
             while (revive_it.next()) |stored| {
                 for (stored.len_items[0..stored.len_count]) |*item| {
@@ -6226,9 +6545,10 @@ const Pass = struct {
                     item.status = .pending;
                     self.invariant_moves += 1;
                     self.seeds_grew = true;
+                    revived = true;
                 }
             }
-            return;
+            return .{ .revived = revived };
         }
         var any_pending = false;
         var it = self.loop_bounds.values();
@@ -6244,7 +6564,7 @@ const Pass = struct {
                 }
             }
         }
-        if (!any_pending) return;
+        if (!any_pending) return .{};
 
         // An assumption verifies when every assumption its re-derivations
         // rested on is verified or is itself verifying now: the standing set
@@ -6284,13 +6604,19 @@ const Pass = struct {
                 }
             }
         }
+        var verified: u32 = 0;
+        var still_pending: u32 = 0;
         it = self.loop_bounds.values();
         while (it.next()) |stored| {
             for (stored.len_items[0..stored.len_count]) |*item| {
-                if (item.status == .pending and item.hit) {
+                if (item.status != .pending) continue;
+                if (item.hit) {
                     item.status = .verified;
                     self.invariant_moves += 1;
                     self.work.invariants_verified += 1;
+                    verified += 1;
+                } else {
+                    still_pending += 1;
                 }
             }
         }
@@ -6300,6 +6626,7 @@ const Pass = struct {
         // dead one waits for a round that makes progress before it is
         // seeded again.
         self.seeds_grew = true;
+        return .{ .verified = verified, .still_pending = still_pending };
     }
 
     /// Seed a loop parameter from bounds persisted by an earlier round,
@@ -7179,6 +7506,20 @@ const Pass = struct {
                 if (cached.get(kv.key_ptr.*) != kv.value_ptr.*) invariant("prescan reuse: read_counts mismatch", .{});
             }
         }
+        if (self.merge_liveness.word_count != fresh.merge_liveness.word_count) {
+            invariant("prescan reuse: merge_liveness word_count mismatch", .{});
+        }
+        if (fresh.merge_liveness.word_count != 0) {
+            for (fresh.merge_liveness.block_leaders.items) |leader| {
+                var loc_it = fresh.merge_liveness.local_bit.iterator();
+                while (loc_it.next()) |kv| {
+                    const local = kv.key_ptr.*;
+                    if (self.isLiveAtMerge(leader, local) != fresh.isLiveAtMerge(leader, local)) {
+                        invariant("prescan reuse: merge_liveness mismatch at stmt {d} local {d}", .{ @backingInt(leader), @backingInt(local) });
+                    }
+                }
+            }
+        }
     }
 
     // Proc driver
@@ -7209,11 +7550,17 @@ const Pass = struct {
         // is revived once per epoch, which only those steps open.
         var persisted_size: usize = 0;
         var first = true;
+        var prev_revive_only = false;
+        self.testing_revived_invariants = false;
         self.invalidatePrescan();
         while (true) {
             self.work.rounds += 1;
             const need_prescan = self.prescan_dirty;
-            self.resetRoundState(!need_prescan);
+            if (builtin.mode == .debug and need_prescan and prev_revive_only) {
+                invariant("revive-only test round unexpectedly dirtied prescan", .{});
+            }
+            self.resetRoundState(!need_prescan, prev_revive_only);
+            self.testing_revived_invariants = prev_revive_only;
             var threaded: u32 = 0;
             if (need_prescan) {
                 try self.prescanProc(proc);
@@ -7234,8 +7581,23 @@ const Pass = struct {
                 try self.walkRegions(body);
                 try self.certifyRound(body);
                 try self.persistLoopBounds();
-                self.resolvePendingInvariants();
+                const persist_grew = self.seeds_grew;
+                const resolution = self.resolvePendingInvariants();
+                if (prev_revive_only) {
+                    prev_revive_only = false;
+                    if (self.live_pending and self.rewrites == 0 and !persist_grew and resolution.verified == 0 and resolution.still_pending == 0) {
+                        // Every revived invariant died under this unchanged
+                        // fixpoint state, so the next clean round would repeat
+                        // the preceding fixpoint round identically. Reuse its
+                        // preserved hoist demands and settle/hoist immediately.
+                        self.seeds_grew = false;
+                        self.deferred_rewrites = false;
+                    }
+                } else if (!self.live_pending and self.rewrites == 0 and !persist_grew and !self.deferred_rewrites and resolution.revived) {
+                    prev_revive_only = true;
+                }
             }
+            self.testing_revived_invariants = false;
             if (self.rewrites == 0 and !self.seeds_grew and !self.deferred_rewrites) {
                 // The fixpoint's undecided comparisons are the ones no fact
                 // in the procedure decides; guarding a loop adds a fact, so
@@ -7414,6 +7776,7 @@ const Pass = struct {
     /// parameter it passes a list not proved at least as long as the one
     /// this pass through the body began with.
     fn noteCarriedLengths(self: *Pass, join_id: JoinPointId) ResourceError!void {
+        if (self.testing_revived_invariants) return;
         if (self.hoisted_joins.contains(join_id) or self.enclosing_loops.contains(join_id)) return;
         const join_stmt = self.join_stmts.get(join_id) orelse return;
         const params = self.store.getLocalSpan(self.store.getCFStmtImmediate(join_stmt).join.params);
@@ -7574,7 +7937,7 @@ const Pass = struct {
     /// rewrites nothing, defers nothing and seeds no assumption, so a round
     /// that has already done one of those need not look for tests.
     fn roundMayBeFixpoint(self: *const Pass) bool {
-        return self.rewrites == 0 and !self.deferred_rewrites and !self.live_pending;
+        return self.rewrites == 0 and !self.deferred_rewrites and !self.live_pending and !self.testing_revived_invariants;
     }
 
     /// Checked arithmetic no fact proves exact: ask for the test that
