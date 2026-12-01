@@ -19553,12 +19553,21 @@ is filed per strategy only because of its stored images, Stored Images).
   its one instantiation, so `_made = make("good")` with `make : Str ->
   Sql(a)` and nothing else fixing `a` has a root at `Sql([])`. An
   instantiation at an open type, one naming a variable that a scheme around
-  the edge quantifies and otherwise only decided variables, is forwarded:
-  the value is one of the enclosing scheme's own literal arguments
-  (`.forwarded`). An instantiation at a type naming a variable that no scheme
-  around the edge quantifies and that is not decided (a use's constrained or
-  numeric-default copy that nothing relates to the program) is fixed by no
-  use. When the literal's own type is that copy, as in `_ = local` for a
+  the edge quantifies, is forwarded: the value is one of the enclosing
+  scheme's own literal arguments (`.forwarded`), because each instantiation
+  of that scheme fixes the variable. This holds whatever else the type
+  names. A variable beside it that is not decided stays in the forwarded
+  type, and the edge where every quantified variable is fixed seals it as
+  below; sealing it at the inner edge would give every instantiation of the
+  enclosing scheme one root at a type still naming that scheme's variable,
+  which no evaluation can close (`items = match tagged(node) { Branch(_,
+  x) => [x], _ => [] }`, where a where clause of `tagged` constrains
+  `Branch`'s first payload, reads `node` at `[Branch(p, x), ..]`:
+  `items` quantifies `x`, and nothing quantifies or decides `p`). An
+  instantiation at a type naming no variable a scheme
+  around the edge quantifies but one that is not decided (a use's
+  constrained or numeric-default copy that nothing relates to the program)
+  is fixed by no use. When the literal's own type is that copy, as in `_ = local` for a
   generalized local function nothing calls, the copy is the conversion's
   dispatcher, which checking left undefaulted, so no value reaches the
   conversion (the unpinned-dispatch rule, `unpinnedDispatchResolution`)

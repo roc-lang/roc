@@ -22603,11 +22603,12 @@ const LiteralRequirementInstance = enum {
     /// Every variable is decided at the edge (design.md "Decided
     /// Variables"): the type is closed.
     decided,
-    /// A scheme around the edge quantifies a variable, and every other
-    /// variable is decided: the enclosing scheme's instantiation fixes it.
+    /// A scheme around the edge quantifies a variable: the enclosing
+    /// scheme's instantiation fixes it. Any other variable is decided, or
+    /// unbound and sealed by the edge that fixes every quantified one.
     open,
-    /// A variable is neither quantified around the edge nor decided: no use
-    /// fixes it.
+    /// No scheme around the edge quantifies a variable, and a variable is
+    /// not decided: no use fixes it.
     unbound,
 };
 
@@ -22622,6 +22623,7 @@ fn literalRequirementInstance(
     ty: CheckedTypeId,
 ) Allocator.Error!LiteralRequirementInstance {
     var any_quantified = false;
+    var any_unbound = false;
     for (try orderer.identityRoots(ty)) |variable| {
         if (key) |scheme| {
             if (literalRequirementVariableIsBound(store, templates, scheme, store.identityOrigin(variable))) {
@@ -22629,9 +22631,14 @@ fn literalRequirementInstance(
                 continue;
             }
         }
-        if (!store.payload(variable).variableSealsWithoutSpecialization()) return .unbound;
+        if (!store.payload(variable).variableSealsWithoutSpecialization()) any_unbound = true;
     }
-    return if (any_quantified) .open else .decided;
+    // A quantified variable makes the instance the enclosing scheme's: each
+    // instantiation of that scheme fixes it, and an unbound variable beside
+    // it stays in the forwarded type until an edge that fixes every
+    // quantified one seals it.
+    if (any_quantified) return .open;
+    return if (any_unbound) .unbound else .decided;
 }
 
 /// Visit the types `ty` reaches through its structure, each once: the walk
@@ -22773,7 +22780,7 @@ fn sealDecidedVariables(
 /// the callee's literal requirements at the edge's substitution: a closed type
 /// (one naming no variable, or only variables decided at the edge, which seal)
 /// gets a root of this module converting the literal at that type, a type
-/// naming a variable that no scheme around the edge quantifies and that is not
+/// naming no variable a scheme around the edge quantifies but one that is not
 /// decided gets a sealed root, and any other open one becomes an literal
 /// requirement of the scope the edge is in, forwarded in turn.
 /// Literal requirements are computed to a fixpoint over this module's schemes;
@@ -41936,13 +41943,18 @@ test "a literal requirement's instantiation is closed exactly when every variabl
     const over_decided = try store.appendSyntheticFunctionRoot(allocator, .pure, &.{unit}, decided);
     const over_quantified = try store.appendSyntheticFunctionRoot(allocator, .pure, &.{unit}, quantified);
     const over_both = try store.appendSyntheticFunctionRoot(allocator, .pure, &.{quantified}, decided);
-    const over_rigid = try store.appendSyntheticFunctionRoot(allocator, .pure, &.{quantified}, rigid);
+    const over_rigid = try store.appendSyntheticFunctionRoot(allocator, .pure, &.{unit}, rigid);
+    const over_quantified_and_rigid = try store.appendSyntheticFunctionRoot(allocator, .pure, &.{quantified}, rigid);
     const over_numeric = try store.appendSyntheticFunctionRoot(allocator, .pure, &.{unit}, numeric);
 
     try std.testing.expectEqual(LiteralRequirementInstance.decided, try literalRequirementInstance(&store, &orderer, &templates, in_scope, over_decided));
     try std.testing.expectEqual(LiteralRequirementInstance.open, try literalRequirementInstance(&store, &orderer, &templates, in_scope, over_quantified));
     try std.testing.expectEqual(LiteralRequirementInstance.open, try literalRequirementInstance(&store, &orderer, &templates, in_scope, over_both));
     try std.testing.expectEqual(LiteralRequirementInstance.unbound, try literalRequirementInstance(&store, &orderer, &templates, in_scope, over_rigid));
+    // A quantified variable makes the instance the enclosing scheme's, with
+    // the unbound variable beside it left for the edge that fixes the
+    // quantified one to seal.
+    try std.testing.expectEqual(LiteralRequirementInstance.open, try literalRequirementInstance(&store, &orderer, &templates, in_scope, over_quantified_and_rigid));
     try std.testing.expectEqual(LiteralRequirementInstance.unbound, try literalRequirementInstance(&store, &orderer, &templates, in_scope, over_numeric));
     // Where no scheme encloses the edge, the scope's variable is one
     // nothing quantifies.
