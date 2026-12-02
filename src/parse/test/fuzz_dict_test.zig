@@ -42,9 +42,11 @@ const punctuation_tags = [_]Token.Tag{
     .DotStar,
 };
 
+const DecodeError = std.mem.Allocator.Error || std.fmt.ParseIntError || error{ DanglingEscape, ShortHexEscape, UnknownEscape };
+
 /// Decodes one AFL++ dictionary value (the text between the quotes), which
 /// may escape `\\`, `\"` and `\xNN`.
-fn decodeValue(gpa: std.mem.Allocator, quoted: []const u8) ![]u8 {
+fn decodeValue(gpa: std.mem.Allocator, quoted: []const u8) DecodeError![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     var i: usize = 0;
@@ -69,7 +71,7 @@ fn decodeValue(gpa: std.mem.Allocator, quoted: []const u8) ![]u8 {
 }
 
 /// The decoded values of every entry, in file order.
-fn readEntries(gpa: std.mem.Allocator) !std.ArrayList([]u8) {
+fn readEntries(gpa: std.mem.Allocator) (DecodeError || error{ MissingEquals, BadEntryName, UnquotedValue })!std.ArrayList([]u8) {
     var entries: std.ArrayList([]u8) = .empty;
     errdefer {
         for (entries.items) |entry| gpa.free(entry);
@@ -78,7 +80,7 @@ fn readEntries(gpa: std.mem.Allocator) !std.ArrayList([]u8) {
     var lines = std.mem.splitScalar(u8, dict_source, '\n');
     while (lines.next()) |line| {
         if (line.len == 0 or line[0] == '#') continue;
-        const eq = std.mem.indexOfScalar(u8, line, '=') orelse return error.MissingEquals;
+        const eq = std.mem.findScalar(u8, line, '=') orelse return error.MissingEquals;
         const name = line[0..eq];
         for (name) |c| {
             if (!(std.ascii.isAlphanumeric(c) or c == '_')) return error.BadEntryName;
@@ -97,7 +99,7 @@ fn freeEntries(gpa: std.mem.Allocator, entries: *std.ArrayList([]u8)) void {
 
 /// The tag of the single token `text` tokenizes to, or null when it tokenizes
 /// to zero or several tokens.
-fn singleTokenTag(gpa: std.mem.Allocator, text: []const u8) !?Token.Tag {
+fn singleTokenTag(gpa: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error!?Token.Tag {
     var messages: [8]Diagnostic = undefined;
     var env = try CommonEnv.init(gpa, try gpa.dupe(u8, ""));
     defer env.deinit(gpa);

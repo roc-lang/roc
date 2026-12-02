@@ -10882,7 +10882,7 @@ test "block then branch after a comment-broken condition indents under the condi
 
 /// Format `input` with `options` through `moduleFmtsStablePreservingAstWithOptions`
 /// and expect `expected`.
-fn expectFormatsPreservingAst(input: []const u8, expected: []const u8, options: Options) !void {
+fn expectFormatsPreservingAst(input: []const u8, expected: []const u8, options: Options) (FormatPreservingAstError || error{TestExpectedEqual})!void {
     const result = try moduleFmtsStablePreservingAstWithOptions(std.testing.allocator, input, false, options);
     defer std.testing.allocator.free(result);
     try std.testing.expectEqualStrings(expected, result);
@@ -10960,7 +10960,7 @@ test "meaning oracle accepts an upgraded roc version pin" {
 
 /// Expect `formattingPreservesMeaning` to reject `formatted` as the output of
 /// formatting `input` with `options`.
-fn expectMeaningChanged(expected: FormatPreservingAstError, input: []const u8, formatted: []const u8, options: Options) !void {
+fn expectMeaningChanged(expected: FormatPreservingAstError, input: []const u8, formatted: []const u8, options: Options) error{ TestExpectedError, TestUnexpectedError }!void {
     try std.testing.expectError(expected, formattingPreservesMeaning(std.testing.allocator, input, formatted, options, false));
 }
 
