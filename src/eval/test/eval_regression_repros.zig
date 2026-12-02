@@ -1855,4 +1855,23 @@ pub const tests = [_]TestCase{
         ,
         .expected = .{ .inspect_str = "0" },
     },
+    .{
+        // `x` reads `f` without calling it and `f` reads `x`, so they are
+        // one binding group. `x` is a value, so it stays weak in the group's
+        // shared generalization: one number type, defaulted to `Dec`, and no
+        // polymorphic constant whose instance root seals that type to `[]`.
+        .name = "a value in a recursive group with a function is weak",
+        .source_kind = .module,
+        .source =
+        \\f = |_| x
+        \\
+        \\x = {
+        \\    _y = f
+        \\    3
+        \\}
+        \\
+        \\main = f({}) + x
+        ,
+        .expected = .{ .inspect_str = "6.0" },
+    },
 };

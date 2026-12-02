@@ -24756,6 +24756,9 @@ fn stepGroup(self: *Self, state: *GroupActivity, env: *Env) std.mem.Allocator.Er
             // (see `judgeRecordDestructBinds`).
             try self.judgeRecordDestructBinds(env);
             try self.dischargeDeferredResultRelations(env);
+            // A weak member's classes leave the boundary before its literal
+            // defaulting, so the boundary decides none of them.
+            try self.keepWeakGroupMembersWeak(scc.defs, env);
             state.stage = .boundary;
             return .{ .push = .{ .boundary = .{ .roots = state.member_roots.items } } };
         },
@@ -24887,6 +24890,7 @@ fn finishRecursiveGroupBoundary(self: *Self, defs: []const CIR.Def.Idx, member_r
     try self.judgePendingAccessesAtBoundary(env);
     self.unify_scratch.clearPersistentOpenings();
     try self.linkDeferredUsesFrom(env.rank());
+    try self.keepWeakGroupMembersWeak(defs, env);
     {
         var interfaces: std.ArrayListUnmanaged(Var) = .empty;
         defer interfaces.deinit(self.gpa);
@@ -40014,6 +40018,36 @@ fn keepRequirementVarsWeak(self: *Self, env: *Env, instantiation_dispatchers_sta
         try pending.append(self.gpa, parked.dispatcher_var);
         try pending.append(self.gpa, parked.constraint.fn_var);
     }
+    try self.pinWeakClasses(&pending, outer_rank, env);
+}
+
+/// Keep every class a recursive group's weak value member reaches out of the
+/// group's shared generalization (design.md "Value Bindings Generalize By
+/// Expression"). Only a member whose right-hand side generalizes on its own
+/// (`bindingRhsGeneralizes`) may quantify. A value member, such as a block
+/// that reads a member function `f = |_| x` without calling it and ends in a
+/// number literal, is weak exactly as it would be alone, and it is no
+/// polymorphic constant, which needs a group of its own
+/// (`topLevelConstantGeneralizes`): every member whose type shares one of its
+/// classes, and every use, shares that class.
+fn keepWeakGroupMembersWeak(self: *Self, defs: []const CIR.Def.Idx, env: *Env) std.mem.Allocator.Error!void {
+    var pending: std.ArrayListUnmanaged(Var) = .empty;
+    defer pending.deinit(self.gpa);
+    for (defs) |def_idx| {
+        const def = self.cir.store.getDef(def_idx);
+        if (bindingRhsGeneralizes(&self.cir.store, def.expr)) continue;
+        try pending.append(self.gpa, ModuleEnv.varFrom(def.pattern));
+        try pending.append(self.gpa, ModuleEnv.varFrom(def.expr));
+    }
+    if (pending.items.len == 0) return;
+    try self.pinWeakClasses(&pending, env.rank().prev(), env);
+}
+
+/// Pin at `outer_rank` every class in `pending` and every class each one
+/// reaches, its static-dispatch requirements' callables among them, so none of
+/// them generalizes at the boundary being judged: each stays one weak variable
+/// shared by every use. Consumes `pending`.
+fn pinWeakClasses(self: *Self, pending: *std.ArrayListUnmanaged(Var), outer_rank: Rank, env: *Env) std.mem.Allocator.Error!void {
     var seen: collections.DenseMapUnmanaged(Var, void) = .empty;
     defer seen.deinit(self.gpa);
     while (pending.pop()) |var_| {

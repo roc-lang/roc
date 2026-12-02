@@ -6345,7 +6345,14 @@ shared rank frame: members' patterns are ranked in it first, an in-group
 reference to an unannotated member unifies monomorphically with the member's
 in-flight type (call-site constraints flow into the inferred scheme), unannotated
 members' top-level lambdas stay in the frame instead of generalizing on their
-own, and the whole group generalizes at the frame's boundary. References to
+own, and the whole group generalizes at the frame's boundary. A member that
+is a value (its right-hand side is no function definition or value alias,
+Value Bindings Generalize By Expression) is weak in the group exactly as it
+would be alone: before the boundary's literal defaulting and again before it
+generalizes, every class the member's type reaches is pinned at the enclosing
+rank (`Check.keepWeakGroupMembersWeak`), so a member function sharing one of
+those classes shares it monomorphically, and the value is no polymorphic
+constant, which needs a group of its own. References to
 annotated members instantiate the pre-declared scheme, so a recursive use is
 typed like any other use; which instantiations a recursion may make is decided
 once the module's types are settled (Polymorphic Recursion). The same rule
@@ -7112,7 +7119,10 @@ types, a lambda stub, the issue 12016 program, and every polymorphic constant
 form (an annotated or unannotated empty list, an eta-reduced call result, a
 tuple and a record holding a type variable, a tag row read at two unions, a
 placeholder constant, and a constant mixing an unconstrained and a
-constrained variable). Rejected: each local annotation listed above, a
+constrained variable). A top-level value in a recursive group with a
+function it reads without calling stays weak: used at two number types it
+is a mismatch, and otherwise its number defaults to `Dec`. Rejected: each
+local annotation listed above, a
 top-level annotation with a where clause, `...` and `crash` stubs in a local
 binding (with their dedicated hint), and a rejected binding used at two types
 (a list, a function value called at two types, a local, and a top-level
