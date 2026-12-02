@@ -10941,6 +10941,13 @@ test "meaning oracle accepts added and removed groupings" {
     try expectFormatsPreservingAst("m : ((S)) -> r\n", "m : ((S)) -> r\n", .{});
 }
 
+test "meaning oracle accepts comments inside an import target" {
+    // The formatter reindents a target's continuation lines and normalizes
+    // its comments; the target names the same module.
+    const result = try moduleFmtsStablePreservingAst(std.testing.allocator, "import p1 #c\n.T2.T3 as T4\n", false);
+    std.testing.allocator.free(result);
+}
+
 test "meaning oracle accepts an upgraded roc version pin" {
     try expectFormatsPreservingAst(
         "app [main!] { pf: platform \"p.roc\", roc: \"nightly-2026-July-30-aaaaaaa\" }\n",
