@@ -1489,13 +1489,13 @@ const ModuleViewData = struct {
     /// Direct-indexed lookup tables for `resolved_refs` (expression -> ref id
     /// and call expression -> direct target index), built once per module in
     /// `seedProgramModuleTables` and shared read-only across workers.
-    resolved_ref_index: ResolvedRefExprIndex = .empty,
+    resolved_ref_index: ModuleExprTable = .empty,
 };
 
 /// O(1) per-module direct-indexed lookup tables over `ResolvedValueTable`,
 /// `StaticDispatchPlanTable`, and `row_coerced_results`, replacing repeated
 /// binary searches on every expression, lookup, call, and dispatch site.
-const ResolvedRefExprIndex = struct {
+const ModuleExprTable = struct {
     const none_sentinel: u32 = std.math.maxInt(u32);
 
     ref_by_expr: []const u32 = &.{},
@@ -1504,7 +1504,7 @@ const ResolvedRefExprIndex = struct {
     dispatch_plan_by_node: []const u32 = &.{},
     row_coercion_by_expr: []const u32 = &.{},
 
-    const empty: ResolvedRefExprIndex = .{};
+    const empty: ModuleExprTable = .{};
 
     fn build(
         allocator: Allocator,
@@ -1512,7 +1512,7 @@ const ResolvedRefExprIndex = struct {
         static_dispatch_plans: *const static_dispatch.StaticDispatchPlanTable,
         module_env: *const can.ModuleEnv,
         bodies: checked.CheckedBodies,
-    ) Allocator.Error!ResolvedRefExprIndex {
+    ) Allocator.Error!ModuleExprTable {
         const records = resolved_refs.records.items();
         const ref_buf: []u32 = if (records.len != 0) blk: {
             const max_expr = @backingInt(records[records.len - 1].expr);
@@ -1593,7 +1593,7 @@ const ResolvedRefExprIndex = struct {
         };
     }
 
-    fn deinit(self: *ResolvedRefExprIndex, allocator: Allocator) void {
+    fn deinit(self: *ModuleExprTable, allocator: Allocator) void {
         if (self.ref_by_expr.len != 0) allocator.free(self.ref_by_expr);
         if (self.call_target_by_expr.len != 0) allocator.free(self.call_target_by_expr);
         if (self.site_evidence_by_expr.len != 0) allocator.free(self.site_evidence_by_expr);
@@ -1602,7 +1602,7 @@ const ResolvedRefExprIndex = struct {
         self.* = .empty;
     }
 
-    inline fn resolvedRef(self: ResolvedRefExprIndex, expr: CIR.Expr.Idx) ?checked.ResolvedValueRefId {
+    inline fn resolvedRef(self: ModuleExprTable, expr: CIR.Expr.Idx) ?checked.ResolvedValueRefId {
         const raw = @backingInt(expr);
         if (raw >= self.ref_by_expr.len) return null;
         const idx = self.ref_by_expr[raw];
@@ -1611,7 +1611,7 @@ const ResolvedRefExprIndex = struct {
     }
 
     inline fn callDirectTarget(
-        self: ResolvedRefExprIndex,
+        self: ModuleExprTable,
         table: *const checked.ResolvedValueTable,
         call: CIR.Expr.Idx,
     ) ?checked.ResolvedValueId {
@@ -1623,7 +1623,7 @@ const ResolvedRefExprIndex = struct {
     }
 
     inline fn siteEvidenceEntry(
-        self: ResolvedRefExprIndex,
+        self: ModuleExprTable,
         table: *const static_dispatch.StaticDispatchPlanTable,
         expr: CIR.Expr.Idx,
     ) ?static_dispatch.SiteEvidenceEntry {
@@ -1635,7 +1635,7 @@ const ResolvedRefExprIndex = struct {
     }
 
     inline fn siteSubstitution(
-        self: ResolvedRefExprIndex,
+        self: ModuleExprTable,
         table: *const static_dispatch.StaticDispatchPlanTable,
         expr: CIR.Expr.Idx,
     ) ?[]const checked.CheckedTypeId {
@@ -1643,14 +1643,14 @@ const ResolvedRefExprIndex = struct {
         return table.site_substitutions.items()[found.subst_start .. found.subst_start + found.subst_len];
     }
 
-    inline fn dispatchPlan(self: ResolvedRefExprIndex, raw_node: u32) ?static_dispatch.StaticDispatchPlanId {
+    inline fn dispatchPlan(self: ModuleExprTable, raw_node: u32) ?static_dispatch.StaticDispatchPlanId {
         if (raw_node >= self.dispatch_plan_by_node.len) return null;
         const val = self.dispatch_plan_by_node[raw_node];
         if (val == none_sentinel) return null;
         return @fromBackingInt(@intCast(val));
     }
 
-    inline fn rowCoercion(self: ResolvedRefExprIndex, expr: CIR.Expr.Idx) ?checked.CheckedTypeId {
+    inline fn rowCoercion(self: ModuleExprTable, expr: CIR.Expr.Idx) ?checked.CheckedTypeId {
         const raw = @backingInt(expr);
         if (raw >= self.row_coercion_by_expr.len) return null;
         const val = self.row_coercion_by_expr[raw];
@@ -7066,7 +7066,7 @@ const Builder = struct {
         for (self.module_views) |*view| {
             view.lowering_module = self.loweringModuleId(view.key);
             view.local_proc_methods = try LocalProcMethodIndex.build(self.allocator, view.method_registry, view.module_identity.module_idx);
-            view.resolved_ref_index = try ResolvedRefExprIndex.build(self.allocator, view.resolved_refs, view.static_dispatch_plans, view.module_env, view.bodies);
+            view.resolved_ref_index = try ModuleExprTable.build(self.allocator, view.resolved_refs, view.static_dispatch_plans, view.module_env, view.bodies);
         }
     }
 
