@@ -1,35 +1,49 @@
 //! Lambda solving over lifted Monotype IR.
 //!
-//! Solving is monomorphic: every lifted function's type is registered once,
-//! before any body is solved, and all of that function's call sites unify
-//! with the same type nodes. There is no generalization, per-use
-//! instantiation, or recursive-group ordering. The stage is sound because of
-//! these properties, each checked where it is consumed:
+//! Every lifted function's type is registered once, before any body is
+//! solved. Bodies are solved one binding group at a time, callee groups
+//! first (`Lifted.BindingGroups`, stored on the output program). A finished
+//! group is generalized over the callable slots its function types own
+//! (design.md "Lambda Set Generalization"), and every reference to it from a
+//! later group instantiates that scheme (`instantiate`); its last step
+//! records which instantiations are one instance (`instances.zig`), and LIR
+//! lowering lowers each function once per instance. The stage is sound because
+//! of these properties, each checked where it is consumed:
 //!
-//! - Monotype specialization shares one `FnId` among every call site that
-//!   reaches a callable at the same closed type, so those sites' lambda sets
-//!   become their union. A union is a sound over-approximation: a finite
-//!   callable value carries the tag of the member it was built from, and a
-//!   call dispatches on that tag, never on which call site the value reached.
-//!   Lambda sets key members by lambda symbol, so the stage requires every
-//!   lifted function to have its own symbol (`verifyDistinctFnSymbols`).
-//! - `functionType` is the only producer of lambda-set members, and it gives
-//!   each function one capture span. Every member naming a lambda therefore
-//!   carries that lambda's one span, and a merge never relates two capture
-//!   lists (`mergeLambdaSets`).
+//! - References to a monomorphic group, and references inside the group
+//!   being solved, unify with the one registered type, so those sites'
+//!   lambda sets become their union. A union is a sound over-approximation:
+//!   a finite callable value carries the tag of the member it was built
+//!   from, and a call dispatches on that tag, never on which call site the
+//!   value reached. Lambda sets key members by lambda and instantiation, so
+//!   the stage requires every lifted function to have its own symbol
+//!   (`verifyDistinctFnSymbols`).
+//! - `functionType` is the only producer of new lambda-set members, and it
+//!   gives each function one capture span; an instantiation copies each
+//!   span once. Every member naming a lambda at one instantiation therefore
+//!   carries one span, and a merge never relates two capture lists
+//!   (`mergeLambdaSets`).
 //! - Merges append members in encounter order so a growing set extends in
 //!   place, and `canonicalizeCallableMemberOrder` then sorts every output
-//!   set by lambda symbol. Consumers that number variants by position read one
-//!   order for a given member set, whatever order unification met it in.
+//!   set by lambda and instantiation.
 //! - Erasure comes from explicit boundaries: hosted and platform function
 //!   signatures, layout and runtime-schema requests (including constants the
-//!   const store materializes), and forced-dynamic iterators. A `Box` is a
+//!   const store materializes). A `Box` is a
 //!   boundary by its type alone: every function a box holds is erased
 //!   (`eraseCallablesHeldByBoxes`), whether or not the program boxes a value
 //!   of that type, so a closed specialization key determines the solved types
-//!   of its procedure in every program. Debug builds re-walk every boundary
-//!   after solving (`verifyErasedBoundaries`) and require each callable it
-//!   reaches to be erased.
+//!   of its procedure in every program. A binding group's hosted signatures
+//!   and boxes are erased when the group finishes
+//!   (`finishBindingGroup`), and every boundary is walked again once all
+//!   groups are solved. Debug builds re-walk every boundary after solving
+//!   (`verifyErasedBoundaries`) and require each callable it reaches to be
+//!   erased.
+//!
+//! The solved classes do not depend on the order a group's bodies are
+//! visited in (`BodyOrder`). Unification is order-independent, so every shortcut that
+//! relates types without unifying their structure must be exact: linking two
+//! unexpanded leaves (`leavesExpandAlike`) or a leaf and an instance
+//! (`canLinkUntouchedLeafToInstance`) stands for unifying their expansions.
 //!
 //! Definitions are output in `FnId` order. No consumer reads them in
 //! dependency order: Lambda Mono and LIR lowering reach functions only through
@@ -44,10 +58,13 @@ const check = @import("check");
 
 const Common = @import("../common.zig");
 const AnyAll = collections.AnyAll;
+const WriteFirstSlice = collections.WriteFirstSlice;
 const MonoType = @import("../monotype/type.zig");
 const Lifted = @import("../monotype_lifted/ast.zig");
+const OwnCaptures = @import("../monotype_lifted/own_captures.zig");
 const Ast = @import("ast.zig");
 const Type = @import("type.zig");
+const Instances = @import("instances.zig");
 
 const Allocator = std.mem.Allocator;
 const static_dispatch = check.StaticDispatchRegistry;
@@ -122,8 +139,8 @@ const UnifyPairSet = std.HashMap(UnifyPair, void, UnifyPairContext, std.hash_map
 /// first var heads a chain of the active pairs it begins; retiring pops the
 /// stack and restores that head, so no retired pair leaves anything behind.
 const ActivePairs = struct {
-    const end: u32 = std.math.maxInt(u32);
-    const Node = struct { pair: UnifyPair, next: u32 };
+    /// `next` is the chain's next active pair, absent at the chain's end.
+    const Node = struct { pair: UnifyPair, next: collections.OptionalU32 };
 
     heads: collections.DenseMapUnmanaged(Type.TypeVarId, u32) = .empty,
     nodes: std.ArrayList(Node) = .empty,
@@ -135,15 +152,14 @@ const ActivePairs = struct {
 
     /// Begin `pair`; false when it is already active.
     fn begin(self: *ActivePairs, allocator: Allocator, pair: UnifyPair) Allocator.Error!bool {
-        var cursor = self.heads.get(pair.first) orelse end;
-        const head = cursor;
-        while (cursor != end) {
-            const node = self.nodes.items[cursor];
+        const head: collections.OptionalU32 = .of(self.heads.get(pair.first));
+        var cursor = head;
+        while (cursor.get()) |node_index| {
+            const node = self.nodes.items[node_index];
             if (node.pair.second == pair.second) return false;
             cursor = node.next;
         }
-        const index = std.math.cast(u32, self.nodes.items.len) orelse return error.OutOfMemory;
-        if (index == end) return error.OutOfMemory;
+        const index = try collections.nextBiasedId(self.nodes.items.len);
         try self.nodes.ensureUnusedCapacity(allocator, 1);
         try self.heads.put(allocator, pair.first, index);
         self.nodes.appendAssumeCapacity(.{ .pair = pair, .next = head });
@@ -154,10 +170,10 @@ const ActivePairs = struct {
     fn retire(self: *ActivePairs, pair: UnifyPair) void {
         const node = self.nodes.pop() orelse unreachable; // pair is the most recently begun active pair, so its node is on top
         std.debug.assert(node.pair.first == pair.first and node.pair.second == pair.second);
-        if (node.next == end) {
-            _ = self.heads.remove(pair.first);
+        if (node.next.get()) |next| {
+            self.heads.getPtr(pair.first).?.* = next;
         } else {
-            self.heads.getPtr(pair.first).?.* = node.next;
+            _ = self.heads.remove(pair.first);
         }
     }
 };
@@ -221,6 +237,10 @@ const DeferredSpanPair = struct {
 
 /// Invocation-local work, collected only by tests or developer diagnostics.
 pub const WorkCounters = struct {
+    /// How many times the program's bodies were solved: twice when the
+    /// sharing solve recorded a row join (`solveProgram`). Every other
+    /// counter counts only the solve whose solution the program keeps.
+    body_solves: u64 = 0,
     functions: u64 = 0,
     expansions: u64 = 0,
     clones: u64 = 0,
@@ -251,6 +271,33 @@ pub const WorkCounters = struct {
     lambda_copies: u64 = 0,
     /// Members offered to final ordering, including already ordered spans.
     ordered_members: u64 = 0,
+    /// Binding groups given a nonempty scheme, and their scheme nodes.
+    generic_groups: u64 = 0,
+    scheme_nodes: u64 = 0,
+    /// Groups kept monomorphic: for sharing an expression with another
+    /// group's body, for holding a monomorphic root, and for a type or own
+    /// lambda an older class holds.
+    sharing_groups: u64 = 0,
+    root_groups: u64 = 0,
+    environment_groups: u64 = 0,
+    /// References that instantiated a scheme, and the nodes they copied.
+    instantiations: u64 = 0,
+    instantiated_nodes: u64 = 0,
+};
+
+/// The order in which a solve visits function bodies.
+pub const BodyOrder = enum {
+    /// One binding group at a time, callee groups first: the pipeline's
+    /// order.
+    binding_groups,
+    /// One binding group at a time, callee groups first, each group's
+    /// functions in descending `FnId` order. Generalization needs only
+    /// callee groups first, so this solves to the same classes; tests
+    /// compare the two.
+    binding_groups_reversed,
+    /// Ascending `FnId`, without generalization: a monomorphic solve. Its
+    /// classes are the ones a solve that never generalizes reaches.
+    fn_ids,
 };
 
 /// Solve lambda-set relationships in a lifted Monotype program.
@@ -258,22 +305,69 @@ pub fn run(
     allocator: Allocator,
     lifted: Lifted.Program,
 ) Common.LowerError!Ast.Program {
+    return runTimed(allocator, lifted, null);
+}
+
+/// `run`, visiting function bodies in `order`.
+pub fn runInOrder(
+    allocator: Allocator,
+    lifted: Lifted.Program,
+    order: BodyOrder,
+) Common.LowerError!Ast.Program {
+    return runWith(allocator, lifted, order, null);
+}
+
+/// Step durations of one solve, recorded only when a caller asks for
+/// detailed timing.
+pub const Timing = struct {
+    std_io: std.Io,
+    /// The analysis solve finding the row-joined types.
+    analysis_ns: u64 = 0,
+    /// Setting up the real solver.
+    setup_ns: u64 = 0,
+    /// The real solve and its finishing passes.
+    solve_ns: u64 = 0,
+
+    fn now(self: *const Timing) i96 {
+        return std.Io.Timestamp.now(self.std_io, .awake).nanoseconds;
+    }
+
+    fn lap(self: *const Timing, started: i96, total: *u64) i96 {
+        const finished = self.now();
+        total.* +|= @intCast(@max(0, finished - started));
+        return finished;
+    }
+};
+
+/// `run`, recording its step durations in `timing` when it is given.
+pub fn runTimed(
+    allocator: Allocator,
+    lifted: Lifted.Program,
+    timing: ?*Timing,
+) Common.LowerError!Ast.Program {
+    return runWith(allocator, lifted, .binding_groups, timing);
+}
+
+fn runWith(
+    allocator: Allocator,
+    lifted: Lifted.Program,
+    order: BodyOrder,
+    timing: ?*Timing,
+) Common.LowerError!Ast.Program {
     // `Ast.Program.init` cannot fail and takes ownership of `lifted`, so
     // `program.deinit()` is the only cleanup a later error needs.
     var program = Ast.Program.init(allocator, lifted);
     errdefer program.deinit();
+    try OwnCaptures.run(&program.lifted);
+    program.binding_groups = try program.lifted.bindingGroups(allocator);
+    if (@import("builtin").mode == .debug) try verifyGroupOwnedLocals(allocator, &program.lifted, program.binding_groups);
 
-    var row_joined = try findRowJoinedTypes(allocator, &program);
-    var solver = Solver.init(allocator, &program) catch |err| {
-        row_joined.deinit(allocator);
-        return err;
-    };
-    defer solver.deinit();
-    solver.setRowJoined(row_joined);
     var counters: WorkCounters = .{};
-    if (diagnostics.isSet(.lambda_solve_stats)) solver.counters = &counters;
-    try solver.solve();
-    if (diagnostics.isSet(.lambda_solve_stats)) {
+    const counted = diagnostics.isSet(.lambda_solve_stats);
+    var solver = try solveProgram(allocator, &program, order, if (counted) &counters else null, timing);
+    defer solver.deinit();
+    try Instances.discover(allocator, &program);
+    if (counted) {
         var buffer: [2048]u8 = undefined;
         var out = std.Io.Writer.fixed(&buffer);
         out.print("lambda-solve roots={d} literal_roots={d} mono_types={d} solved_types={d}", .{
@@ -289,32 +383,85 @@ pub fn run(
     return program;
 }
 
-/// The lifted Monotypes whose rows a row join can change (design.md "Row
-/// Joins"), closed over structurally equal Monotypes and over every type
-/// containing one. Every other callable-free type solves to its Monotype's
-/// own rows wherever it occurs, so one clone serves all of its occurrences.
+/// Each local has one type, so only functions of one binding group may name
+/// it: a later group relating it would relate a scheme node of the group that
+/// generalized it (design.md "Lambda Set Generalization"). Lambda symbols are
+/// checked when bodies are solved (`verifyDistinctFnSymbols`).
+fn verifyGroupOwnedLocals(allocator: Allocator, lifted: *const Lifted.Program, groups: Lifted.BindingGroups) Allocator.Error!void {
+    if (try lifted.localSharedAcrossGroups(allocator, groups)) |shared| {
+        Common.invariantFmt("lifted functions {d} and {d} of different binding groups both name local {d}", .{
+            @backingInt(shared.first),
+            @backingInt(shared.second),
+            @backingInt(shared.local),
+        });
+    }
+}
+
+/// The solver holding `program`'s finished solution, with `counters`
+/// counting the work of the solve that produced it.
 ///
-/// An analysis solve finds them: it relates every body exactly as solving
-/// does, but with one clone for every callable-free Monotype, and records
-/// both sides of every unification whose two types were instantiated from
-/// different Monotypes. Sharing a clone only adds relations, so every pair
-/// of different Monotypes the real solve relates, the analysis relates too.
-fn findRowJoinedTypes(allocator: Allocator, program: *Ast.Program) Common.LowerError!std.DynamicBitSetUnmanaged {
-    var found = blk: {
-        var analysis = try Solver.init(allocator, program);
-        defer analysis.deinit();
-        analysis.join_sides = try std.DynamicBitSetUnmanaged.initEmpty(allocator, analysis.lifted.types.types.len);
-        try analysis.solveBodies();
-        var sides = analysis.join_sides.?;
-        analysis.join_sides = null;
+/// A callable-free type whose rows no row join can change (design.md "Row
+/// Joins") solves to its Monotype's own rows wherever it occurs, so one clone
+/// serves all of its occurrences. Which Monotypes those are is found by
+/// solving: the sharing solve relates every body with one clone for every
+/// callable-free Monotype, and records both sides of every unification whose
+/// two types were instantiated from different Monotypes. Sharing a clone only
+/// adds relations, so every pair of different Monotypes a solve with fewer
+/// shared clones relates, the sharing solve relates too.
+///
+/// A sharing solve that records no row-bearing Monotype joined no row, so
+/// every clone it shared is one no row join can change, and its solution is
+/// the program's. Otherwise its solution is discarded, and the bodies are
+/// solved again with every row-joined Monotype (`closeRowJoinedTypes`) cloned
+/// per occurrence.
+fn solveProgram(allocator: Allocator, program: *Ast.Program, order: BodyOrder, counters: ?*WorkCounters, timing: ?*Timing) Common.LowerError!Solver {
+    var step_started: i96 = if (timing) |active| active.now() else 0;
+    var row_joined = joins: {
+        var sharing = try Solver.init(allocator, program);
+        errdefer sharing.deinit();
+        sharing.counters = counters;
+        sharing.body_order = order;
+        sharing.generalizing = order != .fn_ids;
+        sharing.join_sides = try std.DynamicBitSetUnmanaged.initEmpty(allocator, sharing.lifted.types.types.len);
+        try sharing.solveBodies();
+        var sides = sharing.join_sides.?;
+        sharing.join_sides = null;
         // Only a row can change under a join; a row-free type is one clone
         // wherever it occurs whatever it meets.
-        sides.setIntersection(analysis.contains_tag_row);
-        break :blk sides;
+        sides.setIntersection(sharing.contains_tag_row);
+        if (sides.findFirstSet() == null) {
+            sides.deinit(allocator);
+            if (timing) |active| step_started = active.lap(step_started, &active.analysis_ns);
+            try sharing.finishSolve();
+            if (timing) |active| _ = active.lap(step_started, &active.solve_ns);
+            return sharing;
+        }
+        sharing.deinit();
+        break :joins sides;
     };
-    errdefer found.deinit(allocator);
-    program.resetSolution();
+    var solver = init: {
+        errdefer row_joined.deinit(allocator);
+        program.resetSolution();
+        if (counters) |counted| counted.* = .{ .body_solves = counted.body_solves };
+        try closeRowJoinedTypes(allocator, program, &row_joined);
+        if (timing) |active| step_started = active.lap(step_started, &active.analysis_ns);
+        break :init try Solver.init(allocator, program);
+    };
+    errdefer solver.deinit();
+    solver.body_order = order;
+    solver.generalizing = order != .fn_ids;
+    solver.setRowJoined(row_joined);
+    solver.counters = counters;
+    if (timing) |active| step_started = active.lap(step_started, &active.setup_ns);
+    try solver.solve();
+    if (timing) |active| _ = active.lap(step_started, &active.solve_ns);
+    return solver;
+}
 
+/// Close the row-bearing Monotypes a sharing solve recorded (`solveProgram`)
+/// over structurally equal Monotypes and over every type containing one,
+/// giving the Monotypes whose rows a row join can change.
+fn closeRowJoinedTypes(allocator: Allocator, program: *Ast.Program, found: *std.DynamicBitSetUnmanaged) Common.LowerError!void {
     const lifted_types = &program.lifted.types;
     const view = lifted_types.view();
     var rows = try computeReachabilityMasks(allocator, view);
@@ -337,8 +484,7 @@ fn findRowJoinedTypes(allocator: Allocator, program: *Ast.Program) Common.LowerE
     // One clone of a container is one clone of everything inside it.
     var parents = try ParentIndex.build(allocator, view);
     defer parents.deinit(allocator);
-    try parents.markAncestors(allocator, &found);
-    return found;
+    try parents.markAncestors(allocator, found);
 }
 
 const Solver = struct {
@@ -361,7 +507,7 @@ const Solver = struct {
     allocator: Allocator,
     program: *Ast.Program,
     lifted: Lifted.ProgramView,
-    local_tys: []Type.MaybeTypeVarId,
+    local_tys: WriteFirstSlice(Type.TypeVarId),
     expr_tys: []Type.MaybeTypeVarId,
     pat_tys: []Type.MaybeTypeVarId,
     expr_done: std.DynamicBitSetUnmanaged,
@@ -382,10 +528,6 @@ const Solver = struct {
     /// mutable lambda-set state, so one shared clone serves every use, and
     /// lazy-leaf walks skip callable-free leaves without materializing them.
     contains_callable: std.DynamicBitSetUnmanaged,
-    /// Per lifted Monotype: whether a forced-dynamic iterator named type is
-    /// reachable from it. The forced-dynamic scan materializes exactly these
-    /// leaves so the named nodes it must mark exist in the solved store.
-    contains_forced_dynamic: std.DynamicBitSetUnmanaged,
     /// Per lifted Monotype: whether a structural tag union is reachable from
     /// it. Rows join where values flow (design.md "Row Joins"), so a clone of
     /// such a type whose rows a join can change (`row_joined`) is mutable
@@ -394,11 +536,11 @@ const Solver = struct {
     /// program by type identity rather than by flow.
     contains_tag_row: std.DynamicBitSetUnmanaged,
     /// Per lifted Monotype: whether a row join can change a row reachable
-    /// from it (`findRowJoinedTypes`). A callable-free type holding a tag row
-    /// is clone-invariant exactly when no row join can change it.
+    /// from it (`solveProgram`). A callable-free type holding a tag row is
+    /// clone-invariant exactly when no row join can change it.
     row_joined: std.DynamicBitSetUnmanaged,
-    /// Set only for the analysis solve of `findRowJoinedTypes`: the
-    /// Monotypes a unification related to a different Monotype.
+    /// Set only while the sharing solve of `solveProgram` relates bodies:
+    /// the Monotypes a unification related to a different Monotype.
     join_sides: ?std.DynamicBitSetUnmanaged = null,
     /// Finalization's clone of each lifted Monotype, shared by every
     /// untouched leaf of it.
@@ -407,13 +549,11 @@ const Solver = struct {
     /// its entry after it expands or joins another class: a class holding
     /// such a var is an instance of that Monotype.
     leaf_origins: collections.DenseMap(Type.TypeVarId, MonoType.TypeId),
-    /// One memo map per lazily materialized tree, tying recursive
-    /// back-references to their existing vars exactly as an eager clone's
-    /// per-call memo did. Allocated on a leaf's first expansion.
+    /// One memo map per clone context: one instance of a cycle or the shared
+    /// context, tying each
+    /// occurrence of a Monotype in it to one var. A cycle's context is
+    /// allocated when a leaf on that cycle first expands outside one.
     leaf_contexts: std.ArrayList(collections.DenseMap(MonoType.TypeId, Type.TypeVarId)),
-    /// Per clone context, parallel to `leaf_contexts`: what its expansions
-    /// have registered so far.
-    leaf_context_shapes: std.ArrayList(LeafContextShape),
     /// One map per lazily expanded named type that holds a tag row, from the
     /// Monotype of each positional component it created to that component's
     /// var. A named type's arguments are the types its backing was
@@ -427,6 +567,10 @@ const Solver = struct {
     leaf_arg_scopes: collections.DenseMap(Type.TypeVarId, u32),
     /// Per lifted Monotype: whether a cycle is reachable from it.
     reaches_cycle: std.DynamicBitSetUnmanaged,
+    /// Per lifted Monotype: the cycle it lies on, if any.
+    /// One clone context instantiates one cycle: a leaf joins its parent's
+    /// context only when both lie on the same cycle (`TypeCloner.existingClone`).
+    cycle_components: []collections.OptionalU32,
     /// Pools for the short-lived maps the solver creates per work item (clone
     /// memos, visited sets). Their sparse chunks span the large type ID
     /// domains, so per-item fresh maps would spend most of their time
@@ -459,6 +603,35 @@ const Solver = struct {
     /// uses can read one clone; giving each use its own would make every
     /// meeting of two uses unify the whole type again.
     shared_leaf_context: ?u32,
+    /// The first type the next finished binding group scans for boxes: every
+    /// type before it was scanned when an earlier group finished.
+    group_erasure_scan_start: usize = 0,
+    body_order: BodyOrder = .binding_groups,
+    /// Whether finished binding groups are generalized: only when bodies
+    /// are solved group by group, callee groups first, and not for the
+    /// row-join analysis.
+    generalizing: bool = false,
+    /// The binding group being solved and the function whose body is.
+    current_group: ?u32 = null,
+    current_fn: Lifted.FnId = undefined,
+    /// Per lifted function: whether it is a monomorphic root (a root, a
+    /// literal root, a layout request's function, or hosted), whose group
+    /// is never generalized.
+    mono_root_fns: std.DynamicBitSetUnmanaged = .{},
+    /// Per binding group: the scheme position of each scheme node's root,
+    /// for instantiation.
+    scheme_positions: std.ArrayList(collections.DenseMapUnmanaged(Type.TypeVarId, u32)) = .empty,
+    /// Scratch for one instantiation.
+    inst_capture_spans: collections.DenseMapUnmanaged(u32, Type.Span) = .empty,
+    inst_records: collections.DenseMapUnmanaged(Type.InstId, Type.InstId) = .empty,
+    /// Generalization scratch.
+    gen_env: collections.DenseMapUnmanaged(Type.TypeVarId, void) = .empty,
+    gen_index: collections.DenseMapUnmanaged(Type.TypeVarId, u32) = .empty,
+    gen_nodes: std.ArrayList(Type.TypeVarId) = .empty,
+    gen_seed: std.ArrayList(bool) = .empty,
+    gen_edges: std.ArrayList([2]u32) = .empty,
+    gen_stack: std.ArrayList(Type.TypeVarId) = .empty,
+    gen_children: std.ArrayList(Type.TypeVarId) = .empty,
     /// The one type every read of a declared compile-time root shares at a
     /// Monotype type other than the root's own, so each such type unifies
     /// with the root's return once however many reads name it.
@@ -522,10 +695,12 @@ const Solver = struct {
     fn init(allocator: Allocator, program: *Ast.Program) Allocator.Error!Solver {
         const lifted = program.lifted.view();
 
-        const local_tys = try allocator.alloc(Type.MaybeTypeVarId, lifted.locals.len);
-        errdefer allocator.free(local_tys);
-        @memset(local_tys, .none);
+        // `solveBodies` types every local before anything reads one.
+        var local_tys = try WriteFirstSlice(Type.TypeVarId).init(allocator, lifted.locals.len);
+        errdefer local_tys.deinit(allocator);
 
+        // Read before written and scanned in full by `finishSolve`, so
+        // both columns start cleared to absent (zero).
         const expr_tys = try allocator.alloc(Type.MaybeTypeVarId, lifted.exprs.len);
         errdefer allocator.free(expr_tys);
         @memset(expr_tys, .none);
@@ -563,16 +738,15 @@ const Solver = struct {
             .unify_stack = .empty,
             .active_private_evidence_relations = .{},
             .contains_callable = masks.contains_callable,
-            .contains_forced_dynamic = masks.contains_forced_dynamic,
             .contains_tag_row = masks.contains_tag_row,
             .row_joined = row_joined,
             .shared_clones = collections.DenseMap(MonoType.TypeId, Type.TypeVarId).init(allocator),
             .leaf_origins = collections.DenseMap(Type.TypeVarId, MonoType.TypeId).init(allocator),
             .leaf_contexts = .empty,
-            .leaf_context_shapes = .empty,
             .arg_scopes = .empty,
             .leaf_arg_scopes = collections.DenseMap(Type.TypeVarId, u32).init(allocator),
             .reaches_cycle = masks.reaches_cycle,
+            .cycle_components = masks.cycle_components,
             .solved_set_pool = collections.DenseMapPool(Type.TypeVarId, void).init(allocator),
             .solved_position_pool = collections.DenseMapPool(Type.TypeVarId, u32).init(allocator),
             .tag_row_indexes = .empty,
@@ -587,6 +761,18 @@ const Solver = struct {
     }
 
     fn deinit(self: *Solver) void {
+        self.mono_root_fns.deinit(self.allocator);
+        for (self.scheme_positions.items) |*positions| positions.deinit(self.allocator);
+        self.scheme_positions.deinit(self.allocator);
+        self.inst_capture_spans.deinit(self.allocator);
+        self.inst_records.deinit(self.allocator);
+        self.gen_env.deinit(self.allocator);
+        self.gen_index.deinit(self.allocator);
+        self.gen_nodes.deinit(self.allocator);
+        self.gen_seed.deinit(self.allocator);
+        self.gen_edges.deinit(self.allocator);
+        self.gen_stack.deinit(self.allocator);
+        self.gen_children.deinit(self.allocator);
         self.erased_reachability.deinit(self.allocator);
         self.exact_clone_proofs.deinit(self.allocator);
         self.exact_clone_work.deinit(self.allocator);
@@ -627,20 +813,19 @@ const Solver = struct {
         self.solved_set_pool.deinit();
         for (self.leaf_contexts.items) |*ctx| ctx.deinit();
         self.leaf_contexts.deinit(self.allocator);
-        self.leaf_context_shapes.deinit(self.allocator);
         for (self.arg_scopes.items) |*scope| scope.deinit();
         self.arg_scopes.deinit(self.allocator);
         var reachability = self.expansion_arg_reachability.valueIterator();
         while (reachability.next()) |ids| self.allocator.free(ids.*);
         self.expansion_arg_reachability.deinit(self.allocator);
         self.leaf_arg_scopes.deinit();
+        self.allocator.free(self.cycle_components);
         self.reaches_cycle.deinit(self.allocator);
         self.shared_clones.deinit();
         self.leaf_origins.deinit();
         if (self.join_sides) |*sides| sides.deinit(self.allocator);
         self.row_joined.deinit(self.allocator);
         self.contains_tag_row.deinit(self.allocator);
-        self.contains_forced_dynamic.deinit(self.allocator);
         self.contains_callable.deinit(self.allocator);
         self.comptime_read_tys.deinit(self.allocator);
         self.active_private_evidence_relations.deinit(self.allocator);
@@ -656,7 +841,7 @@ const Solver = struct {
         self.expr_done.deinit(self.allocator);
         self.allocator.free(self.pat_tys);
         self.allocator.free(self.expr_tys);
-        self.allocator.free(self.local_tys);
+        self.local_tys.deinit(self.allocator);
     }
 
     /// Take ownership of the Monotypes whose rows a row join can change.
@@ -675,14 +860,15 @@ const Solver = struct {
         if (@import("builtin").mode == .debug) try self.verifyDistinctFnSymbols();
 
         for (self.lifted.locals, 0..) |local, index| {
-            self.local_tys[index] = .of(try self.lowerTypeFresh(local.ty));
+            self.local_tys.set(index, try self.lowerTypeFresh(local.ty));
         }
 
         try self.program.fn_tys.ensureTotalCapacity(self.allocator, self.lifted.fns.len);
         try self.program.defs.ensureTotalCapacity(self.allocator, self.lifted.fns.len);
+        try self.initPolymorphism();
 
-        for (self.lifted.fns) |fn_| {
-            const fn_ty = try self.functionType(fn_);
+        for (self.lifted.fns, 0..) |fn_, fn_index| {
+            const fn_ty = try self.functionType(fn_, Ast.Polymorphism.identity(self.program.poly.fn_groups.items[fn_index]));
             try self.program.fn_tys.append(self.allocator, fn_ty);
             try self.program.defs.append(self.allocator, .{
                 .symbol = fn_.symbol,
@@ -694,15 +880,562 @@ const Solver = struct {
             });
         }
 
+        self.countWork(.body_solves, 1);
         self.countWork(.functions, self.lifted.fns.len);
-        for (self.lifted.fns, 0..) |fn_, index| {
-            const fn_id: Lifted.FnId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
-            try self.solveFn(fn_id, fn_);
+        const groups = self.program.binding_groups;
+        if (groups.fns.len != self.lifted.fns.len) Common.invariant("Lambda Solved binding groups did not cover every lifted function");
+        if (self.body_order == .fn_ids) {
+            for (self.lifted.fns, 0..) |fn_, index| try self.solveFn(@fromBackingInt(@intCast(@as(u32, @intCast(index)))), fn_);
+            try self.finishBindingGroup(groups.fns);
+            return;
+        }
+        for (0..groups.count()) |group_index| {
+            const group = groups.group(group_index);
+            self.beginGroup(@intCast(group_index));
+            if (self.generalizing) try self.claimFunctionTypes(@intCast(group_index), group);
+            if (self.body_order == .binding_groups_reversed) {
+                var index = group.len;
+                while (index > 0) {
+                    index -= 1;
+                    try self.solveFn(group[index], self.lifted.fns[@backingInt(group[index])]);
+                }
+            } else for (group) |fn_id| try self.solveFn(fn_id, self.lifted.fns[@backingInt(fn_id)]);
+            // A sharing solve finishes groups too: when it joins no row, its
+            // solution is the program's (`solveProgram`).
+            // Expansion creates types the group's erasure must see.
+            if (self.generalizing) try self.prepareGroupSignatures(group);
+            try self.finishBindingGroup(group);
+            if (self.generalizing) try self.generalizeGroup(@intCast(group_index), group);
+        }
+        self.current_group = null;
+        self.program.types.escape_watch = null;
+    }
+
+    /// Apply the erasure requirements a binding group's own types carry once
+    /// its bodies are solved: the signatures of its hosted functions, every
+    /// callable a `Box` holds, for the types created since the previous group finished (for the
+    /// first group, registration's types too).
+    ///
+    /// A later group can still bring new callables under one of these
+    /// boundaries: a row join adds tags (and their payloads) to a row the
+    /// boundary reaches, and a merge adds members (and their captures) to an
+    /// erased callable. `finishSolve` therefore walks every boundary again
+    /// once all groups are solved, and gives each erased callable the digest
+    /// of its function type at the solved rows (`refreshErasedSourceDigests`).
+    /// Erasure only grows, so those walks erase exactly what a single walk
+    /// after solving would.
+    fn finishBindingGroup(self: *Solver, group: []const Lifted.FnId) Allocator.Error!void {
+        for (group) |fn_id| {
+            if (self.lifted.fns[@backingInt(fn_id)].body == .hosted) {
+                try self.markErasedCallablesAtFunctionBoundary(self.program.fn_tys.items[@backingInt(fn_id)]);
+            }
+        }
+        try self.eraseCallablesHeldByBoxesFrom(self.group_erasure_scan_start);
+        self.group_erasure_scan_start = self.program.types.varCount();
+    }
+
+    // Lambda set generalization (design.md "Lambda Set Generalization").
+
+    /// Number the binding groups, give each its identity instantiation, and
+    /// find the monomorphic roots.
+    fn initPolymorphism(self: *Solver) Allocator.Error!void {
+        const poly = &self.program.poly;
+        const groups = self.program.binding_groups;
+        try poly.fn_groups.resize(self.allocator, self.lifted.fns.len);
+        for (0..groups.count()) |group_index| {
+            for (groups.group(group_index)) |fn_id| poly.fn_groups.items[@backingInt(fn_id)] = @intCast(group_index);
+        }
+        try poly.schemes.appendNTimes(self.allocator, .{}, groups.count());
+        try poly.instantiations.ensureTotalCapacity(self.allocator, groups.count());
+        for (0..groups.count()) |group_index| {
+            poly.instantiations.appendAssumeCapacity(.{ .group = @intCast(group_index), .context = null, .images = null });
+        }
+        try self.scheme_positions.appendNTimes(self.allocator, .empty, groups.count());
+
+        self.mono_root_fns = try std.DynamicBitSetUnmanaged.initEmpty(self.allocator, self.lifted.fns.len);
+        for (self.lifted.roots) |root| self.mono_root_fns.set(@backingInt(root.fn_id));
+        for (self.lifted.literal_roots) |root| self.mono_root_fns.set(@backingInt(root.fn_id));
+        for (self.lifted.layout_requests) |request| if (request.fn_id) |fn_id| self.mono_root_fns.set(@backingInt(fn_id));
+        for (self.lifted.fns, 0..) |fn_, index| if (fn_.body == .hosted) self.mono_root_fns.set(index);
+    }
+
+    fn groupOwner(group: u32) Type.Owner {
+        return Type.first_group_owner + group;
+    }
+
+    /// Every type created from here on belongs to `group`, and a link that
+    /// joins a class it owns to an older class is recorded.
+    fn beginGroup(self: *Solver, group: u32) void {
+        self.current_group = group;
+        self.program.types.current_owner = groupOwner(group);
+        if (self.generalizing) {
+            self.program.types.escape_watch = groupOwner(group);
+            self.program.types.escapes.clearRetainingCapacity();
+        }
+    }
+
+    /// Give `group` every class its functions' registered types reach that
+    /// no group owns yet: a function's type, and through its own lambda set
+    /// its capture slots, belong to the function's group. Every later group
+    /// relates them as part of its environment, whether or not this group's
+    /// solving relates them first. A leaf is claimed unexpanded, so its parts
+    /// belong to this group whichever group expands it.
+    fn claimFunctionTypes(self: *Solver, group: u32, fns: []const Lifted.FnId) Allocator.Error!void {
+        const types = &self.program.types;
+        const owner = groupOwner(group);
+        self.gen_stack.clearRetainingCapacity();
+        for (fns) |fn_id| try self.gen_stack.append(self.allocator, self.program.fn_tys.items[@backingInt(fn_id)]);
+        while (self.gen_stack.pop()) |next| {
+            const root = types.rootCompressed(next);
+            if (types.owners.items[@backingInt(root)] != Type.unowned) continue;
+            types.owners.items[@backingInt(root)] = owner;
+            self.gen_children.clearRetainingCapacity();
+            try self.appendGeneralizationChildren(root);
+            try self.gen_stack.appendSlice(self.allocator, self.gen_children.items);
+        }
+    }
+
+    /// The type a reference expression gives the function it names: the
+    /// function's own type for a function of a monomorphic group or of the
+    /// group being solved, and otherwise its image in the reference's
+    /// instantiation.
+    fn referenceFnType(self: *Solver, expr_id: Lifted.ExprId, fn_id: Lifted.FnId) Allocator.Error!Type.TypeVarId {
+        return try self.referenceVarType(expr_id, fn_id, self.program.fn_tys.items[@backingInt(fn_id)]);
+    }
+
+    /// `ty`, a type of the function `fn_id`'s group, as the reference
+    /// `expr_id` sees it.
+    fn referenceVarType(self: *Solver, expr_id: Lifted.ExprId, fn_id: Lifted.FnId, ty: Type.TypeVarId) Allocator.Error!Type.TypeVarId {
+        const group = self.program.poly.fn_groups.items[@backingInt(fn_id)];
+        const scheme = self.program.poly.schemes.items[group];
+        if (!scheme.isGeneric() or self.current_group == group) return ty;
+        const inst = try self.instantiation(expr_id, group);
+        const root = self.program.types.rootCompressed(ty);
+        const position = self.scheme_positions.items[group].get(root) orelse return root;
+        return self.program.poly.instImages(inst)[position];
+    }
+
+    /// The instantiation of the generalized `group` at the reference
+    /// `expr_id`, made the first time the reference is solved.
+    fn instantiation(self: *Solver, expr_id: Lifted.ExprId, group: u32) Allocator.Error!Type.InstId {
+        const poly = &self.program.poly;
+        const entry = try poly.expr_insts.getOrPut(self.allocator, expr_id);
+        if (entry.found_existing) return entry.value_ptr.*;
+        errdefer _ = poly.expr_insts.remove(expr_id);
+        const inst = try self.instantiate(group);
+        entry.value_ptr.* = inst;
+        return inst;
+    }
+
+    /// Copy `group`'s scheme: every scheme node gets a fresh image, whose
+    /// content is the node's with each scheme node replaced by its image.
+    /// Nodes outside the scheme stay shared.
+    fn instantiate(self: *Solver, group: u32) Allocator.Error!Type.InstId {
+        const poly = &self.program.poly;
+        const types = &self.program.types;
+        const scheme = poly.schemes.items[group];
+        const count = scheme.nodes_len;
+        const images_start = std.math.cast(u32, poly.images.items.len) orelse return error.OutOfMemory;
+        try poly.images.ensureUnusedCapacity(self.allocator, count);
+        for (0..count) |_| poly.images.appendAssumeCapacity(try types.add(.unbound));
+        const inst: Type.InstId = @fromBackingInt(std.math.cast(u32, poly.instantiations.items.len) orelse return error.OutOfMemory);
+        try poly.instantiations.append(self.allocator, .{ .group = group, .context = self.current_fn, .images = images_start });
+        self.countWork(.instantiations, 1);
+        self.countWork(.instantiated_nodes, count);
+
+        self.inst_capture_spans.clearRetainingCapacity();
+        self.inst_records.clearRetainingCapacity();
+        const map: ImageMap = .{ .positions = &self.scheme_positions.items[group], .images_start = images_start, .group = group, .inst = inst };
+        for (0..count) |position| {
+            const generic = poly.scheme_nodes.items[scheme.nodes_start + position];
+            const image = poly.images.items[images_start + position];
+            const content = types.get(generic);
+            const copied = try self.substituteContent(content, map);
+            try types.set(image, copied);
+            self.registerNamedBacking(copied);
+            if (self.leaf_origins.get(generic)) |origin| try self.leaf_origins.put(image, origin);
+        }
+        return inst;
+    }
+
+    /// One instantiation's view of its group's scheme.
+    const ImageMap = struct {
+        positions: *const collections.DenseMapUnmanaged(Type.TypeVarId, u32),
+        images_start: u32,
+        group: u32,
+        inst: Type.InstId,
+    };
+
+    fn mapVar(self: *Solver, ty: Type.TypeVarId, map: ImageMap) Type.TypeVarId {
+        const root = self.program.types.rootCompressed(ty);
+        const position = map.positions.get(root) orelse return root;
+        return self.program.poly.images.items[map.images_start + position];
+    }
+
+    fn mapSpan(self: *Solver, span: Type.Span, map: ImageMap) Allocator.Error!Type.Span {
+        const slots = try self.program.types.addSpanSlots(span.count());
+        for (slots.slots, 0..) |*slot, index| slot.* = self.mapVar(self.program.types.spanItem(span, index), map);
+        return slots.span;
+    }
+
+    fn substituteContent(self: *Solver, content: Type.Content, map: ImageMap) Allocator.Error!Type.Content {
+        const types = &self.program.types;
+        return switch (content) {
+            .link => Common.invariant("a scheme node was not a class root"),
+            .unbound, .primitive, .zst, .hole => content,
+            .mono => Common.invariant("a scheme node was an unexpanded leaf"),
+            .list => |elem| .{ .list = self.mapVar(elem, map) },
+            .box => |elem| .{ .box = self.mapVar(elem, map) },
+            .tuple => |items| .{ .tuple = try self.mapSpan(items, map) },
+            .record => |fields| blk: {
+                const start = types.fields.items.len;
+                try types.fields.ensureUnusedCapacity(self.allocator, fields.count());
+                for (0..fields.count()) |index| {
+                    var field = types.fieldItem(fields, index);
+                    field.ty = self.mapVar(field.ty, map);
+                    if (field.value_ty.get()) |value_ty| field.value_ty = .of(self.mapVar(value_ty, map));
+                    types.fields.appendAssumeCapacity(field);
+                }
+                break :blk .{ .record = .{ .start = @intCast(start), .len = fields.len } };
+            },
+            .tag_union => |tags| blk: {
+                const copied = try self.allocator.alloc(Type.Tag, tags.count());
+                defer self.allocator.free(copied);
+                for (copied, 0..) |*tag, index| {
+                    tag.* = types.tagItem(tags, index);
+                    tag.payloads = try self.mapSpan(tag.payloads, map);
+                }
+                break :blk .{ .tag_union = try types.addTags(copied) };
+            },
+            .func => |func| .{ .func = .{
+                .args = try self.mapSpan(func.args, map),
+                .callable = self.mapVar(func.callable, map),
+                .ret = self.mapVar(func.ret, map),
+            } },
+            .named => |named| blk: {
+                var copied = named;
+                copied.args = try self.mapSpan(named.args, map);
+                if (named.backing.get()) |backing| {
+                    var mapped = backing;
+                    mapped.ty = self.mapVar(backing.ty, map);
+                    copied.backing = .some(mapped);
+                }
+                if (named.declared_order.count() != 0) {
+                    const declared = try self.allocator.alloc(Type.DeclaredField, named.declared_order.count());
+                    defer self.allocator.free(declared);
+                    for (declared, 0..) |*field, index| field.* = switch (types.declaredFieldItem(named.declared_order, index)) {
+                        .named => |name| .{ .named = name },
+                        .padding => |padding| .{ .padding = self.mapVar(padding, map) },
+                    };
+                    copied.declared_order = try types.addDeclaredFields(declared);
+                }
+                break :blk .{ .named = copied };
+            },
+            .lambda_set => |members| .{ .lambda_set = try self.substituteMembers(members, map) },
+            .erased => |erased| .{ .erased = .{
+                .source_fn_ty = erased.source_fn_ty,
+                .members = try self.substituteMembers(erased.members, map),
+                .abi_fn = if (erased.abi_fn) |abi_fn| self.mapVar(abi_fn, map) else null,
+            } },
+        };
+    }
+
+    fn substituteMembers(self: *Solver, members: Type.Span, map: ImageMap) Allocator.Error!Type.Span {
+        if (members.count() == 0) return members;
+        const copied = try self.allocator.alloc(Type.FnMember, members.count());
+        defer self.allocator.free(copied);
+        for (copied, 0..) |*member, index| {
+            member.* = self.program.types.memberItem(members, index);
+            member.inst = try self.substituteInst(member.inst, map);
+            member.captures = try self.substituteCaptures(member.captures, map);
+        }
+        return try self.program.types.addMembers(copied);
+    }
+
+    /// One capture span per original span per instantiation, so every copy
+    /// of one member carries one span.
+    fn substituteCaptures(self: *Solver, captures: Type.Span, map: ImageMap) Allocator.Error!Type.Span {
+        if (captures.count() == 0) return captures;
+        const entry = try self.inst_capture_spans.getOrPut(self.allocator, captures.start);
+        if (entry.found_existing) return entry.value_ptr.*;
+        const slots = try self.program.types.addCaptureSlots(captures.count());
+        for (slots.slots, 0..) |*slot, index| {
+            slot.* = self.program.types.captureItem(captures, index);
+            slot.ty = self.mapVar(slot.ty, map);
+        }
+        entry.value_ptr.* = slots.span;
+        return slots.span;
+    }
+
+    /// The instantiation a copied member names: the reference's own for a
+    /// lambda of the instantiated group, and a copy of any other
+    /// instantiation whose images the scheme reaches.
+    fn substituteInst(self: *Solver, inst: Type.InstId, map: ImageMap) Allocator.Error!Type.InstId {
+        const poly = &self.program.poly;
+        if (inst == Ast.Polymorphism.identity(map.group)) return map.inst;
+        if (poly.isIdentity(inst)) return inst;
+        if (self.inst_records.get(inst)) |copied| return copied;
+        const reaches = for (poly.instImages(inst)) |image| {
+            if (map.positions.contains(self.program.types.rootCompressed(image))) break true;
+        } else false;
+        if (!reaches) return inst;
+        const row = poly.instantiations.items[@backingInt(inst)];
+        const len = poly.schemes.items[row.group].nodes_len;
+        const start = std.math.cast(u32, poly.images.items.len) orelse return error.OutOfMemory;
+        try poly.images.ensureUnusedCapacity(self.allocator, len);
+        for (0..len) |index| {
+            const image = poly.images.items[row.images.? + index];
+            poly.images.appendAssumeCapacity(self.mapVar(image, map));
+        }
+        const copied: Type.InstId = @fromBackingInt(std.math.cast(u32, poly.instantiations.items.len) orelse return error.OutOfMemory);
+        try poly.instantiations.append(self.allocator, .{ .group = row.group, .context = self.current_fn, .images = start });
+        try self.inst_records.put(self.allocator, inst, copied);
+        return copied;
+    }
+
+    /// Generalize a finished binding group (design.md "Lambda Set
+    /// Generalization"). The scheme is every node of the group's function
+    /// types that the group owns, that no older class reaches, and that
+    /// reaches a callable slot or a scheme leaf. A group with a monomorphic
+    /// root, or whose own lambda an older class reaches, keeps an empty
+    /// scheme.
+    fn generalizeGroup(self: *Solver, group: u32, fns: []const Lifted.FnId) Allocator.Error!void {
+        const types = &self.program.types;
+        const owner = groupOwner(group);
+        types.escape_watch = null;
+        // An expression another group's body shares has one type for both
+        // bodies, so the other body would relate this group's own nodes.
+        if (self.program.binding_groups.shares_exprs[group]) return self.countWork(.sharing_groups, 1);
+        for (fns) |fn_id| {
+            if (self.mono_root_fns.isSet(@backingInt(fn_id))) return self.countWork(.root_groups, 1);
+            // A function type an older class holds is that class's.
+            if (Type.ownerOlder(types.ownerOf(self.program.fn_tys.items[@backingInt(fn_id)]), owner)) return self.countWork(.environment_groups, 1);
+        }
+
+        // The environment: every class this group owns that an older class
+        // reaches. A class joined to an older one is older itself.
+        self.gen_env.clearRetainingCapacity();
+        self.gen_stack.clearRetainingCapacity();
+        for (types.escapes.items) |escaped| {
+            const root = types.rootCompressed(escaped);
+            self.gen_children.clearRetainingCapacity();
+            try self.appendGeneralizationChildren(root);
+            try self.gen_stack.appendSlice(self.allocator, self.gen_children.items);
+        }
+        while (self.gen_stack.pop()) |next| {
+            const root = types.rootCompressed(next);
+            if (Type.ownerOlder(types.owners.items[@backingInt(root)], owner)) continue;
+            if ((try self.gen_env.getOrPut(self.allocator, root)).found_existing) continue;
+            if (self.namesOwnLambda(root, group)) return self.countWork(.environment_groups, 1);
+            for (fns) |fn_id| if (types.rootCompressed(self.program.fn_tys.items[@backingInt(fn_id)]) == root) return self.countWork(.environment_groups, 1);
+            self.gen_children.clearRetainingCapacity();
+            try self.appendGeneralizationChildren(root);
+            try self.gen_stack.appendSlice(self.allocator, self.gen_children.items);
+        }
+
+        // The group's function types, with every leaf whose expansion ties
+        // it to another var expanded, so a copy reproduces those ties.
+        self.gen_index.clearRetainingCapacity();
+        self.gen_nodes.clearRetainingCapacity();
+        self.gen_seed.clearRetainingCapacity();
+        self.gen_edges.clearRetainingCapacity();
+        self.gen_stack.clearRetainingCapacity();
+        for (fns) |fn_id| try self.gen_stack.append(self.allocator, self.program.fn_tys.items[@backingInt(fn_id)]);
+        // Each stack entry is a child; its parent is pushed as an edge.
+        // A root entry has no parent.
+        var parents: std.ArrayList(collections.OptionalU32) = .empty;
+        defer parents.deinit(self.allocator);
+        try parents.appendNTimes(self.allocator, .none, fns.len);
+        while (self.gen_stack.pop()) |next| {
+            const parent = parents.pop().?.get();
+            const root = types.rootCompressed(next);
+            if (Type.ownerOlder(types.owners.items[@backingInt(root)], owner)) continue;
+            if (self.gen_env.contains(root)) continue;
+            const content = types.get(root);
+            // `prepareGroupSignatures` left only callable-free leaves.
+            if (content == .mono) {
+                std.debug.assert(self.isCallableFree(content.mono.id));
+                continue;
+            }
+            if (Type.ownerOlder(types.owners.items[@backingInt(root)], owner) or self.gen_env.contains(root)) continue;
+            const entry = try self.gen_index.getOrPut(self.allocator, root);
+            if (entry.found_existing) {
+                if (parent) |parent_index| try self.gen_edges.append(self.allocator, .{ parent_index, entry.value_ptr.* });
+                continue;
+            }
+            const index: u32 = @intCast(self.gen_nodes.items.len);
+            entry.value_ptr.* = index;
+            try self.gen_nodes.append(self.allocator, root);
+            types.owners.items[@backingInt(root)] = owner;
+            if (parent) |parent_index| try self.gen_edges.append(self.allocator, .{ parent_index, index });
+            const seed = content == .unbound or content == .lambda_set or content == .erased;
+            try self.gen_seed.append(self.allocator, seed);
+            self.gen_children.clearRetainingCapacity();
+            try self.appendGeneralizationChildren(root);
+            for (self.gen_children.items) |child| {
+                try self.gen_stack.append(self.allocator, child);
+                try parents.append(self.allocator, .some(index));
+            }
+        }
+
+        // Keep the nodes that reach a seed.
+        const count = self.gen_nodes.items.len;
+        const reaches = self.gen_seed.items;
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (self.gen_edges.items) |edge| {
+                if (reaches[edge[1]] and !reaches[edge[0]]) {
+                    reaches[edge[0]] = true;
+                    changed = true;
+                }
+            }
+        }
+
+        const poly = &self.program.poly;
+        const nodes_start = std.math.cast(u32, poly.scheme_nodes.items.len) orelse return error.OutOfMemory;
+        const fn_roots_start = std.math.cast(u32, poly.fn_roots.items.len) orelse return error.OutOfMemory;
+        const positions = &self.scheme_positions.items[group];
+        for (fns) |fn_id| {
+            const root = types.rootCompressed(self.program.fn_tys.items[@backingInt(fn_id)]);
+            const index = self.gen_index.get(root) orelse Common.invariant("a generalized function's type was outside its group's scheme");
+            if (!reaches[index]) Common.invariant("a generalized function's type reached no callable slot");
+            const entry = try positions.getOrPut(self.allocator, root);
+            if (!entry.found_existing) {
+                entry.value_ptr.* = @intCast(poly.scheme_nodes.items.len - nodes_start);
+                try poly.scheme_nodes.append(self.allocator, root);
+            }
+            try poly.fn_roots.append(self.allocator, entry.value_ptr.*);
+        }
+        for (0..count) |index| {
+            if (!reaches[index]) continue;
+            const root = self.gen_nodes.items[index];
+            const entry = try positions.getOrPut(self.allocator, root);
+            if (entry.found_existing) continue;
+            entry.value_ptr.* = @intCast(poly.scheme_nodes.items.len - nodes_start);
+            try poly.scheme_nodes.append(self.allocator, root);
+        }
+        poly.schemes.items[group] = .{
+            .nodes_start = nodes_start,
+            .nodes_len = @intCast(poly.scheme_nodes.items.len - nodes_start),
+            .fn_roots_start = fn_roots_start,
+        };
+        self.countWork(.generic_groups, 1);
+        self.countWork(.scheme_nodes, poly.scheme_nodes.items.len - nodes_start);
+    }
+
+    /// Expand every callable-bearing leaf the group's function types reach,
+    /// so the scheme holds none: a copy must reproduce the ties a leaf's
+    /// expansion makes, and finalization would give an untouched one a clone
+    /// every untouched leaf shares. This runs before the group's boundaries
+    /// are erased, so erasure sees the expanded types. Claim unowned classes
+    /// here, even for groups that won't generalize: a monomorphic callee's
+    /// signature is part of its callers' environment, not theirs to copy.
+    fn prepareGroupSignatures(self: *Solver, fns: []const Lifted.FnId) Allocator.Error!void {
+        const types = &self.program.types;
+        var visited = self.solved_set_pool.acquire();
+        defer self.solved_set_pool.release(&visited);
+        self.gen_stack.clearRetainingCapacity();
+        for (fns) |fn_id| try self.gen_stack.append(self.allocator, self.program.fn_tys.items[@backingInt(fn_id)]);
+        while (self.gen_stack.pop()) |next| {
+            var root = types.rootCompressed(next);
+            // Registration precedes every group. Once this signature is
+            // exposed, even a monomorphic group's argument is no longer an
+            // unowned variable a later group may claim for its scheme.
+            if (types.owners.items[@backingInt(root)] == Type.unowned)
+                types.owners.items[@backingInt(root)] = groupOwner(self.current_group.?);
+            var content = types.get(root);
+            while (content == .mono) {
+                if (self.isCallableFree(content.mono.id)) break;
+                _ = try self.expandMonoRoot(root, content.mono);
+                root = types.rootCompressed(root);
+                content = types.get(root);
+            }
+            if (content == .mono) continue;
+            if ((try visited.getOrPut(root)).found_existing) continue;
+            if (types.owners.items[@backingInt(root)] == Type.unowned) {
+                types.owners.items[@backingInt(root)] = types.current_owner;
+            }
+            self.gen_children.clearRetainingCapacity();
+            try self.appendGeneralizationChildren(root);
+            try self.gen_stack.appendSlice(self.allocator, self.gen_children.items);
+        }
+    }
+
+    /// Whether `root` is a callable naming one of `group`'s own lambdas.
+    fn namesOwnLambda(self: *Solver, root: Type.TypeVarId, group: u32) bool {
+        const content = self.program.types.get(root);
+        const members = if (content == .lambda_set)
+            content.lambda_set
+        else if (content == .erased)
+            content.erased.members
+        else
+            return false;
+        const identity = Ast.Polymorphism.identity(group);
+        for (0..members.count()) |index| {
+            if (self.program.types.memberItem(members, index).inst == identity) return true;
+        }
+        return false;
+    }
+
+    /// The vars `root`'s content refers to, including the captures of its
+    /// members and the images of the instantiations they name, into
+    /// `gen_children`.
+    fn appendGeneralizationChildren(self: *Solver, root: Type.TypeVarId) Allocator.Error!void {
+        const types = &self.program.types;
+        const out = &self.gen_children;
+        switch (types.get(root)) {
+            .link => Common.invariant("Lambda Solved root returned a link"),
+            .unbound, .primitive, .zst, .hole, .mono => {},
+            .list, .box => |elem| try out.append(self.allocator, elem),
+            .tuple => |items| for (0..items.count()) |index| try out.append(self.allocator, types.spanItem(items, index)),
+            .record => |fields| for (0..fields.count()) |index| {
+                const field = types.fieldItem(fields, index);
+                try out.append(self.allocator, field.ty);
+                if (field.value_ty.get()) |value_ty| try out.append(self.allocator, value_ty);
+            },
+            .tag_union => |tags| for (0..tags.count()) |tag_index| {
+                const tag = types.tagItem(tags, tag_index);
+                for (0..tag.payloads.count()) |index| try out.append(self.allocator, types.spanItem(tag.payloads, index));
+            },
+            .func => |func| {
+                for (0..func.args.count()) |index| try out.append(self.allocator, types.spanItem(func.args, index));
+                try out.append(self.allocator, func.callable);
+                try out.append(self.allocator, func.ret);
+            },
+            .named => |named| {
+                for (0..named.args.count()) |index| try out.append(self.allocator, types.spanItem(named.args, index));
+                if (named.backing.get()) |backing| try out.append(self.allocator, backing.ty);
+                for (0..named.declared_order.count()) |index| switch (types.declaredFieldItem(named.declared_order, index)) {
+                    .named => {},
+                    .padding => |padding| try out.append(self.allocator, padding),
+                };
+            },
+            .lambda_set => |members| try self.appendMemberChildren(members),
+            .erased => |erased| {
+                try self.appendMemberChildren(erased.members);
+                if (erased.abi_fn) |abi_fn| try out.append(self.allocator, abi_fn);
+            },
+        }
+    }
+
+    fn appendMemberChildren(self: *Solver, members: Type.Span) Allocator.Error!void {
+        const types = &self.program.types;
+        const poly = &self.program.poly;
+        for (0..members.count()) |member_index| {
+            const member = types.memberItem(members, member_index);
+            for (0..member.captures.count()) |index| try self.gen_children.append(self.allocator, types.captureItem(member.captures, index).ty);
+            if (!poly.isIdentity(member.inst)) try self.gen_children.appendSlice(self.allocator, poly.instImages(member.inst));
         }
     }
 
     /// Seed erasure boundaries, then output and finalize every solved type.
     fn finishSolve(self: *Solver) Allocator.Error!void {
+        // Every type created from here on belongs to no binding group.
+        self.program.types.current_owner = Type.global_owner;
+        // Every group is solved, so the rows a digest reads are final; every
+        // callable erased below digests its function type at those rows too.
+        try self.refreshErasedSourceDigests();
         try self.markAbiBoundaryCallables();
 
         try self.program.layout_requests.ensureTotalCapacity(self.allocator, self.lifted.layout_requests.len);
@@ -730,24 +1463,24 @@ const Solver = struct {
             });
         }
 
-        try self.markForcedDynamicIteratorCallables();
+        var unreached_leaves = collections.DenseMap(MonoType.TypeId, Type.TypeVarId).init(self.allocator);
+        defer unreached_leaves.deinit();
 
         try self.program.expr_tys.ensureTotalCapacity(self.allocator, self.expr_tys.len);
         for (self.expr_tys, 0..) |maybe_ty, index| {
-            const ty = maybe_ty.get() orelse try self.monoLeaf(self.lifted.exprs[index].ty);
+            const ty = maybe_ty.get() orelse try self.unreachedLeaf(&unreached_leaves, self.lifted.exprs[index].ty);
             try self.program.expr_tys.append(self.allocator, self.program.types.rootCompressed(ty));
         }
 
         try self.program.pat_tys.ensureTotalCapacity(self.allocator, self.pat_tys.len);
         for (self.pat_tys, 0..) |maybe_ty, index| {
-            const ty = maybe_ty.get() orelse try self.monoLeaf(self.lifted.pats[index].ty);
+            const ty = maybe_ty.get() orelse try self.unreachedLeaf(&unreached_leaves, self.lifted.pats[index].ty);
             try self.program.pat_tys.append(self.allocator, self.program.types.rootCompressed(ty));
         }
 
-        try self.program.local_tys.ensureTotalCapacity(self.allocator, self.local_tys.len);
-        for (self.local_tys) |maybe_ty| {
-            const ty = maybe_ty.get() orelse Common.invariant("Lambda Solved local type slot was not initialized");
-            try self.program.local_tys.append(self.allocator, self.program.types.rootCompressed(ty));
+        try self.program.local_tys.ensureTotalCapacity(self.allocator, self.local_tys.len());
+        for (0..self.local_tys.len()) |index| {
+            try self.program.local_tys.append(self.allocator, self.program.types.rootCompressed(self.local_tys.get(index)));
         }
 
         for (self.program.layout_requests.items) |*request| {
@@ -758,12 +1491,45 @@ const Solver = struct {
         }
 
         try self.finalizeMonoLeaves();
-        try self.eraseCallablesHeldByBoxes();
+        try self.eraseCallablesHeldByBoxesFrom(0);
         // After finalization so the materialized clones' callable slots close
         // exactly as their eager counterparts always did.
         try self.closeUnfilledCallableSlots();
         try self.canonicalizeCallableMemberOrder();
         if (@import("builtin").mode == .debug) try self.verifyErasedBoundaries();
+    }
+
+    /// Give every erased callable that records the function type it was
+    /// erased from the digest of that type as solving left it. A binding
+    /// group's boundaries are erased when the group finishes, and a later
+    /// group's row joins can still widen that function type's rows.
+    fn refreshErasedSourceDigests(self: *Solver) Allocator.Error!void {
+        for (0..self.program.types.varCount()) |index| {
+            const ty: Type.TypeVarId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
+            const content = self.program.types.get(ty);
+            if (content != .erased) continue;
+            const abi_fn = content.erased.abi_fn orelse continue;
+            const digest = try self.solvedTypeDigest(abi_fn);
+            if (std.mem.eql(u8, &digest.bytes, &content.erased.source_fn_ty.bytes)) continue;
+            var refreshed = content.erased;
+            refreshed.source_fn_ty = digest;
+            try self.program.types.set(ty, .{ .erased = refreshed });
+        }
+    }
+
+    /// The type of an expression or pattern that solving never typed, because
+    /// no function body reaches it: the lazy leaf of its Monotype that every
+    /// such expression and pattern of that Monotype shares. Nothing unifies
+    /// one, and `finalizeMonoLeaves` gives every untouched leaf of one
+    /// Monotype the same clone, so one leaf stands for all of them.
+    fn unreachedLeaf(
+        self: *Solver,
+        leaves: *collections.DenseMap(MonoType.TypeId, Type.TypeVarId),
+        ty: MonoType.TypeId,
+    ) Allocator.Error!Type.TypeVarId {
+        const entry = try leaves.getOrPut(ty);
+        if (!entry.found_existing) entry.value_ptr.* = try self.monoLeaf(ty);
+        return entry.value_ptr.*;
     }
 
     /// Lambda sets key their members by lambda symbol, so two lifted
@@ -797,35 +1563,35 @@ const Solver = struct {
                     sorted_erased.members = span;
                     try self.program.types.set(ty, .{ .erased = sorted_erased });
                 },
-                .link, .unbound, .forall, .primitive, .zst, .hole, .func, .list, .box, .tuple, .record, .tag_union, .named, .mono => {},
+                .link, .unbound, .primitive, .zst, .hole, .func, .list, .box, .tuple, .record, .tag_union, .named, .mono => {},
             }
         }
     }
 
-    /// `members` sorted by lambda symbol in a new span, or null when it is
-    /// already sorted. Sets sharing a start are prefixes of one another, so a
-    /// set is never sorted in place.
+    /// `members` sorted by lambda symbol and instantiation in a new span, or
+    /// null when it is already sorted. Sets sharing a start are prefixes of
+    /// one another, so a set is never sorted in place.
     fn canonicalMemberSpan(self: *Solver, members: Type.Span, sorted: *std.ArrayList(Type.FnMember)) Allocator.Error!?Type.Span {
         self.countWork(.ordered_members, members.count());
         if (members.count() < 2) return null;
         const types = &self.program.types;
         const ascending = for (1..members.count()) |index| {
-            if (@backingInt(types.memberItem(members, index - 1).lambda) >= @backingInt(types.memberItem(members, index).lambda)) break false;
+            if (memberKey(types.memberItem(members, index - 1)) >= memberKey(types.memberItem(members, index))) break false;
         } else true;
         if (ascending) return null;
 
         sorted.clearRetainingCapacity();
         try sorted.ensureTotalCapacity(self.allocator, members.count());
         for (0..members.count()) |index| sorted.appendAssumeCapacity(types.memberItem(members, index));
-        std.mem.sort(Type.FnMember, sorted.items, {}, memberLambdaLessThan);
+        std.mem.sort(Type.FnMember, sorted.items, {}, memberLessThan);
         for (1..sorted.items.len) |index| {
-            if (sorted.items[index - 1].lambda == sorted.items[index].lambda) Common.invariant("lambda set repeated a member");
+            if (memberKey(sorted.items[index - 1]) == memberKey(sorted.items[index])) Common.invariant("lambda set repeated a member");
         }
         return try types.addMembers(sorted.items);
     }
 
-    fn memberLambdaLessThan(_: void, lhs: Type.FnMember, rhs: Type.FnMember) bool {
-        return @backingInt(lhs.lambda) < @backingInt(rhs.lambda);
+    fn memberLessThan(_: void, lhs: Type.FnMember, rhs: Type.FnMember) bool {
+        return memberKey(lhs) < memberKey(rhs);
     }
 
     /// Every function value a boundary commits must be erased once solving
@@ -850,7 +1616,6 @@ const Solver = struct {
         for (0..self.program.types.varCount()) |index| {
             const ty: Type.TypeVarId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
             const content = self.program.types.get(ty);
-            if (content == .named and content.named.def.iterator_representation == .forced_dynamic) try pending.append(self.allocator, ty);
             if (content == .box) try pending.append(self.allocator, ty);
         }
 
@@ -863,7 +1628,7 @@ const Solver = struct {
                     Common.invariant("callable-bearing Monotype leaf survived Lambda Solved unexpanded at an erasure boundary");
                 },
                 .link => Common.invariant("Lambda Solved root returned a link"),
-                .unbound, .forall, .primitive, .zst, .hole => {},
+                .unbound, .primitive, .zst, .hole => {},
                 .erased => |erased| try self.appendCallableCaptureTypes(erased.members, &pending),
                 .lambda_set => |members| try self.appendCallableCaptureTypes(members, &pending),
                 .func => |func| {
@@ -878,7 +1643,7 @@ const Solver = struct {
                 .record => |fields| for (0..fields.count()) |index| {
                     const field = types.fieldItem(fields, index);
                     try pending.append(self.allocator, field.ty);
-                    if (field.value_ty) |value_ty| try pending.append(self.allocator, value_ty);
+                    if (field.value_ty.get()) |value_ty| try pending.append(self.allocator, value_ty);
                 },
                 .tag_union => |tags| for (0..tags.count()) |tag_index| {
                     const tag = types.tagItem(tags, tag_index);
@@ -886,7 +1651,7 @@ const Solver = struct {
                 },
                 .named => |named| {
                     for (0..named.args.count()) |index| try pending.append(self.allocator, types.spanItem(named.args, index));
-                    if (named.backing) |backing| try pending.append(self.allocator, backing.ty);
+                    if (named.backing.get()) |backing| try pending.append(self.allocator, backing.ty);
                 },
             }
         }
@@ -899,7 +1664,7 @@ const Solver = struct {
         try pending.append(self.allocator, content.func.ret);
     }
 
-    fn functionType(self: *Solver, fn_: Lifted.Fn) Allocator.Error!Type.TypeVarId {
+    fn functionType(self: *Solver, fn_: Lifted.Fn, inst: Type.InstId) Allocator.Error!Type.TypeVarId {
         const arg_locals = self.lifted.typedLocalSpan(fn_.args);
         const capture_locals = self.lifted.typedLocalSpan(fn_.captures);
         const captures = try self.program.types.addCaptureSlots(capture_locals.len);
@@ -908,9 +1673,9 @@ const Solver = struct {
             slot.* = .{
                 .local = capture.local,
                 .symbol = local.symbol,
-                .binder = local.identity.binder(),
-                .capture_id = local.identity.captureId(),
-                .checked_capture_id = local.identity.checkedCaptureId(),
+                .binder = .of(local.identity.binder()),
+                .capture_id = .of(local.identity.captureId()),
+                .checked_capture_id = .of(local.identity.checkedCaptureId()),
                 .capture_kind = local.capture_kind,
                 .ty = self.localTy(capture.local),
             };
@@ -920,29 +1685,9 @@ const Solver = struct {
         const members = [_]Type.FnMember{.{
             .lambda = fn_.symbol,
             .captures = capture_span,
+            .inst = inst,
         }};
         const callable = try self.program.types.add(.{ .lambda_set = try self.program.types.addMembers(&members) });
-
-        if (fn_.signature) |signature| {
-            const fn_ty = try self.monoLeaf(signature);
-            const content = try self.resolvedContent(fn_ty);
-            if (std.meta.activeTag(content) != .func) Common.invariant("producer-authored lifted function signature was not a function");
-            const func = content.func;
-            if (func.args.count() != arg_locals.len) {
-                Common.invariant("producer-authored lifted function signature arity changed before Lambda Solved");
-            }
-            for (arg_locals, 0..) |arg, i| {
-                const local = self.lifted.locals[@backingInt(arg.local)];
-                if (@import("builtin").mode == .debug and
-                    !try self.sameMonoType(local.ty, arg.ty))
-                {
-                    Common.invariant("Lambda Solved function argument type differed from its local type");
-                }
-                try self.unify(self.localTy(arg.local), self.program.types.spanItem(func.args, i));
-            }
-            try self.unify(func.callable, callable);
-            return self.program.types.rootCompressed(fn_ty);
-        }
 
         if (@import("builtin").mode == .debug) for (arg_locals) |arg| {
             const local = self.lifted.locals[@backingInt(arg.local)];
@@ -953,11 +1698,75 @@ const Solver = struct {
         const args = try self.program.types.addSpanSlots(arg_locals.len);
         for (arg_locals, args.slots) |arg, *slot| slot.* = self.localTy(arg.local);
 
-        return try self.program.types.add(.{ .func = .{
+        const fn_ty = try self.program.types.add(.{ .func = .{
             .args = args.span,
             .callable = callable,
             .ret = try self.lowerTypeFresh(fn_.ret),
         } });
+        switch (fn_.body) {
+            .roc => {},
+            .hosted => |vars| try self.relateSignatureVars(fn_ty, self.lifted.signatureVarSteps(vars)),
+        }
+        return fn_ty;
+    }
+
+    /// A hosted function has no body to carry values between its signature's
+    /// positions, so its producer lists the positions of each declaration
+    /// variable (`Mono.SignatureVarStep`) and they are unified here: a row
+    /// join or erasure reaching one reaches every other, as it would through
+    /// a body that returned the value it took. Registration runs before any
+    /// body is solved, so every position's content still has its Monotype's
+    /// children in order, which the child indices count.
+    fn relateSignatureVars(self: *Solver, fn_ty: Type.TypeVarId, steps: []const Lifted.SignatureVarStep) Allocator.Error!void {
+        if (steps.len == 0) return;
+        var class_vars = std.ArrayList(?Type.TypeVarId).empty;
+        defer class_vars.deinit(self.allocator);
+        var index: usize = 0;
+        while (index < steps.len) {
+            const class = switch (steps[index]) {
+                .occurrence => |class| class,
+                .child => Common.invariant("hosted signature variable path began without its occurrence"),
+            };
+            index += 1;
+            var position = fn_ty;
+            while (index < steps.len) : (index += 1) {
+                switch (steps[index]) {
+                    .occurrence => break,
+                    .child => |child| position = try self.signatureChild(position, child),
+                }
+            }
+            if (class >= class_vars.items.len) try class_vars.appendNTimes(self.allocator, null, class + 1 - class_vars.items.len);
+            if (class_vars.items[class]) |first| {
+                try self.unify(first, position);
+            } else {
+                class_vars.items[class] = position;
+            }
+        }
+    }
+
+    /// The child of `ty` at a `Mono.SignatureVarStep.child` index.
+    fn signatureChild(self: *Solver, ty: Type.TypeVarId, index: u32) Allocator.Error!Type.TypeVarId {
+        const types = &self.program.types;
+        switch (try self.resolvedContent(ty)) {
+            .func => |func| {
+                if (index < func.args.count()) return types.spanItem(func.args, index);
+                if (index == func.args.count()) return func.ret;
+            },
+            .list, .box => |elem| if (index == 0) return elem,
+            .record => |fields| if (index < fields.count()) return types.fieldItem(fields, index).ty,
+            .tuple => |items| if (index < items.count()) return types.spanItem(items, index),
+            .tag_union => |tags| {
+                var remaining = index;
+                for (0..tags.count()) |tag_index| {
+                    const payloads = types.tagItem(tags, tag_index).payloads;
+                    if (remaining < payloads.count()) return types.spanItem(payloads, remaining);
+                    remaining -= @intCast(payloads.count());
+                }
+            },
+            .named => |named| if (index < named.args.count()) return types.spanItem(named.args, index),
+            .link, .unbound, .primitive, .lambda_set, .erased, .zst, .hole, .mono => {},
+        }
+        Common.invariant("hosted signature variable path left its function type");
     }
 
     fn fnRetType(self: *Solver, fn_id: Lifted.FnId) Type.TypeVarId {
@@ -970,6 +1779,7 @@ const Solver = struct {
 
     fn solveFn(self: *Solver, fn_id: Lifted.FnId, fn_: Lifted.Fn) Allocator.Error!void {
         defer self.compatibility_proofs.clear(self.allocator);
+        self.current_fn = fn_id;
         const fn_ty = self.program.fn_tys.items[@backingInt(fn_id)];
         const fn_content = self.program.types.rootContentCompressed(fn_ty);
         if (std.meta.activeTag(fn_content) != .func) Common.invariant("Lambda Solved function table contains a non-function type");
@@ -996,9 +1806,12 @@ const Solver = struct {
     }
 
     /// Host-facing function schemas use the erased callable representation for
-    /// every callable value reachable from an argument or result. Seed that
-    /// explicit boundary requirement after ordinary body constraints have
-    /// unified, but before unresolved callable slots are closed as finite.
+    /// every callable value reachable from an argument or result. A hosted
+    /// function's signature is first marked when its binding group finishes
+    /// (`finishBindingGroup`); this walk runs after every body has unified,
+    /// before unresolved callable slots are closed as finite. A root's ABI is
+    /// a property of the request naming the function, not of any binding
+    /// group, so platform and hosted roots are marked only here.
     fn markAbiBoundaryCallables(self: *Solver) Allocator.Error!void {
         for (self.lifted.fns, 0..) |fn_, index| {
             if (fn_.body != .hosted) continue;
@@ -1071,7 +1884,6 @@ const Solver = struct {
                 .mono => {},
                 .link => Common.invariant("Lambda Solved root returned a link"),
                 .unbound,
-                .forall,
                 .primitive,
                 .zst,
                 .hole,
@@ -1086,7 +1898,7 @@ const Solver = struct {
                 .record => |fields| for (0..fields.count()) |index| {
                     const field = types.fieldItem(fields, index);
                     try pending.append(self.allocator, field.ty);
-                    if (field.value_ty) |value_ty| try pending.append(self.allocator, value_ty);
+                    if (field.value_ty.get()) |value_ty| try pending.append(self.allocator, value_ty);
                 },
                 .tag_union => |tags| for (0..tags.count()) |tag_index| {
                     const tag = types.tagItem(tags, tag_index);
@@ -1094,7 +1906,7 @@ const Solver = struct {
                 },
                 .named => |named| {
                     for (0..named.args.count()) |index| try pending.append(self.allocator, types.spanItem(named.args, index));
-                    if (named.backing) |backing| try pending.append(self.allocator, backing.ty);
+                    if (named.backing.get()) |backing| try pending.append(self.allocator, backing.ty);
                 },
                 .lambda_set => |members| try self.appendCallableCaptureTypes(members, pending),
                 .erased => |erased| try self.appendCallableCaptureTypes(erased.members, pending),
@@ -1114,7 +1926,6 @@ const Solver = struct {
             .erased,
             => try pending.append(self.allocator, root),
             .link,
-            .forall,
             .primitive,
             .named,
             .record,
@@ -1345,8 +2156,8 @@ const Solver = struct {
             },
             .lambda, .def_ref, .fn_def => Common.invariant("pre-lift function expression reached Lambda Solved"),
             .fn_ref => |ref| {
-                if (cursor == 0) try self.unify(expected, self.program.fn_tys.items[@backingInt(ref.fn_id)]);
-                return try self.captureRequest(ref.fn_id, ref.captures, cursor);
+                if (cursor == 0) try self.unify(expected, try self.referenceFnType(expr_id, ref.fn_id));
+                return try self.captureRequest(expr_id, ref.fn_id, ref.captures, cursor);
             },
             .call_value => |call| {
                 if (cursor == 0) return .{ .expr = .{ .id = call.callee } };
@@ -1368,11 +2179,11 @@ const Solver = struct {
                 }
                 switch (Lifted.directCallee(call)) {
                     .local => |callee| {
-                        const func = try self.functionShape(self.program.fn_tys.items[@backingInt(callee)]);
+                        const func = try self.functionShape(try self.referenceFnType(expr_id, callee));
                         if (func.args.count() != args.len) Common.invariant("procedure call arity differs from its checked type");
                         if (cursor == 0) try self.unify(expected, func.ret);
                         if (cursor < args.len) return .{ .expr = .{ .id = args[cursor], .expected = self.program.types.spanItem(func.args, cursor) } };
-                        return try self.captureRequest(callee, call.captures, cursor - args.len);
+                        return try self.captureRequest(expr_id, callee, call.captures, cursor - args.len);
                     },
                 }
             },
@@ -1431,7 +2242,7 @@ const Solver = struct {
                         },
                         .guard => {
                             frame.match_phase = .body;
-                            if (branch.guard) |guard| return .{ .expr = .{ .id = guard } };
+                            if (branch.guard.get()) |guard| return .{ .expr = .{ .id = guard } };
                         },
                         .body => {
                             frame.match_phase = .next_branch;
@@ -1606,13 +2417,13 @@ const Solver = struct {
         }
     }
 
-    fn captureRequest(self: *Solver, fn_id: Lifted.FnId, span: Lifted.Span(Lifted.CaptureOperand), index: usize) Allocator.Error!?ExprRequest {
+    fn captureRequest(self: *Solver, expr_id: Lifted.ExprId, fn_id: Lifted.FnId, span: Lifted.Span(Lifted.CaptureOperand), index: usize) Allocator.Error!?ExprRequest {
         const captures = self.liftedCapturesForFn(fn_id);
         const operands = self.lifted.captureOperandSpan(span);
         if (captures.len != operands.len) Common.invariant("capture operand count differs from its target");
         if (index == operands.len) return null;
         if (operands[index].id != self.lifted.captureIdOfLocal(captures[index].local)) Common.invariant("capture operand CaptureId did not match its slot");
-        return .{ .expr = .{ .id = operands[index].value, .expected = self.localTy(captures[index].local) } };
+        return .{ .expr = .{ .id = operands[index].value, .expected = try self.referenceVarType(expr_id, fn_id, self.localTy(captures[index].local)) } };
     }
 
     fn bindPattern(self: *Solver, pat_id: Lifted.PatId, value_ty: Type.TypeVarId) Allocator.Error!void {
@@ -1726,7 +2537,7 @@ const Solver = struct {
                 const steps = self.lifted.strPatternStepSpan(str.steps);
                 var step_index = index;
                 while (step_index < steps.len) : (step_index += 1) {
-                    if (steps[step_index].capture) |capture| {
+                    if (steps[step_index].capture.get()) |capture| {
                         children.index = step_index + 1;
                         return .{ .pat = capture, .value_ty = children.ty };
                     }
@@ -1748,7 +2559,7 @@ const Solver = struct {
                 const pats = self.lifted.patSpan(list.patterns);
                 if (index < pats.len) return .{ .pat = pats[index], .value_ty = children.elem_ty };
                 // A captured rest is itself a list with the same element type.
-                if (index == pats.len) if (list.rest) |rest| if (rest.pattern) |rest_pattern| return .{ .pat = rest_pattern, .value_ty = children.ty };
+                if (index == pats.len) if (list.rest.get()) |rest| if (rest.pattern.get()) |rest_pattern| return .{ .pat = rest_pattern, .value_ty = children.ty };
                 return null;
             },
             .tag => |tag| {
@@ -1768,7 +2579,7 @@ const Solver = struct {
         // `Fields` or `Field` nominal, whose backing is compiler-generated.
         // Preserve that explicit generated backing deterministically;
         // structural size is not an authority signal.
-        self.program.types.setLink(expected, generated);
+        try self.program.types.setLink(expected, generated);
     }
 
     fn expectExpr(self: *Solver, expr_id: Lifted.ExprId, expected: Type.TypeVarId) Allocator.Error!Type.TypeVarId {
@@ -1787,10 +2598,10 @@ const Solver = struct {
         const ty = if (tag == .local)
             self.localTy(expr.data.local)
         else if (tag == .fn_ref)
-            self.program.fn_tys.items[@backingInt(expr.data.fn_ref.fn_id)]
+            try self.referenceFnType(expr_id, expr.data.fn_ref.fn_id)
         else if (tag == .call_proc and !expr.data.call_proc.demand_shaped)
             switch (Lifted.directCallee(expr.data.call_proc)) {
-                .local => |callee| (try self.functionShape(self.program.fn_tys.items[@backingInt(callee)])).ret,
+                .local => |callee| (try self.functionShape(try self.referenceFnType(expr_id, callee))).ret,
             }
         else
             try self.lowerTypeFresh(expr.ty);
@@ -1810,7 +2621,7 @@ const Solver = struct {
         const ty = if (tag == .local)
             self.localTy(expr.data.local)
         else if (tag == .fn_ref)
-            self.program.fn_tys.items[@backingInt(expr.data.fn_ref.fn_id)]
+            try self.referenceFnType(expr_id, expr.data.fn_ref.fn_id)
         else
             expected;
         try self.unify(ty, expected);
@@ -1849,7 +2660,7 @@ const Solver = struct {
     }
 
     fn localTy(self: *Solver, local: Lifted.LocalId) Type.TypeVarId {
-        return self.local_tys[@backingInt(local)].get() orelse Common.invariant("Lambda Solved local reached solver without a type slot");
+        return self.local_tys.get(@backingInt(local));
     }
 
     /// The enclosing function's solved return slot, carried from where its
@@ -1862,29 +2673,6 @@ const Solver = struct {
             Common.invariant("return target type differed from enclosing function return type");
         }
         return context.solved_ret;
-    }
-
-    fn markForcedDynamicIteratorCallables(self: *Solver) Allocator.Error!void {
-        self.program.types.compressAllRoots();
-        // Expanding a leaf appends fresh child vars, so the bound is re-read
-        // every iteration and an expanded var is revisited in place.
-        var index: usize = 0;
-        while (index < self.program.types.varCount()) : (index += 1) {
-            const ty: Type.TypeVarId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
-            if (self.program.types.rootCompressed(ty) != ty) continue;
-            const content = self.program.types.get(ty);
-            const tag = std.meta.activeTag(content);
-            if (tag == .named) {
-                if (content.named.def.iterator_representation == .forced_dynamic) {
-                    try self.markErasedCallablesReachedByType(ty);
-                }
-            } else if (tag == .mono) {
-                if (self.contains_forced_dynamic.isSet(@backingInt(content.mono.id))) {
-                    _ = try self.expandMonoRoot(ty, content.mono);
-                    index -= 1;
-                }
-            }
-        }
     }
 
     fn sameMonoType(self: *Solver, a: MonoType.TypeId, b: MonoType.TypeId) Allocator.Error!bool {
@@ -1935,18 +2723,19 @@ const Solver = struct {
         }
     }
 
-    /// Erase every function any box holds, including a box whose type no
-    /// operation of this program touches and whose callable slots would
-    /// otherwise close as empty lambda sets. A specialization request whose
+    /// Erase every function held by a box among the types from `start` on,
+    /// including a box whose type no operation of this program touches and
+    /// whose callable slots would otherwise close as empty lambda sets. A
+    /// specialization request whose
     /// function types all sit inside a `Box` is closed, so its key must name
     /// the same solved types in every program. One traversal covers every box:
     /// marking a root twice changes nothing, and a callable-free leaf ends
     /// the walk where it stands. Expanding a leaf appends fresh vars, so the
     /// bound is re-read every iteration.
-    fn eraseCallablesHeldByBoxes(self: *Solver) Allocator.Error!void {
+    fn eraseCallablesHeldByBoxesFrom(self: *Solver, start: usize) Allocator.Error!void {
         var visited = self.solved_set_pool.acquire();
         defer self.solved_set_pool.release(&visited);
-        var index: usize = 0;
+        var index: usize = start;
         while (index < self.program.types.varCount()) : (index += 1) {
             const ty: Type.TypeVarId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
             const content = self.program.types.get(ty);
@@ -1990,7 +2779,7 @@ const Solver = struct {
             switch (resolved) {
                 .mono => Common.invariant("lazy Monotype leaf reached erased-callable marking unexpanded"),
                 .link => Common.invariant("Lambda Solved root returned a link"),
-                .unbound, .forall, .primitive, .zst, .hole => {},
+                .unbound, .primitive, .zst, .hole => {},
                 .erased => |erased| try self.appendCallableCaptureTypes(erased.members, &pending),
                 .func => |func| {
                     // An erased callable already has this marking's effect.
@@ -2010,7 +2799,7 @@ const Solver = struct {
                 .record => |fields| for (0..fields.count()) |index| {
                     const field = types.fieldItem(fields, index);
                     try pending.append(self.allocator, field.ty);
-                    if (field.value_ty) |value_ty| try pending.append(self.allocator, value_ty);
+                    if (field.value_ty.get()) |value_ty| try pending.append(self.allocator, value_ty);
                 },
                 .tag_union => |tags| for (0..tags.count()) |tag_index| {
                     const tag = types.tagItem(tags, tag_index);
@@ -2018,7 +2807,7 @@ const Solver = struct {
                 },
                 .named => |named| {
                     for (0..named.args.count()) |index| try pending.append(self.allocator, types.spanItem(named.args, index));
-                    if (named.backing) |backing| try pending.append(self.allocator, backing.ty);
+                    if (named.backing.get()) |backing| try pending.append(self.allocator, backing.ty);
                 },
                 .lambda_set => |members| try self.appendCallableCaptureTypes(members, &pending),
             }
@@ -2042,38 +2831,49 @@ const Solver = struct {
     const MonoLeaf = std.meta.fieldInfo(Type.Content, .mono).type;
 
     /// Materialize a lazy leaf's root one level in place: children become new
-    /// leaves and function callable slots start unbound, exactly as an eager
-    /// clone's would. The leaf's clone context ties recursive back-references
-    /// to their existing vars, so a recursive Monotype materializes as the
-    /// same cyclic graph an eager clone produced.
+    /// leaves and function callable slots start unbound. The leaf's clone
+    /// context ties recursive back-references to their existing vars, so a
+    /// recursive Monotype materializes as a cyclic graph with one var per
+    /// type of each instance of its cycle. A leaf that lies on a cycle and
+    /// has no context yet begins a new instance of that cycle; any other
+    /// leaf without a context expands in none, since nothing beneath it can
+    /// lead back to it (`TypeCloner.existingClone`).
     fn expandMonoRoot(self: *Solver, root: Type.TypeVarId, leaf: MonoLeaf) Allocator.Error!Type.Content {
         self.countWork(.expansions, 1);
+        // A leaf's parts belong to whoever owns the leaf, whichever group's
+        // solving first reads them.
+        const outer_owner = self.program.types.current_owner;
+        self.program.types.current_owner = self.program.types.ownerOf(root);
+        defer self.program.types.current_owner = outer_owner;
         const sharing = self.leafSharing(leaf.id);
-        const ctx: u32 = if (leaf.ctx != Type.no_leaf_context) leaf.ctx else blk: {
-            if (sharing == .shared) break :blk try self.sharedLeafContext();
-            break :blk try self.newLeafContext();
+        const ctx: collections.OptionalU32 = if (leaf.ctx != .none) leaf.ctx else switch (sharing) {
+            .shared => .some(try self.sharedLeafContext()),
+            .positional => .none,
+            .context => if (self.cycle_components[@backingInt(leaf.id)] != .none)
+                .some(try self.newLeafContext())
+            else
+                .none,
         };
-        // Expanding or joining a registered leaf retires it from its
-        // context's unexpanded leaves.
-        self.retireContextLeaf(leaf);
-        if (sharing != .positional) {
-            if (self.leaf_contexts.items[ctx].get(leaf.id)) |existing| {
+        if (sharing != .positional) if (ctx.get()) |context| {
+            if (self.leaf_contexts.items[context].get(leaf.id)) |existing| {
                 const existing_root = self.program.types.rootCompressed(existing);
                 if (existing_root != root) {
-                    self.program.types.setLink(root, existing_root);
+                    try self.program.types.setLink(root, existing_root);
                     return try self.resolvedContentAt(existing_root);
                 }
             } else {
-                try self.leaf_contexts.items[ctx].put(leaf.id, root);
+                try self.leaf_contexts.items[context].put(leaf.id, root);
             }
-        }
+        };
         var cloner = TypeCloner.init(self);
         cloner.lazy_ctx = ctx;
+        cloner.lazy_parent = .some(leaf.id);
         defer cloner.deinit();
         const mono_content = self.lifted.types.get(leaf.id);
         // Only type arguments need ties to occurrences in the backing. A
-        // non-generic named type has no such ties to preserve.
-        cloner.arg_scope = if (mono_content == .named and self.contains_tag_row.isSet(@backingInt(leaf.id)))
+        // non-generic named type has no such ties to preserve, and a
+        // clone-invariant one has no occurrence a tie could change.
+        cloner.arg_scope = if (mono_content == .named and !self.isCloneInvariant(leaf.id))
             if (mono_content.named.args.len == 0) null else .{ .id = try self.newArgScope(), .registers = true }
         else if (self.leaf_arg_scopes.get(root)) |scope|
             .{ .id = scope, .registers = false }
@@ -2085,11 +2885,9 @@ const Solver = struct {
         return content;
     }
 
-    /// Whether clones of this Monotype carry no callable slot and no
-    /// forced-dynamic iterator.
+    /// Whether clones of this Monotype carry no callable slot.
     fn isCallableFree(self: *const Solver, ty: MonoType.TypeId) bool {
-        const raw_id = @backingInt(ty);
-        return !self.contains_callable.isSet(raw_id) and !self.contains_forced_dynamic.isSet(raw_id);
+        return !self.contains_callable.isSet(@backingInt(ty));
     }
 
     /// Whether every clone of this Monotype solves identically: it is
@@ -2112,17 +2910,20 @@ const Solver = struct {
         /// occurrence in the program.
         shared,
         /// Callable-free, holding a tag row a row join can change, and
-        /// reaching no cycle: each
-        /// occurrence is its own clone, in no context, and its own expansion
-        /// opens a context of its own. Rows join where values flow (design.md
-        /// "Row Joins"), and two occurrences of one Monotype are two positions
-        /// whose values flow to different places; tying them would join every
-        /// row either reaches. No cycle can lead back to the occurrence, so
-        /// nothing needs the tie.
+        /// reaching no cycle: each occurrence is its own clone, in no
+        /// context. Rows join where values flow (design.md "Row Joins"), and
+        /// two occurrences of one Monotype are two positions whose values flow
+        /// to different places; tying them would join every row either
+        /// reaches. No cycle can lead back to the occurrence, so nothing needs
+        /// the tie.
         positional,
-        /// Callable-bearing, or a row that lies on a cycle: occurrences within
-        /// one clone context are one clone, which ties a recursive type's
-        /// back-references to the var they recur into.
+        /// Callable-bearing, or a row that reaches a cycle: occurrences within
+        /// one clone context are one clone. A context instantiates one cycle,
+        /// which ties a
+        /// recursive type's back-references to the var they recur into; an
+        /// occurrence on no cycle with its parent is its own clone, for the
+        /// same reason a positional one is: callable slots join where values
+        /// flow.
         context,
     };
 
@@ -2180,23 +2981,13 @@ const Solver = struct {
 
     fn newLeafContext(self: *Solver) Allocator.Error!u32 {
         const index: u32 = @intCast(self.leaf_contexts.items.len);
-        try self.leaf_context_shapes.ensureUnusedCapacity(self.allocator, 1);
         try self.leaf_contexts.append(self.allocator, collections.DenseMap(MonoType.TypeId, Type.TypeVarId).init(self.allocator));
-        self.leaf_context_shapes.appendAssumeCapacity(.{});
         return index;
-    }
-
-    /// A leaf registered in a callable-bearing clone context can no longer
-    /// expand there once it expands or joins another class.
-    fn retireContextLeaf(self: *Solver, leaf: MonoLeaf) void {
-        if (leaf.ctx == Type.no_leaf_context) return;
-        if (self.shared_leaf_context == leaf.ctx) return;
-        self.leaf_context_shapes.items[leaf.ctx].unexpanded -= 1;
     }
 
     fn registerNamedBacking(self: *Solver, content: Type.Content) void {
         if (content == .named) {
-            if (content.named.backing) |backing| self.program.types.markNamedBacking(backing.ty);
+            if (content.named.backing.get()) |backing| self.program.types.markNamedBacking(backing.ty);
         }
     }
 
@@ -2213,9 +3004,8 @@ const Solver = struct {
     /// Replace every output-reachable lazy leaf with a link to a materialized
     /// clone so program views never observe one. A leaf that survived solving
     /// was never unified: its clone's callable slots are erased under a box
-    /// and otherwise close empty, and its forced-dynamic marks depend only on
-    /// its Monotype, so every untouched leaf of one Monotype shares one
-    /// clone, callable-bearing or not.
+    /// and otherwise close empty, so every untouched leaf of one Monotype
+    /// shares one clone, callable-bearing or not.
     fn finalizeMonoLeaves(self: *Solver) Allocator.Error!void {
         var visited = collections.DenseMap(Type.TypeVarId, void).init(self.allocator);
         defer visited.deinit();
@@ -2238,9 +3028,9 @@ const Solver = struct {
                 .link => Common.invariant("Lambda Solved root returned a link"),
                 .mono => |leaf| {
                     const clone = try self.finalMonoClone(leaf.id);
-                    self.program.types.setLink(root, self.program.types.rootCompressed(clone));
+                    try self.program.types.setLink(root, self.program.types.rootCompressed(clone));
                 },
-                .unbound, .forall, .primitive, .zst, .hole => {},
+                .unbound, .primitive, .zst, .hole => {},
                 .list, .box => |elem| try work.append(self.allocator, elem),
                 .tuple => |items| for (0..items.count()) |index| {
                     try work.append(self.allocator, self.program.types.spanItem(items, index));
@@ -2248,7 +3038,7 @@ const Solver = struct {
                 .record => |fields| for (0..fields.count()) |index| {
                     const field = self.program.types.fieldItem(fields, index);
                     try work.append(self.allocator, field.ty);
-                    if (field.value_ty) |value_ty| try work.append(self.allocator, value_ty);
+                    if (field.value_ty.get()) |value_ty| try work.append(self.allocator, value_ty);
                 },
                 .tag_union => |tags| for (0..tags.count()) |tag_index| {
                     const tag = self.program.types.tagItem(tags, tag_index);
@@ -2267,7 +3057,7 @@ const Solver = struct {
                     for (0..named.args.count()) |index| {
                         try work.append(self.allocator, self.program.types.spanItem(named.args, index));
                     }
-                    if (named.backing) |backing| try work.append(self.allocator, backing.ty);
+                    if (named.backing.get()) |backing| try work.append(self.allocator, backing.ty);
                     for (0..named.declared_order.count()) |index| switch (self.program.types.declaredFieldItem(named.declared_order, index)) {
                         .named => {},
                         .padding => |padding_ty| try work.append(self.allocator, padding_ty),
@@ -2290,15 +3080,12 @@ const Solver = struct {
     }
 
     /// Materialized clone for a leaf that survived solving, shared with every
-    /// other untouched leaf of the same Monotype and self-marking for
-    /// forced-dynamic iterator content.
+    /// other untouched leaf of the same Monotype.
     fn finalMonoClone(self: *Solver, id: MonoType.TypeId) Allocator.Error!Type.TypeVarId {
         var cloner = TypeCloner.init(self);
         cloner.share = true;
         defer cloner.deinit();
-        const lowered = try cloner.lower(id);
-        try cloner.markForcedDynamicCallables();
-        return lowered;
+        return try cloner.lower(id);
     }
 
     fn listElem(self: *Solver, ty: Type.TypeVarId) Allocator.Error!Type.TypeVarId {
@@ -2378,7 +3165,7 @@ const Solver = struct {
                     }
                     Common.invariant("tag was absent from its static Monotype row");
                 },
-                .named => |named| current = (named.backing orelse Common.invariant("tag operation's static type named no backing row")).ty,
+                .named => |named| current = (named.backing.get() orelse Common.invariant("tag operation's static type named no backing row")).ty,
                 .primitive, .record, .tuple, .list, .box, .func, .erased, .zst, .hole => Common.invariant("tag operation's static type was not a tag union"),
             }
         }
@@ -2461,20 +3248,23 @@ const Solver = struct {
             const right_content = try self.resolvedContentAt(right);
             const left_tag = std.meta.activeTag(left_content);
             const right_tag = std.meta.activeTag(right_content);
-            if (left_tag == .unbound or left_tag == .forall or right_tag == .unbound or right_tag == .forall) continue;
+            if (left_tag == .unbound or right_tag == .unbound) continue;
             // A named type and a bare structure are a lifted pair, which
-            // unification relates through the named type's backing.
+            // unification relates through the named type's backing when it
+            // may read that backing, and not at all otherwise.
             if (left_tag == .named and right_tag != .named) {
-                if (left_content.named.backing) |backing| try work.append(self.allocator, .{ .first = backing.ty, .second = right });
+                const backing = liftedPairBacking(left_content) orelse return self.rejectCompatibility(UnifyPair.init(root_a, root_b), epoch, committable);
+                try work.append(self.allocator, .{ .first = backing, .second = right });
                 continue;
             }
             if (right_tag == .named and left_tag != .named) {
-                if (right_content.named.backing) |backing| try work.append(self.allocator, .{ .first = left, .second = backing.ty });
+                const backing = liftedPairBacking(right_content) orelse return self.rejectCompatibility(UnifyPair.init(root_a, root_b), epoch, committable);
+                try work.append(self.allocator, .{ .first = left, .second = backing });
                 continue;
             }
             if (left_tag != right_tag) return self.rejectCompatibility(UnifyPair.init(root_a, root_b), epoch, committable);
             switch (left_content) {
-                .link, .mono, .unbound, .forall => unreachable, // resolvedContentAt follows links and monos, and unbound/forall pairs continued above
+                .link, .mono, .unbound => unreachable, // resolvedContentAt follows links and monos, and unbound pairs continued above
                 .primitive => |prim| if (prim != right_content.primitive) return self.rejectCompatibility(UnifyPair.init(root_a, root_b), epoch, committable),
                 .zst, .hole, .lambda_set, .erased, .tag_union => {},
                 .list => |elem| try work.append(self.allocator, .{ .first = elem, .second = right_content.list }),
@@ -2493,9 +3283,9 @@ const Solver = struct {
                         const field = self.program.types.fieldItem(fields, index);
                         const right_field = self.program.types.fieldItem(right_fields, index);
                         if (field.name != right_field.name) return self.rejectCompatibility(UnifyPair.init(root_a, root_b), epoch, committable);
-                        if ((field.value_ty == null) != (right_field.value_ty == null)) return self.rejectCompatibility(UnifyPair.init(root_a, root_b), epoch, committable);
+                        if ((field.value_ty.get() == null) != (right_field.value_ty.get() == null)) return self.rejectCompatibility(UnifyPair.init(root_a, root_b), epoch, committable);
                         try work.append(self.allocator, .{ .first = field.ty, .second = right_field.ty });
-                        if (field.value_ty) |value_ty| try work.append(self.allocator, .{ .first = value_ty, .second = right_field.value_ty.? });
+                        if (field.value_ty.get()) |value_ty| try work.append(self.allocator, .{ .first = value_ty, .second = right_field.value_ty.get().? });
                     }
                 },
                 .func => |func| {
@@ -2509,8 +3299,8 @@ const Solver = struct {
                 .named => |named| {
                     const right_named = right_content.named;
                     // Named types with different declarations have relations
-                    // of their own (iterator views, opaque views); only a pair
-                    // of one declaration is examined further.
+                    // of their own (opaque views); only a pair of one
+                    // declaration is examined further.
                     if (!std.meta.eql(named.def, right_named.def) or named.kind != right_named.kind or named.builtin_owner != right_named.builtin_owner) continue;
                     if (named.args.count() != right_named.args.count()) return self.rejectCompatibility(UnifyPair.init(root_a, root_b), epoch, committable);
                     for (0..named.args.count()) |index| {
@@ -2565,13 +3355,13 @@ const Solver = struct {
     fn namedBacking(self: *Solver, ty: Type.TypeVarId) Allocator.Error!?Type.TypeVarId {
         const content = try self.resolvedContent(ty);
         if (std.meta.activeTag(content) != .named) return null;
-        return if (content.named.backing) |backing| backing.ty else null;
+        return if (content.named.backing.get()) |backing| backing.ty else null;
     }
 
     fn hasBuiltinOwner(self: *Solver, ty: Type.TypeVarId, owner: static_dispatch.BuiltinOwner) Allocator.Error!bool {
         const content = try self.resolvedContent(ty);
         if (std.meta.activeTag(content) != .named) return false;
-        return if (content.named.builtin_owner) |builtin_owner| builtin_owner == owner else false;
+        return if (content.named.builtin_owner.get()) |builtin_owner| builtin_owner == owner else false;
     }
 
     fn bindLowLevelTypes(
@@ -2581,7 +3371,6 @@ const Solver = struct {
         args: []const Type.TypeVarId,
     ) Allocator.Error!void {
         switch (op) {
-            .boxed_sequence_pack, .boxed_sequence_unpack => Common.invariant("LIR-only sequence operation reached lambda solving"),
             .box_box => {
                 expectLowLevelArity(op, args, 1);
                 try self.unify(args[0], try self.boxElem(expected));
@@ -2610,8 +3399,6 @@ const Solver = struct {
             .list_reserve_for_append,
             .list_drop_at,
             .list_sublist,
-            .list_take_first,
-            .list_take_last,
             => {
                 expectLowLevelArity(op, args, 2);
                 try self.unify(expected, args[0]);
@@ -2658,13 +3445,13 @@ const Solver = struct {
                 if (transform.args.count() != 1) Common.invariant("list map transform must have one argument");
                 try self.unify(try self.listElem(args[0]), self.program.types.spanItem(transform.args, 0));
             },
-            // The buffer is typed by the output item, so only the transform's
-            // type says that a slot read here holds an input item.
+            // The buffer is typed by the output item, so only the input
+            // list's type says that a slot read here holds one of its items.
+            // The map's transform cannot say it: each reference to a known
+            // transform function instantiates that function's group anew.
             .list_map_extract_unsafe => {
                 expectLowLevelArity(op, args, 3);
-                const transform = try self.functionShape(args[2]);
-                if (transform.args.count() != 1) Common.invariant("list map transform must have one argument");
-                try self.unify(expected, self.program.types.spanItem(transform.args, 0));
+                try self.unify(expected, try self.listElem(args[2]));
             },
             .list_move_out_unsafe => {
                 expectLowLevelArity(op, args, 2);
@@ -2728,6 +3515,8 @@ const Solver = struct {
             .box_prepare_update,
             .box_alloc_zeroed,
             .erased_capture_load,
+            .erased_capture_load_borrowed,
+            .erased_capture_take,
             .ptr_alloca,
             .ptr_store,
             .ptr_load,
@@ -2823,6 +3612,7 @@ const Solver = struct {
             .num_float_sub,
             .num_float_mul,
             .dec_mul,
+            .dec_mul_saturated,
             .num_div_by,
             .num_div_by_checked,
             .num_div_trunc_by,
@@ -3226,7 +4016,7 @@ const Solver = struct {
         while (true) {
             const content = try self.resolvedContentAt(current);
             if (std.meta.activeTag(content) != .named) return content;
-            const backing = content.named.backing orelse return content;
+            const backing = content.named.backing.get() orelse return content;
             current = self.program.types.rootCompressed(backing.ty);
         }
     }
@@ -3279,8 +4069,8 @@ const Solver = struct {
             const shared = self.program.types.rootCompressed(entry.value_ptr.*);
             if (read_root == shared) return;
             const raw = self.program.types.get(read_root);
-            if (raw == .mono and raw.mono.id == read_mono and raw.mono.ctx == Type.no_leaf_context) {
-                self.program.types.setLink(read_root, shared);
+            if (raw == .mono and raw.mono.id == read_mono and raw.mono.ctx == .none and !self.leaf_arg_scopes.contains(read_root)) {
+                try self.program.types.setLink(read_root, shared);
                 return;
             }
             return self.unify(read_ty, shared);
@@ -3372,9 +4162,10 @@ const Solver = struct {
 
         const raw_left = self.program.types.get(a);
         const raw_right = self.program.types.get(b);
-        if (raw_left == .mono and raw_right == .mono and raw_left.mono.id == raw_right.mono.id) {
-            self.retireContextLeaf(raw_right.mono);
-            self.program.types.setLink(b, a);
+        if (raw_left == .mono and raw_right == .mono and raw_left.mono.id == raw_right.mono.id and
+            self.leavesExpandAlike(a, raw_left.mono, b, raw_right.mono))
+        {
+            try self.program.types.setLink(b, a);
             return;
         }
         if (try self.linkUntouchedLeafToInstance(a, raw_left, rhs, b)) return;
@@ -3390,18 +4181,16 @@ const Solver = struct {
         const left_tag = std.meta.activeTag(left);
         if (left_tag == .link) Common.invariant("Lambda Solved root returned a link");
         if (left_tag == .unbound) {
-            self.program.types.setLink(a, b);
+            try self.program.types.setLink(a, b);
             return;
         }
-        if (left_tag == .forall) Common.invariant("generalized Lambda Solved type reached local unification without instantiation");
 
         const right_tag = std.meta.activeTag(right);
         if (right_tag == .link) Common.invariant("Lambda Solved root returned a link");
         if (right_tag == .unbound) {
-            self.program.types.setLink(b, a);
+            try self.program.types.setLink(b, a);
             return;
         }
-        if (right_tag == .forall) Common.invariant("generalized Lambda Solved type reached local unification without instantiation");
 
         const pair = UnifyPair.init(a, b);
         if (!try self.active_unifications.begin(self.allocator, pair)) {
@@ -3418,9 +4207,9 @@ const Solver = struct {
     }
 
     /// Two classes instantiated from different Monotypes are a row join's
-    /// two sides. The analysis solve records both; the real solve never
-    /// relates a shared row-bearing clone that way, since the analysis
-    /// relates every pair the real solve does.
+    /// two sides. The sharing solve of `solveProgram` records both; no
+    /// other solve relates a shared row-bearing clone that way, since the
+    /// sharing solve relates every pair any other does.
     fn noteMonotypePair(self: *Solver, a: Type.TypeVarId, b: Type.TypeVarId) Allocator.Error!void {
         const left = self.leaf_origins.get(a) orelse return;
         const right = self.leaf_origins.get(b) orelse return;
@@ -3444,20 +4233,23 @@ const Solver = struct {
     /// fresh callable slots to the class's, so the leaf joins the class
     /// without materializing.
     ///
-    /// The expansion is unobservable when the leaf has no clone context (it
-    /// would get a context of its own), or when it is the only unexpanded
-    /// leaf of a context whose every other entry lies on its ancestor chain:
-    /// no other expansion can reach that context again, and an ancestor
-    /// contains the leaf's Monotype, so it is none of its parts unless the
-    /// Monotype reaches a cycle. A cyclic Monotype keeps the ordinary
-    /// relation, which joins the class's distinct cells at the positions the
-    /// clone ties back together; so does an uninhabited one, whose class
+    /// The expansion is unobservable when the leaf reaches no cycle: a
+    /// callable-bearing clone context instantiates a cycle, so a leaf that
+    /// reaches none has no context and would begin a tree of its own. A
+    /// cyclic Monotype keeps the ordinary relation, which joins the class's
+    /// distinct cells at the positions the clone ties back together; so does an uninhabited one, whose class
     /// selection differs. A clone-invariant leaf already shares one clone.
     /// A positional leaf (`LeafSharing.positional`) holds only fresh rows
     /// and no callable slot, so relating it to a class instantiated from its
-    /// Monotype joins nothing the class does not already have; one in an
-    /// argument scope keeps the ordinary relation only if its expansion
-    /// reads a binding from that scope.
+    /// Monotype joins nothing the class does not already have.
+    ///
+    /// A leaf in an argument scope keeps the ordinary relation if its
+    /// expansion reads a binding from that scope, since a binding ties the
+    /// clone to the scope's var. Without one, a fresh clone's only ties are
+    /// those its own Monotype imposes on every instance of it (each cycle
+    /// instance and each nested named type's scope), which any class
+    /// instantiated from that Monotype already has, so the join adds
+    /// nothing.
     fn canLinkUntouchedLeafToInstance(
         self: *Solver,
         leaf_root: Type.TypeVarId,
@@ -3469,26 +4261,44 @@ const Solver = struct {
         const leaf = leaf_content.mono;
         const id = leaf.id;
         if (!self.leafOriginIs(other, id) and !self.leafOriginIs(other_root, id)) return false;
+        if (self.joinedStructuralOriginIntoNominal(id, other_root)) return false;
         if (self.reaches_cycle.isSet(@backingInt(id)) and
-            !self.contains_forced_dynamic.isSet(@backingInt(id)) and
-            leaf.ctx == Type.no_leaf_context and !self.leaf_arg_scopes.contains(leaf_root) and
+            leaf.ctx == .none and !self.leaf_arg_scopes.contains(leaf_root) and
             !try self.monoProvenUninhabited(id))
         {
             if (try self.exactMonoClone(id, other_root)) return true;
         }
-        if (self.isCallableFree(id)) {
-            if (self.leafSharing(id) != .positional) return false;
-            if (self.leaf_arg_scopes.get(leaf_root)) |scope| {
-                if (try self.expansionReadsArgScope(id, scope)) return false;
-            }
-        }
-        if (leaf.ctx != Type.no_leaf_context) {
-            const shape = self.leaf_context_shapes.items[leaf.ctx];
-            if (!shape.chain or shape.unexpanded != 1) return false;
+        if (self.isCallableFree(id) and self.leafSharing(id) != .positional) return false;
+        if (self.leaf_arg_scopes.get(leaf_root)) |scope| {
+            if (try self.expansionReadsArgScope(id, scope)) return false;
         }
         if (self.reaches_cycle.isSet(@backingInt(id))) return false;
         if (try self.monoProvenUninhabited(id)) return false;
         return true;
+    }
+
+    /// Whether `root`'s class is nominal while `id` is a structural Monotype.
+    /// A structural instance joins a nominal class only through
+    /// `link_structural_to_inspectable_named`, which lifts it into that
+    /// nominal type: the class is then an instance of the nominal type, though
+    /// its structural vars keep their `leaf_origins` entry. A leaf of the
+    /// structural Monotype linked there would resolve to the nominal type, and
+    /// when the leaf is that nominal's own backing the backing would resolve
+    /// to the nominal type itself.
+    fn joinedStructuralOriginIntoNominal(self: *const Solver, id: MonoType.TypeId, root: Type.TypeVarId) bool {
+        switch (self.lifted.types.get(id)) {
+            .named => return false,
+            .primitive, .record, .tuple, .tag_union, .list, .box, .func, .erased, .zst, .hole => {},
+        }
+        return switch (self.program.types.get(root)) {
+            .named => |named| named.kind != .alias,
+            .mono => |mono| switch (self.lifted.types.get(mono.id)) {
+                .named => |named| named.kind != .alias,
+                .primitive, .record, .tuple, .tag_union, .list, .box, .func, .erased, .zst, .hole => false,
+            },
+            .link => unreachable, // callers pass a class root
+            .unbound, .primitive, .record, .tuple, .tag_union, .list, .box, .func, .lambda_set, .erased, .zst, .hole => false,
+        };
     }
 
     /// Prove that a materialized instance has exactly its source shape and
@@ -3579,9 +4389,9 @@ const Solver = struct {
                     for (mono_store.fieldSpan(fields), 0..) |field, i| {
                         const other = solved_store.fieldItem(actual.record, i);
                         if (field.name != other.name or !std.meta.eql(field.default, other.default)) return false;
-                        if ((field.value_ty.get() == null) != (other.value_ty == null)) return false;
+                        if ((field.value_ty.get() == null) != (other.value_ty.get() == null)) return false;
                         try self.exact_clone_work.append(self.allocator, .{ .mono = field.ty, .solved = other.ty });
-                        if (field.value_ty.get()) |ty| try self.exact_clone_work.append(self.allocator, .{ .mono = ty, .solved = other.value_ty.? });
+                        if (field.value_ty.get()) |ty| try self.exact_clone_work.append(self.allocator, .{ .mono = ty, .solved = other.value_ty.get().? });
                     }
                 },
                 .tag_union => |tags| {
@@ -3595,10 +4405,10 @@ const Solver = struct {
                     if (actual != .named) return false;
                     const other = actual.named;
                     if (!std.meta.eql(named.named_type, other.named_type) or !std.meta.eql(named.def, other.def) or named.kind != other.kind or named.builtin_owner != other.builtin_owner) return false;
-                    if (!try self.exactCloneSpans(named.args, other.args) or (named.backing == null) != (other.backing == null) or named.declared_order.len != other.declared_order.count()) return false;
-                    if (named.backing) |backing| {
-                        if (backing.use != other.backing.?.use or backing.authority != other.backing.?.authority) return false;
-                        try self.exact_clone_work.append(self.allocator, .{ .mono = backing.ty, .solved = other.backing.?.ty });
+                    if (!try self.exactCloneSpans(named.args, other.args) or (named.backing.get() == null) != (other.backing.get() == null) or named.declared_order.len != other.declared_order.count()) return false;
+                    if (named.backing.get()) |backing| {
+                        if (backing.use != other.backing.get().?.use or backing.authority != other.backing.get().?.authority) return false;
+                        try self.exact_clone_work.append(self.allocator, .{ .mono = backing.ty, .solved = other.backing.get().?.ty });
                     }
                     for (mono_store.declaredFieldSpan(named.declared_order), 0..) |field, i| {
                         const other_field = solved_store.declaredFieldItem(other.declared_order, i);
@@ -3616,9 +4426,9 @@ const Solver = struct {
         return true;
     }
 
-    /// A positional leaf can inherit a scope whose bindings are ancestors or
-    /// unrelated arguments. Only bindings its expansion actually reads can
-    /// make that expansion observable. Named children start their own scope.
+    /// A leaf can inherit a scope whose bindings are ancestors or unrelated
+    /// arguments. Only bindings its expansion actually reads can make that
+    /// expansion observable. Named children start their own scope.
     fn expansionReadsArgScope(self: *Solver, root: MonoType.TypeId, scope: u32) Allocator.Error!bool {
         self.countWork(.arg_scope_queries, 1);
         if (self.arg_scopes.items[scope].reads.get(root)) |answer| {
@@ -3658,9 +4468,15 @@ const Solver = struct {
             try seen.put(id, {});
             self.countWork(.arg_scope_walk_nodes, 1);
 
-            if (self.leafSharing(id) != .positional) continue;
+            // A clone-invariant type reads no scope, and a named type opens
+            // its own.
+            if (self.leafSharing(id) == .shared) continue;
             switch (types.get(id)) {
-                .named, .primitive, .zst, .erased, .func, .hole => {},
+                .named, .primitive, .zst, .erased, .hole => {},
+                .func => |func| {
+                    try pending.appendSlice(self.allocator, types.span(func.args));
+                    try pending.append(self.allocator, func.ret);
+                },
                 .list, .box => |child| try pending.append(self.allocator, child),
                 .tuple => |items| try pending.appendSlice(self.allocator, types.span(items)),
                 .record => |fields| for (types.fieldSpan(fields)) |field| {
@@ -3694,9 +4510,25 @@ const Solver = struct {
         other_root: Type.TypeVarId,
     ) Allocator.Error!bool {
         if (!try self.canLinkUntouchedLeafToInstance(leaf_root, leaf_content, other, other_root)) return false;
-        self.retireContextLeaf(leaf_content.mono);
-        self.program.types.setLink(leaf_root, other_root);
+        try self.program.types.setLink(leaf_root, other_root);
         return true;
+    }
+
+    /// Whether two unexpanded leaves of one Monotype would expand to the same
+    /// graph, so linking them is the unification of their expansions. A
+    /// leaf's expansion reads its clone context (a cycle's back-references
+    /// reach that context's registered nodes) and its inherited argument
+    /// scope. Two leaves that differ in either expand to graphs tied to
+    /// different nodes, and only unifying those expansions relates those
+    /// nodes; linking one leaf to the other would drop that relation, so
+    /// which nodes end up related would depend on whether the leaves met
+    /// before or after one of them expanded.
+    fn leavesExpandAlike(self: *const Solver, a: Type.TypeVarId, left: MonoLeaf, b: Type.TypeVarId, right: MonoLeaf) bool {
+        if (left.ctx != right.ctx) return false;
+        const left_scope = self.leaf_arg_scopes.get(a);
+        const right_scope = self.leaf_arg_scopes.get(b);
+        if ((left_scope == null) != (right_scope == null)) return false;
+        return left_scope == null or left_scope.? == right_scope.?;
     }
 
     fn leafOriginIs(self: *const Solver, ty: Type.TypeVarId, id: MonoType.TypeId) bool {
@@ -3736,15 +4568,15 @@ const Solver = struct {
                 if (left_primitive != right.primitive) {
                     Common.invariant("primitive types failed Lambda Solved unification");
                 }
-                self.program.types.setLink(b, a);
+                try self.program.types.setLink(b, a);
             },
             .hole => {
                 if (right != .hole) Common.invariant("a demand hole failed Lambda Solved unification");
-                self.program.types.setLink(b, a);
+                try self.program.types.setLink(b, a);
             },
             .zst => {
                 if (right != .zst) Common.invariant("zero-sized type failed Lambda Solved unification");
-                self.program.types.setLink(b, a);
+                try self.program.types.setLink(b, a);
             },
             .erased => |left_erased| {
                 if (right == .erased) {
@@ -3828,11 +4660,11 @@ const Solver = struct {
                 // uninhabited, so it contributes no tag and takes the
                 // populated peer's row.
                 if (left_tags.count() == 0) {
-                    self.program.types.setLink(a, b);
+                    try self.program.types.setLink(a, b);
                     return;
                 }
                 if (right_tags.count() == 0) {
-                    self.program.types.setLink(b, a);
+                    try self.program.types.setLink(b, a);
                     return;
                 }
                 const pairs_start = self.payload_pairs.items.len;
@@ -3852,15 +4684,11 @@ const Solver = struct {
                     left_named.kind != right_named.kind or
                     left_named.builtin_owner != right_named.builtin_owner)
                 {
-                    if (try self.unifyForcedDynamicIterator(stack, finish_index, a, b, left_named, right_named)) return;
-                    if (try self.unifyIteratorOwnerStampedPublic(stack, finish_index, a, b, left_named, right_named)) return;
-                    if (try self.unifyGeneratedIteratorJoin(stack, finish_index, a, b, left_named, right_named)) return;
-                    if (try self.unifyPublicGeneratedIterator(stack, finish_index, a, b, left_named, right_named)) return;
                     if (try self.unifyNominalOpaqueViews(stack, finish_index, a, b, left_named, right_named)) return;
                     Common.invariant("named type identity failed Lambda Solved unification");
                 }
-                if (left_named.backing) |left_backing| {
-                    const right_backing = right_named.backing orelse Common.invariant("named type backing differed during Lambda Solved unification");
+                if (left_named.backing.get()) |left_backing| {
+                    const right_backing = right_named.backing.get() orelse Common.invariant("named type backing differed during Lambda Solved unification");
                     if (left_backing.use != right_backing.use) Common.invariant("named type backing use differed during Lambda Solved unification");
                     if (left_backing.authority == right_backing.authority) {
                         stack.items[finish_index].finish.action = .{ .link_rhs_to_lhs = .{ .lhs = a, .rhs = b } };
@@ -3874,14 +4702,14 @@ const Solver = struct {
                     } else {
                         Common.invariant("named type backing authorities were incompatible during Lambda Solved unification");
                     }
-                } else if (right_named.backing != null) {
+                } else if (right_named.backing.get() != null) {
                     Common.invariant("named type backing differed during Lambda Solved unification");
                 } else {
                     stack.items[finish_index].finish.action = .{ .link_rhs_to_lhs = .{ .lhs = a, .rhs = b } };
                     try self.pushSpanPairs(stack, left_named.args, right_named.args, "named type arguments failed Lambda Solved unification");
                 }
             },
-            .link, .unbound, .forall => unreachable, // processUnifyPair, the only caller, links unbound roots and rejects link and forall roots first
+            .link, .unbound => unreachable, // processUnifyPair, the only caller, links unbound roots and rejects link roots first
         }
     }
 
@@ -3900,7 +4728,7 @@ const Solver = struct {
     /// side extends the merged content rather than a stale copy of it.
     fn setMergedLinkRight(self: *Solver, lhs: Type.TypeVarId, rhs: Type.TypeVarId, merged: Type.Content) Allocator.Error!void {
         try self.program.types.set(lhs, merged);
-        self.program.types.setLink(rhs, lhs);
+        try self.program.types.setLink(rhs, lhs);
     }
 
     fn applyUnifyFinish(
@@ -3931,7 +4759,7 @@ const Solver = struct {
                 if (self.program.types.rootCompressed(link.lhs) == link.lhs and
                     self.program.types.rootCompressed(link.rhs) == link.rhs)
                 {
-                    if (link.lhs != link.rhs) self.program.types.setLink(link.rhs, link.lhs);
+                    if (link.lhs != link.rhs) try self.program.types.setLink(link.rhs, link.lhs);
                     return;
                 }
                 try self.reunifyMovedPair(stack, link.lhs, link.rhs, structural_isolated);
@@ -3940,7 +4768,7 @@ const Solver = struct {
                 // The alias resolves to whatever its backing's class is now.
                 if (self.program.types.rootCompressed(link.var_) == link.var_) {
                     const target = self.program.types.rootCompressed(link.target);
-                    if (target != link.var_) self.program.types.setLink(link.var_, target);
+                    if (target != link.var_) try self.program.types.setLink(link.var_, target);
                     return;
                 }
                 try self.reunifyMovedPair(stack, link.var_, link.target, structural_isolated);
@@ -3949,7 +4777,7 @@ const Solver = struct {
                 const structural_root = self.program.types.rootCompressed(link.structural);
                 const named_root = self.program.types.rootCompressed(link.named);
                 if (structural_root == named_root or self.program.types.isOwnedNamedBacking(structural_root)) return;
-                self.program.types.setLink(structural_root, named_root);
+                try self.program.types.setLink(structural_root, named_root);
             },
         }
     }
@@ -4005,9 +4833,9 @@ const Solver = struct {
             return false;
         }
 
-        const left_backing = left.backing orelse
+        const left_backing = left.backing.get() orelse
             Common.invariant("nominal/opaque visibility relation lacked a checked runtime backing");
-        const right_backing = right.backing orelse
+        const right_backing = right.backing.get() orelse
             Common.invariant("nominal/opaque visibility relation lacked a checked runtime backing");
         if (left_backing.authority != .checked_public or
             right_backing.authority != .checked_public)
@@ -4050,13 +4878,13 @@ const Solver = struct {
             .nominal, .@"opaque" => {},
             .alias => return false,
         }
-        const backing = named.backing orelse return false;
+        const backing = named.backing.get() orelse return false;
         if (backing.authority != .checked_public or backing.use != .inspectable) return false;
         if (!try self.typeIsProvenUninhabited(backing_ty)) return false;
         const backing_root = self.program.types.rootCompressed(backing_ty);
         const named_root = self.program.types.rootCompressed(named_ty);
         if (backing_root != named_root) {
-            self.program.types.setLink(backing_root, named_root);
+            try self.program.types.setLink(backing_root, named_root);
         }
         return true;
     }
@@ -4072,11 +4900,11 @@ const Solver = struct {
         structural_isolated: bool,
     ) Allocator.Error!bool {
         const structural_tag = std.meta.activeTag(structural_content);
-        if (structural_tag == .named or structural_tag == .link or structural_tag == .unbound or structural_tag == .forall) return false;
+        if (structural_tag == .named or structural_tag == .link or structural_tag == .unbound) return false;
         if (std.meta.activeTag(named_content) != .named) return false;
         const named = named_content.named;
         if (named.kind == .alias) return false;
-        const backing = named.backing orelse return false;
+        const backing = named.backing.get() orelse return false;
         if (backing.use != .inspectable) return false;
 
         const working_structural = if (structural_isolated)
@@ -4191,7 +5019,6 @@ const Solver = struct {
             .unbound, .lambda_set, .erased => unreachable, // the check above hands these pairs to pushUnifyPair and returns
             .link => Common.invariant("Lambda Solved root returned a link"),
             .mono => Common.invariant("lazy Monotype leaf reached the generated-private evidence relation unexpanded"),
-            .forall => Common.invariant("generated-private evidence relation received a generalized public type"),
             .primitive => |public_primitive| {
                 if (private_content_tag != .primitive) Common.invariant("generated-private evidence relation received different type structure");
                 if (public_primitive != private.primitive) Common.invariant("generated-private evidence relation received different primitive types");
@@ -4233,11 +5060,11 @@ const Solver = struct {
                         Common.invariant("generated-private evidence relation received records with different fields");
                     }
                     try self.pushRelate(stack, public_field.ty, private_field.ty);
-                    if ((public_field.value_ty == null) != (private_field.value_ty == null)) {
+                    if ((public_field.value_ty.get() == null) != (private_field.value_ty.get() == null)) {
                         Common.invariant("generated-private evidence relation received different record field kinds");
                     }
-                    if (public_field.value_ty) |public_value_ty| {
-                        try self.pushRelate(stack, public_value_ty, private_field.value_ty.?);
+                    if (public_field.value_ty.get()) |public_value_ty| {
+                        try self.pushRelate(stack, public_value_ty, private_field.value_ty.get().?);
                     }
                 }
             },
@@ -4251,19 +5078,16 @@ const Solver = struct {
                 if (public_fn.args.count() != private_fn.args.count()) {
                     Common.invariant("generated-private evidence relation received functions of different arity");
                 }
-                for (0..public_fn.args.count()) |index| {
-                    try self.pushRelate(
-                        stack,
-                        self.program.types.spanItem(public_fn.args, index),
-                        self.program.types.spanItem(private_fn.args, index),
-                    );
-                }
+                // These are two views of the same callable. Values cross
+                // the call in both directions, not just the callable slot:
+                // a later row join at either view changes the one call ABI.
+                try self.pushSpanPairs(stack, public_fn.args, private_fn.args, "generated-private function argument arity changed");
                 try self.pushUnifyPair(stack, public_fn.callable, private_fn.callable);
-                try self.pushRelate(stack, public_fn.ret, private_fn.ret);
+                try self.pushUnifyPair(stack, public_fn.ret, private_fn.ret);
             },
             .named => |public_named| {
                 if (private_content_tag != .named) {
-                    const public_backing = public_named.backing orelse
+                    const public_backing = public_named.backing.get() orelse
                         Common.invariant("generated-private evidence relation could not traverse a public named type without backing");
                     if (public_backing.authority != .checked_public or public_backing.use != .inspectable) {
                         Common.invariant("generated-private evidence relation could not traverse an opaque public named type");
@@ -4275,50 +5099,28 @@ const Solver = struct {
                 const same_identity = public_named.kind == private_named.kind and
                     std.meta.eql(public_named.def, private_named.def) and
                     public_named.builtin_owner == private_named.builtin_owner;
-                if (!same_identity and MonoType.iteratorRelation(public_named, private_named) == .ordinary) {
+                if (!same_identity) {
                     Common.invariant("generated-private evidence relation received different named types");
                 }
-                if (same_identity) {
-                    if (public_named.args.count() != private_named.args.count()) {
-                        Common.invariant("generated-private evidence relation received named types with different arity");
-                    }
-                    for (0..public_named.args.count()) |index| {
-                        try self.pushRelate(
-                            stack,
-                            self.program.types.spanItem(public_named.args, index),
-                            self.program.types.spanItem(private_named.args, index),
-                        );
-                    }
-                    if (public_named.backing) |public_backing| {
-                        const private_backing = private_named.backing orelse
-                            Common.invariant("generated-private evidence relation received different named backing presence");
-                        if (public_backing.use != private_backing.use) {
-                            Common.invariant("generated-private evidence relation received different named backing uses");
-                        }
-                        try self.pushRelate(stack, public_backing.ty, private_backing.ty);
-                    } else if (private_named.backing != null) {
-                        Common.invariant("generated-private evidence relation received different named backing presence");
-                    }
-                } else {
-                    if (public_named.args.count() == 0 or private_named.args.count() == 0) {
-                        Common.invariant("generated-private iterator evidence lacked a public item argument");
-                    }
+                if (public_named.args.count() != private_named.args.count()) {
+                    Common.invariant("generated-private evidence relation received named types with different arity");
+                }
+                for (0..public_named.args.count()) |index| {
                     try self.pushRelate(
                         stack,
-                        self.program.types.spanItem(public_named.args, 0),
-                        self.program.types.spanItem(private_named.args, 0),
+                        self.program.types.spanItem(public_named.args, index),
+                        self.program.types.spanItem(private_named.args, index),
                     );
-                    // A public iterator viewing a generated representation
-                    // receives its callable evidence through the backings,
-                    // exactly as the unifying relation transfers it.
-                    if (public_named.backing) |public_backing| if (private_named.backing) |private_backing| {
-                        if (public_backing.authority == .checked_public and private_backing.authority == .generated_private) {
-                            if (public_backing.use != private_backing.use) {
-                                Common.invariant("generated-private iterator evidence relation received different backing uses");
-                            }
-                            try self.pushRelate(stack, public_backing.ty, private_backing.ty);
-                        }
-                    };
+                }
+                if (public_named.backing.get()) |public_backing| {
+                    const private_backing = private_named.backing.get() orelse
+                        Common.invariant("generated-private evidence relation received different named backing presence");
+                    if (public_backing.use != private_backing.use) {
+                        Common.invariant("generated-private evidence relation received different named backing uses");
+                    }
+                    try self.pushRelate(stack, public_backing.ty, private_backing.ty);
+                } else if (private_named.backing.get() != null) {
+                    Common.invariant("generated-private evidence relation received different named backing presence");
                 }
             },
         }
@@ -4327,8 +5129,8 @@ const Solver = struct {
     /// Relate a public tag row to the private row representing the same
     /// values. Monotype related the two rows exactly, but a row join can grow
     /// either one afterwards (design.md "Row Joins"): a widened result joined
-    /// into an iterator's step row grows the private representation, and a
-    /// join that reached the public view before the relation grows the view.
+    /// into the private row grows the representation, and a join that reached
+    /// the public view before the relation grows the view.
     /// The private row is the representation, so it carries every tag either
     /// row holds. A tag both rows list relates its payloads; a tag only the
     /// private row lists was joined into the representation; a tag only the
@@ -4371,149 +5173,21 @@ const Solver = struct {
         try self.program.types.set(private_root, .{ .tag_union = try self.addLabelOrderedTags(joined.items) });
     }
 
-    fn unifyIteratorOwnerStampedPublic(
-        self: *Solver,
-        stack: *std.ArrayList(UnifyFrame),
-        finish_index: usize,
-        left_ty: Type.TypeVarId,
-        right_ty: Type.TypeVarId,
-        left: anytype,
-        right: anytype,
-    ) Allocator.Error!bool {
-        if (left.kind != right.kind) return false;
-        if (!sameMonoTypeDef(left.def, right.def)) return false;
-        _ = iteratorLikeOwnerFromPair(left.builtin_owner, right.builtin_owner) orelse return false;
-        if (left.builtin_owner == right.builtin_owner) return false;
-
-        const left_owns = isIteratorLikeOwner(left.builtin_owner);
-        linkAtFinish(stack, finish_index, if (left_owns) left_ty else right_ty, if (left_owns) right_ty else left_ty);
-        try self.pushSpanPairs(stack, left.args, right.args, "iterator owner-stamp argument lists failed Lambda Solved unification");
-        return true;
-    }
-
-    fn unifyForcedDynamicIterator(
-        self: *Solver,
-        stack: *std.ArrayList(UnifyFrame),
-        finish_index: usize,
-        left_ty: Type.TypeVarId,
-        right_ty: Type.TypeVarId,
-        left: anytype,
-        right: anytype,
-    ) Allocator.Error!bool {
-        if (MonoType.iteratorRelation(left, right) != .forced_dynamic) return false;
-
-        const left_dynamic = left.def.iterator_representation == .forced_dynamic;
-        if (left.args.count() == 0 or right.args.count() == 0) {
-            Common.invariant("forced-dynamic iterator reached Lambda Solved without a public item argument");
-        }
-
-        linkAtFinish(stack, finish_index, if (left_dynamic) left_ty else right_ty, if (left_dynamic) right_ty else left_ty);
-        const dynamic = if (left_dynamic) left else right;
-        const other = if (left_dynamic) right else left;
-        switch (other.def.iterator_representation) {
-            .none => try self.relateForcedDynamicPublicEvidence(stack, dynamic, other),
-            .minted => try self.unifyGeneratedIteratorBackings(stack, left, right),
-            .forced_dynamic => Common.invariant("forced-dynamic iterator relation received two dynamic representations"),
-        }
-        try self.pushUnifyPair(stack, self.program.types.spanItem(left.args, 0), self.program.types.spanItem(right.args, 0));
-        return true;
-    }
-
-    fn relateForcedDynamicPublicEvidence(self: *Solver, stack: *std.ArrayList(UnifyFrame), dynamic: anytype, public: anytype) Allocator.Error!void {
-        const public_backing = public.backing orelse return;
-        const dynamic_backing = dynamic.backing orelse
-            Common.invariant("forced-dynamic iterator relation found dynamic backing on only one side");
-        if (public_backing.use != dynamic_backing.use) {
-            Common.invariant("forced-dynamic iterator relation found different backing uses");
-        }
-        if (public_backing.authority != .checked_public or dynamic_backing.authority != .generated_private) {
-            Common.invariant("forced-dynamic iterator evidence relation received incorrect backing authority");
-        }
-        try self.pushRelate(stack, public_backing.ty, dynamic_backing.ty);
-    }
-
-    fn unifyGeneratedIteratorJoin(
-        self: *Solver,
-        stack: *std.ArrayList(UnifyFrame),
-        finish_index: usize,
-        left_ty: Type.TypeVarId,
-        right_ty: Type.TypeVarId,
-        left: anytype,
-        right: anytype,
-    ) Allocator.Error!bool {
-        if (MonoType.iteratorRelation(left, right) != .minted_join) return false;
-
-        if (left.args.count() == 0 or right.args.count() == 0) {
-            Common.invariant("generated iterator join reached Lambda Solved without a public item argument");
-        }
-        const left_owns = isIteratorLikeOwner(left.builtin_owner);
-        linkAtFinish(stack, finish_index, if (left_owns) left_ty else right_ty, if (left_owns) right_ty else left_ty);
-
-        if (left.backing) |left_backing| {
-            const right_backing = right.backing orelse
-                Common.invariant("generated iterator join found backing on only one side");
-            if (left_backing.use != right_backing.use) {
-                Common.invariant("generated iterator join found different backing uses");
-            }
-            if (left_backing.authority != right_backing.authority) {
-                Common.invariant("generated iterator join found different backing authorities");
-            }
-            try self.pushUnifyPair(stack, left_backing.ty, right_backing.ty);
-        } else if (right.backing != null) {
-            Common.invariant("generated iterator join found backing on only one side");
-        }
-        try self.pushUnifyPair(stack, self.program.types.spanItem(left.args, 0), self.program.types.spanItem(right.args, 0));
-        return true;
-    }
-
-    fn unifyPublicGeneratedIterator(
-        self: *Solver,
-        stack: *std.ArrayList(UnifyFrame),
-        finish_index: usize,
-        left_ty: Type.TypeVarId,
-        right_ty: Type.TypeVarId,
-        left: anytype,
-        right: anytype,
-    ) Allocator.Error!bool {
-        if (MonoType.iteratorRelation(left, right) != .public_minted) return false;
-
-        if (left.args.count() == 0 or right.args.count() == 0) {
-            Common.invariant("generated iterator evidence reached Lambda Solved without a public item argument");
-        }
-
-        const left_minted = left.def.iterator_representation == .minted;
-        linkAtFinish(stack, finish_index, if (left_minted) left_ty else right_ty, if (left_minted) right_ty else left_ty);
-        const generated = if (left_minted) left else right;
-        const public = if (left_minted) right else left;
-        if (public.backing) |public_backing| {
-            const generated_backing = generated.backing orelse
-                Common.invariant("generated iterator evidence had no private backing");
-            if (generated_backing.authority != .generated_private) {
-                Common.invariant("generated iterator evidence backing lacked private authority");
-            }
-            try self.pushRelate(stack, public_backing.ty, generated_backing.ty);
-        }
-        try self.pushUnifyPair(stack, self.program.types.spanItem(left.args, 0), self.program.types.spanItem(right.args, 0));
-        return true;
-    }
-
-    fn unifyGeneratedIteratorBackings(self: *Solver, stack: *std.ArrayList(UnifyFrame), left: anytype, right: anytype) Allocator.Error!void {
-        const left_backing = left.backing orelse
-            Common.invariant("generated iterator relation found backing on only one side");
-        const right_backing = right.backing orelse
-            Common.invariant("generated iterator relation found backing on only one side");
-        if (left_backing.use != right_backing.use) {
-            Common.invariant("generated iterator relation found different backing uses");
-        }
-        if (left_backing.authority != .generated_private or right_backing.authority != .generated_private) {
-            Common.invariant("private iterator relation received a checked-public backing");
-        }
-        try self.pushUnifyPair(stack, left_backing.ty, right_backing.ty);
+    /// The backing `unifyRoots` relates a bare structure to when it meets
+    /// this named type: an alias's backing (`transparentAliasBacking`) and an
+    /// inspectable backing (`unifyInspectableNamedBacking`). A named type
+    /// whose backing only fixes its runtime layout relates to no bare
+    /// structure.
+    fn liftedPairBacking(named_content: Type.Content) ?Type.TypeVarId {
+        const named = named_content.named;
+        const backing = named.backing.get() orelse return null;
+        if (named.kind != .alias and backing.use != .inspectable) return null;
+        return backing.ty;
     }
 
     fn transparentAliasBacking(content: Type.Content) ?Type.TypeVarId {
         if (std.meta.activeTag(content) != .named or content.named.kind != .alias) return null;
-        return (content.named.backing orelse Common.invariant("transparent alias reached Lambda Solved without a backing type")).ty;
+        return (content.named.backing.get() orelse Common.invariant("transparent alias reached Lambda Solved without a backing type")).ty;
     }
 
     /// Links `rhs` to `lhs` when the pair's finish frame pops, after every
@@ -4550,11 +5224,11 @@ const Solver = struct {
             const right_field = self.program.types.fieldItem(rhs, i);
             if (left_field.name != right_field.name) Common.invariant("record field order failed Lambda Solved unification");
             try self.pushUnifyPair(stack, left_field.ty, right_field.ty);
-            if ((left_field.value_ty == null) != (right_field.value_ty == null)) {
+            if ((left_field.value_ty.get() == null) != (right_field.value_ty.get() == null)) {
                 Common.invariant("record field kind failed Lambda Solved unification");
             }
-            if (left_field.value_ty) |left_value_ty| {
-                try self.pushUnifyPair(stack, left_value_ty, right_field.value_ty.?);
+            if (left_field.value_ty.get()) |left_value_ty| {
+                try self.pushUnifyPair(stack, left_value_ty, right_field.value_ty.get().?);
             }
         }
     }
@@ -4584,8 +5258,12 @@ const Solver = struct {
             const Entry = struct { name: Name, position: u32 };
 
             len: u32,
+            /// The index's run in the pool; an index with no entries owns no
+            /// run.
             entries_start: u32,
             entries_len: u32,
+
+            const fresh: Self = .{ .len = 0, .entries_start = 0, .entries_len = 0 };
 
             fn lessThan(_: void, lhs: Entry, rhs: Entry) bool {
                 const lhs_key = @backingInt(lhs.name);
@@ -4596,9 +5274,9 @@ const Solver = struct {
             /// Index the row `span` of `types` into `pool`, reusing this
             /// index's run when it ends the pool.
             fn rebuild(self: *Self, allocator: Allocator, pool: *std.ArrayList(Entry), types: *const Type.Store, span: Type.Span) Allocator.Error!void {
-                if (@as(usize, self.entries_start) + self.entries_len == pool.items.len) pool.shrinkRetainingCapacity(self.entries_start);
+                if (self.entries_len != 0 and @as(usize, self.entries_start) + self.entries_len == pool.items.len) pool.shrinkRetainingCapacity(self.entries_start);
                 const start = std.math.cast(u32, pool.items.len) orelse return error.OutOfMemory;
-                if (std.math.maxInt(u32) - start < span.len) return error.OutOfMemory;
+                _ = std.math.add(u32, start, span.len) catch return error.OutOfMemory;
                 try pool.ensureUnusedCapacity(allocator, span.count());
                 for (0..span.count()) |position| pool.appendAssumeCapacity(.{ .name = labelAt(Name, types, span, position), .position = @intCast(position) });
                 std.sort.pdq(Entry, pool.items[start..], {}, lessThan);
@@ -4699,7 +5377,7 @@ const Solver = struct {
         const gop = try indexes.getOrPut(self.allocator, span.start);
         // A fresh index owns no run, so filling it never reuses the pool's
         // last run.
-        if (!gop.found_existing) gop.value_ptr.* = .{ .len = 0, .entries_start = std.math.maxInt(u32), .entries_len = 0 };
+        if (!gop.found_existing) gop.value_ptr.* = Index.fresh;
         if (gop.value_ptr.len != span.len) try gop.value_ptr.rebuild(self.allocator, pool, &self.program.types, span);
         return pool.items[gop.value_ptr.entries_start..][0..gop.value_ptr.entries_len];
     }
@@ -4795,7 +5473,7 @@ const Solver = struct {
         self.countWork(.lambda_members, other.count());
         for (0..other.count()) |i| {
             const other_member = self.program.types.memberItem(other, i);
-            if (self.lambdaSetPosition(kept_index, other_member.lambda, kept)) |position| {
+            if (self.lambdaSetPosition(kept_index, other_member, kept)) |position| {
                 const kept_member = self.program.types.memberItem(kept, position);
                 if (!std.meta.eql(kept_member.captures, other_member.captures)) {
                     Common.invariant("one lambda reached Lambda Solved unification with two capture spans");
@@ -4833,19 +5511,28 @@ const Solver = struct {
 
     const LambdaSetIndex = struct {
         len: u32,
-        by_lambda: collections.DenseMapUnmanaged(Common.Symbol, u32),
+        /// Positions by lambda and instantiation (`memberKey`).
+        by_lambda: std.AutoHashMapUnmanaged(u64, u32),
     };
 
-    /// The first position of `lambda` within `span`, a set sharing `index`'s
-    /// start, or scanned in place when the set has no index.
-    fn lambdaSetPosition(self: *const Solver, index: ?*const LambdaSetIndex, lambda: Common.Symbol, span: Type.Span) ?usize {
+    /// A member's identity: its lambda at its instantiation. One lambda
+    /// at two instantiations is two members.
+    fn memberKey(member: Type.FnMember) u64 {
+        return (@as(u64, @backingInt(member.lambda)) << 32) | @backingInt(member.inst);
+    }
+
+    /// The first position of `member`'s identity within `span`, a set
+    /// sharing `index`'s start, or scanned in place when the set has no
+    /// index.
+    fn lambdaSetPosition(self: *const Solver, index: ?*const LambdaSetIndex, member: Type.FnMember, span: Type.Span) ?usize {
         const set_index = index orelse {
             for (0..span.count()) |position| {
-                if (self.program.types.memberItem(span, position).lambda == lambda) return position;
+                const candidate = self.program.types.memberItem(span, position);
+                if (candidate.lambda == member.lambda and candidate.inst == member.inst) return position;
             }
             return null;
         };
-        const found = set_index.by_lambda.get(lambda) orelse return null;
+        const found = set_index.by_lambda.get(memberKey(member)) orelse return null;
         return if (found < span.count()) found else null;
     }
 
@@ -4861,7 +5548,7 @@ const Solver = struct {
         if (gop.value_ptr.len >= span.len) return gop.value_ptr;
         try gop.value_ptr.by_lambda.ensureUnusedCapacity(self.allocator, span.len - gop.value_ptr.len);
         for (gop.value_ptr.len..span.count()) |index| {
-            const entry = try gop.value_ptr.by_lambda.getOrPut(self.allocator, self.program.types.memberItem(span, index).lambda);
+            const entry = try gop.value_ptr.by_lambda.getOrPut(self.allocator, memberKey(self.program.types.memberItem(span, index)));
             if (!entry.found_existing) entry.value_ptr.* = @intCast(index);
         }
         gop.value_ptr.len = span.len;
@@ -4964,7 +5651,7 @@ const Solver = struct {
         switch (content) {
             .mono => Common.invariant("lazy Monotype leaf reached digest hashing unexpanded"),
             .link => Common.invariant("Lambda Solved root returned a link"),
-            .unbound, .forall => Common.invariant("unresolved Lambda Solved type reached erased callable digest"),
+            .unbound => Common.invariant("unresolved Lambda Solved type reached erased callable digest"),
             .primitive => |primitive| {
                 try self.addDigestActions(actions, &.{ .{ .bytes = "primitive" }, .{ .bytes = @tagName(primitive) } });
             },
@@ -4988,9 +5675,9 @@ const Solver = struct {
                     const field = types.fieldItem(fields, index);
                     try self.addDigestActions(actions, &.{
                         .{ .bytes = name_store.recordFieldLabelText(field.name) },
-                        .{ .field_default = field.default },
+                        .{ .field_default = field.default.get() },
                     });
-                    if (field.value_ty) |value_ty| {
+                    if (field.value_ty.get()) |value_ty| {
                         try self.addDigestActions(actions, &.{ .{ .bytes = "field-optional-value" }, .{ .visit = value_ty } });
                     } else {
                         try self.addDigestActions(actions, &.{.{ .bytes = "field-inline-value" }});
@@ -5011,11 +5698,11 @@ const Solver = struct {
                     .{ .bytes = "named" },
                     .{ .raw = named.named_type.module.bytes },
                     .{ .bytes = name_store.moduleIdentityBytes(named.def.module) },
-                    .{ .optional_word = named.def.source_decl },
+                    .{ .optional_word = named.def.source_decl.get() },
                     .{ .bytes = name_store.typeNameText(named.def.type_name) },
                     .{ .bytes = @tagName(named.kind) },
                 });
-                if (named.builtin_owner) |owner| {
+                if (named.builtin_owner.get()) |owner| {
                     try self.addDigestActions(actions, &.{ .{ .bytes = "builtin" }, .{ .bytes = @tagName(owner) } });
                 } else {
                     try self.addDigestActions(actions, &.{.{ .bytes = "not-builtin" }});
@@ -5075,27 +5762,17 @@ fn writeU32(hasher: *TypeDigestHasher, value: u32) void {
     hasher.update(std.mem.asBytes(&little));
 }
 
-/// What a lazy clone context's expansions have registered.
-const LeafContextShape = struct {
-    /// Callable-bearing leaves registered in the context that have neither
-    /// expanded nor joined another class.
-    unexpanded: u32 = 0,
-    /// Whether every expansion registered at most one callable-bearing child
-    /// and reached none already registered, so the context's entries form
-    /// one path.
-    chain: bool = true,
-};
-
 const ReachabilityMasks = struct {
     contains_callable: std.DynamicBitSetUnmanaged,
-    contains_forced_dynamic: std.DynamicBitSetUnmanaged,
     contains_tag_row: std.DynamicBitSetUnmanaged,
     reaches_cycle: std.DynamicBitSetUnmanaged,
+    /// Per lifted Monotype: the cycle it lies on (`markCycleMembers`), if any.
+    cycle_components: []collections.OptionalU32,
 
     fn deinit(self: *ReachabilityMasks, allocator: Allocator) void {
+        allocator.free(self.cycle_components);
         self.reaches_cycle.deinit(allocator);
         self.contains_tag_row.deinit(allocator);
-        self.contains_forced_dynamic.deinit(allocator);
         self.contains_callable.deinit(allocator);
     }
 };
@@ -5122,7 +5799,7 @@ const ParentIndex = struct {
                 },
                 .named => |named| {
                     for (store.span(named.args)) |arg| callback.child(arg);
-                    if (named.backing) |backing| callback.child(backing.ty);
+                    if (named.backing.get()) |backing| callback.child(backing.ty);
                     for (store.declaredFieldSpan(named.declared_order)) |declared| switch (declared) {
                         .named => {},
                         .padding => |padding_ty| callback.child(padding_ty),
@@ -5201,9 +5878,8 @@ const ParentIndex = struct {
 };
 
 /// Reverse-reachability over the lifted Monotype store: from `func` and
-/// `erased` nodes (types whose clones need fresh callable slots), from
-/// forced-dynamic iterator named nodes (leaves the forced-dynamic scan must
-/// materialize), and from structural tag unions (types whose clones join
+/// `erased` nodes (types whose clones need fresh callable slots), and from
+/// structural tag unions (types whose clones join
 /// where their values flow).
 fn computeReachabilityMasks(allocator: Allocator, types: MonoType.Store.View) Allocator.Error!ReachabilityMasks {
     const count = types.types.len;
@@ -5212,41 +5888,51 @@ fn computeReachabilityMasks(allocator: Allocator, types: MonoType.Store.View) Al
 
     var flags = try std.DynamicBitSetUnmanaged.initEmpty(allocator, count);
     errdefer flags.deinit(allocator);
-    var forced = try std.DynamicBitSetUnmanaged.initEmpty(allocator, count);
-    errdefer forced.deinit(allocator);
     var rows = try std.DynamicBitSetUnmanaged.initEmpty(allocator, count);
     errdefer rows.deinit(allocator);
     for (0..count) |index| {
         const content = types.get(@fromBackingInt(@intCast(index)));
         switch (std.meta.activeTag(content)) {
             .func, .erased => flags.set(index),
-            .named => if (content.named.def.iterator_representation == .forced_dynamic) forced.set(index),
             .tag_union => rows.set(index),
-            .primitive, .zst, .hole, .list, .box, .tuple, .record => {},
+            .primitive, .zst, .hole, .list, .box, .tuple, .record, .named => {},
         }
     }
     try index_.markAncestors(allocator, &flags);
-    try index_.markAncestors(allocator, &forced);
     try index_.markAncestors(allocator, &rows);
 
     var cycle = try std.DynamicBitSetUnmanaged.initEmpty(allocator, count);
     errdefer cycle.deinit(allocator);
-    try markCycleMembers(allocator, index_.parents, index_.starts, &cycle);
+    const components = try allocator.alloc(collections.OptionalU32, count);
+    errdefer allocator.free(components);
+    try markCycleMembers(allocator, index_.parents, index_.starts, &cycle, components);
     try index_.markAncestors(allocator, &cycle);
-    return .{ .contains_callable = flags, .contains_forced_dynamic = forced, .contains_tag_row = rows, .reaches_cycle = cycle };
+    return .{
+        .contains_callable = flags,
+        .contains_tag_row = rows,
+        .reaches_cycle = cycle,
+        .cycle_components = components,
+    };
 }
 
+/// A Monotype that lies on no cycle.
 /// Mark every lifted Monotype that lies on a cycle: a member of a strongly
 /// connected component with more than one type, or a type that is its own
-/// child. Tarjan's algorithm over child edges, on an explicit stack.
+/// child. Each such component gets its own id in `components`; every other
+/// type's entry is absent. Two types share an id exactly when each
+/// reaches the other. Tarjan's algorithm over child edges, on an explicit
+/// stack.
 fn markCycleMembers(
     allocator: Allocator,
     parents: []const u32,
     parent_starts: []const u32,
     cycle: *std.DynamicBitSetUnmanaged,
+    components: []collections.OptionalU32,
 ) Allocator.Error!void {
     const count = cycle.bit_length;
     cycle.unsetAll();
+    @memset(components, .none);
+    var next_component: u32 = 0;
     // Child edges are the parent edges reversed.
     const child_starts = try allocator.alloc(u32, count + 1);
     defer allocator.free(child_starts);
@@ -5265,7 +5951,8 @@ fn markCycleMembers(
             child_writes[parent] += 1;
         }
     }
-    const unvisited = std.math.maxInt(u32);
+    // Visit indices are issued from one, so zero marks an unvisited node.
+    const unvisited: u32 = 0;
     const index_of = try allocator.alloc(u32, count);
     defer allocator.free(index_of);
     @memset(index_of, unvisited);
@@ -5279,7 +5966,7 @@ fn markCycleMembers(
     const Frame = struct { node: u32, next: u32 };
     var frames = std.ArrayList(Frame).empty;
     defer frames.deinit(allocator);
-    var next_index: u32 = 0;
+    var next_index: u32 = 1;
 
     for (0..count) |start| {
         if (index_of[start] != unvisited) continue;
@@ -5320,6 +6007,12 @@ fn markCycleMembers(
             if (members.len > 1) {
                 for (members) |member| cycle.set(member);
             }
+            // A one-type component lies on a cycle only through its own child
+            // edge, which marked it above.
+            if (cycle.isSet(node)) {
+                for (members) |member| components[member] = .some(next_component);
+                next_component += 1;
+            }
             component.items.len = component_start;
         }
     }
@@ -5356,7 +6049,7 @@ const SolvedUninhabitedScan = struct {
             // uninhabitedness is a pure function of the Monotype.
             .mono => |leaf| .{ .value = try self.solver.monoProvenUninhabited(leaf.id) },
             .named => |named| blk: {
-                const backing = named.backing orelse break :blk .{ .value = false };
+                const backing = named.backing.get() orelse break :blk .{ .value = false };
                 if (backing.use != .inspectable) break :blk .{ .value = false };
                 try items.add(backing.ty);
                 break :blk .{ .group = .any };
@@ -5383,7 +6076,7 @@ const SolvedUninhabitedScan = struct {
                 try items.add(payload);
                 break :blk .{ .group = .any };
             },
-            .list, .func, .primitive, .lambda_set, .erased, .zst, .hole, .link, .unbound, .forall => .{ .value = false },
+            .list, .func, .primitive, .lambda_set, .erased, .zst, .hole, .link, .unbound => .{ .value = false },
         };
         if (expansion == .group) {
             try self.entry_marks.append(self.solver.allocator, .{
@@ -5428,7 +6121,7 @@ const MonoUninhabitedScan = struct {
         const types = self.solver.lifted.types;
         const expansion: Eval.Expansion = switch (types.get(id)) {
             .named => |named| blk: {
-                const backing = named.backing orelse break :blk .{ .value = false };
+                const backing = named.backing.get() orelse break :blk .{ .value = false };
                 if (backing.use != .inspectable) break :blk .{ .value = false };
                 try items.add(backing.ty);
                 break :blk .{ .group = .any };
@@ -5483,12 +6176,15 @@ const TypeCloner = struct {
     /// finalization shares one clone per Monotype.
     share: bool = false,
     /// One-level mode: children lower to lazy leaves instead of eager clones,
-    /// callable-free ones in the shared context and the rest in this one,
-    /// reusing a context's existing var when the Monotype already occurs in
-    /// it. Used by `expandMonoRoot`.
-    lazy_ctx: ?u32 = null,
-    /// Callable-bearing children the current lazy expansion has registered.
-    lazy_children: u32 = 0,
+    /// clone-invariant ones in the shared context and the rest as
+    /// `existingClone` decides, reusing a context's existing var when the
+    /// Monotype already occurs in it. Absent when the expanding leaf has no
+    /// context. Read only in lazy mode (`lazy_parent` present). Used by
+    /// `expandMonoRoot`.
+    lazy_ctx: collections.OptionalU32 = .none,
+    /// The Monotype of the leaf a lazy expansion materializes; present
+    /// exactly in one-level mode.
+    lazy_parent: MonoType.MaybeTypeId = .none,
     /// The argument scope (`Solver.arg_scopes`) of the lazy expansion: a
     /// named type's own, which registers its positional components, or the
     /// one the expanding leaf was created under, which only reads it.
@@ -5563,21 +6259,31 @@ const TypeCloner = struct {
 
     /// The clone `ty` already has, or that lazy mode creates without
     /// descending; null when it must be cloned.
+    ///
+    /// In lazy mode, two occurrences of one Monotype beneath one root are one
+    /// var only where something requires it: a clone-invariant type is one
+    /// shared clone everywhere; a named type's argument scope binds a
+    /// backing position of an argument's Monotype to that argument; one
+    /// instance of a cycle has one var per type on the cycle, so a recursive
+    /// type's back-reference reaches the node it recurs into. Every other
+    /// occurrence is a fresh leaf of its own, so two
+    /// fields of one record, or a callback's argument and result, never
+    /// share callable slots merely because their Monotypes are equal.
     fn existingClone(self: *TypeCloner, ty: MonoType.TypeId) Allocator.Error!?Type.TypeVarId {
-        if (self.lazy_ctx) |parent_ctx| {
+        if (self.lazy_parent != .none) {
+            const parent_ctx = self.lazy_ctx;
             // A clone-invariant child is the same shared clone wherever it
             // occurs, exactly as a clone-invariant root is: it has nothing to
             // solve, so unifying two of its occurrences reaches one var
             // instead of walking two copies of its structure. A positional
             // child (`LeafSharing.positional`) is a fresh leaf at every
             // occurrence, registered in no context.
-            const callable_free = self.solver.isCallableFree(ty);
             const sharing = self.solver.leafSharing(ty);
             if (sharing == .positional) {
                 if (self.arg_scope) |scope| {
                     if (self.solver.arg_scopes.items[scope.id].get(ty)) |existing| return existing;
                 }
-                const created = try self.solver.program.types.add(.{ .mono = .{ .id = ty, .ctx = Type.no_leaf_context } });
+                const created = try self.solver.program.types.add(.{ .mono = .{ .id = ty, .ctx = .none } });
                 try self.solver.leaf_origins.put(created, ty);
                 if (self.arg_scope) |scope| {
                     try self.solver.leaf_arg_scopes.put(created, scope.id);
@@ -5585,27 +6291,33 @@ const TypeCloner = struct {
                 }
                 return created;
             }
-            const ctx = if (sharing == .shared) try self.solver.sharedLeafContext() else parent_ctx;
-            const map = &self.solver.leaf_contexts.items[ctx];
-            const shape = &self.solver.leaf_context_shapes.items[ctx];
-            if (!callable_free) {
-                // A context stays a chain while each expansion registers at
-                // most one callable-bearing child and reaches no registered
-                // one.
-                self.lazy_children += 1;
-                if (self.lazy_children > 1) shape.chain = false;
+            if (sharing == .context) {
+                if (self.arg_scope) |scope| {
+                    if (self.solver.arg_scopes.items[scope.id].get(ty)) |existing| return existing;
+                }
+                if (!self.sameInstance(parent_ctx, ty)) {
+                    // A child on no cycle with its parent begins a tree of its
+                    // own: nothing beneath it leads back into this context.
+                    const created = try self.solver.program.types.add(.{ .mono = .{ .id = ty, .ctx = .none } });
+                    try self.solver.leaf_origins.put(created, ty);
+                    try self.bindInArgScope(ty, created);
+                    return created;
+                }
             }
+            const ctx: u32 = if (sharing == .shared) try self.solver.sharedLeafContext() else parent_ctx.get().?;
+            const map = &self.solver.leaf_contexts.items[ctx];
             if (map.get(ty)) |existing| {
-                if (!callable_free) shape.chain = false;
+                if (sharing == .context) try self.registerInArgScope(ty, existing);
                 return existing;
             }
-            const created = try self.solver.program.types.add(.{ .mono = .{ .id = ty, .ctx = ctx } });
+            const created = try self.solver.program.types.add(.{ .mono = .{ .id = ty, .ctx = .some(ctx) } });
             try self.solver.leaf_origins.put(created, ty);
             try map.put(ty, created);
-            if (self.arg_scope) |scope| try self.solver.leaf_arg_scopes.put(created, scope.id);
-            // Every leaf registered outside the shared context is retired
-            // when it expands or joins a class (`retireContextLeaf`).
-            if (sharing != .shared) shape.unexpanded += 1;
+            if (sharing == .context) {
+                try self.bindInArgScope(ty, created);
+            } else if (self.arg_scope) |scope| {
+                try self.solver.leaf_arg_scopes.put(created, scope.id);
+            }
             return created;
         }
         if (self.map.get(ty)) |cached| return cached;
@@ -5617,11 +6329,32 @@ const TypeCloner = struct {
             // shared leaf still lazy here is finalized through this clone
             // and links to it instead.
             if (self.solver.expandedSharedLeaf(ty)) |existing| return existing;
-            // A shared clone was marked when it was first cloned, so it stays
-            // out of this clone's memo and its forced-dynamic marking.
+            // A shared clone stays out of this clone's memo.
             return self.solver.shared_clones.get(ty);
         }
         return null;
+    }
+
+    /// Whether a callable-bearing or cyclic child `ty` of this expansion
+    /// joins the expanding leaf's context: when the child lies on the same
+    /// cycle as its parent, so both are parts of one instance of that cycle.
+    fn sameInstance(self: *const TypeCloner, parent_ctx: collections.OptionalU32, ty: MonoType.TypeId) bool {
+        if (parent_ctx == .none) return false;
+        const component = self.solver.cycle_components[@backingInt(ty)];
+        return component != .none and component == self.solver.cycle_components[@backingInt(self.lazy_parent.get().?)];
+    }
+
+    /// Record that `created` reads this expansion's argument scope, and bind
+    /// it there when the expansion is the named type that owns the scope.
+    fn bindInArgScope(self: *TypeCloner, ty: MonoType.TypeId, created: Type.TypeVarId) Allocator.Error!void {
+        const scope = self.arg_scope orelse return;
+        try self.solver.leaf_arg_scopes.put(created, scope.id);
+        try self.registerInArgScope(ty, created);
+    }
+
+    fn registerInArgScope(self: *TypeCloner, ty: MonoType.TypeId, node: Type.TypeVarId) Allocator.Error!void {
+        const scope = self.arg_scope orelse return;
+        if (scope.registers) try self.solver.arg_scopes.items[scope.id].put(ty, node);
     }
 
     const CloneFrame = struct {
@@ -5684,7 +6417,7 @@ const TypeCloner = struct {
     /// Lower one Monotype content whose components are cloned already or,
     /// in lazy mode, become lazy leaves.
     fn lowerContent(self: *TypeCloner, content: MonoType.Content) Allocator.Error!Type.Content {
-        std.debug.assert(self.lazy_ctx != null);
+        std.debug.assert(self.lazy_parent != .none);
         const allocator = self.solver.allocator;
         var build = CloneBuild{ .content = content };
         self.solver.acquireCloneLists(&build);
@@ -5723,7 +6456,7 @@ const TypeCloner = struct {
             .tag_union => |tags| for (types.tagSpan(tags)) |tag| try self.addCloneSpanParts(build, &start, tag.payloads),
             .named => |named| {
                 try self.addCloneSpanParts(build, &start, named.args);
-                if (named.backing) |raw_backing| try self.addClonePart(build, if (raw_backing.authority == .generated_private)
+                if (named.backing.get()) |raw_backing| try self.addClonePart(build, if (raw_backing.authority == .generated_private)
                     .{ .ty = raw_backing.ty }
                 else
                     .{ .backing = .{ .def = named.def, .ty = raw_backing.ty } });
@@ -5799,7 +6532,7 @@ const TypeCloner = struct {
                     out.* = .{
                         .name = field.name,
                         .ty = field_ty,
-                        .value_ty = if (field.value_ty != .none) reader.next() else null,
+                        .value_ty = .of(if (field.value_ty != .none) reader.next() else null),
                         .default = field.default,
                     };
                 }
@@ -5819,11 +6552,11 @@ const TypeCloner = struct {
             },
             .named => |named| blk: {
                 const args = reader.nextSpan();
-                const backing: @FieldType(@FieldType(Type.Content, "named"), "backing") = if (named.backing) |raw_backing| .{
+                const backing: Type.OptionalNamedBacking = .of(if (named.backing.get()) |raw_backing| .{
                     .ty = reader.next(),
                     .use = raw_backing.use,
                     .authority = raw_backing.authority,
-                } else null;
+                } else null);
                 const declared = types.declaredFieldSpan(named.declared_order);
                 const declared_order = if (declared.len == 0) Type.Span.empty() else declared: {
                     const lowered = try allocator.alloc(Type.DeclaredField, declared.len);
@@ -5856,22 +6589,6 @@ const TypeCloner = struct {
         };
     }
 
-    /// Apply the explicit dynamic boundary only after the entire requested
-    /// Monotype clone is complete. A forced iterator can be reached while an
-    /// enclosing function or payload clone still holds reservations, so doing
-    /// this per-node would let callable identity observe an unfinished graph.
-    fn markForcedDynamicCallables(self: *TypeCloner) Allocator.Error!void {
-        var entries = self.map.iterator();
-        while (entries.next()) |entry| {
-            const content = self.solver.lifted.types.get(entry.key_ptr.*);
-            if (std.meta.activeTag(content) == .named) {
-                if (content.named.def.iterator_representation == .forced_dynamic) {
-                    try self.solver.markErasedCallablesReachedByType(entry.value_ptr.*);
-                }
-            }
-        }
-    }
-
     fn structuralBackingForNamed(
         self: *TypeCloner,
         owner_def: MonoType.TypeDef,
@@ -5886,7 +6603,7 @@ const TypeCloner = struct {
             const content = self.solver.lifted.types.get(current);
             if (std.meta.activeTag(content) != .named) return current;
             if (content.named.kind != .alias and !sameMonoTypeDef(content.named.def, owner_def)) return current;
-            const next = content.named.backing orelse return current;
+            const next = content.named.backing.get() orelse return current;
             current = next.ty;
         }
     }
@@ -5896,100 +6613,18 @@ fn sameMonoTypeDef(left: MonoType.TypeDef, right: MonoType.TypeDef) bool {
     return left.module == right.module and
         left.type_name == right.type_name and
         left.source_decl == right.source_decl and
-        optionalDigestEql(left.generated, right.generated) and
-        left.iterator_representation == right.iterator_representation and
-        left.iterator_kind == right.iterator_kind and
-        left.iterator_depth == right.iterator_depth and
-        std.meta.eql(left.iterator_topology, right.iterator_topology);
-}
-
-fn iteratorLikeOwnerFromPair(
-    left: ?static_dispatch.BuiltinOwner,
-    right: ?static_dispatch.BuiltinOwner,
-) ?static_dispatch.BuiltinOwner {
-    if (left) |left_owner| {
-        if (!isIteratorLikeOwner(left_owner)) return null;
-        if (right) |right_owner| {
-            if (left_owner != right_owner) return null;
-        }
-        return left_owner;
-    }
-    if (right) |right_owner| {
-        if (!isIteratorLikeOwner(right_owner)) return null;
-        return right_owner;
-    }
-    return null;
-}
-
-fn isIteratorLikeOwner(owner: ?static_dispatch.BuiltinOwner) bool {
-    return static_dispatch.isIteratorOwner(owner orelse return false);
-}
-
-fn optionalDigestEql(left: ?names.TypeDigest, right: ?names.TypeDigest) bool {
-    if (left == null and right == null) return true;
-    if (left == null or right == null) return false;
-    return std.mem.eql(u8, left.?.bytes[0..], right.?.bytes[0..]);
-}
-
-/// The digest tests build already-materialized solved types directly, so only
-/// the Solver fields read by `solvedTypeDigest` need test values. Callers own
-/// the returned solver's `solved_position_pool` and must deinit it.
-fn solvedTypeDigestTestSolver(
-    allocator: Allocator,
-    program: *Ast.Program,
-    name_store: *const names.NameStore,
-) Solver {
-    var solver: Solver = undefined;
-    solver.counters = null;
-    solver.allocator = allocator;
-    solver.mono_uninhabited = collections.DenseMap(MonoType.TypeId, bool).init(allocator);
-    defer solver.mono_uninhabited.deinit();
-    solver.uninhabited_memo = collections.DenseMap(Type.TypeVarId, UninhabitedAnswer).init(allocator);
-    defer solver.uninhabited_memo.deinit();
-    solver.mono_uninhabited_path_stops = 0;
-    solver.spare_clone_stacks = .empty;
-    solver.spare_clone_lists = .empty;
-    solver.solved_uninhabited_scratch = .{};
-    solver.solved_entry_marks = .empty;
-    solver.mono_uninhabited_scratch = .{};
-    solver.mono_entry_stops = .empty;
-    defer {
-        for (solver.spare_clone_stacks.items) |*stack| stack.deinit(allocator);
-        solver.spare_clone_stacks.deinit(allocator);
-        for (solver.spare_clone_lists.items) |*lists| lists.deinit(allocator);
-        solver.spare_clone_lists.deinit(allocator);
-        solver.solved_uninhabited_scratch.deinit(allocator);
-        solver.solved_entry_marks.deinit(allocator);
-        solver.mono_uninhabited_scratch.deinit(allocator);
-        solver.mono_entry_stops.deinit(allocator);
-    }
-    solver.uninhabited_path = .{};
-    defer solver.uninhabited_path.deinit(allocator);
-    solver.mono_uninhabited_path = .{};
-    defer solver.mono_uninhabited_path.deinit(allocator);
-    solver.program = program;
-    solver.lifted = undefined;
-    solver.lifted.names = name_store;
-    solver.solved_position_pool = collections.DenseMapPool(Type.TypeVarId, u32).init(allocator);
-    solver.tag_row_indexes = .empty;
-    solver.lambda_set_indexes = .empty;
-    solver.record_row_indexes = .empty;
-    solver.shared_leaf_context = null;
-    return solver;
+        left.site == right.site;
 }
 
 test "solved type digest treats a transparent alias as its backing" {
     const allocator = std.testing.allocator;
 
-    var name_store = names.NameStore.init(allocator);
-    defer name_store.deinit();
+    var program = Ast.Program.init(allocator, emptyLiftedProgramForTest(allocator));
+    defer program.deinit();
+    const name_store = &program.lifted.names;
 
-    var program: Ast.Program = undefined;
-    program.types = Type.Store.init(allocator);
-    defer program.types.deinit();
-
-    var solver = solvedTypeDigestTestSolver(allocator, &program, &name_store);
-    defer solver.solved_position_pool.deinit();
+    var solver = try Solver.init(allocator, &program);
+    defer solver.deinit();
     const backing = try program.types.add(.{ .primitive = .u64 });
     const module = try name_store.internModuleIdentity(&(@as([32]u8, @splat(0xA5))));
     const type_name = try name_store.internTypeName("Count");
@@ -5998,7 +6633,7 @@ test "solved type digest treats a transparent alias as its backing" {
         .def = .{ .module = module, .type_name = type_name },
         .kind = .alias,
         .args = .empty(),
-        .backing = .{ .ty = backing, .use = .inspectable },
+        .backing = .some(.{ .ty = backing, .use = .inspectable }),
     } });
 
     const backing_digest = try solver.solvedTypeDigest(backing);
@@ -6009,15 +6644,12 @@ test "solved type digest treats a transparent alias as its backing" {
 test "solved type digest is stable across clone-isomorphic cycles" {
     const allocator = std.testing.allocator;
 
-    var name_store = names.NameStore.init(allocator);
-    defer name_store.deinit();
+    var program = Ast.Program.init(allocator, emptyLiftedProgramForTest(allocator));
+    defer program.deinit();
+    const name_store = &program.lifted.names;
 
-    var program: Ast.Program = undefined;
-    program.types = Type.Store.init(allocator);
-    defer program.types.deinit();
-
-    var solver = solvedTypeDigestTestSolver(allocator, &program, &name_store);
-    defer solver.solved_position_pool.deinit();
+    var solver = try Solver.init(allocator, &program);
+    defer solver.deinit();
     const field_name = try name_store.internRecordFieldLabel("step");
     const callable = try program.types.add(.{ .lambda_set = .empty() });
 
@@ -6027,7 +6659,7 @@ test "solved type digest is stable across clone-isomorphic cycles" {
         .callable = callable,
         .ret = record_a,
     } });
-    const fields_a = try program.types.addFields(&.{.{ .name = field_name, .ty = function_a, .default = null }});
+    const fields_a = try program.types.addFields(&.{.{ .name = field_name, .ty = function_a, .default = .none }});
     try program.types.set(record_a, .{ .record = fields_a });
 
     const record_b = try program.types.add(.unbound);
@@ -6036,7 +6668,7 @@ test "solved type digest is stable across clone-isomorphic cycles" {
         .callable = callable,
         .ret = record_b,
     } });
-    const fields_b = try program.types.addFields(&.{.{ .name = field_name, .ty = function_b, .default = null }});
+    const fields_b = try program.types.addFields(&.{.{ .name = field_name, .ty = function_b, .default = .none }});
     try program.types.set(record_b, .{ .record = fields_b });
 
     const digest_a = try solver.solvedTypeDigest(record_a);
@@ -6047,66 +6679,31 @@ test "solved type digest is stable across clone-isomorphic cycles" {
 test "lambda solved erased callable digest includes record field default identity" {
     const gpa = std.testing.allocator;
 
-    var name_store = names.NameStore.init(gpa);
-    defer name_store.deinit();
+    var program = Ast.Program.init(gpa, emptyLiftedProgramForTest(gpa));
+    defer program.deinit();
+    const name_store = &program.lifted.names;
     const field_name = try name_store.internRecordFieldLabel("retries");
     const module = try name_store.internModuleIdentity(&(@as([32]u8, @splat(0xD5))));
-
-    var program: Ast.Program = undefined;
-    program.types = Type.Store.init(gpa);
-    defer program.types.deinit();
 
     const value_ty = try program.types.add(.{ .primitive = .u8 });
     const plain_ty = try program.types.add(.{ .record = try program.types.addFields(&.{.{
         .name = field_name,
         .ty = value_ty,
-        .default = null,
+        .default = .none,
     }}) });
     const first_default_ty = try program.types.add(.{ .record = try program.types.addFields(&.{.{
         .name = field_name,
         .ty = value_ty,
-        .default = .{ .module = module, .expr_node = 3 },
+        .default = .some(.{ .module = module, .expr_node = 3 }),
     }}) });
     const second_default_ty = try program.types.add(.{ .record = try program.types.addFields(&.{.{
         .name = field_name,
         .ty = value_ty,
-        .default = .{ .module = module, .expr_node = 4 },
+        .default = .some(.{ .module = module, .expr_node = 4 }),
     }}) });
 
-    var lifted: Lifted.ProgramView = undefined;
-    lifted.names = &name_store;
-    var solver: Solver = undefined;
-    solver.counters = null;
-    solver.allocator = gpa;
-    solver.mono_uninhabited = collections.DenseMap(MonoType.TypeId, bool).init(gpa);
-    defer solver.mono_uninhabited.deinit();
-    solver.uninhabited_memo = collections.DenseMap(Type.TypeVarId, UninhabitedAnswer).init(gpa);
-    defer solver.uninhabited_memo.deinit();
-    solver.mono_uninhabited_path_stops = 0;
-    solver.spare_clone_stacks = .empty;
-    solver.spare_clone_lists = .empty;
-    solver.solved_uninhabited_scratch = .{};
-    solver.solved_entry_marks = .empty;
-    solver.mono_uninhabited_scratch = .{};
-    solver.mono_entry_stops = .empty;
-    defer {
-        for (solver.spare_clone_stacks.items) |*stack| stack.deinit(gpa);
-        solver.spare_clone_stacks.deinit(gpa);
-        for (solver.spare_clone_lists.items) |*lists| lists.deinit(gpa);
-        solver.spare_clone_lists.deinit(gpa);
-        solver.solved_uninhabited_scratch.deinit(gpa);
-        solver.solved_entry_marks.deinit(gpa);
-        solver.mono_uninhabited_scratch.deinit(gpa);
-        solver.mono_entry_stops.deinit(gpa);
-    }
-    solver.uninhabited_path = .{};
-    defer solver.uninhabited_path.deinit(gpa);
-    solver.mono_uninhabited_path = .{};
-    defer solver.mono_uninhabited_path.deinit(gpa);
-    solver.program = &program;
-    solver.lifted = lifted;
-    solver.solved_position_pool = collections.DenseMapPool(Type.TypeVarId, u32).init(gpa);
-    defer solver.solved_position_pool.deinit();
+    var solver = try Solver.init(gpa, &program);
+    defer solver.deinit();
 
     const plain_digest = try solver.solvedTypeDigest(plain_ty);
     const first_default_digest = try solver.solvedTypeDigest(first_default_ty);
@@ -6118,9 +6715,8 @@ test "lambda solved erased callable digest includes record field default identit
 test "inspectable backing unification isolates the structural type variable once" {
     const allocator = std.testing.allocator;
 
-    var program: Ast.Program = undefined;
-    program.types = Type.Store.init(allocator);
-    defer program.types.deinit();
+    var program = Ast.Program.init(allocator, emptyLiftedProgramForTest(allocator));
+    defer program.deinit();
 
     const structural = try program.types.add(.{ .primitive = .u64 });
     var backing = try program.types.add(.{ .primitive = .u64 });
@@ -6130,54 +6726,14 @@ test "inspectable backing unification isolates the structural type variable once
             .def = undefined,
             .kind = .nominal,
             .args = .empty(),
-            .backing = .{ .ty = backing, .use = .inspectable },
+            .backing = .some(.{ .ty = backing, .use = .inspectable }),
         } });
     }
     const outer_named = backing;
     const vars_before_unify = program.types.varCount();
 
-    var solver: Solver = undefined;
-    solver.counters = null;
-    solver.allocator = allocator;
-    solver.mono_uninhabited = collections.DenseMap(MonoType.TypeId, bool).init(allocator);
-    defer solver.mono_uninhabited.deinit();
-    solver.uninhabited_memo = collections.DenseMap(Type.TypeVarId, UninhabitedAnswer).init(allocator);
-    defer solver.uninhabited_memo.deinit();
-    solver.mono_uninhabited_path_stops = 0;
-    solver.spare_clone_stacks = .empty;
-    solver.spare_clone_lists = .empty;
-    solver.solved_uninhabited_scratch = .{};
-    solver.solved_entry_marks = .empty;
-    solver.mono_uninhabited_scratch = .{};
-    solver.mono_entry_stops = .empty;
-    defer {
-        for (solver.spare_clone_stacks.items) |*stack| stack.deinit(allocator);
-        solver.spare_clone_stacks.deinit(allocator);
-        for (solver.spare_clone_lists.items) |*lists| lists.deinit(allocator);
-        solver.spare_clone_lists.deinit(allocator);
-        solver.solved_uninhabited_scratch.deinit(allocator);
-        solver.solved_entry_marks.deinit(allocator);
-        solver.mono_uninhabited_scratch.deinit(allocator);
-        solver.mono_entry_stops.deinit(allocator);
-    }
-    solver.uninhabited_path = .{};
-    defer solver.uninhabited_path.deinit(allocator);
-    solver.mono_uninhabited_path = .{};
-    defer solver.mono_uninhabited_path.deinit(allocator);
-    solver.program = &program;
-    solver.active_unifications = .{};
-    defer solver.active_unifications.deinit(allocator);
-    // `processRelate` begins and retires pairs in this set, so it must be real storage.
-    solver.active_private_evidence_relations = .{};
-    defer solver.active_private_evidence_relations.deinit(allocator);
-    solver.lift_count = 0;
-    solver.preserving_lifted_roots = false;
-    solver.unify_stack = .empty;
-    defer solver.unify_stack.deinit(allocator);
-    solver.solved_set_pool = collections.DenseMapPool(Type.TypeVarId, void).init(allocator);
-    defer solver.solved_set_pool.deinit();
-    solver.mono_set_pool = collections.DenseMapPool(MonoType.TypeId, void).init(allocator);
-    defer solver.mono_set_pool.deinit();
+    var solver = try Solver.init(allocator, &program);
+    defer solver.deinit();
 
     try solver.unify(structural, outer_named);
 
@@ -6189,9 +6745,8 @@ test "inspectable backing unification isolates the structural type variable once
 test "inspectable backing unification never redirects an owned backing to its nominal type" {
     const allocator = std.testing.allocator;
 
-    var program: Ast.Program = undefined;
-    program.types = Type.Store.init(allocator);
-    defer program.types.deinit();
+    var program = Ast.Program.init(allocator, emptyLiftedProgramForTest(allocator));
+    defer program.deinit();
 
     const backing = try program.types.add(.{ .primitive = .u64 });
     const named = try program.types.add(.{ .named = .{
@@ -6199,55 +6754,14 @@ test "inspectable backing unification never redirects an owned backing to its no
         .def = undefined,
         .kind = .nominal,
         .args = .empty(),
-        .backing = .{ .ty = backing, .use = .inspectable },
+        .backing = .some(.{ .ty = backing, .use = .inspectable }),
     } });
     const backing_representative = try program.types.add(.{ .primitive = .u64 });
 
-    var solver: Solver = undefined;
-    solver.counters = null;
-    solver.allocator = allocator;
-    solver.mono_uninhabited = collections.DenseMap(MonoType.TypeId, bool).init(allocator);
-    defer solver.mono_uninhabited.deinit();
-    solver.uninhabited_memo = collections.DenseMap(Type.TypeVarId, UninhabitedAnswer).init(allocator);
-    defer solver.uninhabited_memo.deinit();
-    solver.mono_uninhabited_path_stops = 0;
-    solver.spare_clone_stacks = .empty;
-    solver.spare_clone_lists = .empty;
-    solver.solved_uninhabited_scratch = .{};
-    solver.solved_entry_marks = .empty;
-    solver.mono_uninhabited_scratch = .{};
-    solver.mono_entry_stops = .empty;
-    defer {
-        for (solver.spare_clone_stacks.items) |*stack| stack.deinit(allocator);
-        solver.spare_clone_stacks.deinit(allocator);
-        for (solver.spare_clone_lists.items) |*lists| lists.deinit(allocator);
-        solver.spare_clone_lists.deinit(allocator);
-        solver.solved_uninhabited_scratch.deinit(allocator);
-        solver.solved_entry_marks.deinit(allocator);
-        solver.mono_uninhabited_scratch.deinit(allocator);
-        solver.mono_entry_stops.deinit(allocator);
-    }
-    solver.uninhabited_path = .{};
-    defer solver.uninhabited_path.deinit(allocator);
-    solver.mono_uninhabited_path = .{};
-    defer solver.mono_uninhabited_path.deinit(allocator);
-    solver.program = &program;
-    solver.lifted = undefined;
-    solver.active_unifications = .{};
-    defer solver.active_unifications.deinit(allocator);
-    // `processRelate` begins and retires pairs in this set, so it must be real storage.
-    solver.active_private_evidence_relations = .{};
-    defer solver.active_private_evidence_relations.deinit(allocator);
-    solver.lift_count = 0;
-    solver.preserving_lifted_roots = false;
-    solver.unify_stack = .empty;
-    defer solver.unify_stack.deinit(allocator);
+    var solver = try Solver.init(allocator, &program);
+    defer solver.deinit();
     program.types.markNamedBacking(backing);
-    program.types.setLink(backing, backing_representative);
-    solver.solved_set_pool = collections.DenseMapPool(Type.TypeVarId, void).init(allocator);
-    defer solver.solved_set_pool.deinit();
-    solver.mono_set_pool = collections.DenseMapPool(MonoType.TypeId, void).init(allocator);
-    defer solver.mono_set_pool.deinit();
+    try program.types.setLink(backing, backing_representative);
 
     try solver.unify(backing, named);
 
@@ -6265,38 +6779,42 @@ test "generated-private evidence traverses a public inspectable named backing" {
     defer program.deinit();
 
     const field_name = try program.lifted.names.internRecordFieldLabel("step");
-    const ret_ty = try program.types.add(.zst);
+    const tag_name = try program.lifted.names.internTagLabel("Done");
+    const tags = try program.types.addTags(&.{.{ .name = tag_name, .checked_name = tag_name, .payloads = .empty() }});
+    const public_ret = try program.types.add(.{ .tag_union = tags });
+    const private_ret = try program.types.add(.{ .tag_union = tags });
     const public_callable = try program.types.add(.unbound);
     const private_callable = try program.types.add(.{ .lambda_set = try program.types.addMembers(&.{.{
         .lambda = @fromBackingInt(@intCast(1)),
         .captures = .empty(),
+        .inst = Ast.Polymorphism.identity(0),
     }}) });
     const public_fn = try program.types.add(.{ .func = .{
         .args = .empty(),
         .callable = public_callable,
-        .ret = ret_ty,
+        .ret = public_ret,
     } });
     const private_fn = try program.types.add(.{ .func = .{
         .args = .empty(),
         .callable = private_callable,
-        .ret = ret_ty,
+        .ret = private_ret,
     } });
     const public_backing = try program.types.add(.{ .record = try program.types.addFields(&.{.{
         .name = field_name,
         .ty = public_fn,
-        .default = null,
+        .default = .none,
     }}) });
     const private_record = try program.types.add(.{ .record = try program.types.addFields(&.{.{
         .name = field_name,
         .ty = private_fn,
-        .default = null,
+        .default = .none,
     }}) });
     const public_named = try program.types.add(.{ .named = .{
         .named_type = undefined,
         .def = undefined,
         .kind = .nominal,
         .args = .empty(),
-        .backing = .{ .ty = public_backing, .use = .inspectable },
+        .backing = .some(.{ .ty = public_backing, .use = .inspectable }),
     } });
 
     var solver = try Solver.init(allocator, &program);
@@ -6307,6 +6825,7 @@ test "generated-private evidence traverses a public inspectable named backing" {
         program.types.rootCompressed(public_callable),
         program.types.rootCompressed(private_callable),
     );
+    try std.testing.expectEqual(program.types.rootCompressed(public_ret), program.types.rootCompressed(private_ret));
     try std.testing.expect(program.types.rootCompressed(public_named) != program.types.rootCompressed(private_record));
     try std.testing.expect(program.types.rootCompressed(public_backing) != program.types.rootCompressed(private_record));
 }
@@ -6325,13 +6844,13 @@ test "unifying a cyclic function type keeps a class its endpoint joined during t
     // A and B finish.
     const x_record = try program.types.add(.unbound);
     const x_fn = try program.types.add(.{ .func = .{ .args = .empty(), .callable = callable, .ret = x_record } });
-    try program.types.set(x_record, .{ .record = try program.types.addFields(&.{.{ .name = field_name, .ty = x_fn, .default = null }}) });
+    try program.types.set(x_record, .{ .record = try program.types.addFields(&.{.{ .name = field_name, .ty = x_fn, .default = .none }}) });
 
     const b_record = try program.types.add(.unbound);
     const b_fn = try program.types.add(.{ .func = .{ .args = .empty(), .callable = callable, .ret = b_record } });
-    try program.types.set(b_record, .{ .record = try program.types.addFields(&.{.{ .name = field_name, .ty = b_fn, .default = null }}) });
+    try program.types.set(b_record, .{ .record = try program.types.addFields(&.{.{ .name = field_name, .ty = b_fn, .default = .none }}) });
 
-    const a_record = try program.types.add(.{ .record = try program.types.addFields(&.{.{ .name = field_name, .ty = x_fn, .default = null }}) });
+    const a_record = try program.types.add(.{ .record = try program.types.addFields(&.{.{ .name = field_name, .ty = x_fn, .default = .none }}) });
     const a_fn = try program.types.add(.{ .func = .{ .args = .empty(), .callable = callable, .ret = a_record } });
 
     var solver = try Solver.init(allocator, &program);
@@ -6357,18 +6876,18 @@ test "lambda sets merged in opposite encounter orders publish one member order" 
     const captured_ty = try program.types.add(.zst);
     // `functionType` gives each lambda one capture span, which every member
     // naming that lambda carries.
-    const first_captures = try program.types.addCaptures(&.{.{ .local = undefined, .symbol = undefined, .binder = null, .ty = captured_ty }});
+    const first_captures = try program.types.addCaptures(&.{.{ .local = undefined, .symbol = undefined, .binder = .none, .ty = captured_ty }});
 
-    const forward_first = try program.types.add(.{ .lambda_set = try program.types.addMembers(&.{.{ .lambda = first_lambda, .captures = first_captures }}) });
+    const forward_first = try program.types.add(.{ .lambda_set = try program.types.addMembers(&.{.{ .lambda = first_lambda, .captures = first_captures, .inst = Ast.Polymorphism.identity(0) }}) });
     const forward_rest = try program.types.add(.{ .lambda_set = try program.types.addMembers(&.{
-        .{ .lambda = second_lambda, .captures = .empty() },
-        .{ .lambda = third_lambda, .captures = .empty() },
+        .{ .lambda = second_lambda, .captures = .empty(), .inst = Ast.Polymorphism.identity(0) },
+        .{ .lambda = third_lambda, .captures = .empty(), .inst = Ast.Polymorphism.identity(0) },
     }) });
     const backward_rest = try program.types.add(.{ .lambda_set = try program.types.addMembers(&.{
-        .{ .lambda = third_lambda, .captures = .empty() },
-        .{ .lambda = second_lambda, .captures = .empty() },
+        .{ .lambda = third_lambda, .captures = .empty(), .inst = Ast.Polymorphism.identity(0) },
+        .{ .lambda = second_lambda, .captures = .empty(), .inst = Ast.Polymorphism.identity(0) },
     }) });
-    const backward_first = try program.types.add(.{ .lambda_set = try program.types.addMembers(&.{.{ .lambda = first_lambda, .captures = first_captures }}) });
+    const backward_first = try program.types.add(.{ .lambda_set = try program.types.addMembers(&.{.{ .lambda = first_lambda, .captures = first_captures, .inst = Ast.Polymorphism.identity(0) }}) });
 
     var solver = try Solver.init(allocator, &program);
     defer solver.deinit();
@@ -6394,12 +6913,12 @@ test "a merge of sets sharing a lambda keeps that lambda's one capture span" {
     const shared_lambda: Common.Symbol = @fromBackingInt(4);
     const other_lambda: Common.Symbol = @fromBackingInt(2);
     const captured_ty = try program.types.add(.zst);
-    const shared_captures = try program.types.addCaptures(&.{.{ .local = undefined, .symbol = undefined, .binder = null, .ty = captured_ty }});
+    const shared_captures = try program.types.addCaptures(&.{.{ .local = undefined, .symbol = undefined, .binder = .none, .ty = captured_ty }});
 
-    const left = try program.types.add(.{ .lambda_set = try program.types.addMembers(&.{.{ .lambda = shared_lambda, .captures = shared_captures }}) });
+    const left = try program.types.add(.{ .lambda_set = try program.types.addMembers(&.{.{ .lambda = shared_lambda, .captures = shared_captures, .inst = Ast.Polymorphism.identity(0) }}) });
     const right = try program.types.add(.{ .lambda_set = try program.types.addMembers(&.{
-        .{ .lambda = shared_lambda, .captures = shared_captures },
-        .{ .lambda = other_lambda, .captures = .empty() },
+        .{ .lambda = shared_lambda, .captures = shared_captures, .inst = Ast.Polymorphism.identity(0) },
+        .{ .lambda = other_lambda, .captures = .empty(), .inst = Ast.Polymorphism.identity(0) },
     }) });
 
     var solver = try Solver.init(allocator, &program);
@@ -6422,10 +6941,10 @@ fn unifyOneLambdaWithTwoCaptureSpans() Allocator.Error!void {
 
     const lambda: Common.Symbol = @fromBackingInt(4);
     const captured_ty = try program.types.add(.zst);
-    const left_captures = try program.types.addCaptures(&.{.{ .local = undefined, .symbol = undefined, .binder = null, .ty = captured_ty }});
-    const right_captures = try program.types.addCaptures(&.{.{ .local = undefined, .symbol = undefined, .binder = null, .ty = captured_ty }});
-    const left = try program.types.add(.{ .lambda_set = try program.types.addMembers(&.{.{ .lambda = lambda, .captures = left_captures }}) });
-    const right = try program.types.add(.{ .lambda_set = try program.types.addMembers(&.{.{ .lambda = lambda, .captures = right_captures }}) });
+    const left_captures = try program.types.addCaptures(&.{.{ .local = undefined, .symbol = undefined, .binder = .none, .ty = captured_ty }});
+    const right_captures = try program.types.addCaptures(&.{.{ .local = undefined, .symbol = undefined, .binder = .none, .ty = captured_ty }});
+    const left = try program.types.add(.{ .lambda_set = try program.types.addMembers(&.{.{ .lambda = lambda, .captures = left_captures, .inst = Ast.Polymorphism.identity(0) }}) });
+    const right = try program.types.add(.{ .lambda_set = try program.types.addMembers(&.{.{ .lambda = lambda, .captures = right_captures, .inst = Ast.Polymorphism.identity(0) }}) });
 
     var solver = try Solver.init(allocator, &program);
     defer solver.deinit();
@@ -6444,9 +6963,9 @@ fn canonicalizeLambdaSetWithRepeatedMember() Allocator.Error!void {
     const repeated: Common.Symbol = @fromBackingInt(4);
     const other: Common.Symbol = @fromBackingInt(2);
     _ = try program.types.add(.{ .lambda_set = try program.types.addMembers(&.{
-        .{ .lambda = repeated, .captures = .empty() },
-        .{ .lambda = other, .captures = .empty() },
-        .{ .lambda = repeated, .captures = .empty() },
+        .{ .lambda = repeated, .captures = .empty(), .inst = Ast.Polymorphism.identity(0) },
+        .{ .lambda = other, .captures = .empty(), .inst = Ast.Polymorphism.identity(0) },
+        .{ .lambda = repeated, .captures = .empty(), .inst = Ast.Polymorphism.identity(0) },
     }) });
 
     var solver = try Solver.init(allocator, &program);
@@ -6474,22 +6993,24 @@ test "uninhabited types unify structurally and join their callable slots" {
     const left_callable = try program.types.add(.{ .lambda_set = try program.types.addMembers(&.{.{
         .lambda = left_lambda,
         .captures = .empty(),
+        .inst = Ast.Polymorphism.identity(0),
     }}) });
     const right_callable = try program.types.add(.{ .lambda_set = try program.types.addMembers(&.{.{
         .lambda = right_lambda,
         .captures = .empty(),
+        .inst = Ast.Polymorphism.identity(0),
     }}) });
     const left_fn = try program.types.add(.{ .func = .{ .args = .empty(), .callable = left_callable, .ret = ret_ty } });
     const right_fn = try program.types.add(.{ .func = .{ .args = .empty(), .callable = right_callable, .ret = ret_ty } });
     const left_never = try program.types.add(.{ .tag_union = .empty() });
     const right_never = try program.types.add(.{ .tag_union = .empty() });
     const left = try program.types.add(.{ .record = try program.types.addFields(&.{
-        .{ .name = never_field, .ty = left_never, .default = null },
-        .{ .name = run_field, .ty = left_fn, .default = null },
+        .{ .name = never_field, .ty = left_never, .default = .none },
+        .{ .name = run_field, .ty = left_fn, .default = .none },
     }) });
     const right = try program.types.add(.{ .record = try program.types.addFields(&.{
-        .{ .name = never_field, .ty = right_never, .default = null },
-        .{ .name = run_field, .ty = right_fn, .default = null },
+        .{ .name = never_field, .ty = right_never, .default = .none },
+        .{ .name = run_field, .ty = right_fn, .default = .none },
     }) });
 
     var solver = try Solver.init(allocator, &program);
@@ -6519,6 +7040,7 @@ test "root-slot read unification shares callables without joining a lifted pair"
     const root_callable = try program.types.add(.{ .lambda_set = try program.types.addMembers(&.{.{
         .lambda = @fromBackingInt(@intCast(1)),
         .captures = .empty(),
+        .inst = Ast.Polymorphism.identity(0),
     }}) });
     const read_fn = try program.types.add(.{ .func = .{
         .args = .empty(),
@@ -6533,19 +7055,19 @@ test "root-slot read unification shares callables without joining a lifted pair"
     const read_backing = try program.types.add(.{ .record = try program.types.addFields(&.{.{
         .name = field_name,
         .ty = read_fn,
-        .default = null,
+        .default = .none,
     }}) });
     const root_record = try program.types.add(.{ .record = try program.types.addFields(&.{.{
         .name = field_name,
         .ty = root_fn,
-        .default = null,
+        .default = .none,
     }}) });
     const read_named = try program.types.add(.{ .named = .{
         .named_type = undefined,
         .def = undefined,
         .kind = .nominal,
         .args = .empty(),
-        .backing = .{ .ty = read_backing, .use = .inspectable },
+        .backing = .some(.{ .ty = read_backing, .use = .inspectable }),
     } });
     const tag_name = try program.lifted.names.internTagLabel("Value");
     const read_tags = try program.types.add(.{ .tag_union = try program.types.addTags(&.{.{ .name = tag_name, .checked_name = tag_name, .payloads = try program.types.addSpan(&.{read_named}) }}) });
@@ -6625,8 +7147,8 @@ test "lambda solved reading a retyped list buffer keeps the input callable flow"
     defer solver.deinit();
 
     const scalar = try program.types.add(.{ .primitive = .u64 });
-    var callables: [4]Type.TypeVarId = undefined;
-    var elements: [4]Type.TypeVarId = undefined;
+    var callables: [3]Type.TypeVarId = undefined;
+    var elements: [3]Type.TypeVarId = undefined;
     for (&callables, &elements) |*callable, *element| {
         callable.* = try program.types.add(.unbound);
         element.* = try program.types.add(.{ .func = .{
@@ -6637,19 +7159,12 @@ test "lambda solved reading a retyped list buffer keeps the input callable flow"
     }
     const input_list = try program.types.add(.{ .list = elements[0] });
     const buffer = try program.types.add(.{ .list = elements[1] });
-    const transform = try program.types.add(.{ .func = .{
-        .args = try program.types.addSpan(&.{elements[2]}),
-        .callable = try program.types.add(.unbound),
-        .ret = elements[1],
-    } });
-    const reuse_result = try program.types.add(.{ .primitive = .u8 });
-    try solver.bindLowLevelTypes(.list_map_can_reuse, reuse_result, &.{ input_list, transform });
 
     // The item read from the buffer has the input list's callable set, though
     // the buffer's type names only the output item.
-    try solver.bindLowLevelTypes(.list_map_extract_unsafe, elements[3], &.{ buffer, scalar, transform });
-    try std.testing.expectEqual(program.types.rootCompressed(callables[0]), program.types.rootCompressed(callables[3]));
-    try std.testing.expect(program.types.rootCompressed(callables[3]) != program.types.rootCompressed(callables[1]));
+    try solver.bindLowLevelTypes(.list_map_extract_unsafe, elements[2], &.{ buffer, scalar, input_list });
+    try std.testing.expectEqual(program.types.rootCompressed(callables[0]), program.types.rootCompressed(callables[2]));
+    try std.testing.expect(program.types.rootCompressed(callables[2]) != program.types.rootCompressed(callables[1]));
 }
 
 test "lambda solved moving an item out of a list keeps its callable set" {
@@ -6693,7 +7208,9 @@ test "lambda solved list range operations keep their operands' callable sets" {
     try std.testing.expectEqual(program.types.rootCompressed(callables[5]), program.types.rootCompressed(callables[6]));
 }
 
-fn emptyLiftedProgramForTest(allocator: Allocator) Lifted.Program {
+/// A lifted program with nothing in it, for tests that build a solved
+/// program by hand.
+pub fn emptyLiftedProgramForTest(allocator: Allocator) Lifted.Program {
     return Lifted.Program.init(
         allocator,
         names.NameStore.init(allocator),
@@ -6764,10 +7281,10 @@ test "issue 12595 shared recursive row payload compatibility work" {
             // The captured symbol is distinct from every lambda symbol here.
             const captured_local: Lifted.LocalId = @fromBackingInt(1);
             const captured_symbol: Common.Symbol = @fromBackingInt(4);
-            const captures = try types.addCaptures(&.{.{ .local = captured_local, .symbol = captured_symbol, .binder = null, .ty = value }});
-            const common: Type.FnMember = .{ .lambda = @fromBackingInt(3), .captures = captures };
-            const left_callable = try types.add(.{ .lambda_set = try types.addMembers(&.{ common, .{ .lambda = @fromBackingInt(2), .captures = .empty() } }) });
-            const right_callable = try types.add(.{ .lambda_set = try types.addMembers(&.{ .{ .lambda = @fromBackingInt(1), .captures = .empty() }, common }) });
+            const captures = try types.addCaptures(&.{.{ .local = captured_local, .symbol = captured_symbol, .binder = .none, .ty = value }});
+            const common: Type.FnMember = .{ .lambda = @fromBackingInt(3), .captures = captures, .inst = Ast.Polymorphism.identity(0) };
+            const left_callable = try types.add(.{ .lambda_set = try types.addMembers(&.{ common, .{ .lambda = @fromBackingInt(2), .captures = .empty(), .inst = Ast.Polymorphism.identity(0) } }) });
+            const right_callable = try types.add(.{ .lambda_set = try types.addMembers(&.{ .{ .lambda = @fromBackingInt(1), .captures = .empty(), .inst = Ast.Polymorphism.identity(0) }, common }) });
             const left_fn = try types.add(.unbound);
             const right_fn = try types.add(.unbound);
             var left = left_fn;
@@ -6847,7 +7364,7 @@ test "issue 12595 compatibility proofs invalidate on mutation but not compressio
     try types.set(right, .{ .primitive = .u64 });
     try std.testing.expect(try solver.typesCompatible(a, b));
     const string = try types.add(.{ .primitive = .str });
-    types.setLink(right, string);
+    try types.setLink(right, string);
     try std.testing.expect(!try solver.typesCompatible(a, b));
     try std.testing.expectEqual(@as(u64, 3), counts.compatibility_invalidations);
 }
@@ -6918,8 +7435,8 @@ test "issue 12616 completed compatibility retains disjoint proofs and still prop
     // Erasure digests the capture symbol, so it is distinct from the lambda symbol.
     const captured_local: Lifted.LocalId = @fromBackingInt(1);
     const captured_symbol: Common.Symbol = @fromBackingInt(2);
-    const captures = try types.addCaptures(&.{.{ .local = captured_local, .symbol = captured_symbol, .binder = null, .ty = number }});
-    const callable = try types.add(.{ .lambda_set = try types.addMembers(&.{.{ .lambda = @fromBackingInt(1), .captures = captures }}) });
+    const captures = try types.addCaptures(&.{.{ .local = captured_local, .symbol = captured_symbol, .binder = .none, .ty = number }});
+    const callable = try types.add(.{ .lambda_set = try types.addMembers(&.{.{ .lambda = @fromBackingInt(1), .captures = captures, .inst = Ast.Polymorphism.identity(0) }}) });
     const empty = try types.add(.{ .lambda_set = .empty() });
     const a = try types.add(.{ .func = .{ .args = .empty(), .callable = callable, .ret = number } });
     const b = try types.add(.{ .func = .{ .args = .empty(), .callable = empty, .ret = number } });
@@ -6953,11 +7470,63 @@ test "lambda solved traverses deep sequential and nested expressions without nat
     lifted_owned = false;
     lifted = undefined;
     defer program.deinit();
+    program.binding_groups = try program.lifted.bindingGroups(allocator);
     var solver = try Solver.init(allocator, &program);
     defer solver.deinit();
     try solver.solve();
     try std.testing.expectEqual(solver.expr_done.bit_length, solver.expr_done.count());
     try std.testing.expectEqual(solver.inferredExpr(unit), solver.inferredExpr(body));
+}
+
+test "issue 13197: a monomorphic group's function type stays its group's when a later group relates it" {
+    // design.md "Lambda Set Generalization": `shared_a` shares its body
+    // expression with another function, so its group is monomorphic, and
+    // nothing in that group relates its argument's callable slot.
+    // `pass` relates it to its own argument; `use` then calls `shared_a`
+    // directly before instantiating `pass`. That argument type is
+    // `shared_a`'s, an older class to `pass`, never a node of its scheme.
+    const allocator = std.testing.allocator;
+    var lifted = emptyLiftedProgramForTest(allocator);
+    var lifted_owned = true;
+    errdefer if (lifted_owned) lifted.deinit();
+    var symbols: Common.SymbolGen = .{};
+    const int = try lifted.types.add(.{ .primitive = .i64 });
+    const callback = try lifted.types.add(.{ .func = .{ .args = try lifted.types.addSpan(&.{int}), .ret = int } });
+    const pair = try lifted.types.add(.{ .tuple = try lifted.types.addSpan(&.{ int, int }) });
+    // Only type flow is under test; no execution reads this value.
+    const shared = try lifted.addExpr(.{ .ty = int, .data = .uninitialized });
+
+    const ignored = try lifted.addLocal(symbols.fresh(), callback);
+    const shared_a = try lifted.addFn(.{ .symbol = symbols.fresh(), .args = try lifted.addTypedLocalSpan(&.{.{ .local = ignored, .ty = callback }}), .captures = .empty(), .body = .{ .roc = shared }, .ret = int });
+    _ = try lifted.addFn(.{ .symbol = symbols.fresh(), .args = .empty(), .captures = .empty(), .body = .{ .roc = shared }, .ret = int });
+
+    const passed = try lifted.addLocal(symbols.fresh(), callback);
+    const pass_arg = try lifted.addExpr(.{ .ty = callback, .data = .{ .local = passed } });
+    const pass_body = try lifted.addExpr(.{ .ty = int, .data = .{ .call_proc = .{ .callee = .{ .lifted = shared_a }, .args = try lifted.addExprSpan(&.{pass_arg}) } } });
+    const pass = try lifted.addFn(.{ .symbol = symbols.fresh(), .args = try lifted.addTypedLocalSpan(&.{.{ .local = passed, .ty = callback }}), .captures = .empty(), .body = .{ .roc = pass_body }, .ret = int });
+
+    const used = try lifted.addLocal(symbols.fresh(), callback);
+    const direct_arg = try lifted.addExpr(.{ .ty = callback, .data = .{ .local = used } });
+    const direct = try lifted.addExpr(.{ .ty = int, .data = .{ .call_proc = .{ .callee = .{ .lifted = shared_a }, .args = try lifted.addExprSpan(&.{direct_arg}) } } });
+    const through_arg = try lifted.addExpr(.{ .ty = callback, .data = .{ .local = used } });
+    const through = try lifted.addExpr(.{ .ty = int, .data = .{ .call_proc = .{ .callee = .{ .lifted = pass }, .args = try lifted.addExprSpan(&.{through_arg}) } } });
+    const use_body = try lifted.addExpr(.{ .ty = pair, .data = .{ .tuple = try lifted.addExprSpan(&.{ direct, through }) } });
+    _ = try lifted.addFn(.{ .symbol = symbols.fresh(), .args = try lifted.addTypedLocalSpan(&.{.{ .local = used, .ty = callback }}), .captures = .empty(), .body = .{ .roc = use_body }, .ret = pair });
+
+    var program = Ast.Program.init(allocator, lifted);
+    lifted_owned = false;
+    lifted = undefined;
+    defer program.deinit();
+    program.binding_groups = try program.lifted.bindingGroups(allocator);
+    var solver = try solveProgram(allocator, &program, .binding_groups, null, null);
+    defer solver.deinit();
+
+    const shared_group = program.poly.fn_groups.items[@backingInt(shared_a)];
+    const pass_group = program.poly.fn_groups.items[@backingInt(pass)];
+    try std.testing.expect(program.binding_groups.shares_exprs[shared_group]);
+    try std.testing.expect(program.poly.schemes.items[pass_group].isGeneric());
+    const shared_fn = program.types.rootContentCompressed(program.fn_tys.items[@backingInt(shared_a)]).func;
+    try std.testing.expectEqual(Solver.groupOwner(shared_group), program.types.ownerOf(program.types.spanItem(shared_fn.args, 0)));
 }
 
 test "lambda solved compact record updates relate only unchanged field representations" {
@@ -6970,12 +7539,12 @@ test "lambda solved compact record updates relate only unchanged field represent
     const a = try lifted.names.internRecordFieldLabel("a");
     const b = try lifted.names.internRecordFieldLabel("b");
     const base_ty = try lifted.types.add(.{ .record = try lifted.types.addRecordFields(&lifted.names, &.{
-        .{ .name = a, .ty = u8_ty, .default = null },
-        .{ .name = b, .ty = u8_ty, .default = null },
+        .{ .name = a, .ty = u8_ty, .default = .none },
+        .{ .name = b, .ty = u8_ty, .default = .none },
     }) });
     const result_ty = try lifted.types.add(.{ .record = try lifted.types.addRecordFields(&lifted.names, &.{
-        .{ .name = a, .ty = u8_ty, .default = null },
-        .{ .name = b, .ty = u16_ty, .default = null },
+        .{ .name = a, .ty = u8_ty, .default = .none },
+        .{ .name = b, .ty = u16_ty, .default = .none },
     }) });
     const local = try lifted.addLocal(@fromBackingInt(@intCast(@as(u32, @intCast(lifted.localsView().len)))), base_ty);
     const base = try lifted.addExpr(.{ .ty = base_ty, .data = .{ .local = local } });
@@ -6989,6 +7558,7 @@ test "lambda solved compact record updates relate only unchanged field represent
     lifted_owned = false;
     lifted = undefined;
     defer program.deinit();
+    program.binding_groups = try program.lifted.bindingGroups(allocator);
     var solver = try Solver.init(allocator, &program);
     defer solver.deinit();
     try solver.solve();
@@ -7014,8 +7584,8 @@ test "lambda solved Try sequences join forwarded error payloads with their resul
             const number = try lifted.types.add(.{ .primitive = .u64 });
             const success = if (record_sequence)
                 try lifted.types.add(.{ .record = try lifted.types.addRecordFields(&lifted.names, &.{
-                    .{ .name = value_field, .ty = number, .default = null },
-                    .{ .name = rest_field, .ty = number, .default = null },
+                    .{ .name = value_field, .ty = number, .default = .none },
+                    .{ .name = rest_field, .ty = number, .default = .none },
                 }) })
             else
                 number;
@@ -7057,10 +7627,9 @@ test "lambda solved Try sequences join forwarded error payloads with their resul
             lifted_owned = false;
             lifted = undefined;
             defer program.deinit();
-            var solver = try Solver.init(allocator, &program);
+            program.binding_groups = try program.lifted.bindingGroups(allocator);
+            var solver = try solveProgram(allocator, &program, .binding_groups, null, null);
             defer solver.deinit();
-            solver.setRowJoined(try findRowJoinedTypes(allocator, &program));
-            try solver.solve();
             const input_payloads = try solver.tagPayloadsSpanFor(solver.inferredExpr(input), err, narrow_try);
             const output_payloads = try solver.tagPayloadsSpanFor(solver.inferredExpr(sequence), err, narrow_try);
             const input_error = program.types.spanItem(input_payloads, 0);
@@ -7069,6 +7638,83 @@ test "lambda solved Try sequences join forwarded error payloads with their resul
             try std.testing.expectEqual(@as(usize, 2), (try solver.shapeContent(input_error)).tag_union.count());
         }
     }
+}
+
+test "a program solves its bodies again only when a row join can change a row" {
+    // design.md "Row Joins": the sharing solve's solution is the program's
+    // unless it related a row-bearing Monotype to a different Monotype.
+    const allocator = std.testing.allocator;
+    for ([_]bool{ false, true }) |joins| {
+        var lifted = emptyLiftedProgramForTest(allocator);
+        var lifted_owned = true;
+        errdefer if (lifted_owned) lifted.deinit();
+        const first = try lifted.names.internTagLabel("First");
+        const second = try lifted.names.internTagLabel("Second");
+        const narrow = try lifted.types.add(.{ .tag_union = try lifted.types.addTags(&.{
+            .{ .name = first, .checked_name = first, .payloads = .empty() },
+        }) });
+        const wide = try lifted.types.add(.{ .tag_union = try lifted.types.addTags(&.{
+            .{ .name = first, .checked_name = first, .payloads = .empty() },
+            .{ .name = second, .checked_name = second, .payloads = .empty() },
+        }) });
+        var symbols: Common.SymbolGen = .{};
+        // Only type flow is under test; no execution reads this value.
+        const value = try lifted.addExpr(.{ .ty = narrow, .data = .uninitialized });
+        const body = if (joins) try lifted.addExpr(.{ .ty = wide, .data = .{ .row_widen = .{ .value = value } } }) else value;
+        _ = try lifted.addFn(.{ .symbol = symbols.fresh(), .args = .empty(), .captures = .empty(), .body = .{ .roc = body }, .ret = if (joins) wide else narrow });
+        var program = Ast.Program.init(allocator, lifted);
+        lifted_owned = false;
+        lifted = undefined;
+        defer program.deinit();
+        var counters: WorkCounters = .{};
+        program.binding_groups = try program.lifted.bindingGroups(allocator);
+        var solver = try solveProgram(allocator, &program, .binding_groups, &counters, null);
+        defer solver.deinit();
+        try std.testing.expectEqual(@as(u64, if (joins) 2 else 1), counters.body_solves);
+        try std.testing.expectEqual(@as(u64, 1), counters.functions);
+        try std.testing.expectEqual(joins, solver.row_joined.isSet(@backingInt(narrow)));
+        try std.testing.expectEqual(@as(usize, if (joins) 2 else 1), (try solver.shapeContent(solver.inferredExpr(value))).tag_union.count());
+    }
+}
+
+test "expressions and patterns no function body reaches share one type per Monotype" {
+    const allocator = std.testing.allocator;
+    var var_counts: [2]usize = undefined;
+    for ([_]usize{ 1, 64 }, &var_counts) |unreached, *var_count| {
+        var lifted = emptyLiftedProgramForTest(allocator);
+        var lifted_owned = true;
+        errdefer if (lifted_owned) lifted.deinit();
+        const number = try lifted.types.add(.{ .primitive = .u64 });
+        const items = try lifted.types.add(.{ .list = number });
+        var symbols: Common.SymbolGen = .{};
+        // Only type flow is under test; no execution reads these values.
+        const body = try lifted.addExpr(.{ .ty = number, .data = .uninitialized });
+        _ = try lifted.addFn(.{ .symbol = symbols.fresh(), .args = .empty(), .captures = .empty(), .body = .{ .roc = body }, .ret = number });
+        var first_expr: ?Lifted.ExprId = null;
+        var last_expr: Lifted.ExprId = undefined;
+        var first_pat: ?Lifted.PatId = null;
+        var last_pat: Lifted.PatId = undefined;
+        for (0..unreached) |_| {
+            last_expr = try lifted.addExpr(.{ .ty = items, .data = .uninitialized });
+            if (first_expr == null) first_expr = last_expr;
+            last_pat = try lifted.addPat(.{ .ty = items, .data = .wildcard });
+            if (first_pat == null) first_pat = last_pat;
+        }
+        var program = Ast.Program.init(allocator, lifted);
+        lifted_owned = false;
+        lifted = undefined;
+        defer program.deinit();
+        program.binding_groups = try program.lifted.bindingGroups(allocator);
+        var solver = try solveProgram(allocator, &program, .binding_groups, null, null);
+        defer solver.deinit();
+        const unreached_ty = program.types.root(program.expr_tys.items[@backingInt(first_expr.?)]);
+        try std.testing.expectEqual(unreached_ty, program.types.root(program.expr_tys.items[@backingInt(last_expr)]));
+        try std.testing.expectEqual(unreached_ty, program.types.root(program.pat_tys.items[@backingInt(first_pat.?)]));
+        try std.testing.expectEqual(unreached_ty, program.types.root(program.pat_tys.items[@backingInt(last_pat)]));
+        try std.testing.expect(program.types.get(unreached_ty) == .list);
+        var_count.* = program.types.varCount();
+    }
+    try std.testing.expectEqual(var_counts[0], var_counts[1]);
 }
 
 test "lambda solved return boundaries join rows and propagate callable payloads" {
@@ -7148,10 +7794,10 @@ test "lambda solved row joins keep one label at two payload types as two variant
     const u64_ty = try program.types.add(.{ .primitive = .u64 });
     const str_ty = try program.types.add(.{ .primitive = .str });
     const a_record = try program.types.add(.{ .record = try program.types.addFields(&.{
-        .{ .name = a_field, .ty = u64_ty, .default = null },
+        .{ .name = a_field, .ty = u64_ty, .default = .none },
     }) });
     const b_record = try program.types.add(.{ .record = try program.types.addFields(&.{
-        .{ .name = b_field, .ty = str_ty, .default = null },
+        .{ .name = b_field, .ty = str_ty, .default = .none },
     }) });
     const shared = try program.types.add(.{ .tag_union = try program.types.addTags(&.{
         .{ .name = shared_name, .checked_name = shared_name, .payloads = .empty() },
@@ -7178,6 +7824,65 @@ test "lambda solved row joins keep one label at two payload types as two variant
     try std.testing.expect(program.types.rootCompressed(a_record) != program.types.rootCompressed(b_record));
     try std.testing.expect(program.types.rootContent(a_record) == .record);
     try std.testing.expect(program.types.rootContent(b_record) == .record);
+}
+
+test "lambda solved row joins keep one label apart when one payload names an opaque type and the other its backing" {
+    // design.md "Row Joins": two modules' error rows name `Order` at
+    // `{ expected : Id }` and at `{ expected : U64 }`, where `Id` is an
+    // opaque type whose backing is `U64`. Unification relates `Id` to no bare
+    // `U64`, so the two payloads are two variants of the label.
+    const allocator = std.testing.allocator;
+    var lifted = emptyLiftedProgramForTest(allocator);
+    const shared_name = try lifted.names.internTagLabel("Shared");
+    const order_name = try lifted.names.internTagLabel("Order");
+    const expected_field = try lifted.names.internRecordFieldLabel("expected");
+    const module = try lifted.names.internModuleIdentity(&(@as([32]u8, @splat(0x3C))));
+    const id_name = try lifted.names.internTypeName("Id");
+    var program = Ast.Program.init(allocator, lifted);
+    defer program.deinit();
+    var solver = try Solver.init(allocator, &program);
+    defer solver.deinit();
+
+    const u64_ty = try program.types.add(.{ .primitive = .u64 });
+    const id_backing = try program.types.add(.{ .primitive = .u64 });
+    const id_ty = try program.types.add(.{ .named = .{
+        .named_type = .{ .module = .{} },
+        .def = .{ .module = module, .type_name = id_name },
+        .kind = .@"opaque",
+        .args = .empty(),
+        .backing = .some(.{ .ty = id_backing, .use = .runtime_layout_only }),
+    } });
+    const id_record = try program.types.add(.{ .record = try program.types.addFields(&.{
+        .{ .name = expected_field, .ty = id_ty, .default = .none },
+    }) });
+    const u64_record = try program.types.add(.{ .record = try program.types.addFields(&.{
+        .{ .name = expected_field, .ty = u64_ty, .default = .none },
+    }) });
+    const shared = try program.types.add(.{ .tag_union = try program.types.addTags(&.{
+        .{ .name = shared_name, .checked_name = shared_name, .payloads = .empty() },
+    }) });
+    const id_row = try program.types.add(.{ .tag_union = try program.types.addTags(&.{
+        .{ .name = order_name, .checked_name = order_name, .payloads = try program.types.addSpan(&.{id_record}) },
+        .{ .name = shared_name, .checked_name = shared_name, .payloads = .empty() },
+    }) });
+    const u64_row = try program.types.add(.{ .tag_union = try program.types.addTags(&.{
+        .{ .name = order_name, .checked_name = order_name, .payloads = try program.types.addSpan(&.{u64_record}) },
+        .{ .name = shared_name, .checked_name = shared_name, .payloads = .empty() },
+    }) });
+
+    try solver.unify(shared, id_row);
+    try solver.unify(shared, u64_row);
+    try std.testing.expectEqual(program.types.rootCompressed(id_row), program.types.rootCompressed(u64_row));
+    const joined = (try solver.shapeContent(shared)).tag_union;
+    try std.testing.expectEqual(@as(usize, 3), joined.count());
+    var orders: usize = 0;
+    for (0..joined.count()) |index| {
+        if (program.types.tagItem(joined, index).name == order_name) orders += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), orders);
+    try std.testing.expect(program.types.rootCompressed(id_record) != program.types.rootCompressed(u64_record));
+    try std.testing.expect(program.types.rootContent(id_ty) == .named);
+    try std.testing.expect(program.types.rootContent(u64_ty) == .primitive);
 }
 
 test "lambda solved row joins reach every row of a value" {
@@ -7210,10 +7915,10 @@ test "lambda solved row joins reach every row of a value" {
         .{ .name = c_name, .checked_name = c_name, .payloads = .empty() },
     }) });
     const source_record = try program.types.add(.{ .record = try program.types.addFields(&.{
-        .{ .name = x_name, .ty = source_record_row, .default = null },
+        .{ .name = x_name, .ty = source_record_row, .default = .none },
     }) });
     const target_record = try program.types.add(.{ .record = try program.types.addFields(&.{
-        .{ .name = x_name, .ty = target_record_row, .default = null },
+        .{ .name = x_name, .ty = target_record_row, .default = .none },
     }) });
     const source = try program.types.add(.{ .tag_union = try program.types.addTags(&.{
         .{ .name = ok_name, .checked_name = ok_name, .payloads = try program.types.addSpan(&.{ source_inner, source_record }) },
@@ -7248,7 +7953,7 @@ test "issue 12505 tag compatibility preserves lazy wide payloads for unification
             field.* = .{
                 .name = try lifted.names.internRecordFieldLabel(try std.fmt.bufPrint(&buffer, "field{d:0>2}", .{index})),
                 .ty = callback,
-                .default = null,
+                .default = .none,
             };
         }
         const state = try lifted.types.add(.{ .record = try lifted.types.addRecordFields(&lifted.names, &fields) });
@@ -7296,8 +8001,8 @@ test "every occurrence of a callable-free recursive nominal that no row join rea
     const str_ty = try lifted.types.add(.{ .primitive = .str });
     const children = try lifted.types.add(.{ .list = slot.ty });
     const big = try lifted.types.add(.{ .record = try lifted.types.addRecordFields(&lifted.names, &.{
-        .{ .name = try lifted.names.internRecordFieldLabel("count"), .ty = u64_ty, .default = null },
-        .{ .name = try lifted.names.internRecordFieldLabel("label"), .ty = str_ty, .default = null },
+        .{ .name = try lifted.names.internRecordFieldLabel("count"), .ty = u64_ty, .default = .none },
+        .{ .name = try lifted.names.internRecordFieldLabel("label"), .ty = str_ty, .default = .none },
     }) });
     const big_name = try lifted.names.internTagLabel("Big");
     const branch_name = try lifted.names.internTagLabel("Branch");
@@ -7312,7 +8017,7 @@ test "every occurrence of a callable-free recursive nominal that no row join rea
         .def = .{ .module = module, .type_name = node_name },
         .kind = .nominal,
         .args = .empty(),
-        .backing = .{ .ty = row, .use = .inspectable },
+        .backing = .some(.{ .ty = row, .use = .inspectable }),
     } });
     const node = slot.ty;
     var program = Ast.Program.init(allocator, lifted);
@@ -7325,12 +8030,12 @@ test "every occurrence of a callable-free recursive nominal that no row join rea
     // unification can never change it, and every occurrence of `Node` is
     // one solved type rather than a copy of its whole row per occurrence.
     const first = try solver.lowerTypeFresh(node);
-    const first_backing = (try solver.resolvedContent(first)).named.backing.?.ty;
+    const first_backing = (try solver.resolvedContent(first)).named.backing.get().?.ty;
     try std.testing.expectEqual(@as(usize, 3), (try solver.resolvedContent(first_backing)).tag_union.count());
 
     const second = try solver.lowerTypeFresh(node);
     const before = program.types.vars.items.len;
-    const second_backing = (try solver.resolvedContent(second)).named.backing.?.ty;
+    const second_backing = (try solver.resolvedContent(second)).named.backing.get().?.ty;
     try std.testing.expectEqual(@as(usize, 3), (try solver.resolvedContent(second_backing)).tag_union.count());
     try std.testing.expectEqual(before, program.types.vars.items.len);
 }
@@ -7353,7 +8058,7 @@ test "issue 12505 scoped positional payloads only expand for reachable argument 
             field.* = .{
                 .name = try lifted.names.internRecordFieldLabel(try std.fmt.bufPrint(&buffer, "field{d:0>2}", .{index})),
                 .ty = payload,
-                .default = null,
+                .default = .none,
             };
         }
         const state = try lifted.types.add(.{ .record = try lifted.types.addRecordFields(&lifted.names, &fields) });
@@ -7488,11 +8193,11 @@ test "issue 12616 field presence changes retire compatibility proofs" {
     const types = &program.types;
     const name = try program.lifted.names.internRecordFieldLabel("value");
     const scalar = try types.add(.{ .primitive = .u64 });
-    const required = try types.addFields(&.{.{ .name = name, .ty = scalar, .value_ty = null, .default = null }});
+    const required = try types.addFields(&.{.{ .name = name, .ty = scalar, .value_ty = .none, .default = .none }});
     const a = try types.add(.{ .record = required });
     const b = try types.add(.{ .record = required });
     try std.testing.expect(try solver.typesCompatible(a, b));
-    const optional = try types.addFields(&.{.{ .name = name, .ty = scalar, .value_ty = scalar, .default = null }});
+    const optional = try types.addFields(&.{.{ .name = name, .ty = scalar, .value_ty = .of(scalar), .default = .none }});
     try types.set(b, .{ .record = optional });
     try std.testing.expect(!try solver.typesCompatible(a, b));
     solver.compatibility_proofs.clear(gpa);
@@ -7541,8 +8246,11 @@ test "exact cyclic clone proofs avoid repeated expansion and reject widened or u
     try std.testing.expectEqual(before + 128, program.types.varCount());
     try std.testing.expect(counts.exact_clone_hits >= 128);
 
-    // Bisimilar recursive subtrees are not sufficient: a fresh clone's
-    // repeated recursive source id would tie these two distinct rows together.
+    // The proof requires every repeated source id to name one class, so it
+    // rejects a pair of two distinct rows even though they are bisimilar.
+    // The pair's two occurrences lie on no cycle together, so a fresh clone
+    // of the pair leaves them independent too, and unifying it keeps the two
+    // rows apart.
     const second = try solver.lowerTypeFresh(recursive.ty);
     const second_tags = (try solver.resolvedContent(second)).tag_union;
     const second_list = program.types.spanItem(program.types.tagItem(second_tags, 1).payloads, 0);
@@ -7552,7 +8260,7 @@ test "exact cyclic clone proofs avoid repeated expansion and reject widened or u
     try std.testing.expect(!try solver.exactMonoClone(pair_mono, untied));
     const fresh_pair = try solver.lowerTypeFresh(pair_mono);
     try solver.unify(fresh_pair, untied);
-    try std.testing.expectEqual(program.types.root(root), program.types.root(second));
+    try std.testing.expect(program.types.root(root) != program.types.root(second));
 
     // A semantic write invalidates an earlier successful certificate. Exact
     // source shape no longer holds, and ordinary unification keeps the union.
@@ -7594,7 +8302,7 @@ test "exact cyclic clone proofs preserve populated callable cells and reject unt
     const tags = (try solver.resolvedContent(root)).tag_union;
     const callback_var = program.types.spanItem(program.types.tagItem(tags, 1).payloads, 0);
     const function = (try solver.resolvedContent(callback_var)).func;
-    const members = try program.types.addMembers(&.{.{ .lambda = @fromBackingInt(1), .captures = .empty() }});
+    const members = try program.types.addMembers(&.{.{ .lambda = @fromBackingInt(1), .captures = .empty(), .inst = Ast.Polymorphism.identity(0) }});
     try program.types.set(function.callable, .{ .lambda_set = members });
     try std.testing.expect(try solver.exactMonoClone(recursive.ty, root));
     const expansions = counts.expansions;

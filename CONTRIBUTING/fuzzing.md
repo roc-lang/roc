@@ -1,55 +1,26 @@
 # Fuzzing Roc
 
-Roc uses [zig-afl-kit](https://github.com/bhansconnect/zig-afl-kit) for fuzzing, which provides integration with [AFL++](https://aflplus.plus) for coverage-guided fuzzing.
+Roc uses [zig-afl-kit](https://github.com/kristoff-it/zig-afl-kit) for fuzzing, which provides integration with [AFL++](https://aflplus.plus) for coverage-guided fuzzing.
 
 ## Prerequisites
 
 ### Ubuntu/Debian
 
-Linux fuzz builds pass Zig's LLVM bitcode to `afl-cc`. Its Clang must be at least
-as new as Zig's LLVM version: the project's Zig 0.17.1 uses LLVM 22. Older
-distribution packages of AFL++ cannot read this bitcode, so build AFL++ against
-LLVM 22 using [apt.llvm.org](https://apt.llvm.org/):
-
 ```bash
-sudo apt update
-sudo apt install build-essential git wget gnupg lsb-release software-properties-common
-
-# Install Clang/LLVM 22 and the development files needed to build AFL++.
-wget https://apt.llvm.org/llvm.sh
-chmod +x llvm.sh
-sudo ./llvm.sh 22
-sudo apt install llvm-22-dev
+sudo apt install afl++
 ```
 
-In a directory outside your Roc checkout, build and install AFL++ following its
-[source build instructions](https://github.com/AFLplusplus/AFLplusplus/blob/stable/docs/INSTALL.md):
+Zig instruments the fuzz targets itself (`-fsanitize-coverage=trace-pc-guard`),
+and the build links them against the system's `afl-compiler-rt.o`, which it
+finds next to `afl-cc` on your `PATH`. No `afl-cc` reads Zig's LLVM bitcode, so
+the distribution's AFL++ works whatever LLVM version it was built with.
+
+That runtime is built against glibc, so on Linux build the fuzz targets for the
+gnu ABI rather than the default musl:
 
 ```bash
-git clone --depth 1 --branch stable https://github.com/AFLplusplus/AFLplusplus.git
-(
-    cd AFLplusplus
-    make source-only LLVM_CONFIG=llvm-config-22 NO_PYTHON=1 NO_NYX=1
-    sudo make install LLVM_CONFIG=llvm-config-22 NO_PYTHON=1 NO_NYX=1
-)
+zig build -j1 -Dfuzz -Doptimize=ReleaseSafe -Dtarget=native-native-gnu
 ```
-
-The build summary must include `[+] LLVM mode successfully built`. Python and
-Nyx support are disabled because Roc's source fuzz targets do not need them.
-Keep `LLVM_CONFIG=llvm-config-22` on the install command too, since installation
-can rebuild the LLVM instrumentation.
-
-Check which compiler will consume Zig's bitcode:
-
-```bash
-zig cc --version
-afl-cc --version
-```
-
-The Clang version reported by `afl-cc` must be 22 or newer for Zig 0.17.1. If it
-reports an older version, use `command -v afl-cc` to check that your `PATH` selects
-the new installation (by default `/usr/local/bin/afl-cc`). Recheck these versions
-when upgrading Zig.
 
 ### macOS
 
@@ -57,13 +28,31 @@ when upgrading Zig.
 brew install afl++
 ```
 
+### Without a system AFL++
+
+`-Dsystem-afl=false` builds AFL++ 4.21c from source instead, with no AFL++ or
+LLVM needed on the system:
+
+```bash
+zig build -j2 -Dfuzz -Dsystem-afl=false build-fuzz-parse
+```
+
+This installs `afl-fuzz`, `afl-showmap`, `afl-tmin` and `afl-analyze` to
+`zig-out/AFLplusplus/bin`. Run the fuzz executables with that `afl-fuzz`: they
+link this AFL++ version's runtime, whose fork server older AFL++ releases cannot
+talk to (4.09c, for example, aborts on the dry run).
+
 ## Building Fuzz Targets
 
 From your Roc checkout, build the fuzz executables with:
 
 ```bash
-zig build -j2 -Dfuzz
+zig build -j2 -Dfuzz -Doptimize=ReleaseSafe -Dtarget=native-native-gnu
 ```
+
+On Linux with system AFL++, `-Dtarget=native-native-gnu` is required: the
+default musl target cannot link the system's glibc `afl-compiler-rt.o`, and the
+build stops with an error saying so. On macOS, drop the `-Dtarget` flag.
 
 This builds:
 - `zig-out/bin/fuzz-*` - Fuzz targets for AFL++
@@ -187,7 +176,7 @@ zig env  # Look for std_dir, then edit $std_dir/mem.zig
 
 ### Low edge count or 0% stability
 
-If you see very few edges (< 100) or 0% stability, the coverage instrumentation may not be working. Ensure you built with `-Dfuzz` and that `afl-cc` is available on your PATH.
+If you see very few edges (< 100) or 0% stability, the coverage instrumentation may not be working. Ensure you built with `-Dfuzz`, and that you run the targets with an `afl-fuzz` from the same AFL++ installation whose `afl-compiler-rt.o` they link.
 
 ### "Hmm, your system is configured to send core dump notifications..."
 
@@ -209,4 +198,4 @@ echo performance | sudo tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governo
 
 - [AFL++ Documentation](https://aflplus.plus/docs/)
 - [AFL++ Fuzzing in Depth](https://aflplus.plus/docs/fuzzing_in_depth/)
-- [zig-afl-kit](https://github.com/bhansconnect/zig-afl-kit)
+- [zig-afl-kit](https://github.com/kristoff-it/zig-afl-kit)

@@ -247,10 +247,13 @@ pub fn publishedGeneration(control: *const Control) u64 {
 
 /// Return the latest coherent published generation and raise `last_coherent`
 /// to it. When no snapshot is coherent, return `last_coherent` unchanged, so the
-/// result never decreases.
+/// result never decreases. Release-acquire ordering on `last_coherent` ensures
+/// that any thread reading generation `G` (even if another thread cached `G`)
+/// observes `G`'s completed publication, so its subsequent `Control` reads
+/// cannot observe a publication older than `G`.
 pub fn latestCoherentGeneration(control: *const Control, last_coherent: *ConcurrentU64) u64 {
-    if (publishedImage(control)) |image| last_coherent.max(image.generation);
-    return last_coherent.load();
+    if (publishedImage(control)) |image| last_coherent.maxRelease(image.generation);
+    return last_coherent.loadAcquire();
 }
 
 /// Return the shared-memory byte offset of the currently published image.

@@ -125,8 +125,6 @@ pub const Slot = struct {
 /// An interned path of steps from a seed's root; `root` is the seed itself.
 pub const PathId = enum(u32) { root = 0, _ };
 
-const none: u32 = std.math.maxInt(u32);
-
 /// How the code around an expression consumes its value. Lifted bodies share
 /// expression nodes, within a body and across bodies, so a node can have
 /// several parents; each use belongs to one body.
@@ -137,10 +135,10 @@ const Use = union(enum) {
     /// The parent reads a part of this value: a field or tuple access.
     receiver: Ast.ExprId,
     /// The parent is a constructor holding this value at `step`. `loop` is
-    /// the innermost loop enclosing the parent in this body.
-    operand: struct { parent: Ast.ExprId, step: Step, loop: u32 },
+    /// the innermost loop enclosing the parent in this body, if any.
+    operand: struct { parent: Ast.ExprId, step: Step, loop: collections.OptionalU32 },
     /// The parent is a record update of this value.
-    update_base: struct { parent: Ast.ExprId, loop: u32 },
+    update_base: struct { parent: Ast.ExprId, loop: collections.OptionalU32 },
     /// A pattern binds this value.
     pattern: Ast.PatId,
     /// A recursive binding's pattern binds this value, which may read the
@@ -155,11 +153,15 @@ const Use = union(enum) {
     result,
 };
 
-const UseRow = struct { body: u32, use: Use, next: u32 };
+const UseRow = struct { body: u32, use: Use, next: collections.OptionalU32 };
 
-const LocalUseRow = struct { body: u32, expr: Ast.ExprId, next: u32 };
+const LocalUseRow = struct { body: u32, expr: Ast.ExprId, next: collections.OptionalU32 };
 
 const LoopKey = struct { body: u32, loop: u32 };
+
+const SlotKey = struct { body: u32, local: Ast.LocalId };
+
+const ConstructionKey = struct { builder: u32, built: Ast.FnId };
 
 /// The program-wide data every query reads. Built once, before any clone or
 /// discovery task runs, and read-only afterwards, so tasks on any thread
@@ -169,22 +171,35 @@ pub const Index = struct {
     /// Each original function's source body.
     bodies: []const ?Ast.ExprId,
     /// The first use of each source expression, by expression id, in a
-    /// list of every body's uses of it.
-    use_head: []u32,
+    /// list of every body's uses of it; absent for an expression no body
+    /// uses. Read for any expression a walk reaches, so it starts cleared
+    /// to absent (zero).
+    use_head: []collections.OptionalU32,
     uses: std.ArrayList(UseRow) = .empty,
     local_use_head: collections.DenseMapUnmanaged(Ast.LocalId, u32) = .empty,
     local_use_rows: std.ArrayList(LocalUseRow) = .empty,
-    /// The loop enclosing each loop of each body.
-    enclosing_loop: std.AutoHashMapUnmanaged(LoopKey, u32) = .empty,
+    /// The loop enclosing each loop of each body, absent for an outermost one.
+    enclosing_loop: std.AutoHashMapUnmanaged(LoopKey, collections.OptionalU32) = .empty,
     /// Locals bound once by a plain binding, to their value; null for a
     /// local bound more than once or recursively.
-    defs: collections.DenseMapUnmanaged(Ast.LocalId, ?Ast.ExprId) = .empty,
-    slots: collections.DenseMapUnmanaged(Ast.LocalId, Slot) = .empty,
+    defs: collections.DenseMapUnmanaged(Ast.LocalId, collections.OptionalId(Ast.ExprId)) = .empty,
+    /// Each function's parameters and captures, by body. A lifted function's
+    /// capture slots are the locals its enclosing body binds, so a local is
+    /// a slot only of a particular body.
+    slots: std.AutoHashMapUnmanaged(SlotKey, Slot) = .empty,
     /// The `return` values of each function.
     returns: []std.ArrayList(Ast.ExprId),
     /// Each function's strongly connected component of the call graph.
     scc: []u32,
     on_cycle: []bool,
+    /// How many direct calls and function values in the source bodies name
+    /// each function, one per body that holds the naming expression.
+    references: []u32,
+    /// The body holding the first of those references.
+    first_referrer: []u32,
+    /// Each pair of an original function and a function its source body
+    /// builds a value of with `fn_ref`.
+    constructions: std.AutoHashMapUnmanaged(ConstructionKey, void) = .empty,
     /// Whether each function always inlines as a wrapper (`WrapperBody`)
     /// that lies on no call cycle and passes none of its calls a value it
     /// builds where the callee consumes it.
@@ -198,13 +213,15 @@ pub const Index = struct {
         self.* = .{
             .gpa = gpa,
             .bodies = try gpa.dupe(?Ast.ExprId, source_bodies),
-            .use_head = try gpa.alloc(u32, expr_count),
+            .use_head = try gpa.alloc(collections.OptionalU32, expr_count),
             .returns = try gpa.alloc(std.ArrayList(Ast.ExprId), source_bodies.len),
             .scc = try gpa.alloc(u32, source_bodies.len),
             .on_cycle = try gpa.alloc(bool, source_bodies.len),
+            .references = try gpa.alloc(u32, source_bodies.len),
+            .first_referrer = try gpa.alloc(u32, source_bodies.len),
             .wrapper = try gpa.alloc(bool, source_bodies.len),
         };
-        @memset(self.use_head, none);
+        @memset(self.use_head, .none);
         for (self.returns) |*list| list.* = .empty;
         @memset(self.wrapper, false);
         for (source_bodies, 0..) |maybe_body, index| {
@@ -230,6 +247,9 @@ pub const Index = struct {
         gpa.free(self.returns);
         gpa.free(self.scc);
         gpa.free(self.on_cycle);
+        gpa.free(self.references);
+        gpa.free(self.first_referrer);
+        self.constructions.deinit(gpa);
         gpa.free(self.wrapper);
         gpa.destroy(self);
     }
@@ -242,8 +262,8 @@ pub const Index = struct {
     pub fn bodyHolds(self: *const Index, fn_id: Ast.FnId, expr: Ast.ExprId) bool {
         const raw = @backingInt(expr);
         if (raw >= self.use_head.len) return false;
-        var row = self.use_head[raw];
-        while (row != none) : (row = self.uses.items[row].next) {
+        var cursor = self.use_head[raw];
+        while (cursor.get()) |row| : (cursor = self.uses.items[row].next) {
             if (self.uses.items[row].body == @backingInt(fn_id)) return true;
         }
         return false;
@@ -257,12 +277,12 @@ pub const Index = struct {
     }
 
     /// Whether loop `inner` of `fn_id`'s body is `outer` or lies inside it.
-    fn loopWithin(self: *const Index, fn_id: Ast.FnId, inner: u32, outer: Ast.ExprId) bool {
+    fn loopWithin(self: *const Index, fn_id: Ast.FnId, inner: collections.OptionalU32, outer: Ast.ExprId) bool {
         var current = inner;
-        while (current != none) : (current = self.enclosing_loop.get(.{ .body = @backingInt(fn_id), .loop = current }) orelse
+        while (current.get()) |loop| : (current = self.enclosing_loop.get(.{ .body = @backingInt(fn_id), .loop = loop }) orelse
             Common.invariant("inline crossing met a loop its body did not index"))
         {
-            if (current == @backingInt(outer)) return true;
+            if (loop == @backingInt(outer)) return true;
         }
         return false;
     }
@@ -270,6 +290,36 @@ pub const Index = struct {
     fn sameScc(self: *const Index, a: Ast.FnId, b: Ast.FnId) bool {
         if (!self.isOriginal(a) or !self.isOriginal(b)) return false;
         return self.scc[@backingInt(a)] == self.scc[@backingInt(b)];
+    }
+
+    /// Whether `a` and `b` are original functions in one strongly connected
+    /// component of the call graph; a function is in its own component.
+    pub fn inSameComponent(self: *const Index, a: Ast.FnId, b: Ast.FnId) bool {
+        return self.sameScc(a, b);
+    }
+
+    /// How many direct calls and function values in the source bodies name
+    /// the original function `fn_id`.
+    pub fn referenceCount(self: *const Index, fn_id: Ast.FnId) u32 {
+        const raw = @backingInt(fn_id);
+        if (raw >= self.references.len) Common.invariant("inline crossing was asked about a function created after it was indexed");
+        return self.references[raw];
+    }
+
+    /// The original function whose source body holds the first reference
+    /// to `fn_id`, when one does.
+    pub fn firstReferrer(self: *const Index, fn_id: Ast.FnId) ?Ast.FnId {
+        const raw = @backingInt(fn_id);
+        if (raw >= self.references.len) Common.invariant("inline crossing was asked about a function created after it was indexed");
+        if (self.references[raw] == 0) return null;
+        return @fromBackingInt(self.first_referrer[raw]);
+    }
+
+    /// Whether the source body of the original function `builder` builds a
+    /// value of `built` with `fn_ref`.
+    pub fn constructs(self: *const Index, builder: Ast.FnId, built: Ast.FnId) bool {
+        if (!self.isOriginal(builder)) Common.invariant("inline crossing was asked about a function created after it was indexed");
+        return self.constructions.contains(.{ .builder = @backingInt(builder), .built = built });
     }
 
     const IndexTask = union(enum) {
@@ -284,15 +334,15 @@ pub const Index = struct {
     fn addUse(self: *Index, body: u32, expr: Ast.ExprId, use: Use) Allocator.Error!bool {
         const raw = @backingInt(expr);
         var fresh = true;
-        var row = self.use_head[raw];
-        while (row != none) : (row = self.uses.items[row].next) {
+        var cursor = self.use_head[raw];
+        while (cursor.get()) |row| : (cursor = self.uses.items[row].next) {
             const existing = self.uses.items[row];
             if (existing.body != body) continue;
             fresh = false;
             if (std.meta.eql(existing.use, use)) return false;
         }
         try self.uses.append(self.gpa, .{ .body = body, .use = use, .next = self.use_head[raw] });
-        self.use_head[raw] = @intCast(self.uses.items.len - 1);
+        self.use_head[raw] = .some(@intCast(self.uses.items.len - 1));
         return fresh;
     }
 
@@ -300,7 +350,7 @@ pub const Index = struct {
         switch (program.getPat(pat).data) {
             .bind => |local| {
                 const gop = try self.defs.getOrPut(self.gpa, local);
-                gop.value_ptr.* = if (gop.found_existing) null else value;
+                gop.value_ptr.* = if (gop.found_existing) .none else .of(value);
             },
             .wildcard, .as, .tag, .nominal, .list, .int_lit, .dec_lit, .frac_f32_lit, .frac_f64_lit, .str_lit, .str_pattern, .record, .tuple => {},
         }
@@ -313,9 +363,9 @@ pub const Index = struct {
         const raw_fn = @backingInt(fn_id);
         const f = p.getFn(fn_id);
         const args = p.typedLocalSpan(f.args);
-        for (0..args.len) |i| try self.slots.put(gpa, GuardedList.at(args, i).local, .{ .kind = .arg, .index = @intCast(i) });
+        for (0..args.len) |i| try self.slots.put(gpa, .{ .body = raw_fn, .local = GuardedList.at(args, i).local }, .{ .kind = .arg, .index = @intCast(i) });
         const caps = p.typedLocalSpan(f.captures);
-        for (0..caps.len) |i| try self.slots.put(gpa, GuardedList.at(caps, i).local, .{ .kind = .capture, .index = @intCast(i) });
+        for (0..caps.len) |i| try self.slots.put(gpa, .{ .body = raw_fn, .local = GuardedList.at(caps, i).local }, .{ .kind = .capture, .index = @intCast(i) });
 
         var tasks: std.ArrayList(IndexTask) = .empty;
         defer tasks.deinit(gpa);
@@ -346,7 +396,7 @@ pub const Index = struct {
                 if (raw >= self.use_head.len) Common.invariant("a source body held an expression created after indexing began");
                 // A node this body already reached has its children indexed.
                 if (!try self.addUse(raw_fn, e, item.use)) continue;
-                const loop: u32 = if (loops.getLastOrNull()) |l| @backingInt(l.loop) else none;
+                const loop: collections.OptionalU32 = if (loops.getLastOrNull()) |l| .some(@backingInt(l.loop)) else .none;
                 const push = struct {
                     fn push(t: *std.ArrayList(IndexTask), a: Allocator, id: Ast.ExprId, use: Use) Allocator.Error!void {
                         try t.append(a, .{ .expr = .{ .id = id, .use = use } });
@@ -355,7 +405,7 @@ pub const Index = struct {
                 switch (p.getExpr(e).data) {
                     .local => |local| {
                         const gop = try self.local_use_head.getOrPut(gpa, local);
-                        const next = if (gop.found_existing) gop.value_ptr.* else none;
+                        const next: collections.OptionalU32 = if (gop.found_existing) .some(gop.value_ptr.*) else .none;
                         try self.local_use_rows.append(gpa, .{ .body = raw_fn, .expr = e, .next = next });
                         gop.value_ptr.* = @intCast(self.local_use_rows.items.len - 1);
                     },
@@ -422,7 +472,7 @@ pub const Index = struct {
                             const b = GuardedList.at(bs, i);
                             const bind = p.stmtSpan(b.bindings);
                             for (0..bind.len) |j| try tasks.append(gpa, .{ .stmt = GuardedList.at(bind, j) });
-                            if (b.guard) |g| try push(&tasks, gpa, g, .stop);
+                            if (b.guard.get()) |g| try push(&tasks, gpa, g, .stop);
                             try push(&tasks, gpa, b.body, .{ .same = e });
                         }
                     },
@@ -529,6 +579,11 @@ pub const Index = struct {
 
     /// Tarjan's algorithm over direct calls and function values, on an
     /// explicit stack so call chains never become native call depth.
+    fn noteReference(self: *Index, referenced: u32, referrer: u32) void {
+        if (self.references[referenced] == 0) self.first_referrer[referenced] = referrer;
+        self.references[referenced] +|= 1;
+    }
+
     fn computeSccs(self: *Index, program: *const Ast.Program) Allocator.Error!void {
         const gpa = self.gpa;
         const n = self.bodies.len;
@@ -538,6 +593,7 @@ pub const Index = struct {
             gpa.free(edges);
         }
         for (edges) |*list| list.* = .empty;
+        @memset(self.references, 0);
         var stack: std.ArrayList(Ast.ExprChild) = .empty;
         defer stack.deinit(gpa);
         for (self.bodies, 0..) |maybe_body, index| {
@@ -550,9 +606,18 @@ pub const Index = struct {
                     switch (program.getExpr(e).data) {
                         .comptime_value => continue,
                         .call_proc => |call| if (Ast.localDirectCallee(call)) |callee| {
-                            if (@backingInt(callee) < n) try edges[index].append(gpa, @backingInt(callee));
+                            if (@backingInt(callee) < n) {
+                                try edges[index].append(gpa, @backingInt(callee));
+                                self.noteReference(@backingInt(callee), @intCast(index));
+                            }
                         },
-                        .fn_ref => |r| if (@backingInt(r.fn_id) < n) try edges[index].append(gpa, @backingInt(r.fn_id)),
+                        .fn_ref => |r| {
+                            try self.constructions.put(gpa, .{ .builder = @intCast(index), .built = r.fn_id }, {});
+                            if (@backingInt(r.fn_id) < n) {
+                                try edges[index].append(gpa, @backingInt(r.fn_id));
+                                self.noteReference(@backingInt(r.fn_id), @intCast(index));
+                            }
+                        },
                         .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .call_value, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .match_, .if_, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => {},
                     }
                     try Ast.appendChildren(gpa, program, e, &stack);
@@ -565,7 +630,9 @@ pub const Index = struct {
         defer gpa.free(low);
         const on_stack = try gpa.alloc(bool, n);
         defer gpa.free(on_stack);
-        @memset(order, none);
+        // Visit orders are issued from one, so zero marks an unvisited node.
+        const unvisited: u32 = 0;
+        @memset(order, unvisited);
         @memset(on_stack, false);
         @memset(self.on_cycle, false);
         const DfsFrame = struct { node: u32, next: u32 };
@@ -573,11 +640,11 @@ pub const Index = struct {
         defer frames.deinit(gpa);
         var component: std.ArrayList(u32) = .empty;
         defer component.deinit(gpa);
-        var next_order: u32 = 0;
+        var next_order: u32 = 1;
         var next_scc: u32 = 0;
         for (0..n) |root_index| {
             const root: u32 = @intCast(root_index);
-            if (order[root] != none) continue;
+            if (order[root] != unvisited) continue;
             order[root] = next_order;
             low[root] = next_order;
             next_order += 1;
@@ -590,7 +657,7 @@ pub const Index = struct {
                 if (frame.next < edges[node].items.len) {
                     const target = edges[node].items[frame.next];
                     frame.next += 1;
-                    if (order[target] == none) {
+                    if (order[target] == unvisited) {
                         order[target] = next_order;
                         low[target] = next_order;
                         next_order += 1;
@@ -631,9 +698,11 @@ pub const Index = struct {
 
     /// Decide which functions always inline as wrappers: a `WrapperBody`
     /// that lies on no call cycle, where inlining would only unroll the
-    /// recursion, and that passes none of its direct calls a value it builds
-    /// where the callee's extent consumes it, which would inline that callee
-    /// into every copy of the body.
+    /// recursion, that is not a layout-resolved Builtin wrapper (which must
+    /// stay a direct call until LIR lowering folds its `match`), and that
+    /// passes none of its direct calls a value it builds itself where the
+    /// callee's extent consumes it, which would inline that callee into every
+    /// copy of the body.
     pub fn classifyWrappers(self: *Index, session: *Session) Allocator.Error!void {
         const gpa = self.gpa;
         const program = session.program;
@@ -643,12 +712,13 @@ pub const Index = struct {
             const body = maybe_body orelse continue;
             const fn_id: Ast.FnId = @fromBackingInt(@as(u32, @intCast(index)));
             if (self.on_cycle[index]) continue;
+            if (Ast.layoutResolvedOpOf(program, body) != null) continue;
             if (try WrapperBody.wrapperBody(gpa, program, fn_id) == null) continue;
-            self.wrapper[index] = !try self.bodySpecializesCall(session, body, &stack);
+            self.wrapper[index] = !try self.bodySpecializesCall(session, fn_id, body, &stack);
         }
     }
 
-    fn bodySpecializesCall(self: *const Index, session: *Session, body: Ast.ExprId, stack: *std.ArrayList(Ast.ExprChild)) Allocator.Error!bool {
+    fn bodySpecializesCall(self: *const Index, session: *Session, body_fn: Ast.FnId, body: Ast.ExprId, stack: *std.ArrayList(Ast.ExprChild)) Allocator.Error!bool {
         const gpa = self.gpa;
         const program = session.program;
         stack.clearRetainingCapacity();
@@ -661,13 +731,13 @@ pub const Index = struct {
                     .call_proc => |call| if (Ast.localDirectCallee(call)) |callee| {
                         const args = program.exprSpan(call.args);
                         for (0..args.len) |i| {
-                            var built: BuiltOracle = .{ .session = session, .expr = GuardedList.at(args, i) };
+                            var built: BuiltOracle = .{ .session = session, .body = body_fn, .expr = GuardedList.at(args, i) };
                             if (try session.calleeConsumes(built.oracle(), callee, .{ .kind = .arg, .index = @intCast(i) })) return true;
                         }
                         const ops = program.captureOperandSpan(call.captures);
                         for (0..ops.len) |i| {
                             const op = GuardedList.at(ops, i);
-                            var built: BuiltOracle = .{ .session = session, .expr = op.value };
+                            var built: BuiltOracle = .{ .session = session, .body = body_fn, .expr = op.value };
                             if (try session.calleeConsumes(built.oracle(), callee, .{ .kind = .capture, .index = captureSlot(program, callee, op.id) })) return true;
                         }
                     },
@@ -708,11 +778,12 @@ pub const Oracle = struct {
     known: *const fn (ctx: *anyopaque, path: []const Step, kinds: Consumers) Allocator.Error!bool,
 };
 
-/// A seed that knows exactly the parts an expression builds on every path:
-/// the constructors of the body that holds it, with nothing known about the
+/// A seed that knows exactly the parts an expression of `body` builds on
+/// every path: the constructors of that body, with nothing known about the
 /// body's own parameters.
 const BuiltOracle = struct {
     session: *Session,
+    body: Ast.FnId,
     expr: Ast.ExprId,
 
     fn oracle(self: *BuiltOracle) Oracle {
@@ -721,7 +792,7 @@ const BuiltOracle = struct {
 
     fn known(ctx: *anyopaque, path: []const Step, kinds: Consumers) Allocator.Error!bool {
         const self: *BuiltOracle = @ptrCast(@alignCast(ctx));
-        const built = try self.session.builtExprAt(self.expr, try self.session.pathOf(path));
+        const built = try self.session.builtExprAt(self.body, self.expr, try self.session.pathOf(path));
         return built.kinds.intersectWith(kinds).count() != 0;
     }
 };
@@ -795,7 +866,9 @@ pub const Session = struct {
         return result;
     }
 
-    const BuiltKey = struct { kind: enum(u8) { expr, result }, id: u32, path: PathId };
+    /// An expression's key names the body it is read in: a local reads as
+    /// a slot only of its own body.
+    const BuiltKey = struct { kind: enum(u8) { expr, result }, id: u32, body: u32, path: PathId };
     const BuiltEntry = union(enum) { in_progress, done: Built };
 
     /// What `fn_id` builds at `path` of its result on every path that
@@ -803,13 +876,13 @@ pub const Session = struct {
     /// part builds nothing there: the least fixed point.
     pub fn builtAt(self: *Session, fn_id: Ast.FnId, path: PathId) Allocator.Error!Built {
         if (!self.index.isOriginal(fn_id)) return .{};
-        return self.evalBuilt(.{ .kind = .result, .id = @backingInt(fn_id), .path = path });
+        return self.evalBuilt(resultKey(fn_id, path));
     }
 
-    /// What expression `expr` of a source body builds at `path` on every
-    /// path that produces it.
-    pub fn builtExprAt(self: *Session, expr: Ast.ExprId, path: PathId) Allocator.Error!Built {
-        return self.evalBuilt(.{ .kind = .expr, .id = @backingInt(expr), .path = path });
+    /// What expression `expr` of the source body of `body` builds at `path`
+    /// on every path that produces it.
+    pub fn builtExprAt(self: *Session, body: Ast.FnId, expr: Ast.ExprId, path: PathId) Allocator.Error!Built {
+        return self.evalBuilt(exprKey(@backingInt(body), expr, path));
     }
 
     /// Evaluate `root` and everything it needs on an explicit stack, so
@@ -858,20 +931,25 @@ pub const Session = struct {
         return .{ .kinds = a.kinds.intersectWith(b.kinds), .passes = passes.items };
     }
 
-    fn exprKey(expr: Ast.ExprId, path: PathId) BuiltKey {
-        return .{ .kind = .expr, .id = @backingInt(expr), .path = path };
+    fn exprKey(body: u32, expr: Ast.ExprId, path: PathId) BuiltKey {
+        return .{ .kind = .expr, .id = @backingInt(expr), .body = body, .path = path };
+    }
+
+    fn resultKey(fn_id: Ast.FnId, path: PathId) BuiltKey {
+        return .{ .kind = .result, .id = @backingInt(fn_id), .body = @backingInt(fn_id), .path = path };
     }
 
     /// Compute `key` from finished children, or name a missing child.
     fn computeBuilt(self: *Session, key: BuiltKey, missing: *?BuiltKey) Allocator.Error!Built {
         const p = self.program;
         const path = key.path;
+        const body_fn = key.body;
         switch (key.kind) {
             .result => {
                 const body = self.index.bodies[key.id] orelse return .{};
-                var result = self.child(exprKey(body, path), missing) orelse return .{};
+                var result = self.child(exprKey(body_fn, body, path), missing) orelse return .{};
                 for (self.index.returns[key.id].items) |ret| {
-                    const value = self.child(exprKey(ret, path), missing) orelse return .{};
+                    const value = self.child(exprKey(body_fn, ret, path), missing) orelse return .{};
                     result = try self.meet(result, value);
                 }
                 // A function that never returns normally builds nothing a
@@ -883,31 +961,33 @@ pub const Session = struct {
         const e: Ast.ExprId = @fromBackingInt(key.id);
         const first = self.firstStep(path);
         switch (p.getExpr(e).data) {
-            .typed_boundary => |b| return self.child(exprKey(b.value, path), missing) orelse .{},
-            .row_widen => |w| return self.child(exprKey(w.value, path), missing) orelse .{},
-            .nominal => |b| return self.child(exprKey(b, path), missing) orelse .{},
+            .typed_boundary => |b| return self.child(exprKey(body_fn, b.value, path), missing) orelse .{},
+            .row_widen => |w| return self.child(exprKey(body_fn, w.value, path), missing) orelse .{},
+            .nominal => |b| return self.child(exprKey(body_fn, b, path), missing) orelse .{},
             .static_data_candidate => |c| switch (c.value) {
-                .runtime => |r| return self.child(exprKey(r, path), missing) orelse .{},
+                .runtime => |r| return self.child(exprKey(body_fn, r, path), missing) orelse .{},
                 // A stored candidate is an opaque leaf to the clone.
                 .stored => return .{},
             },
             .local => |local| {
-                if (self.index.defs.get(local)) |maybe_def| {
-                    const def = maybe_def orelse return .{};
-                    return self.child(exprKey(def, path), missing) orelse .{};
+                // A slot of this body is its own value here, even where an
+                // enclosing body binds the same local.
+                if (self.index.slots.get(.{ .body = body_fn, .local = local })) |slot| {
+                    const passes = try self.built_arena.allocator().alloc(Built.Pass, 1);
+                    passes[0] = .{ .slot = slot, .path = path };
+                    return .{ .passes = passes };
                 }
-                const slot = self.index.slots.get(local) orelse return .{};
-                const passes = try self.built_arena.allocator().alloc(Built.Pass, 1);
-                passes[0] = .{ .slot = slot, .path = path };
-                return .{ .passes = passes };
+                const maybe_def = self.index.defs.get(local) orelse return .{};
+                const def = maybe_def.get() orelse return .{};
+                return self.child(exprKey(body_fn, def, path), missing) orelse .{};
             },
-            .let_ => |let_| return self.child(exprKey(let_.rest, path), missing) orelse .{},
-            .block => |block| return self.child(exprKey(block.final_expr, path), missing) orelse .{},
+            .let_ => |let_| return self.child(exprKey(body_fn, let_.rest, path), missing) orelse .{},
+            .block => |block| return self.child(exprKey(body_fn, block.final_expr, path), missing) orelse .{},
             .if_ => |if_| {
-                var result = self.child(exprKey(if_.final_else, path), missing) orelse return .{};
+                var result = self.child(exprKey(body_fn, if_.final_else, path), missing) orelse return .{};
                 const bs = p.ifBranchSpan(if_.branches);
                 for (0..bs.len) |i| {
-                    const value = self.child(exprKey(GuardedList.at(bs, i).body, path), missing) orelse return .{};
+                    const value = self.child(exprKey(body_fn, GuardedList.at(bs, i).body, path), missing) orelse return .{};
                     result = try self.meet(result, value);
                 }
                 return result;
@@ -916,21 +996,21 @@ pub const Session = struct {
                 var result: Built = .{ .diverges = true };
                 const bs = p.branchSpan(m.branches);
                 for (0..bs.len) |i| {
-                    const value = self.child(exprKey(GuardedList.at(bs, i).body, path), missing) orelse return .{};
+                    const value = self.child(exprKey(body_fn, GuardedList.at(bs, i).body, path), missing) orelse return .{};
                     result = try self.meet(result, value);
                 }
                 return result;
             },
             .join_point => |j| {
-                const body = self.child(exprKey(j.body, path), missing) orelse return .{};
-                const remainder = self.child(exprKey(j.remainder, path), missing) orelse return .{};
+                const body = self.child(exprKey(body_fn, j.body, path), missing) orelse return .{};
+                const remainder = self.child(exprKey(body_fn, j.remainder, path), missing) orelse return .{};
                 return self.meet(body, remainder);
             },
             .tag => |tag| {
                 const step = first orelse return .{ .kinds = .initMany(&.{ .match, .loop }) };
                 const ps = p.exprSpan(tag.payloads);
                 for (0..ps.len) |i| {
-                    if (step.isPayload(tag.name, @intCast(i))) return self.child(exprKey(GuardedList.at(ps, i), try self.suffix(path)), missing) orelse .{};
+                    if (step.isPayload(tag.name, @intCast(i))) return self.child(exprKey(body_fn, GuardedList.at(ps, i), try self.suffix(path)), missing) orelse .{};
                 }
                 return .{};
             },
@@ -939,7 +1019,7 @@ pub const Session = struct {
                 const fs = p.fieldExprSpan(span);
                 for (0..fs.len) |i| {
                     const fe = GuardedList.at(fs, i);
-                    if (step.isField(fe.name)) return self.child(exprKey(fe.value, try self.suffix(path)), missing) orelse .{};
+                    if (step.isField(fe.name)) return self.child(exprKey(body_fn, fe.value, try self.suffix(path)), missing) orelse .{};
                 }
                 return .{};
             },
@@ -948,7 +1028,7 @@ pub const Session = struct {
                 const fs = p.fieldExprSpan(u.fields);
                 for (0..fs.len) |i| {
                     const fe = GuardedList.at(fs, i);
-                    if (step.isField(fe.name)) return self.child(exprKey(fe.value, try self.suffix(path)), missing) orelse .{};
+                    if (step.isField(fe.name)) return self.child(exprKey(body_fn, fe.value, try self.suffix(path)), missing) orelse .{};
                 }
                 // The base's own parts are what the base builds, which this
                 // summary does not see through.
@@ -958,7 +1038,7 @@ pub const Session = struct {
                 const step = first orelse return .{ .kinds = .initOne(.project) };
                 const is = p.exprSpan(span);
                 for (0..is.len) |i| {
-                    if (step.isItem(@intCast(i))) return self.child(exprKey(GuardedList.at(is, i), try self.suffix(path)), missing) orelse .{};
+                    if (step.isItem(@intCast(i))) return self.child(exprKey(body_fn, GuardedList.at(is, i), try self.suffix(path)), missing) orelse .{};
                 }
                 return .{};
             },
@@ -966,7 +1046,7 @@ pub const Session = struct {
             .call_proc => |call| {
                 const callee = Ast.localDirectCallee(call) orelse return .{};
                 if (!self.index.isOriginal(callee)) return .{};
-                const inner = self.child(.{ .kind = .result, .id = @backingInt(callee), .path = path }, missing) orelse return .{};
+                const inner = self.child(resultKey(callee, path), missing) orelse return .{};
                 var result: Built = .{ .kinds = inner.kinds };
                 var passes: std.ArrayList(Built.Pass) = .empty;
                 const as = p.exprSpan(call.args);
@@ -979,7 +1059,7 @@ pub const Session = struct {
                             if (captureSlot(p, callee, op.id) == pass.slot.index) break op.value;
                         } else Common.invariant("direct call supplied no operand for a capture its callee passes through"),
                     };
-                    const value = self.child(exprKey(source, pass.path), missing) orelse return .{};
+                    const value = self.child(exprKey(body_fn, source, pass.path), missing) orelse return .{};
                     result.kinds.setUnion(value.kinds);
                     try passes.appendSlice(self.built_arena.allocator(), value.passes);
                 }
@@ -1154,9 +1234,9 @@ const Walk = struct {
         site: Ast.ExprId,
         path: PathId,
         /// The body that pushed the frame, and the innermost loop around
-        /// the push there.
+        /// the push there, if any.
         body: Ast.FnId,
-        loop: u32,
+        loop: collections.OptionalU32,
         below: std.ArrayList(u32) = .empty,
         watchers: std.ArrayList(Watcher) = .empty,
     };
@@ -1167,14 +1247,16 @@ const Walk = struct {
 
     const Entry = struct {
         fn_id: Ast.FnId,
-        /// For a root entry, the number of inline frames beneath its body.
-        depth: u32,
-        is_root: bool,
+        /// For a root entry, the number of inline frames beneath its body;
+        /// absent for an entry a call made.
+        root_depth: collections.OptionalU32,
         callers: std.ArrayList(Caller) = .empty,
         exits: std.ArrayList(Exit) = .empty,
     };
 
-    const EntryKey = struct { fn_id: Ast.FnId, slot_kind: Slot.Kind, slot: u32, path: PathId, node: u32, root_depth: u32 };
+    /// A root entry has a `root_depth` and no `slot`; a call's entry has a
+    /// `slot` and no `root_depth`.
+    const EntryKey = struct { fn_id: Ast.FnId, slot_kind: Slot.Kind, slot: collections.OptionalU32, path: PathId, node: u32, root_depth: collections.OptionalU32 };
 
     const Exit = struct { path: PathId, node: u32 };
 
@@ -1223,7 +1305,7 @@ const Walk = struct {
         self.work = .empty;
         self.applies = .empty;
         // Node 0, the empty stack, has no frame; its fields are never read.
-        try self.nodes.append(self.alloc(), .{ .frame = undefined, .site = undefined, .path = .root, .body = undefined, .loop = none });
+        try self.nodes.append(self.alloc(), .{ .frame = undefined, .site = undefined, .path = .root, .body = undefined, .loop = .none });
     }
 
     fn end(self: *Walk) void {
@@ -1255,16 +1337,16 @@ const Walk = struct {
             self.root_fn orelse Common.invariant("a crossing walk climbed beneath its inline frames without a root body")
         else
             self.frames[depth - 1].fn_id;
-        const key: EntryKey = .{ .fn_id = fn_id, .slot_kind = .arg, .slot = none, .path = .root, .node = 0, .root_depth = @intCast(depth) };
+        const key: EntryKey = .{ .fn_id = fn_id, .slot_kind = .arg, .slot = .none, .path = .root, .node = 0, .root_depth = .some(@intCast(depth)) };
         const gop = try self.entry_map.getOrPut(self.alloc(), key);
         if (!gop.found_existing) {
             gop.value_ptr.* = @intCast(self.entries.items.len);
-            try self.entries.append(self.alloc(), .{ .fn_id = fn_id, .depth = @intCast(depth), .is_root = true });
+            try self.entries.append(self.alloc(), .{ .fn_id = fn_id, .root_depth = .some(@intCast(depth)) });
         }
         return gop.value_ptr.*;
     }
 
-    fn pushNode(self: *Walk, body: Ast.FnId, loop: u32, site: Ast.ExprId, frame: Frame, path: PathId, beneath: u32) Allocator.Error!u32 {
+    fn pushNode(self: *Walk, body: Ast.FnId, loop: collections.OptionalU32, site: Ast.ExprId, frame: Frame, path: PathId, beneath: u32) Allocator.Error!u32 {
         const key: NodeKey = .{ .body = body, .site = site, .frame = frame, .path = path };
         const gop = try self.node_map.getOrPut(self.alloc(), key);
         if (!gop.found_existing) {
@@ -1302,12 +1384,12 @@ const Walk = struct {
             if (node != 0 and index.sameScc(self.entries.items[c.entry].fn_id, callee) and
                 index.sameScc(self.nodes.items[node].body, callee)) return;
         }
-        const key: EntryKey = .{ .fn_id = callee, .slot_kind = slot.kind, .slot = slot.index, .path = path, .node = node, .root_depth = none };
+        const key: EntryKey = .{ .fn_id = callee, .slot_kind = slot.kind, .slot = .some(slot.index), .path = path, .node = node, .root_depth = .none };
         const gop = try self.entry_map.getOrPut(self.alloc(), key);
         const entry: u32 = if (gop.found_existing) gop.value_ptr.* else blk: {
             const id: u32 = @intCast(self.entries.items.len);
             gop.value_ptr.* = id;
-            try self.entries.append(self.alloc(), .{ .fn_id = callee, .depth = none, .is_root = false });
+            try self.entries.append(self.alloc(), .{ .fn_id = callee, .root_depth = .none });
             const f = self.session.program.getFn(callee);
             const local = switch (slot.kind) {
                 .arg => GuardedList.at(self.session.program.typedLocalSpan(f.args), slot.index).local,
@@ -1330,12 +1412,12 @@ const Walk = struct {
         if ((try self.exit_set.getOrPut(self.alloc(), .{ .entry = entry, .path = path, .node = node })).found_existing) return;
         const e = &self.entries.items[entry];
         try e.exits.append(self.alloc(), .{ .path = path, .node = node });
-        if (e.is_root) {
+        if (e.root_depth.get()) |depth| {
             // The result of a root body is the result of the innermost
             // inline frame beneath it, read at that frame's call.
-            if (e.depth == 0) return;
-            const call = self.frames[e.depth - 1].call_expr orelse return;
-            const next = try self.rootEntry(e.depth - 1);
+            if (depth == 0) return;
+            const call = self.frames[depth - 1].call_expr orelse return;
+            const next = try self.rootEntry(depth - 1);
             try self.addConfig(next, Item.expr(call), path, node);
             return;
         }
@@ -1406,8 +1488,8 @@ const Walk = struct {
         switch (c.item.kind) {
             .local => {
                 const body = @backingInt(self.entries.items[c.entry].fn_id);
-                var row = index.local_use_head.get(@fromBackingInt(c.item.id)) orelse return;
-                while (row != none) : (row = index.local_use_rows.items[row].next) {
+                var link: collections.OptionalU32 = .some(index.local_use_head.get(@fromBackingInt(c.item.id)) orelse return);
+                while (link.get()) |row| : (link = index.local_use_rows.items[row].next) {
                     const use = index.local_use_rows.items[row];
                     if (use.body == body) try self.addConfig(c.entry, Item.expr(use.expr), c.path, c.node);
                 }
@@ -1426,8 +1508,8 @@ const Walk = struct {
                 const raw = c.item.id;
                 if (raw >= index.use_head.len) Common.invariant("inline crossing walked an expression created after indexing");
                 const body = @backingInt(self.entries.items[c.entry].fn_id);
-                var row = index.use_head[raw];
-                while (row != none) : (row = index.uses.items[row].next) {
+                var cursor = index.use_head[raw];
+                while (cursor.get()) |row| : (cursor = index.uses.items[row].next) {
                     const use = index.uses.items[row];
                     if (use.body == body) try self.stepUse(c, use.use);
                 }

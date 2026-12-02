@@ -1,5 +1,6 @@
 //! Final post-ARC guards borrow the immutable compile-time failure image.
 const std = @import("std");
+const collections = @import("collections");
 const invariant = @import("base").invariant;
 const core = @import("lir_core");
 const DenseMap = @import("collections").DenseMap;
@@ -19,14 +20,8 @@ const Guard = struct { locals: [3]LIR.LocalId, success: LIR.CFStmtId, crash: LIR
 /// itself, so every read of it is guarded.
 pub fn insert(allocator: std.mem.Allocator, program: *Program.Result, completed: ?*const Program.FrozenStaticData) std.mem.Allocator.Error!void {
     std.debug.assert(program.comptime_value_guards.items.len == 0);
-    const has_value_slots = for (program.static_data_values.items) |slot| {
-        if (slot.compile_time_root) |root| {
-            if (root.role == .value) break true;
-        }
-    } else false;
-    if (!has_value_slots) return;
-    const completed_exports: []?u32 = if (completed) |frozen| try exportsBySlot(allocator, program, frozen) else &.{};
-    defer allocator.free(completed_exports);
+    var guarded = (try guardedSlots(allocator, program, completed)) orelse return;
+    defer guarded.deinit(allocator);
     var uses: std.ArrayList(Use) = .empty;
     defer uses.deinit(allocator);
     var work: std.ArrayList(LIR.CFStmtId) = .empty;
@@ -46,7 +41,7 @@ pub fn insert(allocator: std.mem.Allocator, program: *Program.Result, completed:
         defer if (!admitted and uses.items.len != uses_before) invariant("{s}", .{"compile-time value guards found a use in a procedure whose shapes excluded it"});
         visited.clearRetainingCapacity();
         work.clearRetainingCapacity();
-        if (proc.body) |body| try work.append(allocator, body);
+        if (proc.body.get()) |body| try work.append(allocator, body);
         while (work.pop()) |stmt_id| {
             if ((try visited.getOrPut(stmt_id)).found_existing) continue;
             try Body.appendSuccessors(store, &work, stmt_id, allocator);
@@ -58,11 +53,7 @@ pub fn insert(allocator: std.mem.Allocator, program: *Program.Result, completed:
                 .static_data => |read| read.id,
                 .i64_literal, .i128_literal, .f64_literal, .f32_literal, .dec_literal, .str_literal, .bytes_literal, .proc_ref => continue,
             };
-            const root = program.static_data_values.items[@backingInt(slot)].compile_time_root orelse continue;
-            if (root.role != .value) continue;
-            if (completed) |frozen| {
-                if (!completedValueFailed(program, frozen, completed_exports, root.role.value.failure_slot)) continue;
-            }
+            if (!guarded.isSet(@backingInt(slot))) continue;
             try uses.append(allocator, .{ .proc = proc_id, .stmt = stmt_id, .slot = slot });
         }
     }
@@ -130,7 +121,7 @@ pub fn insert(allocator: std.mem.Allocator, program: *Program.Result, completed:
         const guard = guards.get(use.stmt).?;
         const slot = &program.static_data_values.items[@backingInt(use.slot)];
         const previous = slot.first_comptime_guard;
-        slot.first_comptime_guard = @intCast(program.comptime_value_guards.items.len);
+        slot.first_comptime_guard = .some(@intCast(program.comptime_value_guards.items.len));
         program.comptime_value_guards.appendAssumeCapacity(.{
             .next_for_slot = previous,
             .owner = use.proc,
@@ -167,13 +158,42 @@ pub fn insert(allocator: std.mem.Allocator, program: *Program.Result, completed:
     }
 }
 
+/// The static data slots whose reads `insert` guards: each compile-time
+/// value's slot, less those `completed` records as evaluated successfully.
+/// Null when the program reads no compile-time value. A guarded read can
+/// fail, so no pass before `insert` may delete it as a pure definition.
+pub fn guardedSlots(allocator: std.mem.Allocator, program: *const Program.Result, completed: ?*const Program.FrozenStaticData) std.mem.Allocator.Error!?std.DynamicBitSetUnmanaged {
+    const has_value_slots = for (program.static_data_values.items) |slot| {
+        if (slot.compile_time_root) |root| {
+            if (root.role == .value) break true;
+        }
+    } else false;
+    if (!has_value_slots) return null;
+    var completed_exports: ExportBySlot = if (completed) |frozen| try exportsBySlot(allocator, program, frozen) else .{};
+    defer completed_exports.deinit(allocator);
+    var guarded = try std.DynamicBitSetUnmanaged.initEmpty(allocator, program.static_data_values.items.len);
+    errdefer guarded.deinit(allocator);
+    for (program.static_data_values.items, 0..) |slot, index| {
+        const root = slot.compile_time_root orelse continue;
+        if (root.role != .value) continue;
+        if (completed) |frozen| {
+            if (!completedValueFailed(program, frozen, &completed_exports, root.role.value.failure_slot)) continue;
+        }
+        guarded.set(index);
+    }
+    return guarded;
+}
+
+/// A position in a frozen image's exports.
+const ExportPosition = enum(u32) { _ };
+const ExportBySlot = collections.OptionalIndexColumn(ExportPosition);
+
 /// The frozen export holding each static data slot's completed bytes.
-fn exportsBySlot(allocator: std.mem.Allocator, program: *const Program.Result, frozen: *const Program.FrozenStaticData) std.mem.Allocator.Error![]?u32 {
-    const exports = try allocator.alloc(?u32, program.static_data_values.items.len);
-    @memset(exports, null);
+fn exportsBySlot(allocator: std.mem.Allocator, program: *const Program.Result, frozen: *const Program.FrozenStaticData) std.mem.Allocator.Error!ExportBySlot {
+    var exports = try ExportBySlot.initFilled(allocator, program.static_data_values.items.len);
     for (frozen.exports, 0..) |item, index| {
         const slot = item.value_id orelse continue;
-        exports[@backingInt(slot)] = @intCast(index);
+        exports.set(@backingInt(slot), @fromBackingInt(@as(u32, @intCast(index))));
     }
     return exports;
 }
@@ -181,10 +201,10 @@ fn exportsBySlot(allocator: std.mem.Allocator, program: *const Program.Result, f
 /// Whether the value owning `failure_slot` failed or is yet to be evaluated:
 /// the `failed` flag of its failure record in the frozen image, when the
 /// image has one.
-fn completedValueFailed(program: *const Program.Result, frozen: *const Program.FrozenStaticData, exports: []const ?u32, failure_slot: LIR.StaticDataId) bool {
+fn completedValueFailed(program: *const Program.Result, frozen: *const Program.FrozenStaticData, exports: *const ExportBySlot, failure_slot: LIR.StaticDataId) bool {
     const fields = program.static_data_values.items[@backingInt(failure_slot)].compile_time_root.?.role.failure_message;
-    const index = exports[@backingInt(failure_slot)] orelse return true;
-    const record = frozen.exports[index];
+    const index = exports.get(@backingInt(failure_slot)) orelse return true;
+    const record = frozen.exports[@backingInt(index)];
     return record.bytes[record.symbol_offset + fields.failed_offset] != 0;
 }
 
@@ -195,7 +215,7 @@ fn localLessThan(_: void, a: LIR.LocalId, b: LIR.LocalId) bool {
 /// Caller has explicit successful evaluation evidence for this root's slot.
 pub fn completeSuccessfulSlot(program: *Program.Result, slot: LIR.StaticDataId) std.mem.Allocator.Error!void {
     var next = program.static_data_values.items[@backingInt(slot)].first_comptime_guard;
-    while (next) |index| {
+    while (next.get()) |index| {
         const guard = &program.comptime_value_guards.items[index];
         next = guard.next_for_slot;
         std.debug.assert(guard.value_slot == slot);
@@ -217,12 +237,12 @@ test "shared compile-time guard owner metadata allocation failure cleanup" {
 fn testSharedGuards(allocator: std.mem.Allocator) (std.mem.Allocator.Error || error{ TestExpectedEqual, TestUnexpectedResult })!void {
     var program = try Program.Result.init(allocator, .u64);
     defer program.deinit();
-    _ = try program.appendLoweringModule(.{});
+    _ = try program.appendLoweringModule(.{}, @splat(0));
     const record_layout = try program.layouts.putStructFields(&.{ .{ .index = 0, .layout = .u8 }, .{ .index = 1, .layout = .str } });
     const struct_idx = program.layouts.getLayout(record_layout).getStruct().idx;
     const failure_slot: LIR.StaticDataId = @fromBackingInt(@intCast(program.static_data_values.items.len));
     try program.static_data_values.append(allocator, .{
-        .initializer = null,
+        .initializer = .none,
         .layout_idx = record_layout,
         .compile_time_root = .{
             .module = .{},
@@ -240,7 +260,7 @@ fn testSharedGuards(allocator: std.mem.Allocator) (std.mem.Allocator.Error || er
     const plan: Program.ConstPlanId = @fromBackingInt(@intCast(program.const_plans.items.len));
     try program.const_plans.append(allocator, .scalar);
     try program.static_data_values.append(allocator, .{
-        .initializer = null,
+        .initializer = .none,
         .layout_idx = .u8,
         .compile_time_root = .{
             .module = .{},
@@ -255,9 +275,9 @@ fn testSharedGuards(allocator: std.mem.Allocator) (std.mem.Allocator.Error || er
     const frame = try program.store.addLocalSpan(&.{target});
     var owners: [2]LIR.LirProcSpecId = undefined; // Both entries are assigned by addProcSpec before use.
     for (&owners, 0..) |*owner, i| {
-        owner.* = try program.store.addProcSpec(.{ .name = .fromRaw(i), .identity = LIR.ProcIdentity.forTest(1), .args = .empty(), .frame_locals = frame, .body = load, .ret_layout = .u8 }, .none);
+        owner.* = try program.store.addProcSpec(.{ .name = .fromRaw(i), .identity = LIR.ProcIdentity.forTest(1), .args = .empty(), .frame_locals = frame, .body = .some(load), .ret_layout = .u8 }, .none);
     }
-    const unrelated = try program.store.addProcSpec(.{ .name = .fromRaw(2), .identity = LIR.ProcIdentity.forTest(2), .args = .empty(), .frame_locals = frame, .body = ret, .ret_layout = .u8 }, .none);
+    const unrelated = try program.store.addProcSpec(.{ .name = .fromRaw(2), .identity = LIR.ProcIdentity.forTest(2), .args = .empty(), .frame_locals = frame, .body = .some(ret), .ret_layout = .u8 }, .none);
     try insert(allocator, &program, null);
     try std.testing.expectEqual(@as(usize, 2), program.comptime_value_guards.items.len);
     const guard = program.comptime_value_guards.items[0];
@@ -284,7 +304,7 @@ fn testSharedGuards(allocator: std.mem.Allocator) (std.mem.Allocator.Error || er
         try std.testing.expectEqual(LIR.ProcIdentity.forTest(1), proc.identity);
     }
     try std.testing.expectEqual(@as(u64, 0), program.store.getProcSpecImmediate(unrelated).native_code_revision);
-    var clone = try program.store.cloneForProcRewrite(allocator, owners[0]);
+    var clone = try program.store.cloneForBodyShard(allocator);
     defer clone.deinit();
     try std.testing.expectEqual(@as(u64, 1), clone.getProcSpecImmediate(owners[0]).native_code_revision);
 }
@@ -300,7 +320,7 @@ test "completed compile-time value guards allocation failure cleanup" {
 fn testCompletedGuards(allocator: std.mem.Allocator) (std.mem.Allocator.Error || error{ TestExpectedEqual, TestUnexpectedResult })!void {
     var program = try Program.Result.init(allocator, .u64);
     defer program.deinit();
-    _ = try program.appendLoweringModule(.{});
+    _ = try program.appendLoweringModule(.{}, @splat(0));
     const record_layout = try program.layouts.putStructFields(&.{ .{ .index = 0, .layout = .u8 }, .{ .index = 1, .layout = .str } });
     const struct_idx = program.layouts.getLayout(record_layout).getStruct().idx;
     const failed_offset = program.layouts.getStructFieldOffsetByOriginalIndex(struct_idx, 0);
@@ -313,7 +333,7 @@ fn testCompletedGuards(allocator: std.mem.Allocator) (std.mem.Allocator.Error ||
         const failure_slot: LIR.StaticDataId = @fromBackingInt(@intCast(program.static_data_values.items.len));
         failure_slot_out.* = failure_slot;
         try program.static_data_values.append(allocator, .{
-            .initializer = null,
+            .initializer = .none,
             .layout_idx = record_layout,
             .compile_time_root = .{
                 .module = .{},
@@ -329,7 +349,7 @@ fn testCompletedGuards(allocator: std.mem.Allocator) (std.mem.Allocator.Error ||
         });
         value_slot.* = @fromBackingInt(@intCast(program.static_data_values.items.len));
         try program.static_data_values.append(allocator, .{
-            .initializer = null,
+            .initializer = .none,
             .layout_idx = .u8,
             .compile_time_root = .{
                 .module = .{},
@@ -345,7 +365,7 @@ fn testCompletedGuards(allocator: std.mem.Allocator) (std.mem.Allocator.Error ||
         const target = try program.store.addLocal(.{ .layout_idx = .u8 });
         const ret = try program.store.addCFStmt(.{ .ret = .{ .value = target } }, .test_fixture);
         load.* = try program.store.addCFStmt(.{ .assign_literal = .{ .target = target, .value = .{ .static_data = .{ .id = slot } }, .next = ret } }, .test_fixture);
-        owner.* = try program.store.addProcSpec(.{ .name = .fromRaw(i), .identity = LIR.ProcIdentity.forTest(@intCast(i + 1)), .args = .empty(), .frame_locals = try program.store.addLocalSpan(&.{target}), .body = load.*, .ret_layout = .u8 }, .none);
+        owner.* = try program.store.addProcSpec(.{ .name = .fromRaw(i), .identity = LIR.ProcIdentity.forTest(@intCast(i + 1)), .args = .empty(), .frame_locals = try program.store.addLocalSpan(&.{target}), .body = .some(load.*), .ret_layout = .u8 }, .none);
     }
     var succeeded_record = @as([32]u8, @splat(0));
     var failed_record = @as([32]u8, @splat(0));

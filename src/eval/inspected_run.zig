@@ -146,6 +146,7 @@ const DevError = Allocator.Error || error{
     UnwindRegistrationFailed,
     VirtualAllocFailed,
     VirtualProtectFailed,
+    FlushInstructionCacheFailed,
 };
 
 const WasmError = Allocator.Error || error{
@@ -407,7 +408,7 @@ fn runDev(allocator: Allocator, program: Program) DevError!Result {
                 const self: *@This() = @ptrCast(@alignCast(raw.?));
                 const address = @intFromPtr(self.executable.codePtr());
                 if (relocation.rc_helper) |helper| return address + (self.codegen.compiledStaticDataRcHelperOffset(helper) orelse return null);
-                const proc_id = relocation.procedure orelse return null;
+                const proc_id = relocation.procedure.get() orelse return null;
                 return address + (self.codegen.compiledProcSymbol(proc_id) orelse return null).code_start;
             }
         };
@@ -547,6 +548,7 @@ pub fn llvmCompileOptions(allocator: Allocator, target_usize: base.target.Target
             .optimization = optimization,
             .target_ptr_width_bits = @intCast(target_usize.size() * 8),
             .sha256_rounds = builtins.sha256.Rounds.forCpu(resolved_target.cpu),
+            .utf8_kernel = builtins.utf8.Kernel.forCpu(resolved_target.cpu),
             .cpu = cpu,
             .features = features,
         },

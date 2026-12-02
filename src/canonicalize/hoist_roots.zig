@@ -1,6 +1,7 @@
 //! Shared checked-stage data for top-level-equivalent compile-time roots.
 
 const std = @import("std");
+const collections = @import("collections");
 const CIR = @import("CIR.zig");
 const Allocator = std.mem.Allocator;
 
@@ -44,6 +45,8 @@ pub const ValueKind = enum(u8) {
     callable_binding,
     /// Validation succeeds or reports a diagnostic; it archives no runtime value.
     discarded,
+    /// Post-solve selection proved the entire stored value free of callable slots.
+    proven_data_constant,
 };
 
 /// A root selected during checking for compile-time evaluation.
@@ -60,7 +63,7 @@ pub const SelectedHoistedRoot = struct {
     expr: CIR.Expr.Idx,
     /// Local binding pattern whose RHS is `expr`, when this root preserves local
     /// binding sharing. Null means the expression itself is the selected root.
-    pattern: ?CIR.Pattern.Idx = null,
+    pattern: collections.OptionalId(CIR.Pattern.Idx) = .none,
     /// The root body shape. Pattern extraction and validation roots are sparse
     /// selected-root metadata; no per-expression hoistability summary is stored.
     body: Body = .expr,
@@ -68,9 +71,9 @@ pub const SelectedHoistedRoot = struct {
     /// discards a validation-only result.
     value_kind: ValueKind = .data_constant,
     /// Prospective expression root that subsumes this validation when that
-    /// expression survives post-solve pruning. Checker-only ownership metadata;
+    /// expression is published with an eligible request. Selection metadata;
     /// checked artifact publication does not persist it.
-    validation_owner_expr: ?CIR.Expr.Idx = null,
+    validation_owner_expr: collections.OptionalId(CIR.Expr.Idx) = .none,
     /// Whether the root's expression is reached only through a branch, guard,
     /// loop body, or expect body. A guarded root whose evaluation crashes is
     /// not a diagnostic: the original expression stays in runtime lowering.
@@ -78,7 +81,16 @@ pub const SelectedHoistedRoot = struct {
     /// Whether the root materializes a top-level binding. Checking records it
     /// with the root in `ModuleEnv.selected_hoisted_roots`.
     top_level: bool = false,
+    /// Whether a root that checking kept reads this root's binding
+    /// (`pattern`). Such a reader evaluates on its own and reads the binding
+    /// by reference, so the binding stays a compile-time root whatever its
+    /// right-hand side is.
+    read_by_root: bool = false,
 };
+
+comptime {
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(SelectedHoistedRoot) == 32);
+}
 
 /// A local function binding the checker promoted to a procedure of its own.
 ///

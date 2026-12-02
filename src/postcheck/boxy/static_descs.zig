@@ -27,6 +27,7 @@ const layout = @import("layout");
 const lir_core = @import("lir_core");
 const boxy_runtime = @import("boxy_runtime");
 const types = @import("types.zig");
+const Common = @import("../common.zig");
 const Layouts = @import("layouts.zig").Layouts;
 const lower = @import("lower.zig");
 
@@ -41,6 +42,13 @@ const WorkerId = lower.WorkerId;
 const StaticDataExport = LirProgram.StaticDataExport;
 const StaticDataRelocation = LirProgram.StaticDataRelocation;
 const ExportIndex = u32;
+/// An export position as a typed index, for compact optional columns.
+const ExportSlot = enum(u32) { _ };
+/// A destination variant's position in its union.
+const VariantPosition = enum(u32) { _ };
+const OptionalName = collections.OptionalId(NameId);
+const OptionalVariant = collections.OptionalId(VariantPosition);
+const OptionalExport = collections.OptionalId(ExportSlot);
 
 /// The static descriptors and dictionaries the program carries as static data.
 pub const StaticDescs = struct {
@@ -77,8 +85,13 @@ pub const StaticDescs = struct {
     /// Producer records for immutable capture edges, retained only by programs
     /// that store function values. Export indices never leave this producer.
     captured_callables: std.AutoHashMapUnmanaged(ExportIndex, CapturedCallable) = .empty,
+    /// Each reserved table's position in `unfilled_tables`, by its node,
+    /// which a table read through its creator's table names
+    /// (`tableRecord`) as a stored function's capture edge does.
     captured_tables: std.AutoHashMapUnmanaged(ExportIndex, u32) = .empty,
     captured_records: std.ArrayList(CapturedRecord) = .empty,
+    /// The procedure each static callable enters, from its reservation on.
+    callable_procs: std.AutoHashMapUnmanaged(ExportIndex, LIR.LirProcSpecId) = .empty,
     next_unfilled: usize = 0,
     /// The root callable of each static dictionary tree, by its root.
     dictionary_trees: std.StringHashMapUnmanaged(ExportIndex) = .empty,
@@ -102,6 +115,15 @@ pub const StaticDescs = struct {
     /// Completed label-reachability proofs over append-only type nodes.
     /// Initialized on demand; negative cycles complete as one component.
     label_reachability: ?LabelWalk = null,
+    /// The operations demanded of each descriptor (`demand`): the demand
+    /// closure so far.
+    demanded: std.AutoHashMapUnmanaged(Key, OpSet) = .empty,
+    /// The demands whose consequences `drainDemand` has not followed yet.
+    demand_queue: std.ArrayList(Demanded) = .empty,
+    /// The override callable of each demanded operation of a nominal or
+    /// SIMD vector descriptor that has one, in the order first demanded:
+    /// the slots of its `Methods` node (`writeMethods`).
+    method_callables: std.AutoArrayHashMapUnmanaged(Key, [3]?ExportIndex) = .empty,
 
     /// A descriptor's identity: a type, or the recursion box around one, and
     /// the override scope that supplies the overrides of the nominal types
@@ -121,6 +143,14 @@ pub const StaticDescs = struct {
     /// `nominal`, in `Methods` order; null where it has none.
     pub const ScopedMethods = struct { nominal: TypeId, methods: [3]?CaptureWord };
 
+    /// A descriptor-guided operation a runtime walker performs on a value
+    /// (`roc_desc_eq`, `roc_desc_hash`, `roc_desc_inspect`), in `Methods`
+    /// order: the override slot it reads.
+    pub const DescOp = enum(u2) { eq = 0, hash = 1, inspect = 2 };
+
+    /// A set of descriptor-guided operations.
+    pub const OpSet = std.EnumSet(DescOp);
+
     /// A table reserved by `table` whose words its worker's needs give.
     /// `index` is its position among the reserved tables.
     pub const UnfilledTable = struct { worker: WorkerId, inputs: []const CaptureWord, reserved: Reserved, index: u32 };
@@ -129,6 +159,7 @@ pub const StaticDescs = struct {
     pub const CapturedRecord = struct { leading: u32, elems: []const CaptureWord };
 
     const Pending = struct { key: Key, node: ExportIndex };
+    const Demanded = struct { key: Key, op: DescOp };
 
     pub fn init(allocator: Allocator, store: *types.Store, layouts: *Layouts, result: *LirProgram.Result, target_usize: base.target.TargetUsize) StaticDescs {
         return .{
@@ -167,6 +198,7 @@ pub const StaticDescs = struct {
         var captured = self.captured_callables.valueIterator();
         while (captured.next()) |callable| self.allocator.free(callable.words);
         self.captured_callables.deinit(self.allocator);
+        self.callable_procs.deinit(self.allocator);
         self.captured_tables.deinit(self.allocator);
         for (self.captured_records.items) |record| self.allocator.free(record.elems);
         self.captured_records.deinit(self.allocator);
@@ -183,6 +215,9 @@ pub const StaticDescs = struct {
         self.names_blocks.deinit(self.allocator);
         if (self.label_reachability) |*walk| walk.deinit();
         self.pending.deinit(self.allocator);
+        self.demanded.deinit(self.allocator);
+        self.demand_queue.deinit(self.allocator);
+        self.method_callables.deinit(self.allocator);
     }
 
     pub const WordContext = struct {
@@ -202,6 +237,10 @@ pub const StaticDescs = struct {
     pub fn wordSlot(self: *StaticDescs, word: CaptureWord) Allocator.Error!LIR.StaticDataId {
         if (self.word_slots.get(word)) |known| return known;
         const slot = try self.addSlot();
+        // A callable word is an erased callable, and every read of its slot
+        // has that layout: the one that takes the word and any later read
+        // of a stored value the callable is (`Builder.staticRead`).
+        if (word == .callable) self.result.static_data_values.items[@backingInt(slot)].layout_idx = try self.result.layouts.insertErasedCallable();
         const slot_export = try self.addExport(try LirProgram.staticDataSymbolName(self.allocator, slot), self.ptrSize(), self.ptrSize(), slot);
         if (try self.wordTarget(word)) |target| {
             try self.setRelocations(slot_export, &.{.{ .offset = 0, .target = target.node, .addend = target.addend }});
@@ -235,9 +274,16 @@ pub const StaticDescs = struct {
     /// An immortal callable of `proc` with `word_count` capture words,
     /// reserved: `fillCallable` gives its words once the callables it
     /// captures, which may capture it, are reserved too.
-    pub fn reserveCallable(self: *StaticDescs, word_count: u32) Allocator.Error!ExportIndex {
+    pub fn reserveCallable(self: *StaticDescs, proc: LIR.LirProcSpecId, word_count: u32) Allocator.Error!ExportIndex {
         self.extra_nodes += 1;
-        return try self.reserveStaticCallable(0, 16 + self.extra_nodes, word_count);
+        const node = try self.reserveStaticCallable(0, 16 + self.extra_nodes, word_count);
+        try self.callable_procs.put(self.allocator, node, proc);
+        return node;
+    }
+
+    /// The procedure the static callable `node` enters.
+    pub fn callableProc(self: *const StaticDescs, node: ExportIndex) LIR.LirProcSpecId {
+        return self.callable_procs.get(node) orelse types.invariant("a static callable has no procedure");
     }
 
     /// Fill the callable `reserveCallable` reserved.
@@ -253,8 +299,11 @@ pub const StaticDescs = struct {
         map.deinit(allocator);
     }
 
-    /// Hand the emitted exports to the program; the caller owns them after.
+    /// Hand the emitted exports to the program, once the demand closure is
+    /// complete: each descriptor's `Methods` node is written first
+    /// (`writeMethods`). The caller owns them after.
     pub fn takeExports(self: *StaticDescs) Allocator.Error![]StaticDataExport {
+        try self.writeMethods();
         return try self.exports.toOwnedSlice(self.allocator);
     }
 
@@ -340,7 +389,7 @@ pub const StaticDescs = struct {
                 .primitive, .empty_record, .variable, .function => {},
                 .record => |record| {
                     for (store.fieldSpan(record.fields)) |field| try pending.append(self.allocator, field.ty);
-                    if (record.ext) |ext| try pending.append(self.allocator, ext);
+                    if (record.ext.get()) |ext| try pending.append(self.allocator, ext);
                     try pending.appendSlice(self.allocator, store.paddingTypes(record));
                 },
                 .tuple => |items| try pending.appendSlice(self.allocator, store.span(items)),
@@ -449,13 +498,19 @@ pub const StaticDescs = struct {
         const owned_inputs = try self.allocator.dupe(CaptureWord, inputs);
         errdefer self.allocator.free(owned_inputs);
         try self.unfilled_tables.ensureUnusedCapacity(self.allocator, 1);
-        if (self.table_identities) try self.captured_tables.ensureUnusedCapacity(self.allocator, 1);
+        try self.captured_tables.ensureUnusedCapacity(self.allocator, 1);
         const owned_key = try self.allocator.dupe(u8, key.items);
         errdefer self.allocator.free(owned_key);
         try self.tables.put(self.allocator, owned_key, reserved);
         self.unfilled_tables.appendAssumeCapacity(.{ .worker = worker, .inputs = owned_inputs, .reserved = reserved, .index = @intCast(self.unfilled_tables.items.len) });
-        if (self.table_identities) self.captured_tables.putAssumeCapacity(reserved.node, @intCast(self.unfilled_tables.items.len - 1));
+        self.captured_tables.putAssumeCapacity(reserved.node, @intCast(self.unfilled_tables.items.len - 1));
         return reserved;
+    }
+
+    /// The worker and inputs of the table at node `node`.
+    pub fn tableRecord(self: *const StaticDescs, node: ExportIndex) UnfilledTable {
+        const ordinal = self.captured_tables.get(node) orelse types.invariant("a table word names no reserved table");
+        return self.unfilled_tables.items[ordinal];
     }
 
     /// The oldest reserved table not yet handed out for filling, or null.
@@ -551,64 +606,10 @@ pub const StaticDescs = struct {
         return slot;
     }
 
-    /// A closed declared-order capture record's descriptor, emitted directly
-    /// as target data. Each child is an explicit descriptor pointer slot.
-    pub fn argumentRecordSlot(self: *StaticDescs, record_layout: layout.Idx, children: []const LIR.StaticDataId) Allocator.Error!LIR.StaticDataId {
-        const dl = desc_format.TypeDesc.layout(self.width);
-        const fl = desc_format.Field.layout(self.width);
-        const reserved = try self.addSlotWithNode(dl.size, dl.alignment);
-        const layouts = self.layouts.layouts;
-        const committed = layouts.getLayout(record_layout);
-        const record = committed.getStruct().idx;
-        var refcounted: u32 = 0;
-        for (children, 0..) |_, i| {
-            const field = layouts.getStructFieldLayoutByOriginalIndex(record, @intCast(i));
-            if (layouts.layoutContainsRefcounted(layouts.getLayout(field))) refcounted += 1;
-        }
-        const count: u32 = @intCast(children.len);
-        const fields_size = fl.size * count;
-        const entries = try self.addExport(try LirProgram.staticDataNodeSymbolName(self.allocator, @backingInt(reserved.slot), 2), fields_size + if (refcounted == 0) @as(u32, 0) else 4 * (refcounted + 1), fl.alignment, null);
-        var pointers: std.ArrayList(Pointer) = .empty;
-        defer pointers.deinit(self.allocator);
-        const bytes = @constCast(self.exports.items[entries].bytes);
-        var rc_index: u32 = 0;
-        for (children, 0..) |child, raw| {
-            const i: u32 = @intCast(raw);
-            const field = layouts.getStructFieldLayoutByOriginalIndex(record, i);
-            writeU32(bytes, i * fl.size + fl.of(.offset), layouts.getStructFieldOffsetByOriginalIndex(record, i));
-            writeU32(bytes, i * fl.size + fl.of(.field_index), i);
-            writeU32(bytes, i * fl.size + fl.of(.field_slot), i);
-            try pointers.append(self.allocator, .{ .offset = i * fl.size + fl.of(.desc), .target = self.nodeOfSlot(child) });
-            if (layouts.layoutContainsRefcounted(layouts.getLayout(field))) {
-                writeU32(bytes, fields_size + 4 * (rc_index + 1), i);
-                rc_index += 1;
-            }
-        }
-        if (refcounted != 0) writeU32(bytes, fields_size, refcounted);
-        try self.setRelocations(entries, pointers.items);
-        const header = @constCast(self.exports.items[reserved.node].bytes);
-        writeU32(header, dl.of(.size), layouts.layoutSize(committed));
-        writeU32(header, dl.of(.alignment), @intCast(committed.alignment(layouts.targetUsize()).toByteUnits()));
-        writeU32(header, dl.of(.count), count);
-        header[dl.of(.kind)] = @backingInt(desc_format.Kind.tuple);
-        header[dl.of(.sort_key)] = @backingInt(committed.sortKey());
-        header[dl.of(.flags)] = @bitCast(desc_format.Flags{ .declared_order = true, .contains_refcounted = refcounted != 0 });
-        try self.setRelocations(reserved.node, &.{.{ .offset = dl.of(.entries), .target = entries }});
-        return reserved.slot;
-    }
-
-    fn nodeOfSlot(self: *const StaticDescs, slot: LIR.StaticDataId) ExportIndex {
-        for (self.exports.items) |item| if (item.value_id == slot) {
-            std.debug.assert(item.relocations.len == 1);
-            return @backingInt(item.relocations[0].target.data_symbol);
-        };
-        types.invariant("a static descriptor slot has no descriptor node");
-    }
-
     fn addSlot(self: *StaticDescs) Allocator.Error!LIR.StaticDataId {
         const id: LIR.StaticDataId = @fromBackingInt(@intCast(self.result.static_data_values.items.len));
         try self.result.static_data_values.append(self.allocator, .{
-            .initializer = null,
+            .initializer = .none,
             .layout_idx = .opaque_ptr,
         });
         return id;
@@ -663,37 +664,137 @@ pub const StaticDescs = struct {
         return @alignCast(@fieldParentPtr("static_descs", self));
     }
 
-    /// The `Methods` node of the closed nominal type `ty`'s overrides, or
-    /// null when it has none. Where the descriptor's override scope gives
-    /// `ty` its overrides, the node holds those callables; otherwise each
-    /// override is an immortal static callable of the method's dictionary
-    /// entry, capturing the descriptors of the types the method's scheme
-    /// takes.
-    fn methodsNode(self: *StaticDescs, key: Key) Allocator.Error!?ExportIndex {
+    /// Demand the operation `op` of the descriptor the descriptor word
+    /// `word` names: a walker performs `op` on values it describes
+    /// (design.md "Type Descriptors").
+    pub fn demandWord(self: *StaticDescs, word: CaptureWord, op: DescOp) Allocator.Error!void {
+        try self.demand(try self.wordKey(word), op);
+    }
+
+    /// Add `(key, op)` to the demand closure; `drainDemand` follows it.
+    fn demand(self: *StaticDescs, key: Key, op: DescOp) Allocator.Error!void {
+        const entry = try self.demanded.getOrPut(self.allocator, key);
+        if (!entry.found_existing) entry.value_ptr.* = .empty;
+        if (entry.value_ptr.contains(op)) return;
+        entry.value_ptr.insert(op);
+        try self.demand_queue.append(self.allocator, .{ .key = key, .op = op });
+    }
+
+    /// Follow every queued demand to the descriptors and override callables
+    /// it reaches; whether there was any. An override callable built here
+    /// reserves the tables and queues the workers its entry needs, which
+    /// can bring further demand.
+    pub fn drainDemand(self: *StaticDescs) Allocator.Error!bool {
+        if (self.demand_queue.items.len == 0) return false;
+        while (self.demand_queue.pop()) |item| try self.followDemand(item.key, item.op);
+        return true;
+    }
+
+    /// The descriptors a walker performing `op` on a value `key` describes
+    /// reads next, each demanded in turn, as `boxy_runtime.walk` reads them:
+    /// a nominal type's override for `op` ends the walk there; a nominal
+    /// type without one continues into its backing, except that inspection
+    /// prints an opaque type without one as opaque; a record, tuple, tag
+    /// payload, list item, box payload, or recursion box continues into its
+    /// components; a function value ends it; a SIMD vector inspects
+    /// through its `to_inspect`.
+    fn followDemand(self: *StaticDescs, key: Key, op: DescOp) Allocator.Error!void {
         const ty = key.ty;
-        const scoped = self.scopedMethods(key.scope, ty);
-        const overrides = try self.program().nominalOverrides(ty);
-        if (scoped == null and overrides[0] == null and overrides[1] == null and overrides[2] == null) return null;
-        const owner = @backingInt(self.desc_slots.get(key).?.slot);
+        if (!key.recursive_box) {
+            switch (self.store.get(ty)) {
+                .primitive => |primitive| return switch (primitive) {
+                    .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => if (op == .inspect) {
+                        _ = try self.overrideCallable(key, op) orelse types.invariant("a SIMD vector type has no to_inspect");
+                    },
+                    .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec => {},
+                },
+                .empty_record, .function => return,
+                .box => |payload| if (self.store.isErasedBoxPayload(payload)) return,
+                .nominal => |nominal| {
+                    if (nominal.builtin == .bool) return;
+                    if (try self.overrideCallable(key, op) != null) return;
+                    if (op == .inspect and nominal.is_opaque) return;
+                    const backing = try self.layouts.converter.backing(ty);
+                    return try self.demand(.{ .ty = backing, .recursive_box = false, .scope = try self.restrictScope(key.scope, backing) }, op);
+                },
+                .list, .record, .tuple, .tag_union => {},
+                .variable => types.invariant("a type variable reached descriptor demand"),
+            }
+        }
+        const shape = try self.shapeOf(key);
+        defer shape.deinit(self.allocator);
+        switch (shape) {
+            .list, .box, .recursive_box => |child| try self.demand(child, op),
+            .record, .tuple => |fields| for (fields) |field| {
+                if (!field.padding) try self.demand(field.key, op);
+            },
+            .tag_union => |tag_union| for (tag_union.variants) |variant| try self.demand(variant.payload, op),
+            .leaf, .bool_, .nominal => types.invariant("a descriptor demand's structure disagrees with its type"),
+        }
+    }
+
+    /// The override callable for `op` of the nominal or SIMD vector
+    /// descriptor `key`, built and recorded for its `Methods` node, or null
+    /// when it has none. Where the descriptor's override scope gives the
+    /// type its overrides, it is that scope's callable; otherwise an
+    /// immortal static callable of the method's dictionary entry, capturing
+    /// the descriptors of the types the method's scheme takes.
+    fn overrideCallable(self: *StaticDescs, key: Key, op: DescOp) Allocator.Error!?ExportIndex {
+        const index = @backingInt(op);
+        const owner = @backingInt((self.desc_slots.get(key) orelse types.invariant("a demanded descriptor was never reserved")).slot);
+        const callable: ?ExportIndex = if (self.scopedMethods(key.scope, key.ty)) |methods_words|
+            if (methods_words[index]) |word| switch (word) {
+                .callable => |node| node,
+                .desc, .scoped_desc, .table, .node, .zero, .int => types.invariant("an override scope's method is not a callable"),
+            } else null
+        else if ((try self.program().nominalOverrides(key.ty))[index]) |override| switch (override) {
+            .procedure => |procedure| try self.staticCallable(owner, @as(u32, 4) + index, procedure),
+            .local => types.invariant("a static descriptor's type holds a local-procedure override outside the override scope that supplies it"),
+        } else null;
+        const node = callable orelse return null;
+        const entry = try self.method_callables.getOrPut(self.allocator, key);
+        if (!entry.found_existing) entry.value_ptr.* = .{ null, null, null };
+        entry.value_ptr[index] = node;
+        return node;
+    }
+
+    /// Write the `Methods` node of each descriptor a demanded operation
+    /// found an override in, holding exactly those overrides, and point
+    /// the descriptor at it. Every other descriptor's `methods` is null.
+    fn writeMethods(self: *StaticDescs) Allocator.Error!void {
+        if (self.demand_queue.items.len != 0) types.invariant("static data was taken before the demand closure was complete");
+        const desc_layout = desc_format.TypeDesc.layout(self.width);
         const methods_layout = desc_format.Methods.layout(self.width);
-        const methods = try self.addExport(try LirProgram.staticDataNodeSymbolName(self.allocator, owner, 3), methods_layout.size, self.ptrSize(), null);
+        const fields = [_]std.meta.FieldEnum(desc_format.Methods){ .is_eq, .to_hash, .to_inspect };
         var pointers: std.ArrayList(Pointer) = .empty;
         defer pointers.deinit(self.allocator);
-        const fields = [_]std.meta.FieldEnum(desc_format.Methods){ .is_eq, .to_hash, .to_inspect };
-        inline for (fields, 0..) |field, index| {
-            const callable: ?ExportIndex = if (scoped) |methods_words|
-                if (methods_words[index]) |word| switch (word) {
-                    .callable => |node| node,
-                    .desc, .scoped_desc, .table, .node, .zero, .int => types.invariant("an override scope's method is not a callable"),
-                } else null
-            else if (overrides[index]) |override| switch (override) {
-                .procedure => |procedure| try self.staticCallable(owner, @intCast(4 + index), procedure),
-                .local => types.invariant("a static descriptor's type holds a local-procedure override outside the override scope that supplies it"),
-            } else null;
-            if (callable) |node| try pointers.append(self.allocator, .{ .offset = methods_layout.of(field), .target = node, .addend = static_callable_header });
+        var entries = self.method_callables.iterator();
+        while (entries.next()) |entry| {
+            const reserved = self.desc_slots.get(entry.key_ptr.*).?;
+            const methods = try self.addExport(try LirProgram.staticDataNodeSymbolName(self.allocator, @backingInt(reserved.slot), 3), methods_layout.size, self.ptrSize(), null);
+            pointers.clearRetainingCapacity();
+            inline for (fields, 0..) |field, index| {
+                if (entry.value_ptr[index]) |node| try pointers.append(self.allocator, .{ .offset = methods_layout.of(field), .target = node, .addend = static_callable_header });
+            }
+            try self.setRelocations(methods, pointers.items);
+            try self.appendRelocation(reserved.node, .{ .offset = desc_layout.of(.methods), .target = methods });
         }
-        try self.setRelocations(methods, pointers.items);
-        return methods;
+        self.method_callables.clearRetainingCapacity();
+    }
+
+    /// Add one pointer to the relocations of `owner`.
+    fn appendRelocation(self: *StaticDescs, owner: ExportIndex, pointer: Pointer) Allocator.Error!void {
+        const item = &self.exports.items[owner];
+        const relocations = try self.allocator.alloc(StaticDataRelocation, item.relocations.len + 1);
+        @memcpy(relocations[0..item.relocations.len], item.relocations);
+        relocations[item.relocations.len] = .{
+            .offset = pointer.offset,
+            .target_symbol_name = self.exports.items[pointer.target].symbol_name,
+            .target = .{ .data_symbol = @fromBackingInt(pointer.target) },
+            .addend = pointer.addend,
+        };
+        self.allocator.free(item.relocations);
+        item.relocations = relocations;
     }
 
     /// Bytes before a static callable's payload: alignment padding, then the
@@ -759,7 +860,7 @@ pub const StaticDescs = struct {
     pub fn staticDictionaryTree(self: *StaticDescs, owner: u32, index: u32, root: lower.DictionaryRoot, root_entry: ?WorkerId) Allocator.Error!ExportIndex {
         var key: std.ArrayList(u8) = .empty;
         defer key.deinit(self.allocator);
-        try appendKeyWord(self.allocator, &key, if (root_entry) |entry| @backingInt(entry) + 1 else 0);
+        try appendKeyWord(self.allocator, &key, @backingInt(collections.OptionalId(WorkerId).of(root_entry)));
         switch (root) {
             .requirement => |requirement| {
                 try key.append(self.allocator, 0);
@@ -871,7 +972,7 @@ pub const StaticDescs = struct {
                     self.extra_nodes += 1;
                     adapted_node.* = try self.staticCallableOf(owner, 16 + self.extra_nodes, program_.worker(adapter).proc, words.items);
                 },
-                .rows, .record_order => types.invariant("two callable types of a dictionary differ outside the signature of the function it is"),
+                .rows => types.invariant("two callable types of a dictionary differ outside the signature of the function it is"),
             }
         }
         for (tree, 0..) |node, position| {
@@ -919,12 +1020,15 @@ pub const StaticDescs = struct {
     }
 
     fn fillStaticCallable(self: *StaticDescs, node: ExportIndex, proc: LIR.LirProcSpecId, words: []const CaptureWord) Allocator.Error!void {
+        const known = try self.callable_procs.getOrPut(self.allocator, node);
+        if (known.found_existing and known.value_ptr.* != proc) types.invariant("a static callable was reserved for another procedure");
+        known.value_ptr.* = proc;
         if (self.table_identities) {
             const owned = try self.allocator.dupe(CaptureWord, words);
             errdefer self.allocator.free(owned);
             const entry = try self.captured_callables.getOrPut(self.allocator, node);
             if (entry.found_existing) types.invariant("an immutable callable was filled twice");
-            entry.value_ptr.* = .{ .identity = self.result.store.getProcSpec(proc).identity, .words = owned };
+            entry.value_ptr.* = .{ .identity = self.result.store.getProcSpecImmediate(proc).identity, .words = owned };
         }
         const ptr = self.ptrSize();
         const capture_offset = self.staticCallableCaptureOffset();
@@ -941,11 +1045,11 @@ pub const StaticDescs = struct {
             .offset = static_callable_header,
             // The procedure's identity names it, whatever id compaction
             // later gives it.
-            .target_symbol_name = try self.result.store.getProcSpec(proc).identity.symbolName(self.allocator),
+            .target_symbol_name = try self.result.store.getProcSpecImmediate(proc).identity.symbolName(self.allocator),
             .owns_target_symbol_name = true,
             .kind = .function_pointer,
-            .procedure = proc,
-            .callable_capture_offset = capture_offset,
+            .procedure = .some(proc),
+            .callable_capture_offset = .some(capture_offset),
         };
         var next: usize = 1;
         for (words, 0..) |word, position| {
@@ -1077,9 +1181,6 @@ pub const StaticDescs = struct {
                 .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => {
                     kind = .scalar;
                     scalar = scalarOf(primitive);
-                    if (scalar.isVector()) {
-                        if (try self.methodsNode(item.key)) |methods| try pointers.append(self.allocator, .{ .offset = desc_layout.of(.methods), .target = methods });
-                    }
                 },
             },
             .empty_record => kind = .record,
@@ -1107,13 +1208,13 @@ pub const StaticDescs = struct {
             },
             .record => |record| {
                 kind = .record;
-                flags.declared_order = record.declared != null;
+                flags.declared_order = record.declared.get() != null;
                 const fields = try self.allocator.dupe(types.Field, self.store.fieldSpan(record.fields));
                 defer self.allocator.free(fields);
                 const storage = try self.layouts.recordStorage(record);
                 defer self.allocator.free(storage);
                 count = @intCast(storage.len);
-                try self.fillFields(item.node, &pointers, committed_layout, .{ .types = storage, .scope = scope_id }, fields.len, if (record.declared) |declared| self.store.declaredSlots(declared) else null);
+                try self.fillFields(item.node, &pointers, committed_layout, .{ .types = storage, .scope = scope_id }, fields.len, if (record.declared.get()) |declared| self.store.declaredSlots(declared) else null);
             },
             .tuple => |items_span| {
                 kind = .tuple;
@@ -1136,7 +1237,6 @@ pub const StaticDescs = struct {
                 try self.fillVariants(item.node, &pointers, committed_layout, tags, scope_id);
             },
             .nominal => |nominal| {
-                flags.sequence = self.store.isSequence(ty);
                 if (nominal.builtin == .bool) {
                     kind = .bool;
                     discriminant_size = 1;
@@ -1146,7 +1246,6 @@ pub const StaticDescs = struct {
                     const backing = try self.layouts.converter.backing(ty);
                     const backing_node = (try self.reserveDescriptor(.{ .ty = backing, .recursive_box = false, .scope = try self.restrictScope(scope_id, backing) })).node;
                     try pointers.append(self.allocator, .{ .offset = desc_layout.of(.child), .target = backing_node });
-                    if (try self.methodsNode(item.key)) |methods| try pointers.append(self.allocator, .{ .offset = desc_layout.of(.methods), .target = methods });
                 }
             },
             .variable => types.invariant("a type variable reached static descriptor emission"),
@@ -1357,23 +1456,23 @@ pub const StaticDescs = struct {
                 try pointers.append(self.allocator, .{ .offset = names_layout.of(.child), .target = target });
             },
             .record, .tuple => |fields| {
-                const labels = try self.allocator.alloc(?NameId, fields.len);
+                const labels = try self.allocator.alloc(OptionalName, fields.len);
                 defer self.allocator.free(labels);
                 const keys = try self.allocator.alloc(Key, fields.len);
                 defer self.allocator.free(keys);
                 for (fields, labels, keys) |field, *label, *child| {
-                    label.* = field.name;
+                    label.* = .of(field.name);
                     child.* = field.key;
                 }
                 if (try self.namesEntries(labels, keys, pending)) |entries| try pointers.append(self.allocator, .{ .offset = names_layout.of(.entries), .target = entries });
             },
             .tag_union => |tag_union| {
-                const labels = try self.allocator.alloc(?NameId, tag_union.variants.len);
+                const labels = try self.allocator.alloc(OptionalName, tag_union.variants.len);
                 defer self.allocator.free(labels);
                 const keys = try self.allocator.alloc(Key, tag_union.variants.len);
                 defer self.allocator.free(keys);
                 for (tag_union.variants, labels, keys) |variant, *label, *child| {
-                    label.* = variant.name;
+                    label.* = .some(variant.name);
                     child.* = variant.payload;
                 }
                 if (try self.namesEntries(labels, keys, pending)) |entries| try pointers.append(self.allocator, .{ .offset = names_layout.of(.entries), .target = entries });
@@ -1384,7 +1483,7 @@ pub const StaticDescs = struct {
 
     /// The `NamesEntry` array of a names block: each component's label and
     /// its type's names block.
-    fn namesEntries(self: *StaticDescs, labels: []const ?NameId, keys: []const Key, pending: *std.ArrayList(Key)) Allocator.Error!?ExportIndex {
+    fn namesEntries(self: *StaticDescs, labels: []const OptionalName, keys: []const Key, pending: *std.ArrayList(Key)) Allocator.Error!?ExportIndex {
         if (labels.len == 0) return null;
         const entry_layout = desc_format.NamesEntry.layout(self.width);
         self.extra_nodes += 1;
@@ -1393,7 +1492,7 @@ pub const StaticDescs = struct {
         defer pointers.deinit(self.allocator);
         for (labels, keys, 0..) |label, key, index| {
             const base_offset = @as(u32, @intCast(index)) * entry_layout.size;
-            if (label) |name| try pointers.append(self.allocator, .{ .offset = base_offset + entry_layout.of(.label), .target = (try self.reserveName(name)).node });
+            if (label.get()) |name| try pointers.append(self.allocator, .{ .offset = base_offset + entry_layout.of(.label), .target = (try self.reserveName(name)).node });
             if (try self.reserveNamesBlock(key, pending)) |block| try pointers.append(self.allocator, .{ .offset = base_offset + entry_layout.of(.names), .target = block });
         }
         try self.setRelocations(entries, pointers.items);
@@ -1443,7 +1542,7 @@ pub const StaticDescs = struct {
         return current;
     }
 
-    /// The discriminant of the tag `name` of the closed tag union `ty`
+    /// The discriminant of the tag `name` of the fixed-row tag union `ty`
     /// (through nominal wrappers): its position among the union's tags,
     /// which is its variant's position in the union's descriptor.
     pub fn variantPosition(self: *StaticDescs, ty: TypeId, name: NameId) Allocator.Error!u32 {
@@ -1485,7 +1584,7 @@ pub const StaticDescs = struct {
             .record => |record| blk: {
                 const storage = try self.layouts.recordStorage(record);
                 defer self.allocator.free(storage);
-                break :blk .{ storage.len, if (record.declared) |order| self.store.declaredSlots(order) else null };
+                break :blk .{ storage.len, if (record.declared.get()) |order| self.store.declaredSlots(order) else null };
             },
             .tuple => |items| .{ self.store.span(items).len, null },
             .empty_record => .{ 0, null },
@@ -1648,7 +1747,7 @@ pub const StaticDescs = struct {
                 defer self.allocator.free(names);
                 const storage = try self.layouts.recordStorage(record);
                 defer self.allocator.free(storage);
-                break :blk .{ .record = try self.fieldShapes(committed_layout, storage, scope_id, names, if (record.declared) |declared| self.store.declaredSlots(declared) else null) };
+                break :blk .{ .record = try self.fieldShapes(committed_layout, storage, scope_id, names, if (record.declared.get()) |declared| self.store.declaredSlots(declared) else null) };
             },
             .tuple => |items_span| blk: {
                 const items = try self.allocator.dupe(TypeId, self.store.span(items_span));
@@ -1723,7 +1822,7 @@ pub const StaticDescs = struct {
         return switch (word) {
             .desc => |ty| .{ .ty = ty, .recursive_box = false },
             .scoped_desc => |scoped| .{ .ty = scoped.ty, .recursive_box = false, .scope = try self.restrictScope(scoped.scope, scoped.ty) },
-            .callable, .table, .node, .zero, .int => types.invariant("a coercion plan's operand is not a descriptor"),
+            .callable, .table, .node, .zero, .int => types.invariant("a descriptor operand is not a descriptor"),
         };
     }
 
@@ -1808,20 +1907,21 @@ pub const StaticDescs = struct {
             const sources = from_shape.tag_union.variants;
             const node = try self.reservePlanNode(.retag, @intCast(sources.len), 0);
             try self.adapt_plans.put(self.allocator, .{ .from = from, .to = to }, node);
-            const targets = try self.allocator.alloc(?u32, sources.len);
+            const targets = try self.allocator.alloc(OptionalVariant, sources.len);
             defer self.allocator.free(targets);
-            for (sources, targets) |source, *target| target.* = @intFromBool(std.mem.eql(u8, self.store.nameText(source.name), "True"));
+            for (sources, targets) |source, *target| target.* = .some(@fromBackingInt(@intFromBool(std.mem.eql(u8, self.store.nameText(source.name), "True"))));
             try self.finishPlanNode(node, from, to, null, try self.retagEntries(targets, null));
             return node;
         }
         if (from_shape == .bool_ and to_shape == .tag_union) {
             const node = try self.reservePlanNode(.retag, 2, 0);
             try self.adapt_plans.put(self.allocator, .{ .from = from, .to = to }, node);
-            var targets: [2]?u32 = .{ null, null };
+            var targets: [2]OptionalVariant = .{ .none, .none };
             for (to_shape.tag_union.variants, 0..) |variant, index| {
                 const text = self.store.nameText(variant.name);
-                if (std.mem.eql(u8, text, "False")) targets[0] = @intCast(index);
-                if (std.mem.eql(u8, text, "True")) targets[1] = @intCast(index);
+                const position: VariantPosition = @fromBackingInt(@as(u32, @intCast(index)));
+                if (std.mem.eql(u8, text, "False")) targets[0] = .some(position);
+                if (std.mem.eql(u8, text, "True")) targets[1] = .some(position);
             }
             try self.finishPlanNode(node, from, to, null, try self.retagEntries(&targets, null));
             return node;
@@ -1878,18 +1978,21 @@ pub const StaticDescs = struct {
                 // The destination's variant is the source's by tag name; a
                 // label a joined row holds at several payload types names
                 // the variant whose payload describes the same values.
-                const targets = try self.allocator.alloc(?u32, sources.len);
+                const targets = try self.allocator.alloc(OptionalVariant, sources.len);
                 defer self.allocator.free(targets);
-                const payloads = try self.allocator.alloc(?ExportIndex, sources.len);
+                const payloads = try self.allocator.alloc(OptionalExport, sources.len);
                 defer self.allocator.free(payloads);
                 for (sources, targets, payloads) |source, *target, *payload| {
-                    target.* = null;
+                    target.* = .none;
                     for (to_union.variants, 0..) |candidate, index| {
                         if (candidate.name != source.name or candidate.payload_count != source.payload_count) continue;
-                        if (target.* != null) types.invariant("a re-tagged variant matches two destination variants");
-                        target.* = @intCast(index);
+                        if (target.* != .none) types.invariant("a re-tagged variant matches two destination variants");
+                        target.* = .some(@fromBackingInt(@as(u32, @intCast(index))));
                     }
-                    payload.* = if (target.*) |index| if (source.payload_count != 0) try self.planBetween(source.payload, to_union.variants[index].payload) else null else null;
+                    payload.* = if (target.get()) |position| if (source.payload_count != 0)
+                        .some(@fromBackingInt(try self.planBetween(source.payload, to_union.variants[@backingInt(position)].payload)))
+                    else
+                        .none else .none;
                 }
                 try self.finishPlanNode(node, from, to, null, try self.retagEntries(targets, payloads));
                 return node;
@@ -1945,7 +2048,7 @@ pub const StaticDescs = struct {
     /// The `AdaptVariant` entries of a re-tag plan: for each source
     /// variant, the destination's discriminant (null where the destination
     /// lacks the variant) and its payload's plan.
-    fn retagEntries(self: *StaticDescs, targets: []const ?u32, payloads: ?[]const ?ExportIndex) Allocator.Error!?ExportIndex {
+    fn retagEntries(self: *StaticDescs, targets: []const OptionalVariant, payloads: ?[]const OptionalExport) Allocator.Error!?ExportIndex {
         if (targets.len == 0) return null;
         const variant_layout = desc_format.AdaptVariant.layout(self.width);
         self.extra_nodes += 1;
@@ -1954,9 +2057,9 @@ pub const StaticDescs = struct {
         defer pointers.deinit(self.allocator);
         for (targets, 0..) |target, index| {
             const base_offset = @as(u32, @intCast(index)) * variant_layout.size;
-            writeU32(@constCast(self.exports.items[entries].bytes), base_offset + variant_layout.of(.discriminant), target orelse desc_format.AdaptVariant.absent);
-            const payload = if (payloads) |plans| plans[index] else null;
-            if (payload) |plan| try pointers.append(self.allocator, .{ .offset = base_offset + variant_layout.of(.plan), .target = plan });
+            writeU32(@constCast(self.exports.items[entries].bytes), base_offset + variant_layout.of(.discriminant), @backingInt(if (target.get()) |position| desc_format.TargetDiscriminant.of(@backingInt(position)) else .absent));
+            const payload = if (payloads) |plans| plans[index].get() else null;
+            if (payload) |plan| try pointers.append(self.allocator, .{ .offset = base_offset + variant_layout.of(.plan), .target = @backingInt(plan) });
         }
         try self.setRelocations(entries, pointers.items);
         return entries;
@@ -1993,7 +2096,7 @@ pub fn appendCaptureWordKey(allocator: Allocator, key: *std.ArrayList(u8), word:
 fn appendRequirementKey(allocator: Allocator, key: *std.ArrayList(u8), requirement: lower.DictRequirement) Allocator.Error!void {
     try appendKeyWord(allocator, key, @backingInt(requirement.module));
     try appendKeyWord(allocator, key, @backingInt(requirement.method));
-    try appendKeyWord(allocator, key, if (requirement.structural) |kind| @as(u32, @backingInt(kind)) + 1 else 0);
+    try appendKeyWord(allocator, key, @backingInt(collections.OptionalEnum(@TypeOf(requirement.structural.?)).of(requirement.structural)));
     try appendKeyWord(allocator, key, @backingInt(requirement.dispatcher));
     try appendKeyWord(allocator, key, @backingInt(requirement.callable));
 }
@@ -2317,25 +2420,32 @@ test "override scopes are interned by content and restricted to a type's reach" 
     const allocator = std.testing.allocator;
     var declarations: checked.CheckedTypeStore = .{};
     defer declarations.deinit(allocator);
+    declarations.attachSynthesizedKeys(try checked.SynthesizedTypeKeys.create(allocator, std.testing.io, 0));
+    // These opaque nominals are compared by identity only: scope traversal
+    // never opens a backing for these has_backing=false nodes.
+    const unit = try declarations.appendSyntheticPayloadRoot(allocator, .empty_record);
+    var empty: Common.EmptyCheckedModulesForTest = undefined;
+    try empty.init(allocator);
+    defer empty.deinit(allocator);
+    // The nominals are declared by the empty module, under its own identity.
+    const declaring_module = try empty.artifact.canonical_names.internModuleIdentity(&empty.artifact.module_identity.stable_hash);
     var declaration_ids: [2]checked.CheckedNominalDeclarationId = undefined;
-    for (&declaration_ids) |*id| {
-        id.* = @fromBackingInt(@intCast(declarations.nominal_declarations.items.len));
-        // These opaque nominals are compared by identity only. No backing,
-        // declaration root, source statement, or name metadata is inspected.
-        var declaration: checked.CheckedNominalDeclaration = undefined;
-        declaration.id = id.*;
-        try declarations.nominal_declarations.append(allocator, declaration);
+    for (&declaration_ids, 0..) |*id, index| {
+        id.* = @fromBackingInt(@intCast(declarations.nominal_declarations.items().len));
+        try declarations.appendNominalDeclaration(allocator, .{
+            .id = id.*,
+            .nominal = .{ .module = declaring_module, .source_decl = @intCast(index) },
+            .source_statement = @intCast(index),
+            .declaration_root = unit,
+            .backing = unit,
+        });
     }
-    const module: types.ModuleIndex = @fromBackingInt(@intCast(fixture.modules.views.items.len));
-    // Scope traversal never opens a backing for these has_backing=false nodes.
-    // Only the module index and its declaration table belong to this fixture.
-    var view: types.ModuleView = undefined;
-    view.index = module;
-    view.view.checked_types = declarations.view();
-    try fixture.modules.views.append(allocator, view);
+    var module_view = empty.view();
+    module_view.checked_types = declarations.view();
+    const module = try fixture.modules.add(&module_view);
     const name = try store.internName("Local");
     const local = try store.intern(.{ .nominal = .{
-        .decl = .{ .module = module, .decl = declaration_ids[0] },
+        .decl = .{ .module = module, .decl = .some(declaration_ids[0]) },
         .args = &.{},
         .name = name,
         .is_opaque = true,
@@ -2343,7 +2453,7 @@ test "override scopes are interned by content and restricted to a type's reach" 
         .has_backing = false,
     } });
     const other = try store.intern(.{ .nominal = .{
-        .decl = .{ .module = module, .decl = declaration_ids[1] },
+        .decl = .{ .module = module, .decl = .some(declaration_ids[1]) },
         .args = &.{},
         .name = name,
         .is_opaque = true,

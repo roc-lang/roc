@@ -262,29 +262,20 @@ main! = |_| processComplex(Ok([Some(42), None]))
 						(ty-lookup (name "Str") (builtin))
 						(ty-malformed)))
 				(ty-apply (name "List") (builtin)
-					(ty-rigid-var-lookup (ty-rigid-var (name "a")))))))
+					(ty-rigid-var (name "a"))))))
 	(d-let
 		(p-assign (ident "deepNested"))
 		(e-runtime-error (tag "erroneous_value_expr"))
 		(annotation
 			(ty-fn (effectful false)
 				(ty-malformed)
-				(ty-rigid-var-lookup (ty-rigid-var (name "a"))))))
+				(ty-rigid-var (name "a")))))
 	(d-let
 		(p-assign (ident "main!"))
 		(e-lambda
 			(args
 				(p-underscore))
-			(e-call (constraint-fn-var 380)
-				(e-runtime-error (tag "erroneous_value_expr"))
-				(e-tag (name "Ok")
-					(args
-						(e-list
-							(elems
-								(e-tag (name "Some")
-									(args
-										(e-num (value "42"))))
-								(e-tag (name "None")))))))))
+			(e-runtime-error (tag "erroneous_value_expr"))))
 	(s-alias-decl
 		(ty-header (name "ComplexType")
 			(ty-args
@@ -301,9 +292,9 @@ main! = |_| processComplex(Ok([Some(42), None]))
 ~~~clojure
 (inferred-types
 	(defs
-		(patt (type "Try(List(Error), Dict(Str, Error)) -> List(_c)"))
-		(patt (type "Error -> _ret"))
-		(patt (type "_arg -> List(_c)")))
+		(patt (type "Try(List(Error), Dict(Str, Error)) -> List(a)"))
+		(patt (type "Error -> a"))
+		(patt (type "_arg -> _ret")))
 	(type_decls
 		(alias (type "Error")
 			(ty-header (name "ComplexType")
@@ -311,7 +302,7 @@ main! = |_| processComplex(Ok([Some(42), None]))
 					(ty-rigid-var (name "a"))
 					(ty-rigid-var (name "b"))))))
 	(expressions
-		(expr (type "Try(List(Error), Dict(Str, Error)) -> List(_c)"))
-		(expr (type "Error -> _ret"))
-		(expr (type "_arg -> List(_c)"))))
+		(expr (type "Try(List(Error), Dict(Str, Error)) -> List(a)"))
+		(expr (type "Error -> a"))
+		(expr (type "_arg -> _ret"))))
 ~~~

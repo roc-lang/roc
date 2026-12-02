@@ -15,8 +15,11 @@
 //!   ./zig-out/AFLplusplus/bin/afl-fuzz -t 480000+ -i /tmp/roc-build-errors-corpus -o /tmp/roc-build-errors-out zig-out/bin/fuzz-build-errors
 
 const BuildFuzzDriver = @import("BuildFuzzDriver.zig");
+const FuzzHarness = @import("FuzzHarness.zig");
 
-pub export fn zig_fuzz_init() void {}
+pub export fn zig_fuzz_init() void {
+    FuzzHarness.installCrashHandling();
+}
 
 pub export fn zig_fuzz_test(buf: [*]u8, len: isize) void {
     zig_fuzz_test_inner(buf, len, false);

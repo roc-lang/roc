@@ -2,8 +2,8 @@
 
 This archive loads the compiler's explicit run-image contract inside a platform
 process. Its build-time verifier seals the host boundary: only declared Roc and
-C/OS ABI imports and the three shim entrypoints may participate in platform
-symbol resolution.
+C/OS ABI imports and the shim's four public exports (the three entrypoints plus
+`roc_hot_reload_generation`) may participate in platform symbol resolution.
 
 Compiler-generated integer division, wide shifts and ARM EABI helpers use
 unmodified copies from the active Zig toolchain. Linux x86/ARM retain 64-bit

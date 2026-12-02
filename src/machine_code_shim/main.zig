@@ -10,8 +10,8 @@ const invariant = @import("base").invariant;
 const ConcurrentU64 = @import("base").ConcurrentU64;
 const builtin = @import("builtin");
 const stack_probe = @import("stack_probe.zig");
-const instruction_cache = @import("instruction_cache.zig");
 const backend = @import("backend");
+const instruction_cache = backend.dev.instruction_cache;
 const builtins = @import("builtins");
 const ipc = @import("ipc");
 const shim_host_abi = @import("shim_host_abi");
@@ -191,8 +191,17 @@ fn ensureRuntimeState(ops: *RocOps) *RuntimeState {
         };
         ops.crash(message);
     };
-    runtime_state_initialized.store(true, .release);
+    publishRuntimeState(&runtime_state, &runtime_state_initialized, &last_coherent_generation);
     return &runtime_state;
+}
+
+/// Seed `generation_cache` with the loaded program's generation before
+/// release-publishing `initialized`, so any `hotReloadGeneration` call that
+/// observes initialized state in a hot-reload session returns at least the
+/// initial loaded generation even while a newer publication is in progress.
+fn publishRuntimeState(state: *const RuntimeState, initialized: *std.atomic.Value(bool), generation_cache: *ConcurrentU64) void {
+    if (state.control != null) generation_cache.maxRelease(state.program.generation);
+    initialized.store(true, .release);
 }
 
 const FunctionStub = struct {
@@ -413,8 +422,8 @@ fn applyComposedRelocations(view: *const RunImage.ProgramView) LoadDevProgramErr
 /// The `width` bytes at `offset` from the start of a composed image's code,
 /// which lie in its executable pages or its writable data.
 fn composedField(view: *const RunImage.ProgramView, offset: u64, width: usize) RunImage.ImageError![]u8 {
-    if (offset > std.math.maxInt(usize)) return error.InvalidDevRunImage;
-    const address = @intFromPtr(view.code.ptr) +% @as(usize, @intCast(offset));
+    const native_offset = std.math.cast(usize, offset) orelse return error.InvalidDevRunImage;
+    const address = @intFromPtr(view.code.ptr) +% native_offset;
     for ([_][]u8{ view.executable, view.writable_data }) |region| {
         const start = @intFromPtr(region.ptr);
         if (address >= start and address - start <= region.len and width <= region.len - (address - start)) {
@@ -462,23 +471,16 @@ fn applyDataRelocations(
             .function_pointer => relocation_context.resolveCodeSymbol(name),
         } orelse return unresolvedSymbol(name);
         const value = try relocatedDataAddress(target_addr, record.addend);
-        if (record.data_offset > std.math.maxInt(usize)) return error.InvalidDevRunImage;
-        const offset: usize = @intCast(record.data_offset);
+        const offset = std.math.cast(usize, record.data_offset) orelse return error.InvalidDevRunImage;
         if (offset > view.data.len or @sizeOf(usize) > view.data.len - offset) return error.InvalidDevRunImage;
         std.mem.writeInt(usize, view.data[offset..][0..@sizeOf(usize)], value, .little);
     }
 }
 
 fn relocatedDataAddress(base_addr: usize, addend: i64) RunImage.ImageError!usize {
-    if (addend >= 0) {
-        const positive: usize = @intCast(addend);
-        if (positive > std.math.maxInt(usize) - base_addr) return error.InvalidDevRunImage;
-        return base_addr + positive;
-    }
-    if (addend == std.math.minInt(i64)) return error.InvalidDevRunImage;
-    const negative: usize = @intCast(-addend);
-    if (negative > base_addr) return error.InvalidDevRunImage;
-    return base_addr - negative;
+    const magnitude = std.math.cast(usize, @abs(addend)) orelse return error.InvalidDevRunImage;
+    const address = if (addend >= 0) std.math.add(usize, base_addr, magnitude) else std.math.sub(usize, base_addr, magnitude);
+    return address catch error.InvalidDevRunImage;
 }
 
 fn destroyDevProgram(gpa: Allocator, program: *DevProgram) void {
@@ -787,10 +789,8 @@ fn executeDevEntrypoint(
     const entrypoint = devEntrypointForOrdinal(program.entrypoints, entry_idx) orelse {
         invariant("machine-code shim invariant violated: missing dev entrypoint ordinal {d}", .{entry_idx});
     };
-    if (entrypoint.code_offset > std.math.maxInt(usize)) {
+    const entry_offset = std.math.cast(usize, entrypoint.code_offset) orelse
         ops.crash("Machine-code shim received an invalid dev entrypoint offset");
-    }
-    const entry_offset: usize = @intCast(entrypoint.code_offset);
     if (entry_offset >= program.code.len) {
         ops.crash("Machine-code shim received a dev entrypoint outside the code image");
     }
@@ -897,7 +897,7 @@ fn devProgramRefCount(program: *const DevProgram) usize {
     return program.local_refs.load(.acquire);
 }
 
-fn refreshRuntimeProgramIfNeeded(state: *RuntimeState) void {
+fn refreshRuntimeProgramIfNeeded(state: *RuntimeState, generation_cache: *ConcurrentU64) void {
     const control = state.control orelse return;
 
     while (true) {
@@ -951,6 +951,9 @@ fn refreshRuntimeProgramIfNeeded(state: *RuntimeState) void {
         };
 
         acceptHotReloadProgram(next_program, retained_image.descriptor);
+        // Record the adopted generation in the cache so polls during a later
+        // odd-sequence publication never report less than the active program.
+        generation_cache.maxRelease(next_program.generation);
         const old_program = state.program;
         state.program = next_program;
         state.retired_programs.appendAssumeCapacity(old_program);
@@ -969,7 +972,7 @@ fn evaluateEntrypoint(
     const state = ensureRuntimeState(ops);
     if (state.control != null) {
         runtime_state_mutex.lockUncancelable(shimIo());
-        refreshRuntimeProgramIfNeeded(state);
+        refreshRuntimeProgramIfNeeded(state, &last_coherent_generation);
         const program = state.program;
         acquireDevProgramRef(program);
         runtime_state_mutex.unlock(shimIo());
@@ -1035,9 +1038,15 @@ fn shimGetOps() callconv(.c) *anyopaque {
 var last_coherent_generation: ConcurrentU64 = .init(0);
 
 fn shimHotReloadGeneration() callconv(.c) u64 {
-    if (!runtime_state_initialized.load(.acquire)) return 0;
-    const control = runtime_state.control orelse return 0;
-    return hot_reload.latestCoherentGeneration(control, &last_coherent_generation);
+    return hotReloadGeneration(&runtime_state, &runtime_state_initialized, &last_coherent_generation);
+}
+
+/// Report the latest coherently published generation (not adoption), or 0
+/// before the first entrypoint initializes runtime state or outside hot reload.
+fn hotReloadGeneration(state: *const RuntimeState, initialized: *const std.atomic.Value(bool), generation_cache: *ConcurrentU64) u64 {
+    if (!initialized.load(.acquire)) return 0;
+    const control = state.control orelse return 0;
+    return hot_reload.latestCoherentGeneration(control, generation_cache);
 }
 
 fn shimEntrypoint(
@@ -1071,6 +1080,163 @@ fn shimDefaultMain(argc: usize, argv: [*][*:0]const u8) callconv(.c) usize {
 
 test {
     _ = @import("float_int_conversion.zig");
+}
+
+/// Executable test image written into `shm` together with its descriptor.
+const TestHotReloadImage = struct {
+    descriptor_offset: usize,
+    descriptor: *hot_reload.ImageDescriptor,
+};
+
+/// Reserve descriptor storage before writing any executable image so
+/// write-protecting a loaded image's pages never marks a descriptor read-only.
+fn allocTestHotReloadDescriptors(shm: *SharedMemoryAllocator) ![]hot_reload.ImageDescriptor {
+    return shm.allocator().alloc(hot_reload.ImageDescriptor, 3);
+}
+
+fn writeTestHotReloadImage(shm: *SharedMemoryAllocator, page_size: usize, descriptor: *hot_reload.ImageDescriptor, generation: u64) !TestHotReloadImage {
+    const code: []const u8 = switch (hostArch()) {
+        .x86_64 => &[_]u8{0xC3},
+        .aarch64 => &[_]u8{ 0xC0, 0x03, 0x5F, 0xD6 },
+        .x86, .other => return error.SkipZigTest,
+    };
+    const entrypoints = [_]RunImage.EntrypointInput{.{ .ordinal = 0, .code_offset = 0 }};
+    var plan = try RunImage.StaticDataPool.Plan.init(std.testing.allocator, &.{}, false);
+    defer plan.deinit();
+    // Align to a fresh page because loading an earlier image marks its pages read-only.
+    shm.offset.store(std.mem.alignForward(usize, shm.getUsedSize(), page_size), .monotonic);
+    const header = try RunImage.writeToSharedMemory(std.testing.allocator, shm.allocator(), shm.base_ptr, page_size, code, &entrypoints, &.{}, &.{}, &.{}, &.{}, &plan);
+    const image_offset = @intFromPtr(header) - @intFromPtr(shm.base_ptr);
+    const image_size: usize = @intCast(header.image_size);
+    const descriptor_offset = @intFromPtr(descriptor) - @intFromPtr(shm.base_ptr);
+    hot_reload.prepareDescriptor(descriptor, generation, image_offset, image_size, image_offset, image_offset + image_size, 0, 0, true);
+    return .{ .descriptor_offset = descriptor_offset, .descriptor = descriptor };
+}
+
+/// Load the initial published image into a hot-reload `RuntimeState` without
+/// marking runtime state initialized, letting tests observe pre-publish polls.
+fn openTestHotReloadRuntimeState(shm: SharedMemoryAllocator) !RuntimeState {
+    var state_shm = shm;
+    const control = hot_reload.controlFromBase(state_shm.base_ptr);
+    const retained = hot_reload.acquirePublishedImage(control, state_shm.base_ptr, state_shm.total_size).?;
+    const view = try viewRuntimeImage(&state_shm, retained.image_offset, retained.image_size);
+    const program = try createDevProgram(allocator(), &view, retained.generation, retained.descriptor_offset, retained.descriptor);
+    acceptHotReloadProgram(program, retained.descriptor);
+    return .{ .shm = state_shm, .program = program, .retired_programs = .empty, .control = control };
+}
+
+fn closeTestHotReloadRuntimeState(state: *RuntimeState) void {
+    releaseDevProgramRefLocked(state, state.program);
+    destroyDevProgram(allocator(), state.program);
+    for (state.retired_programs.items) |program| destroyDevProgram(allocator(), program);
+    state.retired_programs.deinit(allocator());
+}
+
+/// Rewind `publish_sequence` to the odd in-progress value observed while the
+/// compiler parent is mid-publication, returning the completed even sequence.
+fn markTestPublicationInProgress(control: *hot_reload.Control) u64 {
+    const completed = @atomicLoad(u64, &control.publish_sequence, .acquire);
+    @atomicStore(u64, &control.publish_sequence, completed - 1, .release);
+    return completed;
+}
+
+test "hotReloadGeneration reports initial loaded generation while next publication is in progress" {
+    const page_size = try SharedMemoryAllocator.getSystemPageSize();
+    var shm = try SharedMemoryAllocator.createExecutable(std.testing.io, 256 * 1024, page_size);
+    defer shm.deinit(std.testing.allocator);
+    const control = hot_reload.controlFromBase(shm.base_ptr);
+    const descriptors = try allocTestHotReloadDescriptors(&shm);
+    const first = try writeTestHotReloadImage(&shm, page_size, &descriptors[0], 1);
+    hot_reload.init(control, first.descriptor_offset, first.descriptor);
+
+    var state = try openTestHotReloadRuntimeState(shm);
+    defer closeTestHotReloadRuntimeState(&state);
+    var initialized = std.atomic.Value(bool).init(false);
+    var generation_cache = ConcurrentU64.init(0);
+    try std.testing.expectEqual(@as(u64, 0), hotReloadGeneration(&state, &initialized, &generation_cache));
+
+    // Leave generation 2 mid-publication when initialization publishes generation 1.
+    const second = try writeTestHotReloadImage(&shm, page_size, &descriptors[1], 2);
+    hot_reload.publishDescriptor(control, 2, second.descriptor_offset, second.descriptor);
+    _ = markTestPublicationInProgress(control);
+
+    publishRuntimeState(&state, &initialized, &generation_cache);
+    try std.testing.expectEqual(@as(u64, 1), hotReloadGeneration(&state, &initialized, &generation_cache));
+}
+
+test "hotReloadGeneration reports adopted refresh generation while next publication is in progress" {
+    const page_size = try SharedMemoryAllocator.getSystemPageSize();
+    var shm = try SharedMemoryAllocator.createExecutable(std.testing.io, 256 * 1024, page_size);
+    defer shm.deinit(std.testing.allocator);
+    const control = hot_reload.controlFromBase(shm.base_ptr);
+    const descriptors = try allocTestHotReloadDescriptors(&shm);
+    const first = try writeTestHotReloadImage(&shm, page_size, &descriptors[0], 1);
+    hot_reload.init(control, first.descriptor_offset, first.descriptor);
+
+    var state = try openTestHotReloadRuntimeState(shm);
+    defer closeTestHotReloadRuntimeState(&state);
+    var initialized = std.atomic.Value(bool).init(false);
+    var generation_cache = ConcurrentU64.init(0);
+    publishRuntimeState(&state, &initialized, &generation_cache);
+
+    const second = try writeTestHotReloadImage(&shm, page_size, &descriptors[1], 2);
+    hot_reload.publishDescriptor(control, 2, second.descriptor_offset, second.descriptor);
+    refreshRuntimeProgramIfNeeded(&state, &generation_cache);
+    try std.testing.expectEqual(@as(u64, 2), state.program.generation);
+
+    // Leave generation 3 mid-publication before any poll has observed generation 2.
+    const third = try writeTestHotReloadImage(&shm, page_size, &descriptors[2], 3);
+    hot_reload.publishDescriptor(control, 3, third.descriptor_offset, third.descriptor);
+    _ = markTestPublicationInProgress(control);
+    try std.testing.expectEqual(@as(u64, 2), hotReloadGeneration(&state, &initialized, &generation_cache));
+}
+
+test "hotReloadGeneration pre-call baseline detects publications completed or in progress during closure construction" {
+    const page_size = try SharedMemoryAllocator.getSystemPageSize();
+    var shm = try SharedMemoryAllocator.createExecutable(std.testing.io, 256 * 1024, page_size);
+    defer shm.deinit(std.testing.allocator);
+    const control = hot_reload.controlFromBase(shm.base_ptr);
+    const descriptors = try allocTestHotReloadDescriptors(&shm);
+    const first = try writeTestHotReloadImage(&shm, page_size, &descriptors[0], 1);
+    hot_reload.init(control, first.descriptor_offset, first.descriptor);
+
+    var state = try openTestHotReloadRuntimeState(shm);
+    defer closeTestHotReloadRuntimeState(&state);
+    var initialized = std.atomic.Value(bool).init(false);
+    var generation_cache = ConcurrentU64.init(0);
+    publishRuntimeState(&state, &initialized, &generation_cache);
+
+    // Case 1: generation 2 finishes publishing after the pre-call baseline read
+    // and shim refresh check, while the call still builds closures from generation 1.
+    var baseline = hotReloadGeneration(&state, &initialized, &generation_cache);
+    refreshRuntimeProgramIfNeeded(&state, &generation_cache);
+    const closures_generation = state.program.generation;
+    const second = try writeTestHotReloadImage(&shm, page_size, &descriptors[1], 2);
+    hot_reload.publishDescriptor(control, 2, second.descriptor_offset, second.descriptor);
+    try std.testing.expectEqual(@as(u64, 1), closures_generation);
+    // Polling exceeds the pre-call baseline; sampling baseline after the call
+    // instead would record 2 and miss the rebuild.
+    try std.testing.expect(hotReloadGeneration(&state, &initialized, &generation_cache) > baseline);
+
+    // Case 2: repeating the pre-call baseline read and entrypoint call adopts generation 2.
+    baseline = hotReloadGeneration(&state, &initialized, &generation_cache);
+    refreshRuntimeProgramIfNeeded(&state, &generation_cache);
+    try std.testing.expectEqual(@as(u64, 2), state.program.generation);
+    try std.testing.expectEqual(@as(u64, 2), baseline);
+
+    // Case 3: generation 3 is mid-publication during both the pre-call read and
+    // refresh check; once publication finishes, polling exceeds the baseline.
+    const third = try writeTestHotReloadImage(&shm, page_size, &descriptors[2], 3);
+    hot_reload.publishDescriptor(control, 3, third.descriptor_offset, third.descriptor);
+    const completed_sequence = markTestPublicationInProgress(control);
+    baseline = hotReloadGeneration(&state, &initialized, &generation_cache);
+    refreshRuntimeProgramIfNeeded(&state, &generation_cache);
+    try std.testing.expectEqual(@as(u64, 2), baseline);
+    try std.testing.expectEqual(@as(u64, 2), state.program.generation);
+    @atomicStore(u64, &control.publish_sequence, completed_sequence, .release);
+    try std.testing.expect(hotReloadGeneration(&state, &initialized, &generation_cache) > baseline);
+    refreshRuntimeProgramIfNeeded(&state, &generation_cache);
+    try std.testing.expectEqual(@as(u64, 3), state.program.generation);
 }
 
 test "loaded dev program borrows direct shared image metadata" {

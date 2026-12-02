@@ -6,7 +6,8 @@
 //! only through `llvm.lifetime.start` / `llvm.lifetime.end`. SROA already
 //! removes slots whose address never escapes, and a marker on such a slot is
 //! pure optimizer work, so markers go only on the slots of locals whose
-//! addresses the backend passes to out-of-line Roc procedure or RC helper calls.
+//! addresses the backend passes to out-of-line Roc procedure or RC helper
+//! calls, or to low-level operations that take them by address.
 //!
 //! The markers are `lir.StackPlan`'s lifetime boundaries over the explicit LIR
 //! control-flow graph, each emitted at the entry of its statement. An end may
@@ -18,6 +19,7 @@
 //! prologue writes, and every local that takes part in a deferred string-match
 //! capture, which the backend materializes lazily.
 const std = @import("std");
+const collections = @import("collections");
 const lir = @import("lir");
 
 const Allocator = std.mem.Allocator;
@@ -26,7 +28,7 @@ const LocalId = lir.LocalId;
 const LirStore = lir.LirStore;
 const GuardedList = LirStore.GuardedList;
 const StackPlan = lir.StackPlan;
-const none = std.math.maxInt(u32);
+const OptionalU32 = collections.OptionalU32;
 const Self = @This();
 
 /// One lifetime intrinsic to emit on a local's slot.
@@ -52,17 +54,16 @@ allocator: Allocator,
 indexes: StackPlan.Indexes,
 /// Locals whose slot addresses reach an out-of-line call.
 candidates: std.AutoHashMapUnmanaged(u32, void) = .empty,
-/// Locals taking part in deferred string-match captures.
-deferred: std.AutoHashMapUnmanaged(u32, void) = .empty,
-/// Copies between locals, as (source, target).
-copies: std.ArrayList([2]u32) = .empty,
 visited: std.AutoHashMapUnmanaged(u32, void) = .empty,
 work: std.ArrayList(CFStmtId) = .empty,
 planned: std.ArrayList(CFStmtId) = .empty,
 entries: std.ArrayList(Entry) = .empty,
 markers: std.ArrayList(Marker) = .empty,
 by_stmt: std.AutoHashMapUnmanaged(u32, Span) = .empty,
-node_stmts: std.ArrayList(u32) = .empty,
+/// The planned statement of each stack-plan node of the current procedure,
+/// absent for a node with none. Read per boundary node, so it starts
+/// cleared to absent (zero) for each procedure.
+node_stmts: std.ArrayList(OptionalU32) = .empty,
 boundaries: std.ArrayList(StackPlan.Boundary) = .empty,
 
 pub fn init(allocator: Allocator) Self {
@@ -72,8 +73,6 @@ pub fn init(allocator: Allocator) Self {
 pub fn deinit(self: *Self) void {
     self.indexes.deinit();
     self.candidates.deinit(self.allocator);
-    self.deferred.deinit(self.allocator);
-    self.copies.deinit(self.allocator);
     self.visited.deinit(self.allocator);
     self.work.deinit(self.allocator);
     self.planned.deinit(self.allocator);
@@ -99,7 +98,10 @@ pub fn at(self: *const Self, stmt: CFStmtId) []const Marker {
 /// Plan the markers of the procedure body rooted at `root` whose parameter
 /// span is `params`. `calls.appendAddressed(stmt, list)` appends the locals
 /// whose slot addresses one statement passes to an out-of-line callee, and
-/// fails only with `calls.AppendError`.
+/// fails only with `calls.AppendError`. `calls.storageRoot(local)` is the
+/// local owning `local`'s bytes, `calls.ownerDefinition(local)` how defining
+/// `local` writes them, and `calls.isDeferredCapture(local)` whether the
+/// backend accesses `local` outside the statements LIR says access it.
 pub fn plan(self: *Self, store: *const LirStore, root: CFStmtId, params: anytype, calls: anytype) (Allocator.Error || @TypeOf(calls).AppendError)!void {
     self.clear();
     try self.collectCandidates(store, root, params, calls);
@@ -110,8 +112,9 @@ pub fn plan(self: *Self, store: *const LirStore, root: CFStmtId, params: anytype
     self.planned.clearRetainingCapacity();
     defer self.indexes.clear();
     try stack_plan.addProcGraph(store, &self.indexes, root, &self.planned, Tracked(@TypeOf(calls)){ .candidates = &self.candidates, .calls = calls });
-    // Views extend their owner's lifetime; their definitions do not write
-    // the owner's bytes. StackPlan merges those accesses before solving.
+    // Views and parts extend their owner's lifetime. A view's definition does
+    // not write the owner's bytes; a part's writes its own range of them.
+    // StackPlan merges those accesses before solving.
     var index: usize = 0;
     while (index < stack_plan.values.items.len) : (index += 1) {
         const local = stack_plan.values.items[index].local;
@@ -119,6 +122,7 @@ pub fn plan(self: *Self, store: *const LirStore, root: CFStmtId, params: anytype
         if (owner != local) {
             const owner_index = try stack_plan.local(owner);
             stack_plan.values.items[index].representative = owner_index;
+            stack_plan.values.items[index].alias_definition = calls.ownerDefinition(local);
         }
     }
     for (stack_plan.values.items) |*value| value.size = 1;
@@ -141,8 +145,6 @@ fn Tracked(comptime Calls: type) type {
 
 fn collectCandidates(self: *Self, store: *const LirStore, root: CFStmtId, params: anytype, calls: anytype) (Allocator.Error || @TypeOf(calls).AppendError)!void {
     self.candidates.clearRetainingCapacity();
-    self.deferred.clearRetainingCapacity();
-    self.copies.clearRetainingCapacity();
     self.visited.clearRetainingCapacity();
     self.work.clearRetainingCapacity();
     var addressed: std.ArrayList(LocalId) = .empty;
@@ -153,77 +155,21 @@ fn collectCandidates(self: *Self, store: *const LirStore, root: CFStmtId, params
         const stmt = store.getCFStmt(id);
         addressed.clearRetainingCapacity();
         try calls.appendAddressed(stmt, &addressed);
-        for (addressed.items) |local| try self.candidates.put(self.allocator, @backingInt(calls.storageRoot(local)), {});
-        switch (stmt) {
-            .assign_ref => |assign| switch (assign.op.kind) {
-                .local, .list_reinterpret, .nominal => try self.copies.append(self.allocator, .{ @backingInt(assign.op.source), @backingInt(assign.target) }),
-                .discriminant, .field, .tag_payload, .tag_payload_struct => {},
-            },
-            .set_local => |assign| try self.copies.append(self.allocator, .{ @backingInt(assign.value), @backingInt(assign.target) }),
-            .str_match => |s| try self.noteDeferredCaptures(store, s.source, store.stmtRow(s.data).steps),
-            .str_match_set => |s| {
-                const arms = store.getStrMatchArms(s.arms);
-                for (0..arms.len) |i| try self.noteDeferredCaptures(store, s.source, GuardedList.at(arms, i).steps);
-            },
-            .init_uninitialized,
-            .dyn,
-            .assign_literal,
-            .assign_call,
-            .assign_call_erased,
-            .assign_packed_erased_fn,
-            .assign_low_level,
-            .assign_list,
-            .assign_struct,
-            .assign_tag,
-            .store_struct,
-            .store_tag,
-            .debug,
-            .expect,
-            .expect_err,
-            .runtime_error,
-            .comptime_exhaustiveness_failed,
-            .incref,
-            .decref,
-            .decref_if_initialized,
-            .free,
-            .switch_stmt,
-            .switch_initialized_payload,
-            .join,
-            .jump,
-            .ret,
-            .crash,
-            => {},
+        for (addressed.items) |local| {
+            // A deferred capture never shares storage, so it is its own root.
+            if (calls.isDeferredCapture(local)) continue;
+            try self.candidates.put(self.allocator, @backingInt(calls.storageRoot(local)), {});
         }
         try lir.BodyClone.appendSuccessors(store, &self.work, id, self.allocator);
     }
     if (self.candidates.count() == 0) return;
-
-    // A copy of a deferred capture defers too (`copyLocal`).
-    var changed = self.deferred.count() != 0;
-    while (changed) {
-        changed = false;
-        for (self.copies.items) |copy| {
-            if (self.deferred.contains(copy[0]) and !(try self.deferred.getOrPut(self.allocator, copy[1])).found_existing) changed = true;
-        }
-    }
-    var it = self.deferred.keyIterator();
-    while (it.next()) |local| _ = self.candidates.remove(local.*);
     for (0..params.len) |i| _ = self.candidates.remove(@backingInt(GuardedList.at(params, i)));
-}
-
-fn noteDeferredCaptures(self: *Self, store: *const LirStore, source: LocalId, steps: lir.LIR.StrMatchStepSpan) Allocator.Error!void {
-    try self.deferred.put(self.allocator, @backingInt(source), {});
-    const captures = store.getStrMatchSteps(steps);
-    for (0..captures.len) |i| switch (GuardedList.at(captures, i).capture) {
-        .discard => {},
-        .view => |view| try self.deferred.put(self.allocator, @backingInt(view), {}),
-    };
 }
 
 fn placeMarkers(self: *Self, stack_plan: *const StackPlan, root: CFStmtId) Allocator.Error!void {
     try self.node_stmts.resize(self.allocator, stack_plan.nodes.items.len);
-    @memset(self.node_stmts.items, none);
-    for (self.planned.items) |stmt| self.node_stmts.items[self.indexes.nodeOf(stmt).?] = @backingInt(stmt);
+    @memset(self.node_stmts.items, .none);
+    for (self.planned.items) |stmt| self.node_stmts.items[self.indexes.nodeOf(stmt).?] = .some(@backingInt(stmt));
     self.boundaries.clearRetainingCapacity();
     try stack_plan.appendLifetimeBoundaries(self.indexes.nodeOf(root).?, &self.boundaries);
 
@@ -231,10 +177,9 @@ fn placeMarkers(self: *Self, stack_plan: *const StackPlan, root: CFStmtId) Alloc
     for (self.boundaries.items) |boundary| {
         const local = stack_plan.values.items[boundary.value].local;
         const stmt = switch (boundary.kind) {
-            .start => self.node_stmts.items[boundary.node],
+            .start => self.node_stmts.items[boundary.node].get().?,
             .end => self.statementEntry(stack_plan, boundary.node),
         };
-        std.debug.assert(stmt != none);
         try self.entries.append(self.allocator, .{ .stmt = stmt, .marker = .{ .kind = boundary.kind, .local = local } });
     }
 
@@ -256,12 +201,11 @@ fn placeMarkers(self: *Self, stack_plan: *const StackPlan, root: CFStmtId) Alloc
 /// node accesses no slot that has markers and has its arm's body as its only
 /// successor, so its entry is that body's.
 fn statementEntry(self: *const Self, stack_plan: *const StackPlan, node: u32) u32 {
-    const stmt = self.node_stmts.items[node];
-    if (stmt != none) return stmt;
+    if (self.node_stmts.items[node].get()) |stmt| return stmt;
     var successors = stack_plan.nodeSuccessors(node);
     const body = successors.next().?;
     std.debug.assert(successors.next() == null);
-    return self.node_stmts.items[body];
+    return self.node_stmts.items[body].get().?;
 }
 
 test "issue 12505 projected call arguments extend their storage owner's lifetime" {
@@ -288,6 +232,12 @@ test "issue 12505 projected call arguments extend their storage owner's lifetime
         pub const AppendError = Allocator.Error;
         pub fn storageRoot(self: @This(), local: LocalId) LocalId {
             return if (local == self.view) self.owner else local;
+        }
+        pub fn ownerDefinition(_: @This(), _: LocalId) StackPlan.AliasDefinition {
+            return .reads;
+        }
+        pub fn isDeferredCapture(_: @This(), _: LocalId) bool {
+            return false;
         }
         pub fn appendAddressed(self: @This(), stmt: lir.LIR.CFStmt, out: *std.ArrayList(LocalId)) AppendError!void {
             // Only the consumer passes an address; the producer does not

@@ -142,6 +142,7 @@ pub const LowerToLirHarnessError = std.mem.Allocator.Error ||
         TestUnexpectedResult,
         UnsupportedBuiltinAnnotationOnly,
         UnsupportedHeader,
+        UnsupportedTarget,
         WriteFailed,
         Issue806UnsafeLargeStackStructAssign,
         Issue806UnsafeLargeStackTagAssign,
@@ -192,15 +193,20 @@ pub const LirLoweringOptions = struct {
     /// the way a linked output does.
     include_internal_static_data: bool = false,
     list_in_place_map: bool = false,
-    proc_debug_names: bool = false,
     /// Include backend symbol identities, which the compact LIR printer omits.
     dump_proc_identities: bool = false,
     prove_ranges: bool = false,
+    /// Receives the pipeline's deterministic producer-side work counts, the
+    /// range prover's among them.
+    work_metrics_out: ?*lir.CheckedPipeline.WorkMetrics = null,
     allow_user_errors: bool = false,
     /// Require a report with this title once checking finishes. A rejected
     /// program uses this to pin that it reports its diagnostic and still
     /// lowers to a checked crash.
     expected_report_title: ?[]const u8 = null,
+    /// With `expected_report_title`, require exactly this many reports with
+    /// that title, rather than at least one.
+    expected_report_count: ?usize = null,
     /// Receives the expression count of the lifted program handed to lambda-set
     /// solving, for tests that assert on post-check program growth.
     lifted_expr_count_out: ?*usize = null,
@@ -351,19 +357,13 @@ pub fn expectDeterministicLir(app_body: []const u8) LowerToLirHarnessError!void 
 /// configuration twice so this checks both worker-count independence and
 /// repeated scheduling independence without relying on timing.
 pub fn expectSpecializationParallelismDeterministicLir(app_body: []const u8) LowerToLirHarnessError!void {
-    try expectPostCheckParallelismDeterministicLir(app_body, false, false);
-}
-
-/// Assert deterministic serial/parallel output for a fixture whose worker-local
-/// specialization must eagerly lower an iterator-producing callee.
-pub fn expectEagerIteratorSpecializationParallelismDeterministicLir(app_body: []const u8) LowerToLirHarnessError!void {
-    try expectPostCheckParallelismDeterministicLir(app_body, false, true);
+    try expectPostCheckParallelismDeterministicLir(app_body, false);
 }
 
 /// Lower an app with two independent platform-required procedure roots and
 /// compare complete LIR output across one, two, and four post-check workers.
 pub fn expectProcedureRootParallelismDeterministicLir(app_body: []const u8) LowerToLirHarnessError!void {
-    try expectPostCheckParallelismDeterministicLir(app_body, true, false);
+    try expectPostCheckParallelismDeterministicLir(app_body, true);
 }
 
 /// Forms whose admission must be demonstrated by worker commits, not serial fallback.
@@ -482,7 +482,9 @@ pub fn expectLirPassParallelismDeterministicLir(
                 committed += count;
                 try std.testing.expect(changed <= count);
             }
-            try std.testing.expectEqual(metrics.tasks_committed, committed);
+            // A task runs every phase of its segment, so each committed task
+            // counts under at least one phase.
+            try std.testing.expect(committed >= metrics.tasks_committed);
             inline for (phases) |phase| {
                 if (metrics.changed_by_phase[@backingInt(phase)] == 0) {
                     std.debug.print("No {s} LIR rewrites with {d} workers (reversed: {})\n", .{
@@ -530,7 +532,6 @@ pub fn expectSpecConstrParallelismDeterministicLir(
     opts.specialization_workers = 1;
     opts.post_check_executor_override = null;
     opts.reverse_post_check_completions = false;
-    opts.proc_debug_names = true;
     opts.dump_proc_identities = true;
     opts.spec_constr_parallel_metrics_out = &serial;
     opts.timing_out = &timing;
@@ -538,7 +539,7 @@ pub fn expectSpecConstrParallelismDeterministicLir(
     try std.testing.expectEqualDeep(serial, timing.spec_constr_parallel);
     try std.testing.expectEqual(@as(u64, 0), serial.tasks_submitted);
     try std.testing.expectEqual(@as(u64, 0), serial.tasks_committed);
-    try std.testing.expectEqual([3]u64{ 0, 0, 0 }, serial.committed_by_phase);
+    try std.testing.expectEqual([2]u64{ 0, 0 }, serial.committed_by_phase);
     try std.testing.expect(serial.peak_retained_shards > 0);
     try std.testing.expect(serial.peak_retained_shards <= 32);
     if (options.inline_mode == .none) {
@@ -585,9 +586,6 @@ pub fn expectSpecConstrParallelismDeterministicLir(
             var committed: u64 = 0;
             for (metrics.committed_by_phase) |count| committed += count;
             try std.testing.expectEqual(metrics.tasks_committed, committed);
-            if (options.inline_mode == .none) {
-                try std.testing.expectEqual(metrics.tasks_committed, metrics.committed_by_phase[@backingInt(lir.CheckedPipeline.SpecConstrPhase.iterator_fusion)]);
-            }
             inline for (phases) |phase| {
                 try std.testing.expect(metrics.committed_by_phase[@backingInt(phase)] > 0);
                 try std.testing.expect(metrics.changed_by_phase[@backingInt(phase)] > 0);
@@ -622,7 +620,6 @@ pub fn expectArcParallelismDeterministicLir(
     var opts = options;
     opts.specialization_workers = 1;
     opts.reverse_post_check_completions = false;
-    opts.proc_debug_names = true;
     opts.dump_proc_identities = true;
     opts.arc_parallel_metrics_out = &serial_metrics;
     switch (fixture) {
@@ -848,7 +845,6 @@ pub fn expectSolvedLirWorkerMetadataParallelismDeterministicLir() LowerToLirHarn
         .specialization_workers = 1,
         .prepared_direct_call_root_fixture = true,
         .inline_mode = .wrappers,
-        .proc_debug_names = true,
     }, null);
 
     for ([_]usize{ 2, 4 }) |specialization_workers| {
@@ -861,7 +857,6 @@ pub fn expectSolvedLirWorkerMetadataParallelismDeterministicLir() LowerToLirHarn
                 .specialization_workers = specialization_workers,
                 .prepared_direct_call_root_fixture = true,
                 .inline_mode = .wrappers,
-                .proc_debug_names = true,
                 .reverse_post_check_completions = reverse_post_check_completions,
                 .solved_lir_parallel_metrics_out = &metrics,
             }, null);
@@ -921,6 +916,38 @@ pub fn expectSolvedLirCapturingBodyParallelismDeterministicLir() LowerToLirHarne
     }
 }
 
+/// Lower `app_body`, whose generalized functions have further lambda-set
+/// instances, serially and with two and four workers in both completion
+/// orders, and compare the complete LIR. Every parallel run must commit a
+/// further instance's body on a worker, so the worker preparation of syntax
+/// read under an instance is exercised.
+pub fn expectSolvedLirInstanceParallelismDeterministicLir(app_body: []const u8) LowerToLirHarnessError!void {
+    const gpa = std.testing.allocator;
+    const cap = 1 << 22;
+    const reference = try gpa.alloc(u8, cap);
+    defer gpa.free(reference);
+    var reference_writer = std.Io.Writer.fixed(reference);
+    try runToLir(app_body, &reference_writer, .{ .specialization_workers = 1 }, null);
+
+    for ([_]usize{ 2, 4 }) |specialization_workers| {
+        for ([_]bool{ false, true }) |reverse_post_check_completions| {
+            const candidate = try gpa.alloc(u8, cap);
+            defer gpa.free(candidate);
+            var candidate_writer = std.Io.Writer.fixed(candidate);
+            var metrics: lir.CheckedPipeline.SolvedLirParallelMetrics = .{};
+            try runToLir(app_body, &candidate_writer, .{
+                .specialization_workers = specialization_workers,
+                .reverse_post_check_completions = reverse_post_check_completions,
+                .solved_lir_parallel_metrics_out = &metrics,
+            }, null);
+
+            try std.testing.expectEqualStrings(reference_writer.buffered(), candidate_writer.buffered());
+            try std.testing.expectEqual(metrics.tasks_submitted, metrics.tasks_committed);
+            try std.testing.expect(metrics.worker_instance_tasks_committed > 0);
+        }
+    }
+}
+
 fn expectNamedWorkerLocalCommitted(
     store: *const lir.LirStore,
     _: *const layout.Store,
@@ -936,7 +963,6 @@ fn expectNamedWorkerLocalCommitted(
 fn expectPostCheckParallelismDeterministicLir(
     app_body: []const u8,
     parallel_procedure_root_fixture: bool,
-    require_eager_iterator_specialization: bool,
 ) LowerToLirHarnessError!void {
     const gpa = std.testing.allocator;
     const cap = 1 << 22;
@@ -959,20 +985,10 @@ fn expectPostCheckParallelismDeterministicLir(
                 .specialization_workers = specialization_workers,
                 .parallel_procedure_root_fixture = parallel_procedure_root_fixture,
                 .timing_out = &timing,
-                .detailed_monotype_diagnostics = require_eager_iterator_specialization,
                 .solved_lir_parallel_metrics_out = &solved_lir_parallel,
                 .reverse_post_check_completions = attempt == 1,
             }, if (parallel_procedure_root_fixture) expectNamedWorkerLocalCommitted else null);
             try std.testing.expectEqualStrings(reference_writer.buffered(), candidate_writer.buffered());
-            if (require_eager_iterator_specialization) {
-                try std.testing.expect(timing.monotype_parallel.specialization_tasks_submitted > 0);
-                try std.testing.expect(
-                    timing.monotype_diagnostics.body.eager_iterator_template_bodies_lowered > 0,
-                );
-                try std.testing.expect(
-                    timing.monotype_diagnostics.body.lowered_template_bodies_discarded > 0,
-                );
-            }
             if (parallel_procedure_root_fixture) {
                 const parallel = timing.monotype_parallel;
                 try std.testing.expectEqual(@as(u64, 2), parallel.root_tasks_submitted);
@@ -1026,13 +1042,54 @@ pub fn expectTargetIndependentLir(app_body: []const u8) LowerToLirHarnessError!v
 /// other must expand every request.
 pub fn expectInterfaceSummaryReplayFaithfulLir(app_body: []const u8) LowerToLirHarnessError!void {
     var replayed: postcheck.Monotype.Lower.Diagnostics = .{};
+    try expectInterfaceSummaryReplayFaithful(AppBodyLowering{ .app_body = app_body }, &replayed);
+}
+
+/// `expectInterfaceSummaryReplayFaithfulLir`, also reporting the replaying
+/// run's Monotype work counters in `replayed`.
+pub fn expectInterfaceSummaryReplayFaithfulLirWithDiagnostics(
+    app_body: []const u8,
+    replayed: *postcheck.Monotype.Lower.Diagnostics,
+) LowerToLirHarnessError!void {
+    try expectInterfaceSummaryReplayFaithful(AppBodyLowering{ .app_body = app_body }, replayed);
+}
+
+/// `expectInterfaceSummaryReplayFaithfulLirWithDiagnostics` for the app at
+/// `app_path`.
+pub fn expectAppPathInterfaceSummaryReplayFaithfulLirWithDiagnostics(
+    app_path: []const u8,
+    replayed: *postcheck.Monotype.Lower.Diagnostics,
+) LowerToLirHarnessError!void {
+    try expectInterfaceSummaryReplayFaithful(AppPathLowering{ .app_path = app_path }, replayed);
+}
+
+const AppBodyLowering = struct {
+    app_body: []const u8,
+
+    fn run(self: AppBodyLowering, dump: ?*std.Io.Writer, opts: LirLoweringOptions) LowerToLirHarnessError!void {
+        try runToLir(self.app_body, dump, opts, null);
+    }
+};
+
+const AppPathLowering = struct {
+    app_path: []const u8,
+
+    fn run(self: AppPathLowering, dump: ?*std.Io.Writer, opts: LirLoweringOptions) LowerToLirHarnessError!void {
+        try lowerAppPathToLir(std.testing.allocator, self.app_path, dump, opts, null, null);
+    }
+};
+
+fn expectInterfaceSummaryReplayFaithful(
+    lowering: anytype,
+    replayed: *postcheck.Monotype.Lower.Diagnostics,
+) LowerToLirHarnessError!void {
     var expanded: postcheck.Monotype.Lower.Diagnostics = .{};
-    try runToLir(app_body, null, .{ .monotype_only = true, .monotype_diagnostics_out = &replayed }, null);
-    try runToLir(app_body, null, .{
+    try lowering.run(null, .{ .monotype_only = true, .monotype_diagnostics_out = replayed });
+    try lowering.run(null, .{
         .monotype_only = true,
         .monotype_diagnostics_out = &expanded,
         .replay_interface_summaries = false,
-    }, null);
+    });
     try std.testing.expect(replayed.specialization.interface_summary_hits > 0);
     try std.testing.expectEqual(@as(u64, 0), expanded.specialization.interface_summary_hits);
 
@@ -1044,12 +1101,11 @@ pub fn expectInterfaceSummaryReplayFaithfulLir(app_body: []const u8) LowerToLirH
     defer gpa.free(buf_b);
     var writer_a = std.Io.Writer.fixed(buf_a);
     var writer_b = std.Io.Writer.fixed(buf_b);
-    try runToLir(app_body, &writer_a, .{ .proc_debug_names = true, .dump_proc_identities = true }, null);
-    try runToLir(app_body, &writer_b, .{
-        .proc_debug_names = true,
+    try lowering.run(&writer_a, .{ .dump_proc_identities = true });
+    try lowering.run(&writer_b, .{
         .dump_proc_identities = true,
         .replay_interface_summaries = false,
-    }, null);
+    });
     try std.testing.expectEqualStrings(writer_a.buffered(), writer_b.buffered());
 }
 
@@ -1193,6 +1249,28 @@ fn runToLirInspected(
     try lowerAppPathToLir(gpa, app_path, dump, opts, inspect, inspect_lowered);
 }
 
+/// Keep structural and executable inspections on the same lowering policy.
+fn loweringTarget(opts: LirLoweringOptions) lir.CheckedPipeline.TargetConfig {
+    return .{
+        .comptime_value_reads = opts.shared_comptime_reads,
+        .specialization_strategy = opts.specialization_strategy,
+        .target_usize = opts.target_usize,
+        .inline_mode = opts.inline_mode,
+        .spec_constr_clone_inlining = opts.spec_constr_clone_inlining,
+        .prove_uniqueness = true,
+        .consume_dead_boxes = opts.consume_dead_boxes,
+        .list_in_place_map = opts.list_in_place_map,
+        .prove_ranges = opts.prove_ranges,
+        .work_metrics = opts.work_metrics_out,
+        .replay_interface_summaries = .{ .value = opts.replay_interface_summaries },
+        .lifted_expr_count_out = opts.lifted_expr_count_out,
+        .solved_lir_parallel_metrics_out = opts.solved_lir_parallel_metrics_out,
+        .lir_pass_parallel_metrics_out = opts.lir_pass_parallel_metrics_out,
+        .arc_parallel_metrics_out = opts.arc_parallel_metrics_out,
+        .spec_constr_parallel_metrics_out = opts.spec_constr_parallel_metrics_out,
+    };
+}
+
 fn lowerAppPathToLir(
     gpa: std.mem.Allocator,
     app_path: []const u8,
@@ -1216,10 +1294,10 @@ fn lowerAppPathToLir(
         build_options.compiler_compatibility_id,
         null,
         CoreCtx.default(gpa, arena, std.testing.io),
+        opts.specialization_strategy,
     );
     defer coord.deinit();
     coord.enable_hosted_transform = true;
-    coord.specialization_strategy = opts.specialization_strategy;
 
     try coord.start();
     try coord.discoverAppFromPath(arena, .{ .entry_path = app_path });
@@ -1242,13 +1320,17 @@ fn lowerAppPathToLir(
         try std.testing.expect(!coord.hasUserErrors());
     }
     if (opts.expected_report_title) |title| {
-        var found = false;
+        var found: usize = 0;
         var reports = coord.iterReports();
         while (reports.next()) |entry| {
-            if (std.mem.eql(u8, entry.report.title, title)) found = true;
+            if (std.mem.eql(u8, entry.report.title, title)) found += 1;
         }
-        try std.testing.expect(found);
-    }
+        if (opts.expected_report_count) |count| {
+            try std.testing.expectEqual(count, found);
+        } else {
+            try std.testing.expect(found != 0);
+        }
+    } else std.debug.assert(opts.expected_report_count == null);
 
     const root = coord.executableRootCheckedArtifact();
     const imports = try coord.collectImportedArtifactViews(arena, root);
@@ -1257,9 +1339,9 @@ fn lowerAppPathToLir(
     // These scheduler fixtures explicitly exercise checked procedure-use roots;
     // ordinary host compilation selects only provided exports.
     const lir_roots = if (opts.parallel_procedure_root_fixture or opts.prepared_direct_call_root_fixture)
-        try gpa.dupe(check.CheckedArtifact.RootRequest, root.root_requests.runtime_requests)
+        try gpa.dupe(check.CheckedArtifact.RootRequest, root.root_requests.runtime_requests.items())
     else
-        try lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root.root_requests.runtime_requests);
+        try lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root.root_requests.runtime_requests.items());
     defer gpa.free(lir_roots);
     if (opts.parallel_procedure_root_fixture) {
         var procedure_use_roots: usize = 0;
@@ -1271,12 +1353,14 @@ fn lowerAppPathToLir(
 
     if (opts.monotype_only) {
         var diagnostics: postcheck.Monotype.Lower.Diagnostics = .{};
+        const modules: postcheck.Common.CheckedModules = .{
+            .root = check.CheckedArtifact.loweringViewWithRelations(root, relations),
+            .imports = imports,
+        };
+        try modules.demandBodyIndexes();
         var mono = try postcheck.Monotype.Lower.run(
             gpa,
-            .{
-                .root = check.CheckedArtifact.loweringViewWithRelations(root, relations),
-                .imports = imports,
-            },
+            modules,
             .{ .requests = lir_roots },
             .{
                 .diagnostics = if (opts.monotype_diagnostics_out != null) &diagnostics else null,
@@ -1289,7 +1373,7 @@ fn lowerAppPathToLir(
     }
 
     var timing = lir.CheckedPipeline.Timing.init(std.testing.io);
-    if (opts.detailed_monotype_diagnostics) timing.enableDetailedMonotypeBody();
+    if (opts.detailed_monotype_diagnostics) timing.enableDetail();
     const coordinator_executor = if (opts.specialization_workers > 1)
         coord.postCheckExecutor()
     else
@@ -1318,26 +1402,13 @@ fn lowerAppPathToLir(
         .requests = lir_roots,
         .include_internal_static_data = opts.include_internal_static_data,
     };
-    const lower_target: lir.CheckedPipeline.TargetConfig = .{
-        .comptime_value_reads = opts.shared_comptime_reads,
-        .specialization_strategy = opts.specialization_strategy,
-        .target_usize = opts.target_usize,
-        .inline_mode = opts.inline_mode,
-        .spec_constr_clone_inlining = opts.spec_constr_clone_inlining,
-        .prove_uniqueness = true,
-        .consume_dead_boxes = opts.consume_dead_boxes,
-        .list_in_place_map = opts.list_in_place_map,
-        .proc_debug_names = opts.proc_debug_names,
-        .prove_ranges = opts.prove_ranges,
-        .replay_interface_summaries = .{ .value = opts.replay_interface_summaries },
-        .lifted_expr_count_out = opts.lifted_expr_count_out,
-        .post_check_executor = post_check_executor,
-        .solved_lir_parallel_metrics_out = opts.solved_lir_parallel_metrics_out,
-        .lir_pass_parallel_metrics_out = opts.lir_pass_parallel_metrics_out,
-        .arc_parallel_metrics_out = opts.arc_parallel_metrics_out,
-        .spec_constr_parallel_metrics_out = opts.spec_constr_parallel_metrics_out,
-        .timing = if (opts.timing_out != null) &timing else null,
-    };
+    var lower_target = loweringTarget(opts);
+    lower_target.completed_scalar_values = if (coord.program_session) |*session|
+        if (session.completed) |*completed| &completed.scalar_values else null
+    else
+        null;
+    lower_target.post_check_executor = post_check_executor;
+    lower_target.timing = if (opts.timing_out != null) &timing else null;
     if (opts.prepared_inspect) |prepared_inspect| {
         var prepared = try lir.CheckedPipeline.prepareCheckedModulesMonotype(gpa, lower_modules, lower_roots, lower_target);
         defer prepared.deinit();
@@ -1348,25 +1419,17 @@ fn lowerAppPathToLir(
     }
     var lowered = try lir.CheckedPipeline.lowerCheckedModulesToLir(gpa, lower_modules, lower_roots, lower_target);
     defer lowered.deinit();
-    if (lowered.lir_result.static_data_values.items.len != 0) {
+    if (inspect_lowered != null or lowered.lir_result.static_data_values.items.len != 0) {
+        // Executing a lowered program, or reading its static values, requires
+        // the same complete readonly image that a linked program receives.
         const exports = try static_materialization.buildStaticDataForWidth(gpa, .{
             .root = lower_modules.root,
-            .imports = imports,
+            .imports = lower_modules.imports,
         }, &lowered, opts.target_usize, .{});
         if (lowered.frozen_static_data) |*frozen| frozen.deinit();
         lowered.frozen_static_data = .{ .allocator = gpa, .exports = exports };
     }
     if (opts.timing_out) |timing_out| timing_out.* = timing.snapshot();
-    if (inspect_lowered != null) {
-        // Executing a lowered program requires the same static-data
-        // materialization that a linked program receives.
-        const exports = try @import("static_data").buildStaticDataForWidth(gpa, .{
-            .root = lower_modules.root,
-            .imports = lower_modules.imports,
-        }, &lowered, opts.target_usize, .{});
-        if (lowered.frozen_static_data) |*previous| previous.deinit();
-        lowered.frozen_static_data = .{ .allocator = gpa, .exports = exports };
-    }
 
     if (dump) |writer| {
         const store = &lowered.lir_result.store;

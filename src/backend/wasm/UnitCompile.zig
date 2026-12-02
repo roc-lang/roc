@@ -109,7 +109,7 @@ pub fn compileUnitImage(
     if (static_data.len != 0) {
         // A function pointer in static data names a function of this unit
         // or one another unit exports, which the unit imports.
-        for (static_data) |data_export| for (data_export.relocations) |relocation| {
+        if (std.debug.runtime_safety) for (static_data) |data_export| for (data_export.relocations) |relocation| {
             if (relocation.kind != .function_pointer) continue;
             const symbol = codegen.module.linking.findSymbolByName(relocation.target_symbol_name, codegen.module.imports.items, codegen.module.global_imports.items, codegen.module.table_imports.items) orelse
                 base.invariant("wasm unit invariant violated: static data names function {s}, which the unit neither defines nor imports", .{relocation.target_symbol_name});
@@ -142,7 +142,8 @@ fn contentNamedStaticData(gpa: Allocator, arena: Allocator, static_data: []const
     var defined: std.StringHashMapUnmanaged(void) = .empty;
     for (static_data) |data_export| {
         const content_name = names.of(data_export.symbol_name);
-        const shared = data_export.value_id == null and !data_export.is_exported and content_name.ptr != data_export.symbol_name.ptr;
+        // A stored image is already named by its digest.
+        const shared = data_export.pool_image or (data_export.value_id == null and !data_export.is_exported and content_name.ptr != data_export.symbol_name.ptr);
         if (shared and (try defined.getOrPut(arena, content_name)).found_existing) continue;
         const relocations = try arena.alloc(@import("../dev/StaticDataExport.zig").StaticDataRelocation, data_export.relocations.len);
         for (data_export.relocations, relocations) |relocation, *out| {
@@ -215,18 +216,7 @@ pub fn imageOfModule(gpa: Allocator, module: *const WasmModule, stack_checks: bo
 
     // Segments and their sites.
     const data_relocs = try arena.dupe(WasmLinking.RelocationEntry, module.reloc_data.entries.items);
-    std.mem.sort(WasmLinking.RelocationEntry, data_relocs, {}, struct {
-        fn segmentOf(entry: WasmLinking.RelocationEntry) u32 {
-            return switch (entry) {
-                .index => |index| index.data_segment_index,
-                .offset => |offset| offset.data_segment_index,
-            };
-        }
-        fn lessThan(_: void, a: WasmLinking.RelocationEntry, b: WasmLinking.RelocationEntry) bool {
-            if (segmentOf(a) != segmentOf(b)) return segmentOf(a) < segmentOf(b);
-            return a.getOffset() < b.getOffset();
-        }
-    }.lessThan);
+    std.mem.sort(WasmLinking.RelocationEntry, data_relocs, {}, WasmLinking.RelocationEntry.dataSegmentLessThan);
     const segments = try arena.alloc(WasmUnitImage.InputSegment, module.data_segments.items.len);
     next_reloc = 0;
     for (segments, module.data_segments.items, 0..) |*segment, source, index| {
@@ -234,11 +224,7 @@ pub fn imageOfModule(gpa: Allocator, module: *const WasmModule, stack_checks: bo
         var sites: std.ArrayList(WasmUnitImage.InputSite) = .empty;
         while (next_reloc < data_relocs.len) : (next_reloc += 1) {
             const entry = data_relocs[next_reloc];
-            const segment_index = switch (entry) {
-                .index => |reloc| reloc.data_segment_index,
-                .offset => |reloc| reloc.data_segment_index,
-            };
-            if (segment_index != index) break;
+            if (!entry.belongsToDataSegment(index)) break;
             const site = try siteOf(entry, entry.getOffset(), true, symbols, import_count, &types, &imports, stack_low);
             zeroField(bytes, site);
             markTableSite(site, requested, imports.list.items);
@@ -306,7 +292,7 @@ pub fn imageOfModule(gpa: Allocator, module: *const WasmModule, stack_checks: bo
     const image_imports = try arena.alloc(WasmUnitImage.InputImport, imports.list.items.len);
     for (image_imports, imports.list.items) |*out, import| {
         out.* = import.input;
-        if (import.module_type) |module_type| out.type = try types.of(module_type);
+        if (import.module_type) |module_type| out.type = .some(try types.of(module_type));
     }
 
     return WasmUnitImage.encode(gpa, .{
@@ -548,7 +534,7 @@ test "a switch on a 32-bit value compares against the branch value's bits" {
         .branches = try store.addCFSwitchBranches(&.{.{ .value = 0x8000_0000, .body = hit }}),
         .default_branch = miss,
     } }, .test_fixture);
-    const exported = try store.addProcSpec(.{ .name = store.freshSyntheticSymbol(), .identity = LIR.ProcIdentity.forTest(44), .args = try store.addLocalSpan(&.{cond}), .body = body, .ret_layout = .u64, .exported = true }, .none);
+    const exported = try store.addProcSpec(.{ .name = store.freshSyntheticSymbol(), .identity = LIR.ProcIdentity.forTest(44), .args = try store.addLocalSpan(&.{cond}), .body = .some(body), .ret_layout = .u64, .exported = true }, .none);
     const entries = [_]Entry{.{ .symbol_name = "roc__main_for_host", .proc = exported, .arg_layouts = &.{.u32}, .ret_layout = .u64 }};
 
     const image = try compileUnitImage(allocator, &store, &layouts, &entries, &.{}, .{ .cpu_level = .default, .stack_checks = false });
@@ -583,7 +569,7 @@ test "constants with one content name are one weak definition the unit names as 
     const ret = try store.addCFStmt(.{ .ret = .{ .value = second } }, .test_fixture);
     const read_second = try store.addCFStmt(.{ .assign_literal = .{ .target = second, .value = .{ .static_data = .{ .id = @fromBackingInt(@intCast(8)) } }, .next = ret } }, .test_fixture);
     const read_first = try store.addCFStmt(.{ .assign_literal = .{ .target = first, .value = .{ .static_data = .{ .id = @fromBackingInt(@intCast(7)) } }, .next = read_second } }, .test_fixture);
-    const exported = try store.addProcSpec(.{ .name = store.freshSyntheticSymbol(), .identity = LIR.ProcIdentity.forTest(43), .args = .empty(), .body = read_first, .ret_layout = .str, .exported = true }, .none);
+    const exported = try store.addProcSpec(.{ .name = store.freshSyntheticSymbol(), .identity = LIR.ProcIdentity.forTest(43), .args = .empty(), .body = .some(read_first), .ret_layout = .str, .exported = true }, .none);
 
     const contents = "one string two values share";
     const descriptor = try arena.alloc(u8, 12);
@@ -665,7 +651,7 @@ test "a unit compiled alone imports what it calls and names its data through sit
     const ret = try store.addCFStmt(.{ .ret = .{ .value = text } }, .test_fixture);
     const read = try store.addCFStmt(.{ .assign_literal = .{ .target = text, .value = .{ .static_data = .{ .id = @fromBackingInt(@intCast(7)) } }, .next = ret } }, .test_fixture);
     const call = try store.addCFStmt(.{ .assign_call = .{ .target = called, .proc = linked, .args = .empty(), .next = read } }, .test_fixture);
-    const exported = try store.addProcSpec(.{ .name = store.freshSyntheticSymbol(), .identity = exported_identity, .args = .empty(), .body = call, .ret_layout = .str, .exported = true }, .none);
+    const exported = try store.addProcSpec(.{ .name = store.freshSyntheticSymbol(), .identity = exported_identity, .args = .empty(), .body = .some(call), .ret_layout = .str, .exported = true }, .none);
 
     const contents = "a string that lives in static data";
     const descriptor = try arena.alloc(u8, 12);
@@ -697,7 +683,7 @@ test "a unit compiled alone imports what it calls and names its data through sit
     var linked_import: ?u32 = null;
     for (view.imports(), 0..) |import, index| {
         if (std.mem.eql(u8, view.name(import.name), linked_name)) linked_import = @intCast(index);
-        try std.testing.expect(import.kind != @backingInt(WasmUnitImage.ImportKind.function) or import.type != WasmUnitImage.no_type);
+        try std.testing.expect(import.kind != @backingInt(WasmUnitImage.ImportKind.function) or import.type != .none);
     }
     try std.testing.expect(linked_import != null);
     try std.testing.expect(view.imports().len < 32);

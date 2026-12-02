@@ -10,6 +10,7 @@ const invariant = @import("base").invariant;
 const roc_target = @import("roc_target");
 
 pub const dev = @import("dev/mod.zig");
+const abiOf = dev.isa.abiOf;
 pub const wasm = @import("wasm/mod.zig");
 
 comptime {
@@ -106,12 +107,12 @@ test "issue 10993: erased callable ABI writes exactly ret_size bytes through the
                 .name = s.freshSyntheticSymbol(),
                 .identity = lir.LIR.ProcIdentity.forTest(3),
                 .args = args,
-                .body = body,
+                .body = .some(body),
                 .ret_layout = ret_layout,
                 .abi = .erased_callable,
-                .erased_capture_arg = capture_arg,
-                .erased_reuse_arg = reuse_arg,
-                .erased_call_args = arg_plan,
+                .erased_capture_arg = .of(capture_arg),
+                .erased_reuse_arg = .of(reuse_arg),
+                .erased_call_args = .of(arg_plan),
             }, .none);
         }
 
@@ -235,7 +236,7 @@ test "issue 10993: erased callable ABI writes exactly ret_size bytes through the
 
     for (cases) |case| {
         const compiled = codegen.proc_registry.get(@backingInt(case.proc_id)) orelse return error.TestUnexpectedResult;
-        const callable: builtins.erased_callable.ErasedCallableFn = @ptrCast(@alignCast(executable.codePtr() + compiled.code_start));
+        const callable: builtins.erased_callable.ErasedCallableFn = @ptrCast(@alignCast(executable.codePtr() + (compiled.code_start.get() orelse return error.TestUnexpectedResult)));
 
         // Sentinel bytes on both sides of the result slot; the callee owns
         // only ret_buf[8 .. 8 + expected.len].
@@ -273,10 +274,10 @@ test "x86_64 Windows hosted U128 return stores all 16 bytes from XMM0" {
         .identity = lir.LIR.ProcIdentity.forTest(2),
         .args = lir.LIR.LocalSpan.empty(),
         .ret_layout = .u128,
-        .hosted = .{ .symbol = symbol, .dispatch_index = 0 },
+        .hosted = .some(.{ .symbol = symbol, .dispatch_index = 0 }),
     }, .none);
 
-    const WinCodeGen = dev.LirCodeGenMod.LirCodeGen(.x64win);
+    const WinCodeGen = dev.LirCodeGenMod.LirCodeGen(abiOf(.x64win));
     var codegen = try WinCodeGen.init(allocator, &store, &layout_store, .{}, .default);
     defer codegen.deinit();
     codegen.generation_mode = .object_file;
@@ -296,7 +297,14 @@ test "x86_64 Windows hosted U128 return stores all 16 bytes from XMM0" {
     }
     const after_hosted_call = return_code orelse return error.TestUnexpectedResult;
     const store_start = std.mem.find(u8, after_hosted_call, &.{ 0xF3, 0x0F }) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqualSlices(u8, &.{ 0xF3, 0x0F, 0x7F, 0x85 }, after_hosted_call[store_start..][0..4]);
+    try std.testing.expectEqualSlices(u8, &.{ 0xF3, 0x0F, 0x7F }, after_hosted_call[store_start..][0..3]);
+    // ModRM: XMM0 into [rbp + disp8] or [rbp + disp32].
+    try std.testing.expect(isXmm0RbpModRm(after_hosted_call[store_start + 3]));
+}
+
+/// Whether `modrm` names XMM0 and `[rbp + disp8]` or `[rbp + disp32]`.
+fn isXmm0RbpModRm(modrm: u8) bool {
+    return modrm == 0x45 or modrm == 0x85;
 }
 
 test "x86_64 Windows U128 entrypoint return loads all 16 bytes into XMM0" {
@@ -321,11 +329,11 @@ test "x86_64 Windows U128 entrypoint return loads all 16 bytes into XMM0" {
         .name = store.freshSyntheticSymbol(),
         .identity = lir.LIR.ProcIdentity.forTest(1),
         .args = lir.LIR.LocalSpan.empty(),
-        .body = body,
+        .body = .some(body),
         .ret_layout = .u128,
     }, .none);
 
-    const WinCodeGen = dev.LirCodeGenMod.LirCodeGen(.x64win);
+    const WinCodeGen = dev.LirCodeGenMod.LirCodeGen(abiOf(.x64win));
     var codegen = try WinCodeGen.init(allocator, &store, &layout_store, .{}, .default);
     defer codegen.deinit();
     codegen.generation_mode = .object_file;
@@ -337,5 +345,6 @@ test "x86_64 Windows U128 entrypoint return loads all 16 bytes into XMM0" {
     const entrypoint_code = code[entrypoint.offset..][0..entrypoint.size];
 
     // MOVDQU XMM0, m128 returns the complete value using clang/Rust's convention.
-    try std.testing.expect(std.mem.find(u8, entrypoint_code, &.{ 0xF3, 0x0F, 0x6F, 0x85 }) != null);
+    const load_start = std.mem.find(u8, entrypoint_code, &.{ 0xF3, 0x0F, 0x6F }) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(isXmm0RbpModRm(entrypoint_code[load_start + 3]));
 }

@@ -57,10 +57,10 @@ pub const StringLiteralId = enum(u32) { _ };
 /// Identifier for a compile-time-observed control-flow site.
 pub const ComptimeSiteId = enum(u32) { _ };
 
-/// Checked-blob identity borrowed only while a body draft is being built.
-pub const ConstBlobView = struct {
+/// An image-root string borrowed only while a body draft is being built.
+pub const ImageStringView = struct {
     module_bytes: [32]u8,
-    data: check.ConstStore.ConstBlobDataId,
+    image: check.ConstStore.ConstImageId,
     bytes: []const u8,
 };
 
@@ -101,7 +101,7 @@ pub const SharedLiteralBacking = struct {
     }
 };
 
-const ConstBlobKey = struct { module_bytes: [32]u8, data: check.ConstStore.ConstBlobDataId };
+const ImageStringKey = struct { module_bytes: [32]u8, image: check.ConstStore.ConstImageId };
 
 /// Owned string bytes plus the exact slice used by this literal.
 pub const StringLiteral = struct {
@@ -148,10 +148,11 @@ pub const PackedListLiteral = struct {
 /// Span into one of this IR's flat side tables.
 pub const Span = Common.Span;
 
-/// Source-level name of a local, interned in a `LocalNameTable`.
+/// Source-level name of a local, interned in a `LocalNameTable`. The table
+/// issues ids from one: a name's id is its `spans` row plus one.
 pub const LocalNameId = enum(u32) {
     /// A compiler-generated temporary with no source-level name.
-    none = std.math.maxInt(u32),
+    none = 0,
     _,
 };
 
@@ -201,12 +202,12 @@ pub const LocalNameTable = struct {
         );
         if (entry.found_existing) return @fromBackingInt(entry.key_ptr.*);
         errdefer self.index.removeByPtr(entry.key_ptr);
-        if (self.spans.items.len >= @backingInt(LocalNameId.none)) return error.OutOfMemory;
+        const id_raw = std.math.cast(u32, self.spans.items.len + 1) orelse return error.OutOfMemory;
         const start = std.math.cast(u32, self.bytes.items.len) orelse return error.OutOfMemory;
         const len = std.math.cast(u32, name.len) orelse return error.OutOfMemory;
         try self.spans.ensureUnusedCapacity(allocator, 1);
         try self.bytes.appendSlice(allocator, name);
-        const id: LocalNameId = @fromBackingInt(@intCast(self.spans.items.len));
+        const id: LocalNameId = @fromBackingInt(id_raw);
         self.spans.appendAssumeCapacity(.{ .start = start, .len = len });
         entry.key_ptr.* = @backingInt(id);
         return id;
@@ -215,7 +216,7 @@ pub const LocalNameTable = struct {
     /// The text of `id`; empty for `none`.
     pub fn text(self: *const LocalNameTable, id: LocalNameId) []const u8 {
         if (id == .none) return "";
-        const span = self.spans.items[@backingInt(id)];
+        const span = self.spans.items[@backingInt(id) - 1];
         return self.bytes.items[span.start .. span.start + span.len];
     }
 
@@ -227,7 +228,7 @@ pub const LocalNameTable = struct {
         var result: LocalNameTable = .{ .bytes = bytes, .spans = spans };
         try result.index.ensureTotalCapacityContext(allocator, @intCast(spans.items.len), IdContext{ .table = &result });
         for (0..spans.items.len) |index| {
-            result.index.putAssumeCapacityNoClobberContext(@intCast(index), {}, IdContext{ .table = &result });
+            result.index.putAssumeCapacityNoClobberContext(@intCast(index + 1), {}, IdContext{ .table = &result });
         }
         return result;
     }
@@ -312,11 +313,33 @@ pub const CodecContractIdentity = struct {
     shape_ty: Type.TypeId,
 };
 
+/// An optional `CodecContractIdentity` at its own size.
+pub const OptionalCodecContractIdentity = collections.OptionalStruct(CodecContractIdentity, "constructor_ty");
+
 /// Function template plus source and monomorphic type identities.
+/// What `FnTemplate.provided_low_level` records about a template's checked
+/// provided low-level operation.
+pub const ProvidedLowLevel = enum(u8) {
+    none,
+    operation,
+    /// The operation has type-only operands (`LowLevel.typeOnlyOperands`).
+    /// They have no runtime value, so every inline mode substitutes the body
+    /// at its calls.
+    operation_with_type_only_operands,
+
+    /// What a template whose checked provided operation is `op` records.
+    pub fn of(op: ?can.CIR.Expr.LowLevel) ProvidedLowLevel {
+        const provided = op orelse return .none;
+        return if (provided.typeOnlyOperands() == 0) .operation else .operation_with_type_only_operands;
+    }
+};
+
+/// Data a specialized function carries about the checked template it comes
+/// from.
 pub const FnTemplate = struct {
     /// Identity in the common frozen Monotype owner, stamped by lifting.
     /// Consumer-specific symbols and layout specializations never replace it.
-    frozen_fn: ?FnId = null,
+    frozen_fn: collections.OptionalId(FnId) = .none,
     /// Exact callable worker specialization key, emitted by SpecConstr:
     /// SHA-256 template, callable-ABI, and capture-ABI digests in that order.
     frozen_worker: ?[96]u8 = null,
@@ -328,7 +351,7 @@ pub const FnTemplate = struct {
     /// it was lowered in, which names the variables a stored value of it keeps
     /// no other record of. Not part of the function's identity: a body that
     /// depended on one would have a different request or evidence.
-    owner_fn_ty: ?Type.TypeId = null,
+    owner_fn_ty: collections.OptionalId(Type.TypeId) = .none,
     evidence_digest: EvidenceDigest = .{},
     /// `specIdentityKey` of the specialization this template was reserved
     /// for, computed before the body exists. Null for functions that are not template
@@ -341,12 +364,12 @@ pub const FnTemplate = struct {
     /// whose closed types commit the same layouts share one procedure
     /// (design.md "Layout-Keyed Builtin Procedures").
     procedure_keyed_by_layout: bool = false,
-    /// Set for a specialization of a Builtin template whose body is its
-    /// checked provided low-level operation
+    /// Whether this is a specialization of a Builtin template whose body is
+    /// its checked provided low-level operation
     /// (`CheckedProcedureTemplate.provided_low_level`). The compiler defines
     /// that body, so a caller that substitutes it at a call depends on no
     /// source but its own.
-    provides_low_level: bool = false,
+    provided_low_level: ProvidedLowLevel = .none,
     /// The checked template is called at exactly one site of its module's
     /// source and from nowhere else (`templateHasSingleSourceCall`), stamped
     /// when Monotype finalizes the program. Dev inline analysis decides
@@ -376,19 +399,16 @@ pub const FnTemplate = struct {
     /// created, retained for compile-time function values.
     const_evidence: ConstEvidenceSpans = .{},
     const_evidence_frames: Span(check.ConstStore.ConstFnEvidenceFrame) = Span(check.ConstStore.ConstFnEvidenceFrame).empty(),
-    const_evidence_frame_head: ?u32 = null,
+    const_evidence_frame_head: collections.OptionalU32 = .none,
 };
 
-/// Monotype function-specialization metadata.
-pub const SignatureRelation = enum(u8) {
-    independent_roots,
-    exact_graph,
-};
+comptime {
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(FnTemplate) == 464);
+}
 
-/// A specialized Monotype function and its producer-authored signature relation.
+/// A specialized Monotype function.
 pub const Fn = struct {
     source: FnTemplate,
-    signature_relation: SignatureRelation = .independent_roots,
 };
 
 /// Direct function slot in a Monotype program.
@@ -750,7 +770,7 @@ fn writeFnEvidence(
             .root => {},
             .generalized => |scope| writeU32(hasher, scope),
         }
-        writeOptionalU32(hasher, frame.parent);
+        writeOptionalU32(hasher, frame.parent.get());
         writeU32(hasher, frame.roots_start);
         writeU32(hasher, frame.roots_len);
     }
@@ -1261,10 +1281,6 @@ pub fn procCalleeForSlot(slot: FnSlot) ProcCallee {
 pub const CallProc = struct {
     callee: ProcCallee,
     args: Span(ExprId),
-    /// Checker-authored identity for compiler-owned iterator calls.
-    /// This remains exact even when control-flow joins choose a different
-    /// monomorphic iterator representation for the call result.
-    iterator_procedure: ?static_dispatch.IteratorProcedureId = null,
     /// Explicit operands for the callee's lifted captures, keyed by `CaptureId`
     /// and sorted to match that callee's canonically-sorted capture slots. Empty
     /// before Monotype lifting has resolved direct call targets.
@@ -1417,8 +1433,12 @@ pub const ComptimeSite = struct {
     /// the procedure the site ends up in.
     owner: Common.LoweringModuleId,
     region: base.Region,
-    checked_site: ?checked.CheckedExhaustivenessSiteId = null,
+    checked_site: collections.OptionalId(checked.CheckedExhaustivenessSiteId) = .none,
 };
+
+comptime {
+    std.debug.assert(@sizeOf(ComptimeSite) == 20);
+}
 
 /// Typed Monotype expression.
 pub const Expr = struct {
@@ -1446,10 +1466,10 @@ pub const StaticDataCandidateValue = union(enum) {
     /// Compiler-only data initializer. Runtime code reads its frozen value.
     runtime: ExprId,
     /// A non-empty list stored in a checked module's `ConstStore` whose items
-    /// reach no function value, crash, or checked error. Static data freezes
-    /// it straight from its stored node, which the candidate's static data
-    /// request names, through the target const plan of the candidate's type,
-    /// so no expression builds it or any of its items.
+    /// reach no function value, crash, or checked error, or a box or product
+    /// stored as an image. Static data freezes it straight from its stored
+    /// node or image, which the candidate's static data request names, so no
+    /// expression builds it or any of its parts.
     stored: StoredStaticList,
 
     /// The compiler-only initializer expression, when one is needed.
@@ -1587,6 +1607,130 @@ pub const ExprData = union(enum(u8)) {
     expect_err: ExpectErrExpr,
     expect: ExprId,
     literal_rejected: LiteralRejected,
+
+    /// Whether evaluating an expression of this form transfers control
+    /// instead of producing a value.
+    pub fn transfersControl(data: ExprData) bool {
+        return switch (data) {
+            .@"unreachable",
+            .return_,
+            .break_,
+            .continue_,
+            .jump,
+            .crash,
+            .checked_error,
+            .expect_err,
+            .literal_rejected,
+            .comptime_exhaustiveness_failed,
+            => true,
+            .local,
+            .unit,
+            .int_lit,
+            .frac_f32_lit,
+            .frac_f64_lit,
+            .dec_lit,
+            .str_lit,
+            .bytes_lit,
+            .static_data_candidate,
+            .comptime_value,
+            .typed_boundary,
+            .row_widen,
+            .list,
+            .tuple,
+            .record,
+            .record_update,
+            .tag,
+            .nominal,
+            .let_,
+            .lambda,
+            .def_ref,
+            .fn_def,
+            .fn_ref,
+            .call_value,
+            .call_proc,
+            .low_level,
+            .field_access,
+            .tuple_access,
+            .structural_eq,
+            .structural_hash,
+            .match_,
+            .if_,
+            .uninitialized,
+            .uninitialized_payload,
+            .if_initialized_payload,
+            .try_sequence,
+            .try_record_sequence,
+            .block,
+            .loop_,
+            .join_point,
+            .dbg,
+            .expect,
+            => false,
+        };
+    }
+
+    /// Whether an expression of this form has no expression inside it. Any
+    /// number of consumers may name one such expression; an expression with
+    /// expressions inside it has one parent (design.md "Operand
+    /// Sequencing").
+    pub fn isLeaf(data: ExprData) bool {
+        return switch (data) {
+            .local,
+            .unit,
+            .@"unreachable",
+            .int_lit,
+            .frac_f32_lit,
+            .frac_f64_lit,
+            .dec_lit,
+            .str_lit,
+            .bytes_lit,
+            .def_ref,
+            .uninitialized,
+            .uninitialized_payload,
+            .crash,
+            .checked_error,
+            .comptime_exhaustiveness_failed,
+            => true,
+            .static_data_candidate,
+            .comptime_value,
+            .typed_boundary,
+            .row_widen,
+            .list,
+            .tuple,
+            .record,
+            .record_update,
+            .tag,
+            .nominal,
+            .let_,
+            .lambda,
+            .fn_def,
+            .fn_ref,
+            .call_value,
+            .call_proc,
+            .low_level,
+            .field_access,
+            .tuple_access,
+            .structural_eq,
+            .structural_hash,
+            .match_,
+            .if_,
+            .if_initialized_payload,
+            .try_sequence,
+            .try_record_sequence,
+            .block,
+            .loop_,
+            .break_,
+            .continue_,
+            .join_point,
+            .jump,
+            .return_,
+            .dbg,
+            .expect_err,
+            .expect,
+            .literal_rejected,
+            => false,
+        };
+    }
 };
 
 /// A literal conversion rejected its literal: the conversion returned `Err`
@@ -1654,7 +1798,7 @@ pub const StrPattern = struct {
 
 /// Delimited capture step inside a Monotype string interpolation pattern.
 pub const StrPatternStep = struct {
-    capture: ?PatId,
+    capture: collections.OptionalId(PatId),
     delimiter: StringLiteralId,
 };
 
@@ -1670,15 +1814,29 @@ pub const RecordDestruct = struct {
 /// back.
 pub const ListPattern = struct {
     patterns: Span(PatId),
-    rest: ?ListRestPattern,
+    rest: OptionalListRest(ListRestPattern),
 };
 
 /// The `..`/`.. as name` portion of a list pattern. `index` is how many fixed
 /// element patterns precede it; `pattern` binds the captured slice when present.
 pub const ListRestPattern = struct {
     index: u32,
-    pattern: ?PatId,
+    pattern: collections.OptionalId(PatId),
 };
+
+/// A list pattern's rest, or its absence, in eight bytes: the rest's index
+/// is stored plus one, so all zeros means the list pattern has no rest.
+pub fn OptionalListRest(comptime Rest: type) type {
+    return collections.OptionalStruct(Rest, "index");
+}
+
+comptime {
+    std.debug.assert(@sizeOf(ListPattern) == 16);
+    std.debug.assert(@sizeOf(Pat) == 32);
+    std.debug.assert(@sizeOf(Stmt) == 20);
+    std.debug.assert(@sizeOf(Branch) == 20);
+    std.debug.assert(@sizeOf(StrPatternStep) == 8);
+}
 
 /// Match branch.
 pub const Branch = struct {
@@ -1686,7 +1844,7 @@ pub const Branch = struct {
     /// Irrefutable compiler-generated bindings evaluated after `pat` succeeds
     /// and before the user guard. Their locals remain in scope for the body.
     bindings: Span(StmtId) = Span(StmtId).empty(),
-    guard: ?ExprId = null,
+    guard: collections.OptionalId(ExprId) = .none,
     body: ExprId,
 };
 
@@ -1706,7 +1864,7 @@ pub const Stmt = union(enum(u8)) {
         pat: PatId,
         value: ExprId,
         recursive: bool = false,
-        comptime_site: ?ComptimeSiteId = null,
+        comptime_site: collections.OptionalId(ComptimeSiteId) = .none,
     },
     expr: ExprId,
     expect: ExprId,
@@ -1723,7 +1881,7 @@ pub const Stmt = union(enum(u8)) {
 pub const Def = struct {
     symbol: Common.Symbol,
     fn_def: ?FnTemplate = null,
-    fn_id: ?FnId = null,
+    fn_id: collections.OptionalId(FnId) = .none,
     /// Content identity of a definition that has no function template: a
     /// static-data request thunk or a procedure-binding root, identified by
     /// the checked request that produced it. Null when `fn_def` is present.
@@ -1733,10 +1891,38 @@ pub const Def = struct {
     ret: Type.TypeId,
 };
 
+comptime {
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(Def) == 536);
+}
+
 /// Body availability for a top-level or generated Monotype definition.
 pub const FnBody = union(enum(u8)) {
     roc: ExprId,
-    hosted,
+    /// A hosted function has no body to relate its signature's positions, so
+    /// it carries the occurrences of its declaration's type variables instead
+    /// (`SignatureVarStep`).
+    hosted: Span(SignatureVarStep),
+};
+
+/// One entry of a hosted function's signature variable occurrences: for every
+/// type variable its checked declaration names more than once, the path from
+/// the function type to each position the variable occupies. One variable's
+/// positions hold one value's representation however its instantiation
+/// changes (a row join, an erased callable), because the host may hand back
+/// any of them as any other. Distinct variables stay unrelated even when they
+/// instantiate to equal types.
+///
+/// An `occurrence` begins one position's path; the `child` entries after it,
+/// up to the next `occurrence`, descend from the function type to the
+/// position. A child index counts, by content: a function's arguments, then
+/// its result; a list's or box's element (0); a record's fields; a tuple's
+/// items; a tag union's payloads, tag after tag in order; a named type's
+/// arguments.
+pub const SignatureVarStep = union(enum(u8)) {
+    /// Begins a path; the payload numbers the declaration variable, densely
+    /// from 0 within one signature.
+    occurrence: u32,
+    child: u32,
 };
 
 /// Nested function definition discovered before lifting.
@@ -1831,9 +2017,13 @@ pub const LiteralRoot = struct {
 pub const LayoutRequest = struct {
     checked_type: checked.CheckedTypeId,
     ty: Type.TypeId,
-    def: ?DefId = null,
+    def: collections.OptionalId(DefId) = .none,
     const_locator: ?checked.ConstLocator = null,
 };
+
+comptime {
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(LayoutRequest) == 68);
+}
 
 /// Runtime schema requested for a named runtime value shape.
 pub const RuntimeSchemaRequest = struct {
@@ -1842,7 +2032,39 @@ pub const RuntimeSchemaRequest = struct {
 };
 
 /// Request to make a Monotype value available as static data.
-pub const StaticDataValue = Common.StaticDataRequest;
+pub const StaticDataValue = union(enum) {
+    /// A checked constant's stored value, or one stored node of it.
+    stored: Common.StaticDataRequest,
+    /// The stored image of a compile-time root that no constant names, such
+    /// as a `literal_argument` root's (design.md "Stored Images").
+    stored_root: StoredRootStaticData,
+    /// A part holding no function of a stored value holding one, stored as
+    /// an image of its own.
+    stored_image: StoredImageStaticData,
+    /// A value-form expression its body keeps
+    /// (`CompileTimeRootTable.inline_literals`), built by the candidate's
+    /// initializer expression.
+    inline_literal: InlineLiteralStaticData,
+};
+
+/// The stored image `node` of `module`, at `checked_type` of that module.
+pub const StoredRootStaticData = struct {
+    module: checked.ModuleId,
+    node: checked.ConstNodeId,
+    checked_type: checked.CheckedTypeId,
+};
+
+/// The image node `node` of `module`'s constant store.
+pub const StoredImageStaticData = struct {
+    module: checked.ModuleId,
+    node: checked.ConstNodeId,
+};
+
+/// The value-form expression `expr` of `module` that its body keeps.
+pub const InlineLiteralStaticData = struct {
+    module: checked.ModuleId,
+    expr: can.CIR.Expr.Idx,
+};
 
 /// Errors reported by Monotype program-view call-target verification.
 pub const CallTargetVerifyError = enum {
@@ -1923,23 +2145,17 @@ pub const ProgramView = struct {
     local_name_table: *const LocalNameTable,
     next_symbol: u32,
 
-    pub fn getComptimeValueRoot(self: ProgramView, id: Common.ComptimeValueRootId) Common.ComptimeValueRoot {
+    pub fn getComptimeValueRoot(self: *const ProgramView, id: Common.ComptimeValueRootId) Common.ComptimeValueRoot {
         return self.comptime_value_roots[@backingInt(id)];
     }
 
-    pub fn fnSource(self: ProgramView, id: FnId) FnTemplate {
+    pub fn fnSource(self: *const ProgramView, id: FnId) FnTemplate {
         const raw = @backingInt(id);
         if (raw >= self.fns.len) Common.invariant("Monotype function id referenced a missing specialization");
         return self.fns[raw].source;
     }
 
-    pub fn fnSignatureRelation(self: ProgramView, id: FnId) SignatureRelation {
-        const raw = @backingInt(id);
-        if (raw >= self.fns.len) Common.invariant("Monotype function id referenced a missing specialization");
-        return self.fns[raw].signature_relation;
-    }
-
-    pub fn constFnEvidence(self: ProgramView, spans: ConstEvidenceSpans) check.ConstStore.ConstFnEvidenceVector {
+    pub fn constFnEvidence(self: *const ProgramView, spans: ConstEvidenceSpans) check.ConstStore.ConstFnEvidenceVector {
         return .{
             .nodes = self.const_fn_evidence[spans.nodes.start..][0..spans.nodes.len],
             .targets = self.const_fn_evidence_targets[spans.targets.start..][0..spans.targets.len],
@@ -1947,11 +2163,11 @@ pub const ProgramView = struct {
         };
     }
 
-    pub fn constFnEvidenceFrames(self: ProgramView, span: Span(check.ConstStore.ConstFnEvidenceFrame)) []const check.ConstStore.ConstFnEvidenceFrame {
+    pub fn constFnEvidenceFrames(self: *const ProgramView, span: Span(check.ConstStore.ConstFnEvidenceFrame)) []const check.ConstStore.ConstFnEvidenceFrame {
         return self.const_fn_evidence_frames[span.start..][0..span.len];
     }
 
-    pub fn procDebugName(self: ProgramView, symbol: Common.Symbol) ?names.ExportNameId {
+    pub fn procDebugName(self: *const ProgramView, symbol: Common.Symbol) ?names.ExportNameId {
         return self.proc_debug_names.get(symbol);
     }
 
@@ -1959,7 +2175,7 @@ pub const ProgramView = struct {
     /// ids. Active snapshots are rejected by graph-scoped sealing while the
     /// graph maps still exist; completed views must additionally be frozen and
     /// contain only in-bounds final type ids.
-    pub fn verifyCompletedTypeIds(self: ProgramView) ?CompletedTypeIdVerifyError {
+    pub fn verifyCompletedTypeIds(self: *const ProgramView) ?CompletedTypeIdVerifyError {
         if (!self.types.frozen) return .type_store_not_frozen;
 
         for (self.specs) |spec| {
@@ -2004,9 +2220,9 @@ pub const ProgramView = struct {
         return null;
     }
 
-    pub fn verifyCallTargets(self: ProgramView) ?CallTargetVerifyError {
+    pub fn verifyCallTargets(self: *const ProgramView) ?CallTargetVerifyError {
         for (self.defs) |def| {
-            if (def.fn_id) |fn_id| {
+            if (def.fn_id.get()) |fn_id| {
                 if (self.verifyFnDefinition(fn_id, def.args)) |err| return err;
             }
         }
@@ -2035,11 +2251,11 @@ pub const ProgramView = struct {
         return null;
     }
 
-    fn typeRefInBounds(self: ProgramView, ty: Type.TypeId) bool {
+    fn typeRefInBounds(self: *const ProgramView, ty: Type.TypeId) bool {
         return @backingInt(ty) < self.types.types.len;
     }
 
-    fn verifyFnDefinition(self: ProgramView, fn_id: FnId, args: Span(TypedLocal)) ?CallTargetVerifyError {
+    fn verifyFnDefinition(self: *const ProgramView, fn_id: FnId, args: Span(TypedLocal)) ?CallTargetVerifyError {
         const raw_fn = @backingInt(fn_id);
         if (raw_fn >= self.fns.len) return .local_fn_out_of_bounds;
         const raw_ty = @backingInt(self.fns[raw_fn].source.mono_fn_ty);
@@ -2087,7 +2303,10 @@ pub const ProgramBuilder = struct {
     branches: ProgramList(Branch, "branches"),
     if_branches: ProgramList(IfBranch, "if_branches"),
     string_literals: ProgramList(StringLiteral, "string_literals"),
-    const_blob_backings: std.AutoHashMapUnmanaged(ConstBlobKey, *SharedLiteralBacking) = .empty,
+    /// Backing pool for `FnBody.hosted` spans.
+    signature_var_steps: ProgramList(SignatureVarStep, "signature_var_steps") = .empty,
+    image_strings: std.AutoHashMapUnmanaged(ImageStringKey, *SharedLiteralBacking) = .empty,
+    file_backings: std.AutoHashMapUnmanaged([32]u8, *SharedLiteralBacking) = .empty,
     proc_debug_names: ProcDebugNameMap,
     roots: ProgramList(Root, "roots"),
     literal_roots: ProgramList(LiteralRoot, "literal_roots"),
@@ -2195,7 +2414,7 @@ pub const ProgramBuilder = struct {
         result.names = try self.names.clone(allocator);
         result.types = try self.types.cloneFrozen(allocator);
         try result.comptime_value_roots.appendSlice(allocator, self.comptime_value_roots.unsafeRawItemsForView());
-        inline for (.{ "specs", "fns", "const_fn_evidence", "const_fn_evidence_targets", "const_fn_evidence_structurals", "const_fn_evidence_frames", "defs", "nested_defs", "exprs", "pats", "stmts", "locals", "expr_ids", "pat_ids", "typed_locals", "stmt_ids", "field_exprs", "field_access_segments", "fn_def_captures", "capture_operands", "record_destructs", "str_pattern_steps", "branches", "if_branches", "roots", "literal_roots", "layout_requests", "comptime_value_reads", "runtime_schema_requests", "static_data_values", "lowering_modules", "expr_locs", "expr_regions", "stmt_locs", "stmt_regions" }) |field| {
+        inline for (.{ "specs", "fns", "const_fn_evidence", "const_fn_evidence_targets", "const_fn_evidence_structurals", "const_fn_evidence_frames", "defs", "nested_defs", "exprs", "pats", "stmts", "locals", "expr_ids", "pat_ids", "typed_locals", "stmt_ids", "field_exprs", "field_access_segments", "fn_def_captures", "capture_operands", "record_destructs", "str_pattern_steps", "branches", "if_branches", "signature_var_steps", "roots", "literal_roots", "layout_requests", "comptime_value_reads", "runtime_schema_requests", "static_data_values", "lowering_modules", "expr_locs", "expr_regions", "stmt_locs", "stmt_regions" }) |field| {
             try @field(result, field).appendSlice(allocator, @field(self, field).unsafeRawItemsForView());
         }
         try result.proc_debug_names.putAll(self.proc_debug_names.view());
@@ -2254,10 +2473,14 @@ pub const ProgramBuilder = struct {
         self.literal_root_by_identity.deinit(self.allocator);
         self.proc_debug_names.deinit();
         for (self.string_literals.unsafeRawItemsForView()) |literal| literal.deinit(self.allocator);
-        var backings = self.const_blob_backings.valueIterator();
+        var backings = self.image_strings.valueIterator();
         while (backings.next()) |owner| owner.*.release();
-        self.const_blob_backings.deinit(self.allocator);
+        self.image_strings.deinit(self.allocator);
+        var files = self.file_backings.valueIterator();
+        while (files.next()) |owner| owner.*.release();
+        self.file_backings.deinit(self.allocator);
         self.string_literals.deinit(self.allocator);
+        self.signature_var_steps.deinit(self.allocator);
         self.if_branches.deinit(self.allocator);
         self.branches.deinit(self.allocator);
         self.str_pattern_steps.deinit(self.allocator);
@@ -2324,6 +2547,10 @@ pub const ProgramBuilder = struct {
 
     pub fn setFnSource(self: *ProgramBuilder, id: FnId, source: FnTemplate) void {
         self.fns.getPtrImmediate(@backingInt(id)).source = source;
+    }
+
+    pub fn addSignatureVarSteps(self: *ProgramBuilder, steps: []const SignatureVarStep) std.mem.Allocator.Error!Span(SignatureVarStep) {
+        return try Common.appendSpan(SignatureVarStep, &self.signature_var_steps, self.allocator, steps);
     }
 
     pub fn addDef(self: *ProgramBuilder, def: Def) std.mem.Allocator.Error!DefId {
@@ -2549,7 +2776,7 @@ pub const ProgramBuilder = struct {
             .kind = kind,
             .owner = owner,
             .region = region,
-            .checked_site = checked_site,
+            .checked_site = .of(checked_site),
         });
         return id;
     }
@@ -2562,14 +2789,26 @@ pub const ProgramBuilder = struct {
         return try self.addStringView(text, 0, @intCast(text.len));
     }
 
-    /// Restore a checked blob as a literal, copying each owner-relative
-    /// checked blob at most once.
-    pub fn addConstBlobView(self: *ProgramBuilder, module_bytes: [32]u8, data: check.ConstStore.ConstBlobDataId, bytes: []const u8) std.mem.Allocator.Error!StringLiteralId {
+    /// The importer already identified these exact bytes. Give all modules'
+    /// references one immutable owner, without comparing their copies again.
+    pub fn addFileLiteral(self: *ProgramBuilder, digest: base.SourceDigest, bytes: []const u8) std.mem.Allocator.Error!StringLiteralId {
+        const slot = try self.file_backings.getOrPut(self.allocator, digest.bytes);
+        if (!slot.found_existing) {
+            errdefer _ = self.file_backings.remove(digest.bytes);
+            slot.value_ptr.* = try SharedLiteralBacking.init(self.allocator, bytes);
+        }
+        const owner = slot.value_ptr.*;
+        std.debug.assert(owner.bytes.len == bytes.len);
+        return self.addSharedStringView(owner, 0, @intCast(bytes.len), 0, @intCast(bytes.len));
+    }
+
+    /// Restore a string literal from a checked image, copying its bytes once.
+    pub fn addImageString(self: *ProgramBuilder, module_bytes: [32]u8, image: check.ConstStore.ConstImageId, bytes: []const u8) std.mem.Allocator.Error!StringLiteralId {
         const len = std.math.cast(u32, bytes.len) orelse return error.OutOfMemory;
-        const key = ConstBlobKey{ .module_bytes = module_bytes, .data = data };
-        const owner = self.const_blob_backings.get(key) orelse blk: {
+        const key = ImageStringKey{ .module_bytes = module_bytes, .image = image };
+        const owner = self.image_strings.get(key) orelse blk: {
             const created = try SharedLiteralBacking.init(self.allocator, bytes);
-            self.const_blob_backings.put(self.allocator, key, created) catch |err| {
+            self.image_strings.put(self.allocator, key, created) catch |err| {
                 created.release();
                 return err;
             };
@@ -2683,6 +2922,11 @@ pub const ProgramBuilder = struct {
 
     pub fn addRoot(self: *ProgramBuilder, root: Root) std.mem.Allocator.Error!void {
         try self.roots.append(self.allocator, root);
+    }
+
+    /// The content identity of every literal root's definition.
+    pub fn literalRootIdentities(self: *const ProgramBuilder) std.AutoHashMapUnmanaged(names.TypeDigest, Common.LiteralRootId).KeyIterator {
+        return self.literal_root_by_identity.keyIterator();
     }
 
     pub fn addLiteralRoot(self: *ProgramBuilder, root: LiteralRoot) std.mem.Allocator.Error!Common.LiteralRootId {
@@ -2812,6 +3056,10 @@ pub const ProgramBuilder = struct {
         return try Common.appendSpan(ExprId, &self.expr_ids, self.allocator, ids);
     }
 
+    pub fn addStmtSpan(self: *ProgramBuilder, ids: []const StmtId) std.mem.Allocator.Error!Span(StmtId) {
+        return try Common.appendSpan(StmtId, &self.stmt_ids, self.allocator, ids);
+    }
+
     pub fn addPatSpan(self: *ProgramBuilder, ids: []const PatId) std.mem.Allocator.Error!Span(PatId) {
         return try Common.appendSpan(PatId, &self.pat_ids, self.allocator, ids);
     }
@@ -2886,17 +3134,28 @@ test "monotype ast declarations are referenced" {
     std.testing.refAllDecls(@This());
 }
 
-test "restored constant blob views share storage across IR ownership transfers" {
+test "whole-file imports share their owner across modules" {
+    var program = ProgramBuilder.init(std.testing.allocator);
+    defer program.deinit();
+    const a = "example";
+    const b = try std.testing.allocator.dupe(u8, a);
+    defer std.testing.allocator.free(b);
+    const digest = base.SourceDigest.of(a);
+    const first = try program.addFileLiteral(digest, a);
+    const second = try program.addFileLiteral(digest, b);
+    try std.testing.expectEqual(program.stringLiteral(first).shared.?, program.stringLiteral(second).shared.?);
+    try std.testing.expectEqualStrings(a, program.stringLiteral(second).text());
+}
+
+test "restored image strings share storage across IR ownership transfers" {
     const gpa = std.testing.allocator;
-    var const_store = check.ConstStore.ConstStore.init(gpa);
-    defer const_store.deinit();
-    const data = try const_store.addBlobData("abcdefgh");
+    const image: check.ConstStore.ConstImageId = @fromBackingInt(7);
 
     var program = ProgramBuilder.init(gpa);
     var program_alive = true;
     defer if (program_alive) program.deinit();
-    const a = try program.addConstBlobView(@splat(0), data, "abcdefgh");
-    const b = try program.addConstBlobView(@splat(0), data, "abcdefgh");
+    const a = try program.addImageString(@splat(0), image, "abcdefgh");
+    const b = try program.addImageString(@splat(0), image, "abcdefgh");
     const first = program.string_literals.get(@backingInt(a));
     const second = program.string_literals.get(@backingInt(b));
     try std.testing.expectEqual(first.backing.ptr, second.backing.ptr);
@@ -3050,9 +3309,9 @@ test "monotype call target verifier checks local slots" {
         const fn_id = try program.addFn(testFnSource(fn_ty));
         try program.defs.append(std.testing.allocator, .{
             .symbol = undefined, // symbol is not inspected by the call-target verifier
-            .fn_id = fn_id,
+            .fn_id = .some(fn_id),
             .args = Span(TypedLocal).empty(),
-            .body = .hosted,
+            .body = .{ .hosted = .empty() },
             .ret = unit_ty,
         });
         try std.testing.expectEqual(CallTargetVerifyError.local_fn_definition_arity_mismatch, program.verifyCallTargets().?);
@@ -3184,7 +3443,7 @@ fn testProcTemplate(name_store: *names.NameStore, template_id: u32) std.mem.Allo
         .artifact = .{},
         .proc_base = try name_store.internProcBase(.{
             .module_name = try name_store.internModuleName("SourceDigest"),
-            .export_name = null,
+            .export_name = .none,
             .kind = .checked_source,
             .ordinal = 0,
         }),
@@ -3318,7 +3577,7 @@ test "codec function evidence identity excludes per-use replay addresses" {
             .dispatcher_ty = replay_types[0],
             .callable_key = try types.view().rootKey(replay_types[1]),
             .callable_ty = replay_types[1],
-            .generated_codec_derivation = derivation_ids[0],
+            .generated_codec_derivation = .some(derivation_ids[0]),
             .generated_codec_content = .{ .bytes = @as([32]u8, @splat(4)) },
         } },
     }};
@@ -3327,7 +3586,7 @@ test "codec function evidence identity excludes per-use replay addresses" {
     const right: check.ConstStore.ConstFnEvidenceVector = .{ .nodes = &nodes, .structurals = &right_structurals };
     right_structurals[0].checked.?.recorded.dispatcher_ty = replay_types[2];
     right_structurals[0].checked.?.recorded.callable_ty = replay_types[3];
-    right_structurals[0].checked.?.recorded.generated_codec_derivation = derivation_ids[1];
+    right_structurals[0].checked.?.recorded.generated_codec_derivation = .some(derivation_ids[1]);
     try std.testing.expect(fnEvidenceEql(left, &frames, 0, right, &frames, 0));
     try std.testing.expectEqual(fnEvidenceDigest(left, &frames, 0), fnEvidenceDigest(right, &frames, 0));
     // Equal contracts recorded by different modules are one identity.
@@ -3341,7 +3600,7 @@ test "codec function evidence identity excludes per-use replay addresses" {
     const stored: check.ConstStore.ConstFnEvidenceVector = .{ .nodes = &nodes, .structurals = &stored_structurals };
     try std.testing.expect(fnEvidenceEql(left, &frames, 0, stored, &frames, 0));
     try std.testing.expectEqual(fnEvidenceDigest(left, &frames, 0), fnEvidenceDigest(stored, &frames, 0));
-    right_structurals[0].checked.?.recorded.generated_codec_derivation = derivation_ids[2];
+    right_structurals[0].checked.?.recorded.generated_codec_derivation = .some(derivation_ids[2]);
     right_structurals[0].checked.?.recorded.generated_codec_content = .{ .bytes = @as([32]u8, @splat(6)) };
     try std.testing.expect(!fnEvidenceEql(left, &frames, 0, right, &frames, 0));
     try std.testing.expect(!std.meta.eql(fnEvidenceDigest(left, &frames, 0), fnEvidenceDigest(right, &frames, 0)));

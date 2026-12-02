@@ -49,6 +49,7 @@ const TestError = std.mem.Allocator.Error || Interpreter.Error || @import("llvm_
     UnwindRegistrationFailed,
     VirtualAllocFailed,
     VirtualProtectFailed,
+    FlushInstructionCacheFailed,
     HostedFunctionTypeMismatch,
     UnsupportedTarget,
     WasmExecFailed,
@@ -142,7 +143,9 @@ const Builder = struct {
         join_points: []const LIR.JoinPoint = &.{},
         abi: LIR.ProcAbi = .roc,
         erased_capture_arg: ?LocalId = null,
+        erased_reuse_arg: ?LocalId = null,
         tail_group: ?LIR.TailGroupId = null,
+        tail_carry: bool = false,
         uses_pending_cell: bool = false,
     }) TestError!LirProcSpecId {
         defer self.proc_locals.clearRetainingCapacity();
@@ -151,14 +154,16 @@ const Builder = struct {
             .name = self.store.freshSyntheticSymbol(),
             .identity = LIR.ProcIdentity.forTest(self.next_identity),
             .args = try self.store.addLocalSpan(args),
-            .body = body,
+            .body = .some(body),
             .ret_layout = ret_layout,
             .frame_locals = try self.store.addLocalSpan(self.proc_locals.items),
             .join_points = try self.store.addJoinPointSpan(options.join_points),
-            .dyn_result = options.dyn_result,
+            .dyn_result = .of(options.dyn_result),
             .abi = options.abi,
-            .erased_capture_arg = options.erased_capture_arg,
-            .tail_group = options.tail_group,
+            .erased_capture_arg = .of(options.erased_capture_arg),
+            .erased_reuse_arg = .of(options.erased_reuse_arg),
+            .tail_group = .of(options.tail_group),
+            .tail_carry = options.tail_carry,
             .uses_pending_cell = options.uses_pending_cell,
         }, .none);
     }
@@ -462,12 +467,12 @@ const Builder = struct {
     }
 
     /// A call that replaces this procedure's frame with the callee's.
-    fn tailCall(self: *Builder, target: LocalId, proc_id: LirProcSpecId, args: []const LocalId, next: CFStmtId) TestError!CFStmtId {
+    fn tailCall(self: *Builder, plan: LIR.FrameCall, target: LocalId, proc_id: LirProcSpecId, args: []const LocalId, next: CFStmtId) TestError!CFStmtId {
         return self.store.addCFStmt(.{ .assign_call = .{
             .target = target,
             .proc = proc_id,
             .args = try self.store.addLocalSpan(args),
-            .extra = try self.store.addStmtRow(LIR.CallExtra, .{ .replaces_frame = true }),
+            .extra = try self.store.addStmtRow(LIR.CallExtra, .{ .frame_call = plan }),
             .next = next,
         } }, .test_fixture);
     }
@@ -487,6 +492,14 @@ const Builder = struct {
         return self.store.addCFStmt(.{ .set_local = .{ .target = target, .value = value, .mode = mode, .next = next } }, .test_fixture);
     }
 
+    fn incref(self: *Builder, value: LocalId, next: CFStmtId) TestError!CFStmtId {
+        return self.store.addCFStmt(.{ .incref = .{
+            .value = value,
+            .rc = .{ .concrete = .{ .op = .incref, .layout_idx = self.store.getLocal(value).layout_idx } },
+            .next = next,
+        } }, .test_fixture);
+    }
+
     fn decref(self: *Builder, value: LocalId, next: CFStmtId) TestError!CFStmtId {
         return self.store.addCFStmt(.{ .decref = .{
             .value = value,
@@ -502,12 +515,31 @@ const Builder = struct {
             .target = target,
             .data = try self.store.addStmtRow(LIR.PackedErasedFnData, .{
                 .proc = worker,
-                .capture = capture,
-                .capture_layout = .opaque_ptr,
+                .capture = .some(capture),
+                .capture_layout = .some(.opaque_ptr),
                 .on_drop = .none,
             }),
             .next = next,
         } }, .test_fixture);
+    }
+
+    /// An erased-record worker: `args`, then the capture pointer and the
+    /// reuse argument the erased ABI passes after it (design.md
+    /// "Destination-Passing Results and Allocation Reuse"). Its entry reads
+    /// the capture word into `table` with the reuse argument as the read's
+    /// owner, as post-ARC LIR does while that argument is live. The worker
+    /// repacks no allocation, so it then releases the reuse argument: the
+    /// closure's unit when the caller transferred it, null otherwise.
+    fn erasedWorker(self: *Builder, args: LocalId, table: LocalId, result: LocalId, body: CFStmtId) TestError!LirProcSpecId {
+        const capture = try self.local(.opaque_ptr);
+        const reuse = try self.local(try self.layouts.insertErasedCallable());
+        const entry = try self.lowLevel(table, .erased_capture_load_borrowed, &.{ capture, reuse }, false, try self.decref(reuse, body));
+        return self.proc(&.{ args, capture, reuse }, entry, self.dynamic, .{
+            .dyn_result = result,
+            .abi = .erased_record,
+            .erased_capture_arg = capture,
+            .erased_reuse_arg = reuse,
+        });
     }
 
     fn span(self: *Builder, locals: []const LocalId) TestError!LIR.LocalSpan {
@@ -1077,19 +1109,231 @@ test "boxy wasm: list operations through an element descriptor" {
     try expectWasmStr(&b, procs[1], "second");
 }
 
+/// The item types the unsafe list writes are checked over: one of each size
+/// class a descriptor-guided copy distinguishes, with and without refcounted
+/// content.
+const WriteItem = enum {
+    zero_sized,
+    u8,
+    i64,
+    i64_pair,
+    str,
+    str_pair,
+
+    const first_text = "the first heap string of a list item under test";
+    const second_text = "the second heap string of a list item under test";
+    const text_split = 20;
+
+    fn isPair(self: WriteItem) bool {
+        return self == .i64_pair or self == .str_pair;
+    }
+
+    fn field(self: WriteItem) layout_mod.Idx {
+        return switch (self) {
+            .zero_sized => unreachable, // a zero-sized item has no bytes to read back
+            .u8 => .u8,
+            .i64, .i64_pair => .i64,
+            .str, .str_pair => .str,
+        };
+    }
+
+    fn fieldDesc(self: WriteItem, b: *Builder) *const TypeDesc {
+        return switch (self) {
+            .zero_sized => unreachable, // a zero-sized item has no fields
+            .u8 => boxy.desc.scalarDesc(.u8),
+            .i64, .i64_pair => boxy.desc.scalarDesc(.i64),
+            .str, .str_pair => b.descs.str(),
+        };
+    }
+
+    fn desc(self: WriteItem, b: *Builder) *const TypeDesc {
+        return switch (self) {
+            .zero_sized => boxy.desc.zstDesc(),
+            .u8, .i64, .str => self.fieldDesc(b),
+            .i64_pair, .str_pair => b.descs.record(&.{
+                .{ .name = &name_a, .desc = self.fieldDesc(b) },
+                .{ .name = &name_b, .desc = self.fieldDesc(b) },
+            }),
+        };
+    }
+};
+
+/// `target` = `text` as a string the program allocates, so a result holding
+/// it outlives the compiled image.
+fn heapStr(b: *Builder, target: LocalId, comptime text: []const u8, next: CFStmtId) TestError!CFStmtId {
+    const left = try b.local(.str);
+    const right = try b.local(.str);
+    return b.str(left, text[0..WriteItem.text_split], try b.str(right, text[WriteItem.text_split..], try b.lowLevel(target, .str_concat, &.{ left, right }, false, try b.decref(right, next))));
+}
+
+/// A procedure that appends one item three times to a list with room for
+/// three, retaining the item before each further append as a loop appending
+/// one value does. It returns the list's length, or the last item (the second
+/// field of a pair) read back.
+fn buildAppendProgram(b: *Builder, item: WriteItem, read_back: bool) TestError!LirProcSpecId {
+    const elem_desc = try b.local(.opaque_ptr);
+    const field_desc = try b.local(.opaque_ptr);
+    const list_desc = try b.local(.opaque_ptr);
+    const x = try b.dynLocal(elem_desc, .frame);
+    const capacity = try b.local(.u64);
+    const empty = try b.dynLocal(list_desc, .frame);
+    const one = try b.dynLocal(list_desc, .frame);
+    const two = try b.dynLocal(list_desc, .frame);
+    const three = try b.dynLocal(list_desc, .frame);
+
+    const tail: CFStmtId = if (!read_back) blk: {
+        const out = try b.local(.u64);
+        break :blk try b.lowLevel(out, .list_len, &.{ three, elem_desc }, true, try b.decref(three, try b.ret(out)));
+    } else blk: {
+        const index = try b.local(.u64);
+        const elem = try b.dynLocal(elem_desc, .frame);
+        const out = try b.local(item.field());
+        const released = try b.decref(three, try b.ret(out));
+        const read: CFStmtId = if (item.isPair()) pair: {
+            // The retained item outlives the list; its first field is
+            // released and its second returned.
+            const first = try b.dynLocal(field_desc, .view);
+            const second = try b.dynLocal(field_desc, .view);
+            break :pair try b.incref(elem, try b.decref(three, try b.dyn(first, .{ .field_addr = .{ .base = elem, .desc = elem_desc, .field_index = .{ .immediate = 0 } } }, try b.decref(first, try b.dyn(second, .{ .field_addr = .{ .base = elem, .desc = elem_desc, .field_index = .{ .immediate = 1 } } }, try b.dyn(out, .{ .copy = .{ .src = second, .desc = field_desc } }, try b.ret(out)))))));
+        } else try b.incref(elem, try b.dyn(out, .{ .copy = .{ .src = elem, .desc = elem_desc } }, released));
+        break :blk try b.int(index, 2, try b.lowLevel(elem, .list_get_unsafe, &.{ three, index, elem_desc }, true, read));
+    };
+
+    const appends = try b.int(capacity, 3, try b.lowLevel(empty, .list_with_capacity, &.{ capacity, elem_desc }, true, try b.lowLevel(one, .list_append_unsafe, &.{ empty, x, elem_desc }, true, try b.incref(x, try b.lowLevel(two, .list_append_unsafe, &.{ one, x, elem_desc }, true, try b.incref(x, try b.lowLevel(three, .list_append_unsafe, &.{ two, x, elem_desc }, true, tail)))))));
+
+    const built: CFStmtId = switch (item) {
+        .zero_sized => appends,
+        .u8, .i64 => blk: {
+            const value = try b.local(item.field());
+            break :blk try b.int(value, 41, try b.setLocal(x, value, .replace_existing, appends));
+        },
+        .str => blk: {
+            const value = try b.local(.str);
+            break :blk try heapStr(b, value, WriteItem.second_text, try b.setLocal(x, value, .replace_existing, appends));
+        },
+        .i64_pair, .str_pair => blk: {
+            const first_value = try b.local(item.field());
+            const second_value = try b.local(item.field());
+            const first = try b.dynLocal(field_desc, .frame);
+            const second = try b.dynLocal(field_desc, .frame);
+            const record = try b.setLocal(first, first_value, .replace_existing, try b.setLocal(second, second_value, .replace_existing, try b.dyn(x, .{ .record = .{ .desc = elem_desc, .fields = try b.span(&.{ first, second }) } }, appends)));
+            break :blk if (item == .str_pair)
+                try heapStr(b, first_value, WriteItem.first_text, try heapStr(b, second_value, WriteItem.second_text, record))
+            else
+                try b.int(first_value, 40, try b.int(second_value, 41, record));
+        },
+    };
+    const item_desc = item.desc(b);
+    const body = try b.static(elem_desc, .{ .desc = item_desc }, try b.static(field_desc, .{ .desc = if (item == .zero_sized) item_desc else item.fieldDesc(b) }, try b.static(list_desc, .{ .desc = b.descs.list(item_desc) }, try b.dyn(null, .frame_alloc, built))));
+    return b.proc(&.{}, body, if (read_back) item.field() else .u64, .{});
+}
+
+test "boxy unsafe list appends agree across backends for every item size" {
+    inline for (.{ WriteItem.zero_sized, WriteItem.u8, WriteItem.i64, WriteItem.i64_pair, WriteItem.str, WriteItem.str_pair }) |item| {
+        var b = try Builder.init(.native);
+        defer b.deinit();
+        const len = try buildAppendProgram(&b, item, false);
+        const last: ?LirProcSpecId = if (item == .zero_sized) null else try buildAppendProgram(&b, item, true);
+
+        var run: Run = undefined;
+        try run.init(&b);
+        defer run.deinit();
+        try std.testing.expectEqual(@as(u64, 3), (try run.eval(len, .u64)).value.read(u64));
+        if (last) |proc_id| {
+            const result = try run.eval(proc_id, item.field());
+            switch (item) {
+                .zero_sized => unreachable, // a zero-sized item has no read-back procedure
+                .u8 => try std.testing.expectEqual(@as(u8, 41), result.value.read(u8)),
+                .i64, .i64_pair => try std.testing.expectEqual(@as(i64, 41), result.value.read(i64)),
+                .str, .str_pair => {
+                    try std.testing.expectEqualStrings(WriteItem.second_text, readStr(result.value));
+                    run.interpreter.dropValue(result.value, .str);
+                },
+            }
+        }
+        try run.env.checkForLeaks();
+    }
+}
+
+/// A procedure that overwrites the second of two `I64` items in place and
+/// reads it back.
+fn buildMapWriteProgram(b: *Builder) TestError!LirProcSpecId {
+    const elem_desc = try b.local(.opaque_ptr);
+    const list_desc = try b.local(.opaque_ptr);
+    const values = .{ try b.local(.i64), try b.local(.i64), try b.local(.i64) };
+    const x = try b.dynLocal(elem_desc, .frame);
+    const y = try b.dynLocal(elem_desc, .frame);
+    const z = try b.dynLocal(elem_desc, .frame);
+    const list = try b.dynLocal(list_desc, .frame);
+    const written = try b.dynLocal(list_desc, .frame);
+    const index = try b.local(.u64);
+    const elem = try b.dynLocal(elem_desc, .frame);
+    const out = try b.local(.i64);
+    const tail = try b.int(index, 1, try b.lowLevel(written, .list_map_write_unsafe, &.{ list, index, z, elem_desc }, true, try b.lowLevel(elem, .list_get_unsafe, &.{ written, index, elem_desc }, true, try b.dyn(out, .{ .copy = .{ .src = elem, .desc = elem_desc } }, try b.decref(written, try b.ret(out))))));
+    const body = try b.static(elem_desc, .{ .desc = boxy.desc.scalarDesc(.i64) }, try b.static(list_desc, .{ .desc = b.descs.list(boxy.desc.scalarDesc(.i64)) }, try b.dyn(null, .frame_alloc, try b.int(values[0], 5, try b.int(values[1], 6, try b.int(values[2], 9, try b.setLocal(x, values[0], .replace_existing, try b.setLocal(y, values[1], .replace_existing, try b.setLocal(z, values[2], .replace_existing, try b.dyn(list, .{ .list = .{ .elem_desc = elem_desc, .elems = try b.span(&.{ x, y }) } }, tail))))))))));
+    return b.proc(&.{}, body, .i64, .{});
+}
+
+test "boxy unsafe list item writes agree across backends" {
+    var b = try Builder.init(.native);
+    defer b.deinit();
+    const proc_id = try buildMapWriteProgram(&b);
+
+    var run: Run = undefined;
+    try run.init(&b);
+    defer run.deinit();
+    try std.testing.expectEqual(@as(i64, 9), (try run.eval(proc_id, .i64)).value.read(i64));
+    try run.env.checkForLeaks();
+}
+
+/// Workers whose one list operation is an unsafe write through an element
+/// descriptor: an append, and a write at an index.
+fn buildListWriteWorkers(b: *Builder) TestError![2]LirProcSpecId {
+    var workers: [2]LirProcSpecId = undefined;
+    inline for (.{ false, true }, 0..) |at_index, slot| {
+        const elem_desc = try b.local(.opaque_ptr);
+        const list_desc = try b.local(.opaque_ptr);
+        const list = try b.dynLocal(list_desc, .param);
+        const x = try b.dynLocal(elem_desc, .param);
+        const index = try b.local(.u64);
+        const result = try b.dynLocal(list_desc, .result);
+        const write = if (at_index)
+            try b.lowLevel(result, .list_map_write_unsafe, &.{ list, index, x, elem_desc }, true, try b.ret(result))
+        else
+            try b.lowLevel(result, .list_append_unsafe, &.{ list, x, elem_desc }, true, try b.ret(result));
+        workers[slot] = try b.proc(&.{ list, x, index, elem_desc, list_desc }, try b.dyn(null, .frame_alloc, write), b.dynamic, .{ .dyn_result = result });
+    }
+    return workers;
+}
+
+test "issue 12889: the dev backend writes a list item without a list operation request" {
+    if (comptime !backend.host_lir_codegen_available) return;
+    var b = try Builder.init(.native);
+    defer b.deinit();
+    for (try buildListWriteWorkers(&b)) |worker| {
+        var codegen = try backend.HostLirCodeGen.init(allocator, &b.store, &b.layouts, .{}, .default);
+        defer codegen.deinit();
+        try codegen.emitProcFragment(worker);
+        for (codegen.getSymbolNames()) |symbol| {
+            try std.testing.expect(!std.mem.eql(u8, symbol, "roc_desc_list_op"));
+        }
+    }
+}
+
 /// A caller of `\(x) -> x`, a worker over a type variable whose type table
 /// is its one capture: the table's words describe the variable and the
-/// worker's argument record.
-fn buildDictionaryProgram(b: *Builder) TestError!LirProcSpecId {
-    const capture = try b.local(.opaque_ptr);
+/// worker's argument record. A transferring call moves the closure's unit
+/// into the worker as its reuse argument; otherwise the call borrows the
+/// closure, passes a null reuse argument, and the caller releases it.
+fn buildDictionaryProgram(b: *Builder, transfer: bool) TestError!LirProcSpecId {
     const table = try b.local(.opaque_ptr);
     const elem_desc = try b.local(.opaque_ptr);
     const args_desc = try b.local(.opaque_ptr);
     const args = try b.dynLocal(args_desc, .param);
     const x = try b.dynLocal(elem_desc, .view);
     const result = try b.dynLocal(elem_desc, .result);
-    const worker_body = try b.lowLevel(table, .erased_capture_load, &.{capture}, false, try b.dyn(elem_desc, .{ .table_entry = .{ .table = table, .index = 0 } }, try b.dyn(args_desc, .{ .table_entry = .{ .table = table, .index = 1 } }, try b.dyn(x, .{ .field_addr = .{ .base = args, .desc = args_desc, .field_index = .{ .immediate = 0 } } }, try b.ret(x)))));
-    const worker = try b.proc(&.{ args, capture }, worker_body, b.dynamic, .{ .dyn_result = result, .abi = .erased_record, .erased_capture_arg = capture });
+    const worker_body = try b.dyn(elem_desc, .{ .table_entry = .{ .table = table, .index = 0 } }, try b.dyn(args_desc, .{ .table_entry = .{ .table = table, .index = 1 } }, try b.dyn(x, .{ .field_addr = .{ .base = args, .desc = args_desc, .field_index = .{ .immediate = 0 } } }, try b.ret(x))));
+    const worker = try b.erasedWorker(args, table, result, worker_body);
 
     const record_layout = try b.layouts.putTuple(&.{b.layouts.getLayout(.i64)});
     const int_table = try b.local(.opaque_ptr);
@@ -1098,52 +1342,66 @@ fn buildDictionaryProgram(b: *Builder) TestError!LirProcSpecId {
     const record = try b.local(record_layout);
     const out = try b.local(.i64);
     const int_desc = boxy.desc.scalarDesc(.i64);
-    const call = try b.dyn(out, .{ .call_erased = .{ .closure = closure, .args = record } }, try b.decref(closure, try b.ret(out)));
+    const after = if (transfer) try b.ret(out) else try b.decref(closure, try b.ret(out));
+    const call = try b.dyn(out, .{ .call_erased = .{ .closure = closure, .args = record, .reuse_closure = transfer } }, after);
     const body = try b.static(int_table, .{ .table = &.{ int_desc, b.descs.args(&.{int_desc}) } }, try b.packClosure(closure, worker, int_table, try b.int(value, 31337, try b.store.addCFStmt(.{ .assign_struct = .{ .target = record, .fields = try b.span(&.{value}), .next = call } }, .test_fixture))));
     return b.proc(&.{}, body, .i64, .{});
 }
 
 test "boxy interpreter: a closure over a type table called through the erased record ABI" {
-    var b = try Builder.init(.native);
-    defer b.deinit();
-    const caller = try buildDictionaryProgram(&b);
+    for ([_]bool{ false, true }) |transfer| {
+        var b = try Builder.init(.native);
+        defer b.deinit();
+        const caller = try buildDictionaryProgram(&b, transfer);
 
-    var run: Run = undefined;
-    try run.init(&b);
-    defer run.deinit();
-    try std.testing.expectEqual(@as(i64, 31337), (try run.eval(caller, .i64)).value.read(i64));
-    try std.testing.expectEqual(@as(i64, 31337), (try run.eval(caller, .i64)).value.read(i64));
-    try run.env.checkForLeaks();
+        var run: Run = undefined;
+        try run.init(&b);
+        defer run.deinit();
+        try std.testing.expectEqual(@as(i64, 31337), (try run.eval(caller, .i64)).value.read(i64));
+        try std.testing.expectEqual(@as(i64, 31337), (try run.eval(caller, .i64)).value.read(i64));
+        try run.env.checkForLeaks();
+    }
 }
 
 test "boxy wasm: a closure over a type table called through the erased record ABI" {
-    var b = try Builder.init(.u32);
-    defer b.deinit();
-    try expectWasmInt(&b, try buildDictionaryProgram(&b), .i64, 31337);
+    for ([_]bool{ false, true }) |transfer| {
+        var b = try Builder.init(.u32);
+        defer b.deinit();
+        try expectWasmInt(&b, try buildDictionaryProgram(&b, transfer), .i64, 31337);
+    }
 }
 
 const TailProgram = struct {
     int_proc: LirProcSpecId,
     str_proc: LirProcSpecId,
+    leaf: LirProcSpecId,
 
-    fn build(b: *Builder) TestError!TailProgram {
+    fn build(b: *Builder, mixed: bool) TestError!TailProgram {
         const group = b.freshTailGroupId();
 
         // `leaf(x) = x`, entered by a frame-replacing call.
         const leaf_desc = try b.local(.opaque_ptr);
         const leaf_x = try b.dynLocal(leaf_desc, .param);
         const leaf_result = try b.dynLocal(leaf_desc, .result);
-        const leaf = try b.proc(&.{ leaf_x, leaf_desc }, try b.ret(leaf_x), b.dynamic, .{ .dyn_result = leaf_result, .tail_group = group });
+        const leaf = try b.proc(&.{ leaf_x, leaf_desc }, try b.ret(leaf_x), b.dynamic, .{ .dyn_result = leaf_result, .tail_group = group, .tail_carry = mixed });
 
-        // `hop(x) = leaf(copy of x)`: the copy lives in `hop`'s own frame, which
-        // the call to `leaf` replaces.
+        // The relay receives either an ordinary caller's address or a live
+        // carry. Reading the heap string at the leaf checks the handoff.
+        const relay_desc = try b.local(.opaque_ptr);
+        const relay_x = try b.dynLocal(relay_desc, .param);
+        const relay_out = try b.dynLocal(relay_desc, .result);
+        const relay_body = try b.tailCall(if (mixed) .transfer else .forward, relay_out, leaf, &.{ relay_x, relay_desc }, try b.ret(relay_out));
+        const relay = try b.proc(&.{ relay_x, relay_desc }, relay_body, b.dynamic, .{ .dyn_result = relay_out, .tail_group = group, .tail_carry = mixed });
+
+        // In the mixed group the first edge must relocate its frame copy.
         const desc = try b.local(.opaque_ptr);
         const x = try b.dynLocal(desc, .param);
         const result = try b.dynLocal(desc, .result);
         const copy = try b.dynLocal(desc, .frame);
         const out = try b.dynLocal(desc, .frame);
-        const hop_body = try b.dyn(null, .frame_alloc, try b.dyn(copy, .{ .copy = .{ .src = x, .desc = desc } }, try b.tailCall(out, leaf, &.{ copy, desc }, try b.ret(out))));
-        const hop = try b.proc(&.{ x, desc }, hop_body, b.dynamic, .{ .dyn_result = result, .tail_group = group });
+        const call = try b.tailCall(if (mixed) .relocate else .forward, out, relay, &.{ if (mixed) copy else x, desc }, try b.ret(out));
+        const hop_body = try b.dyn(null, .frame_alloc, if (mixed) try b.dyn(copy, .{ .copy = .{ .src = x, .desc = desc } }, call) else call);
+        const hop = try b.proc(&.{ x, desc }, hop_body, b.dynamic, .{ .dyn_result = result, .tail_group = group, .tail_carry = mixed });
 
         const str_desc = try b.local(.opaque_ptr);
         const left = try b.local(.str);
@@ -1158,31 +1416,44 @@ const TailProgram = struct {
         const int_out = try b.local(.i64);
         const int_body = try b.static(int_desc, .{ .desc = boxy.desc.scalarDesc(.i64) }, try b.int(int_arg, 77, try b.call(int_out, hop, &.{ int_arg, int_desc }, try b.ret(int_out))));
         const int_proc = try b.proc(&.{}, int_body, .i64, .{});
-        return .{ .int_proc = int_proc, .str_proc = str_proc };
+        return .{ .int_proc = int_proc, .str_proc = str_proc, .leaf = leaf };
     }
 };
 
-test "boxy interpreter: a frame-replacing call moves a dynamic argument out of the replaced frame" {
-    var b = try Builder.init(.native);
-    defer b.deinit();
-    const program = try TailProgram.build(&b);
+test "issue 13364: interpreter, LLVM and dev forward dynamic bytes and transfer their carry" {
+    for ([_]bool{ false, true }) |mixed| {
+        var b = try Builder.init(.native);
+        defer b.deinit();
+        const program = try TailProgram.build(&b, mixed);
+        if (comptime backend.host_lir_codegen_available) {
+            var codegen = try backend.HostLirCodeGen.init(allocator, &b.store, &b.layouts, .{}, .default);
+            defer codegen.deinit();
+            try codegen.emitProcFragment(program.leaf);
+            const frees = for (codegen.getSymbolNames()) |symbol| {
+                if (std.mem.eql(u8, symbol, "roc_desc_carry_free")) break true;
+            } else false;
+            try std.testing.expectEqual(mixed, frees);
+        }
 
-    var run: Run = undefined;
-    try run.init(&b);
-    defer run.deinit();
-    try std.testing.expectEqual(@as(i64, 77), (try run.eval(program.int_proc, .i64)).value.read(i64));
-    const str_result = try run.eval(program.str_proc, .str);
-    try std.testing.expectEqualStrings("a string long enough to live on the heap, moved by a tail call", readStr(str_result.value));
-    run.interpreter.dropValue(str_result.value, .str);
-    try run.env.checkForLeaks();
+        var run: Run = undefined;
+        try run.init(&b);
+        defer run.deinit();
+        try std.testing.expectEqual(@as(i64, 77), (try run.eval(program.int_proc, .i64)).value.read(i64));
+        const str_result = try run.eval(program.str_proc, .str);
+        try std.testing.expectEqualStrings("a string long enough to live on the heap, moved by a tail call", readStr(str_result.value));
+        run.interpreter.dropValue(str_result.value, .str);
+        try run.env.checkForLeaks();
+    }
 }
 
-test "boxy wasm: a frame-replacing call moves a dynamic argument out of the replaced frame" {
-    var b = try Builder.init(.u32);
-    defer b.deinit();
-    const program = try TailProgram.build(&b);
-    try expectWasmInt(&b, program.int_proc, .i64, 77);
-    try expectWasmStr(&b, program.str_proc, "a string long enough to live on the heap, moved by a tail call");
+test "issue 13364: wasm tail driver forwards dynamic bytes and transfers their carry" {
+    for ([_]bool{ false, true }) |mixed| {
+        var b = try Builder.init(.u32);
+        defer b.deinit();
+        const program = try TailProgram.build(&b, mixed);
+        try expectWasmInt(&b, program.int_proc, .i64, 77);
+        try expectWasmStr(&b, program.str_proc, "a string long enough to live on the heap, moved by a tail call");
+    }
 }
 
 /// Return a one-field generic record either directly in the caller's result
@@ -1250,7 +1521,6 @@ test "boxy wasm dynamic returns preserve a heap string in either result storage"
 /// direct owned parameter and the original record/view, caller reuse, and
 /// the deferred runtime's copy out of the caller's frame.
 fn buildUnaryArgumentProgram(b: *Builder, dynamic: bool, reuse: bool, deferred: bool, direct_entry: bool) TestError!LirProcSpecId {
-    const capture = try b.local(.opaque_ptr);
     const table = try b.local(.opaque_ptr);
     const elem_desc = try b.local(.opaque_ptr);
     const args_desc = try b.local(.opaque_ptr);
@@ -1258,8 +1528,8 @@ fn buildUnaryArgumentProgram(b: *Builder, dynamic: bool, reuse: bool, deferred: 
     const x = if (direct_entry) args else try b.dynLocal(elem_desc, .view);
     const result = try b.dynLocal(elem_desc, .result);
     const use_arg = if (direct_entry) try b.ret(x) else try b.dyn(args_desc, .{ .table_entry = .{ .table = table, .index = 1 } }, try b.dyn(x, .{ .field_addr = .{ .base = args, .desc = args_desc, .field_index = .{ .immediate = 0 } } }, try b.ret(x)));
-    const worker_body = try b.lowLevel(table, .erased_capture_load, &.{capture}, false, try b.dyn(elem_desc, .{ .table_entry = .{ .table = table, .index = 0 } }, use_arg));
-    const worker = try b.proc(&.{ args, capture }, worker_body, b.dynamic, .{ .dyn_result = result, .abi = .erased_record, .erased_capture_arg = capture });
+    const worker_body = try b.dyn(elem_desc, .{ .table_entry = .{ .table = table, .index = 0 } }, use_arg);
+    const worker = try b.erasedWorker(args, table, result, worker_body);
 
     const desc = try b.local(.opaque_ptr);
     const desc_table = try b.local(.opaque_ptr);
@@ -1270,12 +1540,15 @@ fn buildUnaryArgumentProgram(b: *Builder, dynamic: bool, reuse: bool, deferred: 
     const arg = if (dynamic) try b.dynLocal(desc, .frame) else joined;
     const out = try b.local(.str);
     const final = if (reuse) try b.local(.str) else out;
-    // A deferred call owns one reference to the closure until it is driven.
-    var next = if (deferred) try b.ret(final) else try b.decref(closure, try b.ret(final));
+    // The closure dies at the call, which moves its unit into the worker as
+    // the reuse argument; a deferred call's pending record carries the unit
+    // until the call is driven.
+    var next = try b.ret(final);
     if (reuse) next = try b.lowLevel(final, .str_concat, &.{ out, joined }, false, try b.decref(joined, next));
     next = try b.dyn(out, .{ .call_erased = .{
         .closure = closure,
         .args = arg,
+        .reuse_closure = true,
         .deferred = deferred,
         .drive = if (deferred) .always else .none,
     } }, next);
