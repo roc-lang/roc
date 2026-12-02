@@ -42,8 +42,9 @@ nightly `fuzz-link` job in `.github/workflows/ci_zig.yml` links every target.
 `test/fuzzing/corpus/<target>/` holds a small checked-in corpus per fuzz target:
 `seed-*` inputs and past crash reproducers: `issue-<number>.roc` is the input
 of a crash filed on roc-lang/roc, `dashboard-*` a crash or hang sample from the
-roc-compiler-fuzz dashboard, and `pr13630-*` a crashing program described in
-PR #13630. Every input must run without crashing.
+roc-compiler-fuzz dashboard, `pr13630-*` a crashing program described in
+PR #13630, and `oracle-*` an input that the formatter meaning oracle
+(`fmt.formattingPreservesMeaning`) rejected when it was added. Every input must run without crashing.
 
 ```sh
 zig build run-test-fuzz-corpus                       # every target

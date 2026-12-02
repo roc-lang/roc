@@ -4942,7 +4942,8 @@ const Formatter = struct {
                     fmt.setInlineCommentSeparator();
                 }
                 try fmt.push('#');
-                const comment_text = between_text[comment_start..comment_end];
+                // Trailing spaces and tabs would end the output line in whitespace.
+                const comment_text = std.mem.trimEnd(u8, between_text[comment_start..comment_end], " \t");
                 // Add space after # unless next char is space or # (preserves ## doc comments and ### separators)
                 if (!isShebang(start + i, comment_text) and comment_text.len > 0 and comment_text[0] != ' ' and comment_text[0] != '#') {
                     try fmt.push(' ');
@@ -5015,7 +5016,8 @@ const Formatter = struct {
                     fmt.setInlineCommentSeparator();
                 }
                 try fmt.push('#');
-                const comment_text = between_text[comment_start..comment_end];
+                // Trailing spaces and tabs would end the output line in whitespace.
+                const comment_text = std.mem.trimEnd(u8, between_text[comment_start..comment_end], " \t");
                 // Preserve shebangs and doc-comment markers.
                 if (!isShebang(start_offset + i, comment_text) and comment_text.len > 0 and comment_text[0] != ' ' and comment_text[0] != '#') {
                     try fmt.push(' ');
@@ -11006,4 +11008,20 @@ test "meaning oracle rejects groupings nested deeper than the input's" {
     try expectMeaningChanged(error.GroupingsDeepened, "x = a\n", "x = ((a))\n", .{});
     try expectMeaningChanged(error.GroupingsDeepened, "x = (a)\n", "x = ((a))\n", .{});
     try expectMeaningChanged(error.GroupingsDeepened, "m : S -> r\n", "m : ((S)) -> r\n", .{});
+}
+
+test "comments lose trailing tabs as well as spaces" {
+    try expectFormatsPreservingAst("# a\t\nx = 1\n", "# a\nx = 1\n", .{});
+    try expectFormatsPreservingAst("x = 1 #\t \n", "x = 1 #\n", .{});
+    try expectFormatsPreservingAst("x = [\n\t1, # a \t\n]\n", "x = [\n\t1, # a\n]\n", .{});
+}
+
+test "legacy arrow to a record field migrates to a pipe to that field" {
+    // `->` reads `rec.f` as a field access, as `|>` does, so the migrated
+    // pipe calls the same field.
+    try expectFormatsPreservingAst("x = \"h\"->d.e()", "x = \"h\" |> d.e\n", .{});
+    try expectFormatsPreservingAst("x = \"h\"->d.e", "x = \"h\" |> d.e\n", .{});
+    try expectFormatsPreservingAst("x = \"h\"->d.e(1)", "x = \"h\" |> (d.e)(1)\n", .{});
+    try expectFormatsPreservingAst("x = a->d.e.f", "x = (a |> d.e).f\n", .{});
+    try expectFormatsPreservingAst("x = a->pf.Stdout.line!", "x = a |> pf.Stdout.line!\n", .{});
 }
