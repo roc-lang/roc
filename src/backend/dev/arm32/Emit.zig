@@ -351,6 +351,11 @@ pub fn Emit(comptime machine_abi: Abi) type {
             try self.dataProc(.al, .mvn, false, dst, .r0, .{ .imm = imm });
         }
 
+        /// MVN<cond> rd, #imm (rd = ~imm)
+        pub fn mvnRegModImmCond(self: *Self, cond: Condition, dst: GeneralReg, imm: ModImm) Allocator.Error!void {
+            try self.dataProc(cond, .mvn, false, dst, .r0, .{ .imm = imm });
+        }
+
         /// MVN rd, rm (rd = ~rm)
         pub fn mvnRegReg(self: *Self, dst: GeneralReg, src: GeneralReg) Allocator.Error!void {
             try self.dataProc(.al, .mvn, false, dst, .r0, .{ .reg = src });
