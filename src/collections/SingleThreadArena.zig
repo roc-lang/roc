@@ -23,6 +23,12 @@ const Alignment = std.mem.Alignment;
 
 const SingleThreadArena = @This();
 
+/// Whether this build hunts stale borrows. A Debug arena never changes an
+/// allocation's length in place and never reclaims a freed allocation, so a
+/// list in the arena moves on every growth, and the backing it left keeps the
+/// `undefined` bytes `Allocator.free` filled it with until the arena resets.
+const hunt_stale_borrows = @import("builtin").mode == .debug;
+
 child_allocator: Allocator,
 state: State,
 
@@ -99,6 +105,31 @@ pub fn queryCapacity(arena: SingleThreadArena) usize {
         size += node.capacity - @sizeOf(BufNode);
     }
     return size;
+}
+
+/// A position in the arena, for `restore` to return to.
+pub const Mark = State;
+
+/// The arena's current position. Everything allocated after it is released
+/// together by `restore`.
+pub fn mark(arena: *const SingleThreadArena) Mark {
+    return arena.state;
+}
+
+/// Release every allocation made since `position`, which must be a mark of
+/// this arena not yet released by an earlier `restore` to an older mark.
+/// Memory allocated before the mark stays valid, so the caller must not have
+/// grown such an allocation since the mark: the restore hands its growth back
+/// to the arena.
+pub fn restore(arena: *SingleThreadArena, position: Mark) void {
+    if (pass_through) return;
+    var it = arena.state.first;
+    while (it != position.first) {
+        const node = it orelse unreachable; // a mark of this arena names a chunk still on its list
+        it = node.next;
+        arena.child_allocator.rawFree(fullSlice(node), buf_node_align, @returnAddress());
+    }
+    arena.state = position;
 }
 
 /// How `reset` should treat the arena's existing chunks.
@@ -218,6 +249,7 @@ fn alloc(ctx: *anyopaque, n: usize, alignment: Alignment, ret_addr: usize) ?[*]u
 fn resize(ctx: *anyopaque, buf: []u8, alignment: Alignment, new_len: usize, ret_addr: usize) bool {
     const arena: *SingleThreadArena = @ptrCast(@alignCast(ctx));
     if (pass_through) return arena.child_allocator.rawResize(buf, alignment, new_len, ret_addr);
+    if (hunt_stale_borrows) return new_len == buf.len;
 
     const cur_node = arena.state.first orelse return false;
     const cur_buf = usableBuf(cur_node);
@@ -244,6 +276,7 @@ fn remap(ctx: *anyopaque, buf: []u8, alignment: Alignment, new_len: usize, ret_a
 fn free(ctx: *anyopaque, buf: []u8, alignment: Alignment, ret_addr: usize) void {
     const arena: *SingleThreadArena = @ptrCast(@alignCast(ctx));
     if (pass_through) return arena.child_allocator.rawFree(buf, alignment, ret_addr);
+    if (hunt_stale_borrows) return;
 
     const cur_node = arena.state.first orelse return;
     const cur_buf = usableBuf(cur_node);
@@ -299,7 +332,37 @@ test "retain_capacity preheats a single chunk" {
     try std.testing.expect(arena.queryCapacity() >= 8192);
 }
 
+test "restore releases what was allocated after the mark" {
+    var arena = SingleThreadArena.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const kept = try a.alloc(u8, 32);
+    @memset(kept, 7);
+    const position = arena.mark();
+
+    // Grow well past the current chunk so later chunks are chained.
+    for (0..64) |_| _ = try a.alloc(u8, 4096);
+    const grown = arena.queryCapacity();
+
+    arena.restore(position);
+    try std.testing.expect(arena.queryCapacity() < grown);
+    try std.testing.expectEqual(position.end_index, arena.state.end_index);
+    for (kept) |byte| try std.testing.expectEqual(@as(u8, 7), byte);
+    // The arena bumps on from the mark.
+    _ = try a.alloc(u8, 8);
+
+    // A restore to a mark taken on an empty arena releases every chunk.
+    var empty = SingleThreadArena.init(std.testing.allocator);
+    defer empty.deinit();
+    const start = empty.mark();
+    _ = try empty.allocator().alloc(u8, 100);
+    empty.restore(start);
+    try std.testing.expectEqual(@as(usize, 0), empty.queryCapacity());
+}
+
 test "free reclaims only the most recent allocation" {
+    if (hunt_stale_borrows) return error.SkipZigTest;
     var arena = SingleThreadArena.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -319,6 +382,7 @@ test "free reclaims only the most recent allocation" {
 }
 
 test "resize grows and shrinks the latest allocation" {
+    if (hunt_stale_borrows) return error.SkipZigTest;
     var arena = SingleThreadArena.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -327,4 +391,21 @@ test "resize grows and shrinks the latest allocation" {
     try std.testing.expect(a.resize(buf, 16));
     buf.len = 16;
     try std.testing.expect(a.resize(buf, 4));
+}
+
+test "a Debug arena moves a growing list and keeps the backing it left" {
+    if (!hunt_stale_borrows) return error.SkipZigTest;
+    var arena = SingleThreadArena.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var list: std.ArrayList(u32) = .empty;
+    try list.append(a, 7);
+    const stale = list.items;
+    try std.testing.expect(!a.resize(std.mem.sliceAsBytes(list.allocatedSlice()), 64));
+    try list.ensureTotalCapacityPrecise(a, list.capacity + 1);
+    try std.testing.expect(stale.ptr != list.items.ptr);
+    try std.testing.expectEqual(@as(u32, 0xAAAAAAAA), stale[0]);
+    const next = try a.alloc(u32, 1);
+    try std.testing.expect(next.ptr != stale.ptr);
 }

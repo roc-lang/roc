@@ -85,7 +85,9 @@ pub const std_options_debug_threaded_io: *std.Io.Threaded = &debug_threaded_io_i
 const build_options = @import("build_options");
 const shim_symbols = @import("builtins").shim_symbols;
 const Sha256Rounds = @import("builtins").sha256.Rounds;
+const Utf8Kernel = @import("builtins").utf8.Kernel;
 const base = @import("base");
+const collections = @import("collections");
 const dev_diagnostics = base.dev_diagnostics;
 const reporting = @import("reporting");
 const parse = @import("parse");
@@ -150,10 +152,18 @@ const watch_mod = if (builtin.target.cpu.arch == .wasm32) struct {
 } else @import("watch");
 
 const cli_args = @import("cli_args.zig");
+const lowering_policy = @import("lowering_policy.zig");
+const PlatformEntrypointArtifact = lowering_policy.PlatformEntrypointArtifact;
+const CheckedLirRoots = lowering_policy.CheckedLirRoots;
+const checkedRuntimeLoweringConfig = lowering_policy.checkedRuntimeLoweringConfig;
+const postCheckInlineModeForOpt = lowering_policy.postCheckInlineModeForOpt;
+const specConstrCloneInliningForOpt = lowering_policy.specConstrCloneInliningForOpt;
+const inlineExpectModeForOpt = lowering_policy.inlineExpectModeForOpt;
 const default_app = @import("default_app.zig");
 const install_store = @import("install.zig");
 const host_symbols = @import("host_symbols.zig");
 const link_artifacts = @import("link_artifacts.zig");
+const test_outcome_file = @import("test_outcome_file.zig");
 const roc_target = @import("target.zig");
 const target_selection = @import("target_selection.zig");
 pub const targets_validator = @import("targets_validator.zig");
@@ -172,6 +182,7 @@ const renderProblem = cli_context.renderProblem;
 comptime {
     if (builtin.is_test) {
         std.testing.refAllDecls(cli_args);
+        std.testing.refAllDecls(@import("loc.zig"));
         std.testing.refAllDecls(default_app);
         std.testing.refAllDecls(progress);
         std.testing.refAllDecls(targets_validator);
@@ -179,19 +190,43 @@ comptime {
         std.testing.refAllDecls(platform_validation);
         std.testing.refAllDecls(cli_context);
         std.testing.refAllDecls(cli_problem);
-        std.testing.refAllDecls(pack_store);
-        std.testing.refAllDecls(completed_test);
         std.testing.refAllDecls(link_artifacts);
+        std.testing.refAllDecls(test_outcome_file);
         std.testing.refAllDecls(@import("builder.zig"));
         std.testing.refAllDecls(@import("host_symbols.zig"));
+        std.testing.refAllDecls(host_prelink);
+        std.testing.refAllDecls(@import("elf_pie_test.zig"));
+        std.testing.refAllDecls(macho_host_prelink);
+        std.testing.refAllDecls(macho_patch_link);
+        std.testing.refAllDecls(coff_host_prelink);
+        std.testing.refAllDecls(coff_import_library);
+        std.testing.refAllDecls(coff_patch_link);
+        std.testing.refAllDecls(run_image_link);
+        std.testing.refAllDecls(@import("patch_fanout.zig"));
+        std.testing.refAllDecls(@import("link_output.zig"));
+        std.testing.refAllDecls(patch_link);
+        std.testing.refAllDecls(wasm_link);
+        std.testing.refAllDecls(wasm_host_image);
         std.testing.refAllDecls(@import("test/platform_config.zig"));
         std.testing.refAllDecls(@import("ReplLine.zig"));
         std.testing.refAllDecls(@import("ReplSession.zig"));
         std.testing.refAllDecls(@import("macho/DyldExportStrip.zig"));
+        std.testing.refAllDecls(@import("macho/DwarfSplice.zig"));
     }
 }
 const linker = @import("linker.zig");
-const pack_store = @import("pack_store.zig");
+const fast_dev_link = @import("fast_dev_link.zig");
+const host_prelink = @import("host_prelink.zig");
+const patch_link = @import("patch_link.zig");
+const macho_host_prelink = @import("macho/HostPrelink.zig");
+const macho_patch_link = @import("macho/PatchLink.zig");
+const coff_host_prelink = @import("coff/HostPrelink.zig");
+const coff_import_library = @import("coff/ImportLibrary.zig");
+const coff_patch_link = @import("coff/PatchLink.zig");
+const wasm_link = @import("wasm_link.zig");
+const wasm_host_image = @import("wasm_host_image.zig");
+const run_image_link = @import("run_image_link.zig");
+const unit_walk = @import("unit_walk.zig");
 const builder = @import("builder.zig");
 const llvm_codegen = @import("llvm_codegen");
 
@@ -230,17 +265,13 @@ const CliBuildEnvOptions = struct {
     timings: bool = false,
     resolution_config: compile.package_resolution.Config = .{},
     track_watch_inputs: bool = false,
-    /// Release modules' solver type stores once checking finishes. Set by the
-    /// commands that read no solver types after compiling (check, build, run,
-    /// and test); see `BuildEnv.release_checked_solver_types`.
-    release_checked_solver_types: bool = false,
-    /// The command publishing the compile-time pack of the program it checks,
-    /// which compile-time evaluation then gathers as its levels run; null when
-    /// the command publishes none.
-    compile_time_pack_publisher: ?pack_store.CompileTimePublisher = null,
     source_dir_override: ?[]const u8 = null,
     post_check_publication_mode: compile.build.PostCheckPublicationMode = .executable_artifacts,
     runtime_lowering: ?compile.build.RuntimeLoweringConfig = null,
+    /// The command's compile-time and runtime strategy
+    /// (`Coordinator.specialization_strategy`). Commands without a runtime
+    /// consumer default to `.boxy` but may explicitly select `.lss`.
+    specialization_strategy: base.SpecializationStrategy,
     /// The bundle URL a URL/installed root came from; becomes the root's
     /// package identity in place of the extracted path.
     root_source_url: ?[]const u8 = null,
@@ -263,7 +294,7 @@ fn initCliBuildEnv(ctx: *CliCtx, opts: CliBuildEnvOptions) InitCliBuildEnvError!
     // Arena-owned so the path outlives the returned BuildEnv, which borrows it.
     const cwd = try std.Io.Dir.cwd().realPathFileAlloc(ctx.io.std_io, ".", ctx.arena);
 
-    var build_env = try BuildEnv.init(ctx.gpa, mode, thread_count, roc_target.host_cpu.nativeTarget(), cwd, ctx.io.std_io);
+    var build_env = try BuildEnv.init(ctx.gpa, mode, thread_count, roc_target.host_cpu.nativeTarget(), cwd, ctx.io.std_io, opts.specialization_strategy);
     errdefer build_env.deinit();
 
     build_env.compiler_version = build_options.compiler_compatibility_id;
@@ -271,8 +302,9 @@ fn initCliBuildEnv(ctx: *CliCtx, opts: CliBuildEnvOptions) InitCliBuildEnvError!
     build_env.detailed_monotype_diagnostics = opts.timings;
     build_env.resolution_config = opts.resolution_config;
     build_env.setWatchInputTracking(opts.track_watch_inputs);
-    build_env.release_checked_solver_types = opts.release_checked_solver_types;
     build_env.setPostCheckPublicationMode(opts.post_check_publication_mode);
+    build_env.boxy_object_lowering = lowering_policy.compileTimeObjectLowering(inProcessUnitTarget());
+    build_env.boxy_object_lowering.?.embedded = embeddedBoxyUnits();
     if (opts.runtime_lowering) |config| build_env.setRuntimeLowering(config);
     if (opts.source_dir_override) |source_dir| {
         build_env.setRootSourceDirOverride(source_dir);
@@ -291,146 +323,27 @@ fn initCliBuildEnv(ctx: *CliCtx, opts: CliBuildEnvOptions) InitCliBuildEnvError!
     }
     if (!opts.no_cache) {
         try build_env.enableDefaultCacheManager(opts.verbose_cache);
-        try attachCompileTimeObjectCache(ctx, &build_env, opts.verbose_cache, opts.compile_time_pack_publisher);
     }
 
     return build_env;
 }
 
-/// The object cache every command's compile-time evaluation reads: the host's
-/// dev-policy packs, whose procedures run expects, so the evaluator can run
-/// their code in place of compiling it.
-const CompileTimeObjectCache = struct {
-    allocator: Allocator,
-    io: std.Io,
-    /// The host's dev packs, which compile-time evaluation publishes its own
-    /// programs' code into too.
-    store: pack_store.Store,
-    packs: pack_store.LoadedPacks,
-    /// The optimized object packs a linked dev build for the host offers its
-    /// runtime program (`pack_store.Pending.linked_stores`).
-    linked_stores: ?*const pack_store.LinkedStores = null,
-    /// What this command's compile-time pack is written from, gathered as the
-    /// evaluation's levels run, when the command publishes one.
-    pack_parts: ?CompileTimePackParts = null,
-    build_env: ?*BuildEnv = null,
-    explicit_artifacts: []const *const check.CheckedArtifact.CheckedModuleArtifact = &.{},
-
-    fn bind(context: *anyopaque, build_env: *BuildEnv) void {
-        const self: *CompileTimeObjectCache = @ptrCast(@alignCast(context));
-        self.build_env = build_env;
-        self.packs.pending = .{
-            .store = &self.store,
-            .linked_stores = self.linked_stores,
-            .io = self.io,
-            .build_env = build_env,
-            .explicit_artifacts = self.explicit_artifacts,
-        };
-    }
-
-    fn deinit(context: *anyopaque) void {
-        const self: *CompileTimeObjectCache = @ptrCast(@alignCast(context));
-        if (self.pack_parts) |*parts| parts.deinit();
-        self.packs.deinit();
-        self.store.deinit();
-        self.allocator.destroy(self);
-    }
-};
-
-/// The offers of this command's compile-time pack, gathered from each
-/// evaluation level while its code exists (`eval.CompileTimeFinalization.StageSink`);
-/// the pack's code is the code evaluation ran (`CompletedStages.excerpts`).
-const CompileTimePackParts = struct {
-    offers: PackOffers,
-    /// The command the pack is published by, which its key names.
-    publisher: pack_store.CompileTimePublisher,
-    /// Whether any level has a keyed specialization to offer.
-    has_keyed: bool = false,
-    /// Where the pack goes, decided at the first level: null when the
-    /// program has no place for one or the store already holds it.
-    destination: ?Destination = undefined,
-    decided: bool = false,
-
-    const Destination = struct {
-        placement: BuildEnv.PackPlacement,
-        key: [32]u8,
-    };
-
-    fn decideDestination(cache: *CompileTimeObjectCache, publisher: pack_store.CompileTimePublisher) Allocator.Error!?Destination {
-        const build_env = cache.build_env orelse return null;
-        // A test plan supplies its own checked owner, including package roots.
-        const root_artifact = switch (publisher.command) {
-            .test_run => if (build_env.runtime_lowering) |config| config.root_module else null,
-            .build, .check => if (build_env.getExecutableRootSemanticData()) |root| root.checked_artifact else null,
-        } orelse return null;
-        const placement = pack_store.programPackPlacement(build_env, root_artifact) orelse return null;
-        const key = pack_store.compileTimePackKey(root_artifact.codeGenerationKey().bytes, publisher);
-        if (try cache.store.hasIndexed(placement.origin, placement.identity, key)) return null;
-        return .{ .placement = placement, .key = key };
-    }
-
-    fn deinit(self: *CompileTimePackParts) void {
-        self.offers.deinit();
-    }
-
-    fn acceptStage(
-        context: *anyopaque,
-        stage: *const lir.CheckedPipeline.LoweredProgram,
-        comptime_reads: *const lir.CheckedPipeline.SpecComptimeReads,
-    ) Allocator.Error!void {
-        const cache: *CompileTimeObjectCache = @ptrCast(@alignCast(context));
-        const self = if (cache.pack_parts) |*parts| parts else unreachable; // the stage sink is installed only alongside pack_parts
-        if (!self.decided) {
-            self.destination = try decideDestination(cache, self.publisher);
-            self.decided = true;
-        }
-        if (self.destination == null) return;
-        if (stage.lir_result.spec_procs.items.len != 0) self.has_keyed = true;
-        try self.offers.addProgram(stage, comptime_reads);
-    }
-};
-
-/// The compile-time object cache, when a build's own runtime packs are the
-/// same procedure domain. Final-output stores remain target-specific.
-fn sharedCompileTimeObjectCache(build_env: *BuildEnv, target: RocTarget, opt: cli_args.OptLevel) ?*CompileTimeObjectCache {
-    if (opt != .dev or !backend.dev.NativeProcDomain.init(target, .lss).compatible(backend.dev.NativeProcDomain.init(RocTarget.detectNative(), .lss))) return null;
-    const owner = build_env.compile_time_object_cache_owner orelse return null;
-    const cache: *CompileTimeObjectCache = @ptrCast(@alignCast(owner.context));
-    return cache;
+/// The target of every unit whose code runs in the compiler's own process:
+/// compile-time evaluation's objects, `roc test`'s test units and a glue
+/// spec's units. It is the native target at the CPU level this machine
+/// executes, so a baseline machine never runs code compiled above its level,
+/// and the three share the units they have in common.
+fn inProcessUnitTarget() RocTarget {
+    return roc_target.host_cpu.nativeTarget();
 }
 
-fn attachCompileTimeObjectCache(ctx: *CliCtx, build_env: *BuildEnv, verbose: bool, publisher: ?pack_store.CompileTimePublisher) Allocator.Error!void {
-    const store_config = CacheConfig{ .enabled = true, .verbose = verbose, .roc_ctx = ctx.coreCtx() };
-    var store = pack_store.Store.init(ctx.gpa, store_config, RocTarget.detectNative(), @tagName(cli_args.OptLevel.dev)) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        // Without a cache root there is no cache to read.
-        error.NoHomeDirectory => return,
-    };
-    errdefer store.deinit();
-    const cache = try ctx.gpa.create(CompileTimeObjectCache);
-    cache.* = .{
-        .allocator = ctx.gpa,
-        .io = ctx.io.std_io,
-        .store = store,
-        .packs = pack_store.LoadedPacks.init(ctx.gpa),
-        .pack_parts = if (publisher) |by| .{ .offers = PackOffers.init(ctx.gpa, true), .publisher = by } else null,
-    };
-    // One heap-owned collection supplies both lookup offers and splice artifacts.
-    // Runtime sharing must retain this exact provider, not merely its host domain.
-    build_env.setCompileTimeObjectCache(.{
-        .spec_cache = cache.packs.specCacheLookup(),
-        .splice_source = cache.packs.spliceSource(),
-        .stage_sink = if (publisher != null) .{ .context = cache, .accept = CompileTimePackParts.acceptStage } else null,
-    }, .{
-        .context = cache,
-        .bind = CompileTimeObjectCache.bind,
-        .deinit = CompileTimeObjectCache.deinit,
-    });
+test "units run in the compiler's process are compiled for the CPU level this machine executes" {
+    try std.testing.expectEqual(roc_target.host_cpu.level(), inProcessUnitTarget().cpuLevel());
+    try std.testing.expectEqual(inProcessUnitTarget(), lowering_policy.compileTimeObjectLowering(inProcessUnitTarget()).target);
 }
 
 const CacheManager = compile.CacheManager;
 const CacheConfig = compile.CacheConfig;
-const cache_config_mod = compile.config;
 const backend = @import("backend");
 const layout = @import("layout");
 const docs = @import("docs");
@@ -525,6 +438,7 @@ const CliMainError =
         Crash,
         DivisionByZero,
         DepsFailed,
+        LocFailed,
         DocsFailed,
         EmptyArchive,
         EntrypointNotFound,
@@ -581,7 +495,7 @@ const CliMainError =
         WriteFailed,
     };
 
-/// Shim archive kind used by cached host executables.
+/// Shim archive kind used by host executables.
 const ShimLibraryKind = enum {
     lir,
     machine_code,
@@ -668,6 +582,19 @@ fn shimLibraryCacheFilename(ctx: *CliCtx, kind: ShimLibraryKind, target: RocTarg
         std.fmt.allocPrint(ctx.arena, "lib{s}_{s}_{s}.a", .{ stem, @tagName(target), digest_hex[0..] });
 }
 
+/// The Boxy unit entries the compiler's build linked into `roc`: the
+/// Builtin module's unit for the target `roc` runs on, built by
+/// src/build/builtin_unit.zig, or none (design.md "Embedded Units").
+fn embeddedBoxyUnits() compile.boxy_embedded_units.Units {
+    if (builtin.is_test) return .none;
+    const linked = struct {
+        extern const roc_embedded_boxy_units: u8 align(compile.boxy_embedded_units.alignment);
+        extern const roc_embedded_boxy_units_len: usize;
+    };
+    const table: [*]align(compile.boxy_embedded_units.alignment) const u8 = @ptrCast(&linked.roc_embedded_boxy_units);
+    return .{ .table = table[0..linked.roc_embedded_boxy_units_len] };
+}
+
 /// The link inputs embedded in `roc` for one target. Cross-compilation
 /// inputs live under `targets/<name>/` in the embedded assets; a target
 /// without its own builtins uses the native ones.
@@ -677,6 +604,11 @@ const EmbeddedTargetObjects = struct {
     /// `roc build --opt=dev` to link the app object with builtins.
     builtins_extern: []const u8,
     builtins_extern_digest: [32]u8,
+    /// The Boxy runtime (`roc_desc_*`), which a `--specialize=no` program
+    /// the dev backend compiled links next to the builtins. Null for targets
+    /// whose backend emits no calls to it.
+    boxy_runtime: ?[]const u8 = null,
+    boxy_runtime_digest: ?[32]u8 = null,
     /// The default platform's runtime library object.
     default_runtime: ?[]const u8 = null,
     /// The default platform's executable object.
@@ -691,18 +623,15 @@ const EmbeddedTargetObjects = struct {
     default_compiler_rt: ?[]const u8 = null,
     default_compiler_rt_digest: ?[32]u8 = null,
     default_compiler_rt_link_digest: ?[32]u8 = null,
-    /// Prebuilt boxy runtime object (the `roc_boxy_*` C-ABI wrappers plus
-    /// `roc_boxy_init_embedded`), linked by `roc build --opt=dev` into
-    /// programs that emit boxy statements. Shipped for every target that
-    /// carries its own builtins, so a standalone dev build of a generic
-    /// program works wherever a standalone dev build works at all.
-    boxy_runtime: ?[]const u8 = null,
-    boxy_runtime_digest: ?[32]u8 = null,
     /// A wasm target's builtins and boxy runtime for platforms that reserve
     /// low memory, whose runtime functions check the stack bounds wherever
     /// they recurse (`builtins.stack_guard`).
     builtins_extern_stack_checked: ?[]const u8 = null,
     boxy_runtime_stack_checked: ?[]const u8 = null,
+    /// The builtins and the Boxy runtime as one unit image
+    /// (`backend.dev.UnitImage`, converted by src/build/support_image.zig),
+    /// for the targets a fast dev link serves.
+    support_image: ?[]const u8 = null,
 
     const DefaultPlatform = enum { none, runtime, runtime_and_compiler_rt };
 
@@ -713,6 +642,8 @@ const EmbeddedTargetObjects = struct {
     const native: EmbeddedTargetObjects = .{
         .builtins_extern_digest = embeddedBlake3("builtins_extern_native"),
         .builtins_extern = embedded(if (builtin.os.tag == .windows) "roc_builtins_extern.obj" else "roc_builtins_extern.o"),
+        .boxy_runtime = embedded(if (builtin.os.tag == .windows) "roc_boxy_runtime.obj" else "roc_boxy_runtime.o"),
+        .boxy_runtime_digest = embeddedBlake3("boxy_runtime_native"),
     };
 
     fn cross(comptime target: RocTarget, comptime default_platform: DefaultPlatform) EmbeddedTargetObjects {
@@ -722,9 +653,12 @@ const EmbeddedTargetObjects = struct {
         var objects: EmbeddedTargetObjects = .{
             .builtins_extern = embedded(dir ++ "roc_builtins_extern" ++ ext),
             .builtins_extern_digest = embeddedBlake3("builtins_extern_" ++ name),
-            .boxy_runtime_digest = embeddedBlake3("boxy_runtime_" ++ name),
-            .boxy_runtime = embedded(dir ++ "roc_boxy_runtime" ++ ext),
         };
+        objects.boxy_runtime = embedded(dir ++ "roc_boxy_runtime" ++ ext);
+        objects.boxy_runtime_digest = embeddedBlake3("boxy_runtime_" ++ name);
+        if (fastDevLinkFormat(target) != null) {
+            objects.support_image = embedded(dir ++ "roc_support.rbxu");
+        }
         if (target.toCpuArch() == .wasm32) {
             objects.builtins_extern_stack_checked = embedded(dir ++ "roc_builtins_extern_stack_checked.o");
             objects.boxy_runtime_stack_checked = embedded(dir ++ "roc_boxy_runtime_stack_checked.o");
@@ -749,63 +683,63 @@ const EmbeddedTargetObjects = struct {
         return objects;
     }
 
-    /// A generic Linux target uses the native builtins and its glibc twin's
-    /// default platform and boxy runtime.
-    fn linuxAlias(comptime glibc: EmbeddedTargetObjects) EmbeddedTargetObjects {
-        var objects = glibc;
-        objects.builtins_extern = native.builtins_extern;
-        objects.builtins_extern_digest = native.builtins_extern_digest;
+    /// A freestanding ELF target links the objects of the musl target with
+    /// its CPU contract, which are compiled for the same architecture and
+    /// operating system and call no libc, without a default platform.
+    fn elfAlias(comptime musl: EmbeddedTargetObjects) EmbeddedTargetObjects {
+        var objects = musl;
+        objects.default_runtime = null;
+        objects.default_platform = null;
+        objects.default_platform_link_digest = null;
+        objects.default_runtime_digest = null;
+        objects.default_compiler_rt = null;
+        objects.default_compiler_rt_digest = null;
+        objects.default_compiler_rt_link_digest = null;
         return objects;
     }
 
-    /// The embedded objects for `requested`.
-    ///
-    /// A `v1` target other than wasm32v1 uses its default twin's objects. The
-    /// cross-compile target queries in `build.zig` name no CPU model, so Zig
-    /// resolves them to the architecture baseline, which for x86-64 and
-    /// AArch64 is the v1 floor. Zig's wasm baseline includes extensions past
-    /// WebAssembly 1.0, so wasm32v1 has objects of its own, built for it.
+    /// The embedded objects for `requested`, compiled for its CPU contract
+    /// (`dev_object_targets` in build.zig). A generic Linux target links its
+    /// glibc twin's objects and a freestanding ELF target its musl twin's,
+    /// each of the same CPU level. The arm32 targets have no dev backend and
+    /// carry the native objects.
     fn forTarget(requested: RocTarget) EmbeddedTargetObjects {
-        if (requested == .wasm32v1) return comptime cross(.wasm32v1, .none);
-        return switch (requested.defaultCpuTarget()) {
+        return switch (requested) {
             inline .x64musl,
+            .x64v1musl,
             .arm64musl,
+            .arm64v1musl,
             .x64glibc,
+            .x64v1glibc,
             .arm64glibc,
+            .arm64v1glibc,
             .x64freebsd,
+            .x64v1freebsd,
             .x64netbsd,
+            .x64v1netbsd,
             => |target| comptime cross(target, .runtime_and_compiler_rt),
             inline .x64mac,
+            .x64v1mac,
             .arm64mac,
             .x64win,
-            .x64mingw,
-            .arm64win,
-            .arm64mingw,
-            .x64openbsd,
-            => |target| comptime cross(target, .runtime),
-            .wasm32 => comptime cross(.wasm32, .none),
-            .x64linux => comptime linuxAlias(cross(.x64glibc, .runtime_and_compiler_rt)),
-            .arm64linux => comptime linuxAlias(cross(.arm64glibc, .runtime_and_compiler_rt)),
-            .x64elf,
-            .x64v1mac,
             .x64v1win,
+            .x64mingw,
             .x64v1mingw,
-            .x64v1freebsd,
-            .x64v1openbsd,
-            .x64v1netbsd,
-            .x64v1musl,
-            .x64v1glibc,
-            .x64v1linux,
-            .x64v1elf,
+            .arm64win,
             .arm64v1win,
+            .arm64mingw,
             .arm64v1mingw,
-            .arm64v1linux,
-            .arm64v1musl,
-            .arm64v1glibc,
-            .arm32linux,
-            .arm32musl,
-            .wasm32v1,
-            => native,
+            .x64openbsd,
+            .x64v1openbsd,
+            => |target| comptime cross(target, .runtime),
+            inline .wasm32, .wasm32v1 => |target| comptime cross(target, .none),
+            .x64linux => comptime cross(.x64glibc, .runtime_and_compiler_rt),
+            .x64v1linux => comptime cross(.x64v1glibc, .runtime_and_compiler_rt),
+            .arm64linux => comptime cross(.arm64glibc, .runtime_and_compiler_rt),
+            .arm64v1linux => comptime cross(.arm64v1glibc, .runtime_and_compiler_rt),
+            .x64elf => comptime elfAlias(cross(.x64musl, .runtime_and_compiler_rt)),
+            .x64v1elf => comptime elfAlias(cross(.x64v1musl, .runtime_and_compiler_rt)),
+            .arm32linux, .arm32musl => native,
         };
     }
 
@@ -1014,11 +948,8 @@ else
     2 * 1024 * 1024 * 1024 * 1024; // 2TB for 64-bit Linux
 
 fn configuredSharedMemorySize() usize {
-    if (comptime build_options.shared_memory_size > std.math.maxInt(usize)) {
+    return comptime std.math.cast(usize, build_options.shared_memory_size) orelse
         @compileError("-Dshared-memory-size does not fit in usize for this target");
-    }
-
-    return @intCast(build_options.shared_memory_size);
 }
 
 /// Floor for the retry loop in `createSharedMemory`. Set to the
@@ -1046,12 +977,12 @@ fn createExecutableSharedMemory(io: std.Io, page_size: usize) error{ CreateFileM
     return SharedMemoryAllocator.createExecutableWithMinSize(io, SHARED_MEMORY_SIZE, SHARED_MEMORY_MIN_SIZE, page_size);
 }
 
-/// Reserve a unique, leased scratch generation in the indexed cache store.
+/// Create an invocation-owned scratch directory.
 /// Returns the path to the directory (allocated from arena, no need to free).
 pub fn createUniqueTempDir(ctx: *CliCtx) (Allocator.Error || std.Io.Dir.CreateDirPathError || std.Io.Dir.CreateDirError || error{ FailedToCreateUniqueTempDir, NoHomeDirectory })![]const u8 {
     const config = CacheConfig{ .roc_ctx = ctx.coreCtx() };
     const root = try config.getEffectiveCacheDir(ctx.arena);
-    var scratch = compile.artifacts.Scratch.create(ctx.gpa, ctx.io.std_io, root, compile.artifacts.hashBytes(build_options.compiler_compatibility_id)) catch |err| switch (err) {
+    var scratch = compile.artifacts.Scratch.create(ctx.gpa, ctx.io.std_io, root) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.FailedToCreateUniqueTempDir,
     };
@@ -1113,6 +1044,9 @@ var debug_allocator: std.heap.DebugAllocator(.{ .stack_trace_frames = build_opti
     .backing_allocator = std.heap.page_allocator,
 };
 
+/// In a Debug build, the wrapper over `debug_allocator` that makes stale borrows fail.
+var stale_borrow_allocator: if (base.StaleBorrowAllocator.available) base.StaleBorrowAllocator else void = undefined;
+
 fn renderValidationError(
     ctx: *CliCtx,
     result: platform_validation.ValidationResult,
@@ -1151,8 +1085,9 @@ pub fn main(init: std.process.Init) Allocator.Error!void {
     var gpa_tracy: tracy.TracyAllocator(null) = undefined;
     var gpa, const is_safe = gpa: {
         // Debug builds use the leak-checking debug allocator; -Ddebug-gpa forces it
-        // in release builds too (e.g. to leak-check a ReleaseSafe binary). Everything
-        // else uses the fast target allocator—see base.defaultGpa.
+        // in release builds too (e.g. to leak-check a ReleaseSafe binary). A Debug
+        // build also wraps it in base.StaleBorrowAllocator. Everything else uses
+        // the fast target allocator—see base.defaultGpa.
         const use_debug_allocator = builtin.os.tag != .freestanding and
             (builtin.mode == .debug or build_options.debug_gpa);
         if (use_debug_allocator) {
@@ -1163,12 +1098,17 @@ pub fn main(init: std.process.Init) Allocator.Error!void {
             if (builtin.link_libc and std.valgrind.runningOnValgrind() != 0) {
                 break :gpa .{ std.heap.c_allocator, false };
             }
+            if (base.StaleBorrowAllocator.available) {
+                stale_borrow_allocator = .init(debug_allocator.allocator(), .{});
+                break :gpa .{ stale_borrow_allocator.allocator(), true };
+            }
             break :gpa .{ debug_allocator.allocator(), true };
         }
         break :gpa .{ base.defaultGpa(), false };
     };
     defer restoreWindowsConsoleCodePage();
     defer if (is_safe) {
+        if (base.StaleBorrowAllocator.available) stale_borrow_allocator.flush();
         std.debug.assert(build_options.debugGpaOk(debug_allocator.deinit()));
     };
 
@@ -1191,6 +1131,11 @@ pub fn main(init: std.process.Init) Allocator.Error!void {
 
     base.ice_context.setThreadRole(.{ .name = "main" });
     base.ice_context.setInvocation(args);
+    if (base.dev_diagnostics.isSet(.storage_work)) {
+        // Every exit path, including `std.process.exit` from a command,
+        // runs the process's exit handlers.
+        _ = storage_work_exit.atexit(storage_work_exit.printCounters);
+    }
     defer base.ice_context.clearInvocation();
     if (comptime base.ice_context.forced_ice_supported) {
         if (init.environ_map.get(base.ice_context.forced_ice_env_var)) |spec| {
@@ -1227,21 +1172,18 @@ pub fn main(init: std.process.Init) Allocator.Error!void {
     }
 }
 
-fn parsedArgsUseCache(args: cli_args.CliArgs) bool {
-    return switch (args) {
-        .run, .build, .check, .test_cmd, .docs, .deps, .bump, .glue, .install, .experimental_lsp => true,
-        .fmt, .bundle, .unbundle, .repl, .version, .help, .licenses, .problem => false,
-    };
-}
+/// Prints the `storage_work` counters when the process exits. Referenced only
+/// in compilers that read developer diagnostics, which always link libc.
+const storage_work_exit = struct {
+    extern "c" fn atexit(handler: *const fn () callconv(.c) void) c_int;
 
-fn initCacheMaintenance(gpa: Allocator, arena: Allocator, std_io: std.Io) ?compile.CacheCleanup.Session {
-    const cfg = cache_config_mod.CacheConfig{ .roc_ctx = CoreCtx.default(gpa, arena, std_io) };
-    const root = cfg.getEffectiveCacheDir(arena) catch return null;
-    return compile.CacheCleanup.Session.init(gpa, std_io, root, .{
-        .object_pack_format_version = backend.dev.PackFile.format_version,
-        .max_size_bytes = @as(u64, cfg.max_size_mb) * 1024 * 1024,
-    }) catch null;
-}
+    fn printCounters() callconv(.c) void {
+        var buffer: [2048]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buffer);
+        collections.storage_work.print(&writer) catch {};
+        std.debug.print("{s}", .{writer.buffered()});
+    }
+};
 
 fn mainArgs(gpa: Allocator, arena: Allocator, args: []const []const u8, std_io: std.Io) CliMainError!void {
     const trace = tracy.trace(@src());
@@ -1261,9 +1203,6 @@ fn mainArgs(gpa: Allocator, arena: Allocator, args: []const []const u8, std_io: 
 
     const parsed = try cli_args.parseWithGlobalOptions(arena, std_io, args[1..]);
     const parsed_args = parsed.command;
-    var maintenance = if (parsedArgsUseCache(parsed_args)) initCacheMaintenance(gpa, arena, std_io) else null;
-    if (maintenance) |*session| session.start();
-    defer if (maintenance) |*session| session.deinit();
 
     // Determine command for context
     const command: Command = switch (parsed_args) {
@@ -1276,12 +1215,13 @@ fn mainArgs(gpa: Allocator, arena: Allocator, args: []const []const u8, std_io: 
         .unbundle => .unbundle,
         .bump => .bump,
         .install => .install,
-        .docs, .deps, .glue, .experimental_lsp, .repl, .version, .help, .licenses, .problem => .unknown,
+        .docs, .deps, .loc, .glue, .experimental_lsp, .repl, .version, .help, .licenses, .problem => .unknown,
     };
 
     // Create CLI context at the top level - this is passed to all command handlers
     var ctx = CliCtx.init(gpa, arena, &io, command);
     ctx.setNoColor(parsed.no_color);
+    ctx.replay_ansi = parsed_args.watchReplayAnsi();
     ctx.initIo(); // Must be called after ctx is at its final stack location
     defer ctx.deinit(); // deinit flushes I/O
 
@@ -1341,6 +1281,7 @@ fn mainArgs(gpa: Allocator, arena: Allocator, args: []const []const u8, std_io: 
         .version => ctx.io.stdout().print("Roc compiler version {s}\n", .{@import("compiler_version").compiler_version}),
         .docs => |docs_args| rocDocs(&ctx, docs_args),
         .deps => |deps_args| rocDeps(&ctx, deps_args),
+        .loc => |loc_args| rocLoc(&ctx, loc_args),
         .bump => |bump_args| rocBump(&ctx, bump_args),
         .install => |install_args| rocInstall(&ctx, install_args),
         .experimental_lsp => |lsp_args| try lsp.runWithStdIo(gpa, std_io, ctx.coreCtx(), .{
@@ -1432,7 +1373,7 @@ fn generatePlatformHostShimFromLirData(
     store: *const lir.LirStore,
     layouts: *const layout.Store,
     platform_entrypoints: []const lir.LirImage.PlatformEntrypoint,
-    /// The C-ABI entries of object-cache objects linked beside the shim.
+    /// Runtime symbols the machine-code image resolves in the host.
     package_symbols: []const []const u8,
     embedded_lir_image: ?[]const u8,
     image_cache_len: usize,
@@ -1467,9 +1408,6 @@ fn generatePlatformHostShimFromLirData(
     var codegen = llvm_codegen.MonoLlvmCodeGen.initForLinkedObject(
         ctx.gpa,
         store,
-        &.{},
-        &.{},
-        &.{},
         std_target,
     );
     codegen.layout_store = layouts;
@@ -1551,9 +1489,13 @@ fn generatePlatformHostShimFromLirData(
         .optimization = .speed,
         .target = target,
         .report_config = ctx.reportConfig(.stderr),
+        .memory_intrinsic_stores = .forCompile(.speed, std_target),
         .cpu = llvm_cpu,
         .features = llvm_features,
         .debug = debug, // Use the debug flag passed from caller
+        // The shim's hosted-function pointer tables need load-base
+        // relocations in both PIE executables and shared hosts.
+        .pic = true,
         .no_target_libcalls = noTargetLibcallsForLlvmBuild(target),
     };
 
@@ -1673,71 +1615,11 @@ fn updateHashU32(hasher: *base.Sha256, value: u32) void {
     hasher.update(&buf);
 }
 
-fn updateHashBool(hasher: *base.Sha256, value: bool) void {
-    hasher.update(if (value) "\x01" else "\x00");
-}
-
 fn updateHashBytes(hasher: *base.Sha256, bytes: []const u8) void {
     var len_buf: [8]u8 = undefined;
     std.mem.writeInt(u64, &len_buf, @intCast(bytes.len), .little);
     hasher.update(&len_buf);
     hasher.update(bytes);
-}
-
-fn bytesDigest(bytes: []const u8) [32]u8 {
-    var hasher = base.Sha256.init(.{});
-    hasher.update(bytes);
-    return hasher.finalResult();
-}
-
-fn fileContentsDigest(ctx: *CliCtx, path: []const u8) CliError![32]u8 {
-    const file = std.Io.Dir.cwd().openFile(ctx.io.std_io, path, .{}) catch |err| {
-        return ctx.fail(.{ .file_read_failed = .{
-            .path = path,
-            .err = err,
-        } });
-    };
-    defer file.close(ctx.io.std_io);
-
-    var hasher = base.Sha256.init(.{});
-    var read_buf: [64 * 1024]u8 = undefined;
-    while (true) {
-        const bytes_read = file.readStreaming(ctx.io.std_io, &.{&read_buf}) catch |err| switch (err) {
-            error.EndOfStream => break,
-            error.AccessDenied,
-            error.Canceled,
-            error.ConnectionResetByPeer,
-            error.InputOutput,
-            error.IsDir,
-            error.LockViolation,
-            error.NotOpenForReading,
-            error.SocketUnconnected,
-            error.SystemResources,
-            error.Unexpected,
-            error.WouldBlock,
-            => {
-                return ctx.fail(.{ .file_read_failed = .{
-                    .path = path,
-                    .err = err,
-                } });
-            },
-        };
-        if (bytes_read == 0) break;
-        hasher.update(read_buf[0..bytes_read]);
-    }
-    return hasher.finalResult();
-}
-
-fn platformHostShimIdentity(target: RocTarget, entrypoint_names: []const []const u8, debug: bool) [32]u8 {
-    var hasher = base.Sha256.init(.{});
-    updateHashBytes(&hasher, "roc-platform-host-shim-v1");
-    updateHashBytes(&hasher, target.toTriple());
-    updateHashBool(&hasher, debug);
-    updateHashU32(&hasher, @intCast(entrypoint_names.len));
-    for (entrypoint_names) |name| {
-        updateHashBytes(&hasher, name);
-    }
-    return hasher.finalResult();
 }
 
 const HostedCacheEntry = struct {
@@ -1780,7 +1662,7 @@ fn appendHostedCacheEntriesFromView(
     if (checkedModuleKeySeen(seen_keys.items, view.key.bytes)) return;
     try seen_keys.append(allocator, view.key.bytes);
 
-    for (view.hosted_procs.procs) |proc| {
+    for (view.hosted_procs.procs.items()) |proc| {
         try entries.append(allocator, .{
             .module_key = view.key.bytes,
             .order_key = proc.orderKey(view.hosted_procs),
@@ -1824,7 +1706,7 @@ fn applyHostedBindings(
     entries: *std.ArrayList(HostedCacheEntry),
     binding_view: HostedBindingView,
 ) Allocator.Error!void {
-    const bindings = binding_view.table.bindings;
+    const bindings = binding_view.table.bindings.items();
 
     var declared_by_target = std.AutoHashMap(HostedTargetKey, usize).init(allocator);
     defer declared_by_target.deinit();
@@ -1936,7 +1818,7 @@ fn updatePlatformAppRelationIdentity(
     // identity hashed alongside this.
     updateHashBytes(hasher, "platform-app-relations-v2");
 
-    const relations = root_artifact.platform_requirement_relations.relations;
+    const relations = root_artifact.platform_requirement_relations.relations.items();
     updateHashU32(hasher, @intCast(relations.len));
     for (relations) |relation| {
         updateHashU32(hasher, @backingInt(relation.declaration));
@@ -1944,7 +1826,7 @@ fn updatePlatformAppRelationIdentity(
         updateHashU32(hasher, @backingInt(relation.value_kind));
     }
 
-    const bindings = root_artifact.platform_required_bindings.bindings;
+    const bindings = root_artifact.platform_required_bindings.bindings.items();
     updateHashU32(hasher, @intCast(bindings.len));
     for (bindings) |binding| {
         updateHashU32(hasher, @backingInt(binding.declaration));
@@ -1953,7 +1835,7 @@ fn updatePlatformAppRelationIdentity(
         updateHashU32(hasher, @backingInt(std.meta.activeTag(binding.value_use)));
     }
 
-    const checked_error_requires = root_artifact.platform_required_bindings.checked_error_requires;
+    const checked_error_requires = root_artifact.platform_required_bindings.checked_error_requires.items();
     updateHashU32(hasher, @intCast(checked_error_requires.len));
     for (checked_error_requires) |requires_idx| updateHashU32(hasher, requires_idx);
 }
@@ -1980,12 +1862,12 @@ fn checkedInterpreterHostIdentity(
     entrypoint_names: []const []const u8,
     target_usize: base.target.TargetUsize,
     hosted_table: CheckedHostedTable,
-) [32]u8 {
+) std.mem.Allocator.Error![32]u8 {
     var hasher = base.Sha256.init(.{});
     updateHashBytes(&hasher, "roc-run-checked-host-interface-v3");
     updateHashU32(&hasher, @backingInt(target_usize));
 
-    const declarations_hash = root_artifact.platform_required_declarations.identityHash(&root_artifact.canonical_names);
+    const declarations_hash = try root_artifact.platform_required_declarations.identityHash(&root_artifact.canonical_names, &root_artifact.typesView());
     hasher.update(&declarations_hash);
     updatePlatformAppRelationIdentity(&hasher, root_artifact);
     updateHostBoundaryIdentity(&hasher, root_metadata);
@@ -2006,53 +1888,6 @@ fn checkedInterpreterHostIdentity(
     }
 
     return hasher.finalResult();
-}
-
-/// What identifies the contents of one host file a run links.
-const LinkFileContent = union(enum) {
-    /// The file lives in a downloaded bundle's content-addressed package-cache
-    /// directory, so the bundle's verified hash determines its contents.
-    bundle_hash: []const u8,
-    /// A digest of the file's bytes, for files outside a downloaded bundle.
-    digest: [32]u8,
-};
-
-fn updateInterpreterExeFileLinkInput(
-    hasher: *base.Sha256,
-    declared_path: []const u8,
-    resolved_path: []const u8,
-    content: LinkFileContent,
-) void {
-    updateHashBytes(hasher, "file");
-    updateHashBytes(hasher, declared_path);
-    updateHashBytes(hasher, resolved_path);
-    switch (content) {
-        .bundle_hash => |hash| {
-            updateHashBytes(hasher, "bundle");
-            updateHashBytes(hasher, hash);
-        },
-        .digest => |digest| {
-            updateHashBytes(hasher, "digest");
-            hasher.update(&digest);
-        },
-    }
-}
-
-fn updateInterpreterExeAppLinkInput(
-    hasher: *base.Sha256,
-    shim_kind: ShimLibraryKind,
-    target: RocTarget,
-    entrypoint_names: []const []const u8,
-    debug: bool,
-) void {
-    updateHashBytes(hasher, "app");
-    const shim_digest = shimLibraryDigest(shim_kind, target);
-    hasher.update(&shim_digest);
-    updateHashBool(hasher, llvm_available);
-    if (llvm_available) {
-        const platform_shim_identity = platformHostShimIdentity(target, entrypoint_names, debug);
-        hasher.update(&platform_shim_identity);
-    }
 }
 
 /// Digest of the entrypoint C ABI and hosted dispatch table baked into the
@@ -2121,201 +1956,12 @@ fn entrypointAbiDigestFromLirData(
     }
 
     for (store.getProcSpecs()) |spec| {
-        const hosted = spec.hosted orelse continue;
+        const hosted = spec.hosted.get() orelse continue;
         updateHashU32(&hasher, hosted.dispatch_index);
         updateHashBytes(&hasher, store.getString(hosted.symbol));
     }
 
     return hasher.finalResult();
-}
-
-fn interpreterExeLinkInputsIdentity(
-    ctx: *CliCtx,
-    shim_kind: ShimLibraryKind,
-    link_items: []const roc_target.LinkItem,
-    platform_dir: []const u8,
-    files_dir: []const u8,
-    bundle_hash: ?[]const u8,
-    target: RocTarget,
-    entrypoint_names: []const []const u8,
-    debug: bool,
-) (Allocator.Error || CliError)![32]u8 {
-    var hasher = base.Sha256.init(.{});
-    updateHashBytes(&hasher, "roc-run-link-inputs-v4");
-    updateHashBytes(&hasher, @tagName(target));
-
-    const target_name = @tagName(target);
-    for (link_items) |item| {
-        switch (item) {
-            .file_path => |file_name| {
-                const full_path = try std.fs.path.join(ctx.arena, &.{ platform_dir, files_dir, target_name, file_name });
-                const content: LinkFileContent = if (bundle_hash) |hash|
-                    .{ .bundle_hash = hash }
-                else
-                    .{ .digest = try fileContentsDigest(ctx, full_path) };
-                updateInterpreterExeFileLinkInput(&hasher, file_name, full_path, content);
-            },
-            .app => updateInterpreterExeAppLinkInput(&hasher, shim_kind, target, entrypoint_names, debug),
-            .win_gui => updateHashBytes(&hasher, "win_gui"),
-        }
-    }
-
-    return hasher.finalResult();
-}
-
-fn defaultRunCheckedHostIdentity(
-    target: RocTarget,
-    entrypoint_names: []const []const u8,
-    hosted_symbols: []const []const u8,
-) [32]u8 {
-    var hasher = base.Sha256.init(.{});
-    updateHashBytes(&hasher, "roc-run-default-checked-host-v1");
-    updateHashBytes(&hasher, @tagName(target));
-    updateHashBytes(&hasher, echo_platform.run_shim_platform_main_source);
-    updateHashBytes(&hasher, echo_platform.echo_module_source);
-
-    updateHashU32(&hasher, @intCast(entrypoint_names.len));
-    for (entrypoint_names) |name| {
-        updateHashBytes(&hasher, name);
-    }
-
-    updateHashU32(&hasher, @intCast(hosted_symbols.len));
-    for (hosted_symbols) |symbol| {
-        updateHashBytes(&hasher, symbol);
-    }
-
-    return hasher.finalResult();
-}
-
-fn defaultRunLinkInputsIdentity(target: RocTarget) ?[32]u8 {
-    const objects = EmbeddedTargetObjects.forTarget(target);
-    const runtime_digest = objects.default_runtime_digest orelse return null;
-    const compiler_rt_digest = objects.default_compiler_rt_digest orelse return null;
-
-    var hasher = base.Sha256.init(.{});
-    updateHashBytes(&hasher, "roc-run-default-link-inputs-v3");
-    updateHashBytes(&hasher, @tagName(target));
-    hasher.update(&runtime_digest);
-    hasher.update(&compiler_rt_digest);
-
-    return hasher.finalResult();
-}
-
-const ShimHostExeCacheInputs = struct {
-    shim_kind: ShimLibraryKind,
-    target: RocTarget,
-    debug: bool,
-    checked_host_identity: [32]u8,
-    link_inputs_identity: [32]u8,
-};
-
-fn shimHostExeCacheDigest(inputs: ShimHostExeCacheInputs) [32]u8 {
-    var hasher = base.Sha256.init(.{});
-    updateHashBytes(&hasher, "roc-run-shim-host-cache-v3");
-    updateHashBytes(&hasher, build_options.compiler_compatibility_id);
-    updateHashBytes(&hasher, @tagName(inputs.shim_kind));
-    updateHashBytes(&hasher, @tagName(inputs.target));
-    updateHashBool(&hasher, inputs.debug);
-    const shim_digest = shimLibraryDigest(inputs.shim_kind, inputs.target);
-    hasher.update(&shim_digest);
-    hasher.update(&inputs.checked_host_identity);
-    hasher.update(&inputs.link_inputs_identity);
-    return hasher.finalResult();
-}
-
-fn shimHostExeCacheName(
-    ctx: *CliCtx,
-    inputs: ShimHostExeCacheInputs,
-) (Allocator.Error || error{CliError})![]const u8 {
-    const digest = shimHostExeCacheDigest(inputs);
-    const digest_hex = std.fmt.bytesToHex(digest, .lower);
-    return std.fmt.allocPrint(ctx.arena, "roc_{s}", .{digest_hex[0..]}) catch |err| {
-        return ctx.fail(.{ .cache_dir_unavailable = .{ .reason = @errorName(err) } });
-    };
-}
-
-fn testDigest(byte: u8) [32]u8 {
-    return @as([32]u8, @splat(byte));
-}
-
-fn testCacheDigest(checked_host_identity: [32]u8, link_inputs_identity: [32]u8) [32]u8 {
-    return shimHostExeCacheDigest(.{
-        .shim_kind = .lir,
-        .target = .x64linux,
-        .debug = false,
-        .checked_host_identity = checked_host_identity,
-        .link_inputs_identity = link_inputs_identity,
-    });
-}
-
-fn testLinkInputsIdentityForFiles(
-    first_declared: []const u8,
-    first_resolved: []const u8,
-    first_contents: []const u8,
-    second_declared: []const u8,
-    second_resolved: []const u8,
-    second_contents: []const u8,
-) [32]u8 {
-    var hasher = base.Sha256.init(.{});
-    updateHashBytes(&hasher, "roc-run-link-inputs-v1");
-    updateHashBytes(&hasher, @tagName(RocTarget.x64linux));
-    updateInterpreterExeFileLinkInput(&hasher, first_declared, first_resolved, .{ .digest = bytesDigest(first_contents) });
-    updateInterpreterExeFileLinkInput(&hasher, second_declared, second_resolved, .{ .digest = bytesDigest(second_contents) });
-    return hasher.finalResult();
-}
-
-test "interpreter executable cache digest changes for checked host identity" {
-    const baseline = testCacheDigest(testDigest(1), testDigest(2));
-    const changed = testCacheDigest(testDigest(3), testDigest(2));
-    try std.testing.expect(!std.mem.eql(u8, &baseline, &changed));
-}
-
-test "interpreter executable cache digest changes for linked host file contents" {
-    const link_a = testLinkInputsIdentityForFiles(
-        "libhost.a",
-        "/platform/targets/x64linux/libhost.a",
-        "old-host",
-        "libsupport.a",
-        "/platform/targets/x64linux/libsupport.a",
-        "support",
-    );
-    const link_b = testLinkInputsIdentityForFiles(
-        "libhost.a",
-        "/platform/targets/x64linux/libhost.a",
-        "new-host",
-        "libsupport.a",
-        "/platform/targets/x64linux/libsupport.a",
-        "support",
-    );
-    try std.testing.expect(!std.mem.eql(u8, &link_a, &link_b));
-}
-
-test "interpreter executable cache digest changes for declared link order" {
-    const link_a = testLinkInputsIdentityForFiles(
-        "first.a",
-        "/platform/targets/x64linux/first.a",
-        "first",
-        "second.a",
-        "/platform/targets/x64linux/second.a",
-        "second",
-    );
-    const link_b = testLinkInputsIdentityForFiles(
-        "second.a",
-        "/platform/targets/x64linux/second.a",
-        "second",
-        "first.a",
-        "/platform/targets/x64linux/first.a",
-        "first",
-    );
-    try std.testing.expect(!std.mem.eql(u8, &link_a, &link_b));
-}
-
-test "interpreter executable cache digest changes for platform host shim entrypoints" {
-    const entrypoints_a = [_][]const u8{"init!"};
-    const entrypoints_b = [_][]const u8{ "init!", "render!" };
-    const shim_a = platformHostShimIdentity(.x64linux, &entrypoints_a, false);
-    const shim_b = platformHostShimIdentity(.x64linux, &entrypoints_b, false);
-    try std.testing.expect(!std.mem.eql(u8, &shim_a, &shim_b));
 }
 
 fn rejectRunTargetNotExecutable(ctx: *CliCtx, target: RocTarget) error{ WriteFailed, UnsupportedTarget } {
@@ -2610,220 +2256,263 @@ const RunPlatformLink = struct {
     }
 };
 
-fn rocRunSharedMemoryShim(ctx: *CliCtx, args: cli_args.RunArgs, arg0: []const u8) CliMainError!void {
-    const trace = tracy.trace(@src());
-    defer trace.end();
+/// What a shared-memory run's platform shim takes its entrypoint ABI from.
+const PlatformShimSource = union(enum) {
+    /// The program's LIR, for a dev run.
+    lir: *const lir.CheckedPipeline.LoweredProgram,
+    /// The LIR image the interpreter shim embeds.
+    lir_image: []const u8,
+};
 
-    // Check whether this is a default app—a headerless file with main!, or an
-    // app header naming no platform—before linking the platform host shim.
-    if (try stageDefaultApp(ctx, args.path, .running)) |staged| {
-        var owned_staged = staged;
-        // Default apps never hot reload; they just run once. The shared-memory
-        // shim is the run mechanism where the default platform runtime exists (Linux native,
-        // or any cross-target run); elsewhere we use the plain run-once path.
-        if (useDefaultAppSharedMemoryShim(args)) {
-            return rocRunDefaultAppSharedMemoryShim(ctx, args, &owned_staged);
-        }
-        return rocRunDefaultApp(ctx, args, &owned_staged);
-    }
+/// The host executable a shared-memory run launches: the platform's host
+/// linked with the shim library and a generated platform shim, cached by
+/// the checked host interface and the link inputs.
+fn updateHashBool(hasher: *base.Sha256, value: bool) void {
+    hasher.update(if (value) "\x01" else "\x00");
+}
 
-    if (args.opt == .dev and args.no_cache and !args.watch) {
-        return rocRunBuildAndExec(ctx, args, arg0);
-    }
-
-    // Initialize cache - used to store our shim, and linked interpreter executables in cache
-    const cache_config = CacheConfig{
-        .enabled = !args.no_cache,
-        .verbose = false,
-        .roc_ctx = ctx.coreCtx(),
+fn fileContentsDigest(ctx: *CliCtx, path: []const u8) CliError![32]u8 {
+    const file = std.Io.Dir.cwd().openFile(ctx.io.std_io, path, .{}) catch |err| {
+        return ctx.fail(.{ .file_read_failed = .{
+            .path = path,
+            .err = err,
+        } });
     };
-    var cache_manager = CacheManager.init(ctx.gpa, cache_config, ctx.coreCtx());
+    defer file.close(ctx.io.std_io);
 
-    // Create cache directory for linked interpreter executables
-    const exe_cache_dir = cache_manager.config.getExeCacheDir(ctx.arena) catch |err| {
-        return ctx.fail(.{ .cache_dir_unavailable = .{ .reason = @errorName(err) } });
-    };
-
-    // The final executable name seen in `ps` is the roc filename (e.g., "app.roc")
-    const exe_display_name = std.fs.path.basename(args.path);
-
-    // Display name for temp directory (what shows in ps)
-    const exe_display_name_with_ext = if (builtin.target.os.tag == .windows)
-        std.fmt.allocPrint(ctx.arena, "{s}.exe", .{exe_display_name}) catch |err| {
-            return ctx.fail(.{ .cache_dir_unavailable = .{ .reason = @errorName(err) } });
-        }
-    else
-        ctx.arena.dupe(u8, exe_display_name) catch |err| {
-            return ctx.fail(.{ .cache_dir_unavailable = .{ .reason = @errorName(err) } });
-        };
-
-    // Create unique temp directory for this build (uses PID for uniqueness)
-    const temp_dir_path = createUniqueTempDir(ctx) catch |err| {
-        return ctx.fail(.{ .temp_dir_failed = .{ .err = err } });
-    };
-
-    // The executable is built directly in the temp dir with the display name
-    const exe_path = std.fs.path.join(ctx.arena, &.{ temp_dir_path, exe_display_name_with_ext }) catch |err| {
-        return ctx.fail(.{ .cache_dir_unavailable = .{ .reason = @errorName(err) } });
-    };
-
-    var reporter = makeReporter(ctx, "roc", args.timings);
-    defer reporter.deinit();
-    reporter.start();
-
-    var lowered_result: ?LoweredCoordinatorResult = null;
-    defer if (lowered_result) |*result| result.deinit();
-
-    var shm_handle_opt: ?SharedMemoryHandle = null;
-    defer if (shm_handle_opt) |handle| closeSharedMemoryHandle(handle);
-
-    var entrypoint_names: []const []const u8 = &.{};
-    var hosted_symbols: []const []const u8 = &.{};
-    var checked_host_identity: [32]u8 = undefined;
-    var diagnostics = CheckDiagnosticCounts{};
-
-    // A dev run reads the object cache: its image splices the dev packs'
-    // entries, and its host executable links its URL packages' objects.
-    const run_object_cache: ?*RunObjectCache = if (args.opt == .dev and !args.no_cache) try RunObjectCache.create(ctx, false, currentRuntimeSpecializationStrategy(args.specialization_strategy)) else null;
-    defer if (run_object_cache) |cache| cache.destroy(ctx.gpa);
-    var run_package_objects: RunPackageObjects = .{};
-
-    // The platform is the one package resolution selected, after applying
-    // `--replace-dep`, so the host linked below belongs to the platform the
-    // app was checked against. Lowering precedes linking so the host shim uses
-    // checked entrypoint metadata.
-    const platform_link = blk: {
-        var build_env = try initRunBuildEnv(ctx, .{
-            .source_dir_override = null,
-            .synthetic_default_app = null,
-            .max_threads = args.max_threads,
-            .resolution_config = resolutionConfigFromLimits(args.resolve_limits),
-            .enable_checked_cache = !args.no_cache,
-            .reporter = &reporter,
-        });
-        defer build_env.deinit();
-        try discoverRunDependencies(ctx, &build_env, args.path, args.path, &reporter);
-
-        const platform = try requirePlatformTargets(ctx, &build_env, args.path);
-        const selected = try selectRunPlatformTarget(ctx, platform.config, platform.root_file, args.target);
-        build_env.setTarget(selected.target);
-        build_env.setValidateTargetFilesForSelectedTarget(true);
-
-        const specialization_strategy = currentRuntimeSpecializationStrategy(args.specialization_strategy);
-        switch (args.opt) {
-            .dev => {
-                lowered_result = try lowerDiscoveredLir(
-                    ctx,
-                    &build_env,
-                    ctx.gpa,
-                    .{ .dev_run_image = .{ .target = selected.target, .hot_reload = args.watch } },
-                    args.path,
-                    args.opt,
-                    specialization_strategy,
-                    &reporter,
-                    run_object_cache,
-                );
-                const result = if (lowered_result) |*value| value else unreachable; // lowerDiscoveredLir assigned it on the line above
-                if (run_object_cache) |cache| {
-                    run_package_objects = try RunPackageObjects.collect(ctx.arena, cache);
-                    // Cache statistics are diagnostic output, printed only on request.
-                    if (dev_diagnostics.isSet(.pack_stats)) {
-                        var external_procs: usize = 0;
-                        var linked_procs: usize = 0;
-                        for (result.lowered.lir_result.store.getProcSpecs()) |proc| {
-                            if (proc.external) external_procs += 1;
-                            if (proc.c_abi_entry) linked_procs += 1;
-                        }
-                        std.debug.print("pack hits: {d} external procs: {d} linked procs: {d} linked objects: {d}\n", .{ cache.packs.hits, external_procs, linked_procs, run_package_objects.objects.len });
-                    }
-                }
-                entrypoint_names = result.entrypoint_names;
-                hosted_symbols = result.hosted_symbols;
-                checked_host_identity = result.checked_host_identity;
-                diagnostics = result.counts;
+    var hasher = base.Sha256.init(.{});
+    var read_buf: [64 * 1024]u8 = undefined;
+    while (true) {
+        const bytes_read = file.readStreaming(ctx.io.std_io, &.{&read_buf}) catch |err| switch (err) {
+            error.EndOfStream => break,
+            error.AccessDenied,
+            error.Canceled,
+            error.ConnectionResetByPeer,
+            error.InputOutput,
+            error.IsDir,
+            error.LockViolation,
+            error.NotOpenForReading,
+            error.SocketUnconnected,
+            error.SystemResources,
+            error.Unexpected,
+            error.WouldBlock,
+            => {
+                return ctx.fail(.{ .file_read_failed = .{
+                    .path = path,
+                    .err = err,
+                } });
             },
-            .interpreter => {
-                var lowered = try lowerDiscoveredLir(
-                    ctx,
-                    &build_env,
-                    ctx.gpa,
-                    .lir_image,
-                    args.path,
-                    args.opt,
-                    specialization_strategy,
-                    &reporter,
-                    null,
-                );
-                defer lowered.deinit();
-                const shm_result = try publishLirImage(ctx, &lowered);
-                shm_handle_opt = shm_result.handle;
-                entrypoint_names = shm_result.entrypoint_names;
-                hosted_symbols = shm_result.hosted_symbols;
-                checked_host_identity = shm_result.checked_host_identity;
-                diagnostics = shm_result.diagnostics;
+        };
+        if (bytes_read == 0) break;
+        hasher.update(read_buf[0..bytes_read]);
+    }
+    return hasher.finalResult();
+}
+
+const LinkFileContent = union(enum) {
+    /// The file lives in a downloaded bundle's content-addressed package-cache
+    /// directory, so the bundle's verified hash determines its contents.
+    bundle_hash: []const u8,
+    /// A digest of the file's bytes, for files outside a downloaded bundle.
+    digest: [32]u8,
+};
+
+/// Hash one link file by its declared name and its content, never by where
+/// it was read from: two checkouts of a platform share one host.
+fn updateInterpreterExeFileLinkInput(
+    hasher: *base.Sha256,
+    declared_path: []const u8,
+    content: LinkFileContent,
+) void {
+    updateHashBytes(hasher, "file");
+    updateHashBytes(hasher, declared_path);
+    switch (content) {
+        .bundle_hash => |hash| {
+            updateHashBytes(hasher, "bundle");
+            updateHashBytes(hasher, hash);
+        },
+        .digest => |digest| {
+            updateHashBytes(hasher, "digest");
+            hasher.update(&digest);
+        },
+    }
+}
+
+fn platformHostShimIdentity(target: RocTarget, entrypoint_names: []const []const u8, debug: bool) [32]u8 {
+    var hasher = base.Sha256.init(.{});
+    updateHashBytes(&hasher, "roc-platform-host-shim-v1");
+    updateHashBytes(&hasher, target.toTriple());
+    updateHashBool(&hasher, debug);
+    updateHashU32(&hasher, @intCast(entrypoint_names.len));
+    for (entrypoint_names) |name| {
+        updateHashBytes(&hasher, name);
+    }
+    return hasher.finalResult();
+}
+
+fn updateInterpreterExeAppLinkInput(
+    hasher: *base.Sha256,
+    shim_kind: ShimLibraryKind,
+    target: RocTarget,
+    entrypoint_names: []const []const u8,
+    debug: bool,
+) void {
+    updateHashBytes(hasher, "app");
+    const shim_digest = shimLibraryDigest(shim_kind, target);
+    hasher.update(&shim_digest);
+    updateHashBool(hasher, llvm_available);
+    if (llvm_available) {
+        const platform_shim_identity = platformHostShimIdentity(target, entrypoint_names, debug);
+        hasher.update(&platform_shim_identity);
+    }
+}
+
+fn interpreterExeLinkInputsIdentity(
+    ctx: *CliCtx,
+    shim_kind: ShimLibraryKind,
+    link_items: []const roc_target.LinkItem,
+    platform_dir: []const u8,
+    files_dir: []const u8,
+    bundle_hash: ?[]const u8,
+    target: RocTarget,
+    entrypoint_names: []const []const u8,
+    debug: bool,
+) (Allocator.Error || CliError)![32]u8 {
+    var hasher = base.Sha256.init(.{});
+    updateHashBytes(&hasher, "roc-run-link-inputs-v5");
+    updateHashBytes(&hasher, @tagName(target));
+
+    const target_name = @tagName(target);
+    for (link_items) |item| {
+        switch (item) {
+            .file_path => |file_name| {
+                const full_path = try std.fs.path.join(ctx.arena, &.{ platform_dir, files_dir, target_name, file_name });
+                const content: LinkFileContent = if (bundle_hash) |hash|
+                    .{ .bundle_hash = hash }
+                else
+                    .{ .digest = try fileContentsDigest(ctx, full_path) };
+                updateInterpreterExeFileLinkInput(&hasher, file_name, content);
             },
-            .size, .speed => unreachable, // rocRun sends .size and .speed to rocRunBuildAndExec
+            .app => updateInterpreterExeAppLinkInput(&hasher, shim_kind, target, entrypoint_names, debug),
+            .win_gui => updateHashBytes(&hasher, "win_gui"),
         }
-
-        break :blk try RunPlatformLink.init(ctx.arena, platform, selected.link_spec, build_env.getPlatformBundleHash());
-    };
-
-    reporter.finish();
-
-    if (entrypoint_names.len == 0) {
-        base.invariant("default roc command invariant violated: no platform entrypoints in checked LIR root metadata", .{});
     }
 
-    const selected_target = platform_link.target;
-    const enable_debug = builtin.mode == .debug;
-    const shim_kind: ShimLibraryKind = switch (args.opt) {
-        .dev => .machine_code,
-        .interpreter => .lir,
-        .size, .speed => unreachable, // rocRun sends .size and .speed to rocRunBuildAndExec
-    };
+    return hasher.finalResult();
+}
 
-    const platform_dir = platform_link.platform_dir;
-    const files_dir = platform_link.files_dir;
-    const target_name = @tagName(selected_target);
+const ShimHostExeCacheInputs = struct {
+    shim_kind: ShimLibraryKind,
+    target: RocTarget,
+    debug: bool,
+    checked_host_identity: [32]u8,
+    link_inputs_identity: [32]u8,
+};
 
-    const link_inputs_identity = try interpreterExeLinkInputsIdentity(
-        ctx,
-        shim_kind,
-        platform_link.items,
-        platform_dir,
-        files_dir,
-        platform_link.bundle_hash,
-        selected_target,
-        entrypoint_names,
-        enable_debug,
-    );
+fn shimHostExeCacheDigest(inputs: ShimHostExeCacheInputs) [32]u8 {
+    var hasher = base.Sha256.init(.{});
+    updateHashBytes(&hasher, "roc-run-shim-host-cache-v3");
+    updateHashBytes(&hasher, build_options.compiler_compatibility_id);
+    updateHashBytes(&hasher, @tagName(inputs.shim_kind));
+    updateHashBytes(&hasher, @tagName(inputs.target));
+    updateHashBool(&hasher, inputs.debug);
+    const shim_digest = shimLibraryDigest(inputs.shim_kind, inputs.target);
+    hasher.update(&shim_digest);
+    hasher.update(&inputs.checked_host_identity);
+    hasher.update(&inputs.link_inputs_identity);
+    return hasher.finalResult();
+}
 
-    const exe_cache_name = try shimHostExeCacheName(ctx, .{
-        .shim_kind = shim_kind,
-        .target = selected_target,
-        .debug = enable_debug,
-        .checked_host_identity = checked_host_identity,
-        .link_inputs_identity = link_inputs_identity,
-    });
-    const exe_cache_name_with_ext = if (builtin.target.os.tag == .windows)
-        std.fmt.allocPrint(ctx.arena, "{s}.exe", .{exe_cache_name}) catch |err| {
-            return ctx.fail(.{ .cache_dir_unavailable = .{ .reason = @errorName(err) } });
-        }
-    else
-        ctx.arena.dupe(u8, exe_cache_name) catch |err| {
-            return ctx.fail(.{ .cache_dir_unavailable = .{ .reason = @errorName(err) } });
+const RunShimHost = struct {
+    shim_kind: ShimLibraryKind,
+    platform_link: RunPlatformLink,
+    temp_dir_path: []const u8,
+    exe_path: []const u8,
+    /// The executable's key in the `run_host` cache family: the checked
+    /// host interface and the link inputs.
+    cache_key: [32]u8,
+    /// The cache the executable is filed in and restored from; null for a
+    /// run without one.
+    cache: ?*CacheManager,
+    enable_debug: bool,
+
+    const cache_scope = "run-host";
+
+    fn init(
+        ctx: *CliCtx,
+        shim_kind: ShimLibraryKind,
+        platform_link: RunPlatformLink,
+        cache: ?*CacheManager,
+        temp_dir_path: []const u8,
+        exe_path: []const u8,
+        entrypoint_names: []const []const u8,
+        checked_host_identity: [32]u8,
+    ) CliMainError!RunShimHost {
+        const enable_debug = builtin.mode == .debug;
+        const link_inputs_identity = try interpreterExeLinkInputsIdentity(
+            ctx,
+            shim_kind,
+            platform_link.items,
+            platform_link.platform_dir,
+            platform_link.files_dir,
+            platform_link.bundle_hash,
+            platform_link.target,
+            entrypoint_names,
+            enable_debug,
+        );
+        return .{
+            .shim_kind = shim_kind,
+            .platform_link = platform_link,
+            .temp_dir_path = temp_dir_path,
+            .exe_path = exe_path,
+            .cache_key = shimHostExeCacheDigest(.{
+                .shim_kind = shim_kind,
+                .target = platform_link.target,
+                .debug = enable_debug,
+                .checked_host_identity = checked_host_identity,
+                .link_inputs_identity = link_inputs_identity,
+            }),
+            .cache = cache,
+            .enable_debug = enable_debug,
         };
+    }
 
-    const exe_cache_path = std.fs.path.join(ctx.arena, &.{ exe_cache_dir, exe_cache_name_with_ext }) catch |err| {
-        return ctx.fail(.{ .cache_dir_unavailable = .{ .reason = @errorName(err) } });
-    };
+    /// Copy the cached executable to `exe_path`; false when there is none.
+    fn restore(self: *const RunShimHost, ctx: *CliCtx) bool {
+        const cache = self.cache orelse return false;
+        var artifact = cache.acquireFamily(.run_host, self.cache_key, cache_scope) orelse return false;
+        defer artifact.deinit();
+        std.Io.Dir.cwd().copyFile(artifact.path, std.Io.Dir.cwd(), self.exe_path, ctx.io.std_io, .{ .permissions = .executable_file }) catch return false;
+        return true;
+    }
 
-    if (!args.no_cache and restoreCachedFile(ctx, .executable, exe_cache_path, exe_path)) {
-        std.log.debug("Using cached executable: {s}", .{exe_cache_path});
-    } else {
+    /// File the executable this run linked in the cache.
+    fn publish(self: *const RunShimHost) void {
+        const cache = self.cache orelse return;
+        cache.storeFamilyFile(.run_host, self.cache_key, cache_scope, self.exe_path, "run host");
+    }
 
+    /// Link the executable at `exe_path`. `referenced_hosted_symbols` are
+    /// the hosted symbols the program calls, which the host inputs must
+    /// define.
+    fn link(
+        self: *const RunShimHost,
+        ctx: *CliCtx,
+        entrypoint_names: []const []const u8,
+        hosted_symbols: []const []const u8,
+        platform_shim_source: PlatformShimSource,
+        referenced_hosted_symbols: []const []const u8,
+        run_package_objects: RunPackageObjects,
+    ) CliMainError!void {
+        const platform_link = self.platform_link;
+        const selected_target = platform_link.target;
+        const platform_dir = platform_link.platform_dir;
+        const files_dir = platform_link.files_dir;
+        const target_name = @tagName(selected_target);
+        const temp_dir_path = self.temp_dir_path;
+        const enable_debug = self.enable_debug;
         // Extract shim library to temp dir to avoid race conditions
-        const shim_filename = switch (shim_kind) {
+        const shim_filename = switch (self.shim_kind) {
             .lir => if (builtin.target.os.tag == .windows) "roc_interpreter_shim.lib" else "libroc_interpreter_shim.a",
             .machine_code => if (builtin.target.os.tag == .windows) "roc_machine_code_shim.lib" else "libroc_machine_code_shim.a",
         };
@@ -2833,17 +2522,15 @@ fn rocRunSharedMemoryShim(ctx: *CliCtx, args: cli_args.RunArgs, arg0: []const u8
 
         // Always extract to temp dir (unique per process, no race condition)
         // Use the selected target's shim (which may differ from native if falling back to a compatible target)
-        extractShimLibrary(ctx, shim_kind, shim_path, selected_target) catch |err| {
+        extractShimLibrary(ctx, self.shim_kind, shim_path, selected_target) catch |err| {
             return ctx.fail(.{ .shim_generation_failed = .{ .err = err } });
         };
 
         // Generate platform host shim using the published checked-artifact entrypoints
         // Use temp dir to avoid race conditions when multiple processes run in parallel
         // Auto-enable debug when roc is built in debug mode (no explicit --debug flag for the default `roc` command)
-        const platform_shim_path = switch (args.opt) {
-            .dev => blk: {
-                const result = if (lowered_result) |*value| value else unreachable; // the .dev lowering in platform_link assigned it
-                const lowered = &result.lowered;
+        const platform_shim_path = switch (platform_shim_source) {
+            .lir => |lowered| blk: {
                 const platform_entrypoints = try lowered.platformEntrypoints(ctx.gpa);
                 defer ctx.gpa.free(platform_entrypoints);
                 break :blk try generatePlatformHostShimFromLirData(
@@ -2862,24 +2549,17 @@ fn rocRunSharedMemoryShim(ctx: *CliCtx, args: cli_args.RunArgs, arg0: []const u8
                     enable_debug,
                 );
             },
-            .interpreter => blk: {
-                const shm_handle = shm_handle_opt orelse {
-                    base.invariant("interpreter run invariant violated: missing LIR shared-memory handle", .{});
-                };
-                const shm_image_bytes = @as([*]const u8, @ptrCast(shm_handle.ptr))[0..shm_handle.size];
-                break :blk try generatePlatformHostShim(
-                    ctx,
-                    temp_dir_path,
-                    entrypoint_names,
-                    hosted_symbols,
-                    selected_target,
-                    shm_image_bytes,
-                    false,
-                    false,
-                    enable_debug,
-                );
-            },
-            .size, .speed => unreachable, // rocRun sends .size and .speed to rocRunBuildAndExec
+            .lir_image => |shm_image_bytes| try generatePlatformHostShim(
+                ctx,
+                temp_dir_path,
+                entrypoint_names,
+                hosted_symbols,
+                selected_target,
+                shm_image_bytes,
+                false,
+                false,
+                enable_debug,
+            ),
         };
 
         // Link the host.a with our shim to create the interpreter executable using our linker
@@ -2925,9 +2605,9 @@ fn rocRunSharedMemoryShim(ctx: *CliCtx, args: cli_args.RunArgs, arg0: []const u8
                             return error.OutOfMemory;
                         };
                     }
-                    // The object-cache objects whose entries the image calls.
+                    // Runtime support objects whose entries the image calls.
                     for (run_package_objects.objects, 0..) |object, index| {
-                        const object_path = try std.fs.path.join(ctx.arena, &.{ temp_dir_path, try std.fmt.allocPrint(ctx.arena, "roc_pack_{d}.o", .{index}) });
+                        const object_path = try std.fs.path.join(ctx.arena, &.{ temp_dir_path, try std.fmt.allocPrint(ctx.arena, "roc_runtime_{d}.o", .{index}) });
                         backend.writeFileWindowsAvSafe(ctx.io.std_io, object_path, object) catch |err| {
                             return ctx.fail(.{ .file_write_failed = .{ .path = object_path, .err = err } });
                         };
@@ -2957,35 +2637,17 @@ fn rocRunSharedMemoryShim(ctx: *CliCtx, args: cli_args.RunArgs, arg0: []const u8
         // The interpreter executable's shim references the same hosted and
         // runtime symbols compiled output would; the host inputs must define
         // them all.
-        {
-            const referenced_hosted_symbols = switch (args.opt) {
-                .dev => blk: {
-                    const result = if (lowered_result) |*value| value else unreachable; // the .dev lowering in platform_link assigned it
-                    const lowered = &result.lowered;
-                    break :blk try hostedSymbolsFromLir(ctx.arena, &lowered.lir_result.store);
-                },
-                .interpreter => blk: {
-                    const shm_handle = shm_handle_opt orelse {
-                        base.invariant("interpreter run invariant violated: missing LIR shared-memory handle", .{});
-                    };
-                    var view = try viewLirImageFromHandle(shm_handle, base.target.TargetUsize.native, ctx.arena);
-                    defer view.deinit();
-                    break :blk try hostedSymbolsFromLir(ctx.arena, &view.store);
-                },
-                .size, .speed => unreachable, // rocRun sends .size and .speed to rocRunBuildAndExec
-            };
-            try verifyHostInputSymbols(
-                ctx,
-                host_input_paths.items,
-                referenced_hosted_symbols,
-                target_name,
-                false,
-            );
-        }
+        try verifyHostInputSymbols(
+            ctx,
+            host_input_paths.items,
+            referenced_hosted_symbols,
+            target_name,
+            false,
+        );
 
         const link_config = linker.LinkConfig{
             .target_abi = target_abi,
-            .output_path = exe_path,
+            .output_path = self.exe_path,
             .object_files = object_files.items,
             .platform_files_pre = empty_files,
             .platform_files_post = empty_files,
@@ -2999,16 +2661,235 @@ fn rocRunSharedMemoryShim(ctx: *CliCtx, args: cli_args.RunArgs, arg0: []const u8
         linker.link(ctx, link_config) catch |err| {
             return failLink(ctx, err, @tagName(platform_link.target));
         };
+    }
+};
 
-        if (!args.no_cache) publishCachedFile(ctx, .executable, exe_cache_path, exe_path);
+fn rocRunSharedMemoryShim(ctx: *CliCtx, args: cli_args.RunArgs, arg0: []const u8) CliMainError!void {
+    const trace = tracy.trace(@src());
+    defer trace.end();
+
+    // Check whether this is a default app—a headerless file with main!, or an
+    // app header naming no platform—before linking the platform host shim.
+    if (try stageDefaultApp(ctx, args.path, .running)) |staged| {
+        var owned_staged = staged;
+        // Default apps never hot reload; they just run once. A `.boxy` dev
+        // run builds the app against the synthetic default platform with a
+        // fast dev link and runs the executable. Otherwise the shared-memory
+        // shim is the run mechanism where the default platform runtime
+        // exists (Linux native, or any cross-target run); elsewhere we use
+        // the plain run-once path.
+        if (args.opt == .dev and currentRuntimeSpecializationStrategy(args.specialization_strategy, args.opt) == .boxy) {
+            owned_staged.deinit(ctx.gpa);
+            return rocRunBuildAndExec(ctx, args, arg0);
+        }
+        if (useDefaultAppSharedMemoryShim(args)) {
+            return rocRunDefaultAppSharedMemoryShim(ctx, args, &owned_staged);
+        }
+        return rocRunDefaultApp(ctx, args, &owned_staged);
     }
 
-    if (args.opt == .dev) {
-        const result = if (lowered_result) |*value| value else unreachable; // the .dev lowering in platform_link assigned it
-        const lowered = &result.lowered;
-        const internal_static_data = successfulInternalStaticData(result, "default roc command");
-        shm_handle_opt = try publishDevRunImage(ctx, selected_target, entrypoint_names, lowered, internal_static_data, if (run_object_cache) |cache| cache.packs.spliceSource() else null, args.watch);
+    if (args.opt == .dev and args.no_cache and !args.watch) {
+        return rocRunBuildAndExec(ctx, args, arg0);
     }
+
+    // The cache the run's host executable is filed in and restored from.
+    const cache_config = CacheConfig{
+        .enabled = !args.no_cache,
+        .verbose = false,
+        .roc_ctx = ctx.coreCtx(),
+    };
+    var cache_manager = CacheManager.init(ctx.gpa, cache_config, ctx.coreCtx());
+    defer cache_manager.deinit();
+
+    // The final executable name seen in `ps` is the roc filename (e.g., "app.roc")
+    const exe_display_name = std.fs.path.basename(args.path);
+
+    // Display name for temp directory (what shows in ps)
+    const exe_display_name_with_ext = if (builtin.target.os.tag == .windows)
+        std.fmt.allocPrint(ctx.arena, "{s}.exe", .{exe_display_name}) catch |err| {
+            return ctx.fail(.{ .cache_dir_unavailable = .{ .reason = @errorName(err) } });
+        }
+    else
+        ctx.arena.dupe(u8, exe_display_name) catch |err| {
+            return ctx.fail(.{ .cache_dir_unavailable = .{ .reason = @errorName(err) } });
+        };
+
+    // Create unique temp directory for this build (uses PID for uniqueness)
+    const temp_dir_path = createUniqueTempDir(ctx) catch |err| {
+        return ctx.fail(.{ .temp_dir_failed = .{ .err = err } });
+    };
+
+    // The executable is built directly in the temp dir with the display name
+    const exe_path = std.fs.path.join(ctx.arena, &.{ temp_dir_path, exe_display_name_with_ext }) catch |err| {
+        return ctx.fail(.{ .cache_dir_unavailable = .{ .reason = @errorName(err) } });
+    };
+
+    var reporter = makeReporter(ctx, "roc", args.timings);
+    defer reporter.deinit();
+    reporter.start();
+
+    var lowered_result: ?LoweredCoordinatorResult = null;
+    defer if (lowered_result) |*result| result.deinit();
+    // A run composed from unit images: what its units lower against, which
+    // outlives the build environment, and the units themselves.
+    var run_tables: ?RunUnitTables = null;
+    defer if (run_tables) |*tables| tables.deinit();
+    var run_units: ?RunUnits = null;
+    defer if (run_units) |*units| units.deinit(ctx.gpa);
+
+    var shm_handle_opt: ?SharedMemoryHandle = null;
+    defer if (shm_handle_opt) |handle| closeSharedMemoryHandle(handle);
+
+    var entrypoint_names: []const []const u8 = &.{};
+    var hosted_symbols: []const []const u8 = &.{};
+    var checked_host_identity: [32]u8 = undefined;
+    var diagnostics = CheckDiagnosticCounts{};
+
+    // Boxy programs link their runtime support into the host executable.
+    var run_package_objects: RunPackageObjects = .{};
+
+    // The platform is the one package resolution selected, after applying
+    // `--replace-dep`, so the host linked below belongs to the platform the
+    // app was checked against. Lowering precedes linking so the host shim uses
+    // checked entrypoint metadata.
+    const platform_link = blk: {
+        var build_env = try initRunBuildEnv(ctx, .{
+            .source_dir_override = null,
+            .synthetic_default_app = null,
+            .max_threads = args.max_threads,
+            .resolution_config = resolutionConfigFromLimits(args.resolve_limits),
+            .enable_checked_cache = !args.no_cache,
+            .reporter = &reporter,
+            .specialization_strategy = currentRuntimeSpecializationStrategy(args.specialization_strategy, args.opt),
+        });
+        defer build_env.deinit();
+        try discoverRunDependencies(ctx, &build_env, args.path, args.path, &reporter);
+
+        const platform = try requirePlatformTargets(ctx, &build_env, args.path);
+        const selected = try selectRunPlatformTarget(ctx, platform.config, platform.root_file, args.target);
+        build_env.setTarget(selected.target);
+        build_env.setValidateTargetFilesForSelectedTarget(true);
+
+        const specialization_strategy = currentRuntimeSpecializationStrategy(args.specialization_strategy, args.opt);
+        switch (args.opt) {
+            .dev => if (unitImageRunApplies(args.opt, args.no_cache, specialization_strategy, selected.target)) {
+                run_tables = RunUnitTables.init(ctx);
+                const tables = &run_tables.?;
+                run_units = try lowerRunUnits(ctx, &build_env, tables, selected.target, args.path, &reporter, args.watch);
+                const units = &run_units.?;
+                shm_handle_opt = try publishDevRunImage(ctx, selected.target, .{ .composed = .{ .units = units, .reporter = &reporter } }, args.watch);
+                // The library units' images belong to the build environment.
+                units.releaseCode(ctx.gpa);
+                entrypoint_names = units.entrypoint_names;
+                hosted_symbols = units.hosted_symbols;
+                checked_host_identity = units.checked_host_identity;
+                diagnostics = units.counts;
+                if (entrypoint_names.len == 0) {
+                    base.invariant("default roc command invariant violated: no platform entrypoints in checked root requests", .{});
+                }
+                // The host executable may need the root program lowered, which
+                // needs the build environment.
+                const link = try RunPlatformLink.init(ctx.arena, platform, selected.link_spec, build_env.getPlatformBundleHash());
+                try prepareComposedRunHost(ctx, &reporter, &build_env, tables, units, link, if (args.no_cache) null else &cache_manager, temp_dir_path, exe_path);
+                reporter.finish();
+                break :blk link;
+            } else {
+                lowered_result = try lowerDiscoveredLir(
+                    ctx,
+                    &build_env,
+                    ctx.gpa,
+                    .{ .dev_run_image = .{ .target = selected.target, .hot_reload = args.watch } },
+                    args.path,
+                    args.opt,
+                    specialization_strategy,
+                    &reporter,
+                );
+                const result = if (lowered_result) |*value| value else unreachable; // lowerDiscoveredLir assigned it on the line above
+                if (result.lowered.lir_result.store.runtime_contract == .boxy) {
+                    const object = EmbeddedTargetObjects.forTarget(selected.target).boxy_runtime orelse return error.UnsupportedTarget;
+                    run_package_objects = try run_package_objects.withBoxyRuntime(ctx.arena, object);
+                }
+                entrypoint_names = result.entrypoint_names;
+                hosted_symbols = result.hosted_symbols;
+                checked_host_identity = result.checked_host_identity;
+                diagnostics = result.counts;
+            },
+            .interpreter => {
+                var lowered = try lowerDiscoveredLir(
+                    ctx,
+                    &build_env,
+                    ctx.gpa,
+                    .lir_image,
+                    args.path,
+                    args.opt,
+                    specialization_strategy,
+                    &reporter,
+                );
+                defer lowered.deinit();
+                const shm_result = try publishLirImage(ctx, &lowered);
+                shm_handle_opt = shm_result.handle;
+                entrypoint_names = shm_result.entrypoint_names;
+                hosted_symbols = shm_result.hosted_symbols;
+                checked_host_identity = shm_result.checked_host_identity;
+                diagnostics = shm_result.diagnostics;
+            },
+            .size, .speed => unreachable, // rocRun sends .size and .speed to rocRunBuildAndExec
+        }
+
+        break :blk try RunPlatformLink.init(ctx.arena, platform, selected.link_spec, build_env.getPlatformBundleHash());
+    };
+
+    // A composed run linked or restored its host executable while its build
+    // environment was open, and published its image there.
+    if (run_units == null) {
+        reporter.finish();
+
+        if (entrypoint_names.len == 0) {
+            base.invariant("default roc command invariant violated: no platform entrypoints in checked LIR root metadata", .{});
+        }
+
+        const shim_kind: ShimLibraryKind = switch (args.opt) {
+            .dev => .machine_code,
+            .interpreter => .lir,
+            .size, .speed => unreachable, // rocRun sends .size and .speed to rocRunBuildAndExec
+        };
+        const shim_host = try RunShimHost.init(ctx, shim_kind, platform_link, if (args.no_cache) null else &cache_manager, temp_dir_path, exe_path, entrypoint_names, checked_host_identity);
+        if (shim_host.restore(ctx)) {
+            std.log.debug("Using the cached host executable", .{});
+        } else {
+            switch (args.opt) {
+                .dev => {
+                    const result = if (lowered_result) |*value| value else unreachable; // the .dev lowering in platform_link assigned it
+                    const lowered = &result.lowered;
+                    try shim_host.link(ctx, entrypoint_names, hosted_symbols, .{ .lir = lowered }, try hostedSymbolsFromLir(ctx.arena, &lowered.lir_result.store), run_package_objects);
+                },
+                .interpreter => {
+                    const shm_handle = shm_handle_opt orelse {
+                        base.invariant("interpreter run invariant violated: missing LIR shared-memory handle", .{});
+                    };
+                    var view = try viewLirImageFromHandle(shm_handle, base.target.TargetUsize.native, ctx.arena);
+                    defer view.deinit();
+                    const referenced_hosted_symbols = try hostedSymbolsFromLir(ctx.arena, &view.store);
+                    const shm_image_bytes = @as([*]const u8, @ptrCast(shm_handle.ptr))[0..shm_handle.size];
+                    try shim_host.link(ctx, entrypoint_names, hosted_symbols, .{ .lir_image = shm_image_bytes }, referenced_hosted_symbols, run_package_objects);
+                },
+                .size, .speed => unreachable, // rocRun sends .size and .speed to rocRunBuildAndExec
+            }
+            shim_host.publish();
+        }
+
+        if (args.opt == .dev) {
+            const result = if (lowered_result) |*value| value else unreachable; // the .dev lowering in platform_link assigned it
+            const lowered = &result.lowered;
+            const internal_static_data = successfulInternalStaticData(result, "default roc command");
+            shm_handle_opt = try publishDevRunImage(ctx, platform_link.target, .{ .lowered = .{
+                .entrypoint_names = entrypoint_names,
+                .lowered = lowered,
+                .internal_static_data = internal_static_data,
+            } }, args.watch);
+        }
+    }
+    const selected_target = platform_link.target;
 
     const shm_handle = shm_handle_opt orelse {
         base.invariant("default roc command invariant violated: missing shared-memory handle before launching shim", .{});
@@ -3016,7 +2897,7 @@ fn rocRunSharedMemoryShim(ctx: *CliCtx, args: cli_args.RunArgs, arg0: []const u8
 
     std.log.debug("Launching shim executable: {s}", .{exe_path});
     if (args.watch) {
-        const result = if (lowered_result) |*value| value else {
+        const watch_inputs = if (run_units) |*units| units.watch_inputs else if (lowered_result) |*result| result.watch_inputs else {
             base.invariant("hot reload invariant violated: missing lowered result for dev shim watch run", .{});
         };
         try runHotReloadDevShim(
@@ -3027,7 +2908,7 @@ fn rocRunSharedMemoryShim(ctx: *CliCtx, args: cli_args.RunArgs, arg0: []const u8
             args,
             selected_target,
             checked_host_identity,
-            result.watch_inputs,
+            watch_inputs,
             null,
             diagnostics,
         );
@@ -3062,24 +2943,31 @@ fn rocRunBuildAndExec(ctx: *CliCtx, args: cli_args.RunArgs, _: []const u8) CliMa
     const build_result = try rocBuildOnce(ctx, .{
         .path = args.path,
         .opt = args.opt,
+        .specialization_strategy = args.specialization_strategy,
         .target = args.target,
         .output = exe_path,
         .debug = false,
         .verbose = false,
         .no_cache = args.no_cache,
+        .timings = args.timings,
         .max_threads = args.max_threads,
         .wasm_memory = null,
         .wasm_stack_size = null,
         .require_executable_output = true,
         .require_host_runnable_output = true,
         .suppress_build_status = true,
+        .run_output = .{ .argv0 = args.path, .app_args = args.app_args },
         .resolve_limits = args.resolve_limits,
         .synthetic_default_platform = false,
         .source_dir_override = null,
         .root_source_url = args.root_source_url,
     });
-
-    const term = try runCompiledExecutable(ctx, build_result.output_path, args.path, args.app_args);
+    // The build has released its state; the program it started before
+    // doing so may still be running.
+    if (dev_diagnostics.isSet(.trace_run_order)) std.debug.print("run-order: released the build's state\n", .{});
+    var child = build_result.child orelse unreachable; // a successful build given `run_output` starts the program
+    defer child.restoreSigint();
+    const term = try waitCompiledExecutable(ctx, &child.process, build_result.output_path);
 
     releaseScratchDir(ctx, temp_dir);
     cleanup_temp_dir = false;
@@ -3101,8 +2989,16 @@ fn runCompiledExecutable(
     argv0: []const u8,
     app_args: []const []const u8,
 ) (CliError || error{OutOfMemory})!std.process.Child.Term {
-    var child = try spawnExecutableWithArgv0(ctx, exe_path, argv0, app_args);
+    var child = try ForegroundApp.spawn(ctx, exe_path, argv0, app_args);
+    defer child.restoreSigint();
+    return waitCompiledExecutable(ctx, &child.process, exe_path);
+}
 
+fn waitCompiledExecutable(
+    ctx: *CliCtx,
+    child: *std.process.Child,
+    exe_path: []const u8,
+) CliError!std.process.Child.Term {
     return child.wait(ctx.io.std_io) catch |err| {
         return ctx.fail(.{ .child_process_wait_failed = .{
             .command = exe_path,
@@ -3110,6 +3006,42 @@ fn runCompiledExecutable(
         } });
     };
 }
+
+/// The terminal sends SIGINT to both Roc and the app. Stay alive to reap the
+/// app without forwarding a second signal or changing the app's disposition.
+const ForegroundApp = struct {
+    process: std.process.Child,
+    previous: if (is_windows) void else ?std.posix.Sigaction,
+
+    fn catchSigint(_: std.posix.SIG) callconv(.c) void {}
+
+    fn spawn(ctx: *CliCtx, exe_path: []const u8, argv0: []const u8, app_args: []const []const u8) (CliError || Allocator.Error)!ForegroundApp {
+        var app: ForegroundApp = .{ .process = undefined, .previous = if (is_windows) {} else null };
+        if (comptime !is_windows) {
+            var previous: std.posix.Sigaction = undefined;
+            std.posix.sigaction(.INT, null, &previous);
+            // Keep an inherited SIG_IGN (e.g. a shell background job). Otherwise
+            // exec resets a caught handler to SIG_DFL in the new program.
+            if (previous.handler.handler != std.posix.SIG.IGN) {
+                std.posix.sigaction(.INT, &.{
+                    .handler = .{ .handler = &catchSigint },
+                    .mask = std.posix.sigemptyset(),
+                    .flags = std.posix.SA.RESTART,
+                }, null);
+                app.previous = previous;
+            }
+        }
+        errdefer app.restoreSigint();
+        app.process = try spawnExecutableWithArgv0(ctx, exe_path, argv0, app_args);
+        return app;
+    }
+
+    fn restoreSigint(self: *const ForegroundApp) void {
+        if (comptime !is_windows) {
+            if (self.previous) |previous| std.posix.sigaction(.INT, &previous, null);
+        }
+    }
+};
 
 fn spawnExecutableWithArgv0(
     ctx: *CliCtx,
@@ -3251,6 +3183,22 @@ fn finishRunTermination(
             std.process.exit(code);
         },
         .signal => |signal| {
+            if (comptime !is_windows) {
+                if (signal == .INT) {
+                    ctx.io.flush();
+                    // A parent using waitpid must see SIGINT, not exit(130).
+                    std.posix.sigaction(.INT, &.{
+                        .handler = .{ .handler = std.posix.SIG.DFL },
+                        .mask = std.posix.sigemptyset(),
+                        .flags = 0,
+                    }, null);
+                    var set = std.posix.sigemptyset();
+                    std.posix.sigaddset(&set, .INT);
+                    std.posix.sigprocmask(std.posix.SIG.UNBLOCK, &set, null);
+                    _ = std.c.raise(.INT);
+                    unreachable; // SIGINT is unblocked with its default action, so raise terminates the process before returning
+                }
+            }
             const sig_num = @backingInt(signal);
             std.log.debug("Child process {s} killed by signal: {}", .{ exe_path, sig_num });
             const result = platform_validation.targets_validator.ValidationResult{
@@ -3362,7 +3310,7 @@ fn rocRunDefaultApp(ctx: *CliCtx, args: cli_args.RunArgs, staged: *default_app.S
         return err;
     };
 
-    const app_path = std.fs.path.join(ctx.arena, &.{ temp_dir, "main.roc" }) catch return error.OutOfMemory;
+    const app_path = std.fs.path.join(ctx.arena, &.{ temp_dir, std.fs.path.basename(args.path) }) catch return error.OutOfMemory;
     const platform_main_path = std.fs.path.join(ctx.arena, &.{ platform_dir, "main.roc" }) catch return error.OutOfMemory;
     const echo_module_path = std.fs.path.join(ctx.arena, &.{ platform_dir, "Echo.roc" }) catch return error.OutOfMemory;
 
@@ -3390,7 +3338,7 @@ fn rocRunDefaultApp(ctx: *CliCtx, args: cli_args.RunArgs, staged: *default_app.S
         SyntheticDefaultAppMapping.fromStaged(args.path, staged),
         args.max_threads,
         args.opt,
-        currentRuntimeSpecializationStrategy(args.specialization_strategy),
+        currentRuntimeSpecializationStrategy(args.specialization_strategy, args.opt),
         resolutionConfigFromLimits(args.resolve_limits),
         !args.no_cache,
         &reporter,
@@ -3453,16 +3401,6 @@ fn rocRunDefaultAppSharedMemoryShim(ctx: *CliCtx, args: cli_args.RunArgs, staged
         return rejectRunTargetNotExecutable(ctx, selected_target);
     }
 
-    const cache_config = CacheConfig{
-        .enabled = !args.no_cache,
-        .verbose = false,
-        .roc_ctx = ctx.coreCtx(),
-    };
-    var cache_manager = CacheManager.init(ctx.gpa, cache_config, ctx.coreCtx());
-    const exe_cache_dir = cache_manager.config.getExeCacheDir(ctx.arena) catch |err| {
-        return ctx.fail(.{ .cache_dir_unavailable = .{ .reason = @errorName(err) } });
-    };
-
     const temp_dir = createUniqueTempDir(ctx) catch |err| {
         return ctx.fail(.{ .temp_dir_failed = .{ .err = err } });
     };
@@ -3474,12 +3412,12 @@ fn rocRunDefaultAppSharedMemoryShim(ctx: *CliCtx, args: cli_args.RunArgs, staged
     const platform_dir = try std.fs.path.join(ctx.arena, &.{ temp_dir, default_app.platform_dir_name });
     try std.Io.Dir.cwd().createDirPath(ctx.io.std_io, platform_dir);
 
-    const app_path = try std.fs.path.join(ctx.arena, &.{ temp_dir, "main.roc" });
+    const app_path = try std.fs.path.join(ctx.arena, &.{ temp_dir, std.fs.path.basename(args.path) });
     const platform_main_path = try std.fs.path.join(ctx.arena, &.{ platform_dir, "main.roc" });
     const echo_module_path = try std.fs.path.join(ctx.arena, &.{ platform_dir, "Echo.roc" });
 
     try writeDefaultAppSyntheticRunSource(ctx, app_path, staged);
-    try std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = platform_main_path, .data = echo_platform.run_shim_platform_main_source });
+    try std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = platform_main_path, .data = echo_platform.platform_main_source });
     try std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = echo_module_path, .data = echo_platform.echo_module_source });
 
     const original_source_dir = std.fs.path.dirname(args.path) orelse ".";
@@ -3495,11 +3433,10 @@ fn rocRunDefaultAppSharedMemoryShim(ctx: *CliCtx, args: cli_args.RunArgs, staged
         SyntheticDefaultAppMapping.fromStaged(args.path, staged),
         args.max_threads,
         args.opt,
-        currentRuntimeSpecializationStrategy(args.specialization_strategy),
+        currentRuntimeSpecializationStrategy(args.specialization_strategy, args.opt),
         resolutionConfigFromLimits(args.resolve_limits),
         !args.no_cache,
         &reporter,
-        null,
     );
     defer lowered_result.deinit();
 
@@ -3512,24 +3449,10 @@ fn rocRunDefaultAppSharedMemoryShim(ctx: *CliCtx, args: cli_args.RunArgs, staged
 
     const lowered = &lowered_result.lowered;
     const enable_debug = builtin.mode == .debug;
-    const exe_checked_host_identity = defaultRunCheckedHostIdentity(selected_target, entrypoint_names, lowered_result.hosted_symbols);
-    const link_inputs_identity = defaultRunLinkInputsIdentity(selected_target) orelse {
-        return rejectRunTargetNotExecutable(ctx, selected_target);
-    };
-
-    const exe_cache_name = try shimHostExeCacheName(ctx, .{
-        .shim_kind = .machine_code,
-        .target = selected_target,
-        .debug = enable_debug,
-        .checked_host_identity = exe_checked_host_identity,
-        .link_inputs_identity = link_inputs_identity,
-    });
-    const exe_cache_name_with_ext = if (builtin.target.os.tag == .windows)
-        try std.fmt.allocPrint(ctx.arena, "{s}.exe", .{exe_cache_name})
-    else
-        try ctx.arena.dupe(u8, exe_cache_name);
-    const exe_cache_path = try std.fs.path.join(ctx.arena, &.{ exe_cache_dir, exe_cache_name_with_ext });
-
+    // A `.boxy` program's image calls the Boxy runtime's entry points: the
+    // host links the runtime object and the machine-code shim resolves them
+    // by name (design.md "`.boxy` Runtime Lowering", Runtime).
+    const boxy_runtime = lowered.lir_result.store.runtime_contract == .boxy;
     const exe_display_name = std.fs.path.basename(args.path);
     const exe_display_name_with_ext = if (builtin.target.os.tag == .windows)
         try std.fmt.allocPrint(ctx.arena, "{s}.exe", .{exe_display_name})
@@ -3537,9 +3460,7 @@ fn rocRunDefaultAppSharedMemoryShim(ctx: *CliCtx, args: cli_args.RunArgs, staged
         try ctx.arena.dupe(u8, exe_display_name);
     const exe_path = try std.fs.path.join(ctx.arena, &.{ temp_dir, exe_display_name_with_ext });
 
-    if (!args.no_cache and restoreCachedFile(ctx, .executable, exe_cache_path, exe_path)) {
-        std.log.debug("Using cached executable: {s}", .{exe_cache_path});
-    } else {
+    {
         const shim_filename = if (builtin.target.os.tag == .windows) "roc_machine_code_shim.lib" else "libroc_machine_code_shim.a";
         const shim_path = try std.fs.path.join(ctx.arena, &.{ temp_dir, shim_filename });
         extractShimLibrary(ctx, .machine_code, shim_path, selected_target) catch |err| {
@@ -3557,7 +3478,7 @@ fn rocRunDefaultAppSharedMemoryShim(ctx: *CliCtx, args: cli_args.RunArgs, staged
             &lowered.lir_result.store,
             &lowered.lir_result.layouts,
             platform_entrypoints,
-            &.{},
+            if (boxy_runtime) backend.boxy_runtime_symbols else &.{},
             null,
             0,
             true,
@@ -3571,19 +3492,16 @@ fn rocRunDefaultAppSharedMemoryShim(ctx: *CliCtx, args: cli_args.RunArgs, staged
             return rejectRunTargetNotExecutable(ctx, selected_target);
         };
 
-        const object_files = [_][]const u8{
-            platform_shim_path,
-            shim_path,
-            runtime_path,
-            compiler_rt_path,
-        };
+        var object_files: std.ArrayList([]const u8) = .empty;
+        try object_files.appendSlice(ctx.arena, &.{ platform_shim_path, shim_path, runtime_path, compiler_rt_path });
+        if (boxy_runtime) try object_files.append(ctx.arena, try writeBoxyRuntimeObject(ctx, temp_dir, selected_target));
         const link_config = linker.LinkConfig{
             .target_format = linker.TargetFormat.detectFromOs(selected_target.toOsTag()),
             .target_abi = buildLinkAbi(selected_target, true),
             .target_os = selected_target.toOsTag(),
             .target_arch = selected_target.toCpuArch(),
             .output_path = exe_path,
-            .object_files = &object_files,
+            .object_files = object_files.items,
             .can_exit_early = false,
             .disable_output = false,
             .scratch_dir = temp_dir,
@@ -3592,14 +3510,16 @@ fn rocRunDefaultAppSharedMemoryShim(ctx: *CliCtx, args: cli_args.RunArgs, staged
         linker.link(ctx, link_config) catch |err| {
             return failLink(ctx, err, @tagName(selected_target));
         };
-
-        if (!args.no_cache) publishCachedFile(ctx, .executable, exe_cache_path, exe_path);
     }
 
     // Default apps never hot reload—they compile through throwaway synthetic
     // source files, so there is nothing stable to reload. They just run once.
     const internal_static_data = successfulInternalStaticData(&lowered_result, "default app run");
-    const shm_handle = try publishDevRunImage(ctx, selected_target, entrypoint_names, lowered, internal_static_data, null, false);
+    const shm_handle = try publishDevRunImage(ctx, selected_target, .{ .lowered = .{
+        .entrypoint_names = entrypoint_names,
+        .lowered = lowered,
+        .internal_static_data = internal_static_data,
+    } }, false);
     defer closeSharedMemoryHandle(shm_handle);
 
     const termination = if (comptime is_windows)
@@ -3879,16 +3799,12 @@ fn runWithPosixFdInheritance(
 
     std.log.debug("Spawning child process: {s} with {} app args", .{ exe_path, app_args.len });
     std.log.debug("Child process inherits current working directory", .{});
-    var child = try spawnExecutableWithArgv0(ctx, exe_path, source_path, app_args);
-    std.log.debug("Child process spawned successfully (PID: {})", .{child.id});
+    var child = try ForegroundApp.spawn(ctx, exe_path, source_path, app_args);
+    defer child.restoreSigint();
+    std.log.debug("Child process spawned successfully (PID: {})", .{child.process.id});
 
     // Wait for child to complete
-    const term = child.wait(ctx.io.std_io) catch |err| {
-        return ctx.fail(.{ .child_process_wait_failed = .{
-            .command = exe_path,
-            .err = err,
-        } });
-    };
+    const term = try waitCompiledExecutable(ctx, &child.process, exe_path);
 
     // Clean up temp files after child has exited.
     // We wait until after child exits because the child needs to read the coordination
@@ -3903,7 +3819,7 @@ fn runWithPosixFdInheritance(
 }
 
 const HotShimChild = struct {
-    child: std.process.Child,
+    app: ForegroundApp,
     thread: std.Thread,
     done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     term: ?std.process.Child.Term = null,
@@ -3911,7 +3827,7 @@ const HotShimChild = struct {
     joined: bool = false,
 
     fn waitThread(self: *HotShimChild, io: std.Io) void {
-        self.term = self.child.wait(io) catch |err| {
+        self.term = self.app.process.wait(io) catch |err| {
             self.wait_error = err;
             self.done.store(true, .seq_cst);
             return;
@@ -3936,11 +3852,12 @@ const HotShimChild = struct {
     fn shutdown(self: *HotShimChild, ctx: *CliCtx) void {
         if (!self.joined) self.terminate();
         self.join();
+        self.app.restoreSigint();
         ctx.gpa.destroy(self);
     }
 
     fn terminate(self: *HotShimChild) void {
-        const pid = self.child.id orelse return;
+        const pid = self.app.process.id orelse return;
         switch (builtin.os.tag) {
             .windows => {
                 _ = std.os.windows.ntdll.NtTerminateProcess(pid, @fromBackingInt(@intCast(1)));
@@ -3999,16 +3916,15 @@ fn spawnHotShimChild(
     };
     try makeSharedMemoryHandleInheritable(ctx, shm_handle);
 
-    const child = try spawnExecutableWithArgv0(ctx, exe_path, source_path, app_args);
-
     const watched = try ctx.gpa.create(HotShimChild);
+    errdefer ctx.gpa.destroy(watched);
     watched.* = .{
-        .child = child,
+        .app = try ForegroundApp.spawn(ctx, exe_path, source_path, app_args),
         .thread = undefined,
     };
     watched.thread = std.Thread.spawn(.{}, HotShimChild.waitThread, .{ watched, ctx.io.std_io }) catch |err| {
-        watched.child.kill(ctx.io.std_io);
-        ctx.gpa.destroy(watched);
+        watched.app.process.kill(ctx.io.std_io);
+        watched.app.restoreSigint();
         return err;
     };
     return watched;
@@ -4134,7 +4050,7 @@ fn buildHotReloadChildArgv(
         &argv,
         &owned,
         "--specialization-strategy={s}",
-        .{@tagName(currentRuntimeSpecializationStrategy(args.specialization_strategy))},
+        .{@tagName(currentRuntimeSpecializationStrategy(args.specialization_strategy, args.opt))},
     );
     if (source_rewrite) |rewrite| {
         try appendOwnedArg(ctx.gpa, &argv, &owned, "--synthetic-source={s}", .{rewrite.source_path});
@@ -5519,6 +5435,9 @@ const CheckDiagnosticCounts = struct {
 const BuildResult = struct {
     output_path: []const u8,
     diagnostics: CheckDiagnosticCounts,
+    /// The published executable, started when the build was given
+    /// `run_output`; the caller waits for it.
+    child: ?ForegroundApp = null,
 };
 
 fn checkedArtifactForBuild(
@@ -5533,6 +5452,9 @@ fn checkedArtifactForBuild(
     if (artifact.hasUnboundPlatformRequirements()) {
         return ctx.fail(.{ .platform_requires_app = .{ .platform_path = source_path } });
     }
+    // A `provides` entry whose type is erroneous declares no host ABI, so no
+    // program exists to link; the error was rendered with the diagnostics.
+    if (artifact.hasProvidedExportWithoutAbi()) return error.TypeCheckingFailed;
     return artifact;
 }
 
@@ -6024,10 +5946,10 @@ fn rocInternalHotReloadDev(ctx: *CliCtx, raw_args: []const []const u8) CliMainEr
         break :blk null;
     };
 
-    // The running host links the same object packs the first generation's
-    // did; a rebuild needing others changes the host identity below.
-    const run_object_cache: ?*RunObjectCache = if (source_rewrite == null and !args.no_cache) try RunObjectCache.create(ctx, false, currentRuntimeSpecializationStrategy(args.specialization_strategy)) else null;
-    defer if (run_object_cache) |cache| cache.destroy(ctx.gpa);
+    if (source_rewrite == null and unitImageRunApplies(.dev, args.no_cache, args.specialization_strategy, selected_target)) {
+        return rebuildComposedRunImage(ctx, args, &shm, selected_target);
+    }
+
     var lowered_result = try lowerLirWithBuildEnv(
         ctx,
         ctx.gpa,
@@ -6041,7 +5963,6 @@ fn rocInternalHotReloadDev(ctx: *CliCtx, raw_args: []const []const u8) CliMainEr
         resolutionConfigFromLimits(args.resolve_limits),
         !args.no_cache,
         null,
-        run_object_cache,
     );
     defer lowered_result.deinit();
 
@@ -6067,7 +5988,6 @@ fn rocInternalHotReloadDev(ctx: *CliCtx, raw_args: []const []const u8) CliMainEr
         lowered_result.entrypoint_names,
         lowered,
         successfulInternalStaticData(&lowered_result, "hot reload compiler"),
-        if (run_object_cache) |cache| cache.packs.spliceSource() else null,
         .{
             .generation = args.generation,
             .descriptor_offset = args.descriptor_offset,
@@ -6091,6 +6011,66 @@ fn rocInternalHotReloadDev(ctx: *CliCtx, raw_args: []const []const u8) CliMainEr
     shm.updateHeader();
 }
 
+/// A hot-reload rebuild of a run composed from unit images: check the
+/// program, build its changed units, and compose the next generation into
+/// the allocation the parent chose.
+fn rebuildComposedRunImage(ctx: *CliCtx, args: HotReloadDevWorkerArgs, shm: *SharedMemoryAllocator, target: RocTarget) CliMainError!void {
+    var tables = RunUnitTables.init(ctx);
+    defer tables.deinit();
+    // A rebuild's output is captured; it reports no progress.
+    var reporter = progress.Reporter.init(.{
+        .std_io = ctx.io.std_io,
+        .writer = ctx.io.stderr(),
+        .op_label = "roc",
+        .timings_flag = false,
+        .is_tty = false,
+    });
+    defer reporter.deinit();
+    var build_env = try initRunBuildEnv(ctx, .{
+        .source_dir_override = null,
+        .synthetic_default_app = null,
+        .max_threads = args.max_threads,
+        .resolution_config = resolutionConfigFromLimits(args.resolve_limits),
+        .enable_checked_cache = true,
+        .reporter = null,
+        .specialization_strategy = .boxy,
+    });
+    defer build_env.deinit();
+    try discoverRunDependencies(ctx, &build_env, args.path, args.path, null);
+    var units = try lowerRunUnits(ctx, &build_env, &tables, target, args.path, &reporter, true);
+    defer units.deinit(ctx.gpa);
+
+    try writeHotReloadWatchPathsFile(ctx, args.watch_inputs_file, units.watch_inputs, null);
+    // As for a rebuild of the whole program: keep the last accepted
+    // generation active until a diagnostic-free replacement is ready.
+    if (units.counts.errors != 0) return error.TypeCheckingFailed;
+    if (!std.mem.eql(u8, &units.checked_host_identity, &args.expected_host_identity)) {
+        try ctx.io.stderr().writeAll("Error: hot reload changed the platform host interface; restart `roc --watch`.\n");
+        return error.TypeCheckingFailed;
+    }
+
+    _ = writeComposedRunImage(ctx, &reporter, shm, &units, .{
+        .generation = args.generation,
+        .descriptor_offset = args.descriptor_offset,
+        .image_limit = args.image_limit,
+        .region_start = args.region_start,
+        .region_end = args.region_end,
+        .append_offset = args.append_offset,
+        .preserve_descriptor_refs = args.preserve_descriptor_refs,
+    }) catch |err| switch (err) {
+        // Reported where they were raised.
+        error.UnsupportedTarget, error.WriteFailed => return err,
+        else => {
+            try ctx.io.stderr().print(
+                "Error: hot reload could not write the rebuilt program into shared memory ({s}); the previous version stays active.\n",
+                .{@errorName(err)},
+            );
+            return err;
+        },
+    };
+    shm.updateHeader();
+}
+
 fn writeDevRunImageToSharedMemory(
     ctx: *CliCtx,
     shm: *SharedMemoryAllocator,
@@ -6098,7 +6078,6 @@ fn writeDevRunImageToSharedMemory(
     entrypoint_names: []const []const u8,
     lowered: *const lir.CheckedPipeline.LoweredProgram,
     internal_static_data: []const backend.StaticDataExport,
-    splice_source: ?backend.dev.SpliceSource,
     hot_reload_allocation: ?HotReloadImageAllocation,
 ) CliMainError!DevRunImagePublication {
     if (comptime !backend.host_lir_codegen_available) {
@@ -6108,7 +6087,7 @@ fn writeDevRunImageToSharedMemory(
         );
         return error.UnsupportedTarget;
     } else {
-        const native_target = backend.HostLirCodeGen.roc_target;
+        const native_target = backend.LirCodeGenMod.host_lir_codegen_target;
         if (!devShimTargetCompatible(selected_target, native_target)) {
             return rejectRunTargetNotExecutable(ctx, selected_target);
         }
@@ -6127,14 +6106,11 @@ fn writeDevRunImageToSharedMemory(
 
         // This image executes in this process, so its instructions are held to
         // what this machine's CPU runs rather than to the target's level.
-        var codegen = try backend.HostLirCodeGen.initWithBoxyMetadata(
+        var codegen = try backend.HostLirCodeGen.initWithCapturePrefix(
             ctx.gpa,
             store,
             layouts,
             static_strings.view(),
-            lowered.lir_result.boxy_erased_arg_desc_offsets.items,
-            lowered.lir_result.boxy_erased_arg_desc_params.items,
-            lowered.lir_result.boxy_worker_procs.items,
             lowered.lir_result.erased_capture_prefix,
             roc_target.host_cpu.level(),
         );
@@ -6143,52 +6119,6 @@ fn writeDevRunImageToSharedMemory(
         try codegen.setStaticDataSymbols(internal_static_data);
 
         const proc_specs = store.getProcSpecs();
-        // The object-cache entries this program was served are placed first,
-        // with the data their code carries.
-        var spliced_data = std.ArrayList(backend.dev.CodeExcerpt.DataItem).empty;
-        defer spliced_data.deinit(ctx.gpa);
-        if (splice_source) |source| {
-            var external_procs = std.ArrayList(lir.LIR.LirProcSpecId).empty;
-            defer external_procs.deinit(ctx.gpa);
-            for (proc_specs, 0..) |proc, index| {
-                if (proc.external and !proc.c_abi_entry) try external_procs.append(ctx.gpa, @fromBackingInt(@intCast(@as(u32, @intCast(index)))));
-            }
-            try backend.dev.spliceExternalProcs(backend.HostLirCodeGen, ctx.gpa, &codegen, proc_specs, external_procs.items, source, &spliced_data);
-        }
-        var spliced_relocations = std.ArrayList([]backend.StaticDataRelocation).empty;
-        defer {
-            for (spliced_relocations.items) |relocations| ctx.gpa.free(relocations);
-            spliced_relocations.deinit(ctx.gpa);
-        }
-        {
-            var defined = std.StringHashMap(void).init(ctx.gpa);
-            defer defined.deinit();
-            for (readonly_data.items) |data_export| try defined.put(data_export.symbol_name, {});
-            for (spliced_data.items) |item| {
-                if ((try defined.getOrPut(item.name)).found_existing) continue;
-                const relocations = try ctx.gpa.alloc(backend.StaticDataRelocation, item.relocations.len);
-                spliced_relocations.append(ctx.gpa, relocations) catch |err| {
-                    ctx.gpa.free(relocations);
-                    return err;
-                };
-                for (item.relocations, relocations) |relocation, *out| out.* = .{
-                    .offset = relocation.offset,
-                    .target_symbol_name = relocation.name,
-                    .target = .named,
-                    .addend = relocation.addend,
-                    .kind = if (relocation.function) .function_pointer else .address,
-                };
-                try readonly_data.append(ctx.gpa, .{
-                    .symbol_name = item.name,
-                    .bytes = item.bytes,
-                    .symbol_offset = item.symbol_offset,
-                    .alignment = item.alignment,
-                    .is_global = false,
-                    .is_exported = false,
-                    .relocations = relocations,
-                });
-            }
-        }
         try codegen.compileAllProcSpecs(proc_specs);
 
         const static_rc_helpers = try backend.collectRequiredRcHelpers(ctx.gpa, readonly_data.items);
@@ -6202,7 +6132,7 @@ fn writeDevRunImageToSharedMemory(
 
         const code_symbols = try ctx.gpa.alloc(
             backend.RunImage.CodeSymbolInput,
-            runtime_proc_count + static_rc_helpers.len + codegen.spliced_helper_offsets.count(),
+            runtime_proc_count + static_rc_helpers.len,
         );
         var initialized_code_symbols: usize = 0;
         defer {
@@ -6234,21 +6164,6 @@ fn writeDevRunImageToSharedMemory(
             };
             initialized_code_symbols += 1;
         }
-        // Refcount helpers spliced object-cache code carries, which its data
-        // may name.
-        var named = std.StringHashMap(void).init(ctx.gpa);
-        defer named.deinit();
-        for (code_symbols[0..initialized_code_symbols]) |symbol| try named.put(symbol.name, {});
-        var spliced_helpers = codegen.spliced_helper_offsets.iterator();
-        while (spliced_helpers.next()) |helper| {
-            if (named.contains(helper.key_ptr.*)) continue;
-            code_symbols[initialized_code_symbols] = .{
-                .name = try ctx.gpa.dupe(u8, helper.key_ptr.*),
-                .code_offset = helper.value_ptr.*,
-            };
-            initialized_code_symbols += 1;
-        }
-
         const platform_entrypoints = try lowered.platformEntrypoints(ctx.gpa);
         defer ctx.gpa.free(platform_entrypoints);
 
@@ -6280,16 +6195,6 @@ fn writeDevRunImageToSharedMemory(
         try codegen.finishImage();
         const generated_code = codegen.getGeneratedCode();
         const relocations = codegen.getRelocations();
-
-        // Only a Boxy program has descriptor tables for the shim's runtime;
-        // a specialized image carries an empty sidecar region.
-        var sidecar_blob: ?lir.LirImage.SidecarBlob = switch (lowered.lir_result.store.runtime_contract) {
-            .boxy => try lir.LirImage.buildSidecarBlob(ctx.gpa, &lowered.lir_result),
-            .specialized => null,
-        };
-        defer if (sidecar_blob) |*blob| blob.deinit(ctx.gpa);
-        const sidecar_bytes: []const u8 = if (sidecar_blob) |blob| blob.bytes else &.{};
-        const sidecar_desc: lir.LirImage.BoxySidecar = if (sidecar_blob) |blob| blob.sidecar else std.mem.zeroes(lir.LirImage.BoxySidecar);
 
         var empty_region_buffer: [0]u8 = .{};
         var fixed_region_buffer = std.heap.FixedBufferAllocator.init(&empty_region_buffer);
@@ -6325,7 +6230,6 @@ fn writeDevRunImageToSharedMemory(
                 relocations,
                 readonly_data.items,
                 &static_plan,
-                sidecar_bytes,
             );
             const required_capacity = unpooled_bound - allocation.region_start;
 
@@ -6368,11 +6272,14 @@ fn writeDevRunImageToSharedMemory(
             relocations,
             readonly_data.items,
             &static_plan,
-            sidecar_bytes,
-            sidecar_desc,
         );
         const image_offset = @intFromPtr(header) - @intFromPtr(shm.base_ptr);
         const image_bound: usize = @intCast(header.image_size);
+        if (dev_diagnostics.get(.dump_run_image)) |path| if (hot_reload_allocation == null or hot_reload_allocation.?.generation == 1) {
+            std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = path, .data = shm.base_ptr[image_offset..image_bound] }) catch |err| {
+                std.log.warn("writing the run image to {s} failed: {}", .{ path, err });
+            };
+        };
         if (hot_reload_allocation) |allocation| {
             allocation_end = image_bound;
             const static_pool_start: usize = @intCast(header.static_pool.offset);
@@ -6396,13 +6303,38 @@ fn writeDevRunImageToSharedMemory(
     }
 }
 
+/// What a dev run image is written from.
+const DevRunImageSource = union(enum) {
+    /// The whole program's LIR, compiled into the image.
+    lowered: struct {
+        entrypoint_names: []const []const u8,
+        lowered: *const lir.CheckedPipeline.LoweredProgram,
+        internal_static_data: []const backend.StaticDataExport,
+    },
+    /// The program's unit images, composed into the image.
+    composed: struct {
+        units: *RunUnits,
+        reporter: *progress.Reporter,
+    },
+};
+
+fn writeDevRunImageFromSource(
+    ctx: *CliCtx,
+    shm: *SharedMemoryAllocator,
+    selected_target: RocTarget,
+    source: DevRunImageSource,
+    hot_reload_allocation: ?HotReloadImageAllocation,
+) CliMainError!DevRunImagePublication {
+    return switch (source) {
+        .lowered => |program| writeDevRunImageToSharedMemory(ctx, shm, selected_target, program.entrypoint_names, program.lowered, program.internal_static_data, hot_reload_allocation),
+        .composed => |composed| writeComposedRunImage(ctx, composed.reporter, shm, composed.units, hot_reload_allocation),
+    };
+}
+
 fn publishDevRunImage(
     ctx: *CliCtx,
     selected_target: RocTarget,
-    entrypoint_names: []const []const u8,
-    lowered: *const lir.CheckedPipeline.LoweredProgram,
-    internal_static_data: []const backend.StaticDataExport,
-    splice_source: ?backend.dev.SpliceSource,
+    source: DevRunImageSource,
     enable_hot_reload: bool,
 ) CliMainError!SharedMemoryHandle {
     const page_size = try SharedMemoryAllocator.getSystemPageSize();
@@ -6426,16 +6358,7 @@ fn publishDevRunImage(
             .append_offset = @sizeOf(SharedMemoryAllocator.Header),
         };
     } else null;
-    const publication = try writeDevRunImageToSharedMemory(
-        ctx,
-        &shm,
-        selected_target,
-        entrypoint_names,
-        lowered,
-        internal_static_data,
-        splice_source,
-        hot_reload_allocation,
-    );
+    const publication = try writeDevRunImageFromSource(ctx, &shm, selected_target, source, hot_reload_allocation);
     if (enable_hot_reload) {
         ipc.hot_reload.init(
             ipc.hot_reload.controlFromBase(shm.base_ptr),
@@ -6496,11 +6419,10 @@ fn evaluateLirImageEntrypoint(
     var static_strings = try eval.LirInterpreter.buildStaticStrings(allocator, &view.store);
     defer static_strings.deinit();
 
-    var interpreter = try eval.LirInterpreter.initWithBoxyTables(
+    var interpreter = try eval.LirInterpreter.init(
         allocator,
         &view.store,
         &view.layouts,
-        eval.LirInterpreter.BoxyTables.fromImageView(view),
         static_strings.view(),
         ops,
     );
@@ -6552,20 +6474,6 @@ fn applySyntheticDefaultAppMapping(build_env: *BuildEnv, mapping: ?SyntheticDefa
     build_env.setStagedEntryUserPath(m.original_path);
 }
 
-const PlatformEntrypointArtifact = union(enum) {
-    /// Pointer-width-independent LIR consumed directly by the interpreter.
-    lir_image,
-    /// Target-specific machine code and readonly data consumed by the dev shim.
-    dev_run_image: DevRunImage,
-};
-
-/// A dev shim image's target, and whether the shim runs it under hot reload,
-/// which reserves a header at the start of every erased callable's capture.
-const DevRunImage = struct {
-    target: RocTarget,
-    hot_reload: bool,
-};
-
 fn lowerLirWithBuildEnv(
     ctx: *CliCtx,
     lir_allocator: Allocator,
@@ -6579,7 +6487,6 @@ fn lowerLirWithBuildEnv(
     resolution_config: compile.package_resolution.Config,
     enable_checked_cache: bool,
     reporter: ?*progress.Reporter,
-    object_cache: ?*RunObjectCache,
 ) CliMainError!LoweredCoordinatorResult {
     var build_env = try initRunBuildEnv(ctx, .{
         .source_dir_override = source_dir_override,
@@ -6588,11 +6495,12 @@ fn lowerLirWithBuildEnv(
         .resolution_config = resolution_config,
         .enable_checked_cache = enable_checked_cache,
         .reporter = reporter,
+        .specialization_strategy = specialization_strategy,
     });
     defer build_env.deinit();
     const display_path = runDisplayPath(roc_file_path, synthetic_default_app);
     try discoverRunDependencies(ctx, &build_env, roc_file_path, display_path, reporter);
-    return lowerDiscoveredLir(ctx, &build_env, lir_allocator, artifact, display_path, opt, specialization_strategy, reporter, object_cache);
+    return lowerDiscoveredLir(ctx, &build_env, lir_allocator, artifact, display_path, opt, specialization_strategy, reporter);
 }
 
 /// What configures the build environment behind a run's checked program.
@@ -6603,6 +6511,7 @@ const RunBuildEnvOptions = struct {
     resolution_config: compile.package_resolution.Config,
     enable_checked_cache: bool,
     reporter: ?*progress.Reporter,
+    specialization_strategy: base.SpecializationStrategy,
 };
 
 /// The build environment for a run, before its runtime artifact is chosen.
@@ -6615,9 +6524,9 @@ fn initRunBuildEnv(ctx: *CliCtx, opts: RunBuildEnvOptions) CliMainError!BuildEnv
         .timings = if (opts.reporter) |r| r.always else false,
         .resolution_config = opts.resolution_config,
         .track_watch_inputs = true,
-        .release_checked_solver_types = true,
         .source_dir_override = opts.source_dir_override,
         .post_check_publication_mode = .executable_artifacts,
+        .specialization_strategy = opts.specialization_strategy,
     });
     applySyntheticDefaultAppMapping(&build_env, opts.synthetic_default_app);
     return build_env;
@@ -6691,98 +6600,19 @@ fn discoverRunDependencies(
     if (reporter) |r| r.end();
 }
 
-/// Check and lower a discovered run to its runtime artifact.
-/// The object cache a `roc run` dev program reads: the host's dev packs,
-/// spliced into its image, and the object packs optimized builds filed for
-/// its program, linked into its host executable. The image is compiled after
-/// the build environment that loads the packs is gone, so this outlives it,
-/// and its fields stay where the packs' loader points at them.
-const RunObjectCache = struct {
-    store: pack_store.Store,
-    linked_stores: ?pack_store.LinkedStores,
-    packs: pack_store.LoadedPacks,
-
-    /// Null without a cache root.
-    fn create(ctx: *CliCtx, verbose: bool, strategy: base.SpecializationStrategy) Allocator.Error!?*RunObjectCache {
-        const config = CacheConfig{ .enabled = true, .verbose = verbose, .roc_ctx = ctx.coreCtx() };
-        const native = RocTarget.detectNative();
-        var store = pack_store.Store.initForStrategy(ctx.gpa, config, native, @tagName(cli_args.OptLevel.dev), strategy) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.NoHomeDirectory => return null,
-        };
-        errdefer store.deinit();
-        var linked_stores: ?pack_store.LinkedStores = if (llvm_available) initLinkedStores(ctx.gpa, config, native) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.NoHomeDirectory => return null,
-        } else null;
-        errdefer if (linked_stores) |*linked| linked.deinit();
-        const self = try ctx.gpa.create(RunObjectCache);
-        self.* = .{ .store = store, .linked_stores = linked_stores, .packs = pack_store.LoadedPacks.init(ctx.gpa) };
-        return self;
-    }
-
-    fn destroy(self: *RunObjectCache, gpa: Allocator) void {
-        self.packs.deinit();
-        if (self.linked_stores) |*linked| linked.deinit();
-        self.store.deinit();
-        gpa.destroy(self);
-    }
-
-    /// Load the packs of `build_env`'s modules once checking has produced
-    /// them.
-    fn attach(self: *RunObjectCache, io: std.Io, build_env: *BuildEnv) void {
-        self.packs.pending = .{
-            .store = &self.store,
-            .linked_stores = if (self.linked_stores) |*linked| linked else null,
-            .io = io,
-            .build_env = build_env,
-        };
-    }
-
-    /// Load the object packs the host executable links, then stop reading
-    /// the build environment, which does not outlive lowering.
-    fn detach(self: *RunObjectCache) void {
-        _ = self.packs.loadedObjectPacks();
-        self.packs.pending = null;
-    }
-
-    fn codeProvision(self: *const RunObjectCache) lir.CheckedPipeline.CodeProvision {
-        return if (self.linked_stores != null) .host_linked_dev_objects else .host_dev_objects;
-    }
-};
-
-/// The object-cache objects a `roc run` host executable links, and the C-ABI
-/// entries in them an image may call.
+/// Runtime support objects a `roc run` host links and exposes to the image.
 const RunPackageObjects = struct {
     objects: []const []const u8 = &.{},
     symbols: []const []const u8 = &.{},
 
-    fn collect(arena: Allocator, cache: *RunObjectCache) Allocator.Error!RunPackageObjects {
-        const packs = cache.packs.loadedObjectPacks();
-        const objects = try arena.alloc([]const u8, packs.len);
-        var symbols = std.ArrayList([]const u8).empty;
-        var seen = std.StringHashMap(void).init(arena);
-        for (packs, objects) |pack, *object| {
-            object.* = pack.object;
-            for (pack.specs) |spec| {
-                var buffer: [lir.ProcIdentity.symbol_name_len]u8 = undefined;
-                const name = try arena.dupe(u8, pack.identities[spec.excerpt].writeCAbiEntryName(&buffer));
-                if ((try seen.getOrPut(name)).found_existing) continue;
-                try symbols.append(arena, name);
-            }
-        }
-        return .{ .objects = objects, .symbols = try symbols.toOwnedSlice(arena) };
-    }
-
-    /// What the host executable's identity adds for these objects, so a
-    /// cached host links the same ones and a hot reload rebuild serves only
-    /// entries the running host links.
-    fn digest(self: RunPackageObjects) [32]u8 {
-        var hasher = base.Sha256.init(.{});
-        updateHashBytes(&hasher, "roc-run-package-objects-v1");
-        updateHashU32(&hasher, @intCast(self.objects.len));
-        for (self.objects) |object| updateHashBytes(&hasher, object);
-        return hasher.finalResult();
+    /// These objects and the Boxy runtime, for a program whose LIR carries
+    /// the `.boxy` runtime contract: the host executable links it and the
+    /// machine-code shim resolves its entry points by name.
+    fn withBoxyRuntime(self: RunPackageObjects, arena: Allocator, object: []const u8) Allocator.Error!RunPackageObjects {
+        return .{
+            .objects = try std.mem.concat(arena, []const u8, &.{ self.objects, &.{object} }),
+            .symbols = try std.mem.concat(arena, []const u8, &.{ self.symbols, backend.boxy_runtime_symbols }),
+        };
     }
 };
 
@@ -6795,23 +6625,15 @@ fn lowerDiscoveredLir(
     opt: cli_args.OptLevel,
     specialization_strategy: base.SpecializationStrategy,
     reporter: ?*progress.Reporter,
-    object_cache: ?*RunObjectCache,
 ) CliMainError!LoweredCoordinatorResult {
     var runtime_lowering = checkedRuntimeLoweringConfig(
         .{ .platform_entrypoints = artifact },
         opt,
         specialization_strategy,
         RocTarget.detectNative(),
-        false,
     );
     // The checked host identity covers each entrypoint's host boundary digest.
     runtime_lowering.target.host_boundary_digests = true;
-    if (object_cache) |cache| {
-        cache.attach(ctx.io.std_io, build_env);
-        runtime_lowering.target.spec_cache = cache.packs.specCacheLookup();
-        runtime_lowering.target.code_provision = cache.codeProvision();
-    }
-    defer if (object_cache) |cache| cache.detach();
     build_env.setRuntimeLowering(runtime_lowering);
 
     if (reporter) |r| r.begin("Type Checking");
@@ -6838,10 +6660,12 @@ fn lowerDiscoveredLir(
     defer ctx.gpa.free(imported_artifacts);
     const relation_artifacts = try build_env.collectRelationArtifactViews(ctx.gpa, root_artifact);
     defer ctx.gpa.free(relation_artifacts);
+    // A run whose post-check work writes no cache leaves what `roc check`
+    // leaves (design.md "Caching Under `.boxy`").
 
     if (reporter) |r| r.begin(loweringProgressLabel(specialization_strategy));
     var spec_timing = lir.CheckedPipeline.Timing.init(ctx.io.std_io);
-    if (reporter != null and reporter.?.always) spec_timing.enableDetailedMonotypeBody();
+    if (reporter != null and reporter.?.always) spec_timing.enableDetail();
     var lowered = try lowerCheckedSourceToLir(
         lir_allocator,
         ctx.gpa,
@@ -6852,13 +6676,11 @@ fn lowerDiscoveredLir(
         opt,
         specialization_strategy,
         RocTarget.detectNative(),
-        false,
         true,
         build_env.postCheckExecutor(),
         &spec_timing,
         build_env.runtimeProgramSession(),
-        if (object_cache) |cache| cache.packs.specCacheLookup() else null,
-        if (object_cache) |cache| cache.codeProvision() else .source_bodies,
+        null,
     );
     errdefer lowered.deinit();
     if (reporter) |r| finishPostCheckLowering(r, &spec_timing, specialization_strategy);
@@ -6884,18 +6706,22 @@ fn lowerDiscoveredLir(
         imported_artifacts,
         relation_artifacts,
     );
-    const interface_identity = checkedInterpreterHostIdentity(
+    const interface_identity = try checkedInterpreterHostIdentity(
         root_artifact,
         lowered.lir_result.root_metadata.items,
         entrypoint_names,
         lowered.target_usize,
         hosted_table,
     );
-    // The host executable links the object packs the image may call into.
-    const checked_host_identity = if (object_cache) |cache| identity: {
+    // A Boxy host executable links the runtime that its image calls.
+    const boxy_runtime = lowered.lir_result.store.runtime_contract == .boxy;
+    const checked_host_identity = if (boxy_runtime) identity: {
         var hasher = base.Sha256.init(.{});
         hasher.update(&interface_identity);
-        hasher.update(&(try RunPackageObjects.collect(ctx.arena, cache)).digest());
+        if (boxy_runtime) {
+            updateHashBytes(&hasher, "roc-run-boxy-runtime-v1");
+            if (EmbeddedTargetObjects.native.boxy_runtime_digest) |digest| hasher.update(&digest);
+        }
         break :identity hasher.finalResult();
     } else interface_identity;
 
@@ -6909,6 +6735,520 @@ fn lowerDiscoveredLir(
         .watch_inputs_allocator = ctx.gpa,
         .counts = counts,
     };
+}
+
+/// Whether a dev run composes its run image from unit images
+/// (`run_image_link.zig`), restored from the per-module cache or built and
+/// filed there as `roc build` does, rather than lowering and compiling the
+/// whole program: a `.boxy` dev run with a cache, of a target whose units
+/// carry unit images and whose support image the compiler embeds, on a Linux
+/// x86_64 host, which runs the image in place. Every other run lowers and
+/// compiles the whole program.
+fn unitImageRunApplies(opt: cli_args.OptLevel, no_cache: bool, strategy: base.SpecializationStrategy, target: RocTarget) bool {
+    if (opt != .dev or strategy != .boxy) return false;
+    // A run without a cache neither reads nor files unit images.
+    if (no_cache) return false;
+    // The hosts whose units carry images are the hosts whose shim composes
+    // them.
+    if (comptime backend.dev.UnitImageLoader == void) return false;
+    return unitImageTarget(target);
+}
+
+/// Whether `target`'s programs can be built from unit images: a target
+/// with a fast dev link format, whose support image the compiler embeds.
+fn unitImageTarget(target: RocTarget) bool {
+    return fastDevLinkFormat(target) != null;
+}
+
+/// What a dev run composed from unit images lowers against: the export
+/// interfaces its units record and the names its root unit reads. It
+/// outlives the run's build environment, whose compile-time evaluation
+/// records into it.
+const RunUnitTables = struct {
+    interfaces: postcheck.Boxy.Lower.ExportInterfaces,
+    digests: compile.boxy_interface.Digests,
+
+    fn init(ctx: *CliCtx) RunUnitTables {
+        return .{
+            .interfaces = postcheck.Boxy.Lower.ExportInterfaces.init(ctx.gpa, ctx.io.std_io),
+            .digests = .{ .gpa = ctx.gpa, .io = ctx.io.std_io, .names = .{} },
+        };
+    }
+
+    fn deinit(self: *RunUnitTables) void {
+        self.digests.deinit();
+        self.interfaces.deinit();
+    }
+
+    fn rootUnit(self: *RunUnitTables) postcheck.Boxy.Lower.ModuleUnit {
+        return .{ .imports = &self.interfaces, .root = true, .names = &self.digests.names };
+    }
+};
+
+/// A dev run's program as unit images, ready to compose into its run image.
+const RunUnits = struct {
+    target: RocTarget,
+    hot_reload: bool,
+    root_artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
+    /// The platform entrypoint symbols, by ordinal; the root image exports a
+    /// wrapper under each. Allocated from the CLI arena.
+    entrypoint_names: []const []const u8,
+    /// The platform's hosted symbols, by dispatch index. Arena-allocated.
+    hosted_symbols: []const []const u8,
+    /// The hosted symbols the composed run image imports, which the host
+    /// inputs must define; set when the image is composed. Arena-allocated.
+    referenced_hosted_symbols: []const []const u8 = &.{},
+    checked_host_identity: [32]u8,
+    watch_inputs: []const compile.watch_inputs.Input,
+    counts: CheckDiagnosticCounts,
+    /// Every library unit's image. Restored images belong to the run's build
+    /// environment, so `releaseCode` runs before it goes away.
+    library: ?BoxyLibraryObjects,
+    /// The root unit's image, owned.
+    root_image: ?[]align(backend.dev.UnitImage.alignment.toByteUnits()) u8,
+    /// The root program's LIR, when this run lowered it.
+    root: ?lir.CheckedPipeline.LoweredProgram,
+    /// The images the units' pool imports name, in the run's build
+    /// environment's constant stores.
+    pool_source: BuildPoolSource,
+
+    /// Release the images, once the run image holds their code.
+    fn releaseCode(self: *RunUnits, gpa: Allocator) void {
+        if (self.library) |library| library.deinit(gpa);
+        self.library = null;
+        if (self.root_image) |image| gpa.free(image);
+        self.root_image = null;
+    }
+
+    fn deinit(self: *RunUnits, gpa: Allocator) void {
+        self.releaseCode(gpa);
+        self.pool_source.deinit();
+        if (self.root) |*program| program.deinit();
+        self.root = null;
+        compile.watch_inputs.deinit(gpa, self.watch_inputs);
+        self.watch_inputs = &.{};
+    }
+};
+
+/// Check a discovered dev run and build its units: every library unit
+/// restored from the per-module cache or lowered and filed there, as `roc
+/// build` does (design.md "Caching Under `.boxy`"), and the root unit (the
+/// app with the platform modules paired with it) restored from the cache or
+/// lowered and compiled with entrypoint wrappers the machine-code shim
+/// calls.
+fn lowerRunUnits(
+    ctx: *CliCtx,
+    build_env: *BuildEnv,
+    tables: *RunUnitTables,
+    target: RocTarget,
+    display_path: []const u8,
+    reporter: *progress.Reporter,
+    hot_reload: bool,
+) CliMainError!RunUnits {
+    var runtime_lowering = checkedRuntimeLoweringConfig(.{ .platform_entrypoints = .{ .dev_run_image = .{ .target = target, .hot_reload = hot_reload } } }, .dev, .boxy, target);
+    // The checked host identity covers each entrypoint's host boundary digest.
+    runtime_lowering.target.host_boundary_digests = true;
+    runtime_lowering.target.boxy_unit = tables.rootUnit();
+    build_env.setRuntimeLowering(runtime_lowering);
+    // The run image places every unit, so compile-time evaluation builds the
+    // units as their modules are checked, against the run's interfaces.
+    if (build_env.boxy_object_lowering) |*lowering| if (lowering.target == target) {
+        lowering.interfaces = &tables.interfaces;
+        lowering.links = true;
+        lowering.link_reads_pieces = false;
+    };
+
+    reporter.begin("Type Checking");
+    build_env.compileDiscovered() catch |err| {
+        reporter.fail();
+        _ = try renderDrainedBuildEnvReports(ctx, build_env, display_path);
+        return err;
+    };
+    const counts = try renderDrainedBuildEnvReports(ctx, build_env, display_path);
+    const watch_inputs = try build_env.collectWatchInputStates();
+    errdefer compile.watch_inputs.deinit(ctx.gpa, watch_inputs);
+    // An app root that never finished checking has no program; its
+    // diagnostics have already been rendered.
+    if (!build_env.executable_artifacts_finalized) {
+        reporter.fail();
+        return error.TypeCheckingFailed;
+    }
+    try finishFrontEndPhase(ctx.arena, ctx.reportConfig(.stderr), reporter, build_env.getTimingInfo());
+
+    const root_artifact = build_env.executableRootCheckedArtifact();
+    // A `provides` entry whose type is erroneous declares no host ABI, so no
+    // program exists to run; the error was rendered with the diagnostics.
+    if (root_artifact.hasProvidedExportWithoutAbi()) {
+        reporter.fail();
+        return error.TypeCheckingFailed;
+    }
+    const imported_artifacts = try build_env.collectImportedArtifactViews(ctx.gpa, root_artifact);
+    defer ctx.gpa.free(imported_artifacts);
+    const relation_artifacts = try build_env.collectRelationArtifactViews(ctx.gpa, root_artifact);
+    defer ctx.gpa.free(relation_artifacts);
+    // A run files the units it builds.
+    tables.digests = try build_env.boxyLinkDigests();
+    const policy: BoxyUnitPolicy = .{ .opt = .dev, .no_cache = false, .synthetic_default_platform = false };
+    var library: ?BoxyLibraryObjects = try buildBoxyLibraryObjects(ctx, policy, build_env, reporter, root_artifact, target, &tables.interfaces, &tables.digests, true, null, "Lowering Modules");
+    errdefer if (library) |owned| owned.deinit(ctx.gpa);
+    const cache_manager = build_env.cache_manager orelse base.invariant("roc run invariant violated: a run composed from unit images has no cache manager", .{});
+    const root_key = try boxyObjectKey(ctx.gpa, &tables.digests, root_artifact, boxyUnitPlatform(root_artifact, library.?.platform), policy, target, library.?.paired_platforms, true);
+
+    const selected_roots = try lir.CheckedPipeline.selectPlatformEntrypointRoots(ctx.gpa, root_artifact.root_requests.runtime_requests.items());
+    defer ctx.gpa.free(selected_roots);
+    const entrypoint_names = try ctx.arena.alloc([]const u8, selected_roots.len);
+    for (selected_roots, entrypoint_names) |root, *name| name.* = try ctx.arena.dupe(u8, nativeEntrypointSymbolName(root_artifact, root));
+
+    var root_program: ?lir.CheckedPipeline.LoweredProgram = null;
+    errdefer if (root_program) |*program| program.deinit();
+    var root_image: ?[]align(backend.dev.UnitImage.alignment.toByteUnits()) u8 = null;
+    errdefer if (root_image) |image| ctx.gpa.free(image);
+    const host_boundary_digests = try ctx.arena.alloc([32]u8, selected_roots.len);
+    if (try compile.boxy_unit.restore(ctx.gpa, cache_manager, root_key, target, &tables.interfaces)) |entry| {
+        defer compile.boxy_object_cache.deinitEntry(ctx.gpa, entry);
+        if (entry.host_boundary_digests.len != selected_roots.len) base.invariant("roc run invariant violated: the root unit's cache entry covers {d} of {d} entrypoints", .{ entry.host_boundary_digests.len, selected_roots.len });
+        @memcpy(host_boundary_digests, entry.host_boundary_digests);
+        const image = try ctx.gpa.alignedAlloc(u8, backend.dev.UnitImage.alignment, entry.image.len);
+        @memcpy(image, entry.image);
+        root_image = image;
+        build_env.recordBoxyObjects(1, 0);
+    } else {
+        root_program = try lowerRunRoot(ctx, build_env, tables, target, reporter, root_artifact, imported_artifacts, relation_artifacts, hot_reload);
+        const lowered = &root_program.?;
+        for (lowered.lir_result.root_metadata.items, host_boundary_digests) |metadata, *digest| {
+            digest.* = metadata.host_boundary_digest orelse base.invariant("platform entrypoint was lowered without its host boundary digest", .{});
+        }
+        root_image = try buildRunRootImage(ctx, reporter, build_env, lowered, root_artifact, imported_artifacts, relation_artifacts, target);
+        const records = try compile.boxy_unit.exportRecords(ctx.gpa, lowered, &tables.interfaces);
+        defer ctx.gpa.free(records);
+        try compile.boxy_unit.store(ctx.gpa, cache_manager, root_key, .{
+            .exports = records,
+            .exports_digest = try compile.boxy_object_cache.exportRecordsDigest(ctx.gpa, records),
+            .hosted_symbols = try hostedSymbolsFromLir(ctx.arena, &lowered.lir_result.store),
+            .host_boundary_digests = host_boundary_digests,
+            // No link composes the root unit of a run image.
+            .pieces = &.{},
+            .image = root_image.?,
+        });
+        build_env.recordBoxyObjects(0, 1);
+    }
+
+    const hosted_table = try checkedHostedTable(ctx.arena, root_artifact, imported_artifacts, relation_artifacts);
+    const root_metadata = try ctx.gpa.alloc(lir.RootMetadata.RootMetadata, selected_roots.len);
+    defer ctx.gpa.free(root_metadata);
+    for (selected_roots, host_boundary_digests, root_metadata) |root, digest, *metadata| {
+        metadata.* = lir.RootMetadata.RootMetadata.fromCheckedRoot(root);
+        metadata.host_boundary_digest = digest;
+    }
+    const interface_identity = try checkedInterpreterHostIdentity(
+        root_artifact,
+        root_metadata,
+        entrypoint_names,
+        base.target.TargetUsize.fromPtrBitWidth(target.ptrBitWidth()),
+        hosted_table,
+    );
+    // The host executable links only the platform's host and the shim: the
+    // run image carries the builtins and the Boxy runtime.
+    var identity = base.Sha256.init(.{});
+    updateHashBytes(&identity, "roc-run-unit-images-v1");
+    identity.update(&interface_identity);
+
+    var pool_source = try BuildPoolSource.init(ctx.gpa, build_env);
+    errdefer pool_source.deinit();
+    const owned_library = library.?;
+    library = null;
+    return .{
+        .pool_source = pool_source,
+        .target = target,
+        .hot_reload = hot_reload,
+        .root_artifact = root_artifact,
+        .entrypoint_names = entrypoint_names,
+        .hosted_symbols = hosted_table.symbols,
+        .checked_host_identity = identity.finalResult(),
+        .watch_inputs = watch_inputs,
+        .counts = counts,
+        .library = owned_library,
+        .root_image = root_image,
+        .root = root_program,
+    };
+}
+
+/// Lower a composed run's root program: the app and the platform modules
+/// paired with it, against the units' export interfaces.
+fn lowerRunRoot(
+    ctx: *CliCtx,
+    build_env: *BuildEnv,
+    tables: *RunUnitTables,
+    target: RocTarget,
+    reporter: *progress.Reporter,
+    root_artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
+    imported_artifacts: []const check.CheckedArtifact.ImportedModuleView,
+    relation_artifacts: []const check.CheckedArtifact.ImportedModuleView,
+    hot_reload: bool,
+) CliMainError!lir.CheckedPipeline.LoweredProgram {
+    reporter.begin(loweringProgressLabel(.boxy));
+    var spec_timing = lir.CheckedPipeline.Timing.init(ctx.io.std_io);
+    if (reporter.always) spec_timing.enableDetail();
+    const lowered = try lowerCheckedSourceToLir(
+        ctx.gpa,
+        ctx.gpa,
+        root_artifact,
+        imported_artifacts,
+        relation_artifacts,
+        .{ .platform_entrypoints = .{ .dev_run_image = .{ .target = target, .hot_reload = hot_reload } } },
+        .dev,
+        .boxy,
+        target,
+        true,
+        build_env.postCheckExecutor(),
+        &spec_timing,
+        build_env.runtimeProgramSession(),
+        tables.rootUnit(),
+    );
+    finishPostCheckLowering(reporter, &spec_timing, .boxy);
+    return lowered;
+}
+
+/// Compile a composed run's root program into its unit image: its
+/// procedures, its constants, and an entrypoint wrapper per `provides`
+/// procedure in the convention the machine-code shim calls.
+fn buildRunRootImage(
+    ctx: *CliCtx,
+    reporter: *progress.Reporter,
+    build_env: *BuildEnv,
+    lowered: *const lir.CheckedPipeline.LoweredProgram,
+    root_artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
+    imported_artifacts: []const check.CheckedArtifact.ImportedModuleView,
+    relation_artifacts: []const check.CheckedArtifact.ImportedModuleView,
+    target: RocTarget,
+) CliMainError![]align(backend.dev.UnitImage.alignment.toByteUnits()) u8 {
+    const static_data = try compile.static_data_exports.buildStaticData(
+        ctx.gpa,
+        .{ .root = check.CheckedArtifact.loweringViewWithRelations(root_artifact, relation_artifacts), .imports = imported_artifacts },
+        lowered,
+        target,
+        .{},
+    );
+    // The pieces take the static data (`compileToPieces`).
+    var static_data_owned = true;
+    defer if (static_data_owned) compile.static_data_exports.deinitStaticData(ctx.gpa, static_data);
+    const entrypoints = try nativeBuildEntrypoints(ctx, root_artifact, lowered);
+    defer ctx.gpa.free(entrypoints);
+
+    reporter.begin(devBackendPhaseName(target));
+    var object_compiler = backend.ObjectFileCompiler.init(ctx.gpa);
+    var backend_timing = backend.ObjectFileCompiler.Timing.init(ctx.io.std_io);
+    object_compiler.timing = &backend_timing;
+    object_compiler.post_check_executor = build_env.postCheckExecutor();
+    object_compiler.erased_capture_prefix = lowered.lir_result.erased_capture_prefix;
+    object_compiler.internal_entrypoints = true;
+    static_data_owned = false;
+    var pieces = object_compiler.compileToPieces(
+        &lowered.lir_result.store,
+        &lowered.lir_result.layouts,
+        entrypoints,
+        static_data,
+        lowered.lir_result.store.getProcSpecs(),
+        target,
+    ) catch |err| {
+        reporter.fail();
+        std.log.err("Native compilation failed: {}", .{err});
+        return error.NativeCompilationFailed;
+    };
+    defer pieces.deinit();
+    reporter.endWithBreakdown(&devBackendBreakdown(backend_timing.snapshot()));
+    reporter.begin("Unit Image");
+    const image = object_compiler.buildUnitImage(&pieces, target, .entrypoints, null) catch |err| {
+        reporter.fail();
+        std.log.err("Building the root unit's image failed: {}", .{err});
+        return error.NativeCompilationFailed;
+    };
+    reporter.end();
+    return image;
+}
+
+/// Compose `units` into a run image in `shm`: into the allocation a
+/// hot-reload rebuild was given, or after the mapping's header.
+fn writeComposedRunImage(
+    ctx: *CliCtx,
+    reporter: *progress.Reporter,
+    shm: *SharedMemoryAllocator,
+    units: *RunUnits,
+    hot_reload_allocation: ?HotReloadImageAllocation,
+) CliMainError!DevRunImagePublication {
+    if (comptime !backend.host_lir_codegen_available) {
+        unreachable; // `unitImageRunApplies` selects composed runs only on hosts whose units carry images
+    } else {
+        if (!devShimTargetCompatible(units.target, backend.LirCodeGenMod.host_lir_codegen_target)) {
+            return rejectRunTargetNotExecutable(ctx, units.target);
+        }
+        reporter.begin("Run Image");
+        const support_bytes = EmbeddedTargetObjects.forTarget(units.target).support_image orelse base.invariant("roc run invariant violated: a run composed from unit images has no support image", .{});
+        const support = try ctx.gpa.alignedAlloc(u8, backend.dev.UnitImage.alignment, support_bytes.len);
+        defer ctx.gpa.free(support);
+        @memcpy(support, support_bytes);
+        const library = units.library.?;
+        const inputs = try ctx.gpa.alloc(run_image_link.ImageInput, library.images.len + 1);
+        defer ctx.gpa.free(inputs);
+        for (library.images, inputs[0..library.images.len]) |image, *input| {
+            input.* = .{ .view = backend.dev.UnitImage.View.init(image) catch base.invariant("roc run invariant violated: a unit image does not read", .{}) };
+        }
+        inputs[library.images.len] = .{ .view = backend.dev.UnitImage.View.init(units.root_image.?) catch base.invariant("roc run invariant violated: the root unit image does not read", .{}) };
+        var shim_builtins: [shim_builtin_count][]const u8 = undefined;
+        for (builtins_registry.BuiltinFn.image_tracking, &shim_builtins) |builtin_fn, *name| name.* = builtin_fn.symbolName();
+        const sorted_shim_builtins = try fast_dev_link.sortedUnion(ctx.arena, &.{&shim_builtins});
+        const support_view = backend.dev.UnitImage.View.init(support) catch base.invariant("roc run invariant violated: the embedded support image does not read", .{});
+        // The support image's imports: the runtime set and the system
+        // library functions its builtins call, which the shim resolves in
+        // its own process.
+        const support_imports = try ctx.arena.alloc([]const u8, support_view.imports().len);
+        for (support_view.imports(), support_imports) |import, *name| name.* = try ctx.arena.dupe(u8, support_view.name(import.name));
+        // The run targets this host, checked above, and only 64-bit x86 and
+        // ARM hosts load unit images.
+        const target_arch = units.target.toCpuArch();
+        std.debug.assert(target_arch == .x86_64 or target_arch == .aarch64);
+        const link_inputs: run_image_link.Inputs = .{
+            .support = .{ .view = support_view },
+            .units = inputs,
+            .root = library.images.len,
+            .entrypoints = units.entrypoint_names,
+            .host_symbols = try fast_dev_link.sortedUnion(ctx.arena, &.{ units.hosted_symbols, &host_symbols.runtime_symbols, sorted_shim_builtins, support_imports }),
+            .shim_builtins = sorted_shim_builtins,
+            .function_table_entry_size = if (target_arch == .aarch64) 8 else 12,
+            .pool = units.pool_source.source(),
+        };
+        var plan = run_image_link.plan(ctx.gpa, ctx.io.std_io, link_inputs) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ProgramTooLarge => {
+                reporter.fail();
+                return ctx.fail(.{ .dev_program_too_large = .{ .target = @tagName(units.target) } });
+            },
+        };
+        defer plan.deinit();
+        // The hosted symbols the image imports, which the host must define.
+        var referenced_hosted: std.ArrayList([]const u8) = .empty;
+        for (plan.slot_symbols) |symbol| {
+            const name = link_inputs.host_symbols[symbol];
+            for (units.hosted_symbols) |hosted| {
+                if (std.mem.eql(u8, hosted, name)) {
+                    try referenced_hosted.append(ctx.arena, name);
+                    break;
+                }
+            }
+        }
+        units.referenced_hosted_symbols = referenced_hosted.items;
+
+        var empty_region_buffer: [0]u8 = .{};
+        var fixed_region_buffer = std.heap.FixedBufferAllocator.init(&empty_region_buffer);
+        var image_allocator = shm.allocator();
+        var descriptor: ?*ipc.hot_reload.ImageDescriptor = null;
+        var descriptor_offset: usize = ipc.hot_reload.invalid_descriptor_offset;
+        var allocation_start: usize = 0;
+        var reset_descriptor_refs = true;
+        const original_total_size = shm.total_size;
+        defer shm.total_size = original_total_size;
+        if (hot_reload_allocation) |allocation| {
+            const reusable_capacity = if (allocation.region_end > allocation.region_start)
+                allocation.region_end - allocation.region_start
+            else
+                0;
+            const required_capacity = try backend.RunImage.composedCapacityFromOffset(shm.page_size, allocation.region_start, plan.layout) - allocation.region_start;
+            descriptor = try hotReloadDescriptorForWrite(shm, allocation.descriptor_offset);
+            descriptor_offset = allocation.descriptor_offset;
+            reset_descriptor_refs = !allocation.preserve_descriptor_refs;
+            if (reusable_capacity >= required_capacity) {
+                fixed_region_buffer = std.heap.FixedBufferAllocator.init(shm.base_ptr[allocation.region_start..allocation.region_end]);
+                image_allocator = fixed_region_buffer.allocator();
+                allocation_start = allocation.region_start;
+            } else {
+                if (allocation.image_limit <= allocation.append_offset) return error.OutOfMemory;
+                try shm.resetToUsedSize(allocation.append_offset);
+                shm.total_size = allocation.image_limit;
+                allocation_start = allocation.append_offset;
+            }
+        }
+        const composed = try backend.RunImage.allocComposed(image_allocator, shm.base_ptr, shm.page_size, plan.layout);
+        var timing: run_image_link.Timing = .{};
+        run_image_link.write(&plan, ctx.io.std_io, link_inputs, composed, &timing) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ClearFailed => {
+                reporter.fail();
+                return error.InvalidSharedMemory;
+            },
+        };
+        const header = composed.header;
+        const image_offset = @intFromPtr(header) - @intFromPtr(shm.base_ptr);
+        const image_bound: usize = @intCast(header.image_size);
+        if (hot_reload_allocation) |allocation| {
+            ipc.hot_reload.prepareDescriptor(
+                descriptor.?,
+                allocation.generation,
+                image_offset,
+                image_bound,
+                allocation_start,
+                image_bound,
+                0,
+                0,
+                reset_descriptor_refs,
+            );
+            try shm.resetToUsedSize(@max(allocation.append_offset, image_bound));
+        }
+        reporter.endWithBreakdown(&.{
+            .{ .name = "Layout", .ns = timing.layout_ns },
+            .{ .name = "Write", .ns = timing.write_ns },
+        });
+        if (dev_diagnostics.get(.dump_run_image)) |path| if (hot_reload_allocation == null or hot_reload_allocation.?.generation == 1) {
+            std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = path, .data = shm.base_ptr[image_offset..image_bound] }) catch |err| {
+                std.log.warn("writing the run image to {s} failed: {}", .{ path, err });
+            };
+        };
+        reporter.recordCounters("Run image", &.{
+            .{ .name = "Images placed", .count = timing.images_placed },
+            .{ .name = "Bytes written", .count = timing.bytes_written },
+            .{ .name = "Sites filled", .count = timing.sites_patched },
+            .{ .name = "Host sites", .count = timing.host_sites },
+            .{ .name = "Rebased words", .count = timing.rebases },
+            .{ .name = "Stored images named", .count = timing.pool_named },
+            .{ .name = "Stored images placed", .count = timing.pool_placed },
+            .{ .name = "Stored image bytes", .count = timing.pool_bytes },
+        });
+        return .{ .descriptor = descriptor, .descriptor_offset = descriptor_offset };
+    }
+}
+
+const builtins_registry = @import("builtins").builtin_registry;
+const shim_builtin_count = builtins_registry.BuiltinFn.image_tracking.len;
+
+/// The host executable a composed run launches, restored from the cache or
+/// linked now, with its platform shim built from the root program's LIR,
+/// which a run that restored the root unit lowers for it.
+fn prepareComposedRunHost(
+    ctx: *CliCtx,
+    reporter: *progress.Reporter,
+    build_env: *BuildEnv,
+    tables: *RunUnitTables,
+    units: *RunUnits,
+    platform_link: RunPlatformLink,
+    cache: ?*CacheManager,
+    temp_dir_path: []const u8,
+    exe_path: []const u8,
+) CliMainError!void {
+    const shim_host = try RunShimHost.init(ctx, .machine_code, platform_link, cache, temp_dir_path, exe_path, units.entrypoint_names, units.checked_host_identity);
+    reporter.begin("Host Executable Restore");
+    const restored = shim_host.restore(ctx);
+    reporter.end();
+    if (restored) return;
+    if (units.root == null) {
+        const imported_artifacts = try build_env.collectImportedArtifactViews(ctx.gpa, units.root_artifact);
+        defer ctx.gpa.free(imported_artifacts);
+        const relation_artifacts = try build_env.collectRelationArtifactViews(ctx.gpa, units.root_artifact);
+        defer ctx.gpa.free(relation_artifacts);
+        units.root = try lowerRunRoot(ctx, build_env, tables, units.target, reporter, units.root_artifact, imported_artifacts, relation_artifacts, units.hot_reload);
+    }
+    reporter.begin("Host Executable Link");
+    try shim_host.link(ctx, units.entrypoint_names, units.hosted_symbols, .{ .lir = &units.root.? }, units.referenced_hosted_symbols, .{});
+    shim_host.publish();
+    reporter.end();
 }
 
 /// Build shared memory containing a viewable ARC-inserted LIR image.
@@ -6942,7 +7282,6 @@ pub fn buildLirImageWithBuildEnv(
         resolution_config,
         enable_checked_cache,
         reporter,
-        null,
     );
     defer lowered_result.deinit();
     return publishLirImage(ctx, &lowered_result);
@@ -7422,53 +7761,6 @@ fn rocInstall(ctx: *CliCtx, args: cli_args.InstallArgs) CliMainError!void {
     }
 }
 
-/// Materialize a complete shim library in this invocation's leased scratch
-/// directory. Shared cache publication and acquisition use logical identity;
-/// the linker always owns the returned path for its lifetime.
-fn publishedShimLibraryPath(
-    ctx: *CliCtx,
-    kind: ShimLibraryKind,
-    target: RocTarget,
-    cache_path: []const u8,
-    staged_path: []const u8,
-) (std.Io.File.OpenError || std.Io.File.Writer.Error)![]const u8 {
-    if (restoreCachedFile(ctx, .executable, cache_path, staged_path)) return staged_path;
-    try extractShimLibrary(ctx, kind, staged_path, target);
-    publishCachedFile(ctx, .executable, cache_path, staged_path);
-    return staged_path;
-}
-
-/// Logical names identify artifacts; returned files belong to this invocation's
-/// leased scratch directory, so subsequent linker/process opens cannot race GC.
-fn cachedFileIdentity(family: compile.artifacts.Family, name: []const u8) compile.artifacts.Identity {
-    var id: compile.artifacts.Identity = .{ .namespace = undefined, .family = family, .key = undefined };
-    base.Sha256.hash(build_options.compiler_compatibility_id, &id.namespace, .{});
-    base.Sha256.hash(name, &id.key, .{});
-    return id;
-}
-
-fn fileArtifactStore(ctx: *CliCtx) ?compile.artifacts.Store {
-    const cfg = cache_config_mod.CacheConfig{ .roc_ctx = ctx.coreCtx() };
-    const root = cfg.getEffectiveCacheDir(ctx.gpa) catch return null;
-    defer ctx.gpa.free(root);
-    return compile.artifacts.Store.init(ctx.gpa, ctx.io.std_io, root) catch null;
-}
-
-fn restoreCachedFile(ctx: *CliCtx, family: compile.artifacts.Family, name: []const u8, destination: []const u8) bool {
-    var store = fileArtifactStore(ctx) orelse return false;
-    defer store.deinit();
-    var artifact = (store.acquire(cachedFileIdentity(family, name), store.now()) catch return false) orelse return false;
-    defer artifact.deinit();
-    std.Io.Dir.cwd().copyFile(artifact.path, std.Io.Dir.cwd(), destination, ctx.io.std_io, .{}) catch return false;
-    return true;
-}
-
-fn publishCachedFile(ctx: *CliCtx, family: compile.artifacts.Family, name: []const u8, source: []const u8) void {
-    var store = fileArtifactStore(ctx) orelse return;
-    defer store.deinit();
-    store.importFile(cachedFileIdentity(family, name), source) catch return;
-}
-
 /// Extract the selected embedded shim library to the specified path for the given target.
 fn extractShimLibrary(ctx: *CliCtx, kind: ShimLibraryKind, output_path: []const u8, target: ?RocTarget) (std.Io.File.OpenError || std.Io.File.Writer.Error)!void {
     if (builtin.is_test) {
@@ -7525,7 +7817,8 @@ fn discoverAndAddBundleInputs(
     // Create a BuildEnv to parse headers and discover modules via the
     // Coordinator. Bundling compiles the workspace to discover transitive
     // modules; it uses the checked-module cache like every other pipeline.
-    var build_env = try initCliBuildEnv(ctx, .{ .max_threads = 1 });
+    // A bundle has no runtime consumer.
+    var build_env = try initCliBuildEnv(ctx, .{ .max_threads = 1, .specialization_strategy = .boxy });
     defer build_env.deinit();
 
     // Run the build—the Coordinator discovers all transitive module dependencies
@@ -7579,7 +7872,7 @@ fn discoverAndAddBundleInputs(
                 // on both fresh builds and cache hits. Preserve their logical
                 // paths so extraction keeps each import relative to its module.
                 const env = mod_state.moduleEnv().?;
-                for (env.file_dependencies.items.items) |dep| {
+                for (env.file_dependencies.items()) |dep| {
                     const dep_path = try std.fs.path.resolve(ctx.arena, &.{
                         mod_state.canonicalSourceDir(),
                         env.fileDependencyRelativePath(dep),
@@ -8096,6 +8389,36 @@ fn rocBuildOnce(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResult
     }
 }
 
+/// Names a default app's output after its original path, not the staged copy.
+/// Sets the basename rather than `output`, so the target's default extension
+/// (`.exe` on Windows) is still appended.
+fn setDefaultAppOutputBasename(ctx: *CliCtx, args: *cli_args.BuildArgs, original_path: []const u8) Allocator.Error!void {
+    if (args.output != null or args.synthetic_output_basename != null) return;
+    args.synthetic_output_basename = try base.module_path.getModuleNameAlloc(ctx.arena, original_path);
+}
+
+test "default app output keeps the target's default extension" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var io_state = Io.create(testing.io);
+    var ctx = CliCtx.init(testing.allocator, arena.allocator(), &io_state, .build);
+    ctx.initIo();
+    defer ctx.deinit();
+
+    var args: cli_args.BuildArgs = .{ .path = "/tmp/roc-staging/hello.roc" };
+    try setDefaultAppOutputBasename(&ctx, &args, "examples/hello.roc");
+    const base_path = try buildOutputBasePath(&ctx, args);
+    try testing.expectEqualStrings("hello.exe", try buildFinalOutputPath(&ctx, args, base_path, .exe, .x64win));
+    try testing.expectEqualStrings("hello", try buildFinalOutputPath(&ctx, args, base_path, .exe, .x64musl));
+
+    // An explicit --output is used as-is.
+    var explicit: cli_args.BuildArgs = .{ .path = "/tmp/roc-staging/hello.roc", .output = "out/app" };
+    try setDefaultAppOutputBasename(&ctx, &explicit, "examples/hello.roc");
+    const explicit_base = try buildOutputBasePath(&ctx, explicit);
+    try testing.expectEqualStrings("out/app", try buildFinalOutputPath(&ctx, explicit, explicit_base, .exe, .x64win));
+}
+
 fn rocBuildDefaultApp(ctx: *CliCtx, args: cli_args.BuildArgs, staged: *default_app.Staged) CliMainError!BuildResult {
     defer staged.deinit(ctx.gpa);
 
@@ -8134,9 +8457,7 @@ fn rocBuildDefaultApp(ctx: *CliCtx, args: cli_args.BuildArgs, staged: *default_a
     synthetic_args.synthetic_root_original_source = staged.original_source;
     synthetic_args.synthetic_root_header_len = staged.header_len;
     synthetic_args.synthetic_root_header_lines = staged.header_lines;
-    if (synthetic_args.output == null) {
-        synthetic_args.output = args.synthetic_output_basename orelse try base.module_path.getModuleNameAlloc(ctx.arena, args.path);
-    }
+    try setDefaultAppOutputBasename(ctx, &synthetic_args, args.path);
 
     switch (synthetic_args.opt) {
         .dev => return rocBuildNative(ctx, synthetic_args),
@@ -8180,56 +8501,10 @@ fn writeDefaultWindowsRuntime(ctx: *CliCtx, platform_dir: []const u8, args: cli_
 fn defaultBuildPlatformSource(args: cli_args.BuildArgs) []const u8 {
     if (args.target) |target_str| {
         if (RocTarget.fromString(target_str)) |requested| {
-            // Which default platform a target gets follows from its OS and
-            // architecture, which a `v1` target shares with its default twin.
-            return switch (requested.defaultCpuTarget()) {
-                .x64mac,
-                .arm64mac,
-                .x64win,
-                .x64mingw,
-                .arm64win,
-                .arm64mingw,
-                .x64openbsd,
-                => echo_platform.build_c_platform_main_source,
-                .wasm32 => echo_platform.build_wasm_archive_platform_main_source,
-                .x64musl,
-                .x64glibc,
-                .x64linux,
-                .x64elf,
-                .x64freebsd,
-                .x64netbsd,
-                .x64v1mac,
-                .x64v1win,
-                .x64v1mingw,
-                .x64v1freebsd,
-                .x64v1openbsd,
-                .x64v1netbsd,
-                .x64v1musl,
-                .x64v1glibc,
-                .x64v1linux,
-                .x64v1elf,
-                .arm64linux,
-                .arm64musl,
-                .arm64glibc,
-                .arm64v1win,
-                .arm64v1mingw,
-                .arm64v1linux,
-                .arm64v1musl,
-                .arm64v1glibc,
-                .arm32linux,
-                .arm32musl,
-                .wasm32v1,
-                => echo_platform.build_platform_main_source,
-            };
+            if (requested.defaultCpuTarget() == .wasm32) return echo_platform.build_wasm_archive_platform_main_source;
         }
-
-        return echo_platform.build_platform_main_source;
     }
-
-    return switch (RocTarget.detectNative().toOsTag()) {
-        .macos, .windows, .openbsd => echo_platform.build_c_platform_main_source,
-        .freestanding, .other, .contiki, .fuchsia, .hermit, .managarm, .haiku, .hurd, .illumos, .linux, .plan9, .rtems, .serenity, .dragonfly, .freebsd, .netbsd, .driverkit, .ios, .maccatalyst, .tvos, .visionos, .watchos, .uefi, .@"3ds", .wiiu, .@"switch", .gba, .psx, .tios, .ashetos, .ps3, .ps4, .ps5, .psp, .vita, .emscripten, .wasi, .amdhsa, .amdpal, .cuda, .mesa3d, .nvcl, .opencl, .opengl, .vulkan => echo_platform.build_platform_main_source,
-    };
+    return echo_platform.platform_main_source;
 }
 
 fn defaultBuildTarget(args: cli_args.BuildArgs) RocTarget {
@@ -8237,1405 +8512,6 @@ fn defaultBuildTarget(args: cli_args.BuildArgs) RocTarget {
         if (RocTarget.fromString(target_str)) |requested| return requested.defaultCpuTarget();
     }
     return RocTarget.detectNative().defaultCpuTarget();
-}
-
-/// Build using the dev backend to generate native machine code.
-/// This produces truly compiled executables without an interpreter.
-/// `ROC_DEV_PACK_OBJECTS` makes a native dev build also lower every visible
-/// module's closed exports as a pack program and write one object and one
-/// manifest per module next to the output (`<output>.pack.<module>.o` and
-/// `.manifest`). This is the pack-program gate for the object cache
-/// (https://github.com/roc-lang/roc/issues/12167); no build reads these files.
-fn writePackObjects(
-    ctx: *CliCtx,
-    build_env: *BuildEnv,
-    root_artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
-    app_imports: []const check.CheckedArtifact.ImportedModuleView,
-    app_relations: []const check.CheckedArtifact.ImportedModuleView,
-    app_lowered: *const lir.CheckedPipeline.LoweredProgram,
-    args: cli_args.BuildArgs,
-    target: RocTarget,
-    final_output_path: []const u8,
-) CliMainError!void {
-    if (!dev_diagnostics.isSet(.dev_pack_objects)) return;
-    {
-        // The app program's own procedures, in the same shape as a pack
-        // manifest, so identities can be compared across the two lowerings.
-        const app_manifest = try lir.PackProgram.manifestBytes(ctx.gpa, app_lowered);
-        defer ctx.gpa.free(app_manifest);
-        const app_manifest_path = try std.fmt.allocPrint(ctx.arena, "{s}.app.manifest", .{final_output_path});
-        backend.writeFileWindowsAvSafe(ctx.io.std_io, app_manifest_path, app_manifest) catch {
-            return error.NativeCompilationFailed;
-        };
-    }
-    const artifacts = try build_env.collectVisibleArtifacts(ctx.gpa, root_artifact);
-    defer ctx.gpa.free(artifacts);
-
-    for (artifacts) |artifact| {
-        const roots = try lir.PackProgram.closedExportRoots(ctx.gpa, artifact);
-        defer ctx.gpa.free(roots);
-        const module_name = artifact.canonical_names.moduleNameText(artifact.module_identity.module_name);
-        const file_name = try ctx.arena.dupe(u8, module_name);
-        for (file_name) |*byte| {
-            if (!std.ascii.isAlphanumeric(byte.*)) byte.* = '_';
-        }
-        const object_path = try std.fmt.allocPrint(ctx.arena, "{s}.pack.{s}.o", .{ final_output_path, file_name });
-        const manifest_path = try std.fmt.allocPrint(ctx.arena, "{s}.pack.{s}.manifest", .{ final_output_path, file_name });
-        if (roots.len == 0) {
-            // A module with no closed exports has an empty pack; the manifest
-            // still records that it was considered.
-            backend.writeFileWindowsAvSafe(ctx.io.std_io, manifest_path, "") catch {
-                return error.NativeCompilationFailed;
-            };
-            continue;
-        }
-        var pack = try compileModulePack(ctx, build_env, root_artifact, app_imports, app_relations, artifact, roots, args.opt, currentRuntimeSpecializationStrategy(args.specialization_strategy), target, true);
-        defer pack.deinit();
-        backend.writeFileWindowsAvSafe(ctx.io.std_io, object_path, pack.compiled.object_bytes) catch {
-            return error.NativeCompilationFailed;
-        };
-        if (pack.compiled.excerpts) |*set| {
-            const pack_bytes = try packFileBytes(ctx.gpa, set, &pack.lowered);
-            defer ctx.gpa.free(pack_bytes);
-            const pack_path = try std.fmt.allocPrint(ctx.arena, "{s}.pack.{s}.rpk", .{ final_output_path, file_name });
-            backend.writeFileWindowsAvSafe(ctx.io.std_io, pack_path, pack_bytes) catch {
-                return error.NativeCompilationFailed;
-            };
-        }
-
-        const manifest = try lir.PackProgram.manifestBytes(ctx.gpa, &pack.lowered);
-        defer ctx.gpa.free(manifest);
-        backend.writeFileWindowsAvSafe(ctx.io.std_io, manifest_path, manifest) catch {
-            return error.NativeCompilationFailed;
-        };
-    }
-}
-
-/// A module's pack program lowered and compiled in pack mode.
-const ModulePack = struct {
-    allocator: Allocator,
-    lowered: lir.CheckedPipeline.LoweredProgram,
-    static_data_exports: []compile.static_data_exports.StaticDataExport,
-    compiled: backend.dev.CompilationResult,
-
-    fn deinit(self: *ModulePack) void {
-        self.compiled.deinit();
-        compile.static_data_exports.deinitStaticData(self.allocator, self.static_data_exports);
-        self.lowered.deinit();
-    }
-};
-
-/// A module's pack program lowered, with its static data.
-const LoweredModulePack = struct {
-    lowered: lir.CheckedPipeline.LoweredProgram,
-    static_data_exports: []compile.static_data_exports.StaticDataExport,
-};
-
-/// Lower `artifact`'s closed exports as a pack program under the LIR policy
-/// of `opt`, with the program's whole module set in view.
-fn lowerModulePack(
-    ctx: *CliCtx,
-    build_env: *BuildEnv,
-    root_artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
-    app_imports: []const check.CheckedArtifact.ImportedModuleView,
-    app_relations: []const check.CheckedArtifact.ImportedModuleView,
-    artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
-    roots: []const check.CheckedArtifact.RootRequest,
-    opt: cli_args.OptLevel,
-    specialization_strategy: base.SpecializationStrategy,
-    target: RocTarget,
-) CliMainError!LoweredModulePack {
-    const own_imports = try build_env.collectImportedArtifactViews(ctx.gpa, artifact);
-    defer ctx.gpa.free(own_imports);
-    // A platform's internal modules bind their hosted functions through the
-    // platform module's hosted section, which names declarations across
-    // every module the platform reaches; the pack lowers with the program's
-    // whole module set in view, exactly as the app does, and Monotype lowers
-    // only what the pack's roots reach.
-    var imports = std.ArrayList(check.CheckedArtifact.ImportedModuleView).empty;
-    defer imports.deinit(ctx.gpa);
-    try imports.appendSlice(ctx.gpa, own_imports);
-    const root_view = check.CheckedArtifact.importedView(root_artifact);
-    for ([_][]const check.CheckedArtifact.ImportedModuleView{ &.{root_view}, app_imports, app_relations }) |views| {
-        for (views) |view| {
-            if (std.meta.eql(view.key, artifact.key)) continue;
-            var present = false;
-            for (imports.items) |existing| {
-                if (std.meta.eql(existing.key, view.key)) present = true;
-            }
-            if (!present) try imports.append(ctx.gpa, view);
-        }
-    }
-    const relations = try build_env.collectRelationArtifactViews(ctx.gpa, artifact);
-    defer ctx.gpa.free(relations);
-
-    var config = checkedRuntimeLoweringConfig(.linked_output, opt, specialization_strategy, target, true);
-    config.target.post_check_executor = build_env.postCheckExecutor();
-    config.target.spec_comptime_reads = true;
-    var lowered = try lir.PackProgram.lowerPackProgram(ctx.gpa, artifact, imports.items, relations, roots, config.target);
-    errdefer lowered.deinit();
-
-    const static_data_exports = try compile.static_data_exports.buildStaticData(
-        ctx.gpa,
-        .{
-            .root = check.CheckedArtifact.loweringViewWithRelations(artifact, relations),
-            .imports = imports.items,
-        },
-        &lowered,
-        target,
-        .{},
-    );
-    return .{ .lowered = lowered, .static_data_exports = static_data_exports };
-}
-
-/// Lower `artifact`'s closed exports as a pack program and compile them in
-/// pack mode, with the program's whole module set in view.
-fn compileModulePack(
-    ctx: *CliCtx,
-    build_env: *BuildEnv,
-    root_artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
-    app_imports: []const check.CheckedArtifact.ImportedModuleView,
-    app_relations: []const check.CheckedArtifact.ImportedModuleView,
-    artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
-    roots: []const check.CheckedArtifact.RootRequest,
-    opt: cli_args.OptLevel,
-    specialization_strategy: base.SpecializationStrategy,
-    target: RocTarget,
-    emit_object: bool,
-) CliMainError!ModulePack {
-    const module_name = artifact.canonical_names.moduleNameText(artifact.module_identity.module_name);
-    const pack = try lowerModulePack(ctx, build_env, root_artifact, app_imports, app_relations, artifact, roots, opt, specialization_strategy, target);
-    var lowered = pack.lowered;
-    errdefer lowered.deinit();
-    const static_data_exports = pack.static_data_exports;
-    errdefer compile.static_data_exports.deinitStaticData(ctx.gpa, static_data_exports);
-
-    var object_compiler = backend.ObjectFileCompiler.initForPack(ctx.gpa);
-    object_compiler.post_check_executor = build_env.postCheckExecutor();
-    object_compiler.erased_capture_prefix = lowered.lir_result.erased_capture_prefix;
-    object_compiler.emit_object = emit_object;
-    const compiled = object_compiler.compileToObjectFile(
-        &lowered.lir_result.store,
-        &lowered.lir_result.layouts,
-        &.{},
-        static_data_exports,
-        lowered.lir_result.store.getProcSpecs(),
-        lowered.lir_result.boxy_erased_arg_desc_offsets.items,
-        lowered.lir_result.boxy_erased_arg_desc_params.items,
-        lowered.lir_result.boxy_worker_procs.items,
-        target,
-    ) catch |err| {
-        std.log.err("Pack compilation for {s} failed: {}", .{ module_name, err });
-        return error.NativeCompilationFailed;
-    };
-    return .{ .allocator = ctx.gpa, .lowered = lowered, .static_data_exports = static_data_exports, .compiled = compiled };
-}
-
-/// Resolution has selected the final package versions and checking has
-/// published their constants. Prepare their host dev packs even when this
-/// command only checks the app, so its first build need not compile a pack
-/// program for each package module. Missing or evicted packs are rebuilt.
-fn preparePackageDevPacks(ctx: *CliCtx, build_env: *BuildEnv, runtime_packs: ?*pack_store.LoadedPacks) (Allocator.Error || error{NativeCompilationFailed})!void {
-    if (comptime !backend.host_lir_codegen_available) return;
-    const owner = build_env.compile_time_object_cache_owner orelse return tracePackageDevPacksSkipped("no object cache");
-    if (!build_env.executable_artifacts_finalized) {
-        if (dev_diagnostics.isSet(.pack_trace)) {
-            const checked_program = if (build_env.coordinator) |coord| coord.hasCheckedProgram() else false;
-            const app_root_found = if (build_env.coordinator) |coord| coord.hasAppRoot() else false;
-            const app_root_checked = if (build_env.coordinator) |coord| coord.appRootChecked() else false;
-            std.debug.print("package dev packs skipped: checked program not finalized (mode={s} deferred={} checked_program={} app_root_found={} app_root_checked={} packages={d})\n", .{ @tagName(build_env.post_check_publication_mode), build_env.defer_post_check, checked_program, app_root_found, app_root_checked, build_env.packages.count() });
-        }
-        return;
-    }
-    const has_url_package = found: {
-        var packages = build_env.packages.valueIterator();
-        while (packages.next()) |package| {
-            if (package.url != null) break :found true;
-        }
-        break :found false;
-    };
-    if (!has_url_package) return tracePackageDevPacksSkipped("no URL package");
-    const cache: *CompileTimeObjectCache = @ptrCast(@alignCast(owner.context));
-    const root_artifact = build_env.executableRootCheckedArtifact();
-    const imports = try build_env.collectImportedArtifactViews(ctx.gpa, root_artifact);
-    defer ctx.gpa.free(imports);
-    const relations = try build_env.collectRelationArtifactViews(ctx.gpa, root_artifact);
-    defer ctx.gpa.free(relations);
-    writePackageDevPacksToStore(ctx, build_env, &cache.store, &cache.packs, runtime_packs, root_artifact, imports, relations) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            std.log.err("Package dev pack compilation failed: {}", .{err});
-            return error.NativeCompilationFailed;
-        },
-    };
-}
-
-fn tracePackageDevPacksSkipped(reason: []const u8) void {
-    if (dev_diagnostics.isSet(.pack_trace)) std.debug.print("package dev packs skipped: {s}\n", .{reason});
-}
-
-fn writePackageDevPacksToStore(
-    ctx: *CliCtx,
-    build_env: *BuildEnv,
-    store: *const pack_store.Store,
-    offers: *pack_store.LoadedPacks,
-    runtime_packs: ?*pack_store.LoadedPacks,
-    root_artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
-    imports: []const check.CheckedArtifact.ImportedModuleView,
-    relations: []const check.CheckedArtifact.ImportedModuleView,
-) CliMainError!void {
-    const artifacts = try build_env.collectVisibleArtifacts(ctx.gpa, root_artifact);
-    defer ctx.gpa.free(artifacts);
-    // A direct URL invocation can make the package itself the root.
-    // App packs come from the app's actual program, never a pack program.
-    const app_artifact = if (build_env.getAppSemanticData()) |app| app.checked_artifact else null;
-    for (0..artifacts.len + 1) |index| {
-        const artifact = if (index == artifacts.len) root_artifact else artifacts[index];
-        if (app_artifact) |app| if (std.meta.eql(artifact.key, app.key)) continue;
-        const placement = build_env.packPlacementForArtifactKey(artifact.key) orelse continue;
-        if (dev_diagnostics.isSet(.pack_trace)) {
-            std.debug.print("dev pack candidate {s} ({s})\n", .{ artifact.canonical_names.moduleNameText(artifact.module_identity.module_name), @tagName(placement.origin) });
-        }
-        if (placement.origin != .pkg) continue;
-        if (artifact.checking_context_identity.platform_app_relation != null) continue;
-        const dependencies = try build_env.collectVisibleArtifacts(ctx.gpa, artifact);
-        defer ctx.gpa.free(dependencies);
-        const paired_dependency = for (dependencies) |dependency| {
-            if (dependency.checking_context_identity.platform_app_relation != null) break true;
-        } else false;
-        if (paired_dependency) continue;
-        if (try store.hasIndexed(placement.origin, placement.identity, artifact.codeGenerationKey().bytes)) continue;
-        const roots = try lir.PackProgram.closedExportRoots(ctx.gpa, artifact);
-        defer ctx.gpa.free(roots);
-        if (roots.len == 0) continue;
-        if (dev_diagnostics.isSet(.pack_trace)) {
-            std.debug.print("package dev pack {s}\n", .{artifact.canonical_names.moduleNameText(artifact.module_identity.module_name)});
-        }
-        var pack = try compileModulePack(ctx, build_env, root_artifact, imports, relations, artifact, roots, .dev, .lss, RocTarget.detectNative(), false);
-        defer pack.deinit();
-        const set = &pack.compiled.excerpts.?;
-        try publishDevPack(build_env, store, placement.origin, placement.identity, artifact.codeGenerationKey().bytes, set, &pack.lowered, null);
-        for ([_]?*pack_store.LoadedPacks{ offers, runtime_packs }) |maybe_packs| {
-            const packs = maybe_packs orelse continue;
-            try packs.offerIndexed(store, placement.origin, placement.identity);
-        }
-    }
-}
-
-/// Publish reusable offers from the runtime compilation's own artifacts.
-fn writePacksToStore(
-    ctx: *CliCtx,
-    build_env: *BuildEnv,
-    store: *const pack_store.Store,
-    root_artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
-    app_lowered: *const lir.CheckedPipeline.LoweredProgram,
-    app_excerpts: ?*const backend.dev.CodeExcerpt.Set,
-    loaded_packs: ?*const pack_store.LoadedPacks,
-) CliMainError!void {
-    if (dev_diagnostics.isSet(.pack_trace)) {
-        // What this program lowered from source: every procedure by identity,
-        // for comparison with another build of the same source, and every
-        // specialization by the key a pack serves it by, for comparison with
-        // what packs offer under that key.
-        const program_store = &app_lowered.lir_result.store;
-        for (program_store.getProcSpecs(), 0..) |proc, index| {
-            if (proc.body == null) continue;
-            const proc_id: lir.LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
-            const fingerprint = try procFingerprint(ctx.gpa, app_lowered, proc_id);
-            std.debug.print("lowered {s} {x:0>16} {s}\n", .{ &proc.identity.symbolHex(), fingerprint, program_store.procDebugName(proc_id) orelse "" });
-        }
-        for (app_lowered.lir_result.spec_procs.items) |spec_proc| {
-            if (program_store.getProcSpecImmediate(spec_proc.proc).body == null) continue;
-            const fingerprint = try procFingerprint(ctx.gpa, app_lowered, spec_proc.proc);
-            std.debug.print("compiled {x} {x:0>16} {s}\n", .{ &spec_proc.key, fingerprint, program_store.procDebugName(spec_proc.proc) orelse "" });
-        }
-    }
-    if (app_excerpts) |set| {
-        if (build_env.packPlacementForArtifactKey(root_artifact.key)) |placement| {
-            try publishDevPack(build_env, store, placement.origin, placement.identity, root_artifact.codeGenerationKey().bytes, set, app_lowered, loaded_packs);
-        }
-    }
-}
-
-/// The optimization level whose object packs a dev build for `target` ranks
-/// first: wasm32 code is optimized for size, every native target for speed.
-fn linkedPackOpt(target: RocTarget) cli_args.OptLevel {
-    return if (target.toCpuArch() == .wasm32) .size else .speed;
-}
-
-/// The object pack stores a dev build for `target` links from, the
-/// preferred level's first (`linkedPackOpt`).
-fn initLinkedStores(gpa: Allocator, config: CacheConfig, target: RocTarget) pack_store.Store.InitError!pack_store.LinkedStores {
-    const preferred = linkedPackOpt(target);
-    const other: cli_args.OptLevel = switch (preferred) {
-        .speed => .size,
-        .size => .speed,
-        .dev, .interpreter => unreachable, // linkedPackOpt returns speed or size
-    };
-    return pack_store.LinkedStores.init(gpa, config, target, .{ @tagName(preferred), @tagName(other) });
-}
-
-test "object packs are optimized for size on wasm32 and for speed natively" {
-    for (std.enums.values(RocTarget)) |target| {
-        const expected: cli_args.OptLevel = if (target.toCpuArch() == .wasm32) .size else .speed;
-        try std.testing.expectEqual(expected, linkedPackOpt(target));
-    }
-}
-
-/// The lowering policy of every LLVM-compiled object pack: the dev policy,
-/// so each procedure's identity is the one a dev build gives it and a dev
-/// build can take the entry in its place, and so its code means what dev
-/// code means (expects run, reference counts are shared across threads, and
-/// `Dict` has the dev seed). LLVM optimizes the code at the optimized build's
-/// own level.
-fn linkedObjectLoweringConfig(specialization_strategy: base.SpecializationStrategy, target: RocTarget) compile.build.RuntimeLoweringConfig {
-    return checkedRuntimeLoweringConfig(.linked_output, .dev, specialization_strategy, target, false);
-}
-
-test "object packs lower under the dev policy" {
-    for (std.enums.values(RocTarget)) |target| {
-        const linked = linkedObjectLoweringConfig(.lss, target);
-        const dev = checkedRuntimeLoweringConfig(.linked_output, .dev, .lss, target, false);
-        try std.testing.expectEqualDeep(dev, linked);
-        try std.testing.expectEqual(lir.CheckedPipeline.InlineExpectMode.run, linked.target.inline_expects);
-        try std.testing.expect(!linked.target.thread_confined_rc);
-        try std.testing.expect(linked.target.zero_dict_seed);
-    }
-}
-
-/// After an optimized build, file LLVM-compiled object packs a later dev
-/// build links in place of compiling the code they hold (design.md
-/// "Optimized Builds Feed Dev Builds"): one for every URL-package module in
-/// view whose pack the store lacks, and the optimized pack of the program's
-/// root, which each optimized build of it replaces. The packs land under the
-/// build's own optimization level.
-fn writeOptimizedPacks(
-    ctx: *CliCtx,
-    build_env: *BuildEnv,
-    reporter: *progress.Reporter,
-    root_artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
-    imported_artifacts: []const check.CheckedArtifact.ImportedModuleView,
-    relation_artifacts: []const check.CheckedArtifact.ImportedModuleView,
-    args: cli_args.BuildArgs,
-    target: RocTarget,
-) CliMainError!void {
-    if (comptime !llvm_available) return;
-    if (args.no_cache or args.fuzz) return;
-    const placement = pack_store.programPackPlacement(build_env, root_artifact) orelse return;
-    var store = pack_store.Store.init(ctx.gpa, .{ .enabled = true, .verbose = args.verbose, .roc_ctx = ctx.coreCtx() }, target, @tagName(args.opt)) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.NoHomeDirectory => return,
-    };
-    defer store.deinit();
-    const strategy = currentRuntimeSpecializationStrategy(args.specialization_strategy);
-    reporter.begin("Optimized Artifacts");
-    defer reporter.end();
-
-    try writePackageObjectPacks(ctx, build_env, &store, root_artifact, imported_artifacts, relation_artifacts, strategy, target, args.opt);
-
-    const input_key = optimizedPackInputKey(root_artifact, imported_artifacts, relation_artifacts, strategy, target, args.opt);
-    if (try store.optimizedInputKey(placement.identity)) |existing| {
-        if (std.mem.eql(u8, &existing, &input_key)) {
-            if (dev_diagnostics.isSet(.pack_trace)) std.debug.print("optimized pack current\n", .{});
-            return;
-        }
-    }
-
-    // A dev build that reads the object cache names site-named procedures by
-    // code key; an empty one makes this lowering do the same and take no
-    // entry.
-    var no_entries: u8 = 0;
-    const selected_roots = try lir.CheckedPipeline.selectPlatformEntrypointRoots(ctx.gpa, root_artifact.root_requests.runtime_requests);
-    defer ctx.gpa.free(selected_roots);
-    // Lowered on this thread: a parallel lowering numbers its layouts in the
-    // order its workers finish, and LLVM compiles them into the object in that
-    // order, so the object would depend on scheduling.
-    var config = linkedObjectLoweringConfig(strategy, target);
-    config.target.spec_cache = .{ .context = &no_entries, .find = noObjectCacheEntries };
-    config.target.code_provision = nativeObjectCodeProvision(target, .dev, true, true, strategy);
-    config.target.spec_comptime_reads = true;
-    var lowered = try lir.CheckedPipeline.lowerCheckedModulesToLir(
-        ctx.gpa,
-        .{
-            .root = check.CheckedArtifact.loweringViewWithRelations(root_artifact, relation_artifacts),
-            .imports = imported_artifacts,
-        },
-        .{
-            .requests = selected_roots,
-            .include_provided_data_exports = config.include_provided_data_exports,
-            .include_internal_static_data = config.include_internal_static_data,
-            .test_plan_metadata = &.{},
-        },
-        config.target,
-    );
-    defer lowered.deinit();
-    const static_data_exports = try compile.static_data_exports.buildStaticData(
-        ctx.gpa,
-        .{
-            .root = check.CheckedArtifact.loweringViewWithRelations(root_artifact, relation_artifacts),
-            .imports = imported_artifacts,
-        },
-        &lowered,
-        target,
-        .{ .include_provided_exports = true },
-    );
-    defer compile.static_data_exports.deinitStaticData(ctx.gpa, static_data_exports);
-
-    var candidates = std.ArrayList(ObjectPackCandidate).empty;
-    defer candidates.deinit(ctx.gpa);
-    if (lowered.spec_comptime_reads) |*comptime_reads| {
-        var offered = std.AutoHashMap([32]u8, void).init(ctx.gpa);
-        defer offered.deinit();
-        for (lowered.lir_result.store.getProcSpecs(), 0..) |proc, index| {
-            if (proc.abi != .roc or proc.hosted != null or proc.is_static_initializer or proc.external) continue;
-            const source_fn = proc.source_monotype_fn orelse continue;
-            // The key a dev build's Direct LIR looks the procedure up by.
-            const key = postcheck.Common.procIdentityCacheKey(if (proc.code_key) |code| code else proc.identity.bytes);
-            if ((try offered.getOrPut(key)).found_existing) continue;
-            try candidates.append(ctx.gpa, .{
-                .key = key,
-                .proc = @fromBackingInt(@intCast(@as(u32, @intCast(index)))),
-                .reads = comptime_reads.fnReads(source_fn),
-            });
-        }
-    }
-    const program_key = try pack_store.programBindingKey(ctx.gpa, build_env, root_artifact);
-    const bytes = try objectPackBytes(ctx, &lowered, static_data_exports, candidates.items, target, args.opt, .{ .input_key = input_key, .program = program_key }) orelse
-        try emptyObjectPack(ctx.gpa, input_key);
-    defer ctx.gpa.free(bytes);
-    store.replaceOptimized(placement.identity, bytes) catch |err| {
-        std.log.warn("object cache could not store the program's optimized pack: {}", .{err});
-    };
-}
-
-/// The inputs an optimized pack is a function of: the pack format, the
-/// target and optimization level, the specialization strategy, and every
-/// checked module the program lowers against. The store's namespace covers
-/// the compiler.
-fn optimizedPackInputKey(
-    root_artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
-    imported_artifacts: []const check.CheckedArtifact.ImportedModuleView,
-    relation_artifacts: []const check.CheckedArtifact.ImportedModuleView,
-    strategy: base.SpecializationStrategy,
-    target: RocTarget,
-    opt: cli_args.OptLevel,
-) [32]u8 {
-    var hasher = std.crypto.hash.Blake3.init(.{});
-    hasher.update("roc.optimized-pack.v1");
-    var version: [4]u8 = undefined;
-    std.mem.writeInt(u32, &version, backend.dev.PackFile.format_version, .little);
-    hasher.update(&version);
-    hasher.update(@tagName(target));
-    hasher.update(&.{0});
-    hasher.update(@tagName(opt));
-    hasher.update(&.{0});
-    hasher.update(@tagName(strategy));
-    hasher.update(&.{0});
-    hasher.update(&root_artifact.key.bytes);
-    hasher.update(&root_artifact.codeGenerationKey().bytes);
-    inline for (.{ imported_artifacts, relation_artifacts }) |views| {
-        var count: [8]u8 = undefined;
-        std.mem.writeInt(u64, &count, views.len, .little);
-        hasher.update(&count);
-        for (views) |view| {
-            hasher.update(&view.key.bytes);
-            hasher.update(&(view.code_generation_key orelse view.key).bytes);
-        }
-    }
-    var key: [32]u8 = undefined;
-    hasher.final(&key);
-    return key;
-}
-
-/// An object pack that offers nothing, filed where code could not be a
-/// linked object so the next optimized build does not lower it again.
-fn emptyObjectPack(gpa: Allocator, input_key: [32]u8) Allocator.Error![]u8 {
-    return backend.dev.PackFile.writeObject(gpa, "", &.{}, &.{}, .{ .input_key = input_key, .app_bound = &.{} });
-}
-
-/// File an optimized object pack for every URL-package module in view whose
-/// pack is not in `store` yet: an empty one when its code cannot be a linked
-/// object, so it is not lowered again.
-fn writePackageObjectPacks(
-    ctx: *CliCtx,
-    build_env: *BuildEnv,
-    store: *const pack_store.Store,
-    root_artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
-    app_imports: []const check.CheckedArtifact.ImportedModuleView,
-    app_relations: []const check.CheckedArtifact.ImportedModuleView,
-    specialization_strategy: base.SpecializationStrategy,
-    target: RocTarget,
-    opt: cli_args.OptLevel,
-) CliMainError!void {
-    const artifacts = try build_env.collectVisibleArtifacts(ctx.gpa, root_artifact);
-    defer ctx.gpa.free(artifacts);
-    for (artifacts) |artifact| {
-        const placement = build_env.packPlacementForArtifactKey(artifact.key) orelse continue;
-        if (placement.origin != .pkg) continue;
-        if (try store.has(placement.origin, placement.identity, artifact.codeGenerationKey().bytes)) continue;
-        const roots = try lir.PackProgram.closedExportRoots(ctx.gpa, artifact);
-        defer ctx.gpa.free(roots);
-        if (roots.len == 0) continue;
-        const bytes = try compileModuleObjectPack(ctx, build_env, root_artifact, app_imports, app_relations, artifact, roots, specialization_strategy, target, opt) orelse
-            try emptyObjectPack(ctx.gpa, @splat(0));
-        defer ctx.gpa.free(bytes);
-        store.write(placement.origin, placement.identity, artifact.codeGenerationKey().bytes, bytes) catch |err| {
-            std.log.warn("object cache could not store a module's optimized pack: {}", .{err});
-        };
-    }
-}
-
-/// Lower `artifact`'s closed exports under the object pack policy
-/// (`linkedObjectLoweringConfig`) and compile them with LLVM at `opt` into
-/// one object that defines everything its code needs and exports a weak
-/// C-ABI entry for each specialization it offers (design.md "Object Cache
-/// Store"). Null when the module's code cannot be a linked object: it uses
-/// the erased-call runtime, whose calls name this program's layouts.
-fn compileModuleObjectPack(
-    ctx: *CliCtx,
-    build_env: *BuildEnv,
-    root_artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
-    app_imports: []const check.CheckedArtifact.ImportedModuleView,
-    app_relations: []const check.CheckedArtifact.ImportedModuleView,
-    artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
-    roots: []const check.CheckedArtifact.RootRequest,
-    specialization_strategy: base.SpecializationStrategy,
-    target: RocTarget,
-    opt: cli_args.OptLevel,
-) CliMainError!?[]u8 {
-    if (comptime !llvm_available) return null;
-    const pack = try lowerModulePack(ctx, build_env, root_artifact, app_imports, app_relations, artifact, roots, .dev, specialization_strategy, target);
-    var lowered = pack.lowered;
-    defer lowered.deinit();
-    defer compile.static_data_exports.deinitStaticData(ctx.gpa, pack.static_data_exports);
-    const comptime_reads = if (lowered.spec_comptime_reads) |*reads| reads else return null;
-    var candidates = std.ArrayList(ObjectPackCandidate).empty;
-    defer candidates.deinit(ctx.gpa);
-    for (lowered.lir_result.spec_procs.items) |spec_proc| {
-        try candidates.append(ctx.gpa, .{ .key = spec_proc.key, .proc = spec_proc.proc, .reads = comptime_reads.get(spec_proc.key) });
-    }
-    return try objectPackBytes(ctx, &lowered, pack.static_data_exports, candidates.items, target, opt, .{});
-}
-
-fn noObjectCacheEntries(_: *anyopaque, _: [32]u8, _: postcheck.Common.SpecCacheTakes, _: postcheck.Common.ProgramModules) ?postcheck.Common.SpecCacheHit {
-    return null;
-}
-
-/// A specialization an object pack may offer: the key it is offered under,
-/// its procedure, and what its code reads of compile-time evaluation.
-const ObjectPackCandidate = struct {
-    key: [32]u8,
-    proc: lir.LIR.LirProcSpecId,
-    reads: lir.CheckedPipeline.SpecComptimeReads.Lookup,
-};
-
-/// What an object pack's entries are bound to beyond their identities.
-const ObjectPackBinding = struct {
-    /// `PackFile.ObjectBinding.input_key`.
-    input_key: [32]u8 = @splat(0),
-    /// The binding key of the program whose site-named code entries may hold
-    /// (`pack_store.programBindingKey`), or null when no entry may hold any.
-    program: ?[32]u8 = null,
-};
-
-/// Compile with LLVM at `opt`, into one object, every candidate whose code
-/// the object can define whole: its call closure converts no literal, makes
-/// no erased call, and reaches no procedure the object cannot hold (one
-/// served from the object cache). A procedure named by site, whose current
-/// body only a program with the same modules has, or one holding a copy
-/// of such a body, is held only when `binding.program` names the program,
-/// and every entry reaching one is app-bound to it. The object exports a weak
-/// C-ABI entry for each. Null when no candidate qualifies or LLVM cannot
-/// compile the code.
-fn objectPackBytes(
-    ctx: *CliCtx,
-    lowered: *const lir.CheckedPipeline.LoweredProgram,
-    static_data_exports: []const compile.static_data_exports.StaticDataExport,
-    candidates: []const ObjectPackCandidate,
-    target: RocTarget,
-    opt: cli_args.OptLevel,
-    binding: ObjectPackBinding,
-) CliMainError!?[]u8 {
-    if (comptime !llvm_available) return null;
-    const store = &lowered.lir_result.store;
-    const procs = store.getProcSpecs();
-    // The pack's tables follow its keys, never the order the program lowering
-    // it numbered its procedures in.
-    const ordered = try ctx.gpa.dupe(ObjectPackCandidate, candidates);
-    defer ctx.gpa.free(ordered);
-    std.mem.sort(ObjectPackCandidate, ordered, {}, struct {
-        fn lessThan(_: void, lhs: ObjectPackCandidate, rhs: ObjectPackCandidate) bool {
-            return std.mem.order(u8, &lhs.key, &rhs.key) == .lt;
-        }
-    }.lessThan);
-
-    const converting = try lir.PackProgram.literalConvertingProcs(ctx.gpa, store);
-    defer ctx.gpa.free(converting);
-    const erased = try lir.PackProgram.erasedCallingProcs(ctx.gpa, store);
-    defer ctx.gpa.free(erased);
-    // Whether each procedure is one the object cannot hold, and whether it
-    // holds code named by site, decided once.
-    const foreign = try ctx.gpa.alloc(?bool, procs.len);
-    defer ctx.gpa.free(foreign);
-    @memset(foreign, null);
-    const site_code = try ctx.gpa.alloc(?bool, procs.len);
-    defer ctx.gpa.free(site_code);
-    @memset(site_code, null);
-    var app_bound = std.ArrayList(bool).empty;
-    defer app_bound.deinit(ctx.gpa);
-    var specs = std.ArrayList(backend.dev.PackFile.SpecEntry).empty;
-    defer specs.deinit(ctx.gpa);
-    var identities = std.ArrayList(lir.ProcIdentity).empty;
-    defer identities.deinit(ctx.gpa);
-    var entrypoints = std.ArrayList(llvm_codegen.MonoLlvmCodeGen.Entrypoint).empty;
-    defer entrypoints.deinit(ctx.gpa);
-    var arena_state = base.SingleThreadArena.init(ctx.gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    for (ordered) |candidate| {
-        const proc = procs[@backingInt(candidate.proc)];
-        if (proc.body == null or proc.abi != .roc or proc.hosted != null) continue;
-        if (!candidate.reads.offerable) continue;
-        if (proc.rc_variant_demandable or proc.inlined_at_calls or proc.tail_group != null) continue;
-        const closure = try lir.PackProgram.procCallClosure(ctx.gpa, store, candidate.proc);
-        defer ctx.gpa.free(closure);
-        var excluded = false;
-        var holds_site_code = false;
-        for (closure, converting, erased, foreign, site_code, 0..) |reached, converts, uses_erased, *cannot_hold, *names_site, index| {
-            if (!reached) continue;
-            if (converts or uses_erased) excluded = true;
-            const reached_proc = procs[index];
-            if (cannot_hold.* == null) cannot_hold.* = reached_proc.external and !reached_proc.c_abi_entry;
-            if (cannot_hold.*.?) excluded = true;
-            if (names_site.* == null) {
-                names_site.* = reached_proc.code_key != null or
-                    try lir.PackProgram.procCopiesSiteCode(ctx.gpa, store, @fromBackingInt(@intCast(@as(u32, @intCast(index)))));
-            }
-            if (names_site.*.?) holds_site_code = true;
-        }
-        if (holds_site_code and binding.program == null) excluded = true;
-        if (excluded) continue;
-
-        const identity_index: u32 = identity: {
-            for (identities.items, 0..) |existing, index| {
-                if (std.meta.eql(existing, proc.identity)) break :identity @intCast(index);
-            }
-            try identities.append(ctx.gpa, proc.identity);
-            try app_bound.append(ctx.gpa, holds_site_code);
-            const symbol = try arena.alloc(u8, lir.ProcIdentity.symbol_name_len);
-            _ = proc.identity.writeCAbiEntryName(symbol[0..lir.ProcIdentity.symbol_name_len]);
-            const params = store.getLocalSpan(proc.args);
-            const arg_layouts = try arena.alloc(layout.Idx, params.len);
-            for (arg_layouts, 0..) |*arg_layout, index| arg_layout.* = store.getLocal(lir.LirStore.GuardedList.at(params, index)).layout_idx;
-            try entrypoints.append(ctx.gpa, .{ .symbol_name = symbol, .proc = candidate.proc, .arg_layouts = arg_layouts, .ret_layout = proc.ret_layout });
-            break :identity @intCast(identities.items.len - 1);
-        };
-        try specs.append(ctx.gpa, .{
-            .key = candidate.key,
-            .excerpt = identity_index,
-            .comptime_root_reads = candidate.reads.reads,
-            .rc_borrowed_params = proc.rc_borrowed_params,
-            .rc_ret_borrowed = proc.rc_ret_borrowed,
-            .rc_ret_lenders = proc.rc_ret_lenders,
-            .rc_read_only_params = proc.rc_read_only_params,
-            .rc_ret_unique = proc.rc_ret_unique,
-            .rc_ret_unique_fields = proc.rc_ret_unique_fields,
-            .may_leave_pending = proc.may_leave_pending,
-            .iterator_fusion_scope = proc.iterator_fusion_scope,
-            .rc_ret_conditions = try GuardedList.dupe(arena, u32, store.getU32Span(proc.rc_ret_conditions)),
-        });
-    }
-    if (dev_diagnostics.isSet(.pack_trace)) {
-        for (specs.items) |spec| std.debug.print("object-offer {x}\n", .{spec.key[0..8]});
-    }
-    if (specs.items.len == 0) return null;
-
-    // Every constant the object carries is weak data under its content name.
-    var data_names = try backend.dev.CodeExcerpt.ContentNames.initObjectData(ctx.gpa, static_data_exports);
-    defer data_names.deinit();
-    const pack_data_names = try arena.alloc([]const u8, static_data_exports.len);
-    for (static_data_exports, pack_data_names) |data_export, *name| name.* = data_names.of(data_export.symbol_name);
-
-    const std_target = try stdTargetForLlvmBuild(ctx, target);
-    var bitcode = generate: {
-        var codegen = llvm_codegen.MonoLlvmCodeGen.initForLinkedObject(
-            ctx.gpa,
-            store,
-            lowered.lir_result.boxy_erased_arg_desc_offsets.items,
-            lowered.lir_result.boxy_erased_arg_desc_params.items,
-            lowered.lir_result.boxy_worker_procs.items,
-            std_target,
-        );
-        defer codegen.deinit();
-        codegen.layout_store = &lowered.lir_result.layouts;
-        codegen.object_cache_pack = true;
-        codegen.pack_data_names = pack_data_names;
-        try codegen.setStaticDataExports(static_data_exports);
-        const generated = codegen.generateEntrypointModule("roc_pack", entrypoints.items) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return null,
-        };
-        // The erased-call runtime is initialized with this program's sidecar.
-        if (codegen.boxy_runtime_used) {
-            var unused = generated;
-            unused.deinit();
-            return null;
-        }
-        break :generate generated;
-    };
-    defer bitcode.deinit();
-
-    const scratch_dir = try createUniqueTempDir(ctx);
-    defer releaseScratchDir(ctx, scratch_dir);
-    const bitcode_path = try std.fs.path.join(ctx.arena, &.{ scratch_dir, "pack.bc" });
-    const object_path = try std.fs.path.join(ctx.arena, &.{ scratch_dir, "pack.o" });
-    backend.writeFileWindowsAvSafe(ctx.io.std_io, bitcode_path, std.mem.sliceAsBytes(bitcode.bitcode)) catch |err| {
-        std.log.err("Failed to write LLVM bitcode {s}: {}", .{ bitcode_path, err });
-        return err;
-    };
-    const success = try builder.compileBitcodeToObject(ctx.gpa, ctx.io.std_io, .{
-        .input_path = bitcode_path,
-        .output_path = object_path,
-        .optimization = llvmOptimizationLevel(opt),
-        .target = target,
-        .report_config = ctx.reportConfig(.stderr),
-        .cpu = llvmCpuNameForTarget(std_target),
-        .features = try llvmFeatureStringForTarget(ctx.arena, std_target),
-        .debug = false,
-        .fuzz = false,
-        .link_builtins = .{
-            .host_call_extern = true,
-            .sha256_rounds = Sha256Rounds.forCpu(std_target.cpu),
-        },
-        // Any program, an executable or a shared library, may link the pack.
-        .pic = true,
-        .no_target_libcalls = noTargetLibcallsForLlvmBuild(target),
-    });
-    if (!success) return null;
-    const object = std.Io.Dir.cwd().readFileAlloc(ctx.io.std_io, object_path, ctx.gpa, .limited(1024 * 1024 * 1024)) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
-    defer ctx.gpa.free(object);
-    var any_app_bound = false;
-    for (app_bound.items) |bound| any_app_bound = any_app_bound or bound;
-    return try backend.dev.PackFile.writeObject(ctx.gpa, object, identities.items, specs.items, .{
-        .input_key = binding.input_key,
-        .app_key = if (any_app_bound) binding.program else null,
-        .app_bound = app_bound.items,
-    });
-}
-
-test "a Windows object pack defines its shared entries and constants in any-COMDATs and references the host strongly" {
-    const allocator = std.testing.allocator;
-    var store = lir.LirStore.init(allocator);
-    defer store.deinit();
-    var layouts = try layout.Store.init(allocator, .u64);
-    defer layouts.deinit();
-    const proc = try store.addProcSpec(.{
-        .name = .fromRaw(1),
-        .identity = lir.LIR.ProcIdentity.forTest(1),
-        .args = .empty(),
-        .ret_layout = .i64,
-        .hosted = .{ .symbol = try store.insertString("hosted_monotonic_now"), .dispatch_index = 0 },
-    }, .none);
-    const target: RocTarget = .x64win;
-    const std_target = try std.zig.system.resolveTargetQuery(std.testing.io, target.llvmTargetQuery());
-    var codegen = llvm_codegen.MonoLlvmCodeGen.initForLinkedObject(allocator, &store, &.{}, &.{}, &.{}, std_target);
-    defer codegen.deinit();
-    codegen.layout_store = &layouts;
-    codegen.object_cache_pack = true;
-    var exports = [_]lir.Program.StaticDataExport{
-        .{ .symbol_name = "roc__d0", .bytes = &(@as([16]u8, @splat(3))), .alignment = 8, .is_exported = false },
-    };
-    const names = [_][]const u8{"roc__hshared"};
-    codegen.pack_data_names = &names;
-    try codegen.setStaticDataExports(&exports);
-    var generated = try codegen.generateEntrypointModule("roc_pack", &.{.{
-        .symbol_name = "roc__cshared",
-        .proc = proc,
-        .arg_layouts = &.{},
-        .ret_layout = .i64,
-    }});
-    defer generated.deinit();
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const object_path = try std.fs.path.joinZ(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, "pack.o" });
-    defer allocator.free(object_path);
-    const triple = try allocator.dupeSentinel(u8, target.toTriple(), 0);
-    defer allocator.free(triple);
-    if (@import("llvm_compile").bindings.compileBitcodeToObject(
-        std.mem.sliceAsBytes(generated.bitcode),
-        triple,
-        null,
-        null,
-        object_path,
-        .O3,
-        false,
-    )) |message| {
-        std.debug.print("LLVM failed to compile the pack: {s}\n", .{message});
-        return error.TestUnexpectedResult;
-    }
-    const object = try tmp.dir.readFileAlloc(std.testing.io, "pack.o", allocator, .limited(64 * 1024 * 1024));
-    defer allocator.free(object);
-
-    const symtab = std.mem.readInt(u32, object[8..12], .little);
-    const symbol_count = std.mem.readInt(u32, object[12..16], .little);
-    const strtab = object[symtab + symbol_count * 18 ..];
-    // Each COMDAT section's selection, from its section symbol's
-    // section-definition auxiliary record.
-    var selections: std.AutoHashMapUnmanaged(i16, u8) = .empty;
-    defer selections.deinit(allocator);
-    const Symbol = struct { section: i16, storage_class: u8 };
-    var symbols: std.StringHashMapUnmanaged(Symbol) = .empty;
-    defer symbols.deinit(allocator);
-    const image_sym_class_external = 2;
-    const image_sym_class_static = 3;
-    const image_comdat_select_any = 2;
-    var index: usize = 0;
-    while (index < symbol_count) {
-        const record = object[symtab + index * 18 ..][0..18];
-        const name = if (std.mem.readInt(u32, record[0..4], .little) == 0)
-            std.mem.sliceTo(strtab[std.mem.readInt(u32, record[4..8], .little)..], 0)
-        else
-            std.mem.sliceTo(record[0..8], 0);
-        const section = std.mem.readInt(i16, record[12..14], .little);
-        const storage_class = record[16];
-        const aux_count = record[17];
-        // A weak definition without a COMDAT lowers to a strong `.weak.*`
-        // default that every pack defining it would also define.
-        try std.testing.expect(!std.mem.startsWith(u8, name, ".weak."));
-        if (storage_class == image_sym_class_static and aux_count > 0 and section > 0 and std.mem.readInt(u32, record[8..12], .little) == 0) {
-            try selections.put(allocator, section, object[symtab + (index + 1) * 18 + 14]);
-        }
-        try symbols.put(allocator, name, .{ .section = section, .storage_class = storage_class });
-        index += 1 + aux_count;
-    }
-
-    for ([_][]const u8{ "roc__cshared", "roc__hshared" }) |shared| {
-        const symbol = symbols.get(shared) orelse return error.TestUnexpectedResult;
-        try std.testing.expectEqual(image_sym_class_external, symbol.storage_class);
-        try std.testing.expect(symbol.section > 0);
-        try std.testing.expectEqual(image_comdat_select_any, selections.get(symbol.section) orelse return error.TestUnexpectedResult);
-    }
-    const host = symbols.get("hosted_monotonic_now") orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(image_sym_class_external, host.storage_class);
-    try std.testing.expectEqual(0, host.section);
-}
-
-/// Publish the code compile-time evaluation ran for this program, so a later
-/// compatible evaluation splices it instead of compiling it again (design.md
-/// "Compile-Time Object Packs"). The pack holds the keyed closed
-/// specializations of the evaluation's programs under the same withholding
-/// rules as a runtime pack, filed beside the root module's dev packs under a
-/// key no runtime pack uses. A program whose evaluation reported an error
-/// publishes nothing.
-fn publishCompileTimePack(ctx: *CliCtx, build_env: *BuildEnv) Allocator.Error!void {
-    if (comptime !backend.host_lir_codegen_available) return;
-    const owner = build_env.compile_time_object_cache_owner orelse return;
-    const cache: *CompileTimeObjectCache = @ptrCast(@alignCast(owner.context));
-    const parts = if (cache.pack_parts) |*parts| parts else return;
-    if (!parts.decided) return;
-    const destination = parts.destination orelse return;
-    if (!parts.has_keyed) return;
-    const completed = build_env.compileTimeStages() orelse return;
-    const store = &cache.store;
-
-    // The pack holds the code evaluation ran: each stage of the evaluation is
-    // its own program, and the pack offers the procedures of all of them.
-    var combined = try completed.combinedExcerpts(ctx.gpa);
-    defer combined.deinit();
-    if (dev_diagnostics.isSet(.pack_trace)) std.debug.print("compile-time pack {d} artifacts\n", .{combined.excerpts.len});
-    try parts.offers.publish(build_env, store, destination.placement.origin, destination.placement.identity, destination.key, &combined, &cache.packs);
-    cache.packs.refreshIndex();
-}
-
-/// File the discovery summaries of a compilation that reported no error beside
-/// the root module's packs (design.md "Discovery Summaries"), so a later check
-/// parks the bodies whose literal roots it would evaluate to the same outcome.
-fn publishDiscoverySummaries(build_env: *BuildEnv, root_artifact: *const check.CheckedArtifact.CheckedModuleArtifact) Allocator.Error!void {
-    const owner = build_env.compile_time_object_cache_owner orelse return;
-    const cache: *CompileTimeObjectCache = @ptrCast(@alignCast(owner.context));
-    const completed = build_env.compileTimeStages() orelse return;
-    const summaries = completed.discoverySummaries();
-    if (summaries.len == 0) return;
-    const placement = build_env.packPlacementForArtifactKey(root_artifact.key) orelse return;
-    const bytes = try pack_store.encodeDiscovery(cache.allocator, summaries);
-    defer cache.allocator.free(bytes);
-    if (dev_diagnostics.isSet(.pack_trace)) std.debug.print("discovery summaries {d} ({d} bytes)\n", .{ summaries.len, bytes.len });
-    cache.store.writeDiscovery(placement.origin, placement.identity, bytes) catch |err| {
-        std.log.warn("object cache could not store discovery summaries: {}", .{err});
-    };
-}
-
-/// Publish what compile-time evaluation of a program that reported no error
-/// leaves for later compilations: the code it ran and its discovery
-/// summaries.
-fn publishCompileTimeResults(ctx: *CliCtx, build_env: *BuildEnv, root_artifact: *const check.CheckedArtifact.CheckedModuleArtifact) Allocator.Error!void {
-    try publishCompileTimePack(ctx, build_env);
-    try publishDiscoverySummaries(build_env, root_artifact);
-    if (build_env.compile_time_object_cache_owner) |owner| {
-        const cache: *CompileTimeObjectCache = @ptrCast(@alignCast(owner.context));
-        try cache.packs.publishInterfaces();
-    }
-}
-
-/// Encode a pack program's artifacts with its spec table: every keyed
-/// specialization whose procedure has an artifact, with the ownership
-/// signature ARC solved for it.
-fn packFileBytes(
-    allocator: Allocator,
-    set: *const backend.dev.CodeExcerpt.Set,
-    lowered: *const lir.CheckedPipeline.LoweredProgram,
-) Allocator.Error![]u8 {
-    const comptime_reads = if (lowered.spec_comptime_reads) |*reads| reads else {
-        base.invariant("object cache invariant violated: a program written to the object cache recorded no compile-time reads", .{});
-    };
-    var offers = PackOffers.init(allocator, false);
-    defer offers.deinit();
-    try offers.addProgram(lowered, comptime_reads);
-    return offers.encode(allocator, set);
-}
-
-fn publishDevPack(build_env: *const BuildEnv, store: *const pack_store.Store, origin: BuildEnv.PackOrigin, identity: [32]u8, key: [32]u8, set: *const backend.dev.CodeExcerpt.Set, lowered: *const lir.CheckedPipeline.LoweredProgram, loaded_packs: ?*const pack_store.LoadedPacks) Allocator.Error!void {
-    const reads = if (lowered.spec_comptime_reads) |*reads| reads else base.invariant("a dev pack producer recorded compile-time reads", .{});
-    var offers = PackOffers.init(store.allocator, false);
-    defer offers.deinit();
-    try offers.addProgram(lowered, reads);
-    try offers.publish(build_env, store, origin, identity, key, set, loaded_packs);
-}
-
-/// The procedures a pack may offer, gathered from the programs it is written
-/// from, all lowered from one Solved program. Everything an offer needs from
-/// its program's code is decided and copied here, so the offers outlive that
-/// code: a compile-time pack gathers each evaluation level's offers before
-/// the level's code is released.
-const PackOffers = struct {
-    arena: base.SingleThreadArena,
-    /// The programs are compile-time evaluation's. Evaluation reads a
-    /// compile-time value through its evaluation, where every other program
-    /// reads it as a constant, and SpecConstr rewrites the two forms
-    /// differently, so evaluation's code for an entry that reads one is not
-    /// the code another program compiles, and such an entry is withheld.
-    evaluation: bool,
-    offered_count: ?*usize = null,
-    /// Every keyed specialization, in program order.
-    keyed: std.ArrayList(Candidate) = .empty,
-    /// Every procedure offered by its identity (`Common.procIdentityCacheKey`),
-    /// which serves specializations no reservation-time key names.
-    by_identity: std.ArrayList(Candidate) = .empty,
-    /// Procedures with literal conversions or evaluation-owned value reads.
-    /// Their native callers are rejected over the exact captured graph.
-    rejected_procedures: std.AutoHashMap(lir.ProcIdentity, void),
-    /// Every key gathered. A key two programs offer names one procedure,
-    /// offered once, from the first program; identity keys are hashed apart
-    /// from specialization keys, so the two kinds never share one.
-    keys: std.AutoHashMap([32]u8, ?[32]u8),
-
-    const Candidate = struct {
-        key: [32]u8,
-        identity: lir.ProcIdentity,
-        reads: lir.CheckedPipeline.SpecComptimeReads.Lookup,
-        /// A rule read from the program's code withholds it.
-        withheld: bool,
-        test_compatible: bool,
-        may_leave_pending: bool,
-        iterator_fusion_scope: bool,
-        rc_borrowed_params: u64,
-        rc_ret_borrowed: bool,
-        rc_ret_lenders: u64,
-        rc_read_only_params: u64,
-        rc_ret_unique: bool,
-        rc_ret_unique_fields: u64,
-        rc_ret_conditions: []const u32,
-        /// For `ROC_PACK_TRACE`: the procedure's LIR fingerprint, when this
-        /// program lowered its body, and its debug name.
-        fingerprint: ?u64,
-        name: []const u8,
-    };
-
-    fn init(allocator: Allocator, evaluation: bool) PackOffers {
-        return .{
-            .arena = base.SingleThreadArena.init(allocator),
-            .evaluation = evaluation,
-            .rejected_procedures = std.AutoHashMap(lir.ProcIdentity, void).init(allocator),
-            .keys = std.AutoHashMap([32]u8, ?[32]u8).init(allocator),
-        };
-    }
-
-    fn deinit(self: *PackOffers) void {
-        self.keys.deinit();
-        self.rejected_procedures.deinit();
-        self.arena.deinit();
-    }
-
-    /// Gather `lowered`'s offers while its code exists.
-    fn addProgram(
-        self: *PackOffers,
-        lowered: *const lir.CheckedPipeline.LoweredProgram,
-        comptime_reads: *const lir.CheckedPipeline.SpecComptimeReads,
-    ) Allocator.Error!void {
-        const allocator = self.rejected_procedures.allocator;
-        const store = &lowered.lir_result.store;
-        var facts = try lir.PackProgram.OfferFacts.initProgram(allocator, &lowered.lir_result);
-        defer facts.deinit();
-        if (dev_diagnostics.isSet(.pack_stats)) std.debug.print("pack offer analysis: statements={d} call_edges={d} propagation_edges={d}\n", .{ facts.statements_visited, facts.call_edges, facts.propagation_edges });
-        for (store.getProcSpecs(), facts.literal_conversion, facts.reads_evaluation_value) |proc, converts, evaluation_read| {
-            // Evaluation-owned slots are mutable and may still be empty when
-            // a level's native image is captured. They cannot become readonly
-            // constants in another program. Admission follows the actual native
-            // dependency graph, including specialized higher-order callees.
-            if (converts or (self.evaluation and evaluation_read)) try self.rejected_procedures.put(proc.identity, {});
-        }
-        for (lowered.lir_result.spec_procs.items) |spec_proc| {
-            const key_entry = try self.keys.getOrPut(spec_proc.key);
-            if (key_entry.found_existing) continue;
-            key_entry.value_ptr.* = store.getProcSpecImmediate(spec_proc.proc).cache_provider_module;
-            try self.keyed.append(self.arena.allocator(), try self.candidate(lowered, &facts, spec_proc.proc, spec_proc.key, comptime_reads.get(spec_proc.key)));
-        }
-        for (store.getProcSpecs(), facts.site_code, 0..) |proc, carries_site_code, index| {
-            if (proc.abi != .roc or proc.hosted != null or proc.is_static_initializer) continue;
-            const source_fn = proc.source_monotype_fn orelse continue;
-            const id: lir.LIR.LirProcSpecId = @fromBackingInt(@intCast(index));
-            // A procedure whose identity names its template by site is offered
-            // under its code key; any other is offered under its identity only
-            // when its identity names all of its code and all the code the
-            // pack carries with it.
-            if (carries_site_code) {
-                if (dev_diagnostics.isSet(.pack_trace)) std.debug.print("pack withheld-site proc={x} {s}\n", .{ proc.identity.bytes, store.procDebugName(id) orelse "" });
-                continue;
-            }
-            const key = postcheck.Common.procIdentityCacheKey(if (proc.code_key) |code| code else proc.identity.bytes);
-            const key_entry = try self.keys.getOrPut(key);
-            if (key_entry.found_existing) continue;
-            key_entry.value_ptr.* = proc.cache_provider_module;
-            try self.by_identity.append(self.arena.allocator(), try self.candidate(lowered, &facts, id, key, comptime_reads.fnReads(source_fn)));
-        }
-    }
-
-    fn candidate(
-        self: *PackOffers,
-        lowered: *const lir.CheckedPipeline.LoweredProgram,
-        facts: *const lir.PackProgram.OfferFacts,
-        id: lir.LIR.LirProcSpecId,
-        key: [32]u8,
-        reads: lir.CheckedPipeline.SpecComptimeReads.Lookup,
-    ) Allocator.Error!Candidate {
-        const arena = self.arena.allocator();
-        const store = &lowered.lir_result.store;
-        const proc = store.getProcSpecs()[@backingInt(id)];
-        // An entry whose code evaluates a compile-time root in place would
-        // compute that root whenever it runs in a program that evaluates the
-        // root itself, so it is not offered. A linking program calls an entry
-        // at its base signature and cannot emit the ownership variants its
-        // callers would demand from the body. An entry whose code calls a
-        // linked object-cache entry depends on that object being linked too;
-        // the program that splices it calls the linked entry itself instead,
-        // by taking the entry's key. A linking program inlines an inlined
-        // entry rather than calling it, and has no body for an entry, so it
-        // sees the entry outside every call cycle and would reach it with an
-        // ordinary call where the cycle needs a frame-replacing one.
-        const test_compatible = !facts.reaches_observation[@backingInt(id)];
-        const withheld = (lowered.lir_result.expect_sites.items.len != 0 and !test_compatible) or !reads.offerable or
-            (self.evaluation and reads.evaluated) or
-            proc.rc_variant_demandable or
-            facts.reaches_linked[@backingInt(id)] or
-            proc.inlined_at_calls or
-            proc.tail_group != null;
-        if (dev_diagnostics.isSet(.pack_trace)) std.debug.print("pack admission key={x} proc={x} withheld={} reads={} evaluated={} variant={} linked={} inline={} tail={} {s}\n", .{ key, proc.identity.bytes, withheld, reads.offerable, self.evaluation and reads.evaluated, proc.rc_variant_demandable, facts.reaches_linked[@backingInt(id)], proc.inlined_at_calls, proc.tail_group != null, store.procDebugName(id) orelse "" });
-        // An entry this program spliced from a pack is offered again with
-        // its producer's code; only a body lowered here has a fingerprint.
-        const fingerprint: ?u64 = if (dev_diagnostics.isSet(.pack_trace) and proc.body != null)
-            try procFingerprint(self.rejected_procedures.allocator, lowered, id)
-        else
-            null;
-        return .{
-            .key = key,
-            .identity = proc.identity,
-            .reads = .{ .offerable = reads.offerable, .reads = try arena.dupe(lir.CheckedPipeline.ComptimeRootRead, reads.reads), .evaluated = reads.evaluated },
-            .withheld = withheld,
-            .test_compatible = test_compatible,
-            .rc_borrowed_params = proc.rc_borrowed_params,
-            .rc_ret_borrowed = proc.rc_ret_borrowed,
-            .rc_ret_lenders = proc.rc_ret_lenders,
-            .rc_read_only_params = proc.rc_read_only_params,
-            .rc_ret_unique = proc.rc_ret_unique,
-            .rc_ret_unique_fields = proc.rc_ret_unique_fields,
-            .may_leave_pending = proc.may_leave_pending,
-            .iterator_fusion_scope = proc.iterator_fusion_scope,
-            .rc_ret_conditions = try GuardedList.dupe(arena, u32, store.getU32Span(proc.rc_ret_conditions)),
-            .name = try arena.dupe(u8, store.procDebugName(id) orelse ""),
-            .fingerprint = fingerprint,
-        };
-    }
-
-    /// Encode `set`, compiled from the gathered programs, with the spec table
-    /// of every procedure they offer.
-    fn entries(self: *const PackOffers, allocator: Allocator, set: *const backend.dev.CodeExcerpt.Set) Allocator.Error![]backend.dev.PackFile.SpecEntry {
-        var specs = std.ArrayList(backend.dev.PackFile.SpecEntry).empty;
-        errdefer specs.deinit(allocator);
-        const trace = dev_diagnostics.isSet(.pack_trace);
-        var withheld: usize = 0;
-        var converting_excerpts = try markedProcedureExcerpts(allocator, set, &self.rejected_procedures);
-        defer converting_excerpts.deinit(allocator);
-        var closure = try SpliceClosure.init(allocator, set);
-        defer closure.deinit();
-        const rejected = try allocator.alloc(bool, set.excerpts.len);
-        defer allocator.free(rejected);
-        for (rejected, 0..) |*mark, index| mark.* = converting_excerpts.isSet(index) or closureNamesProgramLocalSymbols(set, &.{@intCast(index)});
-        try backend.dev.CodeExcerpt.markReferrers(allocator, set, rejected, .follow);
-        for ([_][]const Candidate{ self.keyed.items, self.by_identity.items }, [_]bool{ false, true }) |candidates, by_identity| {
-            for (candidates) |offer| {
-                const excerpt = closure.offeredProcExcerpt(offer.identity) orelse continue;
-                if (offer.withheld) {
-                    withheld += 1;
-                    continue;
-                }
-                // Boxy statements index the program's own descriptor sidecar,
-                // and a constant holding a code pointer names code the pack
-                // may not carry; an entry that reaches either cannot be
-                // linked elsewhere, so it is not offered.
-                if (rejected[excerpt]) {
-                    if (trace) std.debug.print("pack withheld-native key={x} proc={x} {s}\n", .{ offer.key, offer.identity.bytes, offer.name });
-                    withheld += 1;
-                    continue;
-                }
-                if (trace) if (offer.fingerprint) |fingerprint| {
-                    std.debug.print("{s} {x} {x:0>16} {s}\n", .{ if (by_identity) "offer-identity" else "offer", &offer.key, fingerprint, offer.name });
-                };
-                try specs.append(allocator, .{
-                    .key = offer.key,
-                    .excerpt = excerpt,
-                    .test_compatible = offer.test_compatible,
-                    .comptime_root_reads = offer.reads.reads,
-                    .rc_borrowed_params = offer.rc_borrowed_params,
-                    .rc_ret_borrowed = offer.rc_ret_borrowed,
-                    .rc_ret_lenders = offer.rc_ret_lenders,
-                    .rc_read_only_params = offer.rc_read_only_params,
-                    .rc_ret_unique = offer.rc_ret_unique,
-                    .rc_ret_unique_fields = offer.rc_ret_unique_fields,
-                    .may_leave_pending = offer.may_leave_pending,
-                    .iterator_fusion_scope = offer.iterator_fusion_scope,
-                    .rc_ret_conditions = offer.rc_ret_conditions,
-                });
-            }
-        }
-        if (trace) {
-            std.debug.print("pack: {d} excerpts, {d} specs offered, {d} withheld\n", .{ set.excerpts.len, specs.items.len, withheld });
-        }
-        if (self.offered_count) |out| out.* = specs.items.len;
-        return specs.toOwnedSlice(allocator);
-    }
-
-    fn encode(self: *const PackOffers, allocator: Allocator, set: *const backend.dev.CodeExcerpt.Set) Allocator.Error![]u8 {
-        const specs = try self.entries(allocator, set);
-        defer allocator.free(specs);
-        return backend.dev.PackFile.write(allocator, set, specs);
-    }
-
-    fn publish(self: *const PackOffers, build_env: *const BuildEnv, store: *const pack_store.Store, origin: BuildEnv.PackOrigin, identity: [32]u8, key: [32]u8, set: *const backend.dev.CodeExcerpt.Set, loaded_packs: ?*const pack_store.LoadedPacks) Allocator.Error!void {
-        const specs = try self.entries(store.allocator, set);
-        defer store.allocator.free(specs);
-        const providers = try store.allocator.alloc(BuildEnv.PackPlacement, specs.len);
-        defer store.allocator.free(providers);
-        for (specs, providers) |spec, *provider| {
-            provider.* = .{ .origin = origin, .identity = identity };
-            if (self.keys.get(spec.key).?) |module| {
-                // Builtin instantiations belong to the producer; every other
-                // stamped module has a checked provider in this compilation.
-                if (!std.mem.eql(u8, &module, &build_env.builtin_modules.checked_artifact.key.bytes)) {
-                    provider.* = build_env.packPlacementForArtifactKey(.{ .bytes = module }) orelse
-                        base.invariant("a cache offer's checked source module has a provider", .{});
-                }
-            }
-        }
-        store.writeIndexedRetained(origin, identity, set, specs, providers, loaded_packs) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.PackWriteFailed => return,
-        };
-        // A completion marker is published only after all independent offers.
-        store.completeIndexed(origin, identity, key) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.PackWriteFailed => {},
-        };
-    }
-};
-
-/// The LIR fingerprint of one procedure of `lowered`, which is the same in
-/// every program that lowers that procedure identically.
-fn procFingerprint(allocator: Allocator, lowered: *const lir.CheckedPipeline.LoweredProgram, proc: lir.LIR.LirProcSpecId) Allocator.Error!u64 {
-    return lir.DebugPrint.procFingerprint(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts, proc) catch |err| switch (err) {
-        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
-    };
-}
-
-/// The excerpts a splice of one entry places (`CodeExcerpt.splice`): the
-/// entry, and everything it reaches through set-local references and stable
-/// references to definitions in the same set. The set's definitions are
-/// indexed once; each query reuses the walk's storage.
-const SpliceClosure = pack_store.SpliceClosure;
-
-/// Excerpts whose procedures carry explicit reasons to withhold a cache offer:
-/// runtime literal conversion or reads of evaluation-owned mutable slots.
-fn markedProcedureExcerpts(
-    allocator: Allocator,
-    set: *const backend.dev.CodeExcerpt.Set,
-    rejected_procedures: *const std.AutoHashMap(lir.ProcIdentity, void),
-) Allocator.Error!std.DynamicBitSetUnmanaged {
-    var converting = try std.DynamicBitSetUnmanaged.initEmpty(allocator, set.excerpts.len);
-    if (rejected_procedures.count() == 0) return converting;
-    for (set.excerpts, 0..) |excerpt, index| switch (excerpt.kind) {
-        .proc => |identity| if (rejected_procedures.contains(identity)) converting.set(index),
-        .rc_helper, .boxy_thunk, .entrypoint, .message_pool_run, .branch_island => {},
-    };
-    return converting;
-}
-
-/// Whether any procedure a splice places converts a specialized custom
-/// literal when it runs.
-fn closureConvertsLiteral(converting_excerpts: *const std.DynamicBitSetUnmanaged, placed: []const u32) bool {
-    for (placed) |index| {
-        if (converting_excerpts.isSet(index)) return true;
-    }
-    return false;
-}
-
-/// Whether any excerpt a splice places refers to something only its own
-/// program defines: a program-scope symbol it does not carry, such as the Boxy
-/// runtime, whose calls index this program's descriptor sidecar, or a constant
-/// holding a code pointer.
-fn closureNamesProgramLocalSymbols(set: *const backend.dev.CodeExcerpt.Set, placed: []const u32) bool {
-    for (placed) |index| {
-        const excerpt = set.excerpts[index];
-        // The Boxy runtime's table numbers are the writing program's own.
-        if (excerpt.runtime_numbers.len != 0) return true;
-        for (excerpt.relocations) |relocation| {
-            if (relocation.scope == .program and !carriesData(excerpt, relocation.name)) return true;
-        }
-        for (excerpt.data) |item| {
-            for (item.relocations) |relocation| if (relocation.function) return true;
-        }
-    }
-    return false;
-}
-
-fn carriesData(excerpt: backend.dev.CodeExcerpt.Excerpt, name: []const u8) bool {
-    for (excerpt.data) |item| {
-        if (std.mem.eql(u8, item.name, name)) return true;
-    }
-    return false;
-}
-
-/// Test helper: whether the entry at `root` is withheld for program-local symbols.
-fn testNamesProgramLocalSymbols(set: *const backend.dev.CodeExcerpt.Set, root: u32) error{ OutOfMemory, TestExpectedEqual }!bool {
-    var closure = try SpliceClosure.init(std.testing.allocator, set);
-    defer closure.deinit();
-    const marks = try std.testing.allocator.alloc(bool, set.excerpts.len);
-    defer std.testing.allocator.free(marks);
-    for (marks, 0..) |*mark, i| mark.* = closureNamesProgramLocalSymbols(set, &.{@intCast(i)});
-    try backend.dev.CodeExcerpt.markReferrers(std.testing.allocator, set, marks, .follow);
-    try std.testing.expectEqual(closureNamesProgramLocalSymbols(set, try closure.of(root)), marks[root]);
-    return marks[root];
-}
-
-test "pack withholds an entry whose stable references reach a constant holding a code pointer" {
-    const CodeExcerpt = backend.dev.CodeExcerpt;
-    const callee = lir.ProcIdentity.forTest(2);
-    const excerpts = [_]CodeExcerpt.Excerpt{
-        .{
-            .kind = .{ .proc = lir.ProcIdentity.forTest(1) },
-            .code = "call",
-            .entry = 0,
-            .frame = null,
-            .refs = &.{},
-            .symbolic_refs = &.{.{ .site = 0, .form = .call, .target = .{ .proc = callee } }},
-            .relocations = &.{},
-            .data = &.{},
-        },
-        .{
-            .kind = .{ .proc = callee },
-            .code = "read",
-            .entry = 0,
-            .frame = null,
-            .refs = &.{},
-            .relocations = &.{.{ .offset = 0, .name = "roc__d0", .scope = .program, .kind = .{ .data = .rel32 } }},
-            .data = &.{.{
-                .name = "roc__d0",
-                .bytes = &@as([8]u8, @splat('\x00')),
-                .alignment = 8,
-                .symbol_offset = 0,
-                .relocations = &.{.{ .offset = 0, .name = "roc__pcallback", .addend = 0, .function = true }},
-                .program_local_name = true,
-            }},
-        },
-    };
-    const set = CodeExcerpt.Set{ .arena = base.SingleThreadArena.init(std.testing.allocator), .excerpts = &excerpts };
-    try std.testing.expect(try testNamesProgramLocalSymbols(&set, 0));
-    try std.testing.expect(try testNamesProgramLocalSymbols(&set, 1));
-}
-
-test "pack withholds an entry whose stable references reach a literal-converting procedure" {
-    const CodeExcerpt = backend.dev.CodeExcerpt;
-    const converter = lir.ProcIdentity.forTest(2);
-    const excerpts = [_]CodeExcerpt.Excerpt{
-        .{
-            .kind = .{ .proc = lir.ProcIdentity.forTest(1) },
-            .code = "call",
-            .entry = 0,
-            .frame = null,
-            .refs = &.{},
-            .symbolic_refs = &.{.{ .site = 0, .form = .call, .target = .{ .proc = converter } }},
-            .relocations = &.{},
-            .data = &.{},
-        },
-        .{ .kind = .{ .proc = converter }, .code = "conv", .entry = 0, .frame = null, .refs = &.{}, .relocations = &.{}, .data = &.{} },
-    };
-    const set = CodeExcerpt.Set{ .arena = base.SingleThreadArena.init(std.testing.allocator), .excerpts = &excerpts };
-    var converters = std.AutoHashMap(lir.ProcIdentity, void).init(std.testing.allocator);
-    defer converters.deinit();
-    try converters.put(converter, {});
-    var converting_excerpts = try markedProcedureExcerpts(std.testing.allocator, &set, &converters);
-    defer converting_excerpts.deinit(std.testing.allocator);
-    var closure = try SpliceClosure.init(std.testing.allocator, &set);
-    defer closure.deinit();
-    try std.testing.expect(closureConvertsLiteral(&converting_excerpts, try closure.of(0)));
-}
-
-test "pack offers an entry that carries its program data and withholds one that calls the Boxy runtime" {
-    const CodeExcerpt = backend.dev.CodeExcerpt;
-    const excerpts = [_]CodeExcerpt.Excerpt{
-        .{
-            .kind = .{ .proc = lir.ProcIdentity.forTest(1) },
-            .code = "read",
-            .entry = 0,
-            .frame = null,
-            .refs = &.{},
-            .relocations = &.{
-                .{ .offset = 0, .name = "roc__d0", .scope = .program, .kind = .{ .data = .rel32 } },
-                .{ .offset = 4, .name = "roc_builtins_str_concat", .scope = .shared, .kind = .{ .function = .x86_call_rel32 } },
-            },
-            .data = &.{.{
-                .name = "roc__d0",
-                .bytes = &@as([8]u8, @splat('\x00')),
-                .alignment = 8,
-                .symbol_offset = 0,
-                .program_local_name = true,
-            }},
-        },
-        .{
-            .kind = .{ .proc = lir.ProcIdentity.forTest(2) },
-            .code = "call",
-            .entry = 0,
-            .frame = null,
-            .refs = &.{},
-            .relocations = &.{.{ .offset = 0, .name = "roc_boxy_drop", .scope = .program, .kind = .{ .function = .x86_call_rel32 } }},
-            .data = &.{},
-        },
-    };
-    const set = CodeExcerpt.Set{ .arena = base.SingleThreadArena.init(std.testing.allocator), .excerpts = &excerpts };
-    try std.testing.expect(!try testNamesProgramLocalSymbols(&set, 0));
-    try std.testing.expect(try testNamesProgramLocalSymbols(&set, 1));
 }
 
 fn nativeBuildEntrypoints(
@@ -9850,7 +8726,7 @@ fn hostedSymbolsFromLir(arena: std.mem.Allocator, store: *const lir.LirStore) st
     var seen = std.StringHashMap(void).init(arena);
     var symbols = std.ArrayList([]const u8).empty;
     for (store.getProcSpecs()) |spec| {
-        const hosted = spec.hosted orelse continue;
+        const hosted = spec.hosted.get() orelse continue;
         const text = store.getString(hosted.symbol);
         const gop = try seen.getOrPut(text);
         // Dupe into the arena: a diagnostic naming these symbols renders
@@ -9876,14 +8752,14 @@ fn wasmRocHostRequirements(
 fn hostedSymbolsFromLirDispatch(arena: std.mem.Allocator, store: *const lir.LirStore) std.mem.Allocator.Error![]const []const u8 {
     var hosted_count: usize = 0;
     for (store.getProcSpecs()) |spec| {
-        const hosted = spec.hosted orelse continue;
+        const hosted = spec.hosted.get() orelse continue;
         hosted_count = @max(hosted_count, @as(usize, hosted.dispatch_index) + 1);
     }
 
     const hosted_symbols = try arena.alloc([]const u8, hosted_count);
     for (hosted_symbols) |*symbol| symbol.* = "";
     for (store.getProcSpecs()) |spec| {
-        const hosted = spec.hosted orelse continue;
+        const hosted = spec.hosted.get() orelse continue;
         hosted_symbols[hosted.dispatch_index] = store.getString(hosted.symbol);
     }
     return hosted_symbols;
@@ -9929,6 +8805,19 @@ fn writeDefaultPlatformRuntimeObject(ctx: *CliCtx, artifact_dir: []const u8, tar
     return runtime_path;
 }
 
+/// Write the Boxy runtime object a `.boxy` program links next to its app
+/// object.
+fn writeBoxyRuntimeObject(ctx: *CliCtx, artifact_dir: []const u8, target: RocTarget) CliMainError![]const u8 {
+    const bytes = EmbeddedTargetObjects.forTarget(target).boxy_runtime orelse return error.UnsupportedTarget;
+    const filename = if (target.toOsTag() == .windows) "roc_boxy_runtime.obj" else "roc_boxy_runtime.o";
+    const object_path = try std.fs.path.join(ctx.arena, &.{ artifact_dir, filename });
+    backend.writeFileWindowsAvSafe(ctx.io.std_io, object_path, bytes) catch |err| {
+        std.log.err("Failed to write Boxy runtime object {s}: {}", .{ object_path, err });
+        return err;
+    };
+    return object_path;
+}
+
 fn writeDefaultPlatformCompilerRtObject(ctx: *CliCtx, artifact_dir: []const u8, target: RocTarget) CliMainError!?[]const u8 {
     const bytes = EmbeddedTargetObjects.forTarget(target).default_compiler_rt orelse return null;
     const object_path = try std.fs.path.join(ctx.arena, &.{ artifact_dir, "roc_default_compiler_rt.o" });
@@ -9939,105 +8828,18 @@ fn writeDefaultPlatformCompilerRtObject(ctx: *CliCtx, artifact_dir: []const u8, 
     return object_path;
 }
 
-fn lirResultNeedsBoxyRuntime(result: *const lir.Program.Result) bool {
-    return eval.boxy_runtime.resultNeedsRuntime(result);
-}
-
-/// Add the boxy runtime object and its embedded sidecar to a standalone
-/// link. The runtime object provides the `roc_boxy_*` wrappers and
-/// `roc_boxy_init_embedded`; a companion data object carries the sidecar those
-/// symbols read (the descriptor tables, layout store, and string store the
-/// program's boxy statements index). A arranged dev image's code numbers
-/// those tables as `canonical_order` does, so its sidecar holds exactly what
-/// that order names; an LLVM image's indexes the program's own tables.
-fn appendBoxyRuntimeLinkInputs(
-    ctx: *CliCtx,
-    object_files: *std.array_list.Managed([]const u8),
-    scratch_dir: []const u8,
-    target: RocTarget,
-    lir_result: *const lir.Program.Result,
-    canonical_order: ?*const lir.RuntimeTables.Order,
-    objects: ?*link_artifacts.Objects,
-) CliMainError!void {
-    lir_result.store.requireBoxy();
-    base.dev_diagnostics.traceBoxyWork("link-inputs");
-    const runtime_bytes = EmbeddedTargetObjects.forTarget(target).boxy_runtime orelse {
-        try ctx.io.stderr().print(
-            "Error: standalone dev builds of generic (boxy) programs are not supported for the '{s}' target.\n",
-            .{@tagName(target)},
-        );
-        return error.UnsupportedTarget;
-    };
-
-    const runtime_path = if (objects) |store|
-        store.materializeKnown(runtime_bytes, .{ .digest = EmbeddedTargetObjects.forTarget(target).boxy_runtime_digest.?, .size = runtime_bytes.len }) catch return error.NativeCompilationFailed
-    else blk: {
-        const path = try std.fs.path.join(ctx.arena, &.{ scratch_dir, EmbeddedTargetObjects.filename("roc_boxy_runtime", target) });
-        backend.writeFileWindowsAvSafe(ctx.io.std_io, path, runtime_bytes) catch return error.NativeCompilationFailed;
-        break :blk path;
-    };
-
-    var sidecar_blob = (if (canonical_order) |order|
-        lir.LirImage.buildArrangedSidecarBlob(ctx.gpa, lir_result, order)
-    else
-        lir.LirImage.buildSidecarBlob(ctx.gpa, lir_result)) catch {
-        return error.NativeCompilationFailed;
-    };
-    defer sidecar_blob.deinit(ctx.gpa);
-
-    const blob_len_val: u64 = @intCast(sidecar_blob.bytes.len);
-    const blob_len_bytes = try ctx.arena.dupe(u8, std.mem.asBytes(&blob_len_val));
-    const desc_bytes = try ctx.arena.dupe(u8, std.mem.asBytes(&sidecar_blob.sidecar));
-
-    const sidecar_exports = [_]backend.StaticDataExport{
-        .{ .symbol_name = "roc_boxy_sidecar_blob", .bytes = sidecar_blob.bytes, .alignment = 16, .is_global = true },
-        .{ .symbol_name = "roc_boxy_sidecar_blob_len", .bytes = blob_len_bytes, .alignment = 8, .is_global = true },
-        .{ .symbol_name = "roc_boxy_sidecar_desc", .bytes = desc_bytes, .alignment = 8, .is_global = true },
-    };
-
-    const sidecar_path = try std.fs.path.join(ctx.arena, &.{ scratch_dir, "roc_boxy_sidecar.o" });
-    var sidecar_compiler = backend.ObjectFileCompiler.init(ctx.gpa);
-    sidecar_compiler.compileStaticDataObjectAndWrite(&sidecar_exports, target, sidecar_path, ctx.coreCtx()) catch {
-        return error.NativeCompilationFailed;
-    };
-
-    try object_files.append(sidecar_path);
-    try object_files.append(runtime_path);
-}
-
-fn mergeBoxySidecarWasm(
-    ctx: *CliCtx,
-    module: *backend.wasm.WasmModule,
-    lir_result: *const lir.Program.Result,
-    mode: backend.wasm.WasmModule.MergeMode,
-) CliMainError!void {
-    if (!lirResultNeedsBoxyRuntime(lir_result)) return;
-
-    var sidecar_blob = lir.LirImage.buildSidecarBlob(ctx.gpa, lir_result) catch return error.NativeCompilationFailed;
-    defer sidecar_blob.deinit(ctx.gpa);
-    backend.wasm.BoxyRuntimeLink.mergeSidecar(
-        ctx.gpa,
-        module,
-        sidecar_blob.bytes,
-        sidecar_blob.sidecar,
-        mode,
-    ) catch |err| {
-        std.log.err("Failed to merge wasm Boxy sidecar: {}", .{err});
-        return err;
-    };
-}
-
 fn writeSealedWasmObject(
     ctx: *CliCtx,
     target: RocTarget,
     artifact_dir: []const u8,
     output_filename: []const u8,
     module: *backend.wasm.WasmModule,
-    lir_result: *const lir.Program.Result,
     public_definitions: []const []const u8,
     allowed_undefined_functions: []const []const u8,
     stack_checks: bool,
+    timing: ?*WasmBuildTiming,
 ) CliMainError![]const u8 {
+    var encode_started = WasmBuildTiming.now(ctx);
     const unsealed_bytes = try module.encodeRelocatable(ctx.gpa);
     defer ctx.gpa.free(unsealed_bytes);
     const unsealed_path = try std.fs.path.join(ctx.arena, &.{ artifact_dir, "roc_app_unsealed_wasm32.o" });
@@ -10046,16 +8848,9 @@ fn writeSealedWasmObject(
     const compiler_rt_path = try std.fs.path.join(ctx.arena, &.{ artifact_dir, "roc_compiler_rt_support.o" });
     backend.writeFileWindowsAvSafe(ctx.io.std_io, compiler_rt_path, WasmCompilerRtObject.forTarget(target)) catch return error.WasmOutputWriteFailed;
 
-    var compiler_inputs = try std.array_list.Managed([]const u8).initCapacity(ctx.arena, 3);
+    var compiler_inputs = try std.array_list.Managed([]const u8).initCapacity(ctx.arena, 2);
     try compiler_inputs.append(unsealed_path);
     try compiler_inputs.append(compiler_rt_path);
-    if (lirResultNeedsBoxyRuntime(lir_result)) {
-        const objects = EmbeddedTargetObjects.forTarget(target);
-        const runtime_bytes = (if (stack_checks) objects.boxy_runtime_stack_checked else objects.boxy_runtime) orelse return error.UnsupportedTarget;
-        const runtime_path = try std.fs.path.join(ctx.arena, &.{ artifact_dir, "roc_boxy_runtime_support.o" });
-        backend.writeFileWindowsAvSafe(ctx.io.std_io, runtime_path, runtime_bytes) catch return error.WasmOutputWriteFailed;
-        try compiler_inputs.append(runtime_path);
-    }
     var sealed_public_definitions = public_definitions;
     const stack_support = backend.wasm.StackSupport.Contents{
         .accessors = target.cpuLevel() == .v1,
@@ -10073,9 +8868,11 @@ fn writeSealedWasmObject(
         sealed_public_definitions = try std.mem.concat(ctx.arena, []const u8, &.{ public_definitions, &accessor_names });
     }
     const composed_path = try std.fs.path.join(ctx.arena, &.{ artifact_dir, "roc_app_composed_wasm32.o" });
-    linker.linkWasmObjectsRelocatable(ctx, composed_path, compiler_inputs.items) catch |err| {
+    if (timing) |phases| phases.encode_ns += WasmBuildTiming.since(ctx, &encode_started);
+    linker.linkWasmObjectsRelocatable(ctx, composed_path, compiler_inputs.items, .{}) catch |err| {
         return failLink(ctx, err, "wasm32");
     };
+    if (timing) |phases| phases.compose_ns += WasmBuildTiming.since(ctx, &encode_started);
 
     var composed_bytes = try std.Io.Dir.cwd().readFileAlloc(ctx.io.std_io, composed_path, ctx.gpa, .unlimited);
     defer ctx.gpa.free(composed_bytes);
@@ -10097,6 +8894,7 @@ fn writeSealedWasmObject(
     try sealed_module.patchRelocatableSymbolFlags(composed_bytes);
     const output_path = try std.fs.path.join(ctx.arena, &.{ artifact_dir, output_filename });
     backend.writeFileWindowsAvSafe(ctx.io.std_io, output_path, composed_bytes) catch return error.WasmOutputWriteFailed;
+    if (timing) |phases| phases.seal_ns += WasmBuildTiming.since(ctx, &encode_started);
     return output_path;
 }
 
@@ -10303,7 +9101,7 @@ fn preloadWasmObject(
     };
 }
 
-fn configuredWasmStackBytes(args: cli_args.BuildArgs, wasm: ?roc_target.WasmTargetConfig) usize {
+fn configuredWasmStackBytes(args: cli_args.BuildArgs, wasm: ?roc_target.WasmTargetConfig) u64 {
     if (args.wasm_stack_size) |bytes| return bytes;
     if (wasm) |config| {
         if (config.initial_stack_size) |bytes| return bytes;
@@ -10315,7 +9113,7 @@ fn configuredWasmStackBytes(args: cli_args.BuildArgs, wasm: ?roc_target.WasmTarg
 /// platform's targets config specifies one. Null lets the linker size memory
 /// from the data segments plus the stack, which is always sufficient for
 /// those regions. The host must grow memory for its heap independently.
-fn configuredWasmMinimumMemory(args: cli_args.BuildArgs, wasm: ?roc_target.WasmTargetConfig) ?usize {
+fn configuredWasmMinimumMemory(args: cli_args.BuildArgs, wasm: ?roc_target.WasmTargetConfig) ?u64 {
     if (args.wasm_memory) |bytes| return bytes;
     if (wasm) |config| {
         if (config.minimum_memory) |bytes| return bytes;
@@ -10378,14 +9176,15 @@ fn writeDevWasmObject(
     lowered: *const lir.CheckedPipeline.LoweredProgram,
     entrypoints: []const backend.Entrypoint,
     static_data_exports: []const backend.StaticDataExport,
-    linked_packs: []const *const backend.dev.PackFile.ObjectPack,
     target: RocTarget,
     executor: ?base.post_check_task_executor.Executor,
     stack_checks: bool,
+    timing: *WasmBuildTiming,
 ) CliMainError![]const u8 {
     if (entrypoints.len == 0) {
         base.invariant("wasm object invariant violated: no exported platform entrypoints", .{});
     }
+    var started = WasmBuildTiming.now(ctx);
 
     var wasm_module = backend.wasm.WasmModule.init(ctx.gpa);
     // Ownership of the module moves into the codegen at initWithModule below;
@@ -10400,9 +9199,6 @@ fn writeDevWasmObject(
         ctx.gpa,
         &lowered.lir_result.store,
         &lowered.lir_result.layouts,
-        lowered.lir_result.boxy_erased_arg_desc_offsets.items,
-        lowered.lir_result.boxy_erased_arg_desc_params.items,
-        lowered.lir_result.boxy_worker_procs.items,
         &wasm_module,
         target.cpuLevel(),
     );
@@ -10413,12 +9209,12 @@ fn writeDevWasmObject(
     codegen.configureTableReloc(table_symbol);
     codegen.configureRelocatableObject();
 
-    // Register the runtime and hosted symbol imports while the module has no
+    // Register the hosted symbol imports while the module has no
     // defined functions yet; a function import added later would shift every
     // defined function index.
     if (stack_checks) try codegen.configureStackChecks(try staticDataFunctionPointerTargets(ctx, static_data_exports));
     try codegen.registerHostedSymbolTargets(lowered.lir_result.store.getProcSpecs());
-    if (lirResultNeedsBoxyRuntime(&lowered.lir_result)) try codegen.registerBoxySymbolTargets();
+    timing.codegen_ns += WasmBuildTiming.since(ctx, &started);
 
     const target_objects = EmbeddedTargetObjects.forTarget(target);
     const builtins_bytes = if (stack_checks) target_objects.builtins_extern_stack_checked.? else target_objects.builtins_extern;
@@ -10432,30 +9228,35 @@ fn writeDevWasmObject(
         var merge_result = try codegen.module.mergeModuleForObject(&builtins_module);
         merge_result.deinit();
     }
+    // A program with the `.boxy` runtime contract calls the Boxy runtime's
+    // `roc_desc_*` entry points, which this object then defines.
+    const boxy_runtime = lowered.lir_result.store.runtime_contract == .boxy;
+    if (boxy_runtime) {
+        const runtime_bytes = (if (stack_checks) target_objects.boxy_runtime_stack_checked else target_objects.boxy_runtime) orelse return error.UnsupportedTarget;
+        var runtime_module = backend.wasm.WasmModule.preload(ctx.gpa, runtime_bytes, .relocatable_for_merge) catch |err| {
+            std.log.err("Failed to preload the wasm Boxy runtime: {}", .{err});
+            return err;
+        };
+        defer runtime_module.deinit();
+        var merge_result = try codegen.module.mergeModuleForObject(&runtime_module);
+        merge_result.deinit();
+    }
     // The object packs whose C-ABI entries serve this program's linked
     // procedures. Their imports are the runtime and hosted functions their
     // code calls, which the platform provides like this program's own.
     var pack_imports = std.ArrayList([]const u8).empty;
-    for (linked_packs, 0..) |pack, ordinal| {
-        var object = backend.wasm.WasmModule.preload(ctx.gpa, pack.object, .relocatable_for_merge) catch |err| {
-            std.log.err("Failed to preload an optimized object pack: {}", .{err});
-            return err;
-        };
-        defer object.deinit();
-        for (object.imports.items) |import| try pack_imports.append(ctx.arena, import.field_name);
-        const entry_names = try ctx.arena.alloc([]const u8, pack.identities.len);
-        for (entry_names, pack.identities) |*entry_name, identity| {
-            const buffer = try ctx.arena.alloc(u8, lir.ProcIdentity.symbol_name_len);
-            entry_name.* = identity.writeCAbiEntryName(buffer[0..lir.ProcIdentity.symbol_name_len]);
-        }
-        try codegen.module.mergeLinkedObject(&object, @intCast(ordinal), entry_names);
-    }
-    try codegen.registerLinkedEntryTargets(lowered.lir_result.store.getProcSpecs());
     const builtin_symbols = backend.wasm.BuiltinSignatures.populateForRelocs(&codegen.module) catch |err| {
         std.log.err("Failed to locate wasm builtin symbols after object merge: {}", .{err});
         return err;
     };
     codegen.configureBuiltinRelocs(builtin_symbols);
+    if (boxy_runtime) {
+        codegen.configureBoxyRuntimeRelocs(backend.wasm.BoxyRuntimeSignatures.populateForRelocs(&codegen.module) catch |err| {
+            std.log.err("Failed to locate wasm Boxy runtime symbols after object merge: {}", .{err});
+            return err;
+        });
+    }
+    timing.merge_ns += WasmBuildTiming.since(ctx, &started);
 
     const static_rc_helpers = try backend.collectRequiredRcHelpers(ctx.gpa, static_data_exports);
     defer ctx.gpa.free(static_rc_helpers);
@@ -10477,19 +9278,20 @@ fn writeDevWasmObject(
     for (entrypoints) |entry| {
         _ = try codegen.module.findDefinedFunctionSymbolExact(entry.symbol_name);
     }
+    timing.codegen_ns += WasmBuildTiming.since(ctx, &started);
     try mergeStaticDataWasmModule(ctx, &codegen.module, static_data_exports, .relocatable_object);
-    try mergeBoxySidecarWasm(ctx, &codegen.module, &lowered.lir_result, .relocatable_object);
     try pack_imports.appendSlice(ctx.arena, try wasmRocHostRequirements(ctx.arena, &lowered.lir_result.store));
+    timing.merge_ns += WasmBuildTiming.since(ctx, &started);
     return writeSealedWasmObject(
         ctx,
         target,
         artifact_dir,
         "roc_app_wasm32.o",
         &codegen.module,
-        &lowered.lir_result,
         try sharedLibraryAppExports(ctx, entrypoints, static_data_exports),
         pack_imports.items,
         stack_checks,
+        timing,
     );
 }
 
@@ -10512,6 +9314,11 @@ fn staticDataFunctionPointerTargets(ctx: *CliCtx, static_data_exports: []const b
     return names.toOwnedSlice(ctx.arena);
 }
 
+/// The problem reported for a wasm memory configuration `target`'s program does not fit.
+fn wasmMemoryLayoutProblem(target: []const u8, problem: wasm_link.MemoryProblem) cli_problem.CliProblem {
+    return .{ .wasm_memory_layout = .{ .what = @tagName(problem.what), .needed = problem.needed, .configured = problem.configured, .target = target } };
+}
+
 /// Links one relocatable wasm app object against the platform's wasm inputs
 /// into `final_output_path`.
 fn linkWasmOutput(
@@ -10528,18 +9335,33 @@ fn linkWasmOutput(
     const stack_size = configuredWasmStackBytes(args, link_inputs.wasm);
     const global_base = if (link_inputs.wasm) |wasm| wasm.global_base else null;
     const maximum_memory = if (link_inputs.wasm) |wasm| wasm.maximum_memory else null;
-    switch (linker.wasmStackLayout(global_base)) {
-        .stack_first => if (maximum_memory) |bytes| {
+    const initial_memory = configuredWasmMinimumMemory(args, link_inputs.wasm);
+    // The maximum the link declares, as `linker.link` passes it to wasm-ld.
+    const declared_maximum: ?u64 = switch (linker.wasmStackLayout(global_base)) {
+        .stack_first => maximum: {
             const limit = linker.stackFirstMaximumMemory(stack_size);
-            if (bytes > limit) return ctx.fail(.{ .wasm_maximum_memory_too_large = .{
-                .target = link_inputs.target_name,
-                .maximum_memory = bytes,
-                .limit = limit,
-                .stack_size = stack_size,
-            } });
+            if (maximum_memory) |bytes| {
+                if (bytes > limit) return ctx.fail(.{ .wasm_maximum_memory_too_large = .{
+                    .target = link_inputs.target_name,
+                    .maximum_memory = bytes,
+                    .limit = limit,
+                    .stack_size = stack_size,
+                } });
+            }
+            // The stack is the lowest region of memory, so memory holds at
+            // least the stack. wasm-ld reads a maximum of 0 as no maximum at
+            // all, so a maximum the stack does not fit under never reaches it.
+            const maximum = maximum_memory orelse limit;
+            if (maximum < stack_size) return ctx.fail(wasmMemoryLayoutProblem(link_inputs.target_name, .{
+                .what = .maximum_memory_too_small,
+                .needed = stack_size,
+                .configured = maximum,
+            }));
+            break :maximum maximum;
         },
-        .data_first => {},
-    }
+        .data_first => maximum_memory,
+    };
+    var memory_problem: ?linker.WasmMemoryProblem = null;
     const link_config = linker.LinkConfig{
         .target_format = .wasm,
         .target_abi = null,
@@ -10552,8 +9374,9 @@ fn linkWasmOutput(
         .extra_args = &.{},
         .can_exit_early = false,
         .disable_output = false,
-        .wasm_initial_memory = configuredWasmMinimumMemory(args, link_inputs.wasm),
+        .wasm_initial_memory = initial_memory,
         .wasm_maximum_memory = maximum_memory,
+        .wasm_memory_problem = &memory_problem,
         .wasm_stack_size = stack_size,
         .wasm_import_memory = if (link_inputs.wasm) |wasm| wasm.import_memory.importsMemory() else false,
         .wasm_zero_filled_memory = configuredWasmZeroFilledMemory(link_inputs.wasm),
@@ -10566,8 +9389,78 @@ fn linkWasmOutput(
         .scratch_dir = scratch_dir,
     };
     linker.link(ctx, link_config) catch |err| {
+        // wasm-ld finds a size too small only when that size was passed to it.
+        if (memory_problem) |problem| {
+            const configured: ?u64 = switch (problem.what) {
+                .initial_memory_too_small => initial_memory,
+                .maximum_memory_too_small => declared_maximum,
+            };
+            if (configured) |bytes| return ctx.fail(wasmMemoryLayoutProblem(link_inputs.target_name, .{
+                .what = switch (problem.what) {
+                    .initial_memory_too_small => .initial_memory_too_small,
+                    .maximum_memory_too_small => .maximum_memory_too_small,
+                },
+                .needed = problem.needed,
+                .configured = bytes,
+            }));
+        }
         return failLink(ctx, err, link_inputs.target_name);
     };
+}
+
+/// The C ABI a wasm build's boundary functions and linked entries follow.
+fn wasmAbiTarget(target: RocTarget) layout.abi.Target {
+    return if (target.cpuLevel() == .v1) .wasm32v1 else .wasm32;
+}
+
+/// The parameters of the wasm function type a C-ABI signature declares.
+fn wasmCAbiParamCount(arena: Allocator, lowered: *const lir.CheckedPipeline.LoweredProgram, target: RocTarget, arg_layouts: []const layout.Idx, ret_layout: layout.Idx) Allocator.Error!u32 {
+    return layout.abi.wasmCAbiParamCount(try layout.abi.lower(arena, &lowered.lir_result.layouts, wasmAbiTarget(target), arg_layouts, ret_layout, false));
+}
+
+/// Report every function on a platform boundary that no wasm engine would
+/// load. The host fixes these signatures, so unlike calls between Roc
+/// procedures their arguments cannot move into memory.
+fn rejectWasmHostParameterOverflow(
+    ctx: *CliCtx,
+    target: RocTarget,
+    lowered: *const lir.CheckedPipeline.LoweredProgram,
+    entrypoints: []const backend.Entrypoint,
+) CliMainError!void {
+    const store = &lowered.lir_result.store;
+    const limit = layout.abi.wasm_max_function_params;
+    var rejected = false;
+    for (entrypoints) |entry| {
+        const count = try wasmCAbiParamCount(ctx.arena, lowered, target, entry.arg_layouts, entry.ret_layout);
+        if (count <= limit) continue;
+        try ctx.addProblem(.{ .wasm_host_parameter_limit = .{
+            .symbol = try ctx.arena.dupe(u8, entry.symbol_name),
+            .direction = .provided_to_host,
+            .param_count = count,
+            .limit = limit,
+        } });
+        rejected = true;
+    }
+    var seen = std.AutoHashMap(u32, void).init(ctx.gpa);
+    defer seen.deinit();
+    for (store.getProcSpecs()) |proc| {
+        const hosted = proc.hosted.get() orelse continue;
+        if (seen.contains(hosted.dispatch_index)) continue;
+        try seen.put(hosted.dispatch_index, {});
+        const params = store.getLocalSpan(proc.args);
+        const arg_layouts = try ctx.arena.alloc(layout.Idx, params.len);
+        for (arg_layouts, 0..) |*arg_layout, index| arg_layout.* = store.getLocal(lir.LirStore.GuardedList.at(params, index)).layout_idx;
+        const count = try wasmCAbiParamCount(ctx.arena, lowered, target, arg_layouts, proc.ret_layout);
+        if (count <= limit) continue;
+        try ctx.addProblem(.{ .wasm_host_parameter_limit = .{
+            .symbol = try ctx.arena.dupe(u8, store.getString(hosted.symbol)),
+            .direction = .hosted,
+            .param_count = count,
+            .limit = limit,
+        } });
+        rejected = true;
+    }
+    if (rejected) return error.CliError;
 }
 
 fn rocBuildWasm(
@@ -10581,12 +9474,13 @@ fn rocBuildWasm(
     lowered: *const lir.CheckedPipeline.LoweredProgram,
     entrypoints: []const backend.Entrypoint,
     static_data_exports: []const backend.StaticDataExport,
-    linked_packs: []const *const backend.dev.PackFile.ObjectPack,
     executor: ?base.post_check_task_executor.Executor,
+    timing: *WasmBuildTiming,
 ) CliMainError!void {
     if (entrypoints.len == 0) {
         base.invariant("wasm build invariant violated: no exported platform entrypoints", .{});
     }
+    try rejectWasmHostParameterOverflow(ctx, target, lowered, entrypoints);
 
     const link_inputs = try collectPlatformLinkInputs(ctx, platform_dir, targets_config, target, link_type);
     const stack_checks = wasmStackChecks(link_inputs.wasm);
@@ -10601,7 +9495,7 @@ fn rocBuildWasm(
     if (link_type == .archive) {
         // Archives package whatever inputs the platform declared (possibly
         // just the app); no platform wasm file is required.
-        const obj_path = try writeDevWasmObject(ctx, scratch_dir, lowered, entrypoints, static_data_exports, linked_packs, target, executor, stack_checks);
+        const obj_path = try writeDevWasmObject(ctx, scratch_dir, lowered, entrypoints, static_data_exports, target, executor, stack_checks, timing);
         try writeArchiveOutput(ctx, .wasm32, final_output_path, link_inputs, &.{obj_path});
         return;
     }
@@ -10620,14 +9514,56 @@ fn rocBuildWasm(
         lowered,
         entrypoints,
         static_data_exports,
-        linked_packs,
         target,
         executor,
         stack_checks,
+        timing,
     );
 
+    var link_started = WasmBuildTiming.now(ctx);
     try linkWasmOutput(ctx, args, target, link_inputs, final_output_path, obj_path, scratch_dir);
+    timing.link_ns += WasmBuildTiming.since(ctx, &link_started);
 }
+
+/// Where a dev wasm build's code generation phase spends its time, for
+/// `--timings`.
+const WasmBuildTiming = struct {
+    /// Generating the program's bodies and entry wrappers.
+    codegen_ns: u64 = 0,
+    /// Merging the builtins, the Boxy runtime and the static data into the
+    /// program's module.
+    merge_ns: u64 = 0,
+    /// Encoding the relocatable object and writing it and its support objects.
+    encode_ns: u64 = 0,
+    /// Composing them with `wasm-ld -r`.
+    compose_ns: u64 = 0,
+    /// Reading the composed object back, filling its stack rooms and sealing it.
+    seal_ns: u64 = 0,
+    /// Linking the sealed object with the platform's host.
+    link_ns: u64 = 0,
+
+    fn now(ctx: *CliCtx) i96 {
+        return std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds;
+    }
+
+    /// The nanoseconds since `started`, which moves to now.
+    fn since(ctx: *CliCtx, started: *i96) u64 {
+        const at = now(ctx);
+        defer started.* = at;
+        return @intCast(@max(0, at - started.*));
+    }
+
+    fn breakdown(self: WasmBuildTiming) [6]progress.SubTiming {
+        return .{
+            .{ .name = "Codegen", .ns = self.codegen_ns },
+            .{ .name = "Builtins + Runtime Merge", .ns = self.merge_ns },
+            .{ .name = "Object Encoding", .ns = self.encode_ns },
+            .{ .name = "wasm-ld -r", .ns = self.compose_ns },
+            .{ .name = "Seal", .ns = self.seal_ns },
+            .{ .name = "Final Link", .ns = self.link_ns },
+        };
+    }
+};
 
 const LlvmObjectPaths = struct {
     artifact_dir: []const u8,
@@ -10694,7 +9630,7 @@ test "a dev object defines every static datum its link keeps" {
             .name = store.freshSyntheticSymbol(),
             .identity = lir.ProcIdentity.forTest(719),
             .args = .empty(),
-            .body = body,
+            .body = .some(body),
             .ret_layout = .str,
         }, .none);
         const descriptor = try a.alloc(u8, 24);
@@ -10718,7 +9654,7 @@ test "a dev object defines every static datum its link keeps" {
         };
         const entrypoints = [_]backend.Entrypoint{.{ .symbol_name = "roc__main", .proc = proc, .arg_layouts = &.{}, .ret_layout = .str }};
         var compiler = backend.ObjectFileCompiler.init(allocator);
-        var result = try compiler.compileToObjectFile(&store, &layouts, &entrypoints, &exports, store.getProcSpecs(), &.{}, &.{}, &.{}, target);
+        var result = try compiler.compileToObjectFile(&store, &layouts, &entrypoints, &exports, store.getProcSpecs(), target);
         defer result.deinit();
 
         var tmp = std.testing.tmpDir(.{});
@@ -10734,6 +9670,64 @@ test "a dev object defines every static datum its link keeps" {
         // program named it.
         const slot = try host_symbols.scanHostInputs(a, std.testing.io, &.{object_path}, &.{ "roc__d7", "roc__d7_1" });
         try std.testing.expectEqual(@as(usize, 2), slot.missing.len);
+    }
+}
+
+test "a composed program object holds only the pieces its roots reach" {
+    const allocator = std.testing.allocator;
+    inline for (.{ RocTarget.x64linux, RocTarget.arm64linux }) |target| {
+        var arena_state = base.SingleThreadArena.init(allocator);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        const callee_identity = lir.ProcIdentity.forTest(2001);
+        const unreached_identity = lir.ProcIdentity.forTest(2002);
+        const entry_identity = lir.ProcIdentity.forTest(2003);
+        // The library unit: the callee the app reaches, and one nothing reaches.
+        var library_store = lir.LirStore.init(a);
+        defer library_store.deinit();
+        var library_layouts = try layout.Store.init(a, .u64);
+        defer library_layouts.deinit();
+        try library_store.setSourceFiles(&.{.{ .name = "Lib.roc", .qualified_name = "lib.Lib", .module_identity = @splat(1) }});
+        for ([_]lir.ProcIdentity{ callee_identity, unreached_identity }) |identity| {
+            const local = try library_store.addLocal(.{ .layout_idx = .u64 });
+            const ret = try library_store.addCFStmt(.{ .ret = .{ .value = local } }, .test_fixture);
+            const body = try library_store.addCFStmt(.{ .assign_literal = .{ .target = local, .value = .{ .i64_literal = .{ .value = 7, .layout_idx = .u64 } }, .next = ret } }, .test_fixture);
+            _ = try library_store.addProcSpec(.{ .name = library_store.freshSyntheticSymbol(), .identity = identity, .args = .empty(), .body = .some(body), .ret_layout = .u64, .exported = true }, .none);
+        }
+        var library_compiler = backend.ObjectFileCompiler.init(allocator);
+        library_compiler.link_unit = true;
+        var library_pieces = try library_compiler.compileToPieces(&library_store, &library_layouts, &.{}, &.{}, library_store.getProcSpecs(), target);
+        defer library_pieces.deinit();
+        // The app unit: an entrypoint whose procedure calls the library's callee.
+        var app_store = lir.LirStore.init(a);
+        defer app_store.deinit();
+        var app_layouts = try layout.Store.init(a, .u64);
+        defer app_layouts.deinit();
+        try app_store.setSourceFiles(&.{.{ .name = "Main.roc", .qualified_name = "app.Main", .module_identity = @splat(2) }});
+        const linked = try app_store.addProcSpec(.{ .name = app_store.freshSyntheticSymbol(), .identity = callee_identity, .args = .empty(), .ret_layout = .u64, .external = true, .linked = true }, .none);
+        const result = try app_store.addLocal(.{ .layout_idx = .u64 });
+        const ret = try app_store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
+        const body = try app_store.addCFStmt(.{ .assign_call = .{ .target = result, .proc = linked, .args = .empty(), .next = ret } }, .test_fixture);
+        const entry_proc = try app_store.addProcSpec(.{ .name = app_store.freshSyntheticSymbol(), .identity = entry_identity, .args = .empty(), .body = .some(body), .ret_layout = .u64 }, .none);
+        const entrypoints = [_]backend.Entrypoint{.{ .symbol_name = "roc__main", .proc = entry_proc, .arg_layouts = &.{}, .ret_layout = .u64 }};
+        var app_compiler = backend.ObjectFileCompiler.init(allocator);
+        var app_pieces = try app_compiler.compileToPieces(&app_store, &app_layouts, &entrypoints, &.{}, app_store.getProcSpecs(), target);
+        defer app_pieces.deinit();
+        var composer = backend.ObjectFileCompiler.init(allocator);
+        var composed = try composer.composeObject(&.{ &app_pieces, &library_pieces }, target, .{ .roots = &.{}, .global_procs = true });
+        defer composed.deinit();
+        var again = try composer.composeObject(&.{ &library_pieces, &app_pieces }, target, .{ .roots = &.{}, .global_procs = true });
+        defer again.deinit();
+        try std.testing.expectEqualSlices(u8, composed.object_bytes, again.object_bytes);
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "program.o", .data = composed.object_bytes });
+        const object_path = try tmp.dir.realPathFileAlloc(std.testing.io, "program.o", a);
+        const kept = try host_symbols.scanHostInputs(a, std.testing.io, &.{object_path}, &.{ "roc__main", try callee_identity.symbolName(a), try entry_identity.symbolName(a) });
+        try std.testing.expect(kept.all_inputs_scanned);
+        try std.testing.expectEqual(@as(usize, 0), kept.missing.len);
+        const dropped = try host_symbols.scanHostInputs(a, std.testing.io, &.{object_path}, &.{try unreached_identity.symbolName(a)});
+        try std.testing.expectEqual(@as(usize, 1), dropped.missing.len);
     }
 }
 
@@ -10897,25 +9891,6 @@ fn llvmFeatureStringForTarget(allocator: Allocator, std_target: std.Target) Allo
     return roc_target.llvmFeatureString(allocator, std_target);
 }
 
-fn llvmObjectUsesPic(target: RocTarget, link_type: roc_target.OutputKind, fuzz: bool) bool {
-    // Every wasm32 output starts as a relocatable object that some linker
-    // consumes afterwards, and a shared link (`wasm-ld -shared`, emscripten
-    // SIDE_MODULE) rejects absolute data relocations. Emitting one flavour of
-    // wasm object keeps `output: Archive` linkable by a foreign linker; the
-    // final-link path resolves the PIC base globals to zero, so the wasm it
-    // produces still addresses data absolutely.
-    if (target.toCpuArch() == .wasm32) return true;
-    return link_type == .shared or fuzz;
-}
-
-test "LLVM fuzz output uses position-independent code" {
-    try std.testing.expect(llvmObjectUsesPic(.x64musl, .archive, true));
-    try std.testing.expect(llvmObjectUsesPic(.x64musl, .exe, true));
-    try std.testing.expect(llvmObjectUsesPic(.x64musl, .shared, false));
-    try std.testing.expect(!llvmObjectUsesPic(.x64musl, .archive, false));
-    try std.testing.expect(!llvmObjectUsesPic(.x64musl, .exe, false));
-}
-
 test "LLVM builds link the SHA-256 rounds each target's CPU features select" {
     const expected = [_]struct { RocTarget, Sha256Rounds }{
         // x86-64-v3 has no SHA extension, so no x86_64 feature level carries it.
@@ -10937,17 +9912,66 @@ test "LLVM builds link the SHA-256 rounds each target's CPU features select" {
     }
 }
 
-test "wasm32 LLVM objects are always position-independent" {
-    try std.testing.expect(llvmObjectUsesPic(.wasm32, .archive, false));
-    try std.testing.expect(llvmObjectUsesPic(.wasm32, .exe, false));
-    try std.testing.expect(llvmObjectUsesPic(.wasm32, .shared, false));
+// https://github.com/roc-lang/roc/issues/13028
+// Only a size build for a WebAssembly target with bulk memory expands memory
+// intrinsics into at most one store; speed builds, native targets and
+// `wasm32v1`, which has no bulk memory, keep LLVM's own limits.
+test "LLVM builds limit memory intrinsic expansion only for size-optimized wasm with bulk memory" {
+    const expected = [_]struct { RocTarget, builder.OptimizationLevel, builder.MemoryIntrinsicStores }{
+        .{ .wasm32, .size, .single },
+        .{ .wasm32, .speed, .target_default },
+        .{ .wasm32v1, .size, .target_default },
+        .{ .wasm32v1, .speed, .target_default },
+        .{ .x64musl, .size, .target_default },
+        .{ .x64musl, .speed, .target_default },
+        .{ .arm64mac, .size, .target_default },
+        .{ .arm32musl, .size, .target_default },
+    };
+    for (expected) |entry| {
+        const std_target = try std.zig.system.resolveTargetQuery(std.Options.debug_io, entry[0].llvmTargetQuery());
+        try std.testing.expectEqual(entry[2], builder.MemoryIntrinsicStores.forCompile(entry[1], std_target));
+    }
+}
+
+// LLVM builds link the payload of this kernel, and each target's dev objects,
+// compiled for the same query (`dev_object_targets` in build.zig), carry it.
+test "LLVM builds and dev objects use the UTF-8 validation kernel each target's CPU features select" {
+    const expected = [_]struct { RocTarget, Utf8Kernel }{
+        // x86-64-v3 includes SSSE3; the psABI v1 level stops at SSE2.
+        .{ .x64musl, .x86_ssse3 },
+        .{ .x64glibc, .x86_ssse3 },
+        .{ .x64mac, .x86_ssse3 },
+        .{ .x64win, .x86_ssse3 },
+        .{ .x64v1musl, .dfa },
+        .{ .x64v1win, .dfa },
+        // NEON is part of Armv8.0-A, so both aarch64 levels have it.
+        .{ .arm64musl, .aarch64_neon },
+        .{ .arm64mac, .aarch64_neon },
+        .{ .arm64win, .aarch64_neon },
+        .{ .arm64v1musl, .aarch64_neon },
+        .{ .arm32musl, .dfa },
+        .{ .wasm32, .wasm_simd128 },
+        .{ .wasm32v1, .dfa },
+        .{ .x64linux, .x86_ssse3 },
+        .{ .x64v1linux, .dfa },
+        .{ .x64elf, .x86_ssse3 },
+        .{ .x64v1elf, .dfa },
+        .{ .x64v1mac, .dfa },
+        .{ .x64v1mingw, .dfa },
+        .{ .x64freebsd, .x86_ssse3 },
+        .{ .x64v1freebsd, .dfa },
+        .{ .arm64v1glibc, .aarch64_neon },
+    };
+    for (expected) |entry| {
+        const std_target = try std.zig.system.resolveTargetQuery(std.Options.debug_io, entry[0].llvmTargetQuery());
+        try std.testing.expectEqual(entry[1], Utf8Kernel.forCpu(std_target.cpu));
+    }
 }
 
 fn compileLlvmAppObject(
     ctx: *CliCtx,
     args: cli_args.BuildArgs,
     target: RocTarget,
-    link_type: roc_target.OutputKind,
     lowered: *const lir.CheckedPipeline.LoweredProgram,
     entrypoints: []const backend.Entrypoint,
     static_data_exports: []const backend.StaticDataExport,
@@ -10972,9 +9996,6 @@ fn compileLlvmAppObject(
         var codegen = llvm_codegen.MonoLlvmCodeGen.initForLinkedObject(
             ctx.gpa,
             &lowered.lir_result.store,
-            lowered.lir_result.boxy_erased_arg_desc_offsets.items,
-            lowered.lir_result.boxy_erased_arg_desc_params.items,
-            lowered.lir_result.boxy_worker_procs.items,
             std_target,
         );
         codegen.layout_store = &lowered.lir_result.layouts;
@@ -10983,6 +10004,10 @@ fn compileLlvmAppObject(
         codegen.enable_default_platform_runtime = enable_default_platform_runtime;
         codegen.enable_default_platform_hosted_calls = enable_default_platform_hosted_calls;
         codegen.enable_default_platform_diagnostics = enable_default_platform_hosted_calls and emit_debug_info;
+        codegen.optimization = switch (llvmOptimizationLevel(args.opt)) {
+            .size => .size,
+            .speed => .speed,
+        };
         codegen.stack_checks = stack_checks;
         codegen.debug_producer = "roc " ++ @import("compiler_version").compiler_version;
         defer codegen.deinit();
@@ -11012,11 +10037,8 @@ fn compileLlvmAppObject(
 
     const target_name = @tagName(target);
     const opt_name = @tagName(args.opt);
-    // Shared libraries, fuzz hosts and every wasm32 object need
-    // position-independent code; keep their objects separate from ordinary
-    // exe/archive objects.
-    const pic = llvmObjectUsesPic(target, link_type, args.fuzz);
-    const kind_suffix: []const u8 = if (pic) "_pic" else "";
+    // Archives must also remain linkable into relocatable executables and libraries.
+    const kind_suffix = "_pic";
     const debug_suffix: []const u8 = if (emit_debug_info) "_debug" else "";
     var tuning_hash = std.hash.Crc32.init();
     tuning_hash.update(llvm_cpu);
@@ -11043,12 +10065,15 @@ fn compileLlvmAppObject(
         r.begin("LLVM Optimize + Emit");
     }
 
+    // The reporter prints the report when the build finishes.
+    var time_report: builder.TimeReport = .{ .allocator = ctx.arena };
     const compile_config = builder.CompileConfig{
         .input_path = bitcode_path,
         .output_path = object_path,
         .optimization = llvmOptimizationLevel(args.opt),
         .target = target,
         .report_config = ctx.reportConfig(.stderr),
+        .memory_intrinsic_stores = .forCompile(llvmOptimizationLevel(args.opt), std_target),
         .cpu = llvm_cpu,
         .features = llvm_features,
         .debug = args.debug,
@@ -11058,11 +10083,13 @@ fn compileLlvmAppObject(
             // through extern symbols, never through a RocOps parameter.
             .host_call_extern = true,
             .sha256_rounds = Sha256Rounds.forCpu(std_target.cpu),
+            .utf8_kernel = Utf8Kernel.forCpu(std_target.cpu),
             .stack_checked = stack_checks,
         },
-        .pic = pic,
+        .pic = true,
         .no_target_libcalls = noTargetLibcallsForLlvmBuild(target),
         .private_runtime = true,
+        .time_report = if (reporter != null and args.timings) &time_report else null,
     };
 
     const success = try builder.compileBitcodeToObject(ctx.gpa, ctx.io.std_io, compile_config);
@@ -11070,6 +10097,7 @@ fn compileLlvmAppObject(
         std.log.err("LLVM object compilation failed for {s}", .{bitcode_path});
         return error.LLVMCompilationFailed;
     }
+    if (compile_config.time_report) |report| reporter.?.attachDetail(report.text);
 
     return .{
         .artifact_dir = artifact_dir,
@@ -11133,8 +10161,20 @@ fn writeCombinedLlvmWasmObject(
     defer app_module.deinit();
     var app_merge = try wasm_module.mergeModuleForObject(&app_module);
     app_merge.deinit();
+    // A program with the `.boxy` runtime contract calls the Boxy runtime's
+    // `roc_desc_*` entry points, which this object then defines.
+    if (lir_result.store.runtime_contract == .boxy) {
+        const target_objects = EmbeddedTargetObjects.forTarget(target);
+        const runtime_bytes = (if (stack_checks) target_objects.boxy_runtime_stack_checked else target_objects.boxy_runtime) orelse return error.UnsupportedTarget;
+        var runtime_module = backend.wasm.WasmModule.preload(ctx.gpa, runtime_bytes, .relocatable_for_merge) catch |err| {
+            std.log.err("Failed to preload the wasm Boxy runtime: {}", .{err});
+            return err;
+        };
+        defer runtime_module.deinit();
+        var runtime_merge = try wasm_module.mergeModuleForObject(&runtime_module);
+        runtime_merge.deinit();
+    }
 
-    try mergeBoxySidecarWasm(ctx, &wasm_module, lir_result, .relocatable_object);
     try mergeStaticDataWasmModule(ctx, &wasm_module, static_data_exports, .relocatable_object);
     const obj_filename = try std.fmt.allocPrint(ctx.arena, "roc_app_llvm_wasm32_{s}.o", .{@tagName(opt)});
     return writeSealedWasmObject(
@@ -11143,10 +10183,10 @@ fn writeCombinedLlvmWasmObject(
         artifact_dir,
         obj_filename,
         &wasm_module,
-        lir_result,
         try sharedLibraryAppExports(ctx, entrypoints, static_data_exports),
         try wasmRocHostRequirements(ctx.arena, &lir_result.store),
         stack_checks,
+        null,
     );
 }
 
@@ -11166,13 +10206,13 @@ fn rocBuildWasmLlvm(
     if (entrypoints.len == 0) {
         base.invariant("LLVM wasm build invariant violated: no exported platform entrypoints", .{});
     }
+    try rejectWasmHostParameterOverflow(ctx, target, lowered, entrypoints);
 
     const stack_checks = wasmStackChecks(if (targets_config.getLinkSpec(target)) |spec| spec.wasm else null);
     const app_object = try compileLlvmAppObject(
         ctx,
         args,
         target,
-        link_type,
         lowered,
         entrypoints,
         static_data_exports,
@@ -11231,23 +10271,44 @@ fn failLink(ctx: *CliCtx, err: linker.LinkError, target: []const u8) CliError {
     };
 }
 
-/// Removes whatever a previous build left at the output path before this
-/// build does anything else, so a build that fails cannot leave the earlier
-/// program behind looking like its result. An absent output file is fine,
-/// but an absent parent directory is an output-path error.
-fn removeStaleBuildOutput(ctx: *CliCtx, final_output_path: []const u8) CliError!void {
-    std.Io.Dir.cwd().deleteFile(ctx.io.std_io, final_output_path) catch |err| switch (err) {
-        error.FileNotFound => {
-            // Deleting a missing file and deleting through a missing parent
-            // both return FileNotFound. Only the former is ready for a build.
-            const parent = std.fs.path.dirname(final_output_path) orelse ".";
-            var dir = std.Io.Dir.cwd().openDir(ctx.io.std_io, parent, .{}) catch |open_err|
-                return ctx.fail(.{ .file_write_failed = .{ .path = final_output_path, .err = open_err } });
-            dir.close(ctx.io.std_io);
-        },
-        else => return ctx.fail(.{ .file_write_failed = .{ .path = final_output_path, .err = err } }),
-    };
+/// Validate the destination without deleting another invocation's completed
+/// output. Failed builds report failure and leave the last publication intact.
+fn prepareBuildOutput(ctx: *CliCtx, final_output_path: []const u8) CliError!void {
+    const parent = std.fs.path.dirname(final_output_path) orelse ".";
+    var dir = std.Io.Dir.cwd().openDir(ctx.io.std_io, parent, .{}) catch |err|
+        return ctx.fail(.{ .file_write_failed = .{ .path = final_output_path, .err = err } });
+    dir.close(ctx.io.std_io);
 }
+
+/// A private link destination on the output filesystem. Rename is the only
+/// operation that modifies the user-visible name; the last complete publisher
+/// wins. The linker never opens a competing build's executable for writing.
+const BuildOutputPublication = struct {
+    ctx: *CliCtx,
+    destination: []const u8,
+    path: []const u8,
+    directory: []const u8,
+
+    fn init(ctx: *CliCtx, destination: []const u8) CliMainError!BuildOutputPublication {
+        var nonce: [16]u8 = undefined;
+        ctx.io.std_io.random(&nonce);
+        const directory = try std.fmt.allocPrint(ctx.arena, "{s}/.roc-link-{s}", .{ std.fs.path.dirname(destination) orelse ".", std.fmt.bytesToHex(nonce, .lower) });
+        std.Io.Dir.cwd().createDir(ctx.io.std_io, directory, .default_dir) catch |err|
+            return ctx.fail(.{ .file_write_failed = .{ .path = destination, .err = err } });
+        errdefer std.Io.Dir.cwd().deleteDir(ctx.io.std_io, directory) catch {};
+        return .{ .ctx = ctx, .destination = destination, .directory = directory, .path = try std.fs.path.join(ctx.arena, &.{ directory, std.fs.path.basename(destination) }) };
+    }
+
+    fn deinit(self: *BuildOutputPublication) void {
+        std.Io.Dir.cwd().deleteFile(self.ctx.io.std_io, self.path) catch {};
+        std.Io.Dir.cwd().deleteDir(self.ctx.io.std_io, self.directory) catch {};
+    }
+
+    fn publish(self: *BuildOutputPublication) CliError!void {
+        std.Io.Dir.cwd().rename(self.path, std.Io.Dir.cwd(), self.destination, self.ctx.io.std_io) catch |err|
+            return self.ctx.fail(.{ .file_write_failed = .{ .path = self.destination, .err = err } });
+    }
+};
 
 test "build output preparation reports a missing parent directory" {
     const testing = std.testing;
@@ -11266,19 +10327,48 @@ test "build output preparation reports a missing parent directory" {
 
     // https://github.com/roc-lang/roc/issues/12476: an absent parent must be
     // reported as an output-path failure before compilation or linking.
-    try testing.expectError(error.CliError, removeStaleBuildOutput(&ctx, output_path));
+    try testing.expectError(error.CliError, prepareBuildOutput(&ctx, output_path));
     try testing.expectEqual(@as(usize, 1), ctx.problems.items.len);
     const problem = ctx.problems.items[0].file_write_failed;
     try testing.expectEqualStrings(output_path, problem.path);
     try testing.expectEqual(error.FileNotFound, problem.err);
 
     try tmp.dir.createDir(testing.io, "missing", .default_dir);
-    try removeStaleBuildOutput(&ctx, output_path);
+    try prepareBuildOutput(&ctx, output_path);
 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "missing/app", .data = "old output" });
-    try removeStaleBuildOutput(&ctx, output_path);
-    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "missing/app", .{}));
+    try prepareBuildOutput(&ctx, output_path);
+    try tmp.dir.access(testing.io, "missing/app", .{});
     try testing.expectEqual(@as(usize, 1), ctx.problems.items.len);
+}
+
+test "native output publication isolates concurrent writers and preserves completed output" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var io_state = Io.create(testing.io);
+    var ctx = CliCtx.init(testing.allocator, arena.allocator(), &io_state, .build);
+    ctx.initIo();
+    defer ctx.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena.allocator());
+    const destination = try std.fs.path.join(arena.allocator(), &.{ root, "app" });
+    var first = try BuildOutputPublication.init(&ctx, destination);
+    defer first.deinit();
+    var second = try BuildOutputPublication.init(&ctx, destination);
+    defer second.deinit();
+    try testing.expect(!std.mem.eql(u8, first.path, second.path));
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = first.path, .data = "first complete" });
+    try first.publish();
+    try prepareBuildOutput(&ctx, destination);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = second.path, .data = "second partial" });
+    const before = try std.Io.Dir.cwd().readFileAlloc(testing.io, destination, arena.allocator(), .limited(128));
+    try testing.expectEqualStrings("first complete", before);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = second.path, .data = "second complete" });
+    try second.publish();
+    const after = try std.Io.Dir.cwd().readFileAlloc(testing.io, destination, arena.allocator(), .limited(128));
+    try testing.expectEqualStrings("second complete", after);
 }
 
 /// Final output path for `roc build`: an explicit `--output` is used as-is,
@@ -11305,8 +10395,7 @@ fn initBuildCommandEnv(ctx: *CliCtx, args: cli_args.BuildArgs) InitCliBuildEnvEr
         .timings = args.timings,
         .resolution_config = resolutionConfigFromLimits(args.resolve_limits),
         .track_watch_inputs = args.watch_inputs_file != null,
-        .release_checked_solver_types = true,
-        .compile_time_pack_publisher = .{ .command = .build, .opt = @tagName(args.opt) },
+        .specialization_strategy = currentRuntimeSpecializationStrategy(args.specialization_strategy, args.opt),
         .source_dir_override = args.source_dir_override,
         .root_source_url = args.root_source_url,
     });
@@ -11389,12 +10478,793 @@ fn finishBuildCommand(
     reporter.finish();
     if (!args.suppress_build_status) {
         try printBuildSuccess(ctx, final_output_path, diag.errors, diag.warnings, elapsed_ns, args.verbose, build_env.getBuildStats());
+    } else if (diag.errors > 0 or diag.warnings > 0) {
+        // A run that builds its executable reports its diagnostics' counts
+        // as any run does.
+        renderSummaryHeaderLine(ctx.arena, ctx.io.stderr(), diag.errors, diag.warnings, args.synthetic_root_original_path orelse args.path, ctx.reportConfig(.stderr)) catch {};
+        ctx.io.flush();
     }
-    return .{ .output_path = final_output_path, .diagnostics = diag };
+    // Every build path returns through here once its output is published and
+    // closed, while its state is still live. A build `roc` runs starts the
+    // program now, after the compiler's last write, so the program runs
+    // while the build's state is released (design.md "Runs Of A Built
+    // Executable").
+    const child: ?ForegroundApp = if (args.run_output) |run| child: {
+        ctx.io.flush();
+        if (dev_diagnostics.isSet(.trace_run_order)) std.debug.print("run-order: starting the program\n", .{});
+        break :child try ForegroundApp.spawn(ctx, final_output_path, run.argv0, run.app_args);
+    } else null;
+    return .{ .output_path = final_output_path, .diagnostics = diag, .child = child };
 }
 
 /// Lowers a checked `roc build` program to LIR, reporting the post-check
 /// lowering phase.
+/// The objects of every module of a `.boxy` build other than the root
+/// program's, materialized for linking, and the hosted symbols they
+/// reference.
+/// The constant pool's source for this build's unit images: the images
+/// every checked module of the build stores, by digest (design.md
+/// "Constant Pool").
+const BuildPoolSource = struct {
+    index: check.ConstStore.ImageIndex,
+
+    fn init(gpa: Allocator, build_env: *BuildEnv) Allocator.Error!BuildPoolSource {
+        var self: BuildPoolSource = .{ .index = .init(gpa) };
+        errdefer self.index.deinit();
+        try build_env.registerConstStores(&self.index);
+        return self;
+    }
+
+    fn deinit(self: *BuildPoolSource) void {
+        self.index.deinit();
+    }
+
+    fn source(self: *BuildPoolSource) backend.dev.UnitImage.PoolSource {
+        return .{ .context = self, .find = find };
+    }
+
+    fn find(context: *anyopaque, digest: [32]u8) error{OutOfMemory}!?backend.dev.UnitImage.PoolImage {
+        const self: *BuildPoolSource = @ptrCast(@alignCast(context));
+        const image = try self.index.find(digest) orelse return null;
+        return .{ .bytes = image.bytes, .pointers = image.pointers, .alignment = image.alignment };
+    }
+};
+
+const BoxyLibraryObjects = struct {
+    /// Every library unit's pieces, in unit order; empty for a fast dev
+    /// link, which reads `images` instead.
+    pieces: []const *const backend.dev.UnitPieces.Pieces,
+    /// For a fast dev link, every library unit's image, in unit order.
+    images: []const []align(backend.dev.UnitImage.alignment.toByteUnits()) const u8 = &.{},
+    /// The images of the units this build lowered or restored itself, which
+    /// it owns.
+    owned_images: []const compile.boxy_unit.Image = &.{},
+    /// Every library unit's object cache key, in unit order.
+    keys: []const [32]u8,
+    /// The pieces of the units this build lowered itself, which it owns;
+    /// the rest belong to compile-time evaluation's scheduler.
+    owned_pieces: []const *backend.dev.UnitPieces.Pieces,
+    hosted_symbols: []const []const u8,
+    /// The program's platform module, for the root unit's key.
+    platform: ?check.CheckedArtifact.ImportedModuleView,
+    /// The checked keys of the platform modules the root unit lowers, whose
+    /// implementations its object holds.
+    paired_platforms: []const [32]u8,
+    /// Every library unit's module, in unit order.
+    artifacts: []const *const check.CheckedArtifact.CheckedModuleArtifact = &.{},
+    /// For test units, every unit's tables and image code locations, in
+    /// unit order. Arena-allocated, or borrowed from `owned_images`.
+    tests: []const BoxyUnitTests = &.{},
+    /// Every library unit's checked module key, in unit order.
+    module_keys: []const [32]u8,
+    /// The checked keys of the modules the root unit lowers: the root, and
+    /// every module with platform requirements.
+    root_modules: []const [32]u8,
+    /// The template workers the checked program reaches, by module. Only
+    /// the composition of a program object from pieces reads it, so a
+    /// build collecting images has none.
+    reach: ?compile.boxy_reach.Reach,
+
+    fn deinit(self: BoxyLibraryObjects, gpa: Allocator) void {
+        for (self.owned_pieces) |pieces| {
+            pieces.deinit();
+            gpa.destroy(pieces);
+        }
+        for (self.owned_images) |image| image.deinit(gpa);
+        if (self.reach) |owned| {
+            var reach = owned;
+            reach.deinit();
+        }
+    }
+};
+
+/// The checked program's reachability (`compile.boxy_reach`), run as a
+/// post-check task beside the library units.
+const BoxyReachTask = struct {
+    gpa: Allocator,
+    root: *const check.CheckedArtifact.CheckedModuleArtifact,
+    modules: compile.boxy_reach.Modules,
+    outcome: union(enum) { pending, failed: Allocator.Error, done: compile.boxy_reach.Reach } = .pending,
+
+    fn compute(self: *BoxyReachTask) void {
+        self.outcome = if (compile.boxy_reach.compute(self.gpa, self.root, self.modules)) |reach| .{ .done = reach } else |err| .{ .failed = err };
+    }
+
+    fn run(context: *anyopaque, _: base.post_check_task_executor.Worker) ?*anyopaque {
+        const self: *BoxyReachTask = @ptrCast(@alignCast(context));
+        self.compute();
+        return null;
+    }
+};
+
+/// Hash one module's own part of its digests (`Digests.ensurePrepared`)
+/// as a post-check task, on a lane that would otherwise idle while the
+/// units' import chains unwind, so a unit's own task finds it hashed.
+const BoxyDigestTask = struct {
+    digests: *compile.boxy_interface.Digests,
+    artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
+    failed: ?Allocator.Error = null,
+
+    fn run(context: *anyopaque, _: base.post_check_task_executor.Worker) ?*anyopaque {
+        const self: *BoxyDigestTask = @ptrCast(@alignCast(context));
+        self.digests.ensurePrepared(self.artifact) catch |err| {
+            self.failed = err;
+        };
+        return null;
+    }
+};
+
+/// What a test unit adds to its image (`compile.boxy_unit.Built`).
+const BoxyUnitTests = struct {
+    expect_sites: []const compile.boxy_object_cache.ExpectSiteRecord,
+    test_roots: []const compile.boxy_object_cache.TestRootRecord,
+    code_locations: []const u8,
+};
+
+/// Lower every module of the program other than the root as its own unit,
+/// filing each object in the per-module Boxy object cache under the
+/// module's extended checked key and restoring the ones already there
+/// (design.md "Caching Under `.boxy`"). A module's unit starts once its
+/// dependencies' units are done (`Coordinator.unitDependencyKeys`: its
+/// imports, and every module its lowering sees outside its import closure),
+/// since its calls compile against their export interfaces, and units with
+/// no such wait run in parallel on the post-check executor. A module with
+/// platform requirements has no object of its own: the root unit lowers its
+/// workers at the app's types.
+fn buildBoxyLibraryObjects(
+    ctx: *CliCtx,
+    policy: BoxyUnitPolicy,
+    build_env: *BuildEnv,
+    reporter: *progress.Reporter,
+    root_artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
+    target: RocTarget,
+    interfaces: *postcheck.Boxy.Lower.ExportInterfaces,
+    digests: *compile.boxy_interface.Digests,
+    /// Collect each unit's image for a fast dev link, rather than its pieces.
+    want_images: bool,
+    /// For test units: the modules whose units the test program needs,
+    /// which with their imports are the units built, in place of the root's
+    /// visible modules.
+    test_modules: ?[]const *const check.CheckedArtifact.CheckedModuleArtifact,
+    /// The `--timings` phase the units' work is reported under.
+    phase_name: []const u8,
+) CliMainError!BoxyLibraryObjects {
+    reporter.begin(phase_name);
+    // Reusing CTFE's code also requires its ownership and pending-call ABI.
+    // Instrumented units replace their own contracts before importers start.
+    try build_env.boxyAdoptInterfaces(interfaces);
+    const Artifact = check.CheckedArtifact.CheckedModuleArtifact;
+    const visible = try build_env.collectVisibleArtifacts(ctx.gpa, root_artifact);
+    defer ctx.gpa.free(visible);
+    std.debug.assert(policy.test_units == (test_modules != null));
+    var units: std.ArrayList(*const Artifact) = .empty;
+    defer units.deinit(ctx.gpa);
+    try units.append(ctx.gpa, &build_env.builtin_modules.checked_artifact);
+    for (test_modules orelse visible) |artifact| {
+        if (artifact.platform_type_inputs.requirements.items().len != 0) continue;
+        try units.append(ctx.gpa, artifact);
+    }
+    // A module's body calls imports its root never sees, a unit is keyed
+    // on its imports' exports, and its calls compile against the exports of
+    // every module its lowering sees, so each of its dependencies has a
+    // unit in the link (`Coordinator.unitDependencyKeys`). The link drops
+    // the code nothing reaches.
+    var seen_units = std.AutoHashMap([32]u8, void).init(ctx.gpa);
+    defer seen_units.deinit();
+    var distinct: usize = 0;
+    for (units.items) |artifact| {
+        if ((try seen_units.getOrPut(artifact.key.bytes)).found_existing) continue;
+        units.items[distinct] = artifact;
+        distinct += 1;
+    }
+    units.shrinkRetainingCapacity(distinct);
+    var next_unit: usize = 0;
+    while (next_unit < units.items.len) : (next_unit += 1) {
+        const importer = units.items[next_unit];
+        const dependency_keys = try build_env.unitDependencyKeys(ctx.gpa, importer);
+        defer ctx.gpa.free(dependency_keys);
+        for (dependency_keys) |key| {
+            const imported = digests.artifacts.get(key) orelse continue;
+            if (imported.platform_type_inputs.requirements.items().len != 0) continue;
+            if ((try seen_units.getOrPut(key)).found_existing) continue;
+            try units.append(ctx.gpa, imported);
+        }
+    }
+    const platform = try boxyPlatformView(ctx, build_env, root_artifact, visible);
+    // The checked program's reachability runs beside the units: the
+    // composition resolves the procedures it names in parallel first
+    // (design.md "Unit Pieces And Whole-Program Dead Code"). Only a
+    // composition from pieces reads it.
+    const want_reach = !want_images;
+    const link_modules = try ctx.arena.alloc(*const Artifact, digests.artifacts.count());
+    const link_names = try ctx.arena.alloc([32]u8, link_modules.len);
+    {
+        var linked = digests.artifacts.valueIterator();
+        var i: usize = 0;
+        while (linked.next()) |artifact| : (i += 1) {
+            link_modules[i] = artifact.*;
+            link_names[i] = digests.module_names.get(artifact.*.key.bytes) orelse base.invariant("roc build invariant violated: a module of the link has no link name", .{});
+        }
+    }
+    var reach_task: BoxyReachTask = .{ .gpa = ctx.gpa, .root = root_artifact, .modules = .{ .artifacts = link_modules, .link_names = link_names } };
+    var reach_session: ?base.post_check_task_executor.Session = if (!want_reach) null else if (build_env.postCheckExecutor()) |executor| try executor.begin() else null;
+    defer if (reach_session) |*open| {
+        while (open.outstanding != 0) _ = open.receive();
+        open.end();
+    };
+    var reach_taken = false;
+    defer if (!reach_taken) switch (reach_task.outcome) {
+        .done => |*reach| reach.deinit(),
+        .pending, .failed => {},
+    };
+    if (want_reach) {
+        if (reach_session) |*open| try open.submit(.{ .id = 0, .context = &reach_task, .run = BoxyReachTask.run }) else reach_task.compute();
+    }
+    if (dev_diagnostics.isSet(.trace_boxy_work)) {
+        std.debug.print("boxy-work: root {s} key {s} codegen {s} identity {s}\n", .{ root_artifact.canonical_names.moduleNameText(root_artifact.module_identity.module_name), &std.fmt.bytesToHex(root_artifact.key.bytes[0..8], .lower), &std.fmt.bytesToHex(root_artifact.codeGenerationKey().bytes[0..8], .lower), &std.fmt.bytesToHex(root_artifact.module_identity.stable_hash[0..8], .lower) });
+        for (units.items) |artifact| std.debug.print("boxy-work: unit {s} key {s} codegen {s} identity {s}\n", .{ artifact.canonical_names.moduleNameText(artifact.module_identity.module_name), &std.fmt.bytesToHex(artifact.key.bytes[0..8], .lower), &std.fmt.bytesToHex(artifact.codeGenerationKey().bytes[0..8], .lower), &std.fmt.bytesToHex(artifact.module_identity.stable_hash[0..8], .lower) });
+        if (platform) |view| std.debug.print("boxy-work: platform {s} key {s}\n", .{ view.module_env.module_name, &std.fmt.bytesToHex(view.key.bytes[0..8], .lower) });
+    }
+    var index_by_key = std.AutoHashMap([32]u8, u32).init(ctx.gpa);
+    defer index_by_key.deinit();
+    for (units.items, 0..) |artifact, index| try index_by_key.put(artifact.key.bytes, @intCast(index));
+
+    // Each unit's dependencies among the units, and the units depending on
+    // it.
+    const remaining = try ctx.gpa.alloc(u32, units.items.len);
+    defer ctx.gpa.free(remaining);
+    @memset(remaining, 0);
+    const dependents = try ctx.gpa.alloc(std.ArrayList(u32), units.items.len);
+    defer {
+        for (dependents) |*list| list.deinit(ctx.gpa);
+        ctx.gpa.free(dependents);
+    }
+    for (dependents) |*list| list.* = .empty;
+    for (units.items, 0..) |artifact, index| {
+        const dependency_keys = try build_env.unitDependencyKeys(ctx.gpa, artifact);
+        defer ctx.gpa.free(dependency_keys);
+        for (dependency_keys) |dependency_key| {
+            const imported = index_by_key.get(dependency_key) orelse continue;
+            remaining[index] += 1;
+            try dependents[imported].append(ctx.gpa, @intCast(index));
+        }
+    }
+
+    // The units run on the executor's lanes, so each phase of this timing
+    // sums the units' work rather than measuring elapsed time.
+    var unit_timing = lir.CheckedPipeline.Timing.init(ctx.io.std_io);
+    if (reporter.always) unit_timing.enableDetail();
+    const phase_started_ns = std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds;
+    const detail_started_ns = lir.CheckedPipeline.Timing.startDetail(&unit_timing);
+    const tasks = try ctx.gpa.alloc(BoxyUnitTask, units.items.len);
+    defer {
+        for (tasks) |*task| task.deinit(ctx.gpa);
+        ctx.gpa.free(tasks);
+    }
+    for (tasks, units.items) |*task, artifact| {
+        var unit_policy = policy;
+        unit_policy.test_units = policy.test_units and compile.boxy_unit.requiresTestUnit(artifact);
+        if (policy.test_units and !unit_policy.test_units and dev_diagnostics.isSet(.trace_boxy_work)) {
+            std.debug.print("boxy-work: ordinary unit serves tests for {s} (no expect nodes or test roots)\n", .{artifact.moduleEnvConst().module_name});
+        }
+        const hosted_bindings = try build_env.coordinator.?.libraryHostedBindings(artifact, ctx.arena);
+        task.* = .{
+            .gpa = ctx.gpa,
+            .io = ctx.io.std_io,
+            .policy = unit_policy,
+            .artifact = artifact,
+            .hosted_bindings = hosted_bindings,
+            .views = try build_env.collectImportedArtifactViews(ctx.gpa, artifact),
+            .target = target,
+            .interfaces = interfaces,
+            .digests = digests,
+            .build_env = build_env,
+            .cache_manager = if (policy.no_cache) null else build_env.cache_manager,
+            .timing = &unit_timing,
+            .executor = build_env.postCheckExecutor(),
+            .phase_started_ns = phase_started_ns,
+            .ready_ns = detail_started_ns,
+            .want_pieces = !want_images,
+        };
+    }
+
+    // The units' objects in unit order, whatever order they finish in, so
+    // the link's inputs (and so the executable) are the same every build.
+    const objects = try ctx.arena.alloc(?*const backend.dev.UnitPieces.Pieces, units.items.len);
+    @memset(objects, null);
+    const images = try ctx.arena.alloc(?[]align(backend.dev.UnitImage.alignment.toByteUnits()) const u8, units.items.len);
+    @memset(images, null);
+    var owned_images: std.ArrayList(compile.boxy_unit.Image) = .empty;
+    errdefer for (owned_images.items) |image| image.deinit(ctx.gpa);
+    const keys = try ctx.arena.alloc([32]u8, units.items.len);
+    const unit_tests = try ctx.arena.alloc(BoxyUnitTests, if (policy.test_units) units.items.len else 0);
+    var hosted_symbols: std.ArrayList([]const u8) = .empty;
+    var seen_hosted = std.StringHashMap(void).init(ctx.arena);
+    var owned_pieces: std.ArrayList(*backend.dev.UnitPieces.Pieces) = .empty;
+    errdefer for (owned_pieces.items) |pieces| {
+        pieces.deinit();
+        ctx.gpa.destroy(pieces);
+    };
+    var restored: u32 = 0;
+    var built: u32 = 0;
+    var done: usize = 0;
+    // A unit runs once its dependencies' units are done: its task keys it
+    // from what its imports recorded, then restores or builds it. A unit
+    // left to run holds back its dependents. Lanes no unit is ready for
+    // hash the waiting units' own parts of their digests meanwhile, so a
+    // unit whose turn comes keys itself from what is already hashed; the
+    // digest tasks take ids past the units'.
+    var ready: std.ArrayList(u32) = .empty;
+    defer ready.deinit(ctx.gpa);
+    for (remaining, 0..) |count, index| if (count == 0) try ready.append(ctx.gpa, @intCast(index));
+    const digest_tasks = try ctx.gpa.alloc(BoxyDigestTask, units.items.len);
+    defer ctx.gpa.free(digest_tasks);
+    for (digest_tasks, units.items) |*task, artifact| task.* = .{ .digests = digests, .artifact = artifact };
+    // The units the import chains reach last are hashed first: a unit with
+    // more imports waits longer for its turn.
+    const digest_order = try ctx.gpa.alloc(u32, units.items.len);
+    defer ctx.gpa.free(digest_order);
+    for (digest_order, 0..) |*slot, index| slot.* = @intCast(index);
+    std.mem.sort(u32, digest_order, remaining, struct {
+        fn moreImports(import_counts: []const u32, a: u32, b: u32) bool {
+            return import_counts[a] > import_counts[b] or (import_counts[a] == import_counts[b] and a < b);
+        }
+    }.moreImports);
+    var next_digest: usize = 0;
+    var first_error: ?CliMainError = null;
+    var executor_session: ?base.post_check_task_executor.Session = if (build_env.postCheckExecutor()) |executor| try executor.begin() else null;
+    defer if (executor_session) |*open| open.end();
+    while (done < tasks.len) {
+        var completed: ?u32 = null;
+        if (executor_session) |*open| {
+            while (ready.items.len != 0 and open.canSubmit() and first_error == null) {
+                const index = ready.pop().?;
+                tasks[index].trace("submitted");
+                try open.submit(.{ .id = index, .context = &tasks[index], .run = BoxyUnitTask.run });
+            }
+            // Every lane but one, so a unit becoming ready finds a lane.
+            while (next_digest < digest_order.len and open.outstanding + 1 < open.executor.worker_count and first_error == null) : (next_digest += 1) {
+                const index = digest_order[next_digest];
+                try open.submit(.{ .id = tasks.len + index, .context = &digest_tasks[index], .run = BoxyDigestTask.run });
+            }
+            if (open.outstanding != 0) {
+                const id = open.receive().id;
+                if (id >= tasks.len) {
+                    if (digest_tasks[id - tasks.len].failed) |err| {
+                        if (first_error == null) first_error = err;
+                    }
+                    continue;
+                }
+                completed = @intCast(id);
+            } else if (first_error == null) {
+                base.invariant("roc build invariant violated: a .boxy unit waits for an import no unit lowers", .{});
+            } else break;
+        } else {
+            if (first_error != null) break;
+            const index = ready.pop() orelse base.invariant("roc build invariant violated: a .boxy unit waits for an import no unit lowers", .{});
+            _ = BoxyUnitTask.run(&tasks[index], .{ .id = 0, .allocator = ctx.gpa, .scratch = ctx.gpa, .lane_state = undefined });
+            completed = index;
+        }
+        const index = completed orelse continue;
+        done += 1;
+        const task = &tasks[index];
+        switch (task.outcome) {
+            .pending => base.invariant("roc build invariant violated: a .boxy unit completed without an outcome", .{}),
+            .failed => |err| {
+                if (first_error == null) first_error = err;
+                continue;
+            },
+            // An object compile-time evaluation built or restored under
+            // this build's key is linked as it is; its exports are in
+            // `interfaces`.
+            .known => |known| {
+                if (first_error != null) continue;
+                // Compile-time evaluation never builds an instrumented test unit.
+                // Its ordinary objects can also serve expect-free test dependencies.
+                std.debug.assert(!task.policy.test_units);
+                try build_env.boxyAdoptExports(digests, task.artifact);
+                if (known.restored) restored += 1 else built += 1;
+                if (want_images) {
+                    const image = known.image orelse base.invariant("roc build invariant violated: a fast dev link unit has no image", .{});
+                    images[index] = image.bytes;
+                    if (policy.test_units) unit_tests[index] = .{
+                        .expect_sites = &.{},
+                        .test_roots = &.{},
+                        .code_locations = image.code_locations,
+                    };
+                } else {
+                    objects[index] = known.pieces orelse base.invariant("roc build invariant violated: a unit compile-time evaluation recorded for a composing link has no pieces", .{});
+                }
+                keys[index] = task.key.bytes;
+                for (known.hosted_symbols) |symbol| {
+                    const owned = try ctx.arena.dupe(u8, symbol);
+                    if ((try seen_hosted.getOrPut(owned)).found_existing) continue;
+                    try hosted_symbols.append(ctx.arena, owned);
+                }
+            },
+            .done => |*result| {
+                if (first_error != null) continue;
+                if (result.restored) restored += 1 else built += 1;
+                try digests.recordExportsDigest(task.artifact, result.exports_digest);
+                keys[index] = task.key.bytes;
+                for (result.hosted_symbols) |symbol| {
+                    const owned = try ctx.arena.dupe(u8, symbol);
+                    if ((try seen_hosted.getOrPut(owned)).found_existing) continue;
+                    try hosted_symbols.append(ctx.arena, owned);
+                }
+                // The pieces or the image outlive the task: the link reads
+                // them.
+                if (result.pieces) |pieces| {
+                    objects[index] = pieces;
+                    try owned_pieces.append(ctx.arena, pieces);
+                }
+                if (policy.test_units) unit_tests[index] = .{
+                    .expect_sites = try ctx.arena.dupe(compile.boxy_object_cache.ExpectSiteRecord, result.expect_sites),
+                    .test_roots = try ctx.arena.dupe(compile.boxy_object_cache.TestRootRecord, result.test_roots),
+                    .code_locations = if (result.image) |image| image.code_locations else base.invariant("roc test invariant violated: a test unit has no image", .{}),
+                };
+                if (result.image) |image| {
+                    if (want_images) {
+                        images[index] = image.bytes;
+                        try owned_images.append(ctx.arena, image);
+                    } else image.deinit(ctx.gpa);
+                }
+                result.deinitKeepingCode(ctx.gpa);
+                task.outcome = .pending;
+            },
+        }
+        for (dependents[index].items) |dependent| {
+            remaining[dependent] -= 1;
+            if (remaining[dependent] == 0) {
+                tasks[dependent].ready_ns = lir.CheckedPipeline.Timing.startDetail(&unit_timing);
+                tasks[dependent].import_wait_ns = @intCast(@max(0, tasks[dependent].ready_ns - detail_started_ns));
+                try ready.append(ctx.gpa, dependent);
+            }
+        }
+    }
+    // Digest tasks still out hashed for units that are done.
+    if (executor_session) |*open| while (open.outstanding != 0) {
+        _ = open.receive();
+    };
+    if (reach_session) |*open| _ = open.receive();
+    if (first_error) |err| return err;
+    const reach: ?compile.boxy_reach.Reach = if (want_reach) switch (reach_task.outcome) {
+        .done => |reach| reach,
+        .failed => |err| return err,
+        .pending => base.invariant("roc build invariant violated: the checked reachability task completed without an outcome", .{}),
+    } else null;
+    reach_taken = true;
+    if (dev_diagnostics.isSet(.trace_boxy_work)) if (reach) |known| std.debug.print("boxy-work: the checked program reaches {d} template workers in {d} modules\n", .{ known.identities.len, known.modules.count() });
+    // The summary counts cache work; a build without a cache does none.
+    if (!policy.no_cache) switch (compile.boxy_unit.imageKind(target)) {
+        .native, .none => build_env.recordBoxyObjects(restored, built),
+        .wasm => build_env.recordWasmUnits(restored, built),
+    };
+    reporter.end();
+    recordPostCheckLowering(reporter, &unit_timing, .boxy);
+    const ordered = try ctx.arena.alloc(*const backend.dev.UnitPieces.Pieces, if (want_images) 0 else units.items.len);
+    for (objects[0..ordered.len], ordered) |object, *slot| slot.* = object orelse base.invariant("roc build invariant violated: a .boxy unit completed without an object", .{});
+    const ordered_images = try ctx.arena.alloc([]align(backend.dev.UnitImage.alignment.toByteUnits()) const u8, if (want_images) units.items.len else 0);
+    for (images[0..ordered_images.len], ordered_images) |image, *slot| slot.* = image orelse base.invariant("roc build invariant violated: a .boxy unit completed without an image", .{});
+    var paired_platforms: std.ArrayList([32]u8) = .empty;
+    var root_modules: std.ArrayList([32]u8) = .empty;
+    try root_modules.append(ctx.arena, root_artifact.key.bytes);
+    if (platform) |view| {
+        try paired_platforms.append(ctx.arena, (view.code_generation_key orelse view.key).bytes);
+        try root_modules.append(ctx.arena, view.key.bytes);
+    }
+    for (visible) |artifact| {
+        if (artifact.platform_type_inputs.requirements.items().len == 0) continue;
+        try paired_platforms.append(ctx.arena, artifact.codeGenerationKey().bytes);
+        try root_modules.append(ctx.arena, artifact.key.bytes);
+    }
+    const module_keys = try ctx.arena.alloc([32]u8, units.items.len);
+    for (units.items, module_keys) |artifact, *key| key.* = artifact.key.bytes;
+    return .{
+        .pieces = ordered,
+        .keys = keys,
+        .owned_pieces = owned_pieces.items,
+        .hosted_symbols = hosted_symbols.items,
+        .platform = platform,
+        .paired_platforms = paired_platforms.items,
+        .artifacts = try ctx.arena.dupe(*const Artifact, units.items),
+        .tests = unit_tests,
+        .images = ordered_images,
+        .owned_images = owned_images.items,
+        .module_keys = module_keys,
+        .root_modules = root_modules.items,
+        .reach = reach,
+    };
+}
+
+/// Compose the program's pieces into the one object its link takes: every
+/// piece the root unit's entrypoints and host-visible constants reach
+/// (design.md "Unit Pieces And Whole-Program Dead Code"), materialized for
+/// the link. The composed object is a function of the units' keys, so the
+/// cache files it under them and a build whose units are all unchanged links
+/// the object it composed before.
+fn composeBoxyProgramObject(
+    ctx: *CliCtx,
+    reporter: *progress.Reporter,
+    link_objects: *link_artifacts.Objects,
+    cache_manager: ?*CacheManager,
+    root_key: ?[32]u8,
+    root: *const backend.dev.UnitPieces.Pieces,
+    library: BoxyLibraryObjects,
+    target: RocTarget,
+    synthetic_default_platform: bool,
+    executor: ?base.post_check_task_executor.Executor,
+) CliMainError![]const u8 {
+    const program_key: ?[32]u8 = if (root_key) |key| key: {
+        var hasher = base.Sha256.init(.{});
+        hasher.update("roc.boxy.program-object.v1");
+        hasher.update(&key);
+        for (library.keys) |unit_key| hasher.update(&unit_key);
+        hasher.update(@tagName(target));
+        hasher.update(&.{@intFromBool(synthetic_default_platform)});
+        break :key hasher.finalResult();
+    } else null;
+    const program_scope = "boxy-program";
+    // A record is the object's identity, then the object: the identity was
+    // computed from these bytes by the build that composed them.
+    if (program_key) |key| if (cache_manager) |manager| if (manager.loadFamilyBytes(.boxy_object, key, program_scope)) |loaded| {
+        const record = loaded.bytes;
+        defer manager.allocator.free(record);
+        // The object's size is part of its identity; it must fit the record.
+        const identity: ?link_artifacts.Identity = if (record.len >= 40) .{ .digest = record[0..32].*, .size = std.mem.readInt(u64, record[32..40], .little) } else null;
+        if (identity) |known| if (known.size <= record.len - 40) {
+            reporter.begin("Object Materialization");
+            const path = link_objects.materializeKnown(record[40..][0..@intCast(known.size)], known) catch return error.NativeCompilationFailed;
+            reporter.end();
+            return path;
+        };
+        manager.rejectEntry(.checked, .boxy_object, key, program_scope, loaded.stamp, "its object does not fit the record", .{});
+    };
+    reporter.begin("Composing Program Object");
+    const inputs = try ctx.arena.alloc(*const backend.dev.UnitPieces.Pieces, library.pieces.len + 1);
+    inputs[0] = root;
+    @memcpy(inputs[1..], library.pieces);
+    // The procedures the checked program reaches in each unit, resolved in
+    // parallel before the walk that decides what the object keeps.
+    const seeds = try ctx.arena.alloc([]const lir.ProcIdentity, inputs.len);
+    {
+        const reach = library.reach orelse base.invariant("roc build invariant violated: a program object was composed from a library built without its reach", .{});
+        var root_seeds: std.ArrayList(lir.ProcIdentity) = .empty;
+        for (library.root_modules) |key| try root_seeds.appendSlice(ctx.arena, reach.of(key));
+        seeds[0] = root_seeds.items;
+        for (library.module_keys, seeds[1..]) |key, *unit_seeds| unit_seeds.* = reach.of(key);
+    }
+    var compiler = backend.ObjectFileCompiler.init(ctx.gpa);
+    compiler.post_check_executor = executor;
+    var timing = backend.ObjectFileCompiler.Timing.init(ctx.io.std_io);
+    compiler.timing = &timing;
+    var composed = compiler.composeObject(inputs, target, .{
+        .enable_default_platform_runtime = synthetic_default_platform,
+        .roots = &.{},
+        .seeds = seeds,
+    }) catch |err| {
+        reporter.fail();
+        std.log.err("Composing the program's object failed: {}", .{err});
+        return error.NativeCompilationFailed;
+    };
+    defer composed.deinit();
+    reporter.endWithBreakdown(&devBackendBreakdown(timing.snapshot()));
+    reporter.begin("Object Materialization");
+    const identity = link_artifacts.Identity.of(composed.object_bytes);
+    const path = link_objects.materializeKnown(composed.object_bytes, identity) catch return error.NativeCompilationFailed;
+    reporter.end();
+    if (program_key) |key| if (cache_manager) |manager| {
+        const record = try ctx.gpa.alloc(u8, 40 + composed.object_bytes.len);
+        defer ctx.gpa.free(record);
+        record[0..32].* = identity.digest;
+        std.mem.writeInt(u64, record[32..40], identity.size, .little);
+        @memcpy(record[40..], composed.object_bytes);
+        manager.storeFamilyBytes(.boxy_object, key, record, program_scope, "boxy program object");
+    };
+    return path;
+}
+
+/// The platform module whose hosted section binds every hosted function
+/// of the program: a relation of the root, a visible module, or the root
+/// itself. Null for a program with no platform module.
+fn boxyPlatformView(
+    ctx: *CliCtx,
+    build_env: *BuildEnv,
+    root_artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
+    visible: []const *const check.CheckedArtifact.CheckedModuleArtifact,
+) Allocator.Error!?check.CheckedArtifact.ImportedModuleView {
+    const relations = try build_env.collectRelationArtifactViews(ctx.gpa, root_artifact);
+    defer ctx.gpa.free(relations);
+    var platform: ?check.CheckedArtifact.ImportedModuleView = null;
+    for (relations) |view| {
+        if (view.module_identity.kind == .platform) platform = view;
+    }
+    for (visible) |artifact| {
+        if (artifact.module_identity.kind == .platform) platform = check.CheckedArtifact.importedView(artifact);
+    }
+    if (root_artifact.module_identity.kind == .platform) platform = check.CheckedArtifact.importedView(root_artifact);
+    return platform;
+}
+
+/// What of the command building them a `.boxy` build's units depend on.
+const BoxyUnitPolicy = struct {
+    opt: cli_args.OptLevel,
+    no_cache: bool,
+    synthetic_default_platform: bool,
+    /// Whether the units are test units (`roc test` from unit images).
+    test_units: bool = false,
+    /// For wasm units: whether the platform reserves low memory, so the
+    /// units' code checks its stack bounds (`wasmStackChecks`).
+    wasm_stack_checks: bool = false,
+
+    fn ofBuild(args: cli_args.BuildArgs) BoxyUnitPolicy {
+        return .{ .opt = args.opt, .no_cache = args.no_cache, .synthetic_default_platform = args.synthetic_default_platform };
+    }
+};
+
+/// The key of `artifact`'s object under this build's target and policy;
+/// `run_image` marks the root unit of a dev run image.
+fn boxyObjectKey(gpa: Allocator, digests: *compile.boxy_interface.Digests, artifact: *const check.CheckedArtifact.CheckedModuleArtifact, platform: ?check.CheckedArtifact.ImportedModuleView, policy: BoxyUnitPolicy, target: RocTarget, paired_platforms: []const [32]u8, run_image: bool) Allocator.Error!compile.boxy_object_cache.Key {
+    return compile.boxy_unit.objectKey(gpa, digests, artifact, platform, @tagName(policy.opt), inlineExpectModeForOpt(policy.opt) == .run, target, paired_platforms, run_image, policy.test_units, policy.wasm_stack_checks);
+}
+
+/// The platform module a unit of `artifact` needs in view: the one whose
+/// hosted section binds the hosted functions `artifact` declares to their
+/// host symbols. Null for a module declaring none.
+fn boxyUnitPlatform(artifact: *const check.CheckedArtifact.CheckedModuleArtifact, platform: ?check.CheckedArtifact.ImportedModuleView) ?check.CheckedArtifact.ImportedModuleView {
+    if (artifact.hosted_procs.procs.items().len == 0) return null;
+    return platform;
+}
+
+/// One library module's unit, run as a post-check task: its object restored
+/// from the cache, or lowered, compiled, and filed there. Units run in
+/// parallel across the lanes, and a unit's own per-procedure work fans out
+/// over them too (`executor`).
+const BoxyUnitTask = struct {
+    gpa: Allocator,
+    io: std.Io,
+    policy: BoxyUnitPolicy,
+    artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
+    hosted_bindings: ?[]const check.CheckedArtifact.UnitHostedBinding,
+    views: []check.CheckedArtifact.ImportedModuleView,
+    target: RocTarget,
+    interfaces: *postcheck.Boxy.Lower.ExportInterfaces,
+    /// The link's digests, which the task keys its unit from: its own
+    /// part hashed on its lane, its imports' parts recorded by their units.
+    digests: *compile.boxy_interface.Digests,
+    build_env: *BuildEnv,
+    cache_manager: ?*CacheManager,
+    timing: *lir.CheckedPipeline.Timing,
+    /// The executor the unit's per-procedure work (the LIR passes, ARC and
+    /// native code generation) fans out over, in sessions of its own
+    /// nested in the one running the unit: a lone rebuilt unit then uses
+    /// every lane rather than the one its task holds.
+    executor: ?base.post_check_task_executor.Executor,
+    /// When the units' phase began, for the work trace.
+    phase_started_ns: i96,
+    /// Under detailed timing, when the unit's imports' units were all done,
+    /// and how long keying it took.
+    ready_ns: i64,
+    import_wait_ns: u64 = 0,
+    key_ns: u64 = 0,
+    queue_wait_ns: u64 = 0,
+    /// The unit's key, computed by its task (`keyAndBuild`).
+    key: compile.boxy_object_cache.Key = undefined,
+    want_pieces: bool,
+    outcome: Outcome = .pending,
+
+    const Outcome = union(enum) {
+        pending,
+        failed: CliMainError,
+        done: compile.boxy_unit.Built,
+        /// Compile-time evaluation built or restored the object under this
+        /// build's key.
+        known: BuildEnv.BoxyKnownObject,
+    };
+
+    fn deinit(self: *BoxyUnitTask, gpa: Allocator) void {
+        gpa.free(self.views);
+        switch (self.outcome) {
+            // A known object belongs to the compilation.
+            .pending, .failed, .known => {},
+            .done => |result| result.deinit(gpa),
+        }
+    }
+
+    fn run(context: *anyopaque, _: base.post_check_task_executor.Worker) ?*anyopaque {
+        const self: *BoxyUnitTask = @ptrCast(@alignCast(context));
+        self.outcome = self.keyAndBuild() catch |err| .{ .failed = err };
+        return context;
+    }
+
+    /// Print `event` of this unit with the time since the phase began.
+    fn trace(self: *const BoxyUnitTask, comptime event: []const u8) void {
+        if (!dev_diagnostics.isSet(.trace_boxy_work)) return;
+        const now_ns = std.Io.Timestamp.now(self.io, .awake).nanoseconds;
+        const elapsed_us: u64 = @intCast(@divTrunc(now_ns - self.phase_started_ns, std.time.ns_per_us));
+        std.debug.print("boxy-work: +{d}.{d:0>3} ms (clock {d} ns) " ++ event ++ " {s}\n", .{ elapsed_us / std.time.us_per_ms, elapsed_us % std.time.us_per_ms, now_ns, self.artifact.canonical_names.moduleNameText(self.artifact.module_identity.module_name) });
+    }
+
+    /// Key the unit from the digests, then take the object compile-time
+    /// evaluation left under that key, or restore or build it.
+    fn keyAndBuild(self: *BoxyUnitTask) CliMainError!Outcome {
+        const key_started = lir.CheckedPipeline.Timing.startDetail(self.timing);
+        if (lir.CheckedPipeline.Timing.detailOf(self.timing) != null) self.queue_wait_ns = @intCast(@max(0, key_started - self.ready_ns));
+        try self.digests.ensurePrepared(self.artifact);
+        self.key = try compile.boxy_unit.libraryKey(self.gpa, self.digests, self.artifact, self.hosted_bindings, @tagName(self.policy.opt), inlineExpectModeForOpt(self.policy.opt) == .run, self.target, self.policy.test_units, self.policy.wasm_stack_checks);
+        if (lir.CheckedPipeline.Timing.detailOf(self.timing)) |timing| self.key_ns = timing.elapsedSince(key_started);
+        self.trace("keyed");
+        if (self.build_env.boxyObjectWithKey(self.artifact, self.key)) |known| {
+            self.trace("known");
+            return .{ .known = known };
+        }
+        const result = try self.build();
+        if (result.restored) self.trace("restored") else self.trace("built");
+        return .{ .done = result };
+    }
+
+    fn build(self: *BoxyUnitTask) CliMainError!compile.boxy_unit.Built {
+        var config = checkedRuntimeLoweringConfig(.linked_output, self.policy.opt, .boxy, self.target);
+        config.target.boxy_unit = .{ .imports = self.interfaces, .root = false, .names = &self.digests.names, .expect_sites = self.policy.test_units, .hosted_bindings = self.hosted_bindings };
+        config.target.timing = self.timing;
+        config.target.post_check_executor = self.executor;
+        const built = try compile.boxy_unit.restoreOrBuild(.{
+            .gpa = self.gpa,
+            .artifact = self.artifact,
+            .views = self.views,
+            .target = self.target,
+            .config = config.target,
+            .interfaces = self.interfaces,
+            .cache_manager = self.cache_manager,
+            .key = self.key,
+            .want_pieces = self.want_pieces,
+            .test_unit = self.policy.test_units,
+            .wasm_stack_checks = self.policy.wasm_stack_checks,
+            .key_ns = self.key_ns,
+            .import_wait_ns = self.import_wait_ns,
+            .queue_wait_ns = self.queue_wait_ns,
+            .embedded = embeddedBoxyUnits(),
+        });
+        errdefer built.deinit(self.gpa);
+        return built;
+    }
+};
+
+/// `first` followed by every symbol of `second` it lacks.
+fn unionSymbols(arena: Allocator, first: []const []const u8, second: []const []const u8) Allocator.Error![]const []const u8 {
+    var seen = std.StringHashMap(void).init(arena);
+    var symbols: std.ArrayList([]const u8) = .empty;
+    for (first) |symbol| {
+        if ((try seen.getOrPut(symbol)).found_existing) continue;
+        try symbols.append(arena, symbol);
+    }
+    for (second) |symbol| {
+        if ((try seen.getOrPut(symbol)).found_existing) continue;
+        try symbols.append(arena, symbol);
+    }
+    return symbols.items;
+}
+
 fn lowerBuildCommandToLir(
     ctx: *CliCtx,
     args: cli_args.BuildArgs,
@@ -11405,14 +11275,12 @@ fn lowerBuildCommandToLir(
     relation_artifacts: []const check.CheckedArtifact.ImportedModuleView,
     roots: CheckedLirRoots,
     target: RocTarget,
-    proc_debug_names: bool,
-    spec_cache: ?postcheck.Common.SpecCacheLookup,
-    code_provision: lir.CheckedPipeline.CodeProvision,
+    boxy_unit: ?postcheck.Boxy.Lower.ModuleUnit,
 ) eval.CompileTimeFinalization.RuntimeMaterializationError!lir.CheckedPipeline.LoweredProgram {
-    const specialization_strategy = currentRuntimeSpecializationStrategy(args.specialization_strategy);
+    const specialization_strategy = currentRuntimeSpecializationStrategy(args.specialization_strategy, args.opt);
     reporter.begin(loweringProgressLabel(specialization_strategy));
     var spec_timing = lir.CheckedPipeline.Timing.init(ctx.io.std_io);
-    if (args.timings) spec_timing.enableDetailedMonotypeBody();
+    if (args.timings) spec_timing.enableDetail();
     const lowered = try lowerCheckedSourceToLir(
         ctx.gpa,
         ctx.gpa,
@@ -11423,13 +11291,11 @@ fn lowerBuildCommandToLir(
         args.opt,
         specialization_strategy,
         target,
-        proc_debug_names,
         false,
         build_env.postCheckExecutor(),
         &spec_timing,
         build_env.runtimeProgramSession(),
-        spec_cache,
-        code_provision,
+        boxy_unit,
     );
     finishPostCheckLowering(reporter, &spec_timing, specialization_strategy);
     return lowered;
@@ -11464,7 +11330,7 @@ fn buildCommandStaticData(
 /// Reports that `--keep-temp` kept the temporary directory `dir`.
 fn reportKeptTempDir(ctx: *CliCtx, dir: []const u8) Allocator.Error!void {
     for (ctx.scratch.items) |*scratch| {
-        if (std.mem.eql(u8, scratch.path(), dir)) scratch.keep_until_expired = true;
+        if (std.mem.eql(u8, scratch.path(), dir)) scratch.keep = true;
     }
     const config = ctx.reportConfig(.stderr);
     const palette = reporting.ColorUtils.getPaletteForConfig(config);
@@ -11530,15 +11396,14 @@ fn rocBuildLlvm(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResult
     }
 
     const final_output_path = try buildFinalOutputPath(ctx, args, output_path, link_type, target);
-    try removeStaleBuildOutput(ctx, final_output_path);
+    try prepareBuildOutput(ctx, final_output_path);
 
     build_env.setTarget(target);
     build_env.setRuntimeLowering(checkedRuntimeLoweringConfig(
         .linked_output,
         args.opt,
-        currentRuntimeSpecializationStrategy(args.specialization_strategy),
+        currentRuntimeSpecializationStrategy(args.specialization_strategy, args.opt),
         target,
-        args.synthetic_default_platform,
     ));
     build_env.setValidateTargetFilesForSelectedTarget(true);
     build_env.setDetailedLoweringTiming(args.timings);
@@ -11550,15 +11415,7 @@ fn rocBuildLlvm(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResult
     const relation_artifacts = try build_env.collectRelationArtifactViews(ctx.gpa, root_artifact);
     defer ctx.gpa.free(relation_artifacts);
 
-    // A build files the code its compile-time evaluation ran for later
-    // compilations as a check does, before the runtime program takes the
-    // shared Solved program.
-    if (diag.errors == 0) {
-        reporter.begin("Publishing Compile-Time Cache");
-        try publishCompileTimeResults(ctx, &build_env, root_artifact);
-        reporter.end();
-    }
-    var lowered = try lowerBuildCommandToLir(ctx, args, &build_env, &reporter, root_artifact, imported_artifacts, relation_artifacts, .linked_output, target, args.synthetic_default_platform, null, .source_bodies);
+    var lowered = try lowerBuildCommandToLir(ctx, args, &build_env, &reporter, root_artifact, imported_artifacts, relation_artifacts, .linked_output, target, null);
     defer lowered.deinit();
 
     const entrypoints = try nativeBuildEntrypoints(ctx, root_artifact, &lowered);
@@ -11596,7 +11453,6 @@ fn rocBuildLlvm(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResult
             ctx,
             args,
             target,
-            link_type,
             &lowered,
             entrypoints,
             static_data_exports,
@@ -11630,11 +11486,13 @@ fn rocBuildLlvm(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResult
         if (static_data_obj_path) |path| {
             try object_files.append(path);
         }
+        // A `.boxy` program's code calls the Boxy runtime's `roc_desc_*`
+        // entry points; a specialized program neither links nor references it.
+        if (lowered.lir_result.store.runtime_contract == .boxy) {
+            try object_files.append(try writeBoxyRuntimeObject(ctx, app_object.artifact_dir, target));
+        }
         if (enable_default_platform_runtime) {
             try appendDefaultPlatformLinkInputs(ctx, &object_files, app_object.artifact_dir, target);
-        }
-        if (lirResultNeedsBoxyRuntime(&lowered.lir_result)) {
-            try appendBoxyRuntimeLinkInputs(ctx, &object_files, app_object.artifact_dir, target, &lowered.lir_result, null, null);
         }
         reporter.end();
 
@@ -11707,10 +11565,857 @@ fn rocBuildLlvm(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResult
 
     // A build with errors files nothing, as for dev packs: a literal root
     // that failed must not be skipped by a later build.
-    if (diag.errors == 0) try writeOptimizedPacks(ctx, &build_env, &reporter, root_artifact, imported_artifacts, relation_artifacts, args, target);
 
     return finishBuildCommand(ctx, args, &build_env, &reporter, final_output_path, diag, timer_start_ns);
 }
+
+/// The format a fast dev link of `target`'s executables patches, for the
+/// targets whose units carry unit images and whose support image the
+/// compiler embeds.
+fn fastDevLinkFormat(target: RocTarget) ?fast_dev_link.Format {
+    return switch (target) {
+        .x64musl, .x64glibc, .x64linux, .x64elf, .x64freebsd, .x64openbsd, .x64netbsd => .elf,
+        .x64v1musl, .x64v1glibc, .x64v1linux, .x64v1elf, .x64v1freebsd, .x64v1openbsd, .x64v1netbsd => .elf,
+        .arm64musl, .arm64glibc, .arm64linux, .arm64v1musl, .arm64v1glibc, .arm64v1linux => .elf,
+        .arm64mac, .x64mac, .x64v1mac => .macho,
+        .x64win, .x64mingw, .arm64win, .arm64mingw, .x64v1win, .x64v1mingw, .arm64v1win, .arm64v1mingw => .coff,
+        .arm32linux, .arm32musl, .wasm32, .wasm32v1 => null,
+    };
+}
+
+/// Whether `roc build` links its executable with a fast dev link
+/// (`fast_dev_link.zig`): a `.boxy` dev build of an executable for a target
+/// with a fast dev link format, on any compiler host, whose output file the
+/// link writes through the host's own system calls. Every other combination
+/// composes a program object and links it with LLD.
+fn fastDevLinkApplies(target: RocTarget, link_type: roc_target.OutputKind, args: cli_args.BuildArgs) bool {
+    if (args.opt != .dev or currentRuntimeSpecializationStrategy(args.specialization_strategy, args.opt) != .boxy) return false;
+    if (fastDevLinkFormat(target) == null) return false;
+    return switch (link_type) {
+        .exe, .shared => true,
+        // An archive is never linked.
+        .archive => false,
+    };
+}
+
+/// Whether a build lowers per-module wasm units for its wasm target, filing
+/// them when it has a cache: a `.boxy` dev build of `wasm32` or `wasm32v1`.
+/// Compile-time evaluation keeps running native units, so such a build has
+/// two units per module: the native one compile-time evaluation runs and
+/// the wasm one for the link.
+fn wasmUnitsApply(target: RocTarget, args: cli_args.BuildArgs) bool {
+    if (args.opt != .dev or currentRuntimeSpecializationStrategy(args.specialization_strategy, args.opt) != .boxy) return false;
+    return compile.boxy_unit.imageKind(target) == .wasm;
+}
+
+/// Every wasm unit of a program: the library units' images and the root
+/// unit's, which this build owns, and the names the root gives the host.
+const WasmUnits = struct {
+    library: BoxyLibraryObjects,
+    root_image: []align(backend.wasm.WasmUnitImage.alignment.toByteUnits()) u8,
+    /// The root's entry wrappers and exported data, from the arena.
+    app_export_symbols: []const []const u8,
+
+    fn deinit(self: WasmUnits, gpa: Allocator) void {
+        self.library.deinit(gpa);
+        gpa.free(self.root_image);
+    }
+};
+
+/// Whether a build links its wasm output by composing images instead of
+/// with LLD (`wasm_link.zig`): a build whose wasm units apply
+/// (`wasmUnitsApply`), on any compiler host, for any output: a module
+/// (`exe` or `shared`) or an archive.
+fn wasmFastLinkApplies(target: RocTarget, args: cli_args.BuildArgs) bool {
+    return wasmUnitsApply(target, args);
+}
+
+/// A wasm fast dev link in progress: the module's output file, created when
+/// the build starts, and the background job finding the support and host
+/// images (`wasm_host_image.ImageJob`). The link configuration comes from
+/// the checked platform, whose compile-time evaluation may settle it.
+const WasmFastLink = struct {
+    spec: wasm_host_image.Spec,
+    job: wasm_host_image.ImageJob,
+    target: RocTarget,
+    link_type: roc_target.OutputKind,
+    platform_dir: []const u8,
+    final_output_path: []const u8,
+    /// For a module output; an archive is written whole at the end.
+    output: ?fast_dev_link.OutputFile,
+    published: bool = false,
+    provides: []const []const u8,
+    hosted: []const []const u8,
+    /// The stack support object the link encoded, when the support code
+    /// needs one.
+    stack_support: ?[]u8 = null,
+
+    fn start(
+        ctx: *CliCtx,
+        build_env: *BuildEnv,
+        platform_dir: []const u8,
+        target: RocTarget,
+        link_type: roc_target.OutputKind,
+        final_output_path: []const u8,
+        no_cache: bool,
+    ) CliMainError!*WasmFastLink {
+        const targets_config = build_env.getPlatformTargetsConfig() orelse base.invariant("roc build invariant violated: a resolved platform has no targets config", .{});
+        const link_inputs = try collectPlatformLinkInputs(ctx, platform_dir, targets_config, target, link_type);
+        const module_output = switch (link_type) {
+            .exe, .shared => true,
+            .archive => false,
+        };
+        if (module_output and link_inputs.platform_files_pre.len + link_inputs.platform_files_post.len == 0) {
+            try ctx.io.stderr().writeAll("Error: wasm32 builds require a relocatable wasm platform file or archive.\n");
+            return error.UnsupportedTarget;
+        }
+
+        // The compiler's embedded support objects, in the order today's
+        // link composes them, for each stack-check mode.
+        const embedded = EmbeddedTargetObjects.forTarget(target);
+        var variants: [2][]const wasm_host_image.SupportObject = undefined;
+        for (&variants, [_]bool{ false, true }) |*variant, stack_checks| {
+            const objects = try ctx.arena.alloc(wasm_host_image.SupportObject, 3);
+            objects[0] = .{ .name = "roc_compiler_rt_support.o", .bytes = WasmCompilerRtObject.forTarget(target) };
+            objects[1] = .{ .name = "roc_builtins.o", .bytes = if (stack_checks) embedded.builtins_extern_stack_checked.? else embedded.builtins_extern };
+            objects[2] = .{ .name = "roc_boxy_runtime.o", .bytes = (if (stack_checks) embedded.boxy_runtime_stack_checked else embedded.boxy_runtime) orelse return error.UnsupportedTarget };
+            variant.* = objects;
+        }
+
+        const link_spec = targets_config.getLinkSpec(target) orelse base.invariant("roc build invariant violated: a selected target has no link spec", .{});
+        var link_items: std.ArrayList([]const u8) = .empty;
+        for (link_spec.items) |item| switch (item) {
+            .file_path => |path| try link_items.append(ctx.arena, path),
+            .app => try link_items.append(ctx.arena, "<app>"),
+            .win_gui => {},
+        };
+        const symbols = build_env.getPlatformLinkSymbols() orelse base.invariant("roc build invariant violated: a resolved platform has no header symbols", .{});
+        const provides = try ctx.arena.alloc([]const u8, symbols.provides.len);
+        for (symbols.provides, provides) |entry, *name| name.* = entry.ffi_symbol;
+
+        const hosted = try fast_dev_link.sortedUnion(ctx.arena, &.{symbols.hosted});
+        const platform_files = try hostInputPaths(ctx, link_inputs);
+        const self = try ctx.gpa.create(WasmFastLink);
+        errdefer ctx.gpa.destroy(self);
+        self.* = .{
+            .spec = .{
+                .target = target,
+                .support_objects = variants,
+                .platform_files = platform_files,
+                .link_items = link_items.items,
+                .bundle_hash = build_env.getPlatformBundleHash(),
+                .needs_host = module_output,
+            },
+            .job = undefined,
+            .target = target,
+            .link_type = link_type,
+            .platform_dir = platform_dir,
+            .final_output_path = final_output_path,
+            .output = if (module_output) fast_dev_link.OutputFile.create(ctx.arena, final_output_path) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => |file_err| return ctx.fail(.{ .file_write_failed = .{ .path = final_output_path, .err = file_err } }),
+            } else null,
+            .provides = provides,
+            .hosted = hosted,
+        };
+        errdefer if (self.output) |*output| output.discard();
+        self.job = .{
+            .gpa = ctx.gpa,
+            .std_io = ctx.io.std_io,
+            .manager = if (no_cache) null else build_env.cache_manager,
+            .spec = &self.spec,
+        };
+        self.job.start() catch |err| {
+            std.log.err("Starting the wasm fast dev link's image job failed: {}", .{err});
+            return error.NativeCompilationFailed;
+        };
+        return self;
+    }
+
+    fn deinit(self: *WasmFastLink, gpa: Allocator) void {
+        self.job.deinit();
+        if (self.output) |*output| if (!self.published) output.discard();
+        if (self.stack_support) |bytes| gpa.free(bytes);
+        gpa.destroy(self);
+    }
+
+    /// The image the job looked up, or converted now on a miss and owned by
+    /// the caller through `owned`.
+    fn image(
+        self: *WasmFastLink,
+        ctx: *CliCtx,
+        comptime kind: enum { support, host },
+        stack_checks: bool,
+        target_name: []const u8,
+        scratch_dir: []const u8,
+        owned: *?[]align(backend.wasm.WasmUnitImage.alignment.toByteUnits()) u8,
+        convert_ns: *u64,
+    ) CliMainError!backend.wasm.WasmUnitImage.View {
+        const lookup = switch (kind) {
+            .support => self.job.support[@intFromBool(stack_checks)],
+            .host => self.job.host,
+        };
+        switch (lookup) {
+            .pending => unreachable, // waiting joined the job, which looks up every image the link needs
+            .hit => |hit| return backend.wasm.WasmUnitImage.View.init(hit.mapping) catch unreachable, // the job admitted the record it reports
+            .miss => {
+                const started = WasmBuildTiming.now(ctx);
+                var unsupported: ?backend.wasm.ObjectImage.Unsupported = null;
+                const manager = self.job.manager;
+                const bytes = (switch (kind) {
+                    .support => support: {
+                        const variant = self.spec.support_objects[@intFromBool(stack_checks)];
+                        const objects = try std.mem.concat(ctx.arena, wasm_host_image.SupportObject, &.{ variant, if (self.stack_support) |bytes| &.{.{ .name = "roc_stack_support.o", .bytes = bytes }} else &.{} });
+                        break :support wasm_host_image.convertSupport(ctx, objects, stack_checks, self.job.support_keys[@intFromBool(stack_checks)], manager, scratch_dir, &unsupported);
+                    },
+                    .host => wasm_host_image.convertHost(ctx, &self.spec, self.job.host_key, manager, scratch_dir, &unsupported),
+                }) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.LinkFailed, error.InvalidArguments, error.LLVMNotAvailable, error.UndefinedCompilerSymbols => |link_err| return failLink(ctx, link_err, target_name),
+                    error.UnsupportedObject => switch (kind) {
+                        .host => return ctx.fail(.{ .wasm_host_unsupported = .{ .reason = unsupported.?.describe(), .target = target_name } }),
+                        .support => base.invariant("wasm fast dev link invariant violated: the compiler's support objects do not convert: {s}", .{unsupported.?.describe()}),
+                    },
+                    error.ReadFailed => {
+                        std.log.err("Writing or reading the {s} objects for a wasm dev build failed", .{@tagName(kind)});
+                        return failLink(ctx, error.LinkFailed, target_name);
+                    },
+                    error.ImageTooLarge, error.UnexpectedEnd, error.Overflow, error.InvalidMagic, error.InvalidVersion, error.InvalidSection, error.MissingLinkingSection, error.InvalidLinkingVersion, error.HasInternalGlobals => |read_err| switch (kind) {
+                        .host => {
+                            std.log.err("Preparing the host for a wasm dev build failed: {s}", .{@errorName(read_err)});
+                            return failLink(ctx, error.LinkFailed, target_name);
+                        },
+                        .support => base.invariant("wasm fast dev link invariant violated: the compiler's support objects do not read: {s}", .{@errorName(read_err)}),
+                    },
+                };
+                owned.* = bytes;
+                convert_ns.* = @intCast(@max(0, WasmBuildTiming.now(ctx) - started));
+                return backend.wasm.WasmUnitImage.View.init(bytes) catch base.invariant("roc build invariant violated: an image this build converted does not read", .{});
+            },
+        }
+    }
+
+    /// Link the program from its units' images, the support image and, for
+    /// a module, the host image. The phase "Fast Dev Link" reports the
+    /// time after the root unit's image is ready.
+    fn link(
+        self: *WasmFastLink,
+        ctx: *CliCtx,
+        args: cli_args.BuildArgs,
+        reporter: *progress.Reporter,
+        build_env: *BuildEnv,
+        targets_config: roc_target.TargetsConfig,
+        units: WasmUnits,
+        scratch_dir: []const u8,
+    ) CliMainError!void {
+        // The link configuration of the checked platform.
+        const link_inputs = try collectPlatformLinkInputs(ctx, self.platform_dir, targets_config, self.target, self.link_type);
+        const module_output = self.output != null;
+        const stack_checks = wasmStackChecks(link_inputs.wasm);
+        const stack_size = configuredWasmStackBytes(args, link_inputs.wasm);
+        const global_base = if (link_inputs.wasm) |wasm| wasm.global_base else null;
+        const maximum_memory = if (link_inputs.wasm) |wasm| wasm.maximum_memory else null;
+        if (module_output) switch (linker.wasmStackLayout(global_base)) {
+            .stack_first => if (maximum_memory) |bytes| {
+                const limit = linker.stackFirstMaximumMemory(stack_size);
+                if (bytes > limit) return ctx.fail(.{ .wasm_maximum_memory_too_large = .{
+                    .target = link_inputs.target_name,
+                    .maximum_memory = bytes,
+                    .limit = limit,
+                    .stack_size = stack_size,
+                } });
+            },
+            .data_first => {},
+        };
+        const config: wasm_link.ModuleConfig = .{
+            .exports = if (module_output) requiredWasmPlatformExports(link_inputs) else &.{},
+            .stack_exports = linker.wasmStackExports(self.target.cpuLevel()),
+            .stack_size = stack_size,
+            .global_base = global_base,
+            .initial_memory = if (configuredWasmMinimumMemory(args, link_inputs.wasm)) |bytes| bytes else null,
+            .maximum_memory = if (maximum_memory) |bytes| bytes else null,
+            .import_memory = if (link_inputs.wasm) |wasm| wasm.import_memory.importsMemory() else false,
+            .zero_filled_memory = configuredWasmZeroFilledMemory(link_inputs.wasm),
+            .names = args.debug,
+        };
+        const stack_contents = backend.wasm.StackSupport.Contents{ .accessors = self.target.cpuLevel() == .v1, .overflow = stack_checks };
+        if (stack_contents.accessors or stack_contents.overflow) self.stack_support = try backend.wasm.StackSupport.encodeObject(ctx.gpa, stack_contents);
+
+        reporter.begin("Fast Dev Link");
+        const target_name = link_inputs.target_name;
+        const wait_started = WasmBuildTiming.now(ctx);
+        self.job.wait();
+        const wait_ns: u64 = @intCast(@max(0, WasmBuildTiming.now(ctx) - wait_started));
+        if (self.job.failed) |err| {
+            reporter.fail();
+            return err;
+        }
+        if (self.job.unreadable_input) |path| {
+            reporter.fail();
+            std.log.err("Reading the platform link input {s} failed", .{path});
+            return failLink(ctx, error.InvalidArguments, target_name);
+        }
+        var owned_support: ?[]align(backend.wasm.WasmUnitImage.alignment.toByteUnits()) u8 = null;
+        defer if (owned_support) |bytes| ctx.gpa.free(bytes);
+        var owned_host: ?[]align(backend.wasm.WasmUnitImage.alignment.toByteUnits()) u8 = null;
+        defer if (owned_host) |bytes| ctx.gpa.free(bytes);
+        var support_convert_ns: u64 = 0;
+        var host_convert_ns: u64 = 0;
+        const support = self.image(ctx, .support, stack_checks, target_name, scratch_dir, &owned_support, &support_convert_ns) catch |err| {
+            reporter.fail();
+            return err;
+        };
+        const host: ?backend.wasm.WasmUnitImage.View = if (self.spec.needs_host) self.image(ctx, .host, stack_checks, target_name, scratch_dir, &owned_host, &host_convert_ns) catch |err| {
+            reporter.fail();
+            return err;
+        } else null;
+
+        const library = units.library;
+        const unit_views = try ctx.gpa.alloc(backend.wasm.WasmUnitImage.View, library.images.len + 1);
+        defer ctx.gpa.free(unit_views);
+        for (library.images, unit_views[0..library.images.len]) |unit_image, *view| {
+            view.* = backend.wasm.WasmUnitImage.View.init(unit_image) catch base.invariant("roc build invariant violated: a wasm unit image does not read", .{});
+        }
+        unit_views[library.images.len] = backend.wasm.WasmUnitImage.View.init(units.root_image) catch base.invariant("roc build invariant violated: the root wasm unit image does not read", .{});
+        const accessors = [_][]const u8{ shim_symbols.roc_wasm_stack_pointer, shim_symbols.roc_wasm_set_stack_pointer };
+        const app_public = try fast_dev_link.sortedUnion(ctx.arena, &.{ units.app_export_symbols, if (self.target.cpuLevel() == .v1) &accessors else &.{} });
+        const inputs: wasm_link.Inputs = .{
+            .host = host,
+            .support = support,
+            .units = unit_views,
+            .root = library.images.len,
+            .app_public = app_public,
+            .provides = self.provides,
+            .hosted = self.hosted,
+        };
+
+        var timing: wasm_link.Timing = .{};
+        var outcome: wasm_link.Outcome = .{};
+        const executor = build_env.postCheckExecutor();
+        var publish_ns: u64 = 0;
+        if (self.output) |*output| {
+            wasm_link.composeModule(ctx.gpa, ctx.arena, ctx.io.std_io, inputs, config, output, executor, &timing, &outcome) catch |err| {
+                reporter.fail();
+                return self.reportFailure(ctx, err, outcome, target_name);
+            };
+            const publish_started = WasmBuildTiming.now(ctx);
+            output.publish(ctx.arena) catch |err| {
+                reporter.fail();
+                return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    else => |file_err| ctx.fail(.{ .file_write_failed = .{ .path = output.dest, .err = file_err } }),
+                };
+            };
+            self.published = true;
+            publish_ns = @intCast(@max(0, WasmBuildTiming.now(ctx) - publish_started));
+        } else {
+            const object = wasm_link.composeObject(ctx.gpa, ctx.arena, ctx.io.std_io, inputs, &timing, &outcome) catch |err| {
+                reporter.fail();
+                return self.reportFailure(ctx, err, outcome, target_name);
+            };
+            defer ctx.gpa.free(object);
+            const publish_started = WasmBuildTiming.now(ctx);
+            const object_path = try std.fs.path.join(ctx.arena, &.{ scratch_dir, "roc_app_wasm32.o" });
+            backend.writeFileWindowsAvSafe(ctx.io.std_io, object_path, object) catch return error.WasmOutputWriteFailed;
+            try writeArchiveOutput(ctx, .wasm32, self.final_output_path, link_inputs, &.{object_path});
+            publish_ns = @intCast(@max(0, WasmBuildTiming.now(ctx) - publish_started));
+        }
+        reporter.endWithBreakdown(&.{
+            .{ .name = if (support_convert_ns != 0) "Support Image (convert)" else "Support Image (cache hit)", .ns = support_convert_ns },
+            .{ .name = if (host_convert_ns != 0) "Host Image (convert)" else "Host Image (cache hit)", .ns = host_convert_ns },
+            .{ .name = "Image Hashing", .ns = self.job.hash_ns },
+            .{ .name = "Image Lookup", .ns = self.job.lookup_ns },
+            .{ .name = "Image Wait", .ns = wait_ns },
+            .{ .name = "Walk", .ns = timing.walk_ns },
+            .{ .name = "Layout", .ns = timing.layout_ns },
+            .{ .name = "Write", .ns = timing.write_ns },
+            .{ .name = "Finalize", .ns = timing.finalize_ns + publish_ns },
+        });
+        reporter.recordCounters("Wasm fast dev link", &.{
+            .{ .name = "Images placed", .count = timing.images_placed },
+            .{ .name = "Functions", .count = timing.functions },
+            .{ .name = "Bytes written", .count = timing.bytes_written },
+            .{ .name = "Sites patched", .count = timing.sites_patched },
+        });
+    }
+
+    fn reportFailure(self: *WasmFastLink, ctx: *CliCtx, err: wasm_link.LinkError, outcome: wasm_link.Outcome, target_name: []const u8) CliMainError {
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.MissingSymbols => {
+                const symbols = try ctx.arena.alloc(cli_problem.WasmMissingSymbol, outcome.missing.len);
+                for (outcome.missing, symbols) |missing, *symbol| symbol.* = .{
+                    .name = missing.name,
+                    .kind = switch (missing.kind) {
+                        .data => .data,
+                        .table => .table,
+                    },
+                    .needed_by = switch (missing.needed_by) {
+                        .host => .host,
+                        .support => .support,
+                        .unit => .unit,
+                    },
+                };
+                return ctx.fail(.{ .wasm_symbols_undefined = .{ .symbols = symbols, .target = target_name } });
+            },
+            error.UndefinedExports => return ctx.fail(.{ .wasm_exports_undefined = .{ .symbols = outcome.undefined_exports, .target = target_name } }),
+            error.ImportConflict => return ctx.fail(.{ .wasm_import_conflict = .{ .symbol = outcome.conflict.?, .target = target_name } }),
+            error.EngineLimit => return ctx.fail(.{ .wasm_engine_limit = .{ .what = outcome.limit.?.what, .count = outcome.limit.?.count, .limit = outcome.limit.?.limit, .target = target_name } }),
+            error.MemoryLayout => return ctx.fail(wasmMemoryLayoutProblem(target_name, outcome.memory.?)),
+            error.ParameterLimit => {
+                for (outcome.parameters) |problem| try ctx.addProblem(.{ .wasm_host_parameter_limit = .{
+                    .symbol = problem.symbol,
+                    .direction = if (problem.hosted) .hosted else .provided_to_host,
+                    .param_count = problem.param_count,
+                    .limit = layout.abi.wasm_max_function_params,
+                } });
+                return error.CliError;
+            },
+            error.AccessDenied, error.NoSpaceLeft, error.FileNotFound, error.Unexpected => |file_err| return ctx.fail(.{ .file_write_failed = .{ .path = self.final_output_path, .err = file_err } }),
+        }
+    }
+};
+
+/// Restore or build and file every wasm unit of the program: each library
+/// module's, scheduled after checking as a native link's units are
+/// (`buildBoxyLibraryObjects`), then the root unit's, which exports the
+/// platform's provides under the names the host imports. Each is keyed by
+/// the unit key with the wasm target and the platform's stack-check mode.
+fn buildWasmUnits(
+    ctx: *CliCtx,
+    args: cli_args.BuildArgs,
+    build_env: *BuildEnv,
+    reporter: *progress.Reporter,
+    root_artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
+    imported_artifacts: []const check.CheckedArtifact.ImportedModuleView,
+    relation_artifacts: []const check.CheckedArtifact.ImportedModuleView,
+    target: RocTarget,
+    targets_config: roc_target.TargetsConfig,
+) CliMainError!WasmUnits {
+    const cache_manager: ?*CacheManager = if (args.no_cache) null else build_env.cache_manager;
+    var policy = BoxyUnitPolicy.ofBuild(args);
+    policy.wasm_stack_checks = wasmStackChecks(if (targets_config.getLinkSpec(target)) |spec| spec.wasm else null);
+    var interfaces = postcheck.Boxy.Lower.ExportInterfaces.init(ctx.gpa, ctx.io.std_io);
+    defer interfaces.deinit();
+    var digests = try build_env.boxyLinkDigests();
+    defer digests.deinit();
+    const library = try buildBoxyLibraryObjects(ctx, policy, build_env, reporter, root_artifact, target, &interfaces, &digests, true, null, "Lowering Modules (wasm)");
+    var library_owned_here = true;
+    defer if (library_owned_here) library.deinit(ctx.gpa);
+    const dump_dir = dev_diagnostics.get(.dump_wasm_unit_images);
+    if (dump_dir) |dir| for (library.images, library.keys) |image, key| dumpWasmUnitImage(ctx, dir, key, image);
+
+    const root_key = try boxyObjectKey(ctx.gpa, &digests, root_artifact, boxyUnitPlatform(root_artifact, library.platform), policy, target, library.paired_platforms, false);
+    reporter.begin("Wasm Root Unit");
+    if (try compile.boxy_unit.restore(ctx.gpa, cache_manager, root_key, target, &interfaces)) |entry| {
+        defer compile.boxy_object_cache.deinitEntry(ctx.gpa, entry);
+        build_env.recordWasmUnits(1, 0);
+        if (dump_dir) |dir| dumpWasmUnitImage(ctx, dir, root_key.bytes, entry.image);
+        const root_image = try ctx.gpa.alignedAlloc(u8, backend.wasm.WasmUnitImage.alignment, entry.image.len);
+        @memcpy(root_image, entry.image);
+        const app_export_symbols = try ctx.arena.alloc([]const u8, entry.app_export_symbols.len);
+        for (entry.app_export_symbols, app_export_symbols) |symbol, *owned| owned.* = try ctx.arena.dupe(u8, symbol);
+        reporter.endWithBreakdown(&.{.{ .name = "Root Unit (cache hit)", .ns = 0 }});
+        library_owned_here = false;
+        return .{ .library = library, .root_image = root_image, .app_export_symbols = app_export_symbols };
+    }
+    var lowering_timing = lir.CheckedPipeline.Timing.init(ctx.io.std_io);
+    var lowered = try lowerCheckedSourceToLir(ctx.gpa, ctx.gpa, root_artifact, imported_artifacts, relation_artifacts, .linked_output, args.opt, .boxy, target, false, build_env.postCheckExecutor(), &lowering_timing, null, .{ .imports = &interfaces, .root = true, .names = &digests.names });
+    defer lowered.deinit();
+    const lowering_snapshot = lowering_timing.snapshot();
+    reporter.endWithBreakdown(&.{.{ .name = "Lowering", .ns = postCheckLoweringTotalNs(lowering_snapshot) }});
+    reporter.begin("Unit Image");
+    const entrypoints = try nativeBuildEntrypoints(ctx, root_artifact, &lowered);
+    defer ctx.gpa.free(entrypoints);
+    const static_data_exports = try compile.static_data_exports.buildStaticData(ctx.gpa, .{
+        .root = check.CheckedArtifact.loweringViewWithRelations(root_artifact, relation_artifacts),
+        .imports = imported_artifacts,
+    }, &lowered, target, .{ .include_provided_exports = true });
+    defer compile.static_data_exports.deinitStaticData(ctx.gpa, static_data_exports);
+    const entries = try ctx.arena.alloc(backend.wasm.UnitCompile.Entry, entrypoints.len);
+    for (entrypoints, entries) |entry, *out| out.* = .{ .symbol_name = entry.symbol_name, .proc = entry.proc, .arg_layouts = entry.arg_layouts, .ret_layout = entry.ret_layout };
+    const image = backend.wasm.UnitCompile.compileUnitImage(ctx.gpa, &lowered.lir_result.store, &lowered.lir_result.layouts, entries, static_data_exports, .{
+        .cpu_level = target.cpuLevel(),
+        .stack_checks = policy.wasm_stack_checks,
+        .executor = build_env.postCheckExecutor(),
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            reporter.fail();
+            std.log.err("Wasm compilation of the root unit failed: {}", .{err});
+            return error.NativeCompilationFailed;
+        },
+    };
+    var image_owned_here = true;
+    defer if (image_owned_here) ctx.gpa.free(image);
+    const records = try compile.boxy_unit.exportRecords(ctx.gpa, &lowered, &interfaces);
+    defer ctx.gpa.free(records);
+    const app_export_symbols = try sharedLibraryAppExports(ctx, entrypoints, static_data_exports);
+    try compile.boxy_unit.store(ctx.gpa, cache_manager, root_key, .{
+        .exports = records,
+        .exports_digest = try compile.boxy_object_cache.exportRecordsDigest(ctx.gpa, records),
+        .hosted_symbols = try compile.boxy_unit.hostedSymbols(ctx.arena, &lowered.lir_result.store),
+        .app_export_symbols = app_export_symbols,
+        .pieces = &.{},
+        .image = image,
+    });
+    build_env.recordWasmUnits(0, 1);
+    if (dump_dir) |dir| dumpWasmUnitImage(ctx, dir, root_key.bytes, image);
+    reporter.end();
+    library_owned_here = false;
+    image_owned_here = false;
+    return .{ .library = library, .root_image = image, .app_export_symbols = app_export_symbols };
+}
+
+/// Write a wasm unit image to `dir`, named by its unit key
+/// (`ROC_DUMP_WASM_UNIT_IMAGES`).
+fn dumpWasmUnitImage(ctx: *CliCtx, dir: []const u8, key: [32]u8, image: []const u8) void {
+    const name = std.fmt.allocPrint(ctx.arena, "{s}.rbwu", .{std.fmt.bytesToHex(key, .lower)}) catch return;
+    const path = std.fs.path.join(ctx.arena, &.{ dir, name }) catch return;
+    std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = path, .data = image }) catch |err|
+        std.log.err("could not write the wasm unit image {s}: {}", .{ path, err });
+}
+
+/// A fast dev link in progress: its output file, created when the build
+/// starts, and the background job finding the platform's pre-linked host.
+const FastDevLink = struct {
+    spec: fast_dev_link.HostSpec,
+    output: fast_dev_link.OutputFile,
+    job: fast_dev_link.HostJob,
+    /// The embedded support image, copied to memory `UnitImage.View` reads.
+    support: []align(backend.dev.UnitImage.alignment.toByteUnits()) u8,
+    published: bool = false,
+
+    fn start(
+        ctx: *CliCtx,
+        args: cli_args.BuildArgs,
+        build_env: *BuildEnv,
+        platform_dir: []const u8,
+        target: RocTarget,
+        link_type: roc_target.OutputKind,
+        final_output_path: []const u8,
+        build_scratch_dir: []const u8,
+    ) CliMainError!*FastDevLink {
+        const embedded = EmbeddedTargetObjects.forTarget(target);
+        const support_bytes = embedded.support_image orelse base.invariant("roc build invariant violated: a fast dev link target has no support image", .{});
+        const self = try ctx.gpa.create(FastDevLink);
+        errdefer ctx.gpa.destroy(self);
+        const support = try ctx.gpa.alignedAlloc(u8, backend.dev.UnitImage.alignment, support_bytes.len);
+        errdefer ctx.gpa.free(support);
+        @memcpy(support, support_bytes);
+        const support_view = backend.dev.UnitImage.View.init(support) catch base.invariant("roc build invariant violated: the embedded support image does not read", .{});
+
+        const targets_config = build_env.getPlatformTargetsConfig() orelse base.invariant("roc build invariant violated: a resolved platform has no targets config", .{});
+        const link_inputs = try collectPlatformLinkInputs(ctx, platform_dir, targets_config, target, .exe);
+        const link_spec = targets_config.getLinkSpec(target) orelse base.invariant("roc build invariant violated: a selected target has no link spec", .{});
+        var link_items: std.ArrayList([]const u8) = .empty;
+        for (link_spec.items) |item| switch (item) {
+            .file_path => |path| try link_items.append(ctx.arena, path),
+            .app => try link_items.append(ctx.arena, "<app>"),
+            .win_gui => {},
+        };
+        // The synthetic default platform's host is the compiler's own
+        // startup object before the app and, where the platform is
+        // freestanding, its compiler-rt carrier after it
+        // (`appendDefaultPlatformLinkInputs`); the host's key names them
+        // as link items and digests their contents like any input.
+        var platform_files_pre: std.ArrayList([]const u8) = .empty;
+        try platform_files_pre.appendSlice(ctx.arena, link_inputs.platform_files_pre);
+        var platform_files_post: std.ArrayList([]const u8) = .empty;
+        if (args.synthetic_default_platform) {
+            var default_inputs = try std.array_list.Managed([]const u8).initCapacity(ctx.arena, 2);
+            try appendDefaultPlatformLinkInputs(ctx, &default_inputs, build_scratch_dir, target);
+            try platform_files_pre.append(ctx.arena, default_inputs.items[0]);
+            try platform_files_post.appendSlice(ctx.arena, default_inputs.items[1..]);
+            for (default_inputs.items) |path| try link_items.append(ctx.arena, std.fs.path.basename(path));
+        }
+        try platform_files_post.appendSlice(ctx.arena, link_inputs.platform_files_post);
+        const symbols = build_env.getPlatformLinkSymbols() orelse base.invariant("roc build invariant violated: a resolved platform has no header symbols", .{});
+        const provides = try ctx.arena.alloc([]const u8, symbols.provides.len);
+        for (symbols.provides, provides) |entry, *name| name.* = entry.ffi_symbol;
+        const support_imports = try ctx.arena.alloc([]const u8, support_view.imports().len);
+        for (support_view.imports(), support_imports) |import, *name| name.* = try ctx.arena.dupe(u8, support_view.name(import.name));
+        // A shared library exports the provides and the host inputs' own
+        // exports, as a composed link's does (`sharedLibraryExports`).
+        const shared = switch (link_type) {
+            .exe => false,
+            .shared => true,
+            .archive => unreachable, // fastDevLinkApplies admits no archive
+        };
+        const exports: []const []const u8 = if (shared) try fast_dev_link.sortedUnion(ctx.arena, &.{
+            provides,
+            try host_symbols.collectHostExports(ctx.arena, ctx.io.std_io, try hostInputPaths(ctx, link_inputs)),
+        }) else &.{};
+
+        const format = fastDevLinkFormat(target) orelse unreachable; // fastDevLinkApplies chose the target
+        self.* = .{
+            .spec = .{
+                .format = format,
+                .target = target,
+                .link_abi = buildLinkAbi(target, args.synthetic_default_platform),
+                .platform_files_pre = platform_files_pre.items,
+                .platform_files_post = platform_files_post.items,
+                .platform_files_dir = link_inputs.platform_files_dir,
+                .link_items = link_items.items,
+                .bundle_hash = build_env.getPlatformBundleHash(),
+                .provides = try fast_dev_link.sortedUnion(ctx.arena, &.{provides}),
+                .keep = try fast_dev_link.sortedUnion(ctx.arena, &.{ symbols.hosted, &host_symbols.runtime_symbols, support_imports }),
+                .host_required = try fast_dev_link.sortedUnion(ctx.arena, &.{ symbols.hosted, &host_symbols.runtime_symbols, support_imports }),
+                .shared = shared,
+                .pie = format == .elf and !shared,
+                .exports = exports,
+            },
+            .output = fast_dev_link.OutputFile.create(ctx.arena, final_output_path) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => |file_err| return ctx.fail(.{ .file_write_failed = .{ .path = final_output_path, .err = file_err } }),
+            },
+            .job = undefined,
+            .support = support,
+        };
+        self.job = .{
+            .gpa = ctx.gpa,
+            .std_io = ctx.io.std_io,
+            .manager = build_env.cache_manager,
+            .spec = &self.spec,
+            .output = &self.output,
+        };
+        self.job.start() catch |err| {
+            self.output.discard();
+            std.log.err("Starting the fast dev link's host job failed: {}", .{err});
+            return error.NativeCompilationFailed;
+        };
+        return self;
+    }
+
+    /// Write the import library of the published DLL beside it: the DLL's
+    /// name with a `.lib` extension, listing the DLL's exports.
+    fn writeImportLibrary(self: *FastDevLink, ctx: *CliCtx, reporter: *progress.Reporter, scratch_dir: []const u8) CliMainError!void {
+        const target_name = @tagName(self.spec.target);
+        const dll_path = self.output.dest;
+        const bytes = std.Io.Dir.cwd().readFileAlloc(ctx.io.std_io, dll_path, ctx.gpa, .unlimited) catch |err| {
+            reporter.fail();
+            return ctx.fail(.{ .file_read_failed = .{ .path = dll_path, .err = err } });
+        };
+        defer ctx.gpa.free(bytes);
+        const def = coff_import_library.moduleDefinition(ctx.gpa, std.fs.path.basename(dll_path), bytes) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidExecutable => base.invariant("roc build invariant violated: a DLL this build linked does not parse", .{}),
+        };
+        defer ctx.gpa.free(def);
+        const def_path = try std.fs.path.join(ctx.arena, &.{ scratch_dir, "roc_import_library.def" });
+        std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = def_path, .data = def }) catch |err| {
+            reporter.fail();
+            return ctx.fail(.{ .file_write_failed = .{ .path = def_path, .err = err } });
+        };
+        const stem = dll_path[0 .. dll_path.len - std.fs.path.extension(dll_path).len];
+        const lib_path = try std.fmt.allocPrint(ctx.arena, "{s}.lib", .{stem});
+        // A COFF fast dev link target is x86_64 or aarch64.
+        const machine: u16 = if (self.spec.target.toCpuArch() == .aarch64) coff_host_prelink.IMAGE_FILE_MACHINE_ARM64 else coff_host_prelink.IMAGE_FILE_MACHINE_AMD64;
+        builder.writeImportLibrary(ctx.gpa, def_path, machine, lib_path) catch |err| {
+            reporter.fail();
+            return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.ImportLibraryWriteFailed, error.LLVMNotAvailable => ctx.fail(.{ .linker_failed = .{ .err = err, .target = target_name } }),
+            };
+        };
+    }
+
+    /// Each `provides` symbol's kind and layout size, as the program's
+    /// images define it: what a Mach-O or COFF host's windows are sized by.
+    fn provideLayouts(
+        self: *FastDevLink,
+        ctx: *CliCtx,
+        support_view: backend.dev.UnitImage.View,
+        units: []const patch_link.ImageInput,
+    ) CliMainError![]const host_prelink.Provide {
+        var images: std.ArrayList(unit_walk.ImageInput) = .empty;
+        defer images.deinit(ctx.gpa);
+        try images.append(ctx.gpa, .{ .view = support_view });
+        try images.appendSlice(ctx.gpa, units);
+        var exports = try unit_walk.collectExports(ctx.gpa, images.items);
+        defer exports.deinit(ctx.gpa);
+        const out = try ctx.arena.alloc(host_prelink.Provide, self.spec.provides.len);
+        for (self.spec.provides, out) |name, *provide| {
+            // The checked program defines every `provides` symbol (the
+            // checker rejects an app that lacks one).
+            const found = exports.get(name) orelse base.invariant("roc build invariant violated: no unit image defines the provided symbol {s}", .{name});
+            const symbol = images.items[found.image].view.symbols()[found.symbol];
+            const procedure = @as(backend.dev.UnitImage.SymbolType, @fromBackingInt(symbol.type)) == .func;
+            provide.* = .{ .name = name, .kind = if (procedure) .procedure else .data, .size = if (procedure) 0 else symbol.size };
+        }
+        return out;
+    }
+
+    fn deinit(self: *FastDevLink, gpa: Allocator) void {
+        self.job.deinit();
+        if (!self.published) self.output.discard();
+        gpa.free(self.support);
+        gpa.destroy(self);
+    }
+
+    /// Link the program: its library units' images, the root unit's image,
+    /// and the support image, after the pre-linked host. The phase "Fast Dev
+    /// Link" reports the time after the root unit's image is ready.
+    fn link(
+        self: *FastDevLink,
+        ctx: *CliCtx,
+        reporter: *progress.Reporter,
+        build_env: *BuildEnv,
+        root_image: []align(backend.dev.UnitImage.alignment.toByteUnits()) const u8,
+        library: BoxyLibraryObjects,
+        scratch_dir: []const u8,
+    ) CliMainError!void {
+        reporter.begin("Fast Dev Link");
+        const target_name = @tagName(self.spec.target);
+        const wait_started = std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds;
+        self.job.wait();
+        const wait_ns: u64 = @intCast(@max(0, std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds - wait_started));
+        var prelink_ns: u64 = 0;
+        var owned_record: ?[]align(16) u8 = null;
+        defer if (owned_record) |record| ctx.gpa.free(record);
+
+        const units = try ctx.gpa.alloc(patch_link.ImageInput, library.images.len + 1);
+        defer ctx.gpa.free(units);
+        for (library.images, units[0..library.images.len]) |image, *unit| {
+            unit.* = .{ .view = backend.dev.UnitImage.View.init(image) catch base.invariant("roc build invariant violated: a unit image does not read", .{}) };
+        }
+        units[library.images.len] = .{ .view = backend.dev.UnitImage.View.init(root_image) catch base.invariant("roc build invariant violated: the root unit image does not read", .{}) };
+        const support_view = backend.dev.UnitImage.View.init(self.support) catch
+            unreachable; // `start` read this image
+
+        // A Mach-O or COFF host's key covers the provides' kinds and layout
+        // sizes, which the images tell; its lookup waits for them.
+        var provides: []const host_prelink.Provide = &.{};
+        if (self.spec.format == .macho or self.spec.format == .coff or self.spec.shared or self.spec.pie) {
+            provides = try self.provideLayouts(ctx, support_view, units);
+            if (self.job.outcome == .hashed) self.job.lookupWithLayouts(provides);
+        }
+        const record_bytes: []align(16) const u8 = switch (self.job.outcome) {
+            .pending, .hashed => unreachable, // waiting joined the job, which always records an outcome, and a lookup by layouts followed
+            .unreadable_input => |path| {
+                reporter.fail();
+                std.log.err("Reading the platform link input {s} failed", .{path});
+                return failLink(ctx, error.InvalidArguments, target_name);
+            },
+            .failed => |err| {
+                reporter.fail();
+                return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    else => |file_err| ctx.fail(.{ .file_write_failed = .{ .path = self.output.dest, .err = file_err } }),
+                };
+            },
+            .hit => |hit| hit.mapping,
+            .miss => miss: {
+                const started = std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds;
+                const record = fast_dev_link.prelink(ctx, &self.spec, self.job.key, self.job.manager, scratch_dir, provides) catch |err| {
+                    reporter.fail();
+                    return switch (err) {
+                        error.OutOfMemory => error.OutOfMemory,
+                        error.LinkFailed, error.InvalidArguments, error.LLVMNotAvailable, error.UndefinedCompilerSymbols => |link_err| failLink(ctx, link_err, target_name),
+                        error.UnexpectedHostLayout, error.HostTooLarge, error.ReadFailed => |host_err| failed: {
+                            std.log.err("Preparing the platform's host for a dev build failed: {s}", .{@errorName(host_err)});
+                            break :failed failLink(ctx, error.LinkFailed, target_name);
+                        },
+                    };
+                };
+                owned_record = record;
+                const host_start: []const u8 = switch (self.spec.format) {
+                    .elf => (host_prelink.View.init(record) catch base.invariant("roc build invariant violated: a host record this build made does not read", .{})).host(),
+                    .macho => (macho_host_prelink.View.init(record) catch base.invariant("roc build invariant violated: a host record this build made does not read", .{})).segments(),
+                    .coff => (coff_host_prelink.View.init(record) catch base.invariant("roc build invariant violated: a host record this build made does not read", .{})).sections(),
+                };
+                self.output.writeStart(host_start) catch |err| {
+                    reporter.fail();
+                    return switch (err) {
+                        error.OutOfMemory => error.OutOfMemory,
+                        else => |file_err| ctx.fail(.{ .file_write_failed = .{ .path = self.output.dest, .err = file_err } }),
+                    };
+                };
+                prelink_ns = @intCast(@max(0, std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds - started));
+                break :miss record;
+            },
+        };
+
+        var pool_source = try BuildPoolSource.init(ctx.gpa, build_env);
+        defer pool_source.deinit();
+        var timing: patch_link.Timing = .{};
+        var outcome: patch_link.Outcome = .{};
+        const linked: patch_link.LinkError!void = switch (self.spec.format) {
+            .elf => patch_link.link(ctx.gpa, ctx.arena, ctx.io.std_io, .{
+                .host = host_prelink.View.init(record_bytes) catch unreachable, // the job or the prelink admitted the record
+                .support = .{ .view = support_view },
+                .units = units,
+                .root = library.images.len,
+                .host_required = self.spec.host_required,
+                .pool = pool_source.source(),
+            }, &self.output, build_env.postCheckExecutor(), &timing, &outcome),
+            .macho => macho_patch_link.link(ctx.gpa, ctx.arena, ctx.io.std_io, .{
+                .host = macho_host_prelink.View.init(record_bytes) catch unreachable, // the job or the prelink admitted the record
+                .support = .{ .view = support_view },
+                .units = units,
+                .root = library.images.len,
+                .host_required = self.spec.host_required,
+                .pool = pool_source.source(),
+            }, &self.output, build_env.postCheckExecutor(), &timing, &outcome),
+            .coff => coff_patch_link.link(ctx.gpa, ctx.arena, ctx.io.std_io, .{
+                .host = coff_host_prelink.View.init(record_bytes) catch unreachable, // the job or the prelink admitted the record
+                .support = .{ .view = support_view },
+                .units = units,
+                .root = library.images.len,
+                .host_required = self.spec.host_required,
+                .pool = pool_source.source(),
+            }, &self.output, build_env.postCheckExecutor(), &timing, &outcome),
+        };
+        linked catch |err| {
+            reporter.fail();
+            return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.MissingHostSymbols => ctx.fail(.{ .missing_host_symbols = .{ .symbols = outcome.missing, .target = target_name } }),
+                error.ProvidedValueTooLarge => ctx.fail(.{ .provided_value_too_large = .{
+                    .symbol = outcome.too_large.?.symbol,
+                    .size = outcome.too_large.?.size,
+                    .limit = host_prelink.provide_window,
+                    .target = target_name,
+                } }),
+                error.ProgramTooLarge => ctx.fail(.{ .dev_program_too_large = .{ .target = target_name } }),
+                error.AccessDenied, error.NoSpaceLeft, error.FileNotFound, error.Unexpected => |file_err| ctx.fail(.{ .file_write_failed = .{ .path = self.output.dest, .err = file_err } }),
+            };
+        };
+        const publish_started = std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds;
+        self.output.publish(ctx.arena) catch |err| {
+            reporter.fail();
+            return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => |file_err| ctx.fail(.{ .file_write_failed = .{ .path = self.output.dest, .err = file_err } }),
+            };
+        };
+        self.published = true;
+        // A DLL is published with its import library beside it, as a
+        // composed link's LLD writes one.
+        if (self.spec.shared and self.spec.format == .coff) try self.writeImportLibrary(ctx, reporter, scratch_dir);
+        timing.finalize_ns += @intCast(@max(0, std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds - publish_started));
+        reporter.endWithBreakdown(&.{
+            .{ .name = if (prelink_ns != 0) "Host Prelink (link)" else "Host Prelink (cache hit)", .ns = if (prelink_ns != 0) prelink_ns else self.job.lookup_ns },
+            .{ .name = "Host Input Hashing", .ns = self.job.hash_ns },
+            .{ .name = "Host Copy", .ns = self.job.copy_ns },
+            .{ .name = "Output Copy Wait", .ns = wait_ns },
+            .{ .name = "Layout", .ns = timing.layout_ns },
+            .{ .name = "Patch Fan-out", .ns = timing.fan_out_ns },
+            .{ .name = "Finalize", .ns = timing.finalize_ns },
+            .{ .name = "Output Unmap", .ns = timing.unmap_ns },
+        });
+        reporter.recordCounters("Fast dev link", &.{
+            .{ .name = "Images placed", .count = timing.images_placed },
+            .{ .name = "Bytes written", .count = timing.bytes_written },
+            .{ .name = "Patch sites", .count = timing.sites_patched },
+            .{ .name = "References fixed", .count = timing.refs_fixed },
+            .{ .name = "Hole bytes dropped", .count = timing.hole_bytes },
+            .{ .name = "Stored images named", .count = timing.pool_named },
+            .{ .name = "Stored images placed", .count = timing.pool_placed },
+            .{ .name = "Stored image bytes", .count = timing.pool_bytes },
+        });
+    }
+};
 
 fn rocBuildNative(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResult {
     const timer_start_ns = std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds;
@@ -11723,7 +12428,6 @@ fn rocBuildNative(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResu
 
     var build_env = try initBuildCommandEnv(ctx, args);
     defer build_env.deinit();
-    if (!args.no_cache and args.opt == .dev and currentRuntimeSpecializationStrategy(args.specialization_strategy) == .lss) build_env.setWatchInputTracking(true);
     // Registered after build_env.deinit() so it runs first (LIFO), while build_env is still
     // valid: records discovered source inputs for `roc build --watch` on every exit path.
     defer writeBuildWatchInputsOnExit(ctx, args, &build_env);
@@ -11757,192 +12461,145 @@ fn rocBuildNative(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResu
     const code_generation_phase_name = devBackendPhaseName(target);
 
     const final_output_path = try buildFinalOutputPath(ctx, args, output_path, link_type, target);
-    try removeStaleBuildOutput(ctx, final_output_path);
+    try prepareBuildOutput(ctx, final_output_path);
+    const build_scratch_dir = createUniqueTempDir(ctx) catch |err| {
+        return ctx.fail(.{ .temp_dir_failed = .{ .err = err } });
+    };
+    defer releaseScratchDir(ctx, build_scratch_dir);
+
+    // A dev executable of a `.boxy` program for a target with a fast dev
+    // link format is linked by a fast dev link, whose output file and host
+    // job start before any compile work.
+    const fast_link: ?*FastDevLink = if (fastDevLinkApplies(target, link_type, args))
+        try FastDevLink.start(ctx, args, &build_env, platform_dir, target, link_type, final_output_path, build_scratch_dir)
+    else
+        null;
+    defer if (fast_link) |fast| fast.deinit(ctx.gpa);
+    // A `.boxy` dev build of a wasm target is linked by composing images,
+    // whose output file and image job start before any compile work too.
+    const wasm_fast_link: ?*WasmFastLink = if (wasmFastLinkApplies(target, args))
+        try WasmFastLink.start(ctx, &build_env, platform_dir, target, link_type, final_output_path, args.no_cache)
+    else
+        null;
+    defer if (wasm_fast_link) |fast| fast.deinit(ctx.gpa);
 
     build_env.setTarget(target);
-    // `ROC_DEV_PACK_HITS` names a directory of pack files to serve closed
-    // specializations from; the object compiler splices their code in. The
-    // lookup is part of the runtime lowering policy the compile-time session
-    // is declared with, so it loads before checking starts.
-    var own_packs: ?pack_store.LoadedPacks = null;
-    defer if (own_packs) |*packs| packs.deinit();
-    var loaded_packs: ?*pack_store.LoadedPacks = null;
-    if (dev_diagnostics.get(.dev_pack_hits)) |dir| {
-        own_packs = pack_store.LoadedPacks.loadDir(ctx.gpa, ctx.io.std_io, dir) catch |err| {
-            std.log.err("failed to load packs from {s}: {}", .{ dir, err });
-            return error.NativeCompilationFailed;
-        };
-        loaded_packs = &own_packs.?;
-    }
-    // The object cache lives under the cache root and follows `--no-cache`
-    // like the rest of the cache: this build reads the packs of every module
-    // in view and writes its own. A directory of packs given for a test
-    // (`ROC_DEV_PACK_HITS`) replaces the store. A dev build for the host
-    // reads the very packs compile-time evaluation reads, so it shares them.
-    // Packs hold LSS specializations under their specialization keys, so
-    // only an LSS runtime program reads or writes them; a Boxy program
-    // lowers no Monotype specializations and no pack may serve or hold its
-    // procedures.
-    const runtime_strategy = currentRuntimeSpecializationStrategy(args.specialization_strategy);
-    const object_cache_enabled = !args.no_cache and loaded_packs == null and switch (runtime_strategy) {
-        .lss => true,
-        .boxy => false,
-    };
-    var own_store: ?pack_store.Store = null;
-    defer if (own_store) |*store| store.deinit();
-    var object_store: ?*pack_store.Store = null;
-    // The object packs optimized builds filed, which this build links in
-    // place of compiling the procedures they offer.
-    var linked_stores: ?pack_store.LinkedStores = null;
-    defer if (linked_stores) |*stores| stores.deinit();
-    // Object packs hold code compiled without stack-bound checks, so a
-    // program for a platform that reserves low memory links none and
-    // compiles every procedure itself.
-    const header_targets_config = build_env.getPlatformTargetsConfig() orelse {
-        base.invariant("roc build invariant violated: a resolved platform has no targets config", .{});
-    };
-    const reserves_low_memory = target_arch == .wasm32 and wasmStackChecks(if (header_targets_config.getLinkSpec(target)) |spec| spec.wasm else null);
-    if (object_cache_enabled and llvm_available and !reserves_low_memory) {
-        const store_config = CacheConfig{ .enabled = true, .verbose = args.verbose, .roc_ctx = ctx.coreCtx() };
-        linked_stores = initLinkedStores(ctx.gpa, store_config, target) catch |err| {
-            std.log.warn("object cache unavailable: {}", .{err});
-            return error.NativeCompilationFailed;
-        };
-    }
-    // The wasm32 dev backend cannot splice dev packs' artifacts, so a wasm32
-    // build reads and writes no dev packs; only object packs serve it.
-    const splices_dev_packs = target_arch != .wasm32;
-    if (object_cache_enabled) {
-        const strategy = currentRuntimeSpecializationStrategy(args.specialization_strategy);
-        if (splices_dev_packs) {
-            const store_config = CacheConfig{ .enabled = true, .verbose = args.verbose, .roc_ctx = ctx.coreCtx() };
-            own_store = pack_store.Store.initForStrategy(ctx.gpa, store_config, target, @tagName(args.opt), strategy) catch |err| {
-                std.log.warn("object cache unavailable: {}", .{err});
-                return error.NativeCompilationFailed;
-            };
-            object_store = &own_store.?;
-        }
-        const shared_cache = if (strategy == .lss) sharedCompileTimeObjectCache(&build_env, target, args.opt) else null;
-        if (shared_cache) |shared| {
-            loaded_packs = &shared.packs;
-            shared.linked_stores = if (linked_stores) |*stores| stores else null;
-        } else {
-            own_packs = pack_store.LoadedPacks.init(ctx.gpa);
-            own_packs.?.pending = .{
-                .store = object_store,
-                .linked_stores = if (linked_stores) |*stores| stores else null,
-                .io = ctx.io.std_io,
-                .build_env = &build_env,
-            };
-            loaded_packs = &own_packs.?;
-        }
-    }
+    const runtime_strategy = currentRuntimeSpecializationStrategy(args.specialization_strategy, args.opt);
     var runtime_lowering = checkedRuntimeLoweringConfig(
         .linked_output,
         args.opt,
         runtime_strategy,
         target,
-        args.synthetic_default_platform,
     );
-    if (loaded_packs) |packs| {
-        runtime_lowering.target.spec_cache = packs.specCacheLookup();
-    }
-    runtime_lowering.target.code_provision = nativeObjectCodeProvision(target, args.opt, loaded_packs != null, linked_stores != null, currentRuntimeSpecializationStrategy(args.specialization_strategy));
-    // This program's specializations go into packs.
-    runtime_lowering.target.spec_comptime_reads = object_store != null or dev_diagnostics.isSet(.dev_pack_objects);
+    // A `.boxy` dev build of a native target lowers one object per module
+    // and files each in the per-module Boxy object cache (design.md
+    // "Caching Under `.boxy`"): the root program is the root unit, whose
+    // calls into other modules compile against their objects' export
+    // interfaces.
+    const boxy_units = runtime_strategy == .boxy and args.opt == .dev and target_arch != .wasm32;
+    var boxy_interfaces: ?postcheck.Boxy.Lower.ExportInterfaces = if (boxy_units) postcheck.Boxy.Lower.ExportInterfaces.init(ctx.gpa, ctx.io.std_io) else null;
+    defer if (boxy_interfaces) |*interfaces| interfaces.deinit();
+    // Filled once checking has published every module; the root unit reads
+    // its names only when it lowers, after that.
+    var boxy_digests = compile.boxy_interface.Digests{ .gpa = ctx.gpa, .io = ctx.io.std_io, .names = .{} };
+    defer boxy_digests.deinit();
+    const boxy_root_unit: ?postcheck.Boxy.Lower.ModuleUnit = if (boxy_interfaces) |*interfaces| .{ .imports = interfaces, .root = true, .names = &boxy_digests.names } else null;
+    runtime_lowering.target.boxy_unit = boxy_root_unit;
+    // A build of the host target at dev opt links the objects compile-time
+    // evaluation builds, so their exports go in the link's table.
+    if (boxy_interfaces) |*interfaces| if (build_env.boxy_object_lowering) |*lowering| {
+        if (lowering.target == target) lowering.interfaces = interfaces;
+    };
     build_env.setRuntimeLowering(runtime_lowering);
-    // A build of a program whose runtime output is recorded links that output
-    // and lowers no runtime program. Debug pack emission reads the lowering.
-    const build_scratch_dir = createUniqueTempDir(ctx) catch |err| {
-        return ctx.fail(.{ .temp_dir_failed = .{ .err = err } });
-    };
-    defer releaseScratchDir(ctx, build_scratch_dir);
-    var link_objects = link_artifacts.Objects.init(ctx.coreCtx(), ctx.arena, if (object_store) |store| .{ .store = store.native, .identity = store.linkObjectIdentity(@splat(0)) } else null, build_scratch_dir) catch return error.NativeCompilationFailed;
-    defer link_objects.deinit();
-    var program_probe: ?ProgramOutputProbe = null;
-    if (object_store) |store| if (target_arch != .wasm32 and args.opt == .dev and runtime_lowering.target.specialization_strategy == .lss and !dev_diagnostics.isSet(.dev_pack_objects)) {
-        program_probe = .{
-            .arena = ctx.arena,
-            .gpa = ctx.gpa,
-            .build_env = &build_env,
-            .store = store,
-            .manager = build_env.cache_manager.?,
-            .policy = programOutputPolicy(args, link_type),
-            .linked_stores = if (linked_stores) |*stores| stores else null,
-            .objects = &link_objects,
-        };
-    };
-    if (program_probe) |*probe| {
-        try probe.initialize(args);
-        probe.code_providers[0] = loaded_packs;
-        if (build_env.compile_time_object_cache_owner) |owner| {
-            const cache: *CompileTimeObjectCache = @ptrCast(@alignCast(owner.context));
-            probe.code_providers[1] = &cache.packs;
+    var link_objects = link_artifacts.Objects.init(ctx.coreCtx(), ctx.arena, build_scratch_dir);
+    // The link reads every unit's object, so compile-time evaluation
+    // builds the units the link needs as their modules are checked, with
+    // their pieces when the link composes them.
+    if (boxy_interfaces != null) if (build_env.boxy_object_lowering) |*lowering| {
+        if (lowering.target == target) {
+            lowering.links = true;
+            lowering.link_reads_pieces = fast_link == null;
         }
-        for (probe.code_providers) |provider| if (provider) |packs| {
-            packs.defer_code_lookup = true;
-        };
-        build_env.setRuntimeOutputProbe(probe.runtimeOutputProbe());
-        build_env.diagnostic_observer = .{ .context = probe, .record = ProgramOutputProbe.observeDiagnostic };
-    }
+    };
     build_env.setValidateTargetFilesForSelectedTarget(true);
     build_env.setDetailedLoweringTiming(args.timings);
-    const diag, const resolved_targets_config = early: {
-        if (program_probe) |*probe| {
-            reporter.begin("Validating Completed Inputs");
-            const hit = try probe.early();
-            reporter.end();
-            if (hit) {
-                try build_env.validateDiscoveredPlatformTargetFilesForCurrentTarget();
-                break :early .{ try probe.replayEarly(ctx), probe.found.?.outcome.targets.? };
-            }
-        }
-        break :early try typeCheckBuildCommand(ctx, args, &build_env, &reporter);
-    };
-
-    if (program_probe) |probe| if (probe.lookup_ns != 0) {
-        reporter.recordCompletedWithBreakdown("Object reuse (during checking)", probe.lookup_ns, .{}, &.{});
-    };
-    if (build_env.runtimeOutputCached()) {
-        const output = program_probe.?.found.?;
-        const obj_path = program_probe.?.object_path.?;
-        reporter.begin("Preparing Link Inputs");
-        if (loaded_packs) |packs| printPackStats(packs, output.pack_links);
-        recordCompletionCounters(&reporter, &build_env, &program_probe.?, true);
-        try linkNativeBuild(ctx, &reporter, args, target, link_type, final_output_path, platform_dir, resolved_targets_config, build_scratch_dir, &link_objects, obj_path, program_probe.?.additional_object_paths, output.facts);
-        return finishBuildCommand(ctx, args, &build_env, &reporter, final_output_path, diag, timer_start_ns);
-    }
+    const diag, const resolved_targets_config = try typeCheckBuildCommand(ctx, args, &build_env, &reporter);
     const root_artifact = try checkedArtifactForBuild(ctx, &build_env, args.path);
     const imported_artifacts = try build_env.collectImportedArtifactViews(ctx.gpa, root_artifact);
     defer ctx.gpa.free(imported_artifacts);
     const relation_artifacts = try build_env.collectRelationArtifactViews(ctx.gpa, root_artifact);
     defer ctx.gpa.free(relation_artifacts);
 
-    // A build files the code its compile-time evaluation ran for later
-    // compilations as a check does, before the runtime program takes the
-    // shared Solved program.
-    if (diag.errors == 0) {
-        reporter.begin("Publishing Compile-Time Cache");
-        try publishCompileTimeResults(ctx, &build_env, root_artifact);
-        if (loaded_packs) |packs| packs.refreshIndex();
-        reporter.end();
+    if (wasmUnitsApply(target, args)) {
+        const units = try buildWasmUnits(ctx, args, &build_env, &reporter, root_artifact, imported_artifacts, relation_artifacts, target, resolved_targets_config);
+        defer units.deinit(ctx.gpa);
+        if (wasm_fast_link) |fast| {
+            try fast.link(ctx, args, &reporter, &build_env, resolved_targets_config, units, build_scratch_dir);
+            return finishBuildCommand(ctx, args, &build_env, &reporter, final_output_path, diag, timer_start_ns);
+        }
     }
-    var lowered = try lowerBuildCommandToLir(ctx, args, &build_env, &reporter, root_artifact, imported_artifacts, relation_artifacts, .linked_output, target, args.synthetic_default_platform, if (loaded_packs) |packs| packs.specCacheLookup() else null, nativeObjectCodeProvision(target, args.opt, loaded_packs != null, linked_stores != null, currentRuntimeSpecializationStrategy(args.specialization_strategy)));
-    defer lowered.deinit();
-    // The program links the objects defining the entries it took, and no
-    // other.
-    if (loaded_packs) |packs| packs.settleLinkedObjects(lowered.lir_result.store.getProcSpecs());
-    const pack_links = programPackLinks(lowered.lir_result.store.getProcSpecs());
-    if (loaded_packs) |packs| printPackStats(packs, pack_links);
 
+    // Every other module's object comes first: the root unit compiles its
+    // calls against their export interfaces.
+    if (boxy_interfaces != null) boxy_digests = try build_env.boxyLinkDigests();
+    const boxy_library: ?BoxyLibraryObjects = if (boxy_interfaces) |*interfaces|
+        try buildBoxyLibraryObjects(ctx, BoxyUnitPolicy.ofBuild(args), &build_env, &reporter, root_artifact, target, interfaces, &boxy_digests, fast_link != null, null, "Lowering Modules")
+    else
+        null;
+    defer if (boxy_library) |library| library.deinit(ctx.gpa);
+    const boxy_cache_manager: ?*CacheManager = if (args.no_cache) null else build_env.cache_manager;
+    // A link that composes pieces files the root unit's under its pieces
+    // key; a fast dev link reads only its image.
+    const boxy_root_key: ?compile.boxy_object_cache.Key = if (boxy_library) |library| key: {
+        const image_key = try boxyObjectKey(ctx.gpa, &boxy_digests, root_artifact, boxyUnitPlatform(root_artifact, library.platform), BoxyUnitPolicy.ofBuild(args), target, library.paired_platforms, false);
+        break :key if (fast_link == null and compile.boxy_unit.producesImage(target)) compile.boxy_object_cache.piecesKey(image_key) else image_key;
+    } else null;
+    if (dev_diagnostics.isSet(.trace_boxy_work)) if (boxy_library) |library| std.debug.print("boxy-work: library units {d}, root key {s}\n", .{ library.pieces.len, &std.fmt.bytesToHex(boxy_root_key.?.bytes[0..8], .lower) });
+    // The root program's object is cached under its own key too: a build
+    // whose every module is cached lowers nothing.
+    if (boxy_library) |library| if (try compile.boxy_unit.restore(ctx.gpa, boxy_cache_manager, boxy_root_key.?, target, &boxy_interfaces.?)) |entry| {
+        defer compile.boxy_object_cache.deinitEntry(ctx.gpa, entry);
+        build_env.recordBoxyObjects(1, 0);
+        if (fast_link) |fast| {
+            try fast.link(ctx, &reporter, &build_env, @alignCast(entry.image), library, build_scratch_dir);
+            return finishBuildCommand(ctx, args, &build_env, &reporter, final_output_path, diag, timer_start_ns);
+        }
+        var root_pieces = backend.dev.UnitPieces.decode(ctx.gpa, entry.pieces) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.MalformedPieces, error.UnsupportedPiecesVersion => base.invariant("the cached pieces of the root unit were admitted but do not decode: {s}", .{@errorName(err)}),
+        };
+        defer root_pieces.deinit();
+        const obj_path = try composeBoxyProgramObject(ctx, &reporter, &link_objects, boxy_cache_manager, boxy_root_key.?.bytes, &root_pieces, library, target, args.synthetic_default_platform, build_env.postCheckExecutor());
+        reporter.begin("Preparing Link Inputs");
+        const root_hosted = try ctx.arena.alloc([]const u8, entry.hosted_symbols.len);
+        for (entry.hosted_symbols, root_hosted) |symbol, *owned| owned.* = try ctx.arena.dupe(u8, symbol);
+        const link_root_symbols = try ctx.arena.alloc([]const u8, entry.link_root_symbols.len);
+        for (entry.link_root_symbols, link_root_symbols) |symbol, *owned| owned.* = try ctx.arena.dupe(u8, symbol);
+        const app_export_symbols = try ctx.arena.alloc([]const u8, entry.app_export_symbols.len);
+        for (entry.app_export_symbols, app_export_symbols) |symbol, *owned| owned.* = try ctx.arena.dupe(u8, symbol);
+        const link_facts: LinkFacts = .{
+            .hosted_symbols = try unionSymbols(ctx.arena, root_hosted, library.hosted_symbols),
+            .link_root_symbols = link_root_symbols,
+            .app_export_symbols = app_export_symbols,
+            .boxy_runtime = true,
+        };
+        try linkNativeBuild(ctx, &reporter, args, target, link_type, final_output_path, platform_dir, resolved_targets_config, build_scratch_dir, &link_objects, obj_path, &.{}, link_facts);
+        return finishBuildCommand(ctx, args, &build_env, &reporter, final_output_path, diag, timer_start_ns);
+    };
+    var lowered = try lowerBuildCommandToLir(ctx, args, &build_env, &reporter, root_artifact, imported_artifacts, relation_artifacts, .linked_output, target, boxy_root_unit);
+    defer lowered.deinit();
     const entrypoints = try nativeBuildEntrypoints(ctx, root_artifact, &lowered);
     defer ctx.gpa.free(entrypoints);
 
     const static_data_exports = try buildCommandStaticData(ctx, &reporter, root_artifact, imported_artifacts, relation_artifacts, &lowered, target);
-    defer compile.static_data_exports.deinitStaticData(ctx.gpa, static_data_exports);
+    // Root pieces take the static data (`compileToPieces`) and keep it alive
+    // while they live; every other path releases it here.
+    var static_data_owned = true;
+    defer if (static_data_owned) compile.static_data_exports.deinitStaticData(ctx.gpa, static_data_exports);
 
     if (target_arch == .wasm32) {
         reporter.begin(code_generation_phase_name);
+        var wasm_timing: WasmBuildTiming = .{};
         try rocBuildWasm(
             ctx,
             args,
@@ -11954,12 +12611,10 @@ fn rocBuildNative(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResu
             &lowered,
             entrypoints,
             static_data_exports,
-            // The optimized object packs that served this program's
-            // specializations, composed into its object.
-            if (loaded_packs) |packs| try packs.linkedObjectPacks(ctx.arena) else &.{},
             build_env.postCheckExecutor(),
+            &wasm_timing,
         );
-        reporter.end();
+        reporter.endWithBreakdown(&wasm_timing.breakdown());
 
         return finishBuildCommand(ctx, args, &build_env, &reporter, final_output_path, diag, timer_start_ns);
     }
@@ -11973,83 +12628,114 @@ fn rocBuildNative(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResu
     var backend_timing = backend.ObjectFileCompiler.Timing.init(ctx.io.std_io);
     object_compiler.timing = &backend_timing;
     object_compiler.post_check_executor = build_env.postCheckExecutor();
-    if (loaded_packs) |packs| object_compiler.splice_source = packs.spliceSource();
-    object_compiler.capture_excerpts = object_cache_enabled;
     object_compiler.erased_capture_prefix = lowered.lir_result.erased_capture_prefix;
-    defer if (object_compiler.captured_excerpts) |*set| set.deinit();
 
+    if (boxy_library) |library| {
+        static_data_owned = false;
+        var root_pieces = object_compiler.compileToPieces(
+            &lowered.lir_result.store,
+            &lowered.lir_result.layouts,
+            entrypoints,
+            static_data_exports,
+            lowered.lir_result.store.getProcSpecs(),
+            target,
+        ) catch |err| {
+            reporter.fail();
+            std.log.err("Native compilation failed: {}", .{err});
+            return error.NativeCompilationFailed;
+        };
+        defer root_pieces.deinit();
+        reporter.endWithBreakdown(&devBackendBreakdown(backend_timing.snapshot()));
+        reporter.recordCounters("Native artifact emission", &nativeEmissionCounters(backend_timing.snapshot().native_emission));
+        // The root unit's image goes into its cache entry for later fast
+        // dev links, and into this build's own when it links that way.
+        const root_image: ?[]align(backend.dev.UnitImage.alignment.toByteUnits()) u8 = if (compile.boxy_unit.producesImage(target) and (fast_link != null or !args.no_cache)) image: {
+            reporter.begin("Unit Image");
+            const image = object_compiler.buildUnitImage(&root_pieces, target, .entrypoints, null) catch |err| {
+                reporter.fail();
+                std.log.err("Building the root unit's image failed: {}", .{err});
+                return error.NativeCompilationFailed;
+            };
+            reporter.end();
+            break :image image;
+        } else null;
+        defer if (root_image) |image| ctx.gpa.free(image);
+        if (fast_link) |fast| {
+            try fast.link(ctx, &reporter, &build_env, root_image.?, library, build_scratch_dir);
+            if (!args.no_cache) {
+                const records = try compile.boxy_unit.exportRecords(ctx.gpa, &lowered, &boxy_interfaces.?);
+                defer ctx.gpa.free(records);
+                try compile.boxy_unit.store(ctx.gpa, boxy_cache_manager, boxy_root_key.?, .{
+                    .exports = records,
+                    .exports_digest = try compile.boxy_object_cache.exportRecordsDigest(ctx.gpa, records),
+                    .hosted_symbols = try hostedSymbolsFromLir(ctx.arena, &lowered.lir_result.store),
+                    .link_root_symbols = try devObjectLinkRootSymbols(ctx.arena, static_data_exports),
+                    .app_export_symbols = try sharedLibraryAppExports(ctx, entrypoints, static_data_exports),
+                    .pieces = &.{},
+                    .image = root_image.?,
+                });
+                build_env.recordBoxyObjects(0, 1);
+            }
+            return finishBuildCommand(ctx, args, &build_env, &reporter, final_output_path, diag, timer_start_ns);
+        }
+        const obj_path = try composeBoxyProgramObject(ctx, &reporter, &link_objects, boxy_cache_manager, if (boxy_root_key) |key| key.bytes else null, &root_pieces, library, target, args.synthetic_default_platform, build_env.postCheckExecutor());
+        const root_hosted_symbols = try hostedSymbolsFromLir(ctx.arena, &lowered.lir_result.store);
+        const link_facts: LinkFacts = .{
+            .hosted_symbols = try unionSymbols(ctx.arena, root_hosted_symbols, library.hosted_symbols),
+            .link_root_symbols = try devObjectLinkRootSymbols(ctx.arena, static_data_exports),
+            .app_export_symbols = try sharedLibraryAppExports(ctx, entrypoints, static_data_exports),
+            .boxy_runtime = lowered.lir_result.store.runtime_contract == .boxy,
+        };
+        if (boxy_root_key) |root_key| {
+            const records = try compile.boxy_unit.exportRecords(ctx.gpa, &lowered, &boxy_interfaces.?);
+            defer ctx.gpa.free(records);
+            const encoded = try backend.dev.UnitPieces.encode(ctx.gpa, &root_pieces);
+            defer ctx.gpa.free(encoded);
+            try compile.boxy_unit.store(ctx.gpa, boxy_cache_manager, root_key, .{
+                .exports = records,
+                .exports_digest = try compile.boxy_object_cache.exportRecordsDigest(ctx.gpa, records),
+                .hosted_symbols = root_hosted_symbols,
+                .link_root_symbols = link_facts.link_root_symbols,
+                .app_export_symbols = link_facts.app_export_symbols,
+                .pieces = encoded,
+                .image = if (root_image) |image| image else &.{},
+            });
+            if (!args.no_cache) build_env.recordBoxyObjects(0, 1);
+        }
+        reporter.begin("Preparing Link Inputs");
+        try linkNativeBuild(ctx, &reporter, args, target, link_type, final_output_path, platform_dir, resolved_targets_config, build_scratch_dir, &link_objects, obj_path, &.{}, link_facts);
+        return finishBuildCommand(ctx, args, &build_env, &reporter, final_output_path, diag, timer_start_ns);
+    }
     var written = object_compiler.compileToObjectFile(
         &lowered.lir_result.store,
         &lowered.lir_result.layouts,
         entrypoints,
         static_data_exports,
         lowered.lir_result.store.getProcSpecs(),
-        lowered.lir_result.boxy_erased_arg_desc_offsets.items,
-        lowered.lir_result.boxy_erased_arg_desc_params.items,
-        lowered.lir_result.boxy_worker_procs.items,
         target,
     ) catch |err| {
         reporter.fail();
         std.log.err("Native compilation failed: {}", .{err});
         return error.NativeCompilationFailed;
     };
-    if (program_probe) |*probe| probe.runtime_emissions += 1;
     defer written.deinit();
-    if (object_compiler.capture_excerpts) {
-        object_compiler.captured_excerpts = written.excerpts;
-        written.excerpts = null;
-    }
-    const uses_boxy = written.uses_boxy;
     reporter.endWithBreakdown(&devBackendBreakdown(backend_timing.snapshot()));
     reporter.recordCounters("Native artifact emission", &nativeEmissionCounters(backend_timing.snapshot().native_emission));
-    try writePackObjects(ctx, &build_env, root_artifact, imported_artifacts, relation_artifacts, &lowered, args, target, final_output_path);
-    // A literal root that failed reported an error. Its specializations
-    // must not be served to a later build, which would skip evaluating it
-    // and so skip its diagnostic, so a build with errors writes no packs.
-    if (object_store != null and diag.errors == 0) {
-        const store = object_store.?;
-        reporter.begin("Publishing Runtime Cache");
-        if (loaded_packs) |packs| try packs.publishInterfaces();
-        try writePacksToStore(ctx, &build_env, store, root_artifact, &lowered, if (object_compiler.captured_excerpts) |*set| set else null, loaded_packs);
-        reporter.end();
-    }
-
     reporter.begin("Object Materialization");
     const object_identity = link_artifacts.Identity.of(written.object_bytes);
     const obj_path = link_objects.materializeKnown(written.object_bytes, object_identity) catch return error.NativeCompilationFailed;
-    ctx.gpa.free(written.object_bytes);
-    written.object_bytes = &.{};
-    const link_facts: ProgramOutput.LinkFacts = .{
-        .hosted_symbols = try hostedSymbolsFromLir(ctx.arena, &lowered.lir_result.store),
+    const root_hosted_symbols = try hostedSymbolsFromLir(ctx.arena, &lowered.lir_result.store);
+    const link_facts: LinkFacts = .{
+        .hosted_symbols = if (boxy_library) |library| try unionSymbols(ctx.arena, root_hosted_symbols, library.hosted_symbols) else root_hosted_symbols,
         .link_root_symbols = try devObjectLinkRootSymbols(ctx.arena, static_data_exports),
         .app_export_symbols = try sharedLibraryAppExports(ctx, entrypoints, static_data_exports),
+        .boxy_runtime = lowered.lir_result.store.runtime_contract == .boxy,
     };
-    // The optimized object packs that served this program's specializations.
-    const linked_objects: []const []const u8 = if (loaded_packs) |packs| try packs.linkedObjects(ctx.arena) else &.{};
-    const additional_object_ids = try ctx.arena.alloc(link_artifacts.Identity, linked_objects.len);
-    var extra_objects = std.array_list.Managed([]const u8).init(ctx.arena);
-    for (linked_objects, additional_object_ids) |object, *identity| {
-        identity.* = link_artifacts.Identity.of(object);
-        try extra_objects.append(link_objects.materializeKnown(object, identity.*) catch return error.NativeCompilationFailed);
-    }
+    ctx.gpa.free(written.object_bytes);
+    written.object_bytes = &.{};
     reporter.end();
-    // The record retains every selected object. LSS records never carry
-    // Boxy runtime inputs; those remain exclusive to the ordinary Boxy path.
-    if (program_probe) |*probe| if (probe.key) |key| if (diag.errors == 0 and !uses_boxy) {
-        reporter.begin("Publishing Output Cache");
-        try probe.record(key, object_identity, additional_object_ids, link_facts, pack_links, resolved_targets_config);
-        reporter.end();
-    };
-
-    if (program_probe) |*probe| recordCompletionCounters(&reporter, &build_env, probe, false);
     reporter.begin("Preparing Link Inputs");
-    // Boxy programs reference the `roc_boxy_*` runtime and, in their
-    // entrypoints, call `roc_boxy_init_embedded`. Link the boxy runtime object
-    // and a data object carrying the sidecar those symbols read.
-    if (uses_boxy) {
-        try appendBoxyRuntimeLinkInputs(ctx, &extra_objects, build_scratch_dir, target, &lowered.lir_result, &written.runtime_tables, &link_objects);
-    }
-    try linkNativeBuild(ctx, &reporter, args, target, link_type, final_output_path, platform_dir, resolved_targets_config, build_scratch_dir, &link_objects, obj_path, extra_objects.items, link_facts);
+    try linkNativeBuild(ctx, &reporter, args, target, link_type, final_output_path, platform_dir, resolved_targets_config, build_scratch_dir, &link_objects, obj_path, &.{}, link_facts);
 
     return finishBuildCommand(ctx, args, &build_env, &reporter, final_output_path, diag, timer_start_ns);
 }
@@ -12069,8 +12755,13 @@ fn linkNativeBuild(
     objects: *link_artifacts.Objects,
     obj_path: []const u8,
     extra_objects: []const []const u8,
-    facts: ProgramOutput.LinkFacts,
+    facts: LinkFacts,
 ) CliMainError!void {
+    // Executables have one publication unit. Shared libraries can also emit
+    // import libraries, so their existing multi-output path remains separate.
+    var publication: ?BuildOutputPublication = if (link_type == .exe) try BuildOutputPublication.init(ctx, final_output_path) else null;
+    defer if (publication) |*pending| pending.deinit();
+    const link_output_path = if (publication) |pending| pending.path else final_output_path;
     const target_os = target.toOsTag();
     const target_arch = target.toCpuArch();
     const paths_started = std.Io.Timestamp.now(ctx.io.std_io, .awake);
@@ -12089,6 +12780,10 @@ fn linkNativeBuild(
     var object_files = try std.array_list.Managed([]const u8).initCapacity(ctx.arena, 4);
     try object_files.append(obj_path);
     try object_files.append(builtins_path);
+    if (facts.boxy_runtime) {
+        const boxy_runtime = embedded.boxy_runtime orelse return error.UnsupportedTarget;
+        try object_files.append(objects.materializeKnown(boxy_runtime, .{ .digest = embedded.boxy_runtime_digest.?, .size = boxy_runtime.len }) catch return error.BuiltinsExtractionFailed);
+    }
     if (args.synthetic_default_platform) {
         const startup = embedded.default_platform orelse return error.UnsupportedTarget;
         try object_files.append(objects.materializeKnown(startup, .{ .digest = embedded.default_platform_link_digest.?, .size = startup.len }) catch return error.NativeCompilationFailed);
@@ -12106,7 +12801,7 @@ fn linkNativeBuild(
     var inspection_counters: host_symbols.Counters = .{};
     if (link_type == .archive) {
         const started = std.Io.Timestamp.now(ctx.io.std_io, .awake);
-        try writeArchiveOutput(ctx, target, final_output_path, link_inputs, object_files.items);
+        try writeArchiveOutput(ctx, target, link_output_path, link_inputs, object_files.items);
         timing.finalization_ns = @intCast(std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds - started.nanoseconds);
     } else {
         const inspection_started = std.Io.Timestamp.now(ctx.io.std_io, .awake);
@@ -12138,7 +12833,7 @@ fn linkNativeBuild(
             .target_abi = buildLinkAbi(target, args.synthetic_default_platform),
             .target_os = target_os,
             .target_arch = target_arch,
-            .output_path = final_output_path,
+            .output_path = link_output_path,
             .output_kind = linkerOutputKind(link_type),
             // Dev output uses the symbol ABI, so host archives resolve by
             // symbol reference and unused host code can be stripped.
@@ -12165,6 +12860,7 @@ fn linkNativeBuild(
         };
     }
     try validateLinkInputStates(ctx, host_paths, input_states, link_inputs.target_name);
+    if (publication) |*pending| try pending.publish();
     reporter.endWithParentBreakdown(&.{
         .{ .name = "Host symbols and exports", .ns = inspection_ns },
         .{ .name = "Link arguments", .ns = timing.arguments_ns },
@@ -12173,8 +12869,6 @@ fn linkNativeBuild(
     });
     reporter.recordCounters("Link preparation", &.{
         .{ .name = "Object bytes written", .count = objects.counters.written },
-        .{ .name = "Object bytes reused", .count = objects.counters.reused },
-        .{ .name = "Object bytes validated", .count = objects.counters.validated },
         .{ .name = "Host bytes copied", .count = inspection_counters.copied_bytes },
         .{ .name = "Peak host bytes retained", .count = inspection_counters.peak_retained_bytes },
         .{ .name = "Archive members visited", .count = inspection_counters.archive_members },
@@ -12192,520 +12886,14 @@ fn validateLinkInputStates(ctx: *CliCtx, paths: []const []const u8, states: []co
     }
 }
 
-/// Final normalized compiler artifacts and their completed semantic outcome.
-/// Linking always validates and consumes the platform's current host inputs.
-const ProgramOutput = struct {
-    manifest: Manifest = .{},
-    diagnostics: []const compile.completed_compilation.Diagnostic = &.{},
-    object: link_artifacts.Identity,
-    additional_objects: []const link_artifacts.Identity = &.{},
-    facts: LinkFacts,
-    pack_links: PackLinks = .{},
-    outcome: compile.completed_compilation.Outcome = .{},
-
-    const LinkFacts = struct {
-        hosted_symbols: []const []const u8,
-        link_root_symbols: []const []const u8,
-        app_export_symbols: []const []const u8,
-    };
-    /// How many of the lowered program's procedures come from outside its
-    /// Roc object, and how many of those linked pack objects define.
-    const PackLinks = struct {
-        external_procs: u64 = 0,
-        linked_procs: u64 = 0,
-    };
-    const OptimizationInput = struct {
-        selection: pack_store.LinkedStores.Selection,
-        digest: [32]u8,
-    };
-    const Manifest = struct {
-        request: [32]u8 = @splat(0),
-        inputs: ?compile.completed_compilation.Inputs = null,
-        optimizations: []const OptimizationInput = &.{},
-    };
-    const Payload = struct {
-        object: link_artifacts.Identity,
-        additional_objects: []const link_artifacts.Identity,
-        facts: LinkFacts,
-        pack_links: PackLinks,
-        outcome: compile.completed_compilation.Outcome,
-        diagnostics: []const compile.completed_compilation.Diagnostic,
-    };
-    const magic = "ROCCOMP3";
-    const header_len = magic.len + 8 + 32 + 32;
-    const manifest_digest_offset = magic.len + 8;
-    const payload_digest_offset = manifest_digest_offset + 32;
-
-    fn encode(allocator: Allocator, output: ProgramOutput) Allocator.Error![]u8 {
-        var out: std.Io.Writer.Allocating = .init(allocator);
-        defer out.deinit();
-        var header: [header_len]u8 = @splat(0);
-        @memcpy(header[0..magic.len], magic);
-        out.writer.writeAll(&header) catch return error.OutOfMemory;
-        compile.completed_compilation.write(Manifest, &out.writer, output.manifest) catch return error.OutOfMemory;
-        const manifest_end = out.written().len;
-        compile.completed_compilation.write(Payload, &out.writer, .{
-            .object = output.object,
-            .additional_objects = output.additional_objects,
-            .facts = output.facts,
-            .pack_links = output.pack_links,
-            .outcome = output.outcome,
-            .diagnostics = output.diagnostics,
-        }) catch return error.OutOfMemory;
-        const bytes = try out.toOwnedSlice();
-        std.mem.writeInt(u64, bytes[magic.len..][0..8], manifest_end - header_len, .little);
-        std.crypto.hash.Blake3.hash(bytes[header_len..manifest_end], bytes[manifest_digest_offset..][0..32], .{});
-        std.crypto.hash.Blake3.hash(bytes[manifest_end..], bytes[payload_digest_offset..][0..32], .{});
-        return bytes;
-    }
-
-    fn manifestEnd(header: []const u8) ?usize {
-        if (header.len < header_len or !std.mem.eql(u8, header[0..magic.len], magic)) return null;
-        const len = std.math.cast(usize, std.mem.readInt(u64, header[magic.len..][0..8], .little)) orelse return null;
-        return std.math.add(usize, header_len, len) catch null;
-    }
-
-    fn readSection(comptime T: type, arena: Allocator, bytes: []const u8, expected_digest: *const [32]u8) Allocator.Error!?T {
-        var digest: [32]u8 = undefined;
-        std.crypto.hash.Blake3.hash(bytes, &digest, .{});
-        if (!std.mem.eql(u8, &digest, expected_digest)) return null;
-        var reader = compile.completed_compilation.Reader{ .bytes = bytes, .arena = arena, .remaining = bytes.len *| 4 };
-        const result = reader.read(T) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidRecord => return null,
-        };
-        return if (reader.offset == bytes.len) result else null;
-    }
-
-    fn decodeManifest(arena: Allocator, bytes: []const u8) Allocator.Error!?Manifest {
-        const end = manifestEnd(bytes) orelse return null;
-        if (end > bytes.len) return null;
-        return readSection(Manifest, arena, bytes[header_len..end], bytes[manifest_digest_offset..][0..32]);
-    }
-
-    fn decode(arena: Allocator, bytes: []const u8) Allocator.Error!?ProgramOutput {
-        const manifest = try decodeManifest(arena, bytes) orelse return null;
-        const end = manifestEnd(bytes).?;
-        const payload = try readSection(Payload, arena, bytes[end..], bytes[payload_digest_offset..][0..32]) orelse return null;
-        return .{
-            .manifest = manifest,
-            .object = payload.object,
-            .additional_objects = payload.additional_objects,
-            .facts = payload.facts,
-            .pack_links = payload.pack_links,
-            .outcome = payload.outcome,
-            .diagnostics = payload.diagnostics,
-        };
-    }
+/// Link inputs explicitly produced by the current program.
+const LinkFacts = struct {
+    hosted_symbols: []const []const u8,
+    link_root_symbols: []const []const u8,
+    app_export_symbols: []const []const u8,
+    boxy_runtime: bool = false,
 };
 
-test "program output records round-trip and reject foreign bytes" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const facts: ProgramOutput.LinkFacts = .{
-        .hosted_symbols = &.{ "roc_fx_stdout_line", "roc_fx_tcp_connect" },
-        .link_root_symbols = &.{"roc__main_for_host_1_exposed"},
-        .app_export_symbols = &.{},
-    };
-    const bytes = try ProgramOutput.encode(std.testing.allocator, .{ .object = link_artifacts.Identity.of("object bytes"), .facts = facts });
-    defer std.testing.allocator.free(bytes);
-    const prefix = bytes[0..ProgramOutput.manifestEnd(bytes).?];
-    try std.testing.expect((try ProgramOutput.decodeManifest(arena.allocator(), prefix)) != null);
-    try std.testing.expect((try ProgramOutput.decode(arena.allocator(), prefix)) == null);
-    const decoded = (try ProgramOutput.decode(arena.allocator(), bytes)).?;
-    try std.testing.expectEqualDeep(link_artifacts.Identity.of("object bytes"), decoded.object);
-    try std.testing.expectEqual(@as(usize, 2), decoded.facts.hosted_symbols.len);
-    try std.testing.expectEqualStrings("roc_fx_tcp_connect", decoded.facts.hosted_symbols[1]);
-    try std.testing.expectEqualStrings("roc__main_for_host_1_exposed", decoded.facts.link_root_symbols[0]);
-    try std.testing.expectEqual(@as(usize, 0), decoded.facts.app_export_symbols.len);
-    try std.testing.expect(try ProgramOutput.decode(arena.allocator(), bytes[0 .. bytes.len - 1]) == null);
-    try std.testing.expect(try ProgramOutput.decode(arena.allocator(), "ROCPRGO0") == null);
-    bytes[10] ^= 1;
-    try std.testing.expect(try ProgramOutput.decode(arena.allocator(), bytes) == null);
-}
-
-test "native link objects remain isolated by final target and CPU floor" {
-    const a = std.testing.allocator;
-    const io = std.testing.io;
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
-    const scratch_allocator = arena.allocator();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", scratch_allocator);
-    const core = CoreCtx.default(a, scratch_allocator, io);
-    const config: CacheConfig = .{ .cache_dir = root, .roc_ctx = core };
-    const bytes = "target-specific object";
-    const id = link_artifacts.Identity.of(bytes);
-    for ([_]RocTarget{ .x64musl, .x64glibc, .x64v1musl, .x64win }) |target| {
-        var store = try pack_store.Store.init(a, config, target, "dev");
-        defer store.deinit();
-        try tmp.dir.createDir(io, @tagName(target), .default_dir);
-        const scratch = try std.fs.path.join(scratch_allocator, &.{ root, @tagName(target) });
-        var objects = try link_artifacts.Objects.init(core, scratch_allocator, .{ .store = store.native, .identity = store.linkObjectIdentity(@splat(0)) }, scratch);
-        defer objects.deinit();
-        try std.testing.expect(try objects.find(id) == null);
-        _ = try objects.materializeKnown(bytes, id);
-        try std.testing.expect(try objects.find(id) != null);
-    }
-}
-
-test "program output records preserve observations and reject corrupt artifacts and lengths" {
-    const gpa = std.testing.allocator;
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const key: [32]u8 = @splat(7);
-    var headline = [_]reporting.DocumentElement{.{ .reflowing_text = "A warning" }};
-    var body = [_]reporting.DocumentElement{.{ .source_location = .{ .filename = "/old/main.roc", .line = 3, .column = 2 } }};
-    const output: ProgramOutput = .{
-        .object = link_artifacts.Identity.of("final normalized object"),
-        .additional_objects = &.{link_artifacts.Identity.of("selected optimized object")},
-        .facts = .{ .hosted_symbols = &.{"roc_host"}, .link_root_symbols = &.{"data"}, .app_export_symbols = &.{"main"} },
-        .outcome = .{
-            .modules = &.{.{ .key = key, .path = "/old/main.roc" }},
-            .observations = &.{ "first", "second", "second" },
-            .diagnostics = &.{.{ .module = key, .title = "Warning", .severity = .warning, .file = null, .headline = &headline, .body = &body }},
-            .targets = .{ .inputs_dir = "targets", .targets = &.{} },
-        },
-    };
-    const bytes = try ProgramOutput.encode(gpa, output);
-    defer gpa.free(bytes);
-    const restored = (try ProgramOutput.decode(arena.allocator(), bytes)).?;
-    try std.testing.expectEqualDeep(output.additional_objects[0], restored.additional_objects[0]);
-    try std.testing.expectEqual(@as(usize, 3), restored.outcome.observations.len);
-    try std.testing.expectEqualStrings("second", restored.outcome.observations[2]);
-    const diagnostic = restored.outcome.diagnostics[0];
-    try std.testing.expectEqual(reporting.Severity.warning, diagnostic.severity);
-    compile.completed_compilation.rebindElements(diagnostic.body, restored.outcome.modules, &.{.{ .key = key, .path = "/new/main.roc" }});
-    try std.testing.expectEqualStrings("/new/main.roc", diagnostic.body[0].source_location.filename.?);
-    for (0..bytes.len) |len| try std.testing.expect(try ProgramOutput.decode(arena.allocator(), bytes[0..len]) == null);
-    bytes[ProgramOutput.header_len + 9] ^= 1;
-    try std.testing.expect(try ProgramOutput.decode(arena.allocator(), bytes) == null);
-    // Even a well-checksummed envelope cannot claim more object identities than it contains.
-    bytes[ProgramOutput.header_len + 9] ^= 1;
-    const payload_start = ProgramOutput.manifestEnd(bytes).?;
-    @memset(bytes[payload_start + 32 + 8 ..][0..8], 255);
-    std.crypto.hash.Blake3.hash(bytes[payload_start..], bytes[ProgramOutput.payload_digest_offset..][0..32], .{});
-    try std.testing.expect(try ProgramOutput.decode(arena.allocator(), bytes) == null);
-}
-
-/// Finds a completed compilation using the content-validated frontend
-/// closure before evaluation. Explicit optimization state is relevant;
-/// incidental dev packs and evaluated-root state are not. The store namespace
-/// covers compiler compatibility, target/ABI/CPU contract and optimization.
-const ProgramOutputProbe = struct {
-    arena: Allocator,
-    gpa: Allocator,
-    build_env: *BuildEnv,
-    store: *const pack_store.Store,
-    policy: [32]u8,
-    linked_stores: ?*const pack_store.LinkedStores,
-    manager: *CacheManager,
-    request: [32]u8 = @splat(0),
-    resolution: [32]u8 = @splat(0),
-    optimizations: []const ProgramOutput.OptimizationInput = &.{},
-    diagnostics: std.ArrayList(compile.completed_compilation.Diagnostic) = .empty,
-    current_modules: []compile.completed_compilation.Module = &.{},
-    early_hit: bool = false,
-    validation_ns: u64 = 0,
-    source_bytes_read: u64 = 0,
-    manifest_bytes_read: u64 = 0,
-    key: ?[32]u8 = null,
-    found: ?ProgramOutput = null,
-    objects: *link_artifacts.Objects,
-    object_path: ?[]const u8 = null,
-    lookup_ns: u64 = 0,
-    additional_object_paths: []const []const u8 = &.{},
-    /// Runtime and compile-time providers may be the same collection. A probe
-    /// miss enables procedure reuse; a hit needs no procedure-pack discovery.
-    code_providers: [2]?*pack_store.LoadedPacks = .{ null, null },
-    bytes_read: usize = 0,
-    bytes_written: usize = 0,
-    publication_ns: u64 = 0,
-    runtime_emissions: u64 = 0,
-
-    fn observeDiagnostic(context: *anyopaque, report: *const reporting.Report) Allocator.Error!void {
-        const self: *ProgramOutputProbe = @ptrCast(@alignCast(context));
-        try self.diagnostics.append(self.arena, try compile.completed_compilation.copyDiagnostic(self.arena, report));
-    }
-
-    fn initialize(self: *ProgramOutputProbe, args: cli_args.BuildArgs) Allocator.Error!void {
-        const descriptor = .{
-            .domain = @as([]const u8, "roc-completed-request-v3"),
-            .store = @as([]const u8, self.store.root),
-            .cwd = self.build_env.cwd,
-            .entry = args.synthetic_root_original_path orelse args.path,
-            .source_dir = args.source_dir_override,
-            .source_url = args.root_source_url,
-            .policy = self.policy,
-            .pin = self.build_env.source_pin_version,
-        };
-        const bytes = try compile.completed_compilation.encode(self.arena, descriptor);
-        std.crypto.hash.Blake3.hash(bytes, &self.request, .{});
-        self.resolution = try self.build_env.completionResolutionKey(self.arena);
-    }
-
-    /// The placement pointer is only a candidate locator. Admission validates
-    /// the record's complete input manifest before reading any object bytes.
-    fn early(self: *ProgramOutputProbe) Allocator.Error!bool {
-        defer if (!self.early_hit) {
-            self.found = null;
-        };
-        const started = std.Io.Timestamp.now(self.store.roc_ctx.std_io, .awake).nanoseconds;
-        defer self.validation_ns += @intCast(std.Io.Timestamp.now(self.store.roc_ctx.std_io, .awake).nanoseconds - started);
-        const key = self.manager.loadPlacementPointer(self.request) orelse return false;
-        const header = try self.store.readProgramPrefix(key, ProgramOutput.header_len, self.arena) orelse return false;
-        self.bytes_read += header.len;
-        self.manifest_bytes_read += header.len;
-        const end = ProgramOutput.manifestEnd(header) orelse return false;
-        const prefix = try self.store.readProgramPrefix(key, end, self.arena) orelse return false;
-        self.bytes_read += prefix.len;
-        self.manifest_bytes_read += prefix.len;
-        const manifest = try ProgramOutput.decodeManifest(self.arena, prefix) orelse return false;
-        if (!std.mem.eql(u8, &manifest.request, &self.request)) return false;
-        const inputs = manifest.inputs orelse return false;
-        if (!try self.build_env.validateCompletionInputs(self.arena, inputs, self.resolution, &self.source_bytes_read)) return false;
-        if (self.linked_stores) |stores| {
-            if (manifest.optimizations.len != 2) return false;
-            for (manifest.optimizations) |input| {
-                if (!std.mem.eql(u8, &input.digest, &try stores.selectionDigest(input.selection))) return false;
-            }
-        } else if (manifest.optimizations.len != 0) return false;
-        const bytes = try self.store.readProgram(key, self.arena) orelse return false;
-        self.bytes_read += bytes.len;
-        // A concurrent atomic replacement must not switch the validated
-        // manifest underneath this reader.
-        if (bytes.len < end or !std.mem.eql(u8, prefix, bytes[0..end])) return false;
-        self.found = try ProgramOutput.decode(self.arena, bytes);
-        const output = if (self.found) |*value| value else return false;
-        if (output.outcome.targets == null or inputs.module_paths.len != output.outcome.modules.len) return false;
-        for (output.diagnostics) |diagnostic| if (diagnostic.severity.isError()) return false;
-        // Resolve every diagnostic source before replay. No checked module
-        // or coordinator is constructed to stand in for this completed result.
-        self.current_modules = try self.arena.alloc(compile.completed_compilation.Module, inputs.module_paths.len);
-        for (inputs.module_paths, output.outcome.modules, self.current_modules) |path, old, *current| current.* = .{
-            .key = old.key,
-            .path = try self.build_env.completionPath(self.arena, path) orelse return false,
-        };
-        if (!try self.resolveObjects(output)) return false;
-        self.key = key;
-        self.early_hit = true;
-        self.build_env.recorded_completion = &output.outcome;
-        self.build_env.recorded_inputs = inputs;
-        return true;
-    }
-
-    fn replayEarly(self: *ProgramOutputProbe, ctx: *CliCtx) Allocator.Error!CheckDiagnosticCounts {
-        const output = self.found.?;
-        for (output.outcome.observations) |message| {
-            ctx.coreCtx().writeStderr("[dbg] ") catch {};
-            ctx.coreCtx().writeStderr(message) catch {};
-            ctx.coreCtx().writeStderr("\n") catch {};
-        }
-        var warnings: usize = 0;
-        const config = ctx.reportConfig(.stderr);
-        const palette = reporting.ColorUtils.getPaletteForConfig(config);
-        for (output.diagnostics) |diagnostic| {
-            var report = try reporting.Report.init(ctx.gpa, diagnostic.title, "", diagnostic.severity);
-            defer report.deinit();
-            compile.completed_compilation.rebindElements(diagnostic.headline, output.outcome.modules, self.current_modules);
-            compile.completed_compilation.rebindElements(diagnostic.body, output.outcome.modules, self.current_modules);
-            try report.headline.elements.appendSlice(diagnostic.headline);
-            try report.document.elements.appendSlice(diagnostic.body);
-            if (compile.completed_compilation.rebindPath(diagnostic.file, output.outcome.modules, self.current_modules)) |path| try report.setFile(path);
-            reporting.renderReportToTerminal(&report, ctx.io.stderr(), palette, config) catch {};
-            warnings += 1;
-        }
-        return .{ .errors = 0, .warnings = warnings };
-    }
-
-    /// Every object is pinned and validated before the completed result is admitted.
-    fn resolveObjects(self: *ProgramOutputProbe, output: *const ProgramOutput) Allocator.Error!bool {
-        const started = std.Io.Timestamp.now(self.objects.core.std_io, .awake).nanoseconds;
-        defer self.lookup_ns += @intCast(std.Io.Timestamp.now(self.objects.core.std_io, .awake).nanoseconds - started);
-        const object_path = try self.objects.find(output.object) orelse return false;
-        const paths = try self.arena.alloc([]const u8, output.additional_objects.len);
-        for (output.additional_objects, paths) |identity, *path| {
-            path.* = try self.objects.find(identity) orelse return false;
-        }
-        self.object_path = object_path;
-        self.additional_object_paths = paths;
-        return true;
-    }
-
-    fn runtimeOutputProbe(self: *ProgramOutputProbe) compile.build.RuntimeOutputProbe {
-        return .{ .context = self, .cached = cached };
-    }
-
-    fn cached(context: *anyopaque, root: *const check.CheckedArtifact.CheckedModuleArtifact) Allocator.Error!?*const compile.completed_compilation.Outcome {
-        const self: *ProgramOutputProbe = @ptrCast(@alignCast(context));
-        var admitted = false;
-        defer {
-            if (!admitted) self.found = null;
-            for (self.code_providers) |provider| {
-                if (provider) |packs| packs.defer_code_lookup = admitted;
-            }
-        }
-        const coord = self.build_env.coordinator.?;
-        const modules = try coord.compilationModules(self.gpa);
-        defer self.gpa.free(modules);
-        var hasher = std.crypto.hash.Blake3.init(.{});
-        hasher.update("roc.completed-build.v3");
-        hasher.update(&self.request);
-        hasher.update(&self.policy);
-        const pin = coord.source_pin_version orelse "";
-        var pin_len: [8]u8 = undefined;
-        std.mem.writeInt(u64, &pin_len, pin.len, .little);
-        hasher.update(&pin_len);
-        hasher.update(pin);
-        hasher.update(&root.key.bytes);
-        hasher.update(&coord.appRootCheckedArtifact().key.bytes);
-        for (modules) |module| {
-            hasher.update(&module.key);
-            // Native crash/debug metadata embeds source paths as codegen input.
-            var path_len: [8]u8 = undefined;
-            std.mem.writeInt(u64, &path_len, module.identity_path.len, .little);
-            hasher.update(&path_len);
-            hasher.update(module.identity_path);
-        }
-        // Only explicitly selected optimized stores affect output. Dev packs,
-        // checked values and this build's own cache writes do not change it.
-        if (self.linked_stores) |stores| {
-            const inputs = try self.arena.alloc(ProgramOutput.OptimizationInput, 2);
-            for ([_]*const check.CheckedArtifact.CheckedModuleArtifact{ root, coord.appRootCheckedArtifact() }, inputs) |artifact, *input| {
-                input.selection = try pack_store.LinkedStores.selectionFor(self.arena, self.build_env, artifact);
-                input.digest = try stores.selectionDigest(input.selection);
-                hasher.update(&input.digest);
-            }
-            self.optimizations = inputs;
-        }
-        var key: [32]u8 = undefined;
-        hasher.final(&key);
-        self.key = key;
-        const bytes = try self.store.readProgram(key, self.arena) orelse return null;
-        self.bytes_read += bytes.len;
-        self.found = try ProgramOutput.decode(self.arena, bytes);
-        const found = if (self.found) |*value| value else return null;
-        // Every manifest member is validated by the current content-based
-        // frontend. Equality includes cardinality so a new dependency misses.
-        if (found.outcome.modules.len != modules.len) return null;
-        for (found.outcome.modules, modules) |recorded, current| {
-            if (!std.mem.eql(u8, &recorded.key, &current.key)) return null;
-        }
-        if (found.outcome.targets == null) return null;
-        for (found.outcome.diagnostics) |diagnostic| {
-            if (diagnostic.severity.isError()) return null;
-            var known = false;
-            for (modules) |module| if (std.mem.eql(u8, &diagnostic.module, &module.key)) {
-                known = true;
-                break;
-            };
-            if (!known) return null;
-        }
-        if (!try self.resolveObjects(found)) return null;
-        admitted = true;
-        self.manager.storePlacementPointer(self.request, key);
-        return &found.outcome;
-    }
-
-    fn record(self: *ProgramOutputProbe, key: [32]u8, object: link_artifacts.Identity, objects: []const link_artifacts.Identity, facts: ProgramOutput.LinkFacts, pack_links: ProgramOutput.PackLinks, targets: roc_target.TargetsConfig) CliMainError!void {
-        const started = std.Io.Timestamp.now(self.store.roc_ctx.std_io, .awake).nanoseconds;
-        defer self.publication_ns = @intCast(std.Io.Timestamp.now(self.store.roc_ctx.std_io, .awake).nanoseconds - started);
-        var outcome = self.build_env.coordinator.?.completion_outcome;
-        outcome.targets = targets;
-        const inputs = try self.build_env.captureCompletionInputs(self.arena, self.resolution, outcome.modules);
-        const bytes = try ProgramOutput.encode(self.gpa, .{
-            .manifest = .{ .request = self.request, .inputs = inputs, .optimizations = self.optimizations },
-            .diagnostics = self.diagnostics.items,
-            .object = object,
-            .additional_objects = objects,
-            .facts = facts,
-            .pack_links = pack_links,
-            .outcome = outcome,
-        });
-        defer self.gpa.free(bytes);
-        self.store.writeProgram(key, bytes) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.PackWriteFailed => return,
-        };
-        self.bytes_written = bytes.len;
-        self.manager.storePlacementPointer(self.request, key);
-    }
-};
-
-/// The procedures of a lowered program that its Roc object does not define:
-/// external ones, and of those the ones linked pack objects define. The
-/// compile-time evaluator has already spliced its own entries; the object
-/// compiler asks for the runtime program's afterwards.
-fn programPackLinks(procs: []const lir.LIR.LirProcSpec) ProgramOutput.PackLinks {
-    var links: ProgramOutput.PackLinks = .{};
-    for (procs) |proc| {
-        if (proc.external) links.external_procs += 1;
-        if (proc.c_abi_entry) links.linked_procs += 1;
-    }
-    return links;
-}
-
-/// Print this session's pack statistics with the program's pack links,
-/// which a completed compilation carries from the build that lowered it.
-/// Cache statistics are diagnostic output. Ordinary successful builds must
-/// leave stderr empty so build runners do not report false warnings.
-fn printPackStats(packs: *const pack_store.LoadedPacks, links: ProgramOutput.PackLinks) void {
-    if (!dev_diagnostics.isSet(.pack_stats)) return;
-    std.debug.print("pack hits: {d} external procs: {d} linked procs: {d} evaluator excerpts: {d} packs loaded: {d} keys: {d} cache bytes loaded: {d}\n", .{ packs.hits, links.external_procs, links.linked_procs, packs.excerpts_served, packs.packs.items.len, packs.specs.count(), packs.bytes_loaded +| packs.interface_bytes_loaded });
-}
-
-/// These counters count producer work, independently of phase labels.
-fn recordCompletionCounters(reporter: *progress.Reporter, build_env: *BuildEnv, probe: *const ProgramOutputProbe, hit: bool) void {
-    const timing = if (build_env.coordinator) |coord| coord.ctfe_timing.snapshot() else eval.CompileTimeFinalization.TimingSnapshot{};
-    reporter.recordCounters("Completed compilation", &.{
-        .{ .name = "Early completed result hits", .count = @intFromBool(probe.early_hit) },
-        .{ .name = "Checked modules loaded", .count = build_env.getBuildStats().cache_hits },
-        .{ .name = "Checked modules compiled", .count = build_env.getBuildStats().modules_compiled },
-        .{ .name = "Manifest bytes read", .count = probe.manifest_bytes_read },
-        .{ .name = "Input bytes validated", .count = probe.source_bytes_read },
-        .{ .name = "Input validation ns", .count = probe.validation_ns },
-        .{ .name = "Completed result hits", .count = @intFromBool(hit) },
-        .{ .name = "Demand specialization passes", .count = timing.specialization_passes - timing.respecialization_passes },
-        .{ .name = "Post-CTFE specialization passes", .count = timing.respecialization_passes },
-        .{ .name = "Fresh CTFE roots", .count = timing.roots_evaluated },
-        .{ .name = "CTFE execution ns", .count = timing.execution_ns },
-        .{ .name = "Runtime object emissions", .count = probe.runtime_emissions },
-        .{ .name = "Completed bytes read", .count = probe.bytes_read },
-        .{ .name = "Completed bytes written", .count = probe.bytes_written },
-        .{ .name = "Completed publication ns", .count = probe.publication_ns + if (build_env.coordinator) |coord| coord.completion_capture_ns else @as(u64, 0) },
-    });
-}
-
-/// The build output policy a program's recorded output depends on beyond its
-/// modules and the store's namespace.
-fn programOutputPolicy(args: cli_args.BuildArgs, link_type: roc_target.OutputKind) [32]u8 {
-    var hasher = std.crypto.hash.Blake3.init(.{});
-    hasher.update(@tagName(link_type));
-    hasher.update(@tagName(args.opt));
-    hasher.update(@tagName(currentRuntimeSpecializationStrategy(args.specialization_strategy)));
-    hasher.update(&.{ @intFromBool(args.synthetic_default_platform), @intFromBool(args.debug), @intFromBool(args.fuzz) });
-    var header: [12]u8 = undefined;
-    std.mem.writeInt(u64, header[0..8], args.synthetic_root_header_len, .little);
-    std.mem.writeInt(u32, header[8..12], args.synthetic_root_header_lines, .little);
-    hasher.update(&header);
-    var digest: [32]u8 = undefined;
-    hasher.final(&digest);
-    return digest;
-}
-
-test "completed compilation policy separates codegen choices from presentation" {
-    const baseline = programOutputPolicy(.{}, .exe);
-    try std.testing.expectEqual(baseline, programOutputPolicy(.{ .specialization_strategy = .lss }, .exe));
-    try std.testing.expectEqual(baseline, programOutputPolicy(.{ .timings = true, .verbose = true, .output = "elsewhere" }, .exe));
-    try std.testing.expect(!std.mem.eql(u8, &baseline, &programOutputPolicy(.{ .specialization_strategy = .boxy }, .exe)));
-    try std.testing.expect(!std.mem.eql(u8, &baseline, &programOutputPolicy(.{ .debug = true }, .exe)));
-    try std.testing.expect(!std.mem.eql(u8, &baseline, &programOutputPolicy(.{ .synthetic_default_platform = true }, .exe)));
-    try std.testing.expect(!std.mem.eql(u8, &baseline, &programOutputPolicy(.{}, .shared)));
-}
-
-/// Build a standalone binary with the interpreter and an embedded LIR image.
-/// This is the primary build path that creates executables or libraries without requiring IPC.
 fn rocBuildEmbedded(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResult {
     const timer_start_ns = std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds;
 
@@ -12714,15 +12902,6 @@ fn rocBuildEmbedded(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildRe
     reporter.start();
 
     const output_path = try buildOutputBasePath(ctx, args);
-
-    const cache_config = CacheConfig{
-        .enabled = true,
-        .verbose = false,
-        .roc_ctx = ctx.coreCtx(),
-    };
-    var cache_manager = CacheManager.init(ctx.gpa, cache_config, ctx.coreCtx());
-    const cache_dir = try cache_manager.config.getCacheEntriesDir(ctx.arena);
-    const build_cache_dir = try std.fs.path.join(ctx.arena, &.{ cache_dir, "roc_build" });
 
     var build_env = try initBuildCommandEnv(ctx, args);
     defer build_env.deinit();
@@ -12750,15 +12929,14 @@ fn rocBuildEmbedded(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildRe
     const target_arch = target.toCpuArch();
     const target_os = target.toOsTag();
     const final_output_path = try buildFinalOutputPath(ctx, args, output_path, link_type, target);
-    try removeStaleBuildOutput(ctx, final_output_path);
+    try prepareBuildOutput(ctx, final_output_path);
 
     build_env.setTarget(target);
     build_env.setRuntimeLowering(checkedRuntimeLoweringConfig(
         .{ .platform_entrypoints = .lir_image },
         args.opt,
-        currentRuntimeSpecializationStrategy(args.specialization_strategy),
+        currentRuntimeSpecializationStrategy(args.specialization_strategy, args.opt),
         target,
-        false,
     ));
     build_env.setValidateTargetFilesForSelectedTarget(true);
     build_env.setDetailedLoweringTiming(args.timings);
@@ -12777,7 +12955,7 @@ fn rocBuildEmbedded(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildRe
     const shm_allocator = shm.allocator();
     const image_header = try shm_allocator.create(lir.LirImage.Header);
 
-    var lowered = try lowerBuildCommandToLir(ctx, args, &build_env, &reporter, root_artifact, imported_artifacts, relation_artifacts, .{ .platform_entrypoints = .lir_image }, target, false, null, .source_bodies);
+    var lowered = try lowerBuildCommandToLir(ctx, args, &build_env, &reporter, root_artifact, imported_artifacts, relation_artifacts, .{ .platform_entrypoints = .lir_image }, target, null);
     defer lowered.deinit();
 
     reporter.begin("LIR Image Generation");
@@ -12826,15 +13004,11 @@ fn rocBuildEmbedded(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildRe
     defer if (!args.keep_temp) releaseScratchDir(ctx, build_scratch_dir);
 
     const shim_filename = try shimLibraryCacheFilename(ctx, .lir, target);
-    const shim_path = publishedShimLibraryPath(
-        ctx,
-        .lir,
-        target,
-        try std.fs.path.join(ctx.arena, &.{ build_cache_dir, shim_filename }),
-        try std.fs.path.join(ctx.arena, &.{ build_scratch_dir, shim_filename }),
-    ) catch |err| {
+    const staged_shim_path = try std.fs.path.join(ctx.arena, &.{ build_scratch_dir, shim_filename });
+    extractShimLibrary(ctx, .lir, staged_shim_path, target) catch |err| {
         return ctx.fail(.{ .shim_generation_failed = .{ .err = err } });
     };
+    const shim_path = staged_shim_path;
 
     const enable_debug = args.debug or (builtin.mode == .debug);
     const platform_shim_path = try generatePlatformHostShim(
@@ -12900,7 +13074,7 @@ fn rocBuildEmbedded(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildRe
     return finishBuildCommand(ctx, args, &build_env, &reporter, final_output_path, diag, timer_start_ns);
 }
 
-// Test cache blob format
+// Test transcript format
 // Binary format for caching test results.
 
 const CliTestResult = enum { passed, failed, compiler_error };
@@ -12928,10 +13102,30 @@ const CliTestTranscriptEvent = struct {
     payload: []const u8,
 };
 
+/// An outcome's position in a module's outcome file.
+const OutcomeIndex = enum(u32) { first = 0, _ };
+const OptionalOutcomeIndex = collections.OptionalId(OutcomeIndex);
+
+/// Where a result's `failure_detail` came from: the expect's own source,
+/// which a reused outcome rebuilds from the current checked module, or
+/// execution, whose message a reused outcome stores (design.md "Test
+/// outcome files").
+const CliTestDetailOrigin = enum(u8) {
+    none,
+    source,
+    execution,
+};
+
 const CliTestResultItem = struct {
     result: CliTestResult,
     order: u32,
     region: base.Region,
+    detail_origin: CliTestDetailOrigin = .none,
+    /// Whether the result observes the program alone, so a later run of the
+    /// same checked sources under the same execution mode has it again. A
+    /// failure of the executing process (the interpreter running out of
+    /// memory) is not an observation of the program.
+    reusable: bool = true,
     /// Executing root that owns this inline observation, before coalescing.
     owner_order: ?u32 = null,
     inline_expect: bool = false,
@@ -12945,26 +13139,51 @@ const CliTestResultItem = struct {
     transcript: []const CliTestTranscriptEvent = &.{},
     failure_detail: ?[]const u8,
     failure_detail_visibility: CliTestFailureDetailVisibility = .always,
-    /// Whether execution completed with a source-language outcome. Backend
-    /// failures and incomplete execution are not reusable test outcomes.
-    cacheable: bool = true,
 };
 
 const CliModuleTestResult = struct {
     env: *const base.CommonEnv,
     path: []const u8,
     results: []const CliTestResultItem,
-    cached: bool,
 };
 
 const CliTestSourceModule = struct {
     env: ?*const ModuleEnv,
     common: *const base.CommonEnv,
     path: []const u8,
-    reports: CliTestReportMap = .{},
     name: []const u8 = "",
+    /// Content identity; never a checkout path or a package display name.
+    identity: [32]u8,
 };
-const CliTestSourceModuleMap = std.AutoHashMapUnmanaged([32]u8, CliTestSourceModule);
+const CliTestSourceModuleMap = struct {
+    // Workspace names select the current reporting occurrence only. They never
+    // enter persisted identities. Content and unit-link identities bind cached
+    // observations to those current occurrences.
+    modules: std.AutoHashMapUnmanaged([32]u8, CliTestSourceModule) = .{},
+    identities: std.AutoHashMapUnmanaged([32]u8, ?[32]u8) = .{},
+
+    fn deinit(self: *CliTestSourceModuleMap, allocator: Allocator) void {
+        self.modules.deinit(allocator);
+        self.identities.deinit(allocator);
+    }
+
+    fn bind(self: *CliTestSourceModuleMap, allocator: Allocator, identity: [32]u8, workspace: [32]u8) Allocator.Error!void {
+        const entry = try self.identities.getOrPut(allocator, identity);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = workspace;
+        } else if (entry.value_ptr.*) |existing| {
+            // Identical modules share code and reporting sites. Their first
+            // occurrence in the current plan owns diagnostics for that code.
+            // Distinct modules sharing a link name must use content names.
+            if (!std.mem.eql(u8, &self.modules.get(existing).?.identity, &self.modules.get(workspace).?.identity)) entry.value_ptr.* = null;
+        }
+    }
+
+    fn byIdentity(self: *const CliTestSourceModuleMap, identity: [32]u8) ?CliTestSourceModule {
+        const workspace = (self.identities.get(identity) orelse return null) orelse return null;
+        return self.modules.get(workspace);
+    }
+};
 
 const CliTestRunSummary = struct {
     passed: u32 = 0,
@@ -12974,7 +13193,6 @@ const CliTestRunSummary = struct {
     /// Checking diagnostics can occur outside tests or affect several tests.
     diagnostic_errors: usize = 0,
     modules_with_tests: u32 = 0,
-    cached_modules: u32 = 0,
 
     fn allPassed(self: CliTestRunSummary) bool {
         return self.failed == 0 and self.compiler_errors == 0 and self.diagnostic_errors == 0;
@@ -12985,7 +13203,6 @@ fn writeCliTestRunSummary(
     writer: *std.Io.Writer,
     summary: CliTestRunSummary,
     elapsed_ns: u64,
-    fully_cached: bool,
     use_color: bool,
 ) std.Io.Writer.Error!void {
     const all_passed = summary.allPassed();
@@ -12999,7 +13216,6 @@ fn writeCliTestRunSummary(
     try writer.writeAll(" in ");
     try formatElapsedTime(writer, elapsed_ns);
     try writer.writeByte('.');
-    if (fully_cached) try writer.writeAll(" (cached)");
 
     if (all_passed) {
         try writer.writeByte('\n');
@@ -13029,50 +13245,43 @@ fn writeCliTestRunSummary(
     }
 }
 
-test "issue 10624: roc test summaries share duration and cache formatting" {
+test "issue 10624: roc test summaries share duration formatting" {
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
 
     const cases = [_]struct {
         summary: CliTestRunSummary,
-        fully_cached: bool,
         expected: []const u8,
     }{
         .{
             .summary = .{ .passed = 3 },
-            .fully_cached = false,
             .expected = "All (3) tests passed in 1.2 ms.\n",
         },
         .{
             .summary = .{ .passed = 3 },
-            .fully_cached = true,
-            .expected = "All (3) tests passed in 1.2 ms. (cached)\n",
+            .expected = "All (3) tests passed in 1.2 ms.\n",
         },
         .{
             .summary = .{ .passed = 1, .failed = 1, .compiler_errors = 1 },
-            .fully_cached = false,
             .expected = "Ran 3 tests in 1.2 ms.:\n    1 passed\n    1 failed\n    1 compiler errors\n",
         },
         .{
             .summary = .{ .passed = 1, .failed = 1, .compiler_errors = 1 },
-            .fully_cached = true,
-            .expected = "Ran 3 tests in 1.2 ms. (cached):\n    1 passed\n    1 failed\n    1 compiler errors\n",
+            .expected = "Ran 3 tests in 1.2 ms.:\n    1 passed\n    1 failed\n    1 compiler errors\n",
         },
         .{
             .summary = .{ .passed = 2, .compiler_errors = 1, .diagnostic_errors = 2 },
-            .fully_cached = false,
             .expected = "Ran 3 tests in 1.2 ms.:\n    2 passed\n    0 failed\n    1 compiler errors\nCompilation failed with 2 errors.\n",
         },
         .{
             .summary = .{ .passed = 1, .diagnostic_errors = 1 },
-            .fully_cached = false,
             .expected = "Ran 1 tests in 1.2 ms.:\n    1 passed\n    0 failed\n    0 compiler errors\nCompilation failed with 1 error.\n",
         },
     };
 
     for (cases) |case| {
         output.clearRetainingCapacity();
-        try writeCliTestRunSummary(&output.writer, case.summary, 1_200_000, case.fully_cached, false);
+        try writeCliTestRunSummary(&output.writer, case.summary, 1_200_000, false);
         try std.testing.expectEqualStrings(case.expected, output.written());
     }
 }
@@ -13094,14 +13303,42 @@ const CliTestPlanModule = struct {
     test_roots: []check.CheckedArtifact.RootRequest,
     /// Complete reporting-plan slot for each source root, independent of the subset.
     result_indices: []u32,
-    cached_roots: []?[]CliTestResultItem = &.{},
+    /// For each source root, the index of its outcome in the module's
+    /// outcome file when that outcome is reused (design.md "Test outcome
+    /// files"); only roots without one run.
+    reused: []OptionalOutcomeIndex,
+    /// The module's outcome file, when this command caches test outcomes.
+    outcome_file: ?CliTestOutcomeFile = null,
 
-    fn uncachedCount(self: *const CliTestPlanModule) usize {
+    /// How many of the module's roots this command runs.
+    fn runCount(self: *const CliTestPlanModule) usize {
         var count: usize = 0;
-        for (self.cached_roots) |slot| if (slot == null) {
-            count += 1;
-        };
+        for (self.reused) |reused| count += @intFromBool(reused == .none);
         return count;
+    }
+
+    fn deinit(self: *CliTestPlanModule, allocator: Allocator) void {
+        allocator.free(self.test_roots);
+        allocator.free(self.result_indices);
+        allocator.free(self.reused);
+        if (self.outcome_file) |*file| file.deinit(allocator);
+    }
+};
+
+/// One module's outcome file as this command read it (design.md "Test
+/// outcome files").
+const CliTestOutcomeFile = struct {
+    key: [32]u8,
+    /// The outcomes the file records; none when there was no file.
+    outcomes: test_outcome_file.Outcomes,
+    /// The file's bytes, which `outcomes` borrow and the cache manager's
+    /// allocator owns.
+    bytes: ?[]const u8,
+    bytes_allocator: Allocator,
+
+    fn deinit(self: *CliTestOutcomeFile, allocator: Allocator) void {
+        test_outcome_file.free(allocator, self.outcomes);
+        if (self.bytes) |bytes| self.bytes_allocator.free(bytes);
     }
 };
 
@@ -13115,70 +13352,12 @@ const CliTestPlan = struct {
     symbol_names: []u8,
 
     fn deinit(self: *CliTestPlan, allocator: Allocator) void {
-        for (self.modules) |*module| {
-            allocator.free(module.test_roots);
-            allocator.free(module.result_indices);
-            for (module.cached_roots) |slot| if (slot) |results| deinitCliTestResultItems(allocator, results);
-            allocator.free(module.cached_roots);
-        }
+        for (self.modules) |*module| module.deinit(allocator);
         allocator.free(self.modules);
         allocator.free(self.entries);
         allocator.free(self.symbol_names);
     }
 };
-
-const CliTestCacheStats = struct {
-    modules_total: u64 = 0,
-    modules_cached: u64 = 0,
-    roots_total: u64 = 0,
-    roots_cached: u64 = 0,
-};
-
-fn cliTestCacheStats(plan: *const CliTestPlan) CliTestCacheStats {
-    var stats = CliTestCacheStats{
-        .modules_total = plan.modules.len,
-        .roots_total = plan.entries.len,
-    };
-    for (plan.modules) |module| {
-        const hits = module.test_roots.len - module.uncachedCount();
-        stats.roots_cached += hits;
-        if (hits == module.test_roots.len) stats.modules_cached += 1;
-    }
-    return stats;
-}
-
-fn cliTestCacheCounters(stats: CliTestCacheStats) [6]progress.Counter {
-    return .{
-        .{ .name = "Modules total", .count = stats.modules_total },
-        .{ .name = "Modules cached", .count = stats.modules_cached },
-        .{ .name = "Modules uncached", .count = stats.modules_total - stats.modules_cached },
-        .{ .name = "Roots total", .count = stats.roots_total },
-        .{ .name = "Roots cached", .count = stats.roots_cached },
-        .{ .name = "Roots uncached", .count = stats.roots_total - stats.roots_cached },
-    };
-}
-
-test "CLI test cache counters expose partial module and root hits" {
-    const counters = cliTestCacheCounters(.{
-        .modules_total = 46,
-        .modules_cached = 45,
-        .roots_total = 361,
-        .roots_cached = 356,
-    });
-
-    try std.testing.expectEqualStrings("Modules total", counters[0].name);
-    try std.testing.expectEqual(@as(u64, 46), counters[0].count);
-    try std.testing.expectEqualStrings("Modules cached", counters[1].name);
-    try std.testing.expectEqual(@as(u64, 45), counters[1].count);
-    try std.testing.expectEqualStrings("Modules uncached", counters[2].name);
-    try std.testing.expectEqual(@as(u64, 1), counters[2].count);
-    try std.testing.expectEqualStrings("Roots total", counters[3].name);
-    try std.testing.expectEqual(@as(u64, 361), counters[3].count);
-    try std.testing.expectEqualStrings("Roots cached", counters[4].name);
-    try std.testing.expectEqual(@as(u64, 356), counters[4].count);
-    try std.testing.expectEqualStrings("Roots uncached", counters[5].name);
-    try std.testing.expectEqual(@as(u64, 5), counters[5].count);
-}
 
 fn deinitCliTestResultItemPayload(allocator: Allocator, result: CliTestResultItem) void {
     deinitCliTestTranscriptEvents(allocator, result.transcript);
@@ -13222,306 +13401,6 @@ fn nameCliTestPlanSymbols(allocator: Allocator, entries: []CliTestPlanEntry) All
     return buffer;
 }
 
-const completed_test = @import("completed_test.zig");
-
-/// Owned for the command lifetime; finalization supplies semantic payloads in
-/// exactly the order in which it emits them on the ordinary path.
-const CliTestDebugCapture = struct {
-    allocator: Allocator,
-    messages: std.ArrayList([]const u8) = .empty,
-
-    fn observe(context: *anyopaque, message: []const u8) Allocator.Error!void {
-        const self: *@This() = @ptrCast(@alignCast(context));
-        try self.messages.append(self.allocator, try self.allocator.dupe(u8, message));
-    }
-};
-
-/// Resolution still runs on a complete hit. Hash the resolver's explicit
-/// graph, rather than discovering a closure from cached checked artifacts.
-fn cliCompletedTestSeed(allocator: Allocator, build: *BuildEnv, args: cli_args.TestArgs) Allocator.Error![32]u8 {
-    const Edge = struct { alias: []const u8, target: []const u8 };
-    const Package = struct { name: []const u8, kind: []const u8, root: []const u8, state: ?compile.watch_inputs.State, edges: []Edge };
-    var packages = try allocator.alloc(Package, build.packages.count());
-    var it = build.packages.valueIterator();
-    var index: usize = 0;
-    while (it.next()) |pkg| : (index += 1) {
-        const edges = try allocator.alloc(Edge, pkg.shorthands.count());
-        var aliases = pkg.shorthands.iterator();
-        var edge_index: usize = 0;
-        while (aliases.next()) |alias| : (edge_index += 1) edges[edge_index] = .{ .alias = alias.key_ptr.*, .target = alias.value_ptr.name };
-        std.mem.sort(Edge, edges, {}, struct {
-            fn less(_: void, a: Edge, b: Edge) bool {
-                return std.mem.lessThan(u8, a.alias, b.alias);
-            }
-        }.less);
-        packages[index] = .{ .name = pkg.name, .kind = @tagName(pkg.kind), .root = pkg.root_file, .state = pkg.root_file_state, .edges = edges };
-    }
-    std.mem.sort(Package, packages, {}, struct {
-        fn less(_: void, a: Package, b: Package) bool {
-            return std.mem.lessThan(u8, a.name, b.name);
-        }
-    }.less);
-    const bytes = try completed_test.encode(allocator, .{
-        .command = @as([]const u8, "test-explicit-owned-roots-v1"),
-        .compiler = @as([]const u8, build_options.compiler_compatibility_id),
-        .strategy = currentRuntimeSpecializationStrategy(args.specialization_strategy),
-        .opt = args.opt,
-        .target = RocTarget.detectNative(),
-        .cwd = build.cwd,
-        .root = build.discovered_root_abs,
-        .entry = build.entry_module_abs,
-        .root_url = args.root_source_url,
-        .main_url = args.main_source_url,
-        .packages = packages,
-    });
-    return completed_test.hash(bytes);
-}
-
-/// Locating the test cache directory needs a home directory; the rest of the
-/// completed-test cache work fails only on allocation.
-const CliCompletedTestError = Allocator.Error || error{NoHomeDirectory};
-
-fn cliCompletedTestDir(allocator: Allocator, manager: *CacheManager) CliCompletedTestError![]const u8 {
-    const test_dir = try manager.config.getTestCacheDir(allocator);
-    return std.fs.path.join(allocator, &.{ test_dir, "commands" });
-}
-
-fn cliCompletedTestKey(allocator: Allocator, seed: [32]u8, plan: completed_test.Plan) Allocator.Error![32]u8 {
-    return completed_test.hash(try completed_test.encode(allocator, .{ .seed = seed, .plan = plan }));
-}
-
-/// Read exactly the paths recorded by producers. Retain the bytes used for
-/// hashing so replay cannot bind reporting to a later version of a file.
-fn refreshCliCompletedTestInputs(
-    allocator: Allocator,
-    build: *BuildEnv,
-    plan: completed_test.Plan,
-    sources: *std.StringHashMapUnmanaged([]const u8),
-) Allocator.Error!bool {
-    for (plan.inputs) |*input| {
-        const path = try std.fs.path.resolve(allocator, &.{ build.cwd, input.path });
-        const bytes = build.filesystem.readFile(path, allocator) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.FileNotFound => {
-                input.state = .missing;
-                continue;
-            },
-            error.AccessDenied, error.StreamTooLong, error.IoError => return false,
-        };
-        input.state = .{ .hash = completed_test.hash(bytes) };
-        try sources.put(allocator, input.path, bytes);
-    }
-    for (plan.resolutions) |*resolution| {
-        const path = try std.fs.path.resolve(allocator, &.{ build.cwd, resolution.path });
-        const target = build.filesystem.canonicalize(path, allocator) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.FileNotFound, error.AccessDenied, error.IoError => return false,
-        };
-        resolution.target = try std.fs.path.relative(allocator, build.cwd, null, build.cwd, target);
-    }
-    return true;
-}
-
-/// A semantic outcome at the command boundary, with all payloads admitted and
-/// source lifetimes bound. No producer is run after this value is returned.
-const CliCompletedTest = struct {
-    record: completed_test.Record,
-    inputs: []const completed_test.Input,
-    module_results: []CliModuleTestResult,
-    total: CliTestRunSummary,
-
-    fn deinit(self: *@This(), allocator: Allocator) void {
-        for (self.module_results) |module| deinitCliTestResultItems(allocator, module.results);
-    }
-};
-
-fn loadCliCompletedTest(ctx: *CliCtx, arena: Allocator, build: *BuildEnv, seed: [32]u8) CliCompletedTestError!?CliCompletedTest {
-    const manager = build.cache_manager orelse return null;
-    const directory = try cliCompletedTestDir(arena, manager);
-    const plan_bytes = manager.loadFamilyBytes(.test_result, seed, directory) orelse return null;
-    defer ctx.gpa.free(plan_bytes);
-    const plan = (try completed_test.decode(arena, completed_test.Plan, plan_bytes)) orelse return null;
-    var sources = std.StringHashMapUnmanaged([]const u8){};
-    if (!try refreshCliCompletedTestInputs(arena, build, plan, &sources)) return null;
-    const key = try cliCompletedTestKey(arena, seed, plan);
-    const record_bytes = manager.loadFamilyBytes(.test_result, key, directory) orelse return null;
-    defer ctx.gpa.free(record_bytes);
-    const record = (try completed_test.decode(arena, completed_test.Record, record_bytes)) orelse return null;
-    if (!std.mem.eql(u8, &key, &record.input_key)) return null;
-
-    var source_modules = CliTestSourceModuleMap{};
-    const bound_sources = try arena.alloc(CliTestSourceModule, record.sources.len);
-    for (record.sources, bound_sources) |source, *bound| {
-        const bytes = sources.get(source.path) orelse return null;
-        const normalized = try base.source_utils.normalizeLineEndingsRealloc(arena, try arena.dupe(u8, bytes));
-        const common = try arena.create(base.CommonEnv);
-        common.* = try base.CommonEnv.init(arena, normalized);
-        try common.calcLineStarts(arena);
-        bound.* = .{ .env = null, .common = common, .path = try std.fs.path.resolve(arena, &.{ build.cwd, source.path }), .name = source.qualified_name, .reports = (try CliTestReportMap.init(arena, source.sites, normalized.len)) orelse return null };
-        const entry = try source_modules.getOrPut(arena, source.name);
-        if (entry.found_existing) return null;
-        entry.value_ptr.* = bound.*;
-    }
-    const test_dir = try manager.config.getTestCacheDir(arena);
-    var results = std.ArrayList(CliModuleTestResult).empty;
-    var accepted = false;
-    defer if (!accepted) {
-        for (results.items) |module| deinitCliTestResultItems(ctx.gpa, module.results);
-    };
-    for (record.modules) |module| {
-        if (module.source >= bound_sources.len) return null;
-        const source = bound_sources[module.source];
-        var merged = std.ArrayList(CliTestResultItem).empty;
-        var transferred = false;
-        defer if (!transferred) {
-            deinitCliTestResultItemPayloads(ctx.gpa, merged.items);
-            merged.deinit(ctx.gpa);
-        };
-        for (module.roots) |root| {
-            if (root.region.start.offset > root.region.end.offset or root.region.end.offset > source.common.source.len) return null;
-            const data = manager.loadFamilyBytes(.test_result, root.key, test_dir) orelse return null;
-            defer ctx.gpa.free(data);
-            if (!std.mem.eql(u8, &completed_test.hash(data), &root.payload_hash)) return null;
-            const cached = (try decodeCliTestOutcome(ctx.gpa, data, &source_modules, .{
-                .key = root.key,
-                .order = root.order,
-                .region = root.region,
-                .source = source,
-            })) orelse return null;
-            defer ctx.gpa.free(cached);
-            errdefer deinitCliTestResultItemPayloads(ctx.gpa, cached);
-            try merged.appendSlice(ctx.gpa, cached);
-        }
-        std.mem.sort(CliTestResultItem, merged.items, {}, struct {
-            fn less(_: void, a: CliTestResultItem, b: CliTestResultItem) bool {
-                if (a.inline_expect != b.inline_expect) return !a.inline_expect;
-                if (!a.inline_expect) return a.order < b.order;
-                return cliInlineResultLessThan({}, a, b);
-            }
-        }.less);
-        const owned = try merged.toOwnedSlice(ctx.gpa);
-        errdefer deinitCliTestResultItems(ctx.gpa, owned);
-        transferred = true;
-        try results.append(arena, .{ .env = source.common, .path = source.path, .results = owned, .cached = true });
-    }
-    var total = CliTestRunSummary{ .modules_with_tests = record.modules_with_tests, .cached_modules = record.modules_with_tests };
-    try coalesceInlineExpectResults(ctx.gpa, results.items, &total);
-    for (record.diagnostics) |*diagnostic| {
-        if (diagnostic.severity.isError()) return null;
-        try completed_test.mapDiagnosticPaths(arena, diagnostic, build.cwd, true);
-    }
-    accepted = true;
-    return .{ .record = record, .inputs = plan.inputs, .module_results = results.items, .total = total };
-}
-
-fn storeCliCompletedTest(
-    ctx: *CliCtx,
-    arena: Allocator,
-    build: *BuildEnv,
-    seed: [32]u8,
-    args: cli_args.TestArgs,
-    modules: []const BuildEnv.CompiledModuleInfo,
-    test_plan: *const CliTestPlan,
-    module_results: []const CliModuleTestResult,
-    debug_messages: []const []const u8,
-    diagnostics: []const BuildEnv.DrainedModuleReports,
-) CliCompletedTestError!void {
-    const manager = build.cache_manager orelse return;
-    for (module_results) |module| for (module.results) |result| {
-        if (!result.cacheable or result.result == .compiler_error) return;
-    };
-    const consumed = try build.collectConsumedInputStates(arena);
-    const inputs = try arena.alloc(completed_test.Input, consumed.len);
-    for (inputs, consumed) |*input, source| {
-        if (source.state == .unreadable) return;
-        input.* = .{ .path = try std.fs.path.relative(arena, build.cwd, null, build.cwd, source.path), .state = source.state };
-    }
-    std.mem.sort(completed_test.Input, inputs, {}, struct {
-        fn less(_: void, a: completed_test.Input, b: completed_test.Input) bool {
-            return std.mem.lessThan(u8, a.path, b.path);
-        }
-    }.less);
-    var resolutions = std.ArrayList(completed_test.Resolution).empty;
-    // These are the physical identities the import resolver actually admitted,
-    // not a fresh reconstruction of what checking might have resolved.
-    var packages = build.coordinator.?.packages.valueIterator();
-    while (packages.next()) |pkg| {
-        var paths = pkg.*.physical_module_paths.iterator();
-        while (paths.next()) |path| {
-            for (pkg.*.modules.items) |module| {
-                if (!std.mem.eql(u8, module.name, path.value_ptr.*)) continue;
-                try resolutions.append(arena, .{
-                    .path = try std.fs.path.relative(arena, build.cwd, null, build.cwd, module.path),
-                    .target = try std.fs.path.relative(arena, build.cwd, null, build.cwd, path.key_ptr.*),
-                });
-                break;
-            }
-        }
-    }
-    std.mem.sort(completed_test.Resolution, resolutions.items, {}, struct {
-        fn less(_: void, a: completed_test.Resolution, b: completed_test.Resolution) bool {
-            return std.mem.lessThan(u8, a.path, b.path);
-        }
-    }.less);
-    const plan = completed_test.Plan{ .inputs = inputs, .resolutions = resolutions.items };
-    const key = try cliCompletedTestKey(arena, seed, plan);
-    const plan_bytes = try completed_test.encode(arena, plan);
-    var current_sources = std.StringHashMapUnmanaged([]const u8){};
-    if (!try refreshCliCompletedTestInputs(arena, build, plan, &current_sources)) return;
-    if (!std.mem.eql(u8, &key, &try cliCompletedTestKey(arena, seed, plan))) return;
-
-    const sources = try arena.alloc(completed_test.Source, modules.len);
-    for (sources, modules) |*source, module| source.* = .{
-        .name = completed_test.hash(module.semantic.env.qualifiedModuleName()),
-        .qualified_name = module.semantic.env.qualifiedModuleName(),
-        .sites = if (module.semantic.checked_artifact) |artifact| artifact.compile_time_root_identities.test_report_sites else &.{},
-        .path = try std.fs.path.relative(arena, build.cwd, null, build.cwd, module.path),
-    };
-    const result_modules = try arena.alloc(completed_test.Module, test_plan.modules.len);
-    const test_dir = try manager.config.getTestCacheDir(arena);
-    for (result_modules, test_plan.modules) |*record, planned| {
-        const roots = try arena.alloc(completed_test.Root, planned.test_roots.len);
-        for (roots, planned.test_roots) |*shape, root| {
-            const result_key = cliTestOutcomeKey(planned.artifact, root, currentRuntimeSpecializationStrategy(args.specialization_strategy), args.opt);
-            // Reference only durable, independently validated outcomes.
-            const data = manager.loadFamilyBytes(.test_result, result_key, test_dir) orelse return;
-            defer ctx.gpa.free(data);
-            shape.* = .{ .order = root.order, .region = testRootRegion(planned.module.semantic.env, root.source), .key = result_key, .payload_hash = completed_test.hash(data) };
-        }
-        const source_index = for (modules, 0..) |module, i| {
-            if (module.semantic.env == planned.module.semantic.env) break i;
-        } else base.invariant("test plan module absent from command sources", .{});
-        record.* = .{ .source = std.math.cast(u32, source_index) orelse return error.OutOfMemory, .roots = roots };
-    }
-    var reports = std.ArrayList(completed_test.Diagnostic).empty;
-    for (diagnostics) |module| for (module.reports) |*report| {
-        if (report.severity.isError()) return;
-        try reports.append(arena, completed_test.Diagnostic.fromReport(report));
-    };
-    // Clone the structured documents into record storage before rebasing paths.
-    const report_bytes = try completed_test.encode(arena, reports.items);
-    const portable_reports = (try completed_test.decode(arena, []completed_test.Diagnostic, report_bytes)).?;
-    for (portable_reports) |*report| try completed_test.mapDiagnosticPaths(arena, report, build.cwd, false);
-    const record = completed_test.Record{
-        .input_key = key,
-        .sources = sources,
-        .modules = result_modules,
-        .debug_messages = debug_messages,
-        .diagnostics = portable_reports,
-        .modules_with_tests = test_plan.modules_with_tests,
-    };
-    const bytes = try completed_test.encode(arena, record);
-    const directory = try cliCompletedTestDir(arena, manager);
-    manager.storeFamilyBytes(.test_result, key, bytes, directory, "completed test command");
-    // Publish the input plan only once its complete outcome is readable.
-    const durable = manager.loadFamilyBytes(.test_result, key, directory) orelse return;
-    defer ctx.gpa.free(durable);
-    if (!std.mem.eql(u8, bytes, durable)) return;
-    manager.storeFamilyBytes(.test_result, seed, plan_bytes, directory, "test command inputs");
-}
-
-const cli_test_cache_magic = "ROC_TEST_OUTCOMES_V3";
-
 fn appendU32(bytes: *std.ArrayList(u8), allocator: std.mem.Allocator, value: u32) Allocator.Error!void {
     var buf: [4]u8 = undefined;
     std.mem.writeInt(u32, &buf, value, .little);
@@ -13535,19 +13414,6 @@ fn readU32(bytes: []const u8, offset: *usize) ?u32 {
     return value;
 }
 
-fn appendU64(bytes: *std.ArrayList(u8), allocator: std.mem.Allocator, value: u64) Allocator.Error!void {
-    var buf: [8]u8 = undefined;
-    std.mem.writeInt(u64, &buf, value, .little);
-    try bytes.appendSlice(allocator, &buf);
-}
-
-fn readU64(bytes: []const u8, offset: *usize) ?u64 {
-    if (offset.* + 8 > bytes.len) return null;
-    const value = std.mem.readInt(u64, bytes[offset.*..][0..8], .little);
-    offset.* += 8;
-    return value;
-}
-
 fn readU8(bytes: []const u8, offset: *usize) ?u8 {
     if (offset.* >= bytes.len) return null;
     const value = bytes[offset.*];
@@ -13555,45 +13421,30 @@ fn readU8(bytes: []const u8, offset: *usize) ?u8 {
     return value;
 }
 
-fn cliTestTranscriptEventPayload(event: CliTestTranscriptEvent) []const u8 {
-    return event.payload;
-}
-
-fn cliTestCacheKey(
-    artifact_key: check.CheckedArtifact.CheckedModuleArtifactKey,
-    specialization_strategy: base.SpecializationStrategy,
-    opt: cli_args.OptLevel,
-) [32]u8 {
-    var hasher = base.Sha256.init(.{});
-    hasher.update(cli_test_cache_magic);
-    hasher.update(build_options.compiler_compatibility_id);
-    hasher.update(@tagName(specialization_strategy));
-    // A result records what one execution mode did with the tests, including
-    // how long they ran and whether they exhausted its resources.
-    hasher.update(@tagName(opt));
-    hasher.update(&artifact_key.bytes);
-    var out: [32]u8 = undefined;
-    hasher.final(&out);
-    return out;
-}
-
-test "CLI test cache key includes specialization strategy" {
-    const artifact_key: check.CheckedArtifact.CheckedModuleArtifactKey = .{
-        .bytes = @as([32]u8, @splat(0x5a)),
-    };
-    const lss_key = cliTestCacheKey(artifact_key, .lss, .dev);
-    const boxy_key = cliTestCacheKey(artifact_key, .boxy, .dev);
-    try std.testing.expect(!std.mem.eql(u8, &lss_key, &boxy_key));
-}
-
-test "CLI test cache key includes execution mode" {
-    const artifact_key: check.CheckedArtifact.CheckedModuleArtifactKey = .{
-        .bytes = @as([32]u8, @splat(0x5a)),
-    };
-    const dev_key = cliTestCacheKey(artifact_key, .lss, .dev);
-    inline for (.{ cli_args.OptLevel.interpreter, cli_args.OptLevel.size, cli_args.OptLevel.speed }) |opt| {
-        const other_key = cliTestCacheKey(artifact_key, .lss, opt);
-        try std.testing.expect(!std.mem.eql(u8, &dev_key, &other_key));
+test "test source identities rebind across checkouts and disambiguate link names" {
+    const allocator = std.testing.allocator;
+    var common = try base.CommonEnv.init(allocator, "expect True");
+    defer common.deinit(allocator);
+    const identity: [32]u8 = @splat(1);
+    const link: [32]u8 = @splat(2);
+    for ([_][]const u8{ "/checkout-one/Main.roc", "/elsewhere/checkout-two/Main.roc" }) |path| {
+        var sources: CliTestSourceModuleMap = .{};
+        defer sources.deinit(allocator);
+        const workspace = compile.watch_inputs.hashBytes(path);
+        try sources.modules.put(allocator, workspace, .{ .env = null, .common = &common, .path = path, .identity = identity });
+        try sources.bind(allocator, identity, workspace);
+        try sources.bind(allocator, link, workspace);
+        try std.testing.expectEqualStrings(path, sources.byIdentity(identity).?.path);
+        try std.testing.expectEqualStrings(path, sources.byIdentity(link).?.path);
+        // A second version can have the same interface but different content.
+        const other_identity: [32]u8 = @splat(3);
+        const other_workspace: [32]u8 = @splat(4);
+        try sources.modules.put(allocator, other_workspace, .{ .env = null, .common = &common, .path = "other/Main.roc", .identity = other_identity });
+        try sources.bind(allocator, other_identity, other_workspace);
+        try sources.bind(allocator, link, other_workspace);
+        try std.testing.expect(sources.byIdentity(link) == null);
+        try std.testing.expectEqualStrings(path, sources.byIdentity(identity).?.path);
+        try std.testing.expectEqualStrings("other/Main.roc", sources.byIdentity(other_identity).?.path);
     }
 }
 
@@ -13610,403 +13461,6 @@ fn summarizeTestResults(results: []const CliTestResultItem) CliTestRunSummary {
     return summary;
 }
 
-fn cliTestOutcomeKey(artifact: *const check.CheckedArtifact.CheckedModuleArtifact, root: check.CheckedArtifact.RootRequest, strategy: base.SpecializationStrategy, opt: cli_args.OptLevel) [32]u8 {
-    const id = root.compile_time_root orelse base.invariant("test request has no checked root identity", .{});
-    const identity = artifact.compile_time_root_identities.test_rows[@backingInt(id)];
-    var hasher = base.Sha256.init(.{});
-    hasher.update(&identity.value);
-    if (artifact.checking_context_identity.platform_app_relation) |relation| hasher.update(&relation.bytes);
-    hasher.update(@tagName(RocTarget.detectNative()));
-    return cliTestCacheKey(.{ .bytes = hasher.finalResult() }, strategy, opt);
-}
-
-/// The current checked pass owns both directions. Duplicate identities at
-/// different regions are ambiguous; they never select an arbitrary occurrence.
-const CliTestReportMap = struct {
-    by_region: std.AutoHashMapUnmanaged(base.Region, ?[32]u8) = .empty,
-    by_identity: std.AutoHashMapUnmanaged([32]u8, ?base.Region) = .empty,
-
-    fn init(allocator: Allocator, sites: []const completed_test.ReportSite, source_len: usize) Allocator.Error!?CliTestReportMap {
-        var map = CliTestReportMap{};
-        errdefer map.deinit(allocator);
-        for (sites) |site| {
-            if (site.region().start.offset > site.region().end.offset or site.region().end.offset > source_len) {
-                map.deinit(allocator);
-                return null;
-            }
-            const region = try map.by_region.getOrPut(allocator, site.region());
-            if (!region.found_existing) region.value_ptr.* = site.identity else if (region.value_ptr.*) |old| {
-                if (!std.mem.eql(u8, &old, &site.identity)) region.value_ptr.* = null;
-            }
-            const identity = try map.by_identity.getOrPut(allocator, site.identity);
-            if (!identity.found_existing) identity.value_ptr.* = site.region() else if (identity.value_ptr.*) |old| {
-                if (!old.eq(site.region())) identity.value_ptr.* = null;
-            }
-        }
-        return map;
-    }
-
-    fn deinit(self: *CliTestReportMap, allocator: Allocator) void {
-        self.by_region.deinit(allocator);
-        self.by_identity.deinit(allocator);
-    }
-};
-
-const CliTestOccurrence = struct {
-    key: [32]u8,
-    order: u32,
-    region: base.Region,
-    source: CliTestSourceModule,
-};
-
-fn storeCliTestOutcomeInCache(
-    ctx: *CliCtx,
-    cache_manager: ?*CacheManager,
-    artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
-    specialization_strategy: base.SpecializationStrategy,
-    opt: cli_args.OptLevel,
-    root: check.CheckedArtifact.RootRequest,
-    results: []const CliTestResultItem,
-    source_modules: *const CliTestSourceModuleMap,
-) (Allocator.Error || error{NoHomeDirectory})!void {
-    const manager = cache_manager orelse return;
-    for (results) |result| {
-        if (!result.cacheable or result.result == .compiler_error) return;
-    }
-
-    const outcome_key = cliTestOutcomeKey(artifact, root, specialization_strategy, opt);
-    var bytes = std.ArrayList(u8).empty;
-    defer bytes.deinit(ctx.gpa);
-    try bytes.appendSlice(ctx.gpa, cli_test_cache_magic);
-    try bytes.appendSlice(ctx.gpa, &outcome_key);
-    const root_region = testRootRegion(artifact.moduleEnvConst(), root.source);
-
-    try appendU32(&bytes, ctx.gpa, std.math.cast(u32, results.len) orelse return error.OutOfMemory);
-    for (results) |result| {
-        std.debug.assert(!result.inline_suppressed);
-        try bytes.append(ctx.gpa, @intFromBool(result.inline_expect));
-        try appendU64(&bytes, ctx.gpa, result.inline_passed);
-        try appendU64(&bytes, ctx.gpa, result.inline_failed);
-        const source_env = result.source_env orelse artifact.moduleEnvConst();
-        const source_id = completed_test.hash(source_env.qualifiedModuleName());
-        const source = source_modules.get(source_id) orelse return;
-        // Root-relative spans instantiate at this occurrence, including duplicate
-        // bodies. Other sites must resolve through the checked producer's map.
-        const relative = source_env == artifact.moduleEnvConst() and
-            result.region.start.offset >= root_region.start.offset and result.region.end.offset <= root_region.end.offset;
-        try bytes.append(ctx.gpa, @intFromBool(relative));
-        if (relative) {
-            try appendU32(&bytes, ctx.gpa, result.region.start.offset - root_region.start.offset);
-            try appendU32(&bytes, ctx.gpa, result.region.end.offset - root_region.start.offset);
-        } else {
-            const site = (source.reports.by_region.get(result.region) orelse return) orelse return;
-            try bytes.appendSlice(ctx.gpa, &source_id);
-            try bytes.appendSlice(ctx.gpa, &site);
-        }
-        try bytes.append(ctx.gpa, switch (result.result) {
-            .passed => 0,
-            .failed => 1,
-            .compiler_error => 2,
-        });
-        try appendU32(&bytes, ctx.gpa, std.math.cast(u32, result.transcript.len) orelse return error.OutOfMemory);
-        for (result.transcript) |event| {
-            try bytes.append(ctx.gpa, @backingInt(event.kind));
-            try bytes.append(ctx.gpa, @backingInt(event.stream));
-            const payload = cliTestTranscriptEventPayload(event);
-            try appendU32(&bytes, ctx.gpa, std.math.cast(u32, payload.len) orelse return error.OutOfMemory);
-            try bytes.appendSlice(ctx.gpa, payload);
-        }
-        if (result.failure_detail) |message| {
-            try bytes.append(ctx.gpa, 1);
-            try bytes.append(ctx.gpa, @backingInt(result.failure_detail_visibility));
-            try appendU32(&bytes, ctx.gpa, std.math.cast(u32, message.len) orelse return error.OutOfMemory);
-            try bytes.appendSlice(ctx.gpa, message);
-        } else {
-            try bytes.append(ctx.gpa, 0);
-        }
-    }
-
-    const entries_dir = try manager.config.getTestCacheDir(ctx.gpa);
-    defer ctx.gpa.free(entries_dir);
-    try bytes.appendSlice(ctx.gpa, &completed_test.hash(bytes.items));
-    manager.storeFamilyBytes(.test_result, outcome_key, bytes.items, entries_dir, artifact.moduleEnvConst().module_name);
-}
-
-fn loadCliTestTranscriptEvents(
-    allocator: Allocator,
-    data: []const u8,
-    offset: *usize,
-) Allocator.Error!?[]CliTestTranscriptEvent {
-    const count = readU32(data, offset) orelse return null;
-    if (count == 0) return &.{};
-
-    var events = std.ArrayList(CliTestTranscriptEvent).empty;
-    var events_owned = false;
-    defer {
-        if (!events_owned) {
-            for (events.items) |event| allocator.free(event.payload);
-            events.deinit(allocator);
-        }
-    }
-
-    for (0..@as(usize, @intCast(count))) |_| {
-        const kind_raw = readU8(data, offset) orelse return null;
-        const kind: CliTestTranscriptEventKind = switch (kind_raw) {
-            0 => .dbg,
-            1 => .expect_failed,
-            2 => .crashed,
-            3 => .crash_diagnostic,
-            else => return null,
-        };
-        const stream_raw = readU8(data, offset) orelse return null;
-        const stream: CliTestTranscriptStream = switch (stream_raw) {
-            0 => .stdout,
-            1 => .stderr,
-            else => return null,
-        };
-        const payload_len = readU32(data, offset) orelse return null;
-        const payload_len_usize: usize = @intCast(payload_len);
-        if (payload_len_usize > data.len - offset.*) return null;
-        const payload = try allocator.dupe(u8, data[offset.*..][0..payload_len_usize]);
-        offset.* += payload_len_usize;
-        errdefer allocator.free(payload);
-        try events.append(allocator, .{
-            .stream = stream,
-            .kind = kind,
-            .payload = payload,
-        });
-    }
-
-    const owned = try events.toOwnedSlice(allocator);
-    events_owned = true;
-    return owned;
-}
-
-fn loadCachedCliTestOutcome(
-    ctx: *CliCtx,
-    cache_manager: ?*CacheManager,
-    artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
-    specialization_strategy: base.SpecializationStrategy,
-    opt: cli_args.OptLevel,
-    module: BuildEnv.CompiledModuleInfo,
-    source_modules: *const CliTestSourceModuleMap,
-    root: check.CheckedArtifact.RootRequest,
-) (Allocator.Error || error{NoHomeDirectory})!?[]CliTestResultItem {
-    const manager = cache_manager orelse return null;
-
-    const entries_dir = try manager.config.getTestCacheDir(ctx.gpa);
-    defer ctx.gpa.free(entries_dir);
-    const outcome_key = cliTestOutcomeKey(artifact, root, specialization_strategy, opt);
-    const raw_data = manager.loadFamilyBytes(.test_result, outcome_key, entries_dir) orelse return null;
-    defer ctx.gpa.free(raw_data);
-    const source = source_modules.get(completed_test.hash(module.semantic.env.qualifiedModuleName())) orelse
-        base.invariant("test occurrence has no current source", .{});
-    return decodeCliTestOutcome(ctx.gpa, raw_data, source_modules, .{
-        .key = outcome_key,
-        .order = root.order,
-        .region = testRootRegion(module.semantic.env, root.source),
-        .source = source,
-    });
-}
-
-fn decodeCliTestOutcome(allocator: Allocator, raw_data: []const u8, source_modules: *const CliTestSourceModuleMap, occurrence: CliTestOccurrence) Allocator.Error!?[]CliTestResultItem {
-    if (raw_data.len < 32) return null;
-    const data = raw_data[0 .. raw_data.len - 32];
-    var checksum = base.Sha256.init(.{});
-    checksum.update(data);
-    if (!std.mem.eql(u8, &checksum.finalResult(), raw_data[raw_data.len - 32 ..])) return null;
-
-    var offset: usize = 0;
-    if (data.len < cli_test_cache_magic.len) return null;
-    if (!std.mem.eql(u8, data[0..cli_test_cache_magic.len], cli_test_cache_magic)) return null;
-    offset += cli_test_cache_magic.len;
-    if (data.len - offset < 32) return null;
-    if (!std.mem.eql(u8, data[offset..][0..32], &occurrence.key)) return null;
-    offset += 32;
-    const root_region = occurrence.region;
-    if (root_region.start.offset > root_region.end.offset or root_region.end.offset > occurrence.source.common.source.len) return null;
-    const count = readU32(data, &offset) orelse return null;
-    if (count < 1 or count > data.len - offset) return null;
-
-    var results = std.ArrayList(CliTestResultItem).empty;
-    var results_owned_by_module = false;
-    defer {
-        if (!results_owned_by_module) {
-            deinitCliTestResultItemPayloads(allocator, results.items);
-            results.deinit(allocator);
-        }
-    }
-
-    var root_index: usize = 0;
-    for (0..@as(usize, @intCast(count))) |_| {
-        const inline_expect = switch (readU8(data, &offset) orelse return null) {
-            0 => false,
-            1 => true,
-            else => return null,
-        };
-        const inline_passed = readU64(data, &offset) orelse return null;
-        const inline_failed = readU64(data, &offset) orelse return null;
-        if (inline_expect != (inline_passed +| inline_failed != 0)) return null;
-        if (inline_expect and root_index == 0) return null;
-        const relative = readU8(data, &offset) orelse return null;
-        var source = occurrence.source;
-        const region: base.Region = switch (relative) {
-            1 => blk: {
-                const start = readU32(data, &offset) orelse return null;
-                const end = readU32(data, &offset) orelse return null;
-                if (start > end or end > root_region.end.offset - root_region.start.offset) return null;
-                break :blk base.Region.from_raw_offsets(root_region.start.offset + start, root_region.start.offset + end);
-            },
-            0 => blk: {
-                if (data.len - offset < 64) return null;
-                source = source_modules.get(data[offset..][0..32].*) orelse return null;
-                const site = data[offset + 32 ..][0..32].*;
-                offset += 64;
-                break :blk (source.reports.by_identity.get(site) orelse return null) orelse return null;
-            },
-            else => return null,
-        };
-        const order = occurrence.order;
-        if (!inline_expect) {
-            if (root_index >= 1) return null;
-            root_index += 1;
-        }
-
-        const result_tag = readU8(data, &offset) orelse return null;
-        const result: CliTestResult = switch (result_tag) {
-            0 => .passed,
-            1 => .failed,
-            2 => return null,
-            else => return null,
-        };
-        if (inline_expect and (result == .failed) != (inline_failed != 0)) return null;
-        const transcript = (try loadCliTestTranscriptEvents(allocator, data, &offset)) orelse return null;
-        var transcript_owned_by_result = false;
-        defer {
-            if (!transcript_owned_by_result) deinitCliTestTranscriptEvents(allocator, transcript);
-        }
-
-        const has_message = readU8(data, &offset) orelse return null;
-        if (has_message > 1) return null;
-
-        if (region.end.offset > source.common.source.len) return null;
-
-        var visibility: CliTestFailureDetailVisibility = .always;
-        const message = if (has_message == 0) null else blk: {
-            if (offset >= data.len) return null;
-            visibility = switch (data[offset]) {
-                0 => .always,
-                1 => .verbose_only,
-                else => return null,
-            };
-            offset += 1;
-            const message_len = readU32(data, &offset) orelse return null;
-            const message_len_usize: usize = @intCast(message_len);
-            if (message_len_usize > data.len - offset) return null;
-            const message = try allocator.dupe(u8, data[offset..][0..message_len_usize]);
-            offset += message_len_usize;
-            break :blk message;
-        };
-
-        errdefer if (message) |owned| allocator.free(owned);
-        try results.append(allocator, .{
-            .result = result,
-            .order = order,
-            .region = region,
-            .owner_order = if (inline_expect) order else null,
-            .inline_expect = inline_expect,
-            .inline_passed = inline_passed,
-            .inline_failed = inline_failed,
-            .source_env = source.env,
-            .source_common = source.common,
-            .source_name = source.name,
-            .source_path = source.path,
-            .transcript = transcript,
-            .failure_detail = message,
-            .failure_detail_visibility = visibility,
-        });
-        transcript_owned_by_result = true;
-    }
-    if (root_index != 1) return null;
-    if (offset != data.len) return null;
-
-    const owned_results = try results.toOwnedSlice(allocator);
-    errdefer {
-        deinitCliTestResultItems(allocator, owned_results);
-    }
-    results_owned_by_module = true;
-    return owned_results;
-}
-
-test "relocatable outcomes bind duplicates and reject incomplete reporting atomically" {
-    const allocator = std.testing.allocator;
-    var common = try base.CommonEnv.init(allocator, "\n\nexpect True\nexpect True\n");
-    defer common.deinit(allocator);
-    const source_id = completed_test.hash("Main");
-    const site_id = completed_test.hash("helper observation");
-    var source = CliTestSourceModule{ .env = null, .common = &common, .path = "current/Main.roc" };
-    source.reports = (try CliTestReportMap.init(allocator, &.{
-        .{ .identity = site_id, .start = 4, .end = 8 },
-        .{ .identity = site_id, .start = 4, .end = 8 },
-    }, common.source.len)).?;
-    defer source.reports.deinit(allocator);
-    var sources = CliTestSourceModuleMap{};
-    defer sources.deinit(allocator);
-    try sources.put(allocator, source_id, source);
-    var bytes = std.ArrayList(u8).empty;
-    defer bytes.deinit(allocator);
-    const key = completed_test.hash("outcome");
-    try bytes.appendSlice(allocator, cli_test_cache_magic);
-    try bytes.appendSlice(allocator, &key);
-    try appendU32(&bytes, allocator, 2);
-    for (0..2) |index| {
-        try bytes.append(allocator, @intFromBool(index == 1));
-        try appendU64(&bytes, allocator, if (index == 1) 1 else 0);
-        try appendU64(&bytes, allocator, 0);
-        try bytes.append(allocator, @intFromBool(index == 0));
-        if (index == 0) {
-            try appendU32(&bytes, allocator, 0);
-            try appendU32(&bytes, allocator, 4);
-        } else {
-            try bytes.appendSlice(allocator, &source_id);
-            try bytes.appendSlice(allocator, &site_id);
-        }
-        try bytes.append(allocator, 0); // passed
-        try appendU32(&bytes, allocator, 1); // one raw dbg event
-        try bytes.appendSlice(allocator, &.{ 0, 1 }); // dbg, stderr
-        const payload = "old/Main.roc:123 is user output";
-        try appendU32(&bytes, allocator, payload.len);
-        try bytes.appendSlice(allocator, payload);
-        try bytes.append(allocator, 0); // no failure detail
-    }
-    const digest = completed_test.hash(bytes.items);
-    try bytes.appendSlice(allocator, &digest);
-    for ([_]u32{ 2, 14 }) |start| {
-        const occurrence = CliTestOccurrence{ .key = key, .order = start, .region = base.Region.from_raw_offsets(start, start + 4), .source = source };
-        const results = (try decodeCliTestOutcome(allocator, bytes.items, &sources, occurrence)).?;
-        defer deinitCliTestResultItems(allocator, results);
-        try std.testing.expectEqual(start, results[0].region.start.offset);
-        try std.testing.expectEqual(start, results[0].order);
-        try std.testing.expectEqual(@as(u32, 4), results[1].region.start.offset);
-        try std.testing.expectEqualStrings("current/Main.roc", results[1].source_path.?);
-        try std.testing.expectEqualStrings("old/Main.roc:123 is user output", results[0].transcript[0].payload);
-    }
-    const occurrence = CliTestOccurrence{ .key = key, .order = 0, .region = base.Region.from_raw_offsets(2, 6), .source = source };
-    for (0..bytes.items.len) |len| try std.testing.expect(try decodeCliTestOutcome(allocator, bytes.items[0..len], &sources, occurrence) == null);
-    // The first result has already been decoded when the second reference
-    // fails; no partially owned result or transcript escapes the decoder.
-    sources.getPtr(source_id).?.reports.by_identity.getPtr(site_id).?.* = null;
-    try std.testing.expect(try decodeCliTestOutcome(allocator, bytes.items, &sources, occurrence) == null);
-    _ = sources.remove(source_id);
-    try std.testing.expect(try decodeCliTestOutcome(allocator, bytes.items, &sources, occurrence) == null);
-    var ambiguous = (try CliTestReportMap.init(allocator, &.{
-        .{ .identity = site_id, .start = 4, .end = 8 },
-        .{ .identity = site_id, .start = 14, .end = 18 },
-    }, common.source.len)).?;
-    defer ambiguous.deinit(allocator);
-    try std.testing.expect(ambiguous.by_identity.get(site_id).? == null);
-}
-
 fn collectTestRootRequests(
     allocator: std.mem.Allocator,
     artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
@@ -14014,8 +13468,8 @@ fn collectTestRootRequests(
     var roots = std.ArrayList(check.CheckedArtifact.RootRequest).empty;
     errdefer roots.deinit(allocator);
 
-    for (artifact.root_requests.requests) |root| {
-        if (root.kind != .test_expect) continue;
+    for (artifact.root_requests.requests.items()) |root| {
+        if (root.kind != .test_expect or root.requires_pairing) continue;
         try roots.append(allocator, root);
     }
 
@@ -14031,10 +13485,7 @@ fn buildCliTestPlan(
     var entries = std.ArrayList(CliTestPlanEntry).empty;
     var modules_with_tests: u32 = 0;
     errdefer {
-        for (planned_modules.items) |*module| {
-            ctx.gpa.free(module.test_roots);
-            ctx.gpa.free(module.result_indices);
-        }
+        for (planned_modules.items) |*module| module.deinit(ctx.gpa);
         planned_modules.deinit(ctx.gpa);
         entries.deinit(ctx.gpa);
     }
@@ -14059,14 +13510,24 @@ fn buildCliTestPlan(
         // the checker's diagnostic is its only report.
         var checking_results = std.ArrayList(CliTestResultItem).empty;
         defer checking_results.deinit(ctx.gpa);
-        for (artifact.compile_time_roots.roots) |root| {
+        for (artifact.compile_time_roots.roots.items()) |root| {
             if (root.kind != .expect or root.request_eligibility != .ineligible) continue;
-            std.debug.assert(artifact.checked_bodies.exprContainsDiagnosticError(root.expr));
             try checking_results.append(ctx.gpa, .{
                 .result = .compiler_error,
                 .order = @backingInt(root.id),
                 .region = testRootRegion(module.semantic.env, root.source),
                 .failure_detail = null,
+            });
+        }
+        // `roc test` pairs no platform with an app, so an expect that reads a
+        // value the platform `requires` has nothing to read and cannot run.
+        for (artifact.root_requests.requests.items()) |root| {
+            if (root.kind != .test_expect or !root.requires_pairing) continue;
+            try checking_results.append(ctx.gpa, .{
+                .result = .compiler_error,
+                .order = root.order,
+                .region = testRootRegion(module.semantic.env, root.source),
+                .failure_detail = try ctx.gpa.dupe(u8, "This expect reads a value the platform requires from its app, and `roc test` runs platform expects without an app."),
             });
         }
         if (test_roots.len != 0 or checking_results.items.len != 0) modules_with_tests += 1;
@@ -14077,7 +13538,6 @@ fn buildCliTestPlan(
                 .env = &module.semantic.env.common,
                 .path = module.path,
                 .results = results,
-                .cached = false,
             });
         }
         if (test_roots.len == 0) {
@@ -14087,6 +13547,9 @@ fn buildCliTestPlan(
 
         const result_indices = try ctx.gpa.alloc(u32, test_roots.len);
         errdefer ctx.gpa.free(result_indices);
+        const reused = try ctx.gpa.alloc(OptionalOutcomeIndex, test_roots.len);
+        errdefer ctx.gpa.free(reused);
+        @memset(reused, .none);
         for (test_roots, result_indices, 0..) |root, *result_slot, root_index| {
             const result_index: u32 = @intCast(entries.items.len);
             result_slot.* = result_index;
@@ -14107,29 +13570,19 @@ fn buildCliTestPlan(
             .artifact = artifact,
             .test_roots = test_roots,
             .result_indices = result_indices,
+            .reused = reused,
         });
     }
 
     const owned_modules = try planned_modules.toOwnedSlice(ctx.gpa);
     errdefer {
-        for (owned_modules) |*module| {
-            ctx.gpa.free(module.test_roots);
-            ctx.gpa.free(module.result_indices);
-        }
+        for (owned_modules) |*module| module.deinit(ctx.gpa);
         ctx.gpa.free(owned_modules);
     }
     const owned_entries = try entries.toOwnedSlice(ctx.gpa);
     errdefer ctx.gpa.free(owned_entries);
     const symbol_names = try nameCliTestPlanSymbols(ctx.gpa, owned_entries);
     errdefer ctx.gpa.free(symbol_names);
-    var initialized: usize = 0;
-    errdefer for (owned_modules[0..initialized]) |module| ctx.gpa.free(module.cached_roots);
-    for (owned_modules) |*module| {
-        module.cached_roots = try ctx.gpa.alloc(?[]CliTestResultItem, module.test_roots.len);
-        @memset(module.cached_roots, null);
-        initialized += 1;
-    }
-
     return .{
         .modules_with_tests = modules_with_tests,
         .modules = owned_modules,
@@ -14144,10 +13597,257 @@ fn testRootRegion(
 ) base.Region {
     return switch (source) {
         .statement => |statement| env.store.getStatementRegion(statement),
-        .def, .expr, .required_binding, .hoisted => {
+        .def, .expr, .required_binding, .hoisted, .literal, .literal_argument => {
             base.invariant("CLI test invariant violated: test root was not published from an expect statement", .{});
         },
     };
+}
+
+/// The directory group of every test outcome file.
+const cli_test_outcome_scope = "test outcomes";
+
+/// The identity of a module's outcome file (design.md "Test outcome files").
+fn cliTestOutcomeFileKey(artifact: *const check.CheckedArtifact.CheckedModuleArtifact, strategy: base.SpecializationStrategy, opt: cli_args.OptLevel) [32]u8 {
+    const inputs = test_outcome_file.Inputs{
+        .artifact_key = artifact.key.bytes,
+        .compiler = build_options.compiler_compatibility_id,
+        .target = @tagName(RocTarget.detectNative()),
+        .strategy = @tagName(strategy),
+        .opt = @tagName(opt),
+    };
+    return inputs.key();
+}
+
+fn compareTestRootOrder(target: u32, outcome: test_outcome_file.Outcome) std.math.Order {
+    return std.math.order(target, outcome.order);
+}
+
+/// Read every planned module's outcome file and reuse the outcome of each
+/// test root it records, so that only the other roots are lowered and run.
+/// An outcome naming an inline expect in a module the plan cannot report
+/// against is not reused. Returns how many roots are reused.
+fn admitCliTestOutcomes(
+    ctx: *CliCtx,
+    manager: *CacheManager,
+    plan: *CliTestPlan,
+    strategy: base.SpecializationStrategy,
+    opt: cli_args.OptLevel,
+    source_modules: *const CliTestSourceModuleMap,
+) Allocator.Error!usize {
+    var reused_count: usize = 0;
+    for (plan.modules) |*planned| {
+        const key = cliTestOutcomeFileKey(planned.artifact, strategy, opt);
+        const bytes = if (manager.loadFamilyBytes(.test_outcomes, key, cli_test_outcome_scope)) |loaded| loaded.bytes else null;
+        const outcomes: test_outcome_file.Outcomes = if (bytes) |owned| test_outcome_file.parse(ctx.gpa, owned) catch |err| {
+            manager.allocator.free(owned);
+            return err;
+        } else &.{};
+        planned.outcome_file = .{ .key = key, .outcomes = outcomes, .bytes = bytes, .bytes_allocator = manager.allocator };
+        for (planned.test_roots, planned.reused) |root, *reused| {
+            const index = std.sort.binarySearch(test_outcome_file.Outcome, outcomes, root.order, compareTestRootOrder) orelse continue;
+            const outcome = outcomes[index];
+            // The file's bytes are data: an event this compiler cannot
+            // render, like an inline expect it cannot report against, makes
+            // the entry a miss rather than an assumption.
+            var renderable = true;
+            for (outcome.events) |event| {
+                if (std.enums.fromInt(CliTestTranscriptStream, event.stream) == null or std.enums.fromInt(CliTestTranscriptEventKind, event.kind) == null) renderable = false;
+            }
+            for (outcome.inline_expects) |inline_expect| {
+                const source_module = source_modules.byIdentity(inline_expect.module) orelse {
+                    renderable = false;
+                    continue;
+                };
+                if (source_module.env == null) renderable = false;
+            }
+            if (!renderable) continue;
+            reused.* = .some(@fromBackingInt(@as(u32, @intCast(index))));
+            reused_count += 1;
+        }
+    }
+    return reused_count;
+}
+
+/// The result items of a root whose outcome a module's outcome file
+/// records: its own, then one per inline expect it reached, appended to
+/// `own` and `inline_expects` respectively. The root's region and a detail
+/// from its source are read from the current checked module.
+fn appendReusedCliTestOutcome(
+    ctx: *CliCtx,
+    planned: *const CliTestPlanModule,
+    root: check.CheckedArtifact.RootRequest,
+    outcome: test_outcome_file.Outcome,
+    source_modules: *const CliTestSourceModuleMap,
+    own: *std.ArrayList(CliTestResultItem),
+    inline_expects: *std.ArrayList(CliTestResultItem),
+) Allocator.Error!void {
+    // Reserve both destinations before publishing an owning result. Once it
+    // is appended, no allocation may fail and run the local payload cleanup.
+    try own.ensureUnusedCapacity(ctx.gpa, 1);
+    try inline_expects.ensureUnusedCapacity(ctx.gpa, outcome.inline_expects.len);
+    const env = planned.module.semantic.env;
+    const transcript = try ctx.gpa.alloc(CliTestTranscriptEvent, outcome.events.len);
+    var copied_events: usize = 0;
+    errdefer {
+        deinitCliTestTranscriptEventPayloads(ctx.gpa, transcript[0..copied_events]);
+        ctx.gpa.free(transcript);
+    }
+    for (outcome.events, transcript) |event, *copy| {
+        copy.* = .{
+            .stream = @fromBackingInt(@intCast(event.stream)),
+            .kind = @fromBackingInt(@intCast(event.kind)),
+            .payload = try ctx.gpa.dupe(u8, event.payload),
+        };
+        copied_events += 1;
+    }
+    var detail_visibility: CliTestFailureDetailVisibility = .always;
+    const failure_detail: ?[]const u8 = switch (outcome.detail) {
+        .none => null,
+        .source => blk: {
+            const detail = try buildExpectFailureDetail(ctx.gpa, env, root);
+            detail_visibility = detail.visibility;
+            break :blk detail.message;
+        },
+        .message => |message| try ctx.gpa.dupe(u8, message),
+    };
+    errdefer if (failure_detail) |message| ctx.gpa.free(message);
+    own.appendAssumeCapacity(.{
+        .result = if (outcome.passed) .passed else .failed,
+        .order = root.order,
+        .region = if (outcome.region) |region| base.Region.from_raw_offsets(region.start, region.end) else testRootRegion(env, root.source),
+        .detail_origin = switch (outcome.detail) {
+            .none => .none,
+            .source => .source,
+            .message => .execution,
+        },
+        .transcript = if (transcript.len == 0) &.{} else transcript,
+        .failure_detail = failure_detail,
+        .failure_detail_visibility = detail_visibility,
+    });
+    if (transcript.len == 0) ctx.gpa.free(transcript);
+    for (outcome.inline_expects, 0..) |inline_expect, index| {
+        const source_module = source_modules.byIdentity(inline_expect.module) orelse
+            base.invariant("roc test invariant violated: a reused outcome names an inline expect admission did not resolve", .{});
+        const result: CliTestResult = if (inline_expect.failed == 0) .passed else .failed;
+        inline_expects.appendAssumeCapacity(.{
+            .result = result,
+            .order = std.math.maxInt(u32) - @as(u32, @intCast(outcome.inline_expects.len - index)),
+            .region = base.Region.from_raw_offsets(inline_expect.region_start, inline_expect.region_end),
+            .owner_order = root.order,
+            .inline_expect = true,
+            .inline_passed = inline_expect.passed,
+            .inline_failed = inline_expect.failed,
+            .source_env = source_module.env,
+            .source_path = source_module.path,
+            .source_name = source_module.name,
+            .failure_detail = null,
+            .failure_detail_visibility = .always,
+        });
+    }
+}
+
+/// The outcome a module's outcome file records for a root this run
+/// executed, from the root's own merged result item and the inline
+/// observations owned by it, or null when the result is not an observation
+/// of the program (`CliTestResultItem.reusable`, a compiler error). The
+/// inline expects are sorted into the file's order.
+fn cliTestOutcomeOfResults(
+    ctx: *CliCtx,
+    planned: *const CliTestPlanModule,
+    root: check.CheckedArtifact.RootRequest,
+    own: CliTestResultItem,
+    observations: []const CliTestResultItem,
+    source_modules: *const CliTestSourceModuleMap,
+) Allocator.Error!?test_outcome_file.Outcome {
+    if (!own.reusable or own.result == .compiler_error) return null;
+    const events = try ctx.gpa.alloc(test_outcome_file.Event, own.transcript.len);
+    errdefer ctx.gpa.free(events);
+    for (own.transcript, events) |event, *record| record.* = .{ .stream = @backingInt(event.stream), .kind = @backingInt(event.kind), .payload = event.payload };
+    var inline_expects: std.ArrayList(test_outcome_file.InlineExpect) = .empty;
+    errdefer inline_expects.deinit(ctx.gpa);
+    for (observations) |item| {
+        if (item.owner_order != root.order) continue;
+        std.debug.assert(item.inline_expect);
+        const env = item.source_env orelse base.invariant("roc test invariant violated: an inline observation has no source module", .{});
+        // The observation reports against the current occurrence of its
+        // module; the file names that module by content.
+        const workspace = compile.watch_inputs.hashBytes(env.qualifiedModuleName());
+        const source_module = source_modules.modules.get(workspace) orelse base.invariant("roc test invariant violated: an inline observation's module is not in the plan", .{});
+        try inline_expects.append(ctx.gpa, .{
+            .module = source_module.identity,
+            .region_start = item.region.start.offset,
+            .region_end = item.region.end.offset,
+            .passed = item.inline_passed,
+            .failed = item.inline_failed,
+        });
+    }
+    std.mem.sort(test_outcome_file.InlineExpect, inline_expects.items, {}, struct {
+        fn lessThan(_: void, a: test_outcome_file.InlineExpect, b: test_outcome_file.InlineExpect) bool {
+            return test_outcome_file.inlineExpectLessThan(a, b);
+        }
+    }.lessThan);
+    const root_region = testRootRegion(planned.module.semantic.env, root.source);
+    const region_is_root = own.region.start.offset == root_region.start.offset and own.region.end.offset == root_region.end.offset;
+    return .{
+        .order = root.order,
+        .passed = own.result == .passed,
+        .region = if (region_is_root) null else .{ .start = own.region.start.offset, .end = own.region.end.offset },
+        .detail = switch (own.detail_origin) {
+            .none => .none,
+            .source => .source,
+            .execution => .{ .message = own.failure_detail orelse base.invariant("roc test invariant violated: a detail from execution has no message", .{}) },
+        },
+        .events = events,
+        .inline_expects = try inline_expects.toOwnedSlice(ctx.gpa),
+    };
+}
+
+/// Republish the module's outcome file with the outcomes this run reused
+/// and every outcome it observed. A file that already records exactly those
+/// is left in place. `results` are the module's merged results: each root's
+/// own item in plan order, then the inline observations, which belong to
+/// the root `owner_order` names.
+fn publishCliTestOutcomes(
+    ctx: *CliCtx,
+    manager: *CacheManager,
+    planned: *const CliTestPlanModule,
+    results: []const CliTestResultItem,
+    source_modules: *const CliTestSourceModuleMap,
+) Allocator.Error!void {
+    const file = if (planned.outcome_file) |*file| file else return;
+    var outcomes: std.ArrayList(test_outcome_file.Outcome) = .empty;
+    defer {
+        for (outcomes.items) |outcome| test_outcome_file.freeBorrowed(ctx.gpa, outcome);
+        outcomes.deinit(ctx.gpa);
+    }
+    // Every constructed outcome immediately enters the owning cleanup list.
+    try outcomes.ensureTotalCapacity(ctx.gpa, planned.test_roots.len);
+    const observations = results[planned.test_roots.len..];
+    for (planned.test_roots, planned.reused, 0..) |root, reused, root_index| {
+        if (reused.get()) |index| {
+            outcomes.appendAssumeCapacity(try test_outcome_file.dupeBorrowed(ctx.gpa, file.outcomes[@backingInt(index)]));
+            continue;
+        }
+        const own = results[root_index];
+        if (own.inline_expect or own.order != root.order) base.invariant("roc test invariant violated: merged results are not in plan order", .{});
+        if (try cliTestOutcomeOfResults(ctx, planned, root, own, observations, source_modules)) |outcome| outcomes.appendAssumeCapacity(outcome);
+    }
+    std.mem.sort(test_outcome_file.Outcome, outcomes.items, {}, struct {
+        fn lessThan(_: void, a: test_outcome_file.Outcome, b: test_outcome_file.Outcome) bool {
+            return a.order < b.order;
+        }
+    }.lessThan);
+    if (file.bytes != null and outcomes.items.len == file.outcomes.len) {
+        const unchanged = for (outcomes.items, file.outcomes) |a, b| {
+            if (!test_outcome_file.eql(a, b)) break false;
+        } else true;
+        if (unchanged) return;
+    }
+    if (file.bytes == null and outcomes.items.len == 0) return;
+    var file_bytes = try test_outcome_file.Builder.init(ctx.gpa);
+    defer file_bytes.deinit(ctx.gpa);
+    for (outcomes.items) |outcome| try file_bytes.append(ctx.gpa, outcome);
+    manager.storeFamilyBytes(.test_outcomes, file.key, file_bytes.written(), cli_test_outcome_scope, planned.module.semantic.env.qualifiedModuleName());
 }
 
 const CliTestFailureDetail = struct {
@@ -14173,49 +13873,53 @@ fn collectExpectBindingPatterns(
 ) Allocator.Error![]CIR.Pattern.Idx {
     const statement_idx = switch (root.source) {
         .statement => |statement| statement,
-        .def, .expr, .required_binding, .hoisted => return allocator.alloc(CIR.Pattern.Idx, 0),
+        .def, .expr, .required_binding, .hoisted, .literal, .literal_argument => return allocator.alloc(CIR.Pattern.Idx, 0),
     };
-    const statement = env.store.getStatement(statement_idx);
-    if (statement != .s_expect) return allocator.alloc(CIR.Pattern.Idx, 0);
+    const statement = env.store.statementAs(statement_idx, .s_expect) orelse return allocator.alloc(CIR.Pattern.Idx, 0);
 
     var stack = std.ArrayList(CIR.Expr.Idx).empty;
     defer stack.deinit(allocator);
-    try stack.append(allocator, statement.s_expect.body);
+    try stack.append(allocator, statement.body);
 
     var patterns = std.ArrayList(CIR.Pattern.Idx).empty;
     errdefer patterns.deinit(allocator);
 
     while (stack.pop()) |expr_idx| {
-        switch (env.store.getExpr(expr_idx)) {
-            .e_lookup_local => |lookup| {
+        switch (env.store.exprKind(expr_idx)) {
+            .e_lookup_local => {
+                const lookup = env.store.exprView(expr_idx).e_lookup_local.decode();
                 if (std.mem.findScalar(CIR.Pattern.Idx, patterns.items, lookup.pattern_idx) == null) {
                     try patterns.append(allocator, lookup.pattern_idx);
                 }
             },
-            .e_list => |list| try appendExprSpanForExpectBindings(env, allocator, &stack, list.elems),
-            .e_tuple => |tuple| try appendExprSpanForExpectBindings(env, allocator, &stack, tuple.elems),
-            .e_str => |str| try appendExprSpanForExpectBindings(env, allocator, &stack, str.span),
-            .e_tag => |tag| try appendExprSpanForExpectBindings(env, allocator, &stack, tag.args),
-            .e_call => |call| {
+            .e_list => try appendExprSpanForExpectBindings(env, allocator, &stack, env.store.exprView(expr_idx).e_list.get(.elems)),
+            .e_tuple => try appendExprSpanForExpectBindings(env, allocator, &stack, env.store.exprView(expr_idx).e_tuple.get(.elems)),
+            .e_str => try appendExprSpanForExpectBindings(env, allocator, &stack, env.store.exprView(expr_idx).e_str.get(.span)),
+            .e_tag => try appendExprSpanForExpectBindings(env, allocator, &stack, env.store.exprView(expr_idx).e_tag.get(.args)),
+            .e_call => {
+                const call = env.store.exprView(expr_idx).e_call.decode();
                 try stack.append(allocator, call.func);
                 try appendExprSpanForExpectBindings(env, allocator, &stack, call.args);
             },
-            .e_record => |record| {
+            .e_record => {
+                const record = env.store.exprView(expr_idx).e_record.decode();
                 if (record.ext) |ext| try stack.append(allocator, ext);
                 for (env.store.sliceRecordFields(record.fields)) |field_idx| {
                     try stack.append(allocator, env.store.getRecordField(field_idx).value);
                 }
             },
-            .e_block => |block| {
+            .e_block => {
+                const block = env.store.exprView(expr_idx).e_block.decode();
                 try stack.append(allocator, block.final_expr);
                 for (0..block.stmts.span.len) |stmt_offset| {
                     const stmt_idx = env.store.statementAt(block.stmts, stmt_offset);
-                    switch (env.store.getStatement(stmt_idx)) {
-                        inline .s_decl, .s_var, .s_reassign, .s_expr => |decl| try stack.append(allocator, decl.expr),
-                        .s_expect => |stmt| try stack.append(allocator, stmt.body),
-                        .s_dbg => |stmt| try stack.append(allocator, stmt.expr),
-                        .s_return => |stmt| try stack.append(allocator, stmt.expr),
-                        .s_for => |stmt| {
+                    switch (env.store.statementKind(stmt_idx)) {
+                        inline .s_decl, .s_var, .s_reassign, .s_expr => |kind| try stack.append(allocator, @field(env.store.statementView(stmt_idx), @tagName(kind)).get(.expr)),
+                        .s_expect => try stack.append(allocator, env.store.statementView(stmt_idx).s_expect.get(.body)),
+                        .s_dbg => try stack.append(allocator, env.store.statementView(stmt_idx).s_dbg.get(.expr)),
+                        .s_return => try stack.append(allocator, env.store.statementView(stmt_idx).s_return.get(.expr)),
+                        .s_for => {
+                            const stmt = env.store.statementView(stmt_idx).s_for.decode();
                             try stack.append(allocator, stmt.expr);
                             try stack.append(allocator, stmt.body);
                         },
@@ -14236,7 +13940,8 @@ fn collectExpectBindingPatterns(
                     }
                 }
             },
-            .e_if => |if_expr| {
+            .e_if => {
+                const if_expr = env.store.exprView(expr_idx).e_if.decode();
                 try stack.append(allocator, if_expr.final_else);
                 for (env.store.sliceIfBranches(if_expr.branches)) |branch_idx| {
                     const branch = env.store.getIfBranch(branch_idx);
@@ -14244,7 +13949,8 @@ fn collectExpectBindingPatterns(
                     try stack.append(allocator, branch.body);
                 }
             },
-            .e_match => |match_expr| {
+            .e_match => {
+                const match_expr = env.store.exprView(expr_idx).e_match.decode();
                 try stack.append(allocator, match_expr.cond);
                 for (env.store.sliceMatchBranches(match_expr.branches)) |branch_idx| {
                     const branch = env.store.getMatchBranch(branch_idx);
@@ -14252,48 +13958,55 @@ fn collectExpectBindingPatterns(
                     if (branch.guard) |guard| try stack.append(allocator, guard);
                 }
             },
-            .e_lambda => |lambda| try stack.append(allocator, lambda.body),
-            .e_closure => |closure| try stack.append(allocator, closure.lambda_idx),
-            .e_nominal => |nominal| try stack.append(allocator, nominal.backing_expr),
-            .e_nominal_external => |nominal| try stack.append(allocator, nominal.backing_expr),
-            .e_binop => |binop| {
+            .e_lambda => try stack.append(allocator, env.store.exprView(expr_idx).e_lambda.get(.body)),
+            .e_closure => try stack.append(allocator, env.store.exprView(expr_idx).e_closure.get(.lambda_idx)),
+            .e_nominal => try stack.append(allocator, env.store.exprView(expr_idx).e_nominal.get(.backing_expr)),
+            .e_nominal_external => try stack.append(allocator, env.store.exprView(expr_idx).e_nominal_external.get(.backing_expr)),
+            .e_binop => {
+                const binop = env.store.exprView(expr_idx).e_binop.decode();
                 try stack.append(allocator, binop.lhs);
                 try stack.append(allocator, binop.rhs);
             },
-            .e_unary_minus => |unary| try stack.append(allocator, unary.expr),
-            .e_field_access => |field| try stack.append(allocator, field.receiver),
-            inline .e_method_call, .e_dispatch_call => |call| {
+            .e_unary_minus => try stack.append(allocator, env.store.exprView(expr_idx).e_unary_minus.get(.expr)),
+            .e_field_access => try stack.append(allocator, env.store.exprView(expr_idx).e_field_access.get(.receiver)),
+            inline .e_method_call, .e_dispatch_call => |kind| {
+                const call = @field(env.store.exprView(expr_idx), @tagName(kind)).decode();
                 try stack.append(allocator, call.receiver);
                 try appendExprSpanForExpectBindings(env, allocator, &stack, call.args);
             },
-            .e_interpolation => |interpolation| {
+            .e_interpolation => {
+                const interpolation = env.store.exprView(expr_idx).e_interpolation.decode();
                 try stack.append(allocator, interpolation.first);
                 try appendExprSpanForExpectBindings(env, allocator, &stack, interpolation.parts);
             },
-            .e_structural_eq => |eq| {
+            .e_structural_eq => {
+                const eq = env.store.exprView(expr_idx).e_structural_eq.decode();
                 try stack.append(allocator, eq.lhs);
                 try stack.append(allocator, eq.rhs);
             },
-            .e_structural_hash => |hash| {
+            .e_structural_hash => {
+                const hash = env.store.exprView(expr_idx).e_structural_hash.decode();
                 try stack.append(allocator, hash.value);
                 try stack.append(allocator, hash.hasher);
             },
-            .e_method_eq => |eq| {
+            .e_method_eq => {
+                const eq = env.store.exprView(expr_idx).e_method_eq.decode();
                 try stack.append(allocator, eq.lhs);
                 try stack.append(allocator, eq.rhs);
             },
-            .e_type_method_call => |call| try appendExprSpanForExpectBindings(env, allocator, &stack, call.args),
-            .e_type_dispatch_call => |call| try appendExprSpanForExpectBindings(env, allocator, &stack, call.args),
-            .e_tuple_access => |access| try stack.append(allocator, access.tuple),
-            .e_dbg => |dbg| try stack.append(allocator, dbg.expr),
-            .e_expect_err => |expect_err| try stack.append(allocator, expect_err.expr),
-            .e_expect => |expect_expr| try stack.append(allocator, expect_expr.body),
-            .e_return => |ret| try stack.append(allocator, ret.expr),
-            .e_for => |for_expr| {
+            .e_type_method_call => try appendExprSpanForExpectBindings(env, allocator, &stack, env.store.exprView(expr_idx).e_type_method_call.get(.args)),
+            .e_type_dispatch_call => try appendExprSpanForExpectBindings(env, allocator, &stack, env.store.exprView(expr_idx).e_type_dispatch_call.get(.args)),
+            .e_tuple_access => try stack.append(allocator, env.store.exprView(expr_idx).e_tuple_access.get(.tuple)),
+            .e_dbg => try stack.append(allocator, env.store.exprView(expr_idx).e_dbg.get(.expr)),
+            .e_expect_err => try stack.append(allocator, env.store.exprView(expr_idx).e_expect_err.get(.expr)),
+            .e_expect => try stack.append(allocator, env.store.exprView(expr_idx).e_expect.get(.body)),
+            .e_return => try stack.append(allocator, env.store.exprView(expr_idx).e_return.get(.expr)),
+            .e_for => {
+                const for_expr = env.store.exprView(expr_idx).e_for.decode();
                 try stack.append(allocator, for_expr.expr);
                 try stack.append(allocator, for_expr.body);
             },
-            .e_run_low_level => |run| try appendExprSpanForExpectBindings(env, allocator, &stack, run.args),
+            .e_run_low_level => try appendExprSpanForExpectBindings(env, allocator, &stack, env.store.exprView(expr_idx).e_run_low_level.get(.args)),
             .e_num,
             .e_frac_f32,
             .e_frac_f64,
@@ -14334,7 +14047,7 @@ fn sourceBindingForPattern(env: *const ModuleEnv, pattern_idx: CIR.Pattern.Idx) 
         const def = env.store.getDef(def_idx);
         if (def.pattern != pattern_idx) continue;
 
-        const expr_tag = std.meta.activeTag(env.store.getExpr(def.expr));
+        const expr_tag = env.store.exprKind(def.expr);
         if (expr_tag == .e_lambda or expr_tag == .e_closure or expr_tag == .e_hosted_lambda) return null;
 
         const pattern_region = env.store.getPatternRegion(def.pattern);
@@ -14408,10 +14121,16 @@ fn cliTestExecutionMode(opt: cli_args.OptLevel) CliTestExecutionMode {
     };
 }
 
+/// The strategy a command's runtime program lowers under: the explicit
+/// `--specialize` choice, or the default of its optimization level.
 fn currentRuntimeSpecializationStrategy(
     explicit: ?base.SpecializationStrategy,
+    opt: cli_args.OptLevel,
 ) base.SpecializationStrategy {
-    return explicit orelse .lss;
+    return explicit orelse switch (opt) {
+        .speed => .lss,
+        .dev, .interpreter, .size => .boxy,
+    };
 }
 
 fn loweringProgressLabel(strategy: base.SpecializationStrategy) []const u8 {
@@ -14422,9 +14141,14 @@ fn loweringProgressLabel(strategy: base.SpecializationStrategy) []const u8 {
 }
 
 test "runtime specialization strategy helpers" {
-    try std.testing.expectEqual(base.SpecializationStrategy.lss, currentRuntimeSpecializationStrategy(null));
-    try std.testing.expectEqual(base.SpecializationStrategy.lss, currentRuntimeSpecializationStrategy(.lss));
-    try std.testing.expectEqual(base.SpecializationStrategy.boxy, currentRuntimeSpecializationStrategy(.boxy));
+    try std.testing.expectEqual(base.SpecializationStrategy.lss, currentRuntimeSpecializationStrategy(null, .speed));
+    for ([_]cli_args.OptLevel{ .dev, .interpreter, .size }) |opt| {
+        try std.testing.expectEqual(base.SpecializationStrategy.boxy, currentRuntimeSpecializationStrategy(null, opt));
+    }
+    for (std.enums.values(cli_args.OptLevel)) |opt| {
+        try std.testing.expectEqual(base.SpecializationStrategy.lss, currentRuntimeSpecializationStrategy(.lss, opt));
+        try std.testing.expectEqual(base.SpecializationStrategy.boxy, currentRuntimeSpecializationStrategy(.boxy, opt));
+    }
     try std.testing.expectEqualStrings("Specializing", loweringProgressLabel(.lss));
     try std.testing.expectEqualStrings("Lowering", loweringProgressLabel(.boxy));
 }
@@ -14436,90 +14160,37 @@ test "post-check optimization scope per opt level" {
     try std.testing.expectEqual(lir.CheckedPipeline.InlineMode.none, postCheckInlineModeForOpt(.interpreter));
     try std.testing.expectEqual(lir.CheckedPipeline.SpecConstrCloneInlining.all_calls, specConstrCloneInliningForOpt(.speed));
     try std.testing.expectEqual(lir.CheckedPipeline.SpecConstrCloneInlining.all_calls, specConstrCloneInliningForOpt(.size));
-    try std.testing.expectEqual(lir.CheckedPipeline.SpecConstrCloneInlining.iterator_fusion, specConstrCloneInliningForOpt(.dev));
+    try std.testing.expectEqual(lir.CheckedPipeline.SpecConstrCloneInlining.no_calls, specConstrCloneInliningForOpt(.dev));
 }
 
 test "only optimized builds emit thread-confined count updates" {
-    // Dev builds write the object cache, whose entries link into programs
-    // with different callers, so they never assume an allocation is confined.
+    // Dev builds skip whole-program thread confinement analysis.
     for ([_]struct { opt: cli_args.OptLevel, confined: bool }{
         .{ .opt = .speed, .confined = true },
         .{ .opt = .size, .confined = true },
         .{ .opt = .dev, .confined = false },
         .{ .opt = .interpreter, .confined = false },
     }) |case| {
-        const config = checkedRuntimeLoweringConfig(.linked_output, case.opt, .lss, RocTarget.detectNative(), false);
+        const config = checkedRuntimeLoweringConfig(.linked_output, case.opt, .lss, RocTarget.detectNative());
         try std.testing.expectEqual(case.confined, config.target.thread_confined_rc);
     }
 }
 
-fn postCheckInlineModeForOpt(opt: cli_args.OptLevel) lir.CheckedPipeline.InlineMode {
-    return switch (opt) {
-        .size, .speed => .wrappers,
-        .dev => lir.CheckedPipeline.dev_inline_mode,
-        .interpreter => .none,
-    };
-}
-
-/// Optimized builds let SpecConstr's value-aware clones chase known values
-/// through any direct call; dev builds confine that chase to iterator
-/// pipelines, which keeps post-check time and emitted program size bounded
-/// while still collapsing `Iter` loops. The interpreter never reaches
-/// SpecConstr (its inline mode is `.none`), so its value here is inert.
-fn specConstrCloneInliningForOpt(opt: cli_args.OptLevel) postcheck.MonotypeLifted.SpecConstr.CloneInlining {
-    return switch (opt) {
-        .size, .speed => .all_calls,
-        .dev, .interpreter => lir.CheckedPipeline.dev_spec_constr_clone_inlining,
-    };
-}
-
-/// Only optimized builds, which are what get deployed, keep `Dict`'s runtime
-/// seed (`TargetConfig.zero_dict_seed`).
-fn zeroDictSeedForOpt(opt: cli_args.OptLevel) bool {
-    return switch (opt) {
-        .size, .speed => false,
-        .dev, .interpreter => true,
-    };
-}
-
-/// Only dev builds, whose code packs hold, give site-named procedures code
-/// keys (`TargetConfig.site_code_keys`), with or without the object cache.
-fn siteCodeKeysForOpt(opt: cli_args.OptLevel) bool {
-    return switch (opt) {
-        .dev => true,
-        .size, .speed, .interpreter => false,
-    };
-}
-
-fn listInPlaceMapForOpt(opt: cli_args.OptLevel) bool {
-    return switch (opt) {
-        .size, .speed => true,
-        .dev, .interpreter => false,
-    };
-}
-
-fn tagReachabilityForOpt(opt: cli_args.OptLevel) bool {
-    return switch (opt) {
-        .size, .speed => true,
-        .dev, .interpreter => false,
-    };
-}
-
-/// Whether the LIR rewrites that only speed up the produced program run.
-/// Dev builds exist to compile fast; `--opt=speed` and `--opt=size` are where
-/// the program's own speed is bought.
-fn optimizeLirForOpt(opt: cli_args.OptLevel) bool {
-    return switch (opt) {
-        .size, .speed => true,
-        .dev, .interpreter => false,
-    };
-}
-
-fn proveRangesForOpt(opt: cli_args.OptLevel) bool {
-    return switch (opt) {
-        .size, .speed => true,
-        .dev, .interpreter => false,
-    };
+test "only optimized builds prove uniqueness and drop string literal reference counts" {
+    for ([_]struct { opt: cli_args.OptLevel, proves: bool }{
+        .{ .opt = .speed, .proves = true },
+        .{ .opt = .size, .proves = true },
+        .{ .opt = .dev, .proves = false },
+        .{ .opt = .interpreter, .proves = false },
+    }) |case| {
+        for ([_]base.SpecializationStrategy{ .lss, .boxy }) |strategy| {
+            const config = checkedRuntimeLoweringConfig(.linked_output, case.opt, strategy, RocTarget.detectNative());
+            try std.testing.expectEqual(case.proves, config.target.prove_uniqueness);
+            try std.testing.expectEqual(case.proves, lir.CheckedPipeline.LirPolicy.fromTarget(config.target).prove_uniqueness);
+            try std.testing.expectEqual(case.proves, config.target.immortal_string_literals);
+            try std.testing.expectEqual(case.proves, lir.CheckedPipeline.LirPolicy.fromTarget(config.target).immortal_string_literals);
+        }
+    }
 }
 
 fn optimizedDbgWarningsForBuild(
@@ -14538,144 +14209,16 @@ fn optimizedDbgWarningsForBuild(
     };
 }
 
-fn inlineExpectModeForOpt(opt: cli_args.OptLevel) lir.CheckedPipeline.InlineExpectMode {
-    return switch (opt) {
-        .size, .speed => .omit,
-        .dev, .interpreter => .run,
-    };
-}
-
-/// Which checked root definitions become LIR roots for a backend.
-const CheckedLirRoots = union(enum) {
-    /// Provided exports: LIR consumed by host
-    /// shims and interpreters (run, embedded builds, hot reload, glue).
-    platform_entrypoints: PlatformEntrypointArtifact,
-    /// Provided exports, with static data
-    /// exports materialized: LIR for linked outputs (native/LLVM builds).
-    linked_output,
-    /// Pre-selected expect/test roots with their plan metadata (roc test).
-    test_plan: struct {
-        requests: []const check.CheckedArtifact.RootRequest,
-        metadata: []const postcheck.Common.RootTestPlanMetadata,
-    },
-};
-
-/// The single "checked artifacts → LIR" adapter shared by every backend: run,
-/// build-LLVM, build-native, embedded, and test lowering all go through here.
-///
-/// Owns platform-root selection and the optimization-derived lowering option
-/// list so a new lowering option lands in every backend at once instead of in
-/// whichever hand-copied option lists remembered it.
-fn checkedRuntimeLoweringConfig(
-    roots: CheckedLirRoots,
-    opt: cli_args.OptLevel,
-    specialization_strategy: base.SpecializationStrategy,
-    target: RocTarget,
-    proc_debug_names: bool,
-) compile.build.RuntimeLoweringConfig {
-    return .{
-        .include_provided_data_exports = roots == .linked_output,
-        .include_internal_static_data = switch (roots) {
-            .linked_output => true,
-            .platform_entrypoints => |artifact| artifact == .dev_run_image,
-            .test_plan => false,
-        },
-        .target = .{
-            .target_usize = base.target.TargetUsize.fromPtrBitWidth(target.ptrBitWidth()),
-            .erased_capture_prefix = devCapturePrefix(roots, opt, target),
-            .specialization_strategy = specialization_strategy,
-            .inline_mode = postCheckInlineModeForOpt(opt),
-            .specialize_arc_modes = optimizeLirForOpt(opt),
-            .spec_constr_clone_inlining = specConstrCloneInliningForOpt(opt),
-            .consume_dead_boxes = switch (roots) {
-                .linked_output => true,
-                .platform_entrypoints => |artifact| artifact == .dev_run_image,
-                .test_plan => opt == .dev,
-            },
-            .inline_expects = switch (roots) {
-                .test_plan => .run,
-                .platform_entrypoints, .linked_output => inlineExpectModeForOpt(opt),
-            },
-            .list_in_place_map = listInPlaceMapForOpt(opt),
-            .zero_dict_seed = zeroDictSeedForOpt(opt),
-            .site_code_keys = siteCodeKeysForOpt(opt),
-            .owned_proc_signatures = opt == .dev,
-            .tag_reachability = tagReachabilityForOpt(opt),
-            .prove_ranges = proveRangesForOpt(opt),
-            .reuse_boxes = optimizeLirForOpt(opt),
-            .thread_confined_rc = optimizeLirForOpt(opt),
-            .proc_debug_names = proc_debug_names or dev_diagnostics.isSet(.pack_trace),
-        },
-    };
-}
-
-/// The bytes a program's erased callables reserve at the start of their
-/// captures. Native dev code always supports a hot-reload session, so every
-/// native dev build, like compile-time evaluation, reserves the hot-reload
-/// prefix and compiles the same erased callables; other backends and the
-/// interpreter reserve none.
-fn devCapturePrefix(roots: CheckedLirRoots, opt: cli_args.OptLevel, target: RocTarget) u32 {
-    if (opt != .dev) return 0;
-    switch (roots) {
-        .platform_entrypoints => |artifact| switch (artifact) {
-            .dev_run_image => {},
-            .lir_image => return 0,
-        },
-        .linked_output, .test_plan => {},
-    }
-    return if (backend.dev.isa.isaOfOrNull(target) != null) @import("builtins").erased_callable.hot_reload_capture_prefix_size else 0;
-}
-
 test "native test generic procedures use the ordinary native dev representation and ownership policy" {
     const native = RocTarget.detectNative();
-    const tests = checkedRuntimeLoweringConfig(.{ .test_plan = .{ .requests = &.{}, .metadata = &.{} } }, .dev, .lss, native, false);
-    const build = checkedRuntimeLoweringConfig(.linked_output, .dev, .lss, native, false);
+    const tests = checkedRuntimeLoweringConfig(.{ .test_plan = .{ .requests = &.{}, .metadata = &.{} } }, .dev, .lss, native);
+    const build = checkedRuntimeLoweringConfig(.linked_output, .dev, .lss, native);
     try std.testing.expectEqualDeep(lir.CheckedPipeline.LirPolicy.fromTarget(build.target), lir.CheckedPipeline.LirPolicy.fromTarget(tests.target));
     try std.testing.expectEqualDeep(lir.CheckedPipeline.SolvedPolicy.fromTarget(build.target), lir.CheckedPipeline.SolvedPolicy.fromTarget(tests.target));
     try std.testing.expectEqual(build.target.erased_capture_prefix, tests.target.erased_capture_prefix);
     try std.testing.expectEqual(build.target.target_usize, tests.target.target_usize);
     try std.testing.expectEqual(build.target.inline_expects, tests.target.inline_expects);
     try std.testing.expect(build.target.owned_proc_signatures);
-    try std.testing.expectEqual(lir.CheckedPipeline.CodeProvision.source_bodies, tests.target.code_provision);
-    try std.testing.expect(tests.target.spec_cache == null);
-}
-
-/// Native builds promise object provision only when they have an object
-/// cache. Only declared compatible procedures can replace CTFE's bodies. The
-/// wasm32 emitter splices no dev artifacts, so only linked objects serve it.
-fn nativeObjectCodeProvision(target: RocTarget, opt: cli_args.OptLevel, has_object_cache: bool, links_objects: bool, strategy: base.SpecializationStrategy) lir.CheckedPipeline.CodeProvision {
-    if (!has_object_cache or opt != .dev) return .source_bodies;
-    if (target.toCpuArch() == .wasm32) return if (links_objects) .target_linked_objects else .source_bodies;
-    const host = backend.dev.NativeProcDomain.init(target, strategy).compatible(backend.dev.NativeProcDomain.init(RocTarget.detectNative(), .lss));
-    if (links_objects) return if (host) .host_linked_dev_objects else .target_linked_dev_objects;
-    return if (host) .host_dev_objects else .target_dev_objects;
-}
-
-test "native code provision names the emitter target and splice capability" {
-    const native = RocTarget.detectNative();
-    try std.testing.expectEqual(lir.CheckedPipeline.CodeProvision.target_dev_objects, nativeObjectCodeProvision(native, .dev, true, false, .boxy));
-    for (std.enums.values(cli_args.OptLevel)) |opt| {
-        try std.testing.expectEqual(lir.CheckedPipeline.CodeProvision.source_bodies, nativeObjectCodeProvision(native, opt, false, false, .lss));
-        const expected: lir.CheckedPipeline.CodeProvision = if (opt == .dev) .host_dev_objects else .source_bodies;
-        try std.testing.expectEqual(expected, nativeObjectCodeProvision(native, opt, true, false, .lss));
-        const linked: lir.CheckedPipeline.CodeProvision = if (opt == .dev) .host_linked_dev_objects else .source_bodies;
-        try std.testing.expectEqual(linked, nativeObjectCodeProvision(native, opt, true, true, .lss));
-    }
-    for (std.enums.values(RocTarget)) |target| {
-        if (backend.dev.NativeProcDomain.init(target, .lss).compatible(backend.dev.NativeProcDomain.init(native, .lss))) {
-            try std.testing.expectEqual(lir.CheckedPipeline.CodeProvision.host_dev_objects, nativeObjectCodeProvision(target, .dev, true, false, .lss));
-            try std.testing.expectEqual(lir.CheckedPipeline.CodeProvision.host_linked_dev_objects, nativeObjectCodeProvision(target, .dev, true, true, .lss));
-            continue;
-        }
-        if (target.toCpuArch() == .wasm32) {
-            try std.testing.expectEqual(lir.CheckedPipeline.CodeProvision.source_bodies, nativeObjectCodeProvision(target, .dev, true, false, .lss));
-            try std.testing.expectEqual(lir.CheckedPipeline.CodeProvision.target_linked_objects, nativeObjectCodeProvision(target, .dev, true, true, .lss));
-            try std.testing.expectEqual(lir.CheckedPipeline.CodeProvision.source_bodies, nativeObjectCodeProvision(target, .size, true, true, .lss));
-            continue;
-        }
-        try std.testing.expectEqual(lir.CheckedPipeline.CodeProvision.target_dev_objects, nativeObjectCodeProvision(target, .dev, true, false, .lss));
-        try std.testing.expectEqual(lir.CheckedPipeline.CodeProvision.target_linked_dev_objects, nativeObjectCodeProvision(target, .dev, true, true, .lss));
-    }
 }
 
 fn lowerCheckedSourceToLir(
@@ -14688,17 +14231,15 @@ fn lowerCheckedSourceToLir(
     opt: cli_args.OptLevel,
     specialization_strategy: base.SpecializationStrategy,
     target: RocTarget,
-    proc_debug_names: bool,
     host_boundary_digests: bool,
     post_check_executor: ?base.post_check_task_executor.Executor,
     timing: ?*lir.CheckedPipeline.Timing,
     session: ?*eval.CompileTimeFinalization.ProgramSession,
-    spec_cache: ?postcheck.Common.SpecCacheLookup,
-    code_provision: lir.CheckedPipeline.CodeProvision,
+    boxy_unit: ?postcheck.Boxy.Lower.ModuleUnit,
 ) eval.CompileTimeFinalization.RuntimeMaterializationError!lir.CheckedPipeline.LoweredProgram {
     const selected_roots: []const check.CheckedArtifact.RootRequest = switch (roots) {
-        .platform_entrypoints => try lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root_artifact.root_requests.runtime_requests),
-        .linked_output => try lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root_artifact.root_requests.runtime_requests),
+        .platform_entrypoints => try lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root_artifact.root_requests.runtime_requests.items()),
+        .linked_output => try lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root_artifact.root_requests.runtime_requests.items()),
         .test_plan => |plan| plan.requests,
     };
     defer switch (roots) {
@@ -14706,12 +14247,11 @@ fn lowerCheckedSourceToLir(
         .test_plan => {},
     };
 
-    var config = checkedRuntimeLoweringConfig(roots, opt, specialization_strategy, target, proc_debug_names);
+    var config = checkedRuntimeLoweringConfig(roots, opt, specialization_strategy, target);
     config.target.host_boundary_digests = host_boundary_digests;
     config.target.post_check_executor = post_check_executor;
     config.target.timing = timing;
-    config.target.spec_cache = spec_cache;
-    config.target.code_provision = code_provision;
+    config.target.boxy_unit = boxy_unit;
     const requests: lir.CheckedPipeline.RootRequestSet = .{
         .requests = selected_roots,
         .include_provided_data_exports = config.include_provided_data_exports,
@@ -14743,6 +14283,17 @@ const CliTestRootRun = struct {
     arg_layouts: []const layout.Idx,
     ret_layout: layout.Idx,
     symbol_name: [:0]const u8,
+
+    fn report(self: CliTestRootRun) CliTestRootReport {
+        return .{ .root = self.root, .env = self.env, .region = self.region };
+    }
+};
+
+/// What a test root's outcome is reported against.
+const CliTestRootReport = struct {
+    root: check.CheckedArtifact.RootRequest,
+    env: *const ModuleEnv,
+    region: base.Region,
 };
 
 const CliLoweredTestModule = struct {
@@ -14795,6 +14346,7 @@ fn collectCliTestRootRuns(
             );
         }
         const root_index: usize = @intCast(test_plan.root_index);
+        if (planned.reused[root_index] != .none) base.invariant("CLI test invariant violated: a test root whose outcome is reused was lowered", .{});
         const root = planned.test_roots[root_index];
         const plan_entry = plan_entries[@intCast(test_plan.result_index)];
         if (builtin.mode == .debug and
@@ -14834,10 +14386,10 @@ fn collectCliTestRootRuns(
         });
     }
 
-    if (runs.items.len != planned.uncachedCount()) {
+    if (runs.items.len != planned.runCount()) {
         base.invariant(
-            "CLI test invariant violated: lowered {d} test roots for {d} checked test roots",
-            .{ runs.items.len, planned.uncachedCount() },
+            "CLI test invariant violated: lowered {d} test roots for {d} checked test roots to run",
+            .{ runs.items.len, planned.runCount() },
         );
     }
 
@@ -14864,17 +14416,19 @@ fn interpreterTestFailureMessage(
 fn appendFailedCliTestResult(
     ctx: *CliCtx,
     results: *std.ArrayList(CliTestResultItem),
-    run: CliTestRootRun,
+    run: CliTestRootReport,
     result: CliTestResult,
     transcript: []CliTestTranscriptEvent,
     message: []const u8,
     visibility: CliTestFailureDetailVisibility,
+    detail_origin: CliTestDetailOrigin,
 ) Allocator.Error!void {
     errdefer ctx.gpa.free(message);
     try results.append(ctx.gpa, .{
         .result = result,
         .order = run.root.order,
         .region = run.region,
+        .detail_origin = detail_origin,
         .transcript = transcript,
         .failure_detail = message,
         .failure_detail_visibility = visibility,
@@ -15072,11 +14626,10 @@ fn runInterpreterTestRoots(
     defer static_values.deinit();
     var static_strings = try eval.LirInterpreter.buildStaticStrings(ctx.gpa, &lowered.lir_result.store);
     defer static_strings.deinit();
-    var interpreter = try eval.LirInterpreter.initWithBoxyTables(
+    var interpreter = try eval.LirInterpreter.init(
         ctx.gpa,
         &lowered.lir_result.store,
         &lowered.lir_result.layouts,
-        eval.LirInterpreter.BoxyTables.fromResult(&lowered.lir_result),
         static_strings.view(),
         &roc_ops,
     );
@@ -15104,6 +14657,7 @@ fn runInterpreterTestRoots(
     });
 
     for (root_runs) |run| {
+        base.dev_diagnostics.countTestWork(.test_root_execution, 1);
         root_eval: {
             host_env.resetObservation();
             const eval_result = interpreter.eval(.{
@@ -15178,6 +14732,11 @@ fn runInterpreterTestRoots(
                     .result = .failed,
                     .order = run.root.order,
                     .region = failure_region,
+                    .detail_origin = if (failure_detail == null) .none else .execution,
+                    .reusable = switch (err) {
+                        error.OutOfMemory => false,
+                        error.Crash, error.DivisionByZero, error.ExpectErr, error.InvalidHostedFunctionSignature, error.RuntimeError, error.UnsupportedHostedFunction => true,
+                    },
                     .transcript = transcript,
                     .failure_detail = failure_detail,
                     .failure_detail_visibility = .always,
@@ -15204,11 +14763,12 @@ fn runInterpreterTestRoots(
                 try appendFailedCliTestResult(
                     ctx,
                     results,
-                    run,
+                    run.report(),
                     .failed,
                     transcript,
                     detail.message,
                     detail.visibility,
+                    .source,
                 );
             }
         }
@@ -15239,52 +14799,99 @@ fn appendInlineExpectResults(
     summary: *CliTestRunSummary,
     source_modules: *const CliTestSourceModuleMap,
 ) Allocator.Error!void {
-    std.debug.assert(sites.len == counts.len);
+    try appendObservedInlineExpectResults(ctx, LirExpectSites{ .store = store, .sites = sites }, counts, results, summary, source_modules);
+}
+
+/// The expect sites of one lowered program, as inline results read them.
+const LirExpectSites = struct {
+    store: *const lir.LirStore,
+    sites: []const lir.LIR.ExpectSite,
+
+    fn len(self: LirExpectSites) usize {
+        return self.sites.len;
+    }
+
+    fn lessThan(self: LirExpectSites, lhs: u32, rhs: u32) bool {
+        const a = self.sites[lhs];
+        const b = self.sites[rhs];
+        if (a.loc.file != b.loc.file) return @backingInt(a.loc.file) < @backingInt(b.loc.file);
+        if (a.region.start.offset != b.region.start.offset) return a.region.start.offset < b.region.start.offset;
+        return a.region.end.offset < b.region.end.offset;
+    }
+
+    fn module(self: LirExpectSites, index: u32) [32]u8 {
+        const site = self.sites[index];
+        if (!site.loc.hasLocation()) base.invariant("test expect site has no source location", .{});
+        return self.store.sourceFileModuleIdentity(site.loc.fileIndex());
+    }
+
+    fn region(self: LirExpectSites, index: u32) base.Region {
+        return self.sites[index].region;
+    }
+};
+
+/// The program-wide expect sites of loaded test units, as inline results
+/// read them.
+const UnitExpectSites = struct {
+    records: []const compile.boxy_object_cache.ExpectSiteRecord,
+
+    fn len(self: UnitExpectSites) usize {
+        return self.records.len;
+    }
+
+    fn lessThan(self: UnitExpectSites, lhs: u32, rhs: u32) bool {
+        const a = self.records[lhs];
+        const b = self.records[rhs];
+        const modules = std.mem.order(u8, &a.module, &b.module);
+        if (modules != .eq) return modules == .lt;
+        if (a.region_start != b.region_start) return a.region_start < b.region_start;
+        return a.region_end < b.region_end;
+    }
+
+    fn module(self: UnitExpectSites, index: u32) [32]u8 {
+        return self.records[index].module;
+    }
+
+    fn region(self: UnitExpectSites, index: u32) base.Region {
+        const record = self.records[index];
+        return base.Region.from_raw_offsets(record.region_start, record.region_end);
+    }
+};
+
+/// Append a result for every site of `sites` (`LirExpectSites` or
+/// `UnitExpectSites`) that `counts` observed.
+fn appendObservedInlineExpectResults(
+    ctx: *CliCtx,
+    sites: anytype,
+    counts: []const eval.Inspected.ExpectCounts,
+    results: *std.ArrayList(CliTestResultItem),
+    summary: *CliTestRunSummary,
+    source_modules: *const CliTestSourceModuleMap,
+) Allocator.Error!void {
+    std.debug.assert(sites.len() == counts.len);
     var observed = std.ArrayList(u32).empty;
     defer observed.deinit(ctx.gpa);
     for (counts, 0..) |count, site_index| {
         if (count.passed +| count.failed != 0) try observed.append(ctx.gpa, @intCast(site_index));
     }
-    const SortContext = struct {
-        sites: []const lir.LIR.ExpectSite,
-
-        fn lessThan(sort: @This(), lhs: u32, rhs: u32) bool {
-            const a = sort.sites[lhs];
-            const b = sort.sites[rhs];
-            if (a.loc.file != b.loc.file) return a.loc.file < b.loc.file;
-            if (a.region.start.offset != b.region.start.offset) return a.region.start.offset < b.region.start.offset;
-            return a.region.end.offset < b.region.end.offset;
-        }
-    };
-    std.mem.sort(u32, observed.items, SortContext{ .sites = sites }, SortContext.lessThan);
+    std.mem.sort(u32, observed.items, sites, @TypeOf(sites).lessThan);
 
     for (observed.items, 0..) |site_index, observed_index| {
-        const site = sites[site_index];
         const count = counts[site_index];
         const result: CliTestResult = if (count.failed == 0) .passed else .failed;
-        var source_env: ?*const ModuleEnv = null;
-        var source_path: ?[]const u8 = null;
-        var source_name: []const u8 = "";
-        if (!site.loc.hasLocation()) base.invariant("test expect site has no source location", .{});
-        const qualified_name = store.sourceFileQualifiedName(site.loc.file);
-        if (source_modules.get(completed_test.hash(qualified_name))) |source_module| {
-            source_env = source_module.env;
-            source_path = source_module.path;
-            source_name = source_module.name;
-        }
-        if (source_env == null) {
-            base.invariant("test expect source module {s} was absent from the checked module plan", .{qualified_name});
-        }
+        const source_module = source_modules.byIdentity(sites.module(site_index)) orelse
+            base.invariant("test expect source module was absent from the checked module plan", .{});
+        if (source_module.env == null) base.invariant("test expect source module {s} has no module environment", .{source_module.name});
         try results.append(ctx.gpa, .{
             .result = result,
             .order = std.math.maxInt(u32) - @as(u32, @intCast(observed.items.len - observed_index)),
-            .region = site.region,
+            .region = sites.region(site_index),
             .inline_expect = true,
             .inline_passed = count.passed,
             .inline_failed = count.failed,
-            .source_env = source_env,
-            .source_path = source_path,
-            .source_name = source_name,
+            .source_env = source_module.env,
+            .source_path = source_module.path,
+            .source_name = source_module.name,
             .failure_detail = null,
             .failure_detail_visibility = .always,
         });
@@ -15300,19 +14907,28 @@ fn appendCompilerErrorsForRuns(
     results: *std.ArrayList(CliTestResultItem),
     summary: *CliTestRunSummary,
 ) Allocator.Error!void {
-    for (root_runs) |run| {
-        summary.compiler_errors += 1;
-        try appendFailedCliTestResult(
-            ctx,
-            results,
-            run,
-            .compiler_error,
-            &.{},
-            try std.fmt.allocPrint(ctx.gpa, "{s} test backend failed: {s}", .{ mode.displayName(), @errorName(err) }),
-            .always,
-        );
-        results.items[results.items.len - 1].cacheable = false;
-    }
+    for (root_runs) |run| try appendCompilerErrorForRoot(ctx, mode, err, run.report(), results, summary);
+}
+
+fn appendCompilerErrorForRoot(
+    ctx: *CliCtx,
+    mode: CliTestExecutionMode,
+    err: CliMainError,
+    run: CliTestRootReport,
+    results: *std.ArrayList(CliTestResultItem),
+    summary: *CliTestRunSummary,
+) Allocator.Error!void {
+    summary.compiler_errors += 1;
+    try appendFailedCliTestResult(
+        ctx,
+        results,
+        run,
+        .compiler_error,
+        &.{},
+        try std.fmt.allocPrint(ctx.gpa, "{s} test backend failed: {s}", .{ mode.displayName(), @errorName(err) }),
+        .always,
+        .execution,
+    );
 }
 
 fn addCliTestResultToSummary(summary: *CliTestRunSummary, result: CliTestResult) void {
@@ -15325,7 +14941,7 @@ fn addCliTestResultToSummary(summary: *CliTestRunSummary, result: CliTestResult)
 
 fn cliTestResultItemFromEval(
     ctx: *CliCtx,
-    run: CliTestRootRun,
+    run: CliTestRootReport,
     eval_result: eval.Inspected.BoolRootEvalResult,
 ) Allocator.Error!CliTestResultItem {
     var transcript: []const CliTestTranscriptEvent = try copyCliTestTranscriptEventsFromEval(ctx.gpa, eval_result.events);
@@ -15341,6 +14957,7 @@ fn cliTestResultItemFromEval(
                     .result = .failed,
                     .order = run.root.order,
                     .region = run.region,
+                    .detail_origin = .source,
                     .transcript = transcript,
                     .failure_detail = detail.message,
                     .failure_detail_visibility = detail.visibility,
@@ -15368,6 +14985,7 @@ fn cliTestResultItemFromEval(
                 .result = .failed,
                 .order = run.root.order,
                 .region = base.Region.from_raw_offsets(failure.region_start, failure.region_end),
+                .detail_origin = .execution,
                 .transcript = transcript,
                 .failure_detail = message,
                 .failure_detail_visibility = .always,
@@ -15387,7 +15005,7 @@ fn cliTestResultItemFromEval(
 
 fn appendEvalResultForRun(
     ctx: *CliCtx,
-    run: CliTestRootRun,
+    run: CliTestRootReport,
     eval_result: eval.Inspected.BoolRootEvalResult,
     results: *std.ArrayList(CliTestResultItem),
     summary: *CliTestRunSummary,
@@ -15427,7 +15045,6 @@ fn runCompiledTestRoots(
             .{
                 .store = &lowered.lir_result.store,
                 .layouts = &lowered.lir_result.layouts,
-                .tables = eval.boxy_runtime.BoxyTables.fromResult(&lowered.lir_result),
                 .erased_capture_prefix = lowered.lir_result.erased_capture_prefix,
                 .roots = bool_roots,
                 .expect_site_count = lowered.lir_result.expect_sites.items.len,
@@ -15443,7 +15060,6 @@ fn runCompiledTestRoots(
             ctx.gpa,
             &lowered.lir_result.store,
             &lowered.lir_result.layouts,
-            eval.boxy_runtime.BoxyTables.fromResult(&lowered.lir_result),
             lowered.lir_result.erased_capture_prefix,
             bool_roots,
             lowered.lir_result.expect_sites.items.len,
@@ -15453,7 +15069,6 @@ fn runCompiledTestRoots(
             ctx.gpa,
             &lowered.lir_result.store,
             &lowered.lir_result.layouts,
-            eval.boxy_runtime.BoxyTables.fromResult(&lowered.lir_result),
             lowered.lir_result.erased_capture_prefix,
             bool_roots,
             lowered.lir_result.expect_sites.items.len,
@@ -15470,39 +15085,10 @@ fn runCompiledTestRoots(
     defer eval_batch.deinit(ctx.gpa);
 
     for (root_runs, eval_batch.results) |run, eval_result| {
-        try appendEvalResultForRun(ctx, run, eval_result, results, summary);
+        try appendEvalResultForRun(ctx, run.report(), eval_result, results, summary);
         try appendRootInlineExpectResults(ctx, lowered, eval_result, run.root.order, results, summary, source_modules);
     }
 }
-
-/// Publication borrows the final runtime continuation, never evaluation LIR.
-const NativeTestPublication = struct {
-    ctx: *CliCtx,
-    cache: *CompileTimeObjectCache,
-    program: *const lir.CheckedPipeline.LoweredProgram,
-    placement: BuildEnv.PackPlacement,
-
-    fn accept(raw: *anyopaque, set: *const backend.dev.CodeExcerpt.Set) Allocator.Error!void {
-        const self: *@This() = @ptrCast(@alignCast(raw));
-        const reads = if (self.program.spec_comptime_reads) |*reads| reads else base.invariant("native test publication requires final runtime dependency metadata", .{});
-        var offers = PackOffers.init(self.ctx.gpa, false);
-        defer offers.deinit();
-        var offered: usize = 0;
-        offers.offered_count = &offered;
-        try offers.addProgram(self.program, reads);
-        // Normalize static names before sharing the code with another program.
-        var normalized = try backend.dev.CodeExcerpt.combineDistinct(self.ctx.gpa, &.{set});
-        defer normalized.deinit();
-        const specs = try offers.entries(self.ctx.gpa, &normalized);
-        defer self.ctx.gpa.free(specs);
-        if (offered == 0) return;
-        self.cache.store.writeIndexed(self.placement.origin, self.placement.identity, &normalized, specs) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.PackWriteFailed => return,
-        };
-        self.cache.packs.refreshIndex();
-    }
-};
 
 fn lowerPlannedTestModule(
     ctx: *CliCtx,
@@ -15524,12 +15110,11 @@ fn runCheckedArtifactTests(
     planned: *CliTestPlanModule,
     plan_entries: []const CliTestPlanEntry,
     opt: cli_args.OptLevel,
-    specialization_strategy: base.SpecializationStrategy,
-    cache_manager: ?*CacheManager,
     module_results: *std.ArrayList(CliModuleTestResult),
     dev_timing: ?*eval.test_helpers.DevBoolRootTiming,
     max_workers: ?usize,
     source_modules: *const CliTestSourceModuleMap,
+    outcome_store: ?*CacheManager,
 ) (Allocator.Error || lir.CheckedPipeline.HostedBindingError || error{NoHomeDirectory})!CliTestRunSummary {
     const module = planned.module;
     var lowered_module = try lowerPlannedTestModule(ctx, shared, 0, planned, plan_entries);
@@ -15550,19 +15135,15 @@ fn runCheckedArtifactTests(
     }
     summary.modules_with_tests = 1;
 
-    try storeCliRootOutcomes(ctx, cache_manager, planned, specialization_strategy, opt, results.items, source_modules);
-    const cached = planned.uncachedCount() == 0;
-    const merged = try mergeCliRootOutcomes(ctx.gpa, planned, results.items);
+    const merged = try completePlannedModuleResults(ctx, outcome_store, planned, results.items, source_modules);
     results.clearRetainingCapacity();
     errdefer deinitCliTestResultItems(ctx.gpa, merged);
     summary = summarizeTestResults(merged);
-    summary.cached_modules = @intFromBool(cached);
 
     try module_results.append(ctx.gpa, .{
         .env = &module.semantic.env.common,
         .path = module.path,
         .results = merged,
-        .cached = false,
     });
     results.deinit(ctx.gpa);
 
@@ -15588,7 +15169,7 @@ fn runCompiledLoweredTestModulesOnce(
     max_workers: ?usize,
     live_output: ?*CliOptimizedLiveTestOutput,
     source_modules: *const CliTestSourceModuleMap,
-    native_artifacts: ?eval.Inspected.DevTestArtifacts,
+    native_options: ?eval.Inspected.DevTestOptions,
 ) ReportRenderError!void {
     if (lowered_modules.len == 0) return;
 
@@ -15621,7 +15202,6 @@ fn runCompiledLoweredTestModulesOnce(
         try bool_modules.append(ctx.gpa, .{
             .store = &lowered_module.lowered.lir_result.store,
             .layouts = &lowered_module.lowered.lir_result.layouts,
-            .tables = eval.boxy_runtime.BoxyTables.fromResult(&lowered_module.lowered.lir_result),
             .erased_capture_prefix = lowered_module.lowered.lir_result.erased_capture_prefix,
             .roots = bool_roots,
             .expect_site_count = lowered_module.lowered.lir_result.expect_sites.items.len,
@@ -15648,7 +15228,7 @@ fn runCompiledLoweredTestModulesOnce(
     defer if (live_output) |live| live.clearRuns();
 
     var eval_batch = (switch (mode) {
-        .dev => eval.Inspected.devEvalSharedBoolRootModulesWithArtifacts(ctx.gpa, bool_modules.items, dev_timing, max_workers, native_artifacts),
+        .dev => eval.Inspected.devEvalSharedBoolRootModulesWithOptions(ctx.gpa, bool_modules.items, dev_timing, max_workers, native_options),
         .llvm_size, .llvm_speed => eval.Inspected.llvmEvalSharedBoolRootModules(
             ctx.gpa,
             bool_modules.items,
@@ -15703,7 +15283,7 @@ fn runCompiledLoweredTestModulesOnce(
         for (lowered_module.root_runs) |run| {
             try appendEvalResultForRun(
                 ctx,
-                run,
+                run.report(),
                 eval_batch.results[eval_index],
                 &results,
                 &summaries[lowered_module.planned_index],
@@ -15723,17 +15303,30 @@ fn cliInlineResultLessThan(_: void, a: CliTestResultItem, b: CliTestResultItem) 
     return a.region.end.offset < b.region.end.offset;
 }
 
-fn mergeCliRootOutcomes(allocator: Allocator, planned: *CliTestPlanModule, fresh: []const CliTestResultItem) Allocator.Error![]CliTestResultItem {
+/// Each root's own result item in plan order, a reused outcome's from the
+/// module's outcome file and a run root's from `fresh`, then every inline
+/// observation `fresh` holds.
+fn mergeCliRootOutcomes(ctx: *CliCtx, planned: *CliTestPlanModule, fresh: []const CliTestResultItem, source_modules: *const CliTestSourceModuleMap) Allocator.Error![]CliTestResultItem {
+    const allocator = ctx.gpa;
     var merged = std.ArrayList(CliTestResultItem).empty;
-    errdefer merged.deinit(allocator);
-    var len: usize = fresh.len;
-    for (planned.cached_roots) |slot| if (slot) |items| {
-        len += items.len;
-    };
-    try merged.ensureTotalCapacity(allocator, len);
+    var reused_inline = std.ArrayList(CliTestResultItem).empty;
+    defer reused_inline.deinit(allocator);
+    // Items reused from the outcome file own their payloads until they are
+    // handed over in the merged slice; `fresh` items are the caller's.
+    var reused_own_end: usize = 0;
+    errdefer {
+        for (merged.items[0..reused_own_end], planned.reused[0..reused_own_end]) |item, reused| if (reused != .none) deinitCliTestResultItemPayload(allocator, item);
+        deinitCliTestResultItemPayloads(allocator, reused_inline.items);
+        merged.deinit(allocator);
+    }
     var fresh_index: usize = 0;
-    for (planned.test_roots, 0..) |root, i| {
-        const item = if (planned.cached_roots[i]) |items| items[0] else item: {
+    for (planned.test_roots, planned.reused) |root, reused| {
+        if (reused.get()) |index| {
+            try appendReusedCliTestOutcome(ctx, planned, root, planned.outcome_file.?.outcomes[@backingInt(index)], source_modules, &merged, &reused_inline);
+            reused_own_end = merged.items.len;
+            continue;
+        }
+        const item = item: {
             while (fresh_index < fresh.len and fresh[fresh_index].inline_expect) : (fresh_index += 1) {}
             if (fresh_index == fresh.len) base.invariant("fresh root outcome is missing", .{});
             const result = fresh[fresh_index];
@@ -15741,36 +15334,42 @@ fn mergeCliRootOutcomes(allocator: Allocator, planned: *CliTestPlanModule, fresh
             break :item result;
         };
         if (item.inline_expect or item.order != root.order) base.invariant("outcome belongs to a different checked root", .{});
-        merged.appendAssumeCapacity(item);
+        try merged.append(allocator, item);
+        reused_own_end = merged.items.len;
     }
-    for (planned.cached_roots) |slot| if (slot) |items| {
-        for (items) |item| if (item.inline_expect) {
-            merged.appendAssumeCapacity(item);
-        };
-    };
     for (fresh) |item| if (item.inline_expect) {
-        merged.appendAssumeCapacity(item);
+        try merged.append(allocator, item);
     };
+    try merged.appendSlice(allocator, reused_inline.items);
+    reused_inline.clearRetainingCapacity();
     const inline_start = planned.test_roots.len;
     std.mem.sort(CliTestResultItem, merged.items[inline_start..], {}, cliInlineResultLessThan);
     const owned = try merged.toOwnedSlice(allocator);
-    for (planned.cached_roots) |*slot| if (slot.*) |items| {
-        allocator.free(items);
-        slot.* = null;
-    };
     return owned;
 }
 
-fn storeCliRootOutcomes(ctx: *CliCtx, manager: ?*CacheManager, planned: *const CliTestPlanModule, strategy: base.SpecializationStrategy, opt: cli_args.OptLevel, fresh: []const CliTestResultItem, source_modules: *const CliTestSourceModuleMap) (Allocator.Error || error{NoHomeDirectory})!void {
-    var cursor: usize = 0;
-    for (planned.test_roots, 0..) |root, index| {
-        if (planned.cached_roots[index] != null) continue;
-        const start = cursor;
-        while (cursor < fresh.len and (fresh[cursor].owner_order orelse fresh[cursor].order) == root.order) : (cursor += 1) {}
-        if (cursor == start or fresh[start].inline_expect) base.invariant("completed root has no owned outcome", .{});
-        try storeCliTestOutcomeInCache(ctx, manager, planned.artifact, strategy, opt, root, fresh[start..cursor], source_modules);
+/// A planned module's complete results: its reused outcomes merged with
+/// what this run produced (`mergeCliRootOutcomes`), republished to its
+/// outcome file when `outcome_store` caches outcomes.
+fn completePlannedModuleResults(
+    ctx: *CliCtx,
+    outcome_store: ?*CacheManager,
+    planned: *CliTestPlanModule,
+    fresh: []const CliTestResultItem,
+    source_modules: *const CliTestSourceModuleMap,
+) Allocator.Error![]CliTestResultItem {
+    const results = try mergeCliRootOutcomes(ctx, planned, fresh, source_modules);
+    errdefer {
+        // Fresh payloads remain the caller's until completion succeeds.
+        // Replayed root payloads were allocated by mergeCliRootOutcomes;
+        // inline replay items only borrow current source-module data.
+        for (results[0..planned.test_roots.len], planned.reused) |item, reused| {
+            if (reused != .none) deinitCliTestResultItemPayload(ctx.gpa, item);
+        }
+        ctx.gpa.free(results);
     }
-    if (cursor != fresh.len) base.invariant("fresh outcomes were not partitioned by checked root order", .{});
+    if (outcome_store) |manager| try publishCliTestOutcomes(ctx, manager, planned, results, source_modules);
+    return results;
 }
 
 fn appendPlannedModuleResult(
@@ -15778,7 +15377,6 @@ fn appendPlannedModuleResult(
     module_results: *std.ArrayList(CliModuleTestResult),
     planned: *const CliTestPlanModule,
     results: []CliTestResultItem,
-    cached: bool,
 ) Allocator.Error!void {
     var results_owned_by_module = false;
     errdefer if (!results_owned_by_module) deinitCliTestResultItems(ctx.gpa, results);
@@ -15786,9 +15384,190 @@ fn appendPlannedModuleResult(
         .env = &planned.module.semantic.env.common,
         .path = planned.module.path,
         .results = results,
-        .cached = cached,
     });
     results_owned_by_module = true;
+}
+
+const CliOutcomeOwnershipTest = enum { replay, publication, completion };
+
+/// Exercise the real ownership boundaries, including serialization, without
+/// filesystem publication. The source plan is borrowed across failure sweeps;
+/// all result payloads and publication scratch use the injected allocator.
+fn exerciseCliOutcomeOwnership(
+    allocator: Allocator,
+    planned: *CliTestPlanModule,
+    sources: *const CliTestSourceModuleMap,
+    operation: CliOutcomeOwnershipTest,
+) (Allocator.Error || error{ TestExpectedEqual, TestUnexpectedResult })!void {
+    const testing = std.testing;
+    var io_state = Io.create(testing.io);
+    var ctx = CliCtx.init(allocator, testing.allocator, &io_state, .test_cmd);
+    ctx.initIo();
+    defer ctx.deinit();
+    // publishCliTestOutcomes still constructs and encodes every outcome.
+    // Disabling the store only prevents the final filesystem write.
+    var manager = CacheManager.init(allocator, .{ .enabled = false }, ctx.coreCtx());
+    defer manager.deinit();
+
+    const replay_index: usize = if (planned.reused[0] != .none) 0 else 1;
+    const fresh_index = 1 - replay_index;
+    if (operation == .replay) {
+        var own: std.ArrayList(CliTestResultItem) = .empty;
+        defer {
+            deinitCliTestResultItemPayloads(allocator, own.items);
+            own.deinit(allocator);
+        }
+        var inline_expects: std.ArrayList(CliTestResultItem) = .empty;
+        defer inline_expects.deinit(allocator);
+        appendReusedCliTestOutcome(&ctx, planned, planned.test_roots[replay_index], planned.outcome_file.?.outcomes[0], sources, &own, &inline_expects) catch |err| {
+            try testing.expectEqual(@as(usize, 0), own.items.len);
+            try testing.expectEqual(@as(usize, 0), inline_expects.items.len);
+            return err;
+        };
+        try testing.expectEqual(@as(usize, 1), own.items.len);
+        try testing.expectEqual(@as(usize, 1), inline_expects.items.len);
+        try testing.expectEqualStrings("replayed detail", own.items[0].failure_detail.?);
+        try testing.expectEqualStrings("replayed stderr", own.items[0].transcript[1].payload);
+        try testing.expectEqual(planned.test_roots[replay_index].order, inline_expects.items[0].owner_order.?);
+        try testing.expect(inline_expects.items[0].source_env == planned.module.semantic.env);
+        return;
+    }
+
+    // Fresh payloads are independently owned before completion. On error the
+    // caller must still be able to read and free them; on success the returned
+    // array owns both these payloads and the newly allocated replay payloads.
+    const fresh_events = try allocator.alloc(CliTestTranscriptEvent, 1);
+    var fresh_owns_payloads = true;
+    defer if (fresh_owns_payloads) allocator.free(fresh_events);
+    const fresh_payload = try allocator.dupe(u8, "fresh stdout");
+    defer if (fresh_owns_payloads) allocator.free(fresh_payload);
+    fresh_events[0] = .{ .stream = .stdout, .kind = .dbg, .payload = fresh_payload };
+    const fresh_detail = try allocator.dupe(u8, "fresh detail");
+    defer if (fresh_owns_payloads) allocator.free(fresh_detail);
+    const fresh_order = planned.test_roots[fresh_index].order;
+    const fresh = [_]CliTestResultItem{
+        .{
+            .result = .failed,
+            .order = fresh_order,
+            .region = testRootRegion(planned.module.semantic.env, planned.test_roots[fresh_index].source),
+            .detail_origin = .execution,
+            .transcript = fresh_events,
+            .failure_detail = fresh_detail,
+        },
+        .{
+            .result = .failed,
+            .order = 10,
+            .region = base.Region.from_raw_offsets(7, 9),
+            .owner_order = fresh_order,
+            .inline_expect = true,
+            .inline_passed = 2,
+            .inline_failed = 1,
+            .source_env = planned.module.semantic.env,
+            .source_name = "Ownership",
+            .failure_detail = null,
+        },
+    };
+    const results = completePlannedModuleResults(&ctx, if (operation == .completion) &manager else null, planned, &fresh, sources) catch |err| {
+        try testing.expectEqualStrings("fresh stdout", fresh_events[0].payload);
+        try testing.expectEqualStrings("fresh detail", fresh_detail);
+        return err;
+    };
+    fresh_owns_payloads = false;
+    defer deinitCliTestResultItems(allocator, results);
+    try testing.expectEqual(@as(usize, 4), results.len);
+    try testing.expect(results[fresh_index].transcript.ptr == fresh_events.ptr);
+    try testing.expect(results[fresh_index].failure_detail.?.ptr == fresh_detail.ptr);
+    try testing.expectEqualStrings("replayed detail", results[replay_index].failure_detail.?);
+    try testing.expectEqualStrings("replayed stdout", results[replay_index].transcript[0].payload);
+    try testing.expectEqualStrings("replayed stderr", results[replay_index].transcript[1].payload);
+    try testing.expect(results[2].inline_expect and results[3].inline_expect);
+    try testing.expect(results[2].owner_order != results[3].owner_order);
+    if (operation == .publication) try publishCliTestOutcomes(&ctx, &manager, planned, results, sources);
+}
+
+fn checkCliOutcomeOwnership(operation: CliOutcomeOwnershipTest) (Allocator.Error || error{ TestExpectedEqual, TestUnexpectedResult, SwallowedOutOfMemoryError, NondeterministicMemoryUsage, MemoryLeakDetected })!void {
+    const allocator = std.testing.allocator;
+    const source = "expect {}\nexpect {}\n";
+    var env = try ModuleEnv.init(allocator, source);
+    defer env.deinit();
+    try env.initCIRFields("Ownership");
+    // Only reporting consumes this CIR fixture: no checked types or lowered
+    // artifact are read by the helpers under test.
+    const body = try env.store.addExpr(.{ .e_empty_record = .{} }, base.Region.from_raw_offsets(7, 9));
+    var roots: [2]check.CheckedArtifact.RootRequest = undefined;
+    for (&roots, 0..) |*root, index| {
+        const start: u32 = @intCast(index * 10);
+        const statement = try env.store.addStatement(.{ .s_expect = .{ .body = body } }, base.Region.from_raw_offsets(start, start + 9));
+        root.* = .{
+            .order = @intCast(index),
+            .module_idx = 0,
+            .kind = .test_expect,
+            .source = .{ .statement = statement },
+            .checked_type = undefined,
+            .abi = .test_expect,
+            .exposure = .private,
+        };
+    }
+    const identity: [32]u8 = @splat(1);
+    var sources: CliTestSourceModuleMap = .{};
+    defer sources.deinit(allocator);
+    const workspace = compile.watch_inputs.hashBytes(env.qualifiedModuleName());
+    try sources.modules.put(allocator, workspace, .{ .env = &env, .common = &env.common, .path = "Ownership.roc", .name = "Ownership", .identity = identity });
+    try sources.bind(allocator, identity, workspace);
+    var outcomes = [_]test_outcome_file.Outcome{.{
+        .order = 0,
+        .passed = false,
+        .region = null,
+        .detail = .{ .message = "replayed detail" },
+        .events = &.{
+            .{ .stream = 0, .kind = 0, .payload = "replayed stdout" },
+            .{ .stream = 1, .kind = 2, .payload = "replayed stderr" },
+        },
+        .inline_expects = &.{.{ .module = identity, .region_start = 7, .region_end = 9, .passed = 3, .failed = 1 }},
+    }};
+    var indices = [_]u32{ 0, 1 };
+    var reused = [_]OptionalOutcomeIndex{ .some(.first), .none };
+    var planned: CliTestPlanModule = .{
+        .module_index = 0,
+        .module = .{
+            .name = "Ownership",
+            .path = "Ownership.roc",
+            .semantic = .{ .env = &env, .checked_artifact = null },
+            .source = source,
+            .package_name = "",
+            .package_origin = .root,
+            .is_platform_main = false,
+            .is_app = false,
+            .is_platform_sibling = false,
+            .depth = 0,
+        },
+        .artifact = undefined,
+        .test_roots = &roots,
+        .result_indices = &indices,
+        .reused = &reused,
+        .outcome_file = .{ .key = identity, .outcomes = &outcomes, .bytes = null, .bytes_allocator = allocator },
+    };
+    var deterministic = base.DeterministicAllocator.init(allocator);
+    // Both first-entry constructors must be safe: replay duplicates borrowed
+    // arrays, while fresh publication constructs them from result items.
+    for (0..2) |replay_index| {
+        reused = .{ .none, .none };
+        reused[replay_index] = .some(.first);
+        outcomes[0].order = @intCast(replay_index);
+        try std.testing.checkAllAllocationFailures(deterministic.allocator(), exerciseCliOutcomeOwnership, .{ &planned, &sources, operation });
+    }
+}
+
+test "test outcome ownership replay transfers payloads atomically under OOM" {
+    try checkCliOutcomeOwnership(.replay);
+}
+
+test "test outcome ownership publication cleans constructed outcomes under OOM" {
+    try checkCliOutcomeOwnership(.publication);
+}
+
+test "test outcome ownership mixed completion preserves fresh payloads under OOM" {
+    try checkCliOutcomeOwnership(.completion);
 }
 
 const InlineExpectResultKey = struct {
@@ -15848,14 +15627,28 @@ fn coalesceInlineExpectResults(
     }
 }
 
-/// Feed cached roots through the same ordered output coordinator even when
-/// there is no runtime program. Inline observations are merged after all roots.
-fn publishCachedTestModule(live: *CliOptimizedLiveTestOutput, planned: *const CliTestPlanModule) ReportRenderError!void {
-    for (planned.cached_roots, planned.result_indices) |slot, result_index| if (slot) |items| {
-        for (items) |result| if (!result.inline_expect) {
-            live.publishCopiedEntry(result_index, planned.module.semantic.env, planned.module.path, result);
-        };
-    };
+/// Publish every reused root's own result to the live output, which prints
+/// it in its place once the entries before it are done.
+fn publishReusedCliTestOutcomesLive(
+    ctx: *CliCtx,
+    live: *CliOptimizedLiveTestOutput,
+    test_plan: *const CliTestPlan,
+    source_modules: *const CliTestSourceModuleMap,
+) ReportRenderError!void {
+    var own: std.ArrayList(CliTestResultItem) = .empty;
+    defer {
+        deinitCliTestResultItemPayloads(ctx.gpa, own.items);
+        own.deinit(ctx.gpa);
+    }
+    var inline_expects: std.ArrayList(CliTestResultItem) = .empty;
+    defer inline_expects.deinit(ctx.gpa);
+    for (test_plan.modules) |*planned| {
+        for (planned.test_roots, planned.reused, planned.result_indices) |root, reused, result_index| {
+            const index = reused.get() orelse continue;
+            try appendReusedCliTestOutcome(ctx, planned, root, planned.outcome_file.?.outcomes[@backingInt(index)], source_modules, &own, &inline_expects);
+            live.publishCopiedEntry(result_index, planned.module.semantic.env, planned.module.path, own.items[own.items.len - 1]);
+        }
+    }
     try live.checkError();
 }
 
@@ -15864,21 +15657,24 @@ fn runCompiledTestPlan(
     shared: *lir.CheckedPipeline.LoweredProgram,
     test_plan: *CliTestPlan,
     opt: cli_args.OptLevel,
-    specialization_strategy: base.SpecializationStrategy,
     dev_timing: ?*eval.test_helpers.DevBoolRootTiming,
     max_workers: ?usize,
-    cache_manager: ?*CacheManager,
     module_results: *std.ArrayList(CliModuleTestResult),
     total: *CliTestRunSummary,
     live_output: ?*CliOptimizedLiveTestOutput,
     source_modules: *const CliTestSourceModuleMap,
-    native_artifacts: ?eval.Inspected.DevTestArtifacts,
+    native_options: ?eval.Inspected.DevTestOptions,
+    outcome_store: ?*CacheManager,
 ) (ReportRenderError || lir.CheckedPipeline.HostedBindingError || error{NoHomeDirectory})!void {
     const mode = cliTestExecutionMode(opt);
     switch (mode) {
         .llvm_size, .llvm_speed, .dev => {},
         .interpreter => unreachable, // rocTest sends interpreter mode to runCheckedArtifactTests
     }
+
+    // A reused outcome is complete before anything runs, so the live output
+    // prints it in its place as soon as the entries before it are done.
+    if (live_output) |live| try publishReusedCliTestOutcomesLive(ctx, live, test_plan, source_modules);
 
     const summaries = try ctx.gpa.alloc(CliTestRunSummary, test_plan.modules.len);
     defer ctx.gpa.free(summaries);
@@ -15901,43 +15697,664 @@ fn runCompiledTestPlan(
     }
 
     for (test_plan.modules, 0..) |*planned, planned_index| {
-        if (live_output) |live| {
-            for (planned.cached_roots, 0..) |slot, index| if (slot) |items| {
-                for (items) |result| if (!result.inline_expect) {
-                    live.publishCopiedEntry(planned.result_indices[index], planned.module.semantic.env, planned.module.path, result);
-                };
-            };
-            try live.checkError();
-        }
-        if (planned.uncachedCount() == 0) continue;
-
         try lowered_modules.append(
             ctx.gpa,
             try lowerPlannedTestModule(ctx, shared, planned_index, planned, test_plan.entries),
         );
     }
 
-    try runCompiledLoweredTestModulesOnce(ctx, mode, dev_timing, lowered_modules.items, fresh_results, summaries, max_workers, live_output, source_modules, native_artifacts);
-
-    for (lowered_modules.items) |*lowered_module| {
-        const planned = &test_plan.modules[lowered_module.planned_index];
-        try storeCliRootOutcomes(ctx, cache_manager, planned, specialization_strategy, opt, fresh_results[lowered_module.planned_index].?, source_modules);
-    }
+    try runCompiledLoweredTestModulesOnce(ctx, mode, dev_timing, lowered_modules.items, fresh_results, summaries, max_workers, live_output, source_modules, native_options);
 
     for (test_plan.modules, 0..) |*planned, planned_index| {
-        const cached = planned.uncachedCount() == 0;
         const fresh = fresh_results[planned_index] orelse &.{};
-        const results = try mergeCliRootOutcomes(ctx.gpa, planned, fresh);
+        const results = try completePlannedModuleResults(ctx, outcome_store, planned, fresh, source_modules);
         if (fresh_results[planned_index]) |items| ctx.gpa.free(items);
         fresh_results[planned_index] = null;
-        try appendPlannedModuleResult(ctx, module_results, planned, results, cached);
-        var summary = summarizeTestResults(results);
-        summary.cached_modules = @intFromBool(cached);
+        try appendPlannedModuleResult(ctx, module_results, planned, results);
+        const summary = summarizeTestResults(results);
         total.passed += summary.passed;
         total.failed += summary.failed;
         total.compiler_errors += summary.compiler_errors;
         total.modules_with_tests += summary.modules_with_tests;
-        total.cached_modules += summary.cached_modules;
+    }
+}
+
+/// Whether `roc test` runs its roots from test units' images loaded into
+/// its own process, rather than from one program lowered for the execution
+/// subset: a dev test under `.boxy` with a cache on a Linux x86_64
+/// compiler, whose own target's units carry images (design.md "Unit-Image
+/// Test Execution"). Callers guard with `unit_image_tests_supported` too.
+/// A default app keeps the shared program, as it does in a dev run: the
+/// hosted functions its code calls belong to its synthetic platform, which
+/// no unit of the app has in view.
+fn unitImageTestApplies(opt: cli_args.OptLevel, no_cache: bool, strategy: base.SpecializationStrategy, root: *const check.CheckedArtifact.CheckedModuleArtifact) bool {
+    if (root.module_identity.kind == .default_app) return false;
+    return unitImageRunApplies(opt, no_cache, strategy, inProcessUnitTarget());
+}
+
+/// Whether this compiler can load test units' images into its own process.
+const unit_image_tests_supported = backend.dev.UnitImageLoader != void;
+
+/// A test root's wrapper in a test unit, by its module and its index among
+/// the module's test roots.
+const UnitTestRootKey = struct {
+    module: [32]u8,
+    root_index: u32,
+};
+
+/// One test unit's image, with what its cache entry files beside it.
+const UnitTestImage = struct {
+    bytes: []align(backend.dev.UnitImage.alignment.toByteUnits()) const u8,
+    tests: BoxyUnitTests,
+    /// Hosted symbols its code calls.
+    hosted_symbols: []const []const u8,
+};
+
+/// Unit images loaded into the compiler's own process. Each image's imports
+/// bind to the in-process host's symbols, the builtins' implementations, the
+/// compiler's Boxy runtime, the exports of the images loaded before it, and,
+/// for a hosted symbol, a stub that crashes exactly as a hosted call in an
+/// in-process evaluation does. Every image is loaded after everything it
+/// imports from.
+const LoadedUnitImages = struct {
+    gpa: Allocator,
+    loaded: std.ArrayList(backend.dev.UnitImageLoader.Loaded) = .empty,
+    /// What the loaded images export, by name: a procedure two units define
+    /// binds to the first image loaded. The names borrow the images' bytes.
+    exports: std.StringHashMapUnmanaged(backend.dev.UnitImageLoader.Binding) = .empty,
+    /// Each hosted symbol the units call, bound to a stub that crashes as
+    /// a hosted call in an in-process test does.
+    hosted: std.StringHashMapUnmanaged(usize) = .empty,
+    hosted_stubs: ?backend.dev.ExecutableMemory = null,
+    /// What the images' code is run for, which a hosted stub's crash names.
+    hosted_unavailable_while: []const u8 = "evaluating at compile time",
+    /// The stored images the loaded images' pool imports name, placed once
+    /// each (design.md "Constant Pool"), and the build's constant stores
+    /// they are found in when this owns them.
+    pool: ?backend.dev.UnitImageLoader.Pool = null,
+    owned_pool_source: ?*BuildPoolSource = null,
+
+    fn deinit(self: *LoadedUnitImages) void {
+        for (self.loaded.items) |*image| image.unload();
+        if (self.pool) |*pool| pool.deinit();
+        if (self.owned_pool_source) |source| {
+            source.deinit();
+            self.gpa.destroy(source);
+        }
+        self.loaded.deinit(self.gpa);
+        self.exports.deinit(self.gpa);
+        self.hosted.deinit(self.gpa);
+        if (self.hosted_stubs) |*stubs| stubs.deinit();
+    }
+
+    /// Binds one image's imports while it loads.
+    const LoadContext = struct {
+        images: *LoadedUnitImages,
+        site_base: u32,
+
+        fn resolve(context: *anyopaque, name: []const u8) ?backend.dev.UnitImageLoader.Binding {
+            const self: *LoadContext = @ptrCast(@alignCast(context));
+            if (std.mem.eql(u8, name, backend.dev.expect_site_base_symbol)) return .{ .address = self.site_base, .function = false };
+            // A builtin binds to its implementation, as in-process test
+            // code calls it.
+            if (builtins_registry.BuiltinFn.fromSymbolName(name)) |builtin_fn| return .{ .address = builtin_fn.wrapperAddress(), .function = true };
+            if (backend.dev.HostSplice.hostFunction(name)) |address| return .{ .address = address, .function = true };
+            if (self.images.exports.get(name)) |binding| return binding;
+            if (self.images.hosted.get(name)) |address| return .{ .address = address, .function = true };
+            return null;
+        }
+    };
+
+    /// Bind the loaded images' pool imports to the images `source` finds.
+    fn attachPool(self: *LoadedUnitImages, source: backend.dev.UnitImage.PoolSource) void {
+        std.debug.assert(self.pool == null);
+        self.pool = .{ .gpa = self.gpa, .source = source };
+    }
+
+    /// Bind the loaded images' pool imports to the images the constant
+    /// stores of `build_env`'s checked modules hold.
+    fn attachBuildPool(self: *LoadedUnitImages, build_env: *BuildEnv) Allocator.Error!void {
+        const source = try self.gpa.create(BuildPoolSource);
+        errdefer self.gpa.destroy(source);
+        source.* = try BuildPoolSource.init(self.gpa, build_env);
+        self.owned_pool_source = source;
+        self.attachPool(source.source());
+    }
+
+    /// Load the image in `bytes`, which outlives it, binding its expect-site
+    /// base to `site_base`, and record what it exports. `code_locations` is
+    /// the image's `CodeLocations`, or empty. The returned image is valid
+    /// until the next load.
+    fn load(
+        self: *LoadedUnitImages,
+        bytes: []align(backend.dev.UnitImage.alignment.toByteUnits()) const u8,
+        site_base: u32,
+        code_locations: []const u8,
+    ) CliMainError!*const backend.dev.UnitImageLoader.Loaded {
+        const view = backend.dev.UnitImage.View.init(bytes) catch |err| base.invariant("unit image invariant violated: an admitted unit image does not read: {s}", .{@errorName(err)});
+        var context: LoadContext = .{ .images = self, .site_base = site_base };
+        var diagnostic: backend.dev.UnitImageLoader.Diagnostic = .{};
+        try self.loaded.ensureUnusedCapacity(self.gpa, 1);
+        var loaded = backend.dev.UnitImageLoader.load(self.gpa, view, .{ .context = &context, .resolve = LoadContext.resolve, .pool = if (self.pool) |*pool| pool else null }, &diagnostic) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.FlushInstructionCacheFailed => return error.FlushInstructionCacheFailed,
+            error.UndefinedImport => base.invariant("unit image invariant violated: a unit's image imports {s}, which nothing loaded defines", .{diagnostic.name}),
+            error.SiteOutOfRange => base.invariant("unit image invariant violated: a unit's image has a reference to '{s}' out of its field's reach", .{diagnostic.name}),
+        };
+        errdefer loaded.unload();
+        (backend.dev.CodeLocations{ .bytes = code_locations }).dumpAllocationMap(@intFromPtr(loaded.text().ptr));
+        const symbols = view.symbols();
+        try self.exports.ensureUnusedCapacity(self.gpa, @intCast(view.exports().len));
+        for (view.exports()) |index| {
+            const symbol = symbols[index];
+            const entry = self.exports.getOrPutAssumeCapacity(view.name(symbol.name));
+            if (entry.found_existing) continue;
+            entry.value_ptr.* = .{ .address = loaded.symbolAddress(symbol), .function = symbol.type == @backingInt(backend.dev.UnitImage.SymbolType.func) };
+        }
+        self.loaded.appendAssumeCapacity(loaded);
+        return &self.loaded.items[self.loaded.items.len - 1];
+    }
+
+    /// Bind every one of `names` the units call to a stub that reports the
+    /// call as a crash, as a hosted call in an in-process test does. The
+    /// stub calls `roc_crashed(message, length)` in the host's own calling
+    /// convention and traps after it.
+    fn bindHostedStubs(self: *LoadedUnitImages, arena: Allocator, names: []const []const u8) CliMainError!void {
+        if (names.len == 0) return;
+        const stub_size: usize = if (builtin.cpu.arch == .aarch64) 15 * 4 else 4 + 10 + 10 + 10 + 2 + 2;
+        const crashed = @import("builtins").in_process_host.Symbol.roc_crashed.address();
+        const code = try arena.alloc(u8, names.len * stub_size);
+        for (names, 0..) |name, index| {
+            const message = try std.fmt.allocPrint(arena, "hosted function `{s}` is not available while {s}", .{ name, self.hosted_unavailable_while });
+            const stub = code[index * stub_size ..][0..stub_size];
+            if (builtin.cpu.arch == .aarch64) {
+                // movz/movk x0, message; movz/movk x1, length; movz/movk
+                // x16, crashed; blr x16; brk #0
+                var word: usize = 0;
+                for ([_]u64{ @intFromPtr(message.ptr), message.len, crashed }, [_]u32{ 0, 1, 16 }) |value, register| {
+                    for (0..4) |quarter| {
+                        const imm: u32 = @truncate(value >> @intCast(quarter * 16));
+                        const opcode: u32 = if (quarter == 0) 0xd280_0000 else 0xf280_0000;
+                        std.mem.writeInt(u32, stub[word * 4 ..][0..4], opcode | (@as(u32, @intCast(quarter)) << 21) | (imm << 5) | register, .little);
+                        word += 1;
+                    }
+                }
+                std.mem.writeInt(u32, stub[word * 4 ..][0..4], 0xd63f_0200, .little);
+                std.mem.writeInt(u32, stub[(word + 1) * 4 ..][0..4], 0xd420_0000, .little);
+                continue;
+            }
+            // sub rsp, 8 (or 40 for the Windows shadow space); mov (rdi or
+            // rcx), message; mov (rsi or rdx), length; mov rax, crashed;
+            // call rax; ud2
+            const win64 = builtin.os.tag == .windows;
+            stub[0..4].* = .{ 0x48, 0x83, 0xec, if (win64) 0x28 else 0x08 };
+            stub[4..6].* = .{ 0x48, if (win64) 0xb9 else 0xbf };
+            std.mem.writeInt(u64, stub[6..14], @intFromPtr(message.ptr), .little);
+            stub[14..16].* = .{ 0x48, if (win64) 0xba else 0xbe };
+            std.mem.writeInt(u64, stub[16..24], message.len, .little);
+            stub[24..26].* = .{ 0x48, 0xb8 };
+            std.mem.writeInt(u64, stub[26..34], crashed, .little);
+            stub[34..36].* = .{ 0xff, 0xd0 };
+            stub[36..38].* = .{ 0x0f, 0x0b };
+        }
+        self.hosted_stubs = backend.dev.ExecutableMemory.init(code) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.OutOfMemory,
+        };
+        const start = @intFromPtr(self.hosted_stubs.?.codePtr());
+        try self.hosted.ensureUnusedCapacity(self.gpa, @intCast(names.len));
+        for (names, 0..) |name, index| self.hosted.putAssumeCapacity(name, start + index * stub_size);
+    }
+};
+
+/// A `roc test` program as test units: built or restored, then loaded into
+/// the compiler's own process, where their wrappers run the test roots.
+const UnitImageTestProgram = struct {
+    gpa: Allocator,
+    tables: RunUnitTables,
+    library: ?BoxyLibraryObjects = null,
+    /// The root unit's image, when the root pairs with a platform. Owned.
+    root_image: ?[]align(backend.dev.UnitImage.alignment.toByteUnits()) u8 = null,
+    images: LoadedUnitImages,
+    /// Every loaded image's expect sites, in load order: the program-wide
+    /// site table.
+    sites: std.ArrayList(compile.boxy_object_cache.ExpectSiteRecord) = .empty,
+    wrappers: std.AutoHashMapUnmanaged(UnitTestRootKey, eval.Inspected.UnitImageBoolRootEntryFn) = .empty,
+
+    fn deinit(self: *UnitImageTestProgram) void {
+        self.images.deinit();
+        self.sites.deinit(self.gpa);
+        self.wrappers.deinit(self.gpa);
+        if (self.library) |library| library.deinit(self.gpa);
+        if (self.root_image) |image| self.gpa.free(image);
+        self.tables.deinit();
+    }
+
+    /// Load `image`, whose sites start at the next program-wide site id.
+    fn load(self: *UnitImageTestProgram, image: UnitTestImage) CliMainError!void {
+        try self.wrappers.ensureUnusedCapacity(self.gpa, @intCast(image.tests.test_roots.len));
+        try self.sites.ensureUnusedCapacity(self.gpa, image.tests.expect_sites.len);
+        const loaded = try self.images.load(image.bytes, @intCast(self.sites.items.len), image.tests.code_locations);
+        const view = backend.dev.UnitImage.View.init(image.bytes) catch unreachable; // `LoadedUnitImages.load` read the same bytes
+        const symbols = view.symbols();
+        for (image.tests.test_roots) |root| {
+            if (root.symbol >= symbols.len) base.invariant("roc test invariant violated: a test unit's wrapper names symbol {d} of {d}", .{ root.symbol, symbols.len });
+            self.wrappers.putAssumeCapacity(.{ .module = root.module, .root_index = root.root_index }, @ptrFromInt(loaded.symbolAddress(symbols[root.symbol])));
+        }
+        self.sites.appendSliceAssumeCapacity(image.tests.expect_sites);
+    }
+};
+
+/// Build or restore `roc test`'s test units and load them: a test unit
+/// per module the planned roots need (design.md "Unit-Image Test
+/// Execution"), each restored from the per-module cache or lowered and
+/// filed there, and, for a root that pairs with a platform, a root unit of
+/// the root and its paired platform modules.
+fn prepareUnitImageTests(
+    ctx: *CliCtx,
+    build_env: *BuildEnv,
+    reporter: *progress.Reporter,
+    test_plan: *const CliTestPlan,
+) CliMainError!UnitImageTestProgram {
+    if (comptime !unit_image_tests_supported) unreachable; // unitImageTestApplies holds only on a compiler that loads unit images
+    const Artifact = check.CheckedArtifact.CheckedModuleArtifact;
+    const target = inProcessUnitTarget();
+    var program: UnitImageTestProgram = .{ .gpa = ctx.gpa, .tables = RunUnitTables.init(ctx), .images = .{ .gpa = ctx.gpa } };
+    errdefer program.deinit();
+    try program.images.attachBuildPool(build_env);
+    program.tables.digests = try build_env.boxyLinkDigests();
+    const cache_manager = build_env.cache_manager orelse base.invariant("roc test invariant violated: a test run from unit images has no cache manager", .{});
+    const root_artifact = build_env.rootModuleCheckedArtifact() orelse base.invariant("roc test invariant violated: a planned test program has no root module", .{});
+
+    // As in a composed run, a program with a platform is rooted at its
+    // executable root, the platform module paired with the app, whose
+    // hosted section binds every hosted function; the app and every other
+    // module without platform requirements is a library unit, and the
+    // modules with platform requirements lower together in a root unit.
+    const unit_root = switch (root_artifact.module_identity.kind) {
+        .app => build_env.executableRootCheckedArtifact(),
+        .default_app => unreachable, // unitImageTestApplies keeps a default app on the shared program
+        .type_module, .package, .platform, .hosted, .module, .malformed => root_artifact,
+    };
+    const visible = try build_env.collectVisibleArtifacts(ctx.gpa, unit_root);
+    defer ctx.gpa.free(visible);
+    var paired: std.ArrayList(*const Artifact) = .empty;
+    defer paired.deinit(ctx.gpa);
+    if (unit_root.platform_type_inputs.requirements.items().len != 0) try paired.append(ctx.gpa, unit_root);
+    for (visible) |artifact| if (artifact.platform_type_inputs.requirements.items().len != 0) try paired.append(ctx.gpa, artifact);
+    var test_modules: std.ArrayList(*const Artifact) = .empty;
+    defer test_modules.deinit(ctx.gpa);
+    // A root unit exists only to export the paired modules' wrappers. A
+    // module whose every outcome is reused ("Test outcome files") runs no
+    // root, so nothing needs its unit; the units of the modules that do run
+    // bring their imports' units with them.
+    var paired_roots = false;
+    for (test_plan.modules) |planned| {
+        if (planned.runCount() == 0) continue;
+        if (planned.artifact.platform_type_inputs.requirements.items().len != 0) {
+            const is_paired = for (paired.items) |artifact| {
+                if (artifact == planned.artifact) break true;
+            } else false;
+            if (!is_paired) base.invariant("roc test invariant violated: a planned module with platform requirements pairs with no root", .{});
+            paired_roots = true;
+            continue;
+        }
+        try test_modules.append(ctx.gpa, planned.artifact);
+    }
+    // The root unit calls into its modules' dependencies and the app.
+    if (paired_roots) {
+        for (paired.items) |artifact| {
+            const dependency_keys = try build_env.unitDependencyKeys(ctx.gpa, artifact);
+            defer ctx.gpa.free(dependency_keys);
+            for (dependency_keys) |key| {
+                const dependency = program.tables.digests.artifacts.get(key) orelse continue;
+                try test_modules.append(ctx.gpa, dependency);
+            }
+        }
+        if (unit_root != root_artifact) try test_modules.append(ctx.gpa, root_artifact);
+    }
+
+    const policy: BoxyUnitPolicy = .{ .opt = .dev, .no_cache = false, .synthetic_default_platform = false, .test_units = true };
+    program.library = try buildBoxyLibraryObjects(ctx, policy, build_env, reporter, unit_root, target, &program.tables.interfaces, &program.tables.digests, true, test_modules.items, "Lowering Modules");
+    const library = &program.library.?;
+
+    var root_unit: ?UnitTestImage = null;
+    if (paired_roots) root_unit = try unitTestRootImage(ctx, build_env, reporter, &program, cache_manager, unit_root, paired.items, policy, target);
+
+    reporter.begin("Unit Image Load");
+    var hosted_names: std.ArrayList([]const u8) = .empty;
+    var seen_hosted = std.StringHashMap(void).init(ctx.arena);
+    for (library.hosted_symbols) |name| if (!(try seen_hosted.getOrPut(name)).found_existing) try hosted_names.append(ctx.arena, name);
+    if (root_unit) |unit| for (unit.hosted_symbols) |name| if (!(try seen_hosted.getOrPut(name)).found_existing) try hosted_names.append(ctx.arena, name);
+    try program.images.bindHostedStubs(ctx.arena, hosted_names.items);
+    // Every unit's dependencies are loaded before it: the builtins, then
+    // the rest after everything they depend on, then the root unit.
+    const order = try unitLoadOrder(ctx.gpa, build_env, library.artifacts);
+    defer ctx.gpa.free(order);
+    for (order) |index| try program.load(.{ .bytes = library.images[index], .tests = library.tests[index], .hosted_symbols = &.{} });
+    if (root_unit) |unit| try program.load(unit);
+    reporter.end();
+    reporter.recordCounters("Test units", &.{
+        .{ .name = "Images loaded", .count = program.images.loaded.items.len },
+        .{ .name = "Expect sites", .count = program.sites.items.len },
+        .{ .name = "Test root wrappers", .count = program.wrappers.count() },
+    });
+    return program;
+}
+
+/// The order to load `artifacts`' units in: the first (the builtins), then
+/// each other one after every one of `artifacts` it depends on
+/// (`Coordinator.unitDependencyKeys`), whose symbols its image imports.
+fn unitLoadOrder(gpa: Allocator, build_env: *BuildEnv, artifacts: []const *const check.CheckedArtifact.CheckedModuleArtifact) Allocator.Error![]u32 {
+    var index_by_key = std.AutoHashMap([32]u8, u32).init(gpa);
+    defer index_by_key.deinit();
+    for (artifacts, 0..) |artifact, index| try index_by_key.put(artifact.key.bytes, @intCast(index));
+    const order = try gpa.alloc(u32, artifacts.len);
+    errdefer gpa.free(order);
+    const placed = try gpa.alloc(bool, artifacts.len);
+    defer gpa.free(placed);
+    @memset(placed, false);
+    var count: usize = 0;
+    // The builtins come first: every unit calls into them.
+    order[0] = 0;
+    placed[0] = true;
+    count = 1;
+    const Frame = struct { index: u32, dependencies: []const [32]u8, next_dependency: usize };
+    var stack: std.ArrayList(Frame) = .empty;
+    defer {
+        for (stack.items) |frame| gpa.free(frame.dependencies);
+        stack.deinit(gpa);
+    }
+    for (1..artifacts.len) |start| {
+        if (placed[start]) continue;
+        try stack.ensureUnusedCapacity(gpa, 1);
+        stack.appendAssumeCapacity(.{ .index = @intCast(start), .dependencies = try build_env.unitDependencyKeys(gpa, artifacts[start]), .next_dependency = 0 });
+        while (stack.items.len != 0) {
+            const frame = &stack.items[stack.items.len - 1];
+            if (frame.next_dependency < frame.dependencies.len) {
+                const key = frame.dependencies[frame.next_dependency];
+                frame.next_dependency += 1;
+                const dependency = index_by_key.get(key) orelse continue;
+                if (placed[dependency]) continue;
+                // Unit dependencies are acyclic, so a dependency on the
+                // stack is never met again before it is placed.
+                try stack.ensureUnusedCapacity(gpa, 1);
+                stack.appendAssumeCapacity(.{ .index = dependency, .dependencies = try build_env.unitDependencyKeys(gpa, artifacts[dependency]), .next_dependency = 0 });
+                continue;
+            }
+            if (!placed[frame.index]) {
+                placed[frame.index] = true;
+                order[count] = frame.index;
+                count += 1;
+            }
+            gpa.free(stack.pop().?.dependencies);
+        }
+    }
+    std.debug.assert(count == artifacts.len);
+    return order;
+}
+
+/// The root unit of a test program whose root pairs with a platform: the
+/// root and `paired`, its platform modules with requirements, lowered
+/// together with their top-level expects as roots, restored from the
+/// per-module cache or lowered, compiled and filed there.
+fn unitTestRootImage(
+    ctx: *CliCtx,
+    build_env: *BuildEnv,
+    reporter: *progress.Reporter,
+    program: *UnitImageTestProgram,
+    cache_manager: *CacheManager,
+    root_artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
+    paired: []const *const check.CheckedArtifact.CheckedModuleArtifact,
+    policy: BoxyUnitPolicy,
+    target: RocTarget,
+) CliMainError!UnitTestImage {
+    const library = &program.library.?;
+    const key = try boxyObjectKey(ctx.gpa, &program.tables.digests, root_artifact, boxyUnitPlatform(root_artifact, library.platform), policy, target, library.paired_platforms, false);
+    if (try compile.boxy_unit.restore(ctx.gpa, cache_manager, key, target, &program.tables.interfaces)) |entry| {
+        defer compile.boxy_object_cache.deinitEntry(ctx.gpa, entry);
+        const image = try ctx.gpa.alignedAlloc(u8, backend.dev.UnitImage.alignment, entry.image.len);
+        @memcpy(image, entry.image);
+        program.root_image = image;
+        const hosted = try ctx.arena.alloc([]const u8, entry.hosted_symbols.len);
+        for (entry.hosted_symbols, hosted) |symbol, *owned| owned.* = try ctx.arena.dupe(u8, symbol);
+        build_env.recordBoxyObjects(1, 0);
+        return .{
+            .bytes = image,
+            .tests = .{
+                .expect_sites = try ctx.arena.dupe(compile.boxy_object_cache.ExpectSiteRecord, entry.expect_sites),
+                .test_roots = try ctx.arena.dupe(compile.boxy_object_cache.TestRootRecord, entry.test_roots),
+                .code_locations = try ctx.arena.dupe(u8, entry.code_locations),
+            },
+            .hosted_symbols = hosted,
+        };
+    }
+
+    reporter.begin(loweringProgressLabel(.boxy));
+    var spec_timing = lir.CheckedPipeline.Timing.init(ctx.io.std_io);
+    if (reporter.always) spec_timing.enableDetail();
+    var requests: std.ArrayList(check.CheckedArtifact.RootRequest) = .empty;
+    defer requests.deinit(ctx.gpa);
+    var source_modules: std.ArrayList(check.CheckedArtifact.ModuleId) = .empty;
+    defer source_modules.deinit(ctx.gpa);
+    var module_digests: std.ArrayList([32]u8) = .empty;
+    defer module_digests.deinit(ctx.gpa);
+    var root_indices: std.ArrayList(u32) = .empty;
+    defer root_indices.deinit(ctx.gpa);
+    for (paired) |artifact| {
+        const roots = try compile.boxy_unit.testRootRequests(ctx.gpa, artifact);
+        defer ctx.gpa.free(roots);
+        const digest = program.tables.digests.nameOf(artifact.key.bytes);
+        for (roots, 0..) |root, index| {
+            try requests.append(ctx.gpa, root);
+            try source_modules.append(ctx.gpa, artifact.key.digest());
+            try module_digests.append(ctx.gpa, digest);
+            try root_indices.append(ctx.gpa, @intCast(index));
+        }
+    }
+    const metadata = try compile.boxy_unit.testPlanMetadata(ctx.gpa, requests.items);
+    defer ctx.gpa.free(metadata);
+    const imported_artifacts = try build_env.collectImportedArtifactViews(ctx.gpa, root_artifact);
+    defer ctx.gpa.free(imported_artifacts);
+    const relation_artifacts = try build_env.collectRelationArtifactViews(ctx.gpa, root_artifact);
+    defer ctx.gpa.free(relation_artifacts);
+    const modules: lir.CheckedPipeline.CheckedModuleSet = .{
+        .root = check.CheckedArtifact.loweringViewWithRelations(root_artifact, relation_artifacts),
+        .imports = imported_artifacts,
+    };
+    var config = checkedRuntimeLoweringConfig(.linked_output, .dev, .boxy, target).target;
+    config.boxy_unit = .{ .imports = &program.tables.interfaces, .root = true, .names = &program.tables.digests.names, .expect_sites = true };
+    config.post_check_executor = build_env.postCheckExecutor();
+    config.timing = &spec_timing;
+    var lowered = try eval.CompileTimeFinalization.lowerBoxyRuntime(ctx.gpa, modules, .{
+        .requests = requests.items,
+        .source_modules = source_modules.items,
+        .test_plan_metadata = metadata,
+    }, config);
+    defer lowered.deinit();
+    finishPostCheckLowering(reporter, &spec_timing, .boxy);
+
+    const static_data = try compile.static_data_exports.buildStaticData(ctx.gpa, .{ .root = modules.root, .imports = imported_artifacts }, &lowered, target, .{});
+    // The pieces take the static data (`compileToPieces`).
+    var static_data_owned = true;
+    defer if (static_data_owned) compile.static_data_exports.deinitStaticData(ctx.gpa, static_data);
+    var wrappers = try compile.boxy_unit.testEntrypoints(ctx.gpa, &lowered, module_digests.items, root_indices.items);
+    defer wrappers.deinit(ctx.gpa);
+    reporter.begin(devBackendPhaseName(target));
+    var object_compiler = backend.ObjectFileCompiler.init(ctx.gpa);
+    var backend_timing = backend.ObjectFileCompiler.Timing.init(ctx.io.std_io);
+    object_compiler.timing = &backend_timing;
+    object_compiler.post_check_executor = build_env.postCheckExecutor();
+    object_compiler.erased_capture_prefix = lowered.lir_result.erased_capture_prefix;
+    object_compiler.internal_entrypoints = true;
+    object_compiler.relocatable_expect_sites = true;
+    static_data_owned = false;
+    var pieces = object_compiler.compileToPieces(
+        &lowered.lir_result.store,
+        &lowered.lir_result.layouts,
+        wrappers.entrypoints,
+        static_data,
+        lowered.lir_result.store.getProcSpecs(),
+        target,
+    ) catch |err| {
+        reporter.fail();
+        std.log.err("Native compilation failed: {}", .{err});
+        return error.NativeCompilationFailed;
+    };
+    defer pieces.deinit();
+    reporter.endWithBreakdown(&devBackendBreakdown(backend_timing.snapshot()));
+    reporter.begin("Unit Image");
+    var code_locations: []const u8 = &.{};
+    const image = object_compiler.buildUnitImage(&pieces, target, .entrypoints, &code_locations) catch |err| {
+        reporter.fail();
+        std.log.err("Building the root unit's image failed: {}", .{err});
+        return error.NativeCompilationFailed;
+    };
+    program.root_image = image;
+    defer ctx.gpa.free(code_locations);
+    reporter.end();
+
+    const expect_sites = try compile.boxy_unit.expectSiteRecords(ctx.gpa, &lowered);
+    defer ctx.gpa.free(expect_sites);
+    const test_roots = try compile.boxy_unit.testRootRecords(ctx.gpa, image, module_digests.items, root_indices.items);
+    defer ctx.gpa.free(test_roots);
+    const hosted = try hostedSymbolsFromLir(ctx.arena, &lowered.lir_result.store);
+    const records = try compile.boxy_unit.exportRecords(ctx.gpa, &lowered, &program.tables.interfaces);
+    defer ctx.gpa.free(records);
+    try compile.boxy_unit.store(ctx.gpa, cache_manager, key, .{
+        .exports = records,
+        .exports_digest = try compile.boxy_object_cache.exportRecordsDigest(ctx.gpa, records),
+        .hosted_symbols = hosted,
+        // No link composes a test program's root unit.
+        .pieces = &.{},
+        .code_locations = code_locations,
+        .image = image,
+        .expect_sites = expect_sites,
+        .test_roots = test_roots,
+    });
+    build_env.recordBoxyObjects(0, 1);
+    return .{
+        .bytes = image,
+        .tests = .{
+            .expect_sites = try ctx.arena.dupe(compile.boxy_object_cache.ExpectSiteRecord, expect_sites),
+            .test_roots = try ctx.arena.dupe(compile.boxy_object_cache.TestRootRecord, test_roots),
+            .code_locations = try ctx.arena.dupe(u8, code_locations),
+        },
+        .hosted_symbols = hosted,
+    };
+}
+
+/// Run the planned roots from `program`'s loaded test units, then merge and
+/// report every planned module's outcomes as `runCompiledTestPlan` does.
+fn runUnitImageTestPlan(
+    ctx: *CliCtx,
+    program: *UnitImageTestProgram,
+    test_plan: *CliTestPlan,
+    opt: cli_args.OptLevel,
+    dev_timing: ?*eval.test_helpers.DevBoolRootTiming,
+    max_workers: ?usize,
+    module_results: *std.ArrayList(CliModuleTestResult),
+    total: *CliTestRunSummary,
+    source_modules: *const CliTestSourceModuleMap,
+    outcome_store: ?*CacheManager,
+) (ReportRenderError || error{NoHomeDirectory})!void {
+    const mode = cliTestExecutionMode(opt);
+    std.debug.assert(mode == .dev);
+    const summaries = try ctx.gpa.alloc(CliTestRunSummary, test_plan.modules.len);
+    defer ctx.gpa.free(summaries);
+    @memset(summaries, .{});
+    const fresh_results = try ctx.gpa.alloc(?[]CliTestResultItem, test_plan.modules.len);
+    defer deinitFreshResultSlots(ctx.gpa, fresh_results);
+    @memset(fresh_results, null);
+
+    // The roots each module runs, in plan order, and what each reports.
+    var partitions: std.ArrayList(eval.Inspected.UnitImageBoolRootModule) = .empty;
+    defer {
+        for (partitions.items) |partition| ctx.gpa.free(partition.roots);
+        partitions.deinit(ctx.gpa);
+    }
+    var partition_modules: std.ArrayList(usize) = .empty;
+    defer partition_modules.deinit(ctx.gpa);
+    var reports: std.ArrayList(CliTestRootReport) = .empty;
+    defer reports.deinit(ctx.gpa);
+    for (test_plan.modules, 0..) |*planned, planned_index| {
+        const module = program.tables.digests.nameOf(planned.artifact.key.bytes);
+        const roots = try ctx.gpa.alloc(eval.Inspected.UnitImageBoolRoot, planned.runCount());
+        errdefer ctx.gpa.free(roots);
+        var cursor: usize = 0;
+        for (planned.test_roots, planned.reused, 0..) |root, reused, root_index| {
+            if (reused != .none) continue;
+            const entry = program.wrappers.get(.{ .module = module, .root_index = @intCast(root_index) }) orelse
+                base.invariant("roc test invariant violated: no loaded test unit exports the wrapper of root {d} of module {s}", .{ root_index, planned.module.semantic.env.qualifiedModuleName() });
+            roots[cursor] = .{ .entry = entry };
+            cursor += 1;
+            try reports.append(ctx.gpa, .{ .root = root, .env = planned.module.semantic.env, .region = testRootRegion(planned.module.semantic.env, root.source) });
+        }
+        try partitions.append(ctx.gpa, .{ .roots = roots });
+        try partition_modules.append(ctx.gpa, planned_index);
+    }
+
+    const site_count = program.sites.items.len;
+    if (partitions.items.len != 0) {
+        var batch_result = eval.Inspected.runUnitImageBoolRootModules(ctx.gpa, partitions.items, site_count, dev_timing, max_workers);
+        if (batch_result) |*batch| {
+            defer batch.deinit(ctx.gpa);
+            const counts = try ctx.gpa.alloc(eval.Inspected.ExpectCounts, site_count);
+            defer ctx.gpa.free(counts);
+            var report_index: usize = 0;
+            for (partitions.items, partition_modules.items) |partition, planned_index| {
+                var results = std.ArrayList(CliTestResultItem).empty;
+                errdefer {
+                    deinitCliTestResultItemPayloads(ctx.gpa, results.items);
+                    results.deinit(ctx.gpa);
+                }
+                for (partition.roots) |_| {
+                    const report = reports.items[report_index];
+                    const eval_result = batch.results[report_index];
+                    report_index += 1;
+                    try appendEvalResultForRun(ctx, report, eval_result, &results, &summaries[planned_index]);
+                    if (eval_result.expect_observations.len == 0) continue;
+                    @memset(counts, .{});
+                    for (eval_result.expect_observations) |observation| counts[observation.site] = observation.counts;
+                    const start = results.items.len;
+                    try appendObservedInlineExpectResults(ctx, UnitExpectSites{ .records = program.sites.items }, counts, &results, &summaries[planned_index], source_modules);
+                    for (results.items[start..]) |*item| item.owner_order = report.root.order;
+                }
+                summaries[planned_index].modules_with_tests = 1;
+                fresh_results[planned_index] = try results.toOwnedSlice(ctx.gpa);
+            }
+        } else |err| switch (ReplSession.programFailureKind(err)) {
+            .out_of_memory => return error.OutOfMemory,
+            .type_check, .parse, .operational => {
+                var report_index: usize = 0;
+                for (partitions.items, partition_modules.items) |partition, planned_index| {
+                    var results = std.ArrayList(CliTestResultItem).empty;
+                    errdefer {
+                        deinitCliTestResultItemPayloads(ctx.gpa, results.items);
+                        results.deinit(ctx.gpa);
+                    }
+                    for (partition.roots) |_| {
+                        try appendCompilerErrorForRoot(ctx, mode, err, reports.items[report_index], &results, &summaries[planned_index]);
+                        report_index += 1;
+                    }
+                    summaries[planned_index].modules_with_tests = 1;
+                    fresh_results[planned_index] = try results.toOwnedSlice(ctx.gpa);
+                }
+            },
+        }
+    }
+
+    for (test_plan.modules, 0..) |*planned, planned_index| {
+        const fresh = fresh_results[planned_index] orelse &.{};
+        const results = try completePlannedModuleResults(ctx, outcome_store, planned, fresh, source_modules);
+        if (fresh_results[planned_index]) |items| ctx.gpa.free(items);
+        fresh_results[planned_index] = null;
+        try appendPlannedModuleResult(ctx, module_results, planned, results);
+        const summary = summarizeTestResults(results);
+        total.passed += summary.passed;
+        total.failed += summary.failed;
+        total.compiler_errors += summary.compiler_errors;
+        total.modules_with_tests += summary.modules_with_tests;
     }
 }
 
@@ -16580,9 +16997,9 @@ fn readWatchFileState(ctx: *CliCtx, path: []const u8) WatchSnapshotError!WatchFi
     };
     defer ctx.gpa.free(bytes);
 
-    var hasher = base.Sha256.init(.{});
-    hasher.update(bytes);
-    return .{ .hash = hasher.finalResult() };
+    // The same digest the compiler records for a file it read
+    // (`compile.watch_inputs.State.hash`).
+    return .{ .hash = base.SourceDigest.of(bytes).bytes };
 }
 
 fn computeWatchSnapshot(ctx: *CliCtx, paths: []const []const u8) WatchSnapshotError![]WatchSnapshotEntry {
@@ -16787,6 +17204,7 @@ fn buildWatchChildArgv(ctx: *CliCtx, arg0: []const u8, command: WatchCommand, in
     switch (command) {
         .check => |args| {
             try argv.append(ctx.gpa, "check");
+            if (args.specialization_strategy) |strategy| try argv.append(ctx.gpa, if (strategy == .lss) "--specialize=yes" else "--specialize=no");
             if (args.main) |main_path| try appendOwnedArg(ctx.gpa, &argv, &owned, "--main={s}", .{main_path});
             if (args.time) try argv.append(ctx.gpa, "--time");
             if (args.timings) try argv.append(ctx.gpa, "--timings");
@@ -16795,8 +17213,6 @@ fn buildWatchChildArgv(ctx: *CliCtx, arg0: []const u8, command: WatchCommand, in
             if (args.max_threads) |jobs| try appendOwnedArg(ctx.gpa, &argv, &owned, "--jobs={}", .{jobs});
             try appendResolveLimitArgs(ctx.gpa, &argv, &owned, args.resolve_limits);
             try appendReplaceDepArgs(ctx.gpa, &argv, &args.resolve_limits.replace_deps);
-            try appendOwnedArg(ctx.gpa, &argv, &owned, "--watch-inputs-file={s}", .{inputs_path});
-            try argv.append(ctx.gpa, args.path);
         },
         .test_cmd => |args| {
             try argv.append(ctx.gpa, "test");
@@ -16808,8 +17224,6 @@ fn buildWatchChildArgv(ctx: *CliCtx, arg0: []const u8, command: WatchCommand, in
             if (args.max_threads) |jobs| try appendOwnedArg(ctx.gpa, &argv, &owned, "--jobs={}", .{jobs});
             try appendResolveLimitArgs(ctx.gpa, &argv, &owned, args.resolve_limits);
             try appendReplaceDepArgs(ctx.gpa, &argv, &args.resolve_limits.replace_deps);
-            try appendOwnedArg(ctx.gpa, &argv, &owned, "--watch-inputs-file={s}", .{inputs_path});
-            try argv.append(ctx.gpa, args.path);
         },
         .build => |args| {
             try argv.append(ctx.gpa, "build");
@@ -16826,15 +17240,32 @@ fn buildWatchChildArgv(ctx: *CliCtx, arg0: []const u8, command: WatchCommand, in
             if (args.wasm_stack_size) |bytes| try appendOwnedArg(ctx.gpa, &argv, &owned, "--wasm-stack-size={}", .{bytes});
             try appendResolveLimitArgs(ctx.gpa, &argv, &owned, args.resolve_limits);
             try appendReplaceDepArgs(ctx.gpa, &argv, &args.resolve_limits.replace_deps);
-            try appendOwnedArg(ctx.gpa, &argv, &owned, "--watch-inputs-file={s}", .{inputs_path});
-            try argv.append(ctx.gpa, args.path);
         },
     }
+    if (ctx.streamSupportsAnsi(.stdout)) try argv.append(ctx.gpa, "--watch-ansi-stdout");
+    if (ctx.streamSupportsAnsi(.stderr)) try argv.append(ctx.gpa, "--watch-ansi-stderr");
+    try appendOwnedArg(ctx.gpa, &argv, &owned, "--watch-inputs-file={s}", .{inputs_path});
+    try argv.append(ctx.gpa, watchCommandPath(command));
 
     return .{
         .argv = try argv.toOwnedSlice(ctx.gpa),
         .owned = try owned.toOwnedSlice(ctx.gpa),
     };
+}
+
+test "watch check child argv preserves the compile-time strategy" {
+    var io = Io.create(std.testing.io);
+    var ctx = CliCtx.init(std.testing.allocator, std.testing.allocator, &io, .check);
+    ctx.initIo();
+    defer ctx.deinit();
+
+    for ([_]?base.SpecializationStrategy{ null, .boxy, .lss }) |strategy| {
+        var child_argv = try buildWatchChildArgv(&ctx, "roc", .{ .check = .{ .specialization_strategy = strategy } }, "watch-inputs");
+        defer child_argv.deinit(std.testing.allocator);
+        const parsed = try cli_args.parse(std.testing.allocator, std.testing.io, child_argv.argv[1..]);
+        defer parsed.deinit(std.testing.allocator);
+        try std.testing.expectEqual(strategy, parsed.check.specialization_strategy);
+    }
 }
 
 test "watch child argv forwards every dependency replacement" {
@@ -16864,13 +17295,28 @@ test "watch child argv forwards every dependency replacement" {
             .check => |args| args.resolve_limits,
             .build => |args| args.resolve_limits,
             .test_cmd => |args| args.resolve_limits,
-            .run, .docs, .deps, .help, .problem, .fmt, .bundle, .unbundle, .repl, .glue, .version, .bump, .install, .experimental_lsp, .licenses => return error.TestUnexpectedResult,
+            .run, .docs, .deps, .help, .problem, .fmt, .bundle, .unbundle, .repl, .glue, .version, .bump, .install, .loc, .experimental_lsp, .licenses => return error.TestUnexpectedResult,
         };
         try std.testing.expectEqual(@as(usize, 2), limits.replace_deps.len);
         try std.testing.expectEqualStrings(url, limits.replace_deps.slice()[0].old);
         try std.testing.expectEqualStrings("../pkg/main.roc", limits.replace_deps.slice()[0].new);
         try std.testing.expectEqualStrings("./b/main.roc", limits.replace_deps.slice()[1].old);
         try std.testing.expectEqualStrings(url, limits.replace_deps.slice()[1].new);
+    }
+}
+
+test "watch child argv preserves the replay destinations' ANSI capabilities" {
+    var io = Io.create(std.testing.io);
+    var ctx = CliCtx.init(std.testing.allocator, std.testing.allocator, &io, .test_cmd);
+    ctx.initIo();
+    defer ctx.deinit();
+
+    for ([_]cli_context.AnsiStreams{ .{}, .{ .stdout = true }, .{ .stderr = true }, .{ .stdout = true, .stderr = true } }) |streams| {
+        ctx.replay_ansi = streams;
+        var child_argv = try buildWatchChildArgv(&ctx, "roc", .{ .test_cmd = .{} }, "watch-inputs");
+        defer child_argv.deinit(std.testing.allocator);
+        const parsed = try cli_args.parse(std.testing.allocator, std.testing.io, child_argv.argv[1..]);
+        try std.testing.expectEqual(streams, parsed.watchReplayAnsi().?);
     }
 }
 
@@ -17029,7 +17475,7 @@ fn printCliTestWork(ctx: *CliCtx) void {
     }
 }
 
-fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) RocTestError!void {
+fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainError!void {
     defer printCliTestWork(ctx);
     const trace = tracy.trace(@src());
     defer trace.end();
@@ -17059,12 +17505,6 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) RocTestEr
     reporter.start();
     errdefer reporter.fail();
 
-    var command_arena = std.heap.ArenaAllocator.init(ctx.gpa);
-    defer command_arena.deinit();
-    const command_allocator = command_arena.allocator();
-    const complete_cache_enabled = !args.no_cache and args.opt == .dev;
-    var debug_capture = CliTestDebugCapture{ .allocator = command_allocator };
-
     // --- Normal compilation path ---
 
     var build_env = try initCliBuildEnv(ctx, .{
@@ -17073,9 +17513,8 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) RocTestEr
         .verbose_cache = args.verbose,
         .timings = args.timings,
         .resolution_config = resolutionConfigFromLimits(args.resolve_limits),
-        .track_watch_inputs = complete_cache_enabled or args.watch_inputs_file != null,
-        .release_checked_solver_types = true,
-        .compile_time_pack_publisher = .{ .command = .test_run, .opt = @tagName(args.opt) },
+        .track_watch_inputs = args.watch_inputs_file != null,
+        .specialization_strategy = currentRuntimeSpecializationStrategy(args.specialization_strategy, args.opt),
         .root_source_url = args.root_source_url,
         .main_source_url = args.main_source_url,
         // `roc test` never links a program, so it publishes no executable
@@ -17085,23 +17524,23 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) RocTestEr
     });
     defer build_env.deinit();
     build_env.defer_post_check = true;
-    if (complete_cache_enabled) build_env.debug_observer = .{ .context = &debug_capture, .observe = CliTestDebugCapture.observe };
 
     // `roc test` runs the file's top-level `expect`s and nothing else, so the
     // file needs no entrypoint: a headerless file that is neither a type module
     // nor a default app is tested as a plain module, and an app is tested
     // whether or not it supplies the definitions its platform requires.
     build_env.setEntryValidation(.explicit_roots);
+    // A module takes its package aliases from its owning `main.roc` (or
+    // `--main`), the same as under `roc check`, but only the module's own
+    // import closure is checked and tested: the rest of the app and its
+    // platform cannot affect the module's `expect`s.
+    build_env.setEntryClosureOnly(true);
 
     var extra_buf: [2][]const u8 = undefined;
     const extra_paths = appendExtraWatchPaths(.{ .test_cmd = args }, &extra_buf);
 
     reporter.begin("Resolving Dependencies");
-    const discovered = if (args.main) |main_path|
-        build_env.discoverWithMain(args.path, main_path)
-    else
-        build_env.discoverDependencies(args.path);
-    discovered catch |err| {
+    build_env.discoverResolvingMain(args.path, args.main) catch |err| {
         _ = try build_env.renderDiagnostics(stderr, ctx.reportConfig(.stderr));
         if (args.watch_inputs_file) |file_path| {
             try writeWatchInputsFile(ctx, file_path, &build_env, extra_paths);
@@ -17109,49 +17548,6 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) RocTestEr
         return err;
     };
     reporter.end();
-
-    const complete_seed = if (complete_cache_enabled) try cliCompletedTestSeed(command_allocator, &build_env, args) else null;
-    if (complete_seed) |seed| {
-        if (try loadCliCompletedTest(ctx, command_allocator, &build_env, seed)) |loaded| {
-            var completed = loaded;
-            defer completed.deinit(ctx.gpa);
-            reporter.recordCounters("Completed test command", &.{.{ .name = "Hits", .count = 1 }});
-            var roots: u64 = 0;
-            for (completed.record.modules) |module| roots += module.roots.len;
-            const counters = cliTestCacheCounters(.{
-                .modules_total = completed.record.modules.len,
-                .modules_cached = completed.record.modules.len,
-                .roots_total = roots,
-                .roots_cached = roots,
-            });
-            reporter.recordCounters("Test result cache", &counters);
-            reporter.finish();
-            for (completed.record.debug_messages) |message| try stderr.print("[dbg] {s}\n", .{message});
-            var warnings: usize = 0;
-            for (completed.record.diagnostics) |diagnostic| {
-                try diagnostic.render(ctx.gpa, stderr, ctx.reportConfig(.stderr));
-                warnings += 1;
-            }
-            try renderTestResultBodies(ctx.gpa, stdout, stderr, completed.module_results, args.verbose, testReportingConfig(ctx));
-            if (args.watch_inputs_file) |path| {
-                const compiler_inputs = try command_allocator.alloc(compile.watch_inputs.Input, completed.inputs.len);
-                for (compiler_inputs, completed.inputs) |*input, stored| input.* = .{
-                    .path = try std.fs.path.resolve(command_allocator, &.{ build_env.cwd, stored.path }),
-                    .state = stored.state,
-                };
-                var input_set = try collectWatchInputSetFromCompilerInputs(ctx, compiler_inputs, extra_paths);
-                defer input_set.deinit(ctx);
-                try writeWatchInputSetFile(ctx, path, &input_set);
-            }
-            const elapsed: u64 = @intCast(std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds - start_time);
-            try writeCliTestRunSummary(if (completed.total.allPassed()) stdout else stderr, completed.total, elapsed, true, testReportingConfig(ctx).shouldUseColors());
-            if (!completed.total.allPassed()) return error.TestsFailed;
-            if (warnings > 0) printCliTestWork(ctx);
-            exitOnWarnings(ctx, warnings);
-            return;
-        }
-        reporter.recordCounters("Completed test command", &.{.{ .name = "Misses", .count = 1 }});
-    }
 
     reporter.begin("Type Checking");
     build_env.compileDiscovered() catch |err| {
@@ -17168,21 +17564,21 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) RocTestEr
     const modules = try build_env.getCompiledModules(ctx.gpa);
     defer ctx.gpa.free(modules);
     var source_modules = CliTestSourceModuleMap{};
-    defer {
-        var sources = source_modules.valueIterator();
-        while (sources.next()) |source| source.reports.deinit(ctx.gpa);
-        source_modules.deinit(ctx.gpa);
-    }
+    defer source_modules.deinit(ctx.gpa);
     for (modules) |module| {
+        // Failed checking produces diagnostics, but no executable report sites.
+        const artifact = module.semantic.checked_artifact orelse continue;
         const qualified_name = module.semantic.env.qualifiedModuleName();
-        const entry = try source_modules.getOrPut(ctx.gpa, completed_test.hash(qualified_name));
+        const workspace = compile.watch_inputs.hashBytes(qualified_name);
+        const entry = try source_modules.modules.getOrPut(ctx.gpa, workspace);
         if (entry.found_existing) {
             base.invariant("compiled module plan contains duplicate source module {s}", .{qualified_name});
         }
-        entry.value_ptr.* = .{ .env = module.semantic.env, .common = &module.semantic.env.common, .path = module.path, .name = qualified_name };
-        const sites = if (module.semantic.checked_artifact) |artifact| artifact.compile_time_root_identities.test_report_sites else &.{};
-        entry.value_ptr.reports = (try CliTestReportMap.init(ctx.gpa, sites, module.semantic.env.getSourceAll().len)) orelse
-            base.invariant("checked producer published invalid report sites", .{});
+        const identity = artifact.module_identity.stable_hash;
+        const link_identity = lir.CheckedPipeline.BoxyModuleNames.stableName(&check.CheckedArtifact.importedView(artifact));
+        entry.value_ptr.* = .{ .env = module.semantic.env, .common = &module.semantic.env.common, .path = module.path, .name = qualified_name, .identity = identity };
+        try source_modules.bind(ctx.gpa, identity, workspace);
+        try source_modules.bind(ctx.gpa, link_identity, workspace);
     }
 
     const report_config = testReportingConfig(ctx);
@@ -17198,16 +17594,14 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) RocTestEr
     var test_plan = try buildCliTestPlan(ctx, modules, &module_results);
     defer test_plan.deinit(ctx.gpa);
 
-    const specialization_strategy = currentRuntimeSpecializationStrategy(args.specialization_strategy);
-    reporter.begin("Test Planning");
-    for (test_plan.modules) |*planned| {
-        for (planned.test_roots, 0..) |_, root_index| {
-            if (try loadCachedCliTestOutcome(ctx, build_env.cache_manager, planned.artifact, specialization_strategy, args.opt, planned.module, &source_modules, planned.test_roots[root_index])) |cached| {
-                planned.cached_roots[root_index] = cached;
-            }
-        }
-    }
-    reporter.end();
+    const specialization_strategy = currentRuntimeSpecializationStrategy(args.specialization_strategy, args.opt);
+
+    // A root whose module's outcome file records what running it observed
+    // under these exact checked sources and this execution mode observes
+    // the same again (design.md "Test outcome files"); it is neither
+    // lowered nor run.
+    const outcome_store: ?*CacheManager = if (args.no_cache) null else build_env.cache_manager;
+    const reused_roots = if (outcome_store) |manager| try admitCliTestOutcomes(ctx, manager, &test_plan, specialization_strategy, args.opt, &source_modules) else 0;
 
     var discovery_requests = std.ArrayList(check.CheckedArtifact.RootRequest).empty;
     defer discovery_requests.deinit(ctx.gpa);
@@ -17220,12 +17614,8 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) RocTestEr
     var runtime_metadata = std.ArrayList(postcheck.Common.RootTestPlanMetadata).empty;
     defer runtime_metadata.deinit(ctx.gpa);
     for (test_plan.modules) |planned| {
-        for (planned.test_roots, 0..) |root, root_index| {
-            if (planned.cached_roots[root_index] != null) {
-                try discovery_requests.append(ctx.gpa, root);
-                try discovery_sources.append(ctx.gpa, planned.artifact.key.digest());
-                continue;
-            }
+        for (planned.test_roots, planned.reused, 0..) |root, reused, root_index| {
+            if (reused != .none) continue;
             try runtime_requests.append(ctx.gpa, root);
             try runtime_sources.append(ctx.gpa, planned.artifact.key.digest());
             const entry = test_plan.entries[planned.result_indices[root_index]];
@@ -17248,31 +17638,8 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) RocTestEr
         args.opt,
         specialization_strategy,
         RocTarget.detectNative(),
-        false,
     );
-    const native_test_cache = if (backend.host_lir_codegen_available and specialization_strategy == .lss and runtime_requests.items.len != 0)
-        sharedCompileTimeObjectCache(&build_env, RocTarget.detectNative(), args.opt)
-    else
-        null;
-    var native_cache_modules = std.ArrayList(*const check.CheckedArtifact.CheckedModuleArtifact).empty;
-    defer native_cache_modules.deinit(ctx.gpa);
-    if (build_env.compile_time_object_cache_owner) |owner| {
-        const cache: *CompileTimeObjectCache = @ptrCast(@alignCast(owner.context));
-        for (modules) |module| if (module.semantic.checked_artifact) |artifact| try native_cache_modules.append(ctx.gpa, artifact);
-        cache.explicit_artifacts = native_cache_modules.items;
-    }
-    if (native_test_cache) |cache| {
-        runtime_config.target.spec_cache = cache.packs.specCacheLookup();
-        runtime_config.target.code_provision = .host_test_dev_objects;
-        runtime_config.target.spec_comptime_reads = true;
-    }
     runtime_config.explicit_roots = runtime_roots;
-    // Test execution and discovery share the checked session's interface provider.
-    const interface_packs: ?*pack_store.LoadedPacks = if (build_env.compile_time_object_cache_owner) |owner| blk: {
-        const cache: *CompileTimeObjectCache = @ptrCast(@alignCast(owner.context));
-        break :blk &cache.packs;
-    } else null;
-    if (interface_packs) |packs| runtime_config.target.spec_cache = packs.specCacheLookup();
     runtime_config.compile_time_discovery_roots = .{
         .requests = discovery_requests.items,
         .source_modules = discovery_sources.items,
@@ -17295,24 +17662,15 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) RocTestEr
         if (report.severity.isError()) diag.errors += 1 else diag.warnings += 1;
         reporting.renderReportToTerminal(report, stderr, reporting.ColorUtils.getPaletteForConfig(ctx.reportConfig(.stderr)), ctx.reportConfig(.stderr)) catch {};
     };
-    // `roc test` files the code its compile-time evaluation ran for later
-    // compilations as a check does, under the module the object cache loads
-    // a program's packs from.
-    if (diag.errors == 0) {
-        if (runtime_config.root_module) |root_artifact| {
-            try publishCompileTimeResults(ctx, &build_env, root_artifact);
-        }
-    }
     try finishFrontEndPhase(ctx.arena, ctx.reportConfig(.stderr), &reporter, build_env.getTimingInfo());
-    reporter.recordCounters("Test result cache", &cliTestCacheCounters(cliTestCacheStats(&test_plan)));
     reporter.recordCounters("Test outcome admission", &.{
         .{ .name = "Checked dependency records", .count = test_plan.entries.len },
-        .{ .name = "Outcome lookups", .count = if (build_env.cache_manager != null) test_plan.entries.len else 0 },
+        .{ .name = "Roots reused from outcome files", .count = reused_roots },
         .{ .name = "Roots submitted for specialization", .count = runtime_requests.items.len },
     });
 
     var spec_timing = lir.CheckedPipeline.Timing.init(ctx.io.std_io);
-    if (args.timings) spec_timing.enableDetailedMonotypeBody();
+    if (args.timings) spec_timing.enableDetail();
     var dev_timing = eval.test_helpers.DevBoolRootTiming.init(ctx.io.std_io);
 
     var total = CliTestRunSummary{};
@@ -17320,7 +17678,17 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) RocTestEr
     runtime_config.target.timing = &spec_timing;
     var shared_test_program: ?lir.CheckedPipeline.LoweredProgram = null;
     defer if (shared_test_program) |*program| program.deinit();
-    if (runtime_requests.items.len != 0) {
+    // A dev test under `.boxy` with a cache runs its roots from test units'
+    // images, not from one program lowered for them.
+    const unit_image_tests = if (comptime unit_image_tests_supported)
+        (if (build_env.rootModuleCheckedArtifact()) |root| unitImageTestApplies(args.opt, args.no_cache, specialization_strategy, root) else false)
+    else
+        false;
+    var unit_test_program: if (unit_image_tests_supported) ?UnitImageTestProgram else ?void = null;
+    defer if (comptime unit_image_tests_supported) if (unit_test_program) |*program| program.deinit();
+    if (runtime_requests.items.len != 0 and unit_image_tests) {
+        if (comptime unit_image_tests_supported) unit_test_program = try prepareUnitImageTests(ctx, &build_env, &reporter, &test_plan);
+    } else if (runtime_requests.items.len != 0) {
         shared_test_program = try build_env.runtimeProgramSession().?.takeRuntime(ctx.gpa, runtime_roots, runtime_config.target);
         const session_modules = build_env.runtimeProgramSession().?.modules;
         const test_static_data = compile.static_data_exports.buildStaticData(
@@ -17337,22 +17705,9 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) RocTestEr
         shared_test_program.?.frozen_static_data = .{ .allocator = ctx.gpa, .exports = test_static_data };
     }
 
-    if (interface_packs) |packs| try packs.publishInterfaces();
-
-    var native_publication: ?NativeTestPublication = null;
-    var native_artifacts: ?eval.Inspected.DevTestArtifacts = if (args.opt == .dev and specialization_strategy == .lss) .{
+    const native_options: ?eval.Inspected.DevTestOptions = if (args.opt == .dev and specialization_strategy == .lss) .{
         .executor = build_env.postCheckExecutor(),
     } else null;
-    if (native_test_cache) |cache| {
-        native_artifacts.?.splice_source = cache.packs.spliceSource();
-        if (shared_test_program) |*program| {
-            if (build_env.packPlacementForArtifactKey(test_plan.modules[0].artifact.key)) |placement| {
-                native_publication = .{ .ctx = ctx, .cache = cache, .program = program, .placement = placement };
-                native_artifacts.?.publication = .{ .context = &native_publication.?, .accept = NativeTestPublication.accept };
-            }
-        }
-    }
-
     const test_mode = cliTestExecutionMode(args.opt);
     const use_live_optimized_output = test_plan.entries.len != 0 and switch (test_mode) {
         .llvm_size, .llvm_speed => true,
@@ -17419,21 +17774,34 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) RocTestEr
     // execution. The completed timing rows recorded below split out the
     // expensive subsets without pretending their durations are extra work.
     reporter.begin("Compile + Run Tests (wall)");
-    if (shared_test_program) |*program| switch (test_mode) {
+    const unit_program: if (unit_image_tests_supported) ?*UnitImageTestProgram else ?*void = if (unit_test_program) |*program| program else null;
+    if (unit_program) |program| {
+        if (comptime unit_image_tests_supported) try runUnitImageTestPlan(
+            ctx,
+            program,
+            &test_plan,
+            args.opt,
+            &dev_timing,
+            args.max_threads,
+            &module_results,
+            &total,
+            &source_modules,
+            outcome_store,
+        );
+    } else if (shared_test_program) |*program| switch (test_mode) {
         .llvm_size, .llvm_speed, .dev => try runCompiledTestPlan(
             ctx,
             program,
             &test_plan,
             args.opt,
-            specialization_strategy,
             &dev_timing,
             args.max_threads,
-            build_env.cache_manager,
             &module_results,
             &total,
             if (live_output) |*output| output else null,
             &source_modules,
-            native_artifacts,
+            native_options,
+            outcome_store,
         ),
         .interpreter => {
             for (test_plan.modules) |*planned| {
@@ -17443,54 +17811,43 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) RocTestEr
                     planned,
                     test_plan.entries,
                     args.opt,
-                    specialization_strategy,
-                    build_env.cache_manager,
                     &module_results,
                     &dev_timing,
                     args.max_threads,
                     &source_modules,
+                    outcome_store,
                 );
                 total.passed += summary.passed;
                 total.failed += summary.failed;
                 total.compiler_errors += summary.compiler_errors;
                 total.modules_with_tests += summary.modules_with_tests;
-                total.cached_modules += summary.cached_modules;
             }
         },
     } else {
+        // Every planned root's outcome is reused: nothing was lowered, and
+        // each module's results are its outcome file's.
+        if (live_output) |*live| try publishReusedCliTestOutcomesLive(ctx, live, &test_plan, &source_modules);
         for (test_plan.modules) |*planned| {
-            if (live_output) |*live| try publishCachedTestModule(live, planned);
-            const results = try mergeCliRootOutcomes(ctx.gpa, planned, &.{});
-            try appendPlannedModuleResult(ctx, &module_results, planned, results, true);
-            total.cached_modules += 1;
+            const results = try completePlannedModuleResults(ctx, outcome_store, planned, &.{}, &source_modules);
+            try appendPlannedModuleResult(ctx, &module_results, planned, results);
+            const summary = summarizeTestResults(results);
+            total.passed += summary.passed;
+            total.failed += summary.failed;
+            total.compiler_errors += summary.compiler_errors;
+            total.modules_with_tests += summary.modules_with_tests;
         }
     }
-    if (complete_seed) |seed| if (diag.errors == 0) {
-        try storeCliCompletedTest(ctx, command_allocator, &build_env, seed, args, modules, &test_plan, module_results.items, debug_capture.messages.items, command_diagnostics);
-    };
     try coalesceInlineExpectResults(ctx.gpa, module_results.items, &total);
     total.modules_with_tests = test_plan.modules_with_tests;
     total.diagnostic_errors = diag.errors;
     reporter.end();
     recordPostCheckLowering(&reporter, &spec_timing, specialization_strategy);
     if (test_mode == .dev) recordDevTestExecution(&reporter, &dev_timing);
-    if (native_test_cache) |cache| reporter.recordCounters("Native test artifact cache", &.{
-        .{ .name = "Lookups", .count = cache.packs.lookups },
-        .{ .name = "Hits", .count = cache.packs.hits },
-        .{ .name = "Misses", .count = cache.packs.lookups - cache.packs.hits },
-        .{ .name = "Payloads read", .count = cache.packs.index_stats.payload_files },
-        .{ .name = "Bytes read", .count = cache.packs.bytes_loaded },
-    });
     reporter.finish();
 
     // Calculate elapsed time
     const end_time = std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds;
     const elapsed_ns = @as(u64, @intCast(end_time - start_time));
-    const fully_cached = total.compiler_errors == 0 and total.diagnostic_errors == 0 and
-        total.modules_with_tests > 0 and total.cached_modules == total.modules_with_tests;
-
-    // Render the per-module bodies once into in-memory buffers so we can
-    // print them after the summary line.
     var stdout_body = std.Io.Writer.Allocating.init(ctx.gpa);
     defer stdout_body.deinit();
     var stderr_body = std.Io.Writer.Allocating.init(ctx.gpa);
@@ -17521,7 +17878,7 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) RocTestEr
 
     // Report results
     if (total.allPassed()) {
-        try writeCliTestRunSummary(stdout, total, elapsed_ns, fully_cached, report_config.shouldUseColors());
+        try writeCliTestRunSummary(stdout, total, elapsed_ns, report_config.shouldUseColors());
         // Same warning exit policy as check/build/run: passing tests with
         // compile warnings exit 2.
         if (diag.warnings > 0) printCliTestWork(ctx);
@@ -17529,7 +17886,7 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) RocTestEr
         return;
     }
 
-    try writeCliTestRunSummary(stderr, total, elapsed_ns, fully_cached, report_config.shouldUseColors());
+    try writeCliTestRunSummary(stderr, total, elapsed_ns, report_config.shouldUseColors());
 
     // Diagnostics determine the command status only after every independent
     // test root has run; they never gate checked-artifact execution.
@@ -18023,7 +18380,7 @@ const CliOptimizedLiveTestOutput = struct {
             base.invariant("CLI optimized live output received out-of-range call index {d} for {d} roots", .{ call_index, self.runs.len });
         }
         const run = self.runs[call_index];
-        const result = cliTestResultItemFromEval(self.ctx, run, eval_result) catch |err| {
+        const result = cliTestResultItemFromEval(self.ctx, run.report(), eval_result) catch |err| {
             self.lock();
             self.err = err;
             self.unlock();
@@ -18475,7 +18832,8 @@ fn rocRepl(ctx: *CliCtx, repl_args: cli_args.ReplArgs) CliMainError!void {
         ctx.gpa,
         ctx.coreCtx(),
         backend_kind,
-        currentRuntimeSpecializationStrategy(repl_args.specialization_strategy),
+        // A REPL evaluation is a compile-time root with no runtime consumer.
+        .boxy,
     );
     defer session.deinit();
 
@@ -18633,16 +18991,168 @@ fn replReportingConfig(ctx: *CliCtx, mode: ReplMode) reporting.ReportingConfig {
 
 const glue = @import("glue");
 
-const RocGlueError = glue.GlueError || CliError || SourceRefResolveError || error{InvalidArguments};
+const RocGlueError = glue.GlueError || CliMainError || SourceRefResolveError || error{InvalidArguments};
+
+/// Whether `roc glue` runs its glue spec from unit images loaded into the
+/// compiler's own process (design.md "Unit-Image Glue Execution"): the same
+/// switch on optimization, strategy, cache presence and host as a composed
+/// dev run of a program for this machine. Every other glue run compiles the
+/// spec to a plugin object.
+fn unitImageGlueApplies(opt: cli_args.OptLevel, no_cache: bool, strategy: base.SpecializationStrategy) bool {
+    return unitImageRunApplies(opt, no_cache, strategy, inProcessUnitTarget());
+}
+
+/// A glue spec as unit images: its units built as a composed dev run builds
+/// them, each restored from the per-module cache or lowered and filed there,
+/// then loaded into the compiler's own process, where the root unit's
+/// `roc_make_glue` wrapper runs the spec. Everything the loaded generator
+/// borrows lives here, so this outlives the glue run.
+const UnitImageGlueGenerator = struct {
+    ctx: *CliCtx,
+    glue_spec: []const u8,
+    /// What the units lower against. The build environment's compile-time
+    /// evaluation records into it, so it outlives the build environment.
+    tables: ?RunUnitTables = null,
+    build_env: ?BuildEnv = null,
+    units: ?RunUnits = null,
+    imported_artifacts: []check.CheckedArtifact.ImportedModuleView = &.{},
+    relation_artifacts: []check.CheckedArtifact.ImportedModuleView = &.{},
+    boundary: ?lir.CheckedPipeline.BoxyEntrypointBoundary = null,
+    images: LoadedUnitImages,
+    /// Why `load` failed, which the command returns in place of the glue
+    /// module's summary of it.
+    failure: ?CliMainError = null,
+
+    fn init(ctx: *CliCtx, glue_spec: []const u8) UnitImageGlueGenerator {
+        return .{ .ctx = ctx, .glue_spec = glue_spec, .images = .{ .gpa = ctx.gpa, .hosted_unavailable_while = "running a glue spec" } };
+    }
+
+    fn deinit(self: *UnitImageGlueGenerator) void {
+        const gpa = self.ctx.gpa;
+        self.images.deinit();
+        if (self.boundary) |*boundary| boundary.deinit();
+        gpa.free(self.relation_artifacts);
+        gpa.free(self.imported_artifacts);
+        if (self.units) |*units| units.deinit(gpa);
+        if (self.build_env) |*build_env| build_env.deinit();
+        if (self.tables) |*tables| tables.deinit();
+    }
+
+    /// What the cache served of the glue spec and what this run built, as
+    /// `roc build --verbose` reports them.
+    fn printCacheStats(self: *UnitImageGlueGenerator) std.Io.Writer.Error!void {
+        const build_env = if (self.build_env) |*env| env else return;
+        const stats = build_env.getBuildStats();
+        const stdout = self.ctx.io.stdout();
+        try stdout.print("\n    Modules: {} total, {} cached, {} built\n", .{ stats.modules_total, stats.cache_hits, stats.modules_compiled });
+        try stdout.print("    Boxy objects: {} cached, {} built\n", .{ stats.boxy_objects_restored, stats.boxy_objects_built });
+    }
+
+    fn source(self: *UnitImageGlueGenerator) glue.GeneratorSource {
+        return .{ .context = self, .load = load };
+    }
+
+    fn load(context: *anyopaque) glue.GlueError!glue.LoadedGenerator {
+        const self: *UnitImageGlueGenerator = @ptrCast(@alignCast(context));
+        return self.prepare() catch |err| {
+            self.failure = err;
+            return error.CompilationFailed;
+        };
+    }
+
+    fn notGlueSpec(self: *UnitImageGlueGenerator, reporter: *progress.Reporter, comptime reason: []const u8) CliMainError {
+        reporter.fail();
+        const display_path = try reporting.displayPath(self.ctx.gpa, self.glue_spec, self.ctx.reportConfig(.stderr).source_path_base);
+        defer self.ctx.gpa.free(display_path);
+        self.ctx.io.stderr().print("Error: '{s}' is not a glue spec: " ++ reason ++ "\n", .{display_path}) catch {};
+        return error.InvalidArguments;
+    }
+
+    fn prepare(self: *UnitImageGlueGenerator) CliMainError!glue.LoadedGenerator {
+        if (comptime !unit_image_tests_supported) unreachable; // unitImageGlueApplies holds only on a compiler that loads unit images
+        const ctx = self.ctx;
+        const target = inProcessUnitTarget();
+        var reporter = makeReporter(ctx, "roc glue", false);
+        defer reporter.deinit();
+        reporter.start();
+        errdefer reporter.fail();
+
+        self.tables = RunUnitTables.init(ctx);
+        const tables = &self.tables.?;
+        self.build_env = try initRunBuildEnv(ctx, .{
+            .source_dir_override = null,
+            .synthetic_default_app = null,
+            .max_threads = null,
+            .resolution_config = .{},
+            .enable_checked_cache = true,
+            .reporter = &reporter,
+            .specialization_strategy = .boxy,
+        });
+        const build_env = &self.build_env.?;
+        try discoverRunDependencies(ctx, build_env, self.glue_spec, self.glue_spec, &reporter);
+        self.units = try lowerRunUnits(ctx, build_env, tables, target, self.glue_spec, &reporter, false);
+        const units = &self.units.?;
+        const root_artifact = units.root_artifact;
+
+        const selected_roots = try lir.CheckedPipeline.selectPlatformEntrypointRoots(ctx.gpa, root_artifact.root_requests.runtime_requests.items());
+        defer ctx.gpa.free(selected_roots);
+        const request = for (selected_roots) |root| {
+            if (std.mem.eql(u8, nativeEntrypointSymbolName(root_artifact, root), shim_symbols.roc_make_glue)) break root;
+        } else return self.notGlueSpec(&reporter, "its platform does not provide `" ++ shim_symbols.roc_make_glue ++ "`.");
+
+        self.imported_artifacts = try build_env.collectImportedArtifactViews(ctx.gpa, root_artifact);
+        self.relation_artifacts = try build_env.collectRelationArtifactViews(ctx.gpa, root_artifact);
+        // Restored or built, the units leave this run no lowered program to
+        // read the entrypoint's layouts from; its host boundary commits them.
+        self.boundary = try lir.CheckedPipeline.BoxyEntrypointBoundary.init(
+            ctx.gpa,
+            .{ .root = check.CheckedArtifact.loweringViewWithRelations(root_artifact, self.relation_artifacts), .imports = self.imported_artifacts },
+            request,
+            base.target.TargetUsize.native,
+        );
+        const boundary = &self.boundary.?;
+        if (boundary.argLayouts().len != 1) return self.notGlueSpec(&reporter, "`" ++ shim_symbols.roc_make_glue ++ "` must take exactly one argument.");
+
+        reporter.begin("Unit Image Load");
+        const library = &units.library.?;
+        var hosted_names: std.ArrayList([]const u8) = .empty;
+        var seen_hosted = std.StringHashMap(void).init(ctx.arena);
+        for (library.hosted_symbols) |name| if (!(try seen_hosted.getOrPut(name)).found_existing) try hosted_names.append(ctx.arena, name);
+        for (units.hosted_symbols) |name| if (!(try seen_hosted.getOrPut(name)).found_existing) try hosted_names.append(ctx.arena, name);
+        try self.images.bindHostedStubs(ctx.arena, hosted_names.items);
+        // Every unit's dependencies are loaded before it: the builtins, then
+        // the rest after everything they depend on, then the root unit.
+        const order = try unitLoadOrder(ctx.gpa, build_env, library.artifacts);
+        defer ctx.gpa.free(order);
+        self.images.attachPool(units.pool_source.source());
+        for (order) |index| _ = try self.images.load(library.images[index], 0, &.{});
+        _ = try self.images.load(units.root_image.?, 0, &.{});
+        reporter.end();
+        reporter.finish();
+
+        const entry = self.images.exports.get(shim_symbols.roc_make_glue) orelse
+            base.invariant("roc glue invariant violated: the root unit's image exports no `{s}` wrapper", .{shim_symbols.roc_make_glue});
+        return .{
+            .entry = @ptrFromInt(entry.address),
+            .boundary = .{
+                .layouts = boundary.layouts(),
+                .schemas = &boundary.runtime_value_schemas,
+                .types_layout = boundary.argLayouts()[0],
+                .ret_layout = boundary.retLayout(),
+            },
+        };
+    }
+};
 
 fn rocGlue(ctx: *CliCtx, args: cli_args.GlueArgs) RocGlueError!void {
     // The glue spec accepts a local path, a bundle URL, or an installed
     // shorthand. An installed glue entry also carries the plugin object that
-    // was built with --opt=speed at install time, so it is loaded directly
-    // instead of compiling a plugin on the fly.
+    // was built specialized with --opt=speed at install time. It is already
+    // compiled, so `--opt` does not apply to it and it is loaded directly;
+    // only an explicit `--specialize=no` compiles the installed source.
     var glue_spec = args.glue_spec;
     var installed_plugin_path: ?[]const u8 = null;
-    const specialization_strategy = currentRuntimeSpecializationStrategy(args.specialization_strategy);
+    var specialization_strategy = currentRuntimeSpecializationStrategy(args.specialization_strategy, args.opt);
     switch (install_store.classifySourceRef(args.glue_spec)) {
         .local_path => {},
         .url => glue_spec = (try resolveUrlBundle(ctx, args.glue_spec)).source_path,
@@ -18656,14 +19166,28 @@ fn rocGlue(ctx: *CliCtx, args: cli_args.GlueArgs) RocGlueError!void {
                 return error.InvalidArguments;
             }
             glue_spec = entry.paths.main_roc_path;
-            if (specialization_strategy == .lss) {
+            if ((args.specialization_strategy orelse .lss) == .lss) {
                 installed_plugin_path = entry.artifact_path;
+                specialization_strategy = .lss;
             }
         },
     }
     const platform_path = (try resolveSourceArg(ctx, args.platform_path, false)).path;
 
-    return glue.rocGlue(ctx.gpa, ctx.io.stderr(), ctx.io.stdout(), .{
+    // An installed plugin is the only generator considered for its shorthand.
+    var unit_generator: if (unit_image_tests_supported) ?UnitImageGlueGenerator else ?void = null;
+    defer if (comptime unit_image_tests_supported) if (unit_generator) |*generator| generator.deinit();
+    if (comptime unit_image_tests_supported) {
+        if (installed_plugin_path == null and unitImageGlueApplies(args.opt, args.no_cache, specialization_strategy)) {
+            unit_generator = UnitImageGlueGenerator.init(ctx, glue_spec);
+        }
+    }
+    const generator_source: ?glue.GeneratorSource = if (comptime unit_image_tests_supported)
+        (if (unit_generator) |*generator| generator.source() else null)
+    else
+        null;
+
+    glue.rocGlue(ctx.gpa, ctx.io.stderr(), ctx.io.stdout(), .{
         .glue_spec = glue_spec,
         .output_dir = args.output_dir,
         .platform_path = platform_path,
@@ -18671,13 +19195,17 @@ fn rocGlue(ctx: *CliCtx, args: cli_args.GlueArgs) RocGlueError!void {
         .specialization_strategy = specialization_strategy,
         .no_cache = args.no_cache,
         .installed_plugin_path = installed_plugin_path,
+        .generator = generator_source,
         .opt = switch (args.opt) {
             .dev => .dev,
             .size => .size,
             .speed => .speed,
             .interpreter => unreachable, // the glue command's --opt accepts only dev, size, and speed
         },
-    }, ctx.coreCtx(), ctx.io.std_io) catch |err| {
+    }, ctx.io.std_io) catch |err| {
+        if (comptime unit_image_tests_supported) {
+            if (unit_generator) |*generator| if (generator.failure) |failure| return failure;
+        }
         switch (err) {
             error.GluePluginStampMismatch, error.GluePluginUnavailable => if (installed_plugin_path != null) {
                 try ctx.io.stderr().print(
@@ -18701,6 +19229,9 @@ fn rocGlue(ctx: *CliCtx, args: cli_args.GlueArgs) RocGlueError!void {
         }
         return err;
     };
+    if (comptime unit_image_tests_supported) {
+        if (args.verbose) if (unit_generator) |*generator| try generator.printCacheStats();
+    }
 }
 
 /// Reads, parses, formats, and overwrites all Roc files at the given paths.
@@ -18746,17 +19277,17 @@ fn rocFormat(ctx: *CliCtx, args: cli_args.FormatArgs) CliMainError!void {
 
         elapsed = @as(u64, @intCast(std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds - timer_start_ns));
         if (unformatted_files.items.len > 0) {
-            try stdout.print("The following file(s) failed `roc fmt --check`:", .{});
+            try stdout.print("The following file(s) failed `roc fmt --check`:\n", .{});
             for (unformatted_files.items) |file_name| {
                 try stdout.print("    {f}\n", .{base.bidi.Display{ .bytes = try ctx.displayPath(file_name) }});
             }
-            try stdout.print("You can fix this with `roc fmt FILENAME.roc`.", .{});
+            try stdout.print("You can fix this with `roc fmt FILENAME.roc`.\n", .{});
             had_errors = true;
         } else if (failure_count == 0) {
             try stdout.print("All formatting valid.\n", .{});
         }
         if (failure_count > 0) {
-            try stdout.print("Failed to check {} files.", .{failure_count});
+            try stdout.print("Failed to check {} files.\n", .{failure_count});
             had_errors = true;
         }
     } else {
@@ -18804,16 +19335,66 @@ fn makeReporter(ctx: *CliCtx, op_label: []const u8, timings_flag: bool) progress
 /// in the breakdown once type checking completes.
 /// Module-level work runs on several worker threads at once, so each row is
 /// that work's time summed across threads rather than a slice of wall time.
-fn frontEndBreakdown(timing: anytype) [4]progress.SubTiming {
+fn frontEndBreakdown(timing: anytype) [7]progress.SubTiming {
     return .{
         .{ .name = "Parsing (summed)", .ns = timing.tokenize_parse_ns },
         .{ .name = "Name Resolution (summed)", .ns = timing.canonicalize_ns + timing.canonicalize_diagnostics_ns },
-        .{ .name = "Type Inference (summed)", .ns = timing.type_checking_ns + timing.check_diagnostics_ns },
+        .{ .name = "Fresh Checking (summed)", .ns = timing.checking_work.fresh_check_ns },
+        .{ .name = "Checked Publication (summed)", .ns = timing.checking_work.publication_ns },
+        .{ .name = "Other Checking Work (summed)", .ns = timing.type_checking_ns -| timing.checking_work.fresh_check_ns -| timing.checking_work.publication_ns },
+        .{ .name = "Check Diagnostics (summed)", .ns = timing.check_diagnostics_ns },
         .{ .name = "Module Compile-Time Eval (summed)", .ns = timing.module_compile_time_evaluation_ns },
     };
 }
 
-fn compileTimeEvaluationBreakdown(timing: eval.CompileTimeFinalization.TimingSnapshot) [12]progress.SubTiming {
+test "typing reuse work counters display zero-duration hits without inference" {
+    const timing: compile.package.TimingInfo = .{
+        .type_checking_ns = 13 * std.time.ns_per_ms,
+        .checking_work = .{
+            .typing_hits = 2,
+            .publications = 2,
+            .publication_ns = 11 * std.time.ns_per_ms,
+            .publication_steps = publication_steps: {
+                var steps: check.CheckedArtifact.PublicationTiming = .{};
+                steps.steps_ns[@backingInt(check.CheckedArtifact.PublicationTiming.Step.checked_types)] = 7 * std.time.ns_per_ms;
+                break :publication_steps steps;
+            },
+        },
+    };
+    const breakdown = frontEndBreakdown(timing);
+    try std.testing.expectEqual(@as(u64, 0), breakdown[2].ns);
+    try std.testing.expectEqual(@as(u64, 11 * std.time.ns_per_ms), breakdown[3].ns);
+    try std.testing.expectEqual(@as(u64, 2 * std.time.ns_per_ms), breakdown[4].ns);
+
+    var buf = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer buf.deinit();
+    var reporter = progress.Reporter.init(.{
+        .std_io = std.testing.io,
+        .writer = &buf.writer,
+        .op_label = "roc test",
+        .timings_flag = true,
+        .is_tty = false,
+    });
+    defer reporter.deinit();
+    reporter.start();
+    reporter.begin("Type Checking");
+    try finishFrontEndPhase(std.testing.allocator, reporting.ReportingConfig.initForTesting(), &reporter, timing);
+    reporter.finish();
+    const output = buf.written();
+    try std.testing.expect(std.mem.find(u8, output, "Type Inference") == null);
+    try std.testing.expect(std.mem.find(u8, output, "Checked Publication (summed)") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Checked Publication Detail") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Checked Types") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Template Demand") == null);
+    for ([_][]const u8{ "Typing-only cache hits", "Checked publications" }) |label| {
+        const start = std.mem.find(u8, output, label) orelse return error.TestUnexpectedResult;
+        const remainder = output[start + label.len ..];
+        const end = std.mem.findScalar(u8, remainder, '\n') orelse remainder.len;
+        try std.testing.expectEqualStrings("2", std.mem.trim(u8, remainder[0..end], " \r"));
+    }
+}
+
+fn compileTimeEvaluationBreakdown(timing: eval.CompileTimeFinalization.TimingSnapshot) [18]progress.SubTiming {
     return .{
         .{ .name = "Shared Monotype Lowering", .ns = timing.lowering.monotype_ns },
         .{ .name = "Shared Closure Lifting", .ns = timing.lowering.lift_ns },
@@ -18827,6 +19408,12 @@ fn compileTimeEvaluationBreakdown(timing: eval.CompileTimeFinalization.TimingSna
         .{ .name = devInstructionGenerationPhaseName(backend.dev.LirCodeGenMod.host_lir_codegen_target), .ns = timing.code_generation_ns },
         .{ .name = "Execution", .ns = timing.execution_ns },
         .{ .name = "Store Results", .ns = timing.store_results_ns },
+        .{ .name = "Shared Boxy Lowering", .ns = timing.lowering.boxy_lowering_ns },
+        .{ .name = "Shared Boxy Unit Codegen", .ns = timing.lowering.boxy_unit_codegen_ns },
+        .{ .name = "Shared Boxy Object Cache", .ns = timing.lowering.boxy_unit_cache_ns },
+        .{ .name = "Shared Boxy Object Restore", .ns = timing.lowering.boxy_unit_restore_ns },
+        .{ .name = "Boxy Object Compose", .ns = timing.unit_compose_ns },
+        .{ .name = "Boxy Object Load", .ns = timing.unit_load_ns },
     };
 }
 
@@ -18835,7 +19422,7 @@ const aggregate_post_check_lowering_phase_name = "Post-Check Lowering (summed)";
 /// The leading rows of `postCheckLoweringBreakdown` that are Monotype's own.
 const monotype_breakdown_rows = 18;
 
-fn postCheckLoweringBreakdown(timing: lir.CheckedPipeline.TimingSnapshot) [25]progress.SubTiming {
+fn postCheckLoweringBreakdown(timing: lir.CheckedPipeline.TimingSnapshot) [26]progress.SubTiming {
     const classified_body_ns = timing.monotype_procedure_body_type_graph_ns +|
         timing.monotype_procedure_body_call_dispatch_ns +|
         timing.monotype_procedure_body_draft_ir_ns +|
@@ -18866,15 +19453,7 @@ fn postCheckLoweringBreakdown(timing: lir.CheckedPipeline.TimingSnapshot) [25]pr
         .{ .name = "Lambda-Set Solving", .ns = timing.lambda_solve_ns },
         .{ .name = "Inline Planning", .ns = timing.inline_plan_ns },
         .{ .name = "LIR Generation", .ns = timing.lir_gen_ns },
-        .{ .name = "LIR Passes", .ns = timing.lir_passes_ns },
-        .{ .name = "ARC", .ns = timing.arc_ns },
-    };
-}
-
-fn boxyPostCheckLoweringBreakdown(timing: lir.CheckedPipeline.TimingSnapshot) [4]progress.SubTiming {
-    return .{
-        .{ .name = "Boxy Planning", .ns = timing.boxy_plan_ns },
-        .{ .name = "Boxy Lowering", .ns = timing.boxy_lower_ns },
+        .{ .name = "Boxy Lowering", .ns = timing.boxy_lowering_ns },
         .{ .name = "LIR Passes", .ns = timing.lir_passes_ns },
         .{ .name = "ARC", .ns = timing.arc_ns },
     };
@@ -18890,12 +19469,10 @@ fn finishPostCheckLowering(
         reporter.end();
         return;
     }
-    var subs_buf: [25]progress.SubTiming = undefined;
-    switch (strategy) {
-        .lss => reporter.endWithParentBreakdown(measuredSubTimings(&subs_buf, &postCheckLoweringBreakdown(snapshot))),
-        .boxy => reporter.endWithParentBreakdown(measuredSubTimings(&subs_buf, &boxyPostCheckLoweringBreakdown(snapshot))),
-    }
+    var subs_buf: [26]progress.SubTiming = undefined;
+    reporter.endWithParentBreakdown(measuredSubTimings(&subs_buf, &postCheckLoweringBreakdown(snapshot)));
     recordLoweringCounters(reporter, snapshot, strategy, "");
+    recordLoweringDetail(reporter, snapshot, "");
 }
 
 fn recordLoweringCounters(
@@ -18921,13 +19498,12 @@ fn recordLoweringCounters(
 
 fn postCheckLoweringTotalNs(timing: lir.CheckedPipeline.TimingSnapshot) u64 {
     return timing.monotype_ns +|
-        timing.boxy_plan_ns +|
-        timing.boxy_lower_ns +|
         timing.lift_ns +|
         timing.spec_constr_ns +|
         timing.lambda_solve_ns +|
         timing.inline_plan_ns +|
         timing.lir_gen_ns +|
+        timing.boxy_lowering_ns +|
         timing.lir_passes_ns +|
         timing.arc_ns;
 }
@@ -18939,21 +19515,337 @@ fn recordPostCheckLowering(
 ) void {
     const snapshot = timing.snapshot();
     if (std.meta.eql(snapshot, lir.CheckedPipeline.TimingSnapshot{})) return;
-    switch (strategy) {
-        .lss => reporter.recordCompletedWithBreakdown(
-            aggregate_post_check_lowering_phase_name,
-            postCheckLoweringTotalNs(snapshot),
-            .{},
-            &postCheckLoweringBreakdown(snapshot),
-        ),
-        .boxy => reporter.recordCompletedWithBreakdown(
-            aggregate_post_check_lowering_phase_name,
-            postCheckLoweringTotalNs(snapshot),
-            .{},
-            &boxyPostCheckLoweringBreakdown(snapshot),
-        ),
-    }
+    var subs_buf: [26]progress.SubTiming = undefined;
+    reporter.recordCompletedWithBreakdown(
+        aggregate_post_check_lowering_phase_name,
+        postCheckLoweringTotalNs(snapshot),
+        .{},
+        measuredSubTimings(&subs_buf, &postCheckLoweringBreakdown(snapshot)),
+    );
     recordLoweringCounters(reporter, snapshot, strategy, "");
+    recordLoweringDetail(reporter, snapshot, "");
+}
+
+fn boxyStepLabel(step: lir.CheckedPipeline.BoxyTiming.Step) []const u8 {
+    return switch (step) {
+        .setup => "Setup",
+        .seed_workers => "Unit Worker Seeding",
+        .roots => "Root Workers",
+        .bodies => "Worker Bodies",
+        .demand => "Descriptor Demand",
+        .tables => "Type Table Filling",
+        .requests => "Layout + Static Data Requests",
+        .export_needs => "Export Needs Encoding",
+        .finish => "Names + Runtime Schemas",
+        .static_descriptors => "Static Descriptors",
+    };
+}
+
+fn unitStepLabel(step: lir.CheckedPipeline.UnitStep) []const u8 {
+    return switch (step) {
+        .key => "Digest + Key",
+        .restore => "Restore",
+        .lower => "Lower",
+        .lir_passes => "Passes",
+        .arc => "ARC",
+        .static_data => "Static Data",
+        .codegen => "Codegen",
+        .image => "Image",
+        .export_records => "Export Records",
+        .encode => "Encode",
+        .cache_write => "Cache Write",
+        .import_wait => "Import Wait",
+        .queue_wait => "Queue Wait",
+    };
+}
+
+/// Short column headings of the per-unit table, in `UnitStep` order.
+const unit_step_columns = blk: {
+    const names = @typeInfo(lir.CheckedPipeline.UnitStep).@"enum".field_names;
+    var columns: [names.len][]const u8 = undefined;
+    for (names, &columns) |name, *column| column.* = switch (@field(lir.CheckedPipeline.UnitStep, name)) {
+        .key => "key",
+        .restore => "restore",
+        .lower => "lower",
+        .lir_passes => "passes",
+        .arc => "arc",
+        .static_data => "static",
+        .codegen => "codegen",
+        .image => "image",
+        .export_records => "exports",
+        .encode => "encode",
+        .cache_write => "write",
+        .import_wait => "imp-wait",
+        .queue_wait => "q-wait",
+    };
+    break :blk columns;
+};
+
+/// The detailed steps of post-check lowering, which only detailed timing
+/// records: each stage's own steps, the module units' steps summed, and the
+/// slowest units one by one.
+fn recordLoweringDetail(reporter: *progress.Reporter, snapshot: lir.CheckedPipeline.TimingSnapshot, comptime prefix: []const u8) void {
+    if (!reporter.always) return;
+    const Pipeline = lir.CheckedPipeline;
+    recordLirPassDetail(reporter, snapshot, prefix);
+    recordArcDetail(reporter, snapshot, prefix);
+    recordCodegenDetail(reporter, snapshot, prefix);
+    {
+        const Lss = lir.CheckedPipeline.LssStep;
+        const rows = [_]progress.SubTiming{
+            .{ .name = "Analysis Solve", .ns = snapshot.lss_steps_ns[@backingInt(Lss.lambda_analysis_solve)] },
+            .{ .name = "Solver Setup", .ns = snapshot.lss_steps_ns[@backingInt(Lss.lambda_solver_setup)] },
+            .{ .name = "Solve + Finish", .ns = snapshot.lss_steps_ns[@backingInt(Lss.lambda_solve)] },
+        };
+        var buf: [rows.len]progress.SubTiming = undefined;
+        const measured = measuredSubTimings(&buf, &rows);
+        if (measured.len != 0) reporter.recordCompletedWithBreakdown(prefix ++ "Lambda-Set Solving Detail", snapshot.lambda_solve_ns, .{}, measured);
+    }
+    {
+        var rows: [Pipeline.BoxyTiming.step_count]progress.SubTiming = undefined;
+        inline for (@typeInfo(Pipeline.BoxyTiming.Step).@"enum".field_names, 0..) |name, index| {
+            rows[index] = .{ .name = boxyStepLabel(@field(Pipeline.BoxyTiming.Step, name)), .ns = snapshot.boxy_steps_ns[index] };
+        }
+        var buf: [rows.len]progress.SubTiming = undefined;
+        const measured = measuredSubTimings(&buf, &rows);
+        if (measured.len != 0) reporter.recordCompletedWithBreakdown(prefix ++ "Boxy Lowering Detail", snapshot.boxy_lowering_ns, .{}, measured);
+        var counters: [Pipeline.BoxyTiming.worker_kind_count + 1]progress.Counter = undefined;
+        inline for (@typeInfo(std.meta.Tag(postcheck.Boxy.Lower.WorkerKey)).@"enum".field_names, 0..) |name, index| {
+            counters[index] = .{ .name = "Workers lowered: " ++ name, .count = snapshot.boxy_workers_by_kind[index] };
+        }
+        counters[counters.len - 1] = .{ .name = "Type tables filled", .count = snapshot.boxy_tables_filled };
+        if (measured.len != 0) reporter.recordCounters(prefix ++ "Boxy lowering work", &counters);
+    }
+    {
+        var rows: [Pipeline.unit_step_count]progress.SubTiming = undefined;
+        var total: u64 = 0;
+        inline for (@typeInfo(Pipeline.UnitStep).@"enum".field_names, 0..) |name, index| {
+            const step = @field(Pipeline.UnitStep, name);
+            const ns = switch (step) {
+                .restore => snapshot.boxy_unit_restore_ns,
+                .lower, .lir_passes, .arc => 0,
+                .key, .static_data, .codegen, .image, .export_records, .encode, .cache_write, .import_wait, .queue_wait => snapshot.unit_steps_ns[index],
+            };
+            rows[index] = .{ .name = unitStepLabel(step), .ns = ns };
+            if (step != .import_wait and step != .queue_wait) total +|= ns;
+        }
+        var buf: [rows.len]progress.SubTiming = undefined;
+        const measured = measuredSubTimings(&buf, &rows);
+        if (measured.len != 0) reporter.recordCompletedWithBreakdown(prefix ++ "Boxy Unit Steps (summed)", total, .{}, measured);
+    }
+    if (!snapshot.units.isEmpty()) {
+        var rows: [Pipeline.UnitRecords.capacity + 1]progress.TableRow = undefined;
+        var len: usize = 0;
+        var names: [Pipeline.UnitRecords.capacity + 1][64]u8 = undefined;
+        const records = snapshot.units.slowest[0..snapshot.units.len];
+        for (records) |*record| {
+            rows[len] = unitTableRow(&names[len], record);
+            len += 1;
+        }
+        if (snapshot.units.builtin) |*record| {
+            rows[len] = unitTableRow(&names[len], record);
+            len += 1;
+        }
+        reporter.recordTable(prefix ++ "Slowest Boxy Units, and Builtin", &unit_step_columns, rows[0..len]);
+    }
+}
+
+fn passStepLabel(step: lir.CheckedPipeline.PassStep) []const u8 {
+    return switch (step) {
+        .erased_owner => "Erased Owner",
+        .return_slot => "Return Slot",
+        .str_append => "Str Append",
+        .tag_reachability => "Tag Reachability",
+        .reachable_procs_before_arc => "Reachable Procs",
+        .sink_pure => "Sink Pure",
+        .frame_callables => "Frame Callables",
+        .tail_drive => "Tail Drive",
+        .reachable_procs_after_arc => "Reachable Procs After ARC",
+        .immortal_locals => "Immortal Locals",
+        .comptime_value_guards => "Compile-Time Value Guards",
+        .lir_diagnostics => "LIR Dumps + Censuses",
+    };
+}
+
+/// Record `rows` beneath `name`, in as many phases as the reporter's row
+/// limit needs, each after the first named `continued`.
+fn recordChunkedBreakdown(reporter: *progress.Reporter, name: []const u8, continued: []const u8, total_ns: u64, rows: []const progress.SubTiming) void {
+    var start: usize = 0;
+    while (start < rows.len) {
+        const end = @min(rows.len, start + progress.max_subphase_rows);
+        reporter.recordCompletedWithBreakdown(if (start == 0) name else continued, total_ns, .{}, rows[start..end]);
+        start = end;
+    }
+}
+
+/// Detailed LIR pass timing: each segment's elapsed time, preparation, idle
+/// worker capacity and commit under its first phase, each phase's summed
+/// worker time and procedure counts, then the whole-program steps before ARC
+/// and after it.
+fn recordLirPassDetail(reporter: *progress.Reporter, snapshot: lir.CheckedPipeline.TimingSnapshot, comptime prefix: []const u8) void {
+    const Pipeline = lir.CheckedPipeline;
+    const phases = @typeInfo(Pipeline.LirPassPhase).@"enum".field_names;
+    var rows: [phases.len * 5]progress.SubTiming = undefined;
+    var len: usize = 0;
+    var counters: [phases.len * 2]progress.Counter = undefined;
+    var counter_len: usize = 0;
+    inline for (phases) |name| {
+        const phase = @field(Pipeline.LirPassPhase, name);
+        const wall = snapshot.procPass(.wall, phase);
+        const worker = snapshot.procPass(.worker, phase);
+        if (wall != 0) {
+            rows[len..][0..4].* = .{
+                .{ .name = name, .ns = wall },
+                .{ .name = name ++ ": prepare", .ns = snapshot.procPass(.prepare, phase) },
+                .{ .name = name ++ ": idle workers", .ns = snapshot.procPass(.capacity, phase) -| snapshot.procPass(.segment_worker, phase) },
+                .{ .name = name ++ ": commit", .ns = snapshot.procPass(.commit, phase) },
+            };
+            len += 4;
+        }
+        if (wall != 0 or worker != 0) {
+            rows[len] = .{ .name = name ++ ": workers", .ns = worker };
+            len += 1;
+            counters[counter_len..][0..2].* = .{
+                .{ .name = name ++ " procedures visited", .count = snapshot.procPass(.visited, phase) },
+                .{ .name = name ++ " procedures changed", .count = snapshot.procPass(.changed, phase) },
+            };
+            counter_len += 2;
+        }
+    }
+    if (len != 0) {
+        recordChunkedBreakdown(reporter, prefix ++ "LIR Pass Phases", prefix ++ "LIR Pass Phases (cont.)", snapshot.lir_passes_ns, rows[0..len]);
+        reporter.recordCounters(prefix ++ "LIR pass procedures", counters[0..counter_len]);
+    }
+    var before: [Pipeline.pass_step_count]progress.SubTiming = undefined;
+    var before_len: usize = 0;
+    var after: [Pipeline.pass_step_count]progress.SubTiming = undefined;
+    var after_len: usize = 0;
+    var after_total: u64 = 0;
+    inline for (@typeInfo(Pipeline.PassStep).@"enum".field_names, 0..) |name, index| {
+        const step = @field(Pipeline.PassStep, name);
+        const ns = snapshot.pass_steps_ns[index];
+        if (ns != 0) switch (step) {
+            .frame_callables, .tail_drive, .reachable_procs_after_arc, .immortal_locals, .comptime_value_guards, .lir_diagnostics => {
+                after[after_len] = .{ .name = passStepLabel(step), .ns = ns };
+                after_len += 1;
+                after_total +|= ns;
+            },
+            .erased_owner, .return_slot, .str_append, .tag_reachability, .reachable_procs_before_arc, .sink_pure => {
+                before[before_len] = .{ .name = passStepLabel(step), .ns = ns };
+                before_len += 1;
+            },
+        };
+    }
+    if (before_len != 0) reporter.recordCompletedWithBreakdown(prefix ++ "LIR Pass Steps", snapshot.lir_passes_ns, .{}, before[0..before_len]);
+    if (after_len != 0) reporter.recordCompletedWithBreakdown(prefix ++ "Post-ARC Steps", after_total, .{}, after[0..after_len]);
+}
+
+fn arcStepLabel(step: lir.CheckedPipeline.ArcTiming.Step) []const u8 {
+    return switch (step) {
+        .refcounted_locals => "Refcounted Locals",
+        .solve => "Borrow + Signature Solve",
+        .dismantle => "Dismantle Analysis",
+        .signatures => "Owned-Only Signatures",
+        .source_prep => "Source Preparation",
+        .source_prep_workers => "Source Preparation Workers",
+        .settle => "Uniqueness Settle + Facts",
+        .planning => "Planning",
+        .planning_workers => "Planning Workers",
+        .variant_reservation => "Variant Reservation",
+        .emission => "Emission",
+        .emission_workers => "Emission Workers",
+        .shard_append => "Shard Append",
+        .certify => "Certification",
+        .procedure_tasks => "Procedure Tasks",
+        .procedure_task_workers => "Procedure Task Workers",
+        .parallel_capacity => "Idle Workers",
+    };
+}
+
+/// Detailed ARC timing: its serial steps, each parallel step's elapsed time
+/// and summed worker time, and the workers' idle capacity over the waves.
+fn recordArcDetail(reporter: *progress.Reporter, snapshot: lir.CheckedPipeline.TimingSnapshot, comptime prefix: []const u8) void {
+    const ArcTiming = lir.CheckedPipeline.ArcTiming;
+    var rows: [ArcTiming.step_count]progress.SubTiming = undefined;
+    const workers = snapshot.arc_steps_ns[@backingInt(ArcTiming.Step.source_prep_workers)] +|
+        snapshot.arc_steps_ns[@backingInt(ArcTiming.Step.planning_workers)] +|
+        snapshot.arc_steps_ns[@backingInt(ArcTiming.Step.emission_workers)] +|
+        snapshot.arc_steps_ns[@backingInt(ArcTiming.Step.procedure_task_workers)];
+    inline for (@typeInfo(ArcTiming.Step).@"enum".field_names, 0..) |name, index| {
+        const step = @field(ArcTiming.Step, name);
+        const ns = snapshot.arc_steps_ns[index];
+        rows[index] = .{ .name = arcStepLabel(step), .ns = if (step == .parallel_capacity) ns -| workers else ns };
+    }
+    var buf: [rows.len]progress.SubTiming = undefined;
+    const measured = measuredSubTimings(&buf, &rows);
+    if (measured.len != 0) reporter.recordCompletedWithBreakdown(prefix ++ "ARC Detail", snapshot.arc_ns, .{}, measured);
+}
+
+fn codegenStepLabel(step: lir.CheckedPipeline.CodegenStep) []const u8 {
+    return switch (step) {
+        .backend_setup => "Backend Setup",
+        .procedure_setup => "Procedure Setup",
+        .procedure_runs => "Procedure Runs",
+        .procedure_worker_setup => "Worker Setup (summed)",
+        .procedure_emit => "Stack Plan + Emission (summed)",
+        .procedure_extract => "Fragment Extraction (summed)",
+        .procedure_idle => "Idle Workers",
+        .procedure_commit => "Fragment Commit",
+        .procedure_resolve => "Symbolic Reference Resolution",
+        .entrypoints => "Entrypoint Instructions",
+        .finish_image => "Finish Image",
+        .catalog => "Data Catalog",
+        .piece_extraction => "Piece Extraction",
+        .content_naming => "Content Naming",
+        .piece_data => "Piece Data + Names",
+        .composition => "Image Composition",
+        .dwarf => "DWARF Generation",
+        .object_encoding => "Object Encoding",
+        .unit_image => "Unit Image Build",
+        .pieces_encoding => "Pieces Encoding",
+    };
+}
+
+/// Detailed native code generation of module units, summed over units:
+/// its steps, its byte counts, and its code bytes by statement kind.
+fn recordCodegenDetail(reporter: *progress.Reporter, snapshot: lir.CheckedPipeline.TimingSnapshot, comptime prefix: []const u8) void {
+    const Pipeline = lir.CheckedPipeline;
+    var rows: [Pipeline.codegen_step_count]progress.SubTiming = undefined;
+    inline for (@typeInfo(Pipeline.CodegenStep).@"enum".field_names, 0..) |name, index| {
+        rows[index] = .{ .name = codegenStepLabel(@field(Pipeline.CodegenStep, name)), .ns = snapshot.codegen_steps_ns[index] };
+    }
+    var buf: [rows.len]progress.SubTiming = undefined;
+    const measured = measuredSubTimings(&buf, &rows);
+    if (measured.len == 0) return;
+    reporter.recordCompletedWithBreakdown(prefix ++ "Unit Codegen Detail (summed)", snapshot.boxy_unit_codegen_ns, .{}, measured);
+    var counts: [Pipeline.codegen_count_count]progress.Counter = undefined;
+    inline for (@typeInfo(Pipeline.CodegenCount).@"enum".field_names, 0..) |name, index| {
+        counts[index] = .{ .name = name, .count = snapshot.codegen_counts[index] };
+    }
+    reporter.recordCounters(prefix ++ "Unit codegen work", &counts);
+    const kinds = @typeInfo(std.meta.Tag(lir.LIR.CFStmt)).@"enum".field_names;
+    var histogram: [kinds.len * 2]progress.Counter = undefined;
+    var len: usize = 0;
+    inline for (kinds, 0..) |name, index| {
+        if (snapshot.stmt_counts[index] != 0) {
+            histogram[len] = .{ .name = name ++ " code bytes", .count = snapshot.stmt_bytes[index] };
+            histogram[len + 1] = .{ .name = name ++ " statements", .count = snapshot.stmt_counts[index] };
+            len += 2;
+        }
+    }
+    var start: usize = 0;
+    while (start < len) {
+        const end = @min(len, start + progress.max_counters_per_group);
+        reporter.recordCounters(prefix ++ "Unit code bytes by statement kind", histogram[start..end]);
+        start = end;
+    }
+}
+
+fn unitTableRow(name_buf: *[64]u8, record: *const lir.CheckedPipeline.UnitRecord) progress.TableRow {
+    const label = std.fmt.bufPrint(name_buf, "{s}{s}", .{ record.name(), if (record.restored) " (restored)" else "" }) catch record.name();
+    var row: progress.TableRow = .{ .name = label };
+    @memcpy(row.ns[0..record.steps_ns.len], &record.steps_ns);
+    return row;
 }
 
 fn devTestExecutionBreakdown(timing: eval.test_helpers.DevBoolRootTimingSnapshot) [6]progress.SubTiming {
@@ -18983,7 +19875,6 @@ fn recordDevTestExecution(reporter: *progress.Reporter, timing: *const eval.test
         snapshot.root_execution_ns;
     reporter.recordCounters("Native test procedures", &.{
         .{ .name = "Emitted", .count = snapshot.procedures_emitted },
-        .{ .name = "Spliced", .count = snapshot.procedures_spliced },
     });
     reporter.recordCompletedWithBreakdown(
         "Dev Codegen + Execution",
@@ -18997,7 +19888,7 @@ fn recordDevTestExecution(reporter: *progress.Reporter, timing: *const eval.test
     });
 }
 
-fn demandCounters(demand: lir.CheckedPipeline.DemandMetrics) [14]progress.Counter {
+fn demandCounters(demand: lir.CheckedPipeline.DemandMetrics) [13]progress.Counter {
     return .{
         .{ .name = "Program roots", .count = demand.program_roots },
         .{ .name = "Discovery roots", .count = demand.discovery_roots },
@@ -19012,11 +19903,10 @@ fn demandCounters(demand: lir.CheckedPipeline.DemandMetrics) [14]progress.Counte
         .{ .name = "Unparked requests", .count = demand.monotype.unparked },
         .{ .name = "Upgraded bodies", .count = demand.monotype.upgraded },
         .{ .name = "Never-run stubs", .count = demand.monotype.stubs },
-        .{ .name = "Summarized requests", .count = demand.monotype.summarized },
     };
 }
 
-fn monotypeSpecializationCounters(diagnostics: postcheck.Monotype.Lower.Diagnostics) [29]progress.Counter {
+fn monotypeSpecializationCounters(diagnostics: postcheck.Monotype.Lower.Diagnostics) [28]progress.Counter {
     const counters = diagnostics.specialization;
     return .{
         .{ .name = "Template requests", .count = counters.template_requests },
@@ -19047,11 +19937,10 @@ fn monotypeSpecializationCounters(diagnostics: postcheck.Monotype.Lower.Diagnost
         .{ .name = "Nominal backing instantiations", .count = counters.nominal_backing_instantiations },
         .{ .name = "Missing evidence", .count = counters.evidence_missing },
         .{ .name = "Total specialization misses", .count = counters.template_misses +| counters.nested_misses },
-        .{ .name = "Object specialization cache hits", .count = counters.spec_cache_hits },
     };
 }
 
-fn monotypeGraphCounters(diagnostics: postcheck.Monotype.Lower.Diagnostics) [42]progress.Counter {
+fn monotypeGraphCounters(diagnostics: postcheck.Monotype.Lower.Diagnostics) [41]progress.Counter {
     const graph = diagnostics.graph;
     return .{
         .{ .name = "Graphs created", .count = diagnostics.body.graphs_created },
@@ -19081,7 +19970,6 @@ fn monotypeGraphCounters(diagnostics: postcheck.Monotype.Lower.Diagnostics) [42]
         .{ .name = "Argument class snapshot nodes", .count = graph.argument_class_members_snapshotted },
         .{ .name = "Structural backing visited slots", .count = graph.structural_backing_scan_slots },
         .{ .name = "Generated-private guard returns", .count = graph.generated_private_guard_returns },
-        .{ .name = "Generated-iterator index lookups", .count = graph.generated_iterator_lookups },
         .{ .name = "Completion queries", .count = graph.completion_queries },
         .{ .name = "Completion pair entries", .count = graph.completion_pair_entries },
         .{ .name = "Completion pair expansions", .count = graph.completion_pair_expansions },
@@ -19099,22 +19987,10 @@ fn monotypeGraphCounters(diagnostics: postcheck.Monotype.Lower.Diagnostics) [42]
     };
 }
 
-fn monotypeBodyCounters(diagnostics: postcheck.Monotype.Lower.Diagnostics) [38]progress.Counter {
+fn monotypeBodyCounters(diagnostics: postcheck.Monotype.Lower.Diagnostics) [25]progress.Counter {
     const body = diagnostics.body;
     return .{
         .{ .name = "Interface summary hits", .count = diagnostics.specialization.interface_summary_hits },
-        .{ .name = "Persistent interface hits", .count = diagnostics.specialization.interface_persistent_hits },
-        .{ .name = "Persistent interface misses", .count = diagnostics.specialization.interface_persistent_misses },
-        .{ .name = "Persistent interface invalid", .count = diagnostics.specialization.interface_persistent_invalid },
-        .{ .name = "Persistent interface types", .count = diagnostics.specialization.interface_persistent_types },
-        .{ .name = "Persistent interface references", .count = diagnostics.specialization.interface_persistent_references },
-        .{ .name = "Persistent interface composite records", .count = diagnostics.specialization.interface_persistent_composite_records },
-        .{ .name = "Persistent interface default records", .count = diagnostics.specialization.interface_persistent_default_records },
-        .{ .name = "Persistent interface composite hits", .count = diagnostics.specialization.interface_persistent_composite_hits },
-        .{ .name = "Persistent interface default hits", .count = diagnostics.specialization.interface_persistent_default_hits },
-        .{ .name = "Persistent interface bytes", .count = diagnostics.specialization.interface_persistent_bytes },
-        .{ .name = "Persistent interface records", .count = diagnostics.specialization.interface_persistent_records },
-        .{ .name = "Persistent interface unrepresentable", .count = diagnostics.specialization.interface_persistent_unrepresentable },
         .{ .name = "Interface summary expansions", .count = diagnostics.specialization.interface_summary_expansions },
         .{ .name = "Body contexts created", .count = body.body_contexts_created },
         .{ .name = "Type instantiation scopes", .count = body.instantiation_scopes_created },
@@ -19126,7 +20002,6 @@ fn monotypeBodyCounters(diagnostics: postcheck.Monotype.Lower.Diagnostics) [38]p
         .{ .name = "Dispatch expressions", .count = body.dispatch_expressions },
         .{ .name = "Deferred template requests", .count = body.deferred_template_requests },
         .{ .name = "Caller-owned template bodies lowered", .count = body.caller_owned_template_bodies_lowered },
-        .{ .name = "Eager iterator template bodies lowered", .count = body.eager_iterator_template_bodies_lowered },
         .{ .name = "Deferred template reuses", .count = body.deferred_template_reuses },
         .{ .name = "Deferred template bodies lowered", .count = body.deferred_template_bodies_lowered },
         .{ .name = "Lowered template bodies discarded", .count = body.lowered_template_bodies_discarded },
@@ -19143,7 +20018,7 @@ fn monotypeBodyCounters(diagnostics: postcheck.Monotype.Lower.Diagnostics) [38]p
     };
 }
 
-fn solvedLirParallelCounters(parallel: lir.CheckedPipeline.SolvedLirParallelMetrics) [14]progress.Counter {
+fn solvedLirParallelCounters(parallel: lir.CheckedPipeline.SolvedLirParallelMetrics) [15]progress.Counter {
     return .{
         .{ .name = "Tasks submitted", .count = parallel.tasks_submitted },
         .{ .name = "Tasks committed", .count = parallel.tasks_committed },
@@ -19159,20 +20034,22 @@ fn solvedLirParallelCounters(parallel: lir.CheckedPipeline.SolvedLirParallelMetr
         .{ .name = "Worker match tasks committed", .count = parallel.worker_match_tasks_committed },
         .{ .name = "Worker literal tasks committed", .count = parallel.worker_literal_tasks_committed },
         .{ .name = "Worker loop tasks committed", .count = parallel.worker_loop_tasks_committed },
+        .{ .name = "Worker further-instance tasks committed", .count = parallel.worker_instance_tasks_committed },
     };
 }
 
-const spec_constr_counter_count = 9 + 2 * @typeInfo(lir.CheckedPipeline.SpecConstrPhase).@"enum".field_names.len;
+const spec_constr_counter_count = 10 + 2 * @typeInfo(lir.CheckedPipeline.SpecConstrPhase).@"enum".field_names.len;
 
 fn specConstrParallelCounters(parallel: lir.CheckedPipeline.SpecConstrParallelMetrics) [spec_constr_counter_count]progress.Counter {
     var rows: [spec_constr_counter_count]progress.Counter = undefined;
-    rows[0..9].* = .{
+    rows[0..10].* = .{
         .{ .name = "Tasks submitted", .count = parallel.tasks_submitted },
         .{ .name = "Tasks committed", .count = parallel.tasks_committed },
         .{ .name = "Patterns recorded", .count = parallel.patterns_recorded },
         .{ .name = "Patterns admitted", .count = parallel.patterns_admitted },
         .{ .name = "Workers written", .count = parallel.workers_written },
         .{ .name = "Worker budget denials", .count = parallel.spec_count_denials },
+        .{ .name = "Prefix functions", .count = parallel.prefix_functions },
         .{ .name = "Bodies committed", .count = parallel.bodies_committed },
         .{ .name = "Expressions committed", .count = parallel.expressions_committed },
         .{ .name = "Peak retained body shards", .count = parallel.peak_retained_shards },
@@ -19181,10 +20058,9 @@ fn specConstrParallelCounters(parallel: lir.CheckedPipeline.SpecConstrParallelMe
         const name = comptime switch (phase) {
             .discovery => "Pattern discovery",
             .unused_loop_results => "Loop-result projection",
-            .iterator_fusion => "Iterator fusion",
         };
-        rows[9 + 2 * index] = .{ .name = name ++ " tasks", .count = parallel.committed_by_phase[index] };
-        rows[10 + 2 * index] = .{ .name = name ++ " changes", .count = parallel.changed_by_phase[index] };
+        rows[10 + 2 * index] = .{ .name = name ++ " tasks", .count = parallel.committed_by_phase[index] };
+        rows[11 + 2 * index] = .{ .name = name ++ " changes", .count = parallel.changed_by_phase[index] };
     }
     return rows;
 }
@@ -19197,17 +20073,28 @@ test "post-check diagnostics preserve labeled SpecConstr counts" {
         .patterns_admitted = 4,
         .workers_written = 5,
         .spec_count_denials = 6,
-        .bodies_committed = 7,
-        .expressions_committed = 8,
-        .peak_retained_shards = 9,
-        .committed_by_phase = .{ 10, 12, 14 },
-        .changed_by_phase = .{ 11, 13, 15 },
+        .prefix_functions = 7,
+        .bodies_committed = 8,
+        .expressions_committed = 9,
+        .peak_retained_shards = 10,
+        .committed_by_phase = .{ 11, 13 },
+        .changed_by_phase = .{ 12, 14 },
     });
     const names = [_][]const u8{
-        "Tasks submitted",                "Tasks committed",         "Patterns recorded",         "Patterns admitted",
-        "Workers written",                "Worker budget denials",   "Bodies committed",          "Expressions committed",
-        "Peak retained body shards",      "Pattern discovery tasks", "Pattern discovery changes", "Loop-result projection tasks",
-        "Loop-result projection changes", "Iterator fusion tasks",   "Iterator fusion changes",
+        "Tasks submitted",
+        "Tasks committed",
+        "Patterns recorded",
+        "Patterns admitted",
+        "Workers written",
+        "Worker budget denials",
+        "Prefix functions",
+        "Bodies committed",
+        "Expressions committed",
+        "Peak retained body shards",
+        "Pattern discovery tasks",
+        "Pattern discovery changes",
+        "Loop-result projection tasks",
+        "Loop-result projection changes",
     };
     for (rows, names, 1..) |row, name, count| {
         try std.testing.expectEqualStrings(name, row.name);
@@ -19315,7 +20202,6 @@ fn lirPassParallelCounters(parallel: lir.CheckedPipeline.LirPassParallelMetrics)
         const name = comptime switch (phase) {
             .branch_expectation => "Branch expectation",
             .trmc => "TRMC",
-            .forwarding_join => "Forwarding joins",
             .tag_fusion => "Tag-case fusion",
             .prune_join_params => "Join parameter pruning",
             .scalarize => "Join scalarization",
@@ -19403,29 +20289,6 @@ test "post-check timing names distinct work and keep inlining separate from Spec
     }
 }
 
-test "post-check Boxy timing uses a strategy-specific breakdown" {
-    const rows = boxyPostCheckLoweringBreakdown(.{
-        .boxy_plan_ns = 7,
-        .boxy_lower_ns = 11,
-        .lir_passes_ns = 13,
-        .arc_ns = 17,
-    });
-    try std.testing.expectEqualStrings("Boxy Planning", rows[0].name);
-    try std.testing.expectEqual(@as(u64, 7), rows[0].ns);
-    try std.testing.expectEqualStrings("Boxy Lowering", rows[1].name);
-    try std.testing.expectEqual(@as(u64, 11), rows[1].ns);
-    try std.testing.expectEqualStrings("LIR Passes", rows[2].name);
-    try std.testing.expectEqual(@as(u64, 13), rows[2].ns);
-    try std.testing.expectEqualStrings("ARC", rows[3].name);
-    try std.testing.expectEqual(@as(u64, 17), rows[3].ns);
-    try std.testing.expectEqual(@as(u64, 48), postCheckLoweringTotalNs(.{
-        .boxy_plan_ns = 7,
-        .boxy_lower_ns = 11,
-        .lir_passes_ns = 13,
-        .arc_ns = 17,
-    }));
-}
-
 test "post-check diagnostics preserve labeled Solved-LIR counts" {
     const rows = solvedLirParallelCounters(.{
         .tasks_submitted = 1,
@@ -19442,6 +20305,7 @@ test "post-check diagnostics preserve labeled Solved-LIR counts" {
         .worker_match_tasks_committed = 12,
         .worker_literal_tasks_committed = 13,
         .worker_loop_tasks_committed = 14,
+        .worker_instance_tasks_committed = 15,
     });
     const names = [_][]const u8{
         "Tasks submitted",
@@ -19458,6 +20322,7 @@ test "post-check diagnostics preserve labeled Solved-LIR counts" {
         "Worker match tasks committed",
         "Worker literal tasks committed",
         "Worker loop tasks committed",
+        "Worker further-instance tasks committed",
     };
     try std.testing.expectEqual(@typeInfo(lir.CheckedPipeline.SolvedLirParallelMetrics).@"struct".field_names.len, rows.len);
     for (rows, names, 1..) |row, name, count| {
@@ -19476,8 +20341,8 @@ test "post-check diagnostics preserve labeled LIR pass counts" {
         .prepared_statement_rows = 100,
         .appended_statements = 30,
         .peak_retained_shards = 8,
-        .committed_by_phase = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9 },
-        .changed_by_phase = .{ 0, 1, 2, 3, 4, 5, 6, 7, 8 },
+        .committed_by_phase = .{ 1, 2, 3, 4, 5, 6, 7, 8 },
+        .changed_by_phase = .{ 0, 1, 2, 3, 4, 5, 6, 7 },
     });
     try std.testing.expectEqualStrings("Tasks submitted", rows[0].name);
     try std.testing.expectEqual(@as(u64, 10), rows[0].count);
@@ -19486,7 +20351,6 @@ test "post-check diagnostics preserve labeled LIR pass counts" {
     const phase_names = .{
         "Branch expectation",
         "TRMC",
-        "Forwarding joins",
         "Tag-case fusion",
         "Join parameter pruning",
         "Join scalarization",
@@ -19511,11 +20375,9 @@ test "post-check diagnostics preserve labeled Monotype counts" {
     diagnostics.graph.nodes_created = 201;
     diagnostics.graph.generated_private_nodes_visited = 202;
     diagnostics.graph.generated_private_guard_returns = 204;
-    diagnostics.graph.generated_iterator_lookups = 206;
     diagnostics.graph.nominal_backing_tombstone_deletions = 203;
     diagnostics.body.instantiation_scopes_created = 303;
     diagnostics.body.checked_node_cache_hits = 301;
-    diagnostics.body.eager_iterator_template_bodies_lowered = 304;
     diagnostics.body.deferred_template_reuses = 305;
     diagnostics.body.nested_closures_prepared = 302;
 
@@ -19535,20 +20397,16 @@ test "post-check diagnostics preserve labeled Monotype counts" {
     try std.testing.expectEqualStrings("Generated-private containment queries", graph[15].name);
     try std.testing.expectEqualStrings("Generated-private guard returns", graph[26].name);
     try std.testing.expectEqual(@as(u64, 204), graph[26].count);
-    try std.testing.expectEqualStrings("Generated-iterator index lookups", graph[27].name);
-    try std.testing.expectEqual(@as(u64, 206), graph[27].count);
 
     const body = monotypeBodyCounters(diagnostics);
-    try std.testing.expectEqualStrings("Type instantiation scopes", body[15].name);
-    try std.testing.expectEqual(@as(u64, 303), body[15].count);
-    try std.testing.expectEqualStrings("Checked node cache hits", body[17].name);
-    try std.testing.expectEqual(@as(u64, 301), body[17].count);
-    try std.testing.expectEqualStrings("Eager iterator template bodies lowered", body[24].name);
-    try std.testing.expectEqual(@as(u64, 304), body[24].count);
-    try std.testing.expectEqualStrings("Deferred template reuses", body[25].name);
-    try std.testing.expectEqual(@as(u64, 305), body[25].count);
-    try std.testing.expectEqualStrings("Nested closures prepared", body[34].name);
-    try std.testing.expectEqual(@as(u64, 302), body[34].count);
+    try std.testing.expectEqualStrings("Type instantiation scopes", body[3].name);
+    try std.testing.expectEqual(@as(u64, 303), body[3].count);
+    try std.testing.expectEqualStrings("Checked node cache hits", body[5].name);
+    try std.testing.expectEqual(@as(u64, 301), body[5].count);
+    try std.testing.expectEqualStrings("Deferred template reuses", body[12].name);
+    try std.testing.expectEqual(@as(u64, 305), body[12].count);
+    try std.testing.expectEqualStrings("Nested closures prepared", body[21].name);
+    try std.testing.expectEqual(@as(u64, 302), body[21].count);
 
     const parallel = monotypeParallelCounters(.{
         .worker_work_ns = 401,
@@ -19605,8 +20463,7 @@ fn finishFrontEndPhase(gpa: Allocator, config: reporting.ReportingConfig, report
 }
 
 fn finishCheckFrontEndPhase(gpa: Allocator, config: reporting.ReportingConfig, reporter: *progress.Reporter, result: *const CheckResult) Allocator.Error!void {
-    try finishFrontEndPhaseExcluding(gpa, config, reporter, result.timing, result.cache_preparation_ns);
-    reporter.recordCompletedWithBreakdown("Preparing Cache", result.cache_preparation_ns, .{}, &.{});
+    try finishFrontEndPhase(gpa, config, reporter, result.timing);
 }
 
 fn finishFrontEndPhaseExcluding(gpa: Allocator, config: reporting.ReportingConfig, reporter: *progress.Reporter, timing: anytype, extra_excluded_ns: u64) Allocator.Error!void {
@@ -19620,10 +20477,17 @@ fn finishFrontEndPhaseExcluding(gpa: Allocator, config: reporting.ReportingConfi
         const name = try std.fmt.allocPrint(names.allocator(), "{s}.{s}", .{ package, module.moduleName() });
         row.* = .{ .name = name, .ns = module.ns };
     }
-    reporter.recordRankedTimings("Slowest Module Type Inference", slowest_rows[0..slowest.len]);
+    reporter.recordRankedTimings("Slowest Module Check and Publication", slowest_rows[0..slowest.len]);
+    recordPublicationDetail(reporter, timing.checking_work);
+    reporter.recordCounters("Frontend checking work", &.{
+        .{ .name = "Fresh checks", .count = timing.checking_work.fresh_checks },
+        .{ .name = "Typing-only cache hits", .count = timing.checking_work.typing_hits },
+        .{ .name = "Full checked-artifact hits", .count = timing.checking_work.artifact_hits },
+        .{ .name = "Checked publications", .count = timing.checking_work.publications },
+    });
     const compile_time = timing.compile_time_evaluation;
     if (timing.program_finalization_ns != 0) {
-        var subs_buf: [12]progress.SubTiming = undefined;
+        var subs_buf: [18]progress.SubTiming = undefined;
         reporter.recordCompletedWithBreakdown(
             "Shared Lowering + Compile-Time Eval",
             timing.program_finalization_ns,
@@ -19643,19 +20507,136 @@ fn finishFrontEndPhaseExcluding(gpa: Allocator, config: reporting.ReportingConfi
             );
         }
     }
-    if (compile_time.roots_declared != 0) {
+    if (timing.program_finalization_ns != 0) recordCompileTimeDetail(reporter, timing.program_finalization_ns, compile_time);
+    if (compile_time.roots_declared != 0 or compile_time.roots_completed_directly != 0) {
         reporter.recordCounters("Compile-time roots", &.{
             .{ .name = "Declared", .count = compile_time.roots_declared },
             .{ .name = "Evaluated", .count = compile_time.roots_evaluated },
+            .{ .name = "Completed directly", .count = compile_time.roots_completed_directly },
         });
     }
     const counters = timing.compile_time_counters;
     if (!std.meta.eql(counters.lowering, lir.CheckedPipeline.TimingSnapshot{})) {
         recordLoweringCounters(reporter, counters.lowering, .lss, "Shared ");
     }
+    if (timing.program_finalization_ns != 0) recordLoweringDetail(reporter, compile_time.lowering, "Shared ");
     if (!std.meta.eql(counters.native_emission, backend.dev.NativeProcCompiler.Metrics{})) {
         reporter.recordCounters("Shared native artifact emission", &nativeEmissionCounters(counters.native_emission));
     }
+}
+
+/// The steps of checked-artifact publication, which only detailed timing
+/// records. Each step is summed across the worker threads that published.
+fn recordPublicationDetail(reporter: *progress.Reporter, work: compile.package.CheckingWork) void {
+    if (!reporter.always) return;
+    const PublicationTiming = check.CheckedArtifact.PublicationTiming;
+    var steps: [PublicationTiming.step_count]progress.SubTiming = undefined;
+    inline for (@typeInfo(PublicationTiming.Step).@"enum".field_names, 0..) |name, index| {
+        steps[index] = .{ .name = publicationStepLabel(@field(PublicationTiming.Step, name)), .ns = work.publication_steps.steps_ns[index] };
+    }
+    var buf: [PublicationTiming.step_count]progress.SubTiming = undefined;
+    const measured = measuredSubTimings(&buf, &steps);
+    if (measured.len != 0) reporter.recordCompletedWithBreakdown("Checked Publication Detail", work.publication_ns, .{}, measured);
+}
+
+fn publicationStepLabel(step: check.CheckedArtifact.PublicationTiming.Step) []const u8 {
+    return switch (step) {
+        .typed_modules => "Typed Module Graph",
+        .identity => "Identity + Names",
+        .body_analyses => "Body Analyses",
+        .sealed_type_keys => "Sealed Type Keys",
+        .checked_types => "Checked Types",
+        .platform_relation => "Platform Relation",
+        .pairing_defaults => "Pairing Types + Defaults",
+        .procedure_templates => "Procedure Templates",
+        .dispatch_plans => "Dispatch Plans",
+        .hosted_platform_bindings => "Hosted + Platform Bindings",
+        .compile_time_roots => "Compile-Time Roots",
+        .entry_wrappers => "Const Bodies + Entry Wrappers",
+        .top_level_values => "Top-Level Values",
+        .hoisted_values => "Hoisted Values",
+        .resolved_value_refs => "Resolved Value Refs",
+        .callable_forwarding => "Callable Forwarding",
+        .method_registry => "Method Registry",
+        .ordinary_diagnostics => "Ordinary Diagnostics",
+        .template_refs => "Template Refs",
+        .total_dispatch => "Total Dispatch Resolution",
+        .dispatch_callables => "Dispatch Callables",
+        .literal_roots => "Literal Roots",
+        .template_demand => "Template Demand",
+        .sealed_slots => "Sealed Slots",
+        .root_requests => "Root Requests",
+        .nested_proc_sites => "Nested Procedure Sites",
+        .exhaustiveness => "Exhaustiveness Sites",
+        .exports => "Exports + Interface",
+        .public_api => "Public API Dependencies",
+        .lowering_visibility => "Lowering Visibility",
+        .finish => "Artifact Assembly",
+    };
+}
+
+fn compileTimeStepLabel(step: eval.CompileTimeFinalization.Timing.Step) []const u8 {
+    return switch (step) {
+        .value_form_roots => "Value-Form Roots",
+        .value_form_schema => "Value-Form Schema Program",
+        .value_form_root_schemas => "Value-Form Root Schemas",
+        .root_graph => "Root Graph",
+        .root_classification => "Root Classification",
+        .scheduler_wait => "Waiting for Builds",
+        .image_registration => "Import Image Registration",
+        .program_build => "Program Builds (summed)",
+        .program_lowering => "Program Lowering (summed)",
+        .procedure_codegen => "Program Procedures (summed)",
+        .entry_wrappers => "Entry Wrappers (summed)",
+        .image_selection => "Import Image Selection (summed)",
+        .host_splice => "Host Splice + Link (summed)",
+        .static_placement => "Static Data Placement (summed)",
+        .program_run => "Program Runs",
+        .root_job_setup => "Root Job Setup",
+        .unit_keys => "Unit Keys (summed)",
+        .units_wait => "Waiting for Units",
+        .module_commit => "Module Commit",
+        .cache_writes => "Checked Cache Writes",
+    };
+}
+
+fn compileTimeCountLabel(count: eval.CompileTimeFinalization.Timing.Count) []const u8 {
+    return switch (count) {
+        .programs => "Programs",
+        .function_programs => "Function-value programs",
+        .batches => "Batches (dependency levels)",
+        .retry_passes => "Retry passes",
+        .units_restored => "Units restored",
+        .units_built => "Units built",
+        .images_selected => "Import images selected",
+        .images_loaded => "Import images loaded",
+        .progress_threads => "Slow-root progress threads",
+    };
+}
+
+/// The detailed steps and work counts of compile-time evaluation, which only
+/// detailed timing records.
+fn recordCompileTimeDetail(reporter: *progress.Reporter, total_ns: u64, snapshot: eval.CompileTimeFinalization.TimingSnapshot) void {
+    if (!reporter.always) return;
+    const CtfeTiming = eval.CompileTimeFinalization.Timing;
+    var steps: [CtfeTiming.step_count]progress.SubTiming = undefined;
+    inline for (@typeInfo(CtfeTiming.Step).@"enum".field_names, 0..) |name, index| {
+        steps[index] = .{ .name = compileTimeStepLabel(@field(CtfeTiming.Step, name)), .ns = snapshot.steps_ns[index] };
+    }
+    var buf: [CtfeTiming.step_count]progress.SubTiming = undefined;
+    const measured = measuredSubTimings(&buf, &steps);
+    if (measured.len != 0) reporter.recordCompletedWithBreakdown("Compile-Time Eval Detail", total_ns, .{}, measured);
+    const kind_count = CtfeTiming.root_kind_count;
+    var counters: [CtfeTiming.count_count + kind_count]progress.Counter = undefined;
+    inline for (@typeInfo(CtfeTiming.Count).@"enum".field_names, 0..) |name, index| {
+        counters[index] = .{ .name = compileTimeCountLabel(@field(CtfeTiming.Count, name)), .count = snapshot.counts[index] };
+    }
+    inline for (@typeInfo(check.CheckedArtifact.CompileTimeRootKind).@"enum".field_names, 0..) |name, index| {
+        counters[CtfeTiming.count_count + index] = .{ .name = "Roots: " ++ name, .count = snapshot.roots_by_kind[index] };
+    }
+    var any = false;
+    for (counters) |counter| any = any or counter.count != 0;
+    if (any) reporter.recordCounters("Compile-time evaluation work", &counters);
 }
 
 /// The sub-timings of stages that ran. A stage this phase reused from shared
@@ -19682,6 +20663,10 @@ test "shared lowering reporting preserves counters for runtime reuse and continu
             .lir_gen_ns = 6,
             .lir_passes_ns = 7,
             .arc_ns = 8,
+            .boxy_lowering_ns = 13,
+            .boxy_unit_codegen_ns = 14,
+            .boxy_unit_cache_ns = 15,
+            .boxy_unit_restore_ns = 16,
             .solved_lir_parallel = .{ .tasks_submitted = 61, .tasks_committed = 61 },
             .spec_constr_parallel = .{ .tasks_submitted = 63, .tasks_committed = 63 },
             .lir_pass_parallel = .{ .tasks_submitted = 67, .tasks_committed = 67 },
@@ -19691,6 +20676,8 @@ test "shared lowering reporting preserves counters for runtime reuse and continu
         .code_generation_ns = 10,
         .execution_ns = 11,
         .store_results_ns = 12,
+        .unit_compose_ns = 17,
+        .unit_load_ns = 18,
         .native_emission = .{ .procedures_emitted = 83 },
     };
     const rows = compileTimeEvaluationBreakdown(shared);
@@ -19716,6 +20703,8 @@ test "shared lowering reporting preserves counters for runtime reuse and continu
             shared_input.code_generation_ns = 0;
             shared_input.execution_ns = 0;
             shared_input.store_results_ns = 0;
+            shared_input.unit_compose_ns = 0;
+            shared_input.unit_load_ns = 0;
         }
         var buf = std.Io.Writer.Allocating.init(std.testing.allocator);
         defer buf.deinit();
@@ -19736,6 +20725,7 @@ test "shared lowering reporting preserves counters for runtime reuse and continu
             .canonicalize_ns = @as(u64, 0),
             .canonicalize_diagnostics_ns = @as(u64, 0),
             .type_checking_ns = @as(u64, 0),
+            .checking_work = compile.package.CheckingWork{},
             .check_diagnostics_ns = @as(u64, 0),
             .module_compile_time_evaluation_ns = @as(u64, 0),
             .program_finalization_ns = shared_input.total_ns,
@@ -19751,7 +20741,7 @@ test "shared lowering reporting preserves counters for runtime reuse and continu
         reporter.begin("Specializing");
         finishPostCheckLowering(&reporter, &runtime, .lss);
         reporter.recordCounters("Native artifact emission", &nativeEmissionCounters(.{ .procedures_reused = 89 }));
-        reporter.recordCounters("Test result cache", &.{.{ .name = "Hits", .count = 79 }});
+        reporter.recordCounters("Test counters", &.{.{ .name = "Hits", .count = 79 }});
         reporter.finish();
         const output = buf.written();
         for ([_][]const u8{
@@ -19766,7 +20756,7 @@ test "shared lowering reporting preserves counters for runtime reuse and continu
             "Shared native artifact emission",
             "Native artifact emission",
         }) |label| try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output, label));
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output, "Test result cache"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output, "Test counters"));
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output, "pdf.KernelFont"));
         try std.testing.expect(std.mem.find(u8, output, "71") != null);
         try std.testing.expectEqual(
@@ -19819,6 +20809,18 @@ fn printBuildSuccess(
             cache_stats.canonicalized_cache_misses,
             cache_stats.canonicalized_cache_stores,
         });
+        if (cache_stats.boxy_objects_restored != 0 or cache_stats.boxy_objects_built != 0) {
+            try stdout.print("    Boxy objects: {} cached, {} built\n", .{
+                cache_stats.boxy_objects_restored,
+                cache_stats.boxy_objects_built,
+            });
+        }
+        if (cache_stats.wasm_units_restored != 0 or cache_stats.wasm_units_built != 0) {
+            try stdout.print("    Wasm units: {} cached, {} built\n", .{
+                cache_stats.wasm_units_restored,
+                cache_stats.wasm_units_built,
+            });
+        }
     }
 }
 
@@ -19959,6 +20961,7 @@ fn handleProcessFileError(err: ProcessFileError, stderr: anytype, path: []const 
         error.UnwindRegistrationFailed,
         error.VirtualAllocFailed,
         error.VirtualProtectFailed,
+        error.FlushInstructionCacheFailed,
         error.WatchBackendFailed,
         error.WatchInputsMalformed,
         error.WatchInputsMissing,
@@ -19973,7 +20976,6 @@ fn handleProcessFileError(err: ProcessFileError, stderr: anytype, path: []const 
 
 /// Result from checking a file using BuildEnv
 const CheckResult = struct {
-    cache_preparation_ns: u64 = 0,
     reports: []DrainedReport,
     timing: CheckTimingInfo = if (builtin.target.cpu.arch == .wasm32) .{} else .{
         .tokenize_parse_ns = 0,
@@ -20104,6 +21106,7 @@ fn requireReportableCheckFailure(err: CheckFileWithBuildEnvPreservedError) error
         error.UnwindRegistrationFailed,
         error.VirtualAllocFailed,
         error.VirtualProtectFailed,
+        error.FlushInstructionCacheFailed,
         => {},
     }
 }
@@ -20181,6 +21184,7 @@ fn checkFileWithBuildEnvPreserved(
     main_source_url: ?[]const u8,
     timings: bool,
     cache_config: CacheConfig,
+    specialization_strategy: base.SpecializationStrategy,
     max_threads: ?usize,
     resolution_config: compile.package_resolution.Config,
     source_dir_override: ?[]const u8,
@@ -20200,7 +21204,7 @@ fn checkFileWithBuildEnvPreserved(
         .timings = timings,
         .resolution_config = resolution_config,
         .track_watch_inputs = track_watch_inputs,
-        .compile_time_pack_publisher = .{ .command = .check, .opt = @tagName(cli_args.OptLevel.dev) },
+        .specialization_strategy = specialization_strategy,
         .source_dir_override = source_dir_override,
         .root_source_url = root_source_url,
         .main_source_url = main_source_url,
@@ -20232,6 +21236,7 @@ fn checkFileWithBuildEnv(
     main_source_url: ?[]const u8,
     timings: bool,
     cache_config: CacheConfig,
+    specialization_strategy: base.SpecializationStrategy,
     max_threads: ?usize,
     resolution_config: compile.package_resolution.Config,
     source_dir_override: ?[]const u8,
@@ -20247,8 +21252,7 @@ fn checkFileWithBuildEnv(
         .verbose_cache = cache_config.verbose,
         .timings = timings,
         .resolution_config = resolution_config,
-        .release_checked_solver_types = true,
-        .compile_time_pack_publisher = .{ .command = .check, .opt = @tagName(cli_args.OptLevel.dev) },
+        .specialization_strategy = specialization_strategy,
         .source_dir_override = source_dir_override,
         .root_source_url = root_source_url,
         .main_source_url = main_source_url,
@@ -20288,15 +21292,6 @@ fn collectCheckResult(
             if (report.severity.isError()) error_count += 1 else warning_count += 1;
         }
     }
-    const cache_start = std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds;
-    if (error_count == 0) {
-        if (build_env.getExecutableRootSemanticData()) |root_semantic| if (root_semantic.checked_artifact) |root_artifact| {
-            try publishCompileTimeResults(ctx, build_env, root_artifact);
-        };
-        try preparePackageDevPacks(ctx, build_env, null);
-    }
-
-    const cache_preparation_ns: u64 = @intCast(std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds - cache_start);
     var reports = try ctx.gpa.alloc(DrainedReport, drained.len);
     for (drained, 0..) |mod, i| {
         reports[i] = .{
@@ -20307,7 +21302,6 @@ fn collectCheckResult(
 
     const cache_stats = build_env.getBuildStats();
     var result = CheckResult{
-        .cache_preparation_ns = cache_preparation_ns,
         .reports = reports,
         .error_count = error_count,
         .warning_count = warning_count,
@@ -20424,6 +21418,7 @@ fn rocCheckDefaultApp(
         null,
         args.timings,
         cache_config,
+        args.specialization_strategy orelse .boxy,
         args.max_threads,
         resolutionConfigFromLimits(args.resolve_limits),
         original_source_dir,
@@ -20470,6 +21465,7 @@ fn rocCheckDefaultAppPreserved(
         null,
         args.timings,
         cache_config,
+        args.specialization_strategy orelse .boxy,
         args.max_threads,
         resolutionConfigFromLimits(args.resolve_limits),
         original_source_dir,
@@ -20570,6 +21566,7 @@ fn rocCheck(ctx: *CliCtx, args_in: cli_args.CheckArgs, arg0: []const u8) RocChec
             args.main_source_url,
             args.timings,
             cache_config,
+            args.specialization_strategy orelse .boxy,
             args.max_threads,
             resolutionConfigFromLimits(args.resolve_limits),
             null,
@@ -20610,6 +21607,7 @@ fn rocCheck(ctx: *CliCtx, args_in: cli_args.CheckArgs, arg0: []const u8) RocChec
             args.main_source_url,
             args.timings,
             cache_config,
+            args.specialization_strategy orelse .boxy,
             args.max_threads,
             resolutionConfigFromLimits(args.resolve_limits),
             null,
@@ -20643,7 +21641,7 @@ fn printTimingBreakdown(writer: anytype, timing: ?CheckTimingInfo) void {
         writer.print("  can diagnostics:              ", .{}) catch {};
         formatElapsedTime(writer, t.canonicalize_diagnostics_ns) catch {};
         writer.print("  ({} ns)", .{t.canonicalize_diagnostics_ns}) catch {};
-        writer.print("  type checking:                ", .{}) catch {};
+        writer.print("  check, restore + publish:     ", .{}) catch {};
         formatElapsedTime(writer, t.type_checking_ns) catch {};
         writer.print("  ({} ns)", .{t.type_checking_ns}) catch {};
         writer.print("  type checking diagnostics:    ", .{}) catch {};
@@ -21009,6 +22007,7 @@ fn bumpCheckSide(
         null,
         false,
         cache_config,
+        .boxy,
         null,
         resolutionConfigFromLimits(args.resolve_limits),
         null,
@@ -21260,6 +22259,56 @@ fn bumpExtractApi(ctx: *CliCtx, build_env: *compile.BuildEnv, side: []const u8) 
     };
 }
 
+/// Count the source import graph using the resolver and parser inventories;
+/// no BuildEnv or builtin artifacts are needed for this command.
+fn rocLoc(ctx: *CliCtx, args: cli_args.LocArgs) CliMainError!void {
+    const start = std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds;
+    const source = try resolveSourceArg(ctx, args.path, false);
+    const fs = ctx.coreCtx();
+    const root = fs.canonicalize(source.path, ctx.arena) catch |err| {
+        try ctx.io.stderr().print("Could not count {f}: {s}\n", .{ base.bidi.Display{ .bytes = source.path }, @errorName(err) });
+        return error.LocFailed;
+    };
+    const package_cache = compile.build.packagesCacheDir(fs, ctx.arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NoCacheDir => null,
+    };
+    var fetcher: compile.package_resolution.CtxFetcher = .{ .fs = fs, .gpa = ctx.gpa, .cache_packages_dir = package_cache };
+    var resolver = compile.package_resolution.Resolver.init(ctx.gpa, fetcher.fetcher(), resolutionConfigFromLimits(args.resolve_limits));
+    defer resolver.deinit();
+    if (source.url) |url| resolver.setRootUrl(url);
+    var resolved = resolver.resolve(root) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ResolutionFailed => {
+            const config = ctx.reportConfig(.stderr);
+            for (resolver.diagnostics.items) |*diagnostic| {
+                if (diagnostic.located) |*report| {
+                    try reporting.renderReportToTerminal(report, ctx.io.stderr(), reporting.ColorUtils.getPaletteForConfig(config), config);
+                } else {
+                    try ctx.io.stderr().print("{s}: {s}\n", .{ diagnostic.title, diagnostic.message });
+                }
+            }
+            return error.LocFailed;
+        },
+    };
+    defer resolved.deinit();
+    var manager = CacheManager.init(ctx.gpa, .{ .enabled = !args.no_cache, .roc_ctx = fs }, fs);
+    var graph = compile.source_graph.Graph.init(ctx.gpa, fs, &manager, &resolved);
+    defer graph.deinit();
+    graph.run() catch |err| {
+        try ctx.io.stderr().print("Could not count {f}", .{base.bidi.Display{ .bytes = graph.failure.path }});
+        if (graph.failure.import_name) |name| try ctx.io.stderr().print(" (import {f})", .{base.bidi.Display{ .bytes = name }});
+        try ctx.io.stderr().print(": {s}\n", .{@errorName(err)});
+        return error.LocFailed;
+    };
+    const stdout = ctx.io.stdout();
+    try @import("loc.zig").render(stdout, graph.rootKind(), graph.totals());
+    const elapsed: u64 = @intCast(std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds - start);
+    try stdout.writeAll("Counted in ");
+    try formatElapsedTimeMs(stdout, elapsed);
+    try stdout.writeByte('\n');
+}
+
 /// `roc deps`: resolve the root's dependency graph and print it as a tree
 /// on stdout. Nothing is compiled or run, and no source file is edited;
 /// resolution may download uncached bundles to read their headers.
@@ -21274,6 +22323,8 @@ fn rocDeps(ctx: *CliCtx, args: cli_args.DepsArgs) CliMainError!void {
 
     var build_env = try initCliBuildEnv(ctx, .{
         .resolution_config = resolutionConfigFromLimits(args.resolve_limits),
+        // Dependency resolution has no runtime consumer.
+        .specialization_strategy = .boxy,
         .root_source_url = resolved_source.url,
     });
     defer build_env.deinit();
@@ -21509,6 +22560,7 @@ fn rocDocs(ctx: *CliCtx, args_in: cli_args.DocsArgs) CliMainError!void {
         args.main_source_url,
         false,
         cache_config,
+        .boxy,
         null, // max_threads: use default (single-threaded for now)
         resolutionConfigFromLimits(args.resolve_limits),
         null,
@@ -21609,6 +22661,7 @@ fn generateDocs(
             const source_decl = module_info.public_type_decl orelse continue;
             try public_type_projections.append(ctx.gpa, .{
                 .public_name = module_info.name,
+                .page_name = module_info.name,
                 .package_name = build_env.displayNameForPackage(module_info.package_name),
                 .source_env = module_info.checked.env,
                 .source_identity = &module_info.checked.checked_artifact.module_identity.stable_hash,
@@ -21616,6 +22669,25 @@ fn generateDocs(
                 .public_order = module_info.public_order,
             });
         }
+    }
+    // A public alias that renames a nominal type documents that type, so
+    // every such type joins the projections.
+    {
+        var documented = std.ArrayList(extract.DocumentedModule).empty;
+        defer documented.deinit(ctx.gpa);
+        for (modules) |documented_module| {
+            try documented.append(ctx.gpa, .{
+                .name = documented_module.name,
+                .package_name = build_env.displayNameForPackage(documented_module.package_name),
+                .env = documented_module.checked.env,
+                .public_type_decl = documented_module.public_type_decl,
+                .exposed_names = documented_module.docs_exposed_names,
+                .public_order = documented_module.public_order,
+            });
+        }
+        const package_envs = try build_env.getRootPackageModuleEnvs(ctx.gpa);
+        defer ctx.gpa.free(package_envs);
+        try extract.adoptRenamedNominals(ctx.gpa, ctx.arena, documented.items, package_envs, &public_type_projections);
     }
     extract.sortPublicTypeProjections(public_type_projections.items);
 
@@ -21629,6 +22701,7 @@ fn generateDocs(
             .exposed_names = module_info.docs_exposed_names,
             .public_type = if (module_info.public_type_decl) |source_decl| .{
                 .public_name = module_info.name,
+                .page_name = module_info.name,
                 .package_name = sched_pkg_name,
                 .source_env = module_info.checked.env,
                 .source_identity = &module_info.checked.checked_artifact.module_identity.stable_hash,
@@ -21702,7 +22775,7 @@ fn generateDocs(
 /// the exact module, already checked when the compiler was built, that every
 /// program this compiler builds uses.
 fn generateBuiltinDocs(ctx: *CliCtx, base_output_dir: []const u8, with_lang_ref: bool) CliMainError!void {
-    var builtin_modules = try eval.BuiltinModules.init(ctx.gpa);
+    var builtin_modules = try eval.BuiltinModules.init(ctx.gpa, ctx.io.std_io);
     defer builtin_modules.deinit();
 
     const package_docs = package_docs: {
@@ -21710,7 +22783,7 @@ fn generateBuiltinDocs(ctx: *CliCtx, base_output_dir: []const u8, with_lang_ref:
         errdefer ctx.gpa.free(modules);
         // The builtin is documented as a standalone root type module, whose
         // display package name is `module` (see `BuildEnv.displayNameForPackage`).
-        modules[0] = try docs.extract.extractModuleDocsWithOptions(ctx.gpa, builtin_modules.builtin_module.env, "module", "Builtin.roc", .{});
+        modules[0] = try docs.extract.extractBuiltinDocs(ctx.gpa, builtin_modules.builtin_module.env, "module", "Builtin.roc");
         errdefer modules[0].deinit(ctx.gpa);
         break :package_docs docs.DocModel.PackageDocs{ .name = try ctx.gpa.dupe(u8, "Builtin"), .modules = modules };
     };
@@ -21768,13 +22841,19 @@ fn writeDocsSite(
     };
 
     if (broken_links.items.len > 0) {
-        std.debug.print("Error: {d} doc reference(s) point at non-existent anchors:\n", .{broken_links.items.len});
+        // Report while the link data is alive, through the writer the CLI
+        // tracks when deciding whether a returned error has been explained.
+        const stderr = ctx.io.stderr();
+        const report_config = ctx.reportConfig(.stderr);
+        try stderr.print("Error: {d} doc reference(s) point at non-existent anchors:\n", .{broken_links.items.len});
         for (broken_links.items) |bl| {
             const path = if (bl.source_path.len > 0) bl.source_path else bl.source_module;
+            const display_path = try reporting.displayPath(ctx.gpa, path, report_config.source_path_base);
+            defer ctx.gpa.free(display_path);
             if (bl.source_line > 0) {
-                std.debug.print("  {s}:{d}: [{s}] -> #{s}\n", .{ path, bl.source_line, bl.label, bl.resolved_anchor });
+                try stderr.print("  {s}:{d}: [{s}] -> #{s}\n", .{ display_path, bl.source_line, bl.label, bl.resolved_anchor });
             } else {
-                std.debug.print("  {s}: [{s}] -> #{s}\n", .{ path, bl.label, bl.resolved_anchor });
+                try stderr.print("  {s}: [{s}] -> #{s}\n", .{ display_path, bl.label, bl.resolved_anchor });
             }
         }
         return error.BrokenDocLinks;
@@ -21892,25 +22971,19 @@ test "refreshWatchState reports stale snapshot for newly discovered input" {
 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "watched.txt", .data = "old" });
 
-    const inputs = try allocator.alloc([]const u8, 1);
-    errdefer allocator.free(inputs);
-    inputs[0] = try allocator.dupe(u8, watched_path);
-    errdefer allocator.free(inputs[0]);
-
-    const snapshot = try allocator.alloc(WatchSnapshotEntry, 1);
-    errdefer allocator.free(snapshot);
-    snapshot[0] = .{ .state = try readWatchFileState(&ctx, watched_path) };
-
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "watched.txt", .data = "new" });
+    const inputs = blk: {
+        var owned = try collectWatchInputSet(&ctx, null, &.{watched_path});
+        errdefer owned.deinit(&ctx);
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "watched.txt", .data = "new" });
+        break :blk owned;
+    };
 
     var signal = WatchEventSignal{};
     var state = WatchState{};
     defer state.deinit(&ctx);
 
-    const changed = try refreshWatchState(&ctx, &state, &signal, .{
-        .inputs = inputs,
-        .snapshot = snapshot,
-    });
+    // refreshWatchState consumes the input set on both success and failure.
+    const changed = try refreshWatchState(&ctx, &state, &signal, inputs);
 
     try testing.expect(changed);
 }
@@ -22121,7 +23194,7 @@ test "bidi controls in diagnostic summary paths remain visible" {
 
 test "dev ARC specialization is independent of source inlining" {
     for ([_]cli_args.OptLevel{ .dev, .interpreter, .speed, .size }) |opt| {
-        const config = checkedRuntimeLoweringConfig(.linked_output, opt, .lss, .x64glibc, false);
+        const config = checkedRuntimeLoweringConfig(.linked_output, opt, .lss, .x64glibc);
         const expected = opt == .speed or opt == .size;
         try std.testing.expectEqual(expected, config.target.specialize_arc_modes);
         try std.testing.expectEqual(expected, lir.CheckedPipeline.LirPolicy.fromTarget(config.target).specialize_arc_modes);

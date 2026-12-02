@@ -16,9 +16,6 @@
 //! literal builds are deleted or replaced, and field reads become local
 //! aliases. Refcounted state then flows through pure alias chains that borrow
 //! inference turns into moves, and the wrapper disappears entirely.
-//! Descriptor-bearing wrappers remain aggregate because their field values are
-//! coupled to projections of the root descriptor; scalarizing them requires
-//! explicit per-field descriptor parameters as well as value parameters.
 //!
 //! A join's remainder (its run-once entry path) may enter the join without an
 //! `initialize_join_param` write for a parameter—a plain tail-call
@@ -43,6 +40,7 @@ const body_clone = @import("body_clone.zig");
 
 const LIR = core.LIR;
 const LirStore = core.LirStore;
+const DynOps = core.DynOps;
 const GuardedList = collections.GuardedList;
 const Allocator = std.mem.Allocator;
 
@@ -50,7 +48,7 @@ pub const ScalarizeError = std.mem.Allocator.Error;
 
 /// Internal aggregates can be scalarized under any procedure calling convention.
 pub fn rewritableProcBody(store: *const LirStore, proc_id: LIR.LirProcSpecId) ?LIR.CFStmtId {
-    return store.getProcSpecImmediate(proc_id).body;
+    return store.getProcSpecImmediate(proc_id).body.get();
 }
 
 /// Maximum scalarized field count per parameter; wider wrappers keep their
@@ -145,7 +143,8 @@ fn LocalRuns(comptime V: type) type {
         }
 
         fn note(self: *Self, local: LIR.LocalId, value: V) ScalarizeError!void {
-            if (self.pending.items.len >= std.math.maxInt(u32)) return error.OutOfMemory;
+            // Run starts and lengths count pending values in a `u32`.
+            if (std.math.cast(u32, self.pending.items.len + 1) == null) return error.OutOfMemory;
             try self.pending.ensureUnusedCapacity(self.runs.allocator, 1);
             const entry = try self.runs.getOrPut(local);
             if (!entry.found_existing) entry.value_ptr.* = .{ .start = 0, .len = 0 };
@@ -241,20 +240,28 @@ const TagBuildSite = struct {
     stmt: LIR.CFStmtId,
     variant_index: u32,
     discriminant: u32,
-    payload: ?LIR.LocalId,
+    payload: collections.OptionalId(LIR.LocalId),
 };
+
+comptime {
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(TagBuildSite) == 16);
+}
 
 const AliasDef = struct {
     stmt: LIR.CFStmtId,
     source: LIR.LocalId,
     /// A local defined by more than one alias statement is never transparent.
     def_count: u32,
-    next_sibling: ?LIR.LocalId = null,
+    next_sibling: collections.OptionalId(LIR.LocalId) = .none,
     root_state: enum { pending, active, complete } = .pending,
     /// Null for a transparent cycle, which cannot reach a constructor or a
     /// join parameter and therefore cannot authorize scalarizing either.
-    root: ?LIR.LocalId = null,
+    root: collections.OptionalId(LIR.LocalId) = .none,
 };
+
+comptime {
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(AliasDef) == 24);
+}
 
 /// Compress the settled alias graph once per collection round. Every
 /// transparent edge is followed once; an active node proves a cycle.
@@ -276,7 +283,7 @@ fn resolveTransparentRoots(
             if (!transparent.contains(current)) break current;
             const def = alias_defs.getPtr(current).?;
             switch (def.root_state) {
-                .complete => break def.root,
+                .complete => break def.root.get(),
                 .active => break null,
                 .pending => {
                     if (metrics) |counts| counts.alias_edges += 1;
@@ -288,7 +295,7 @@ fn resolveTransparentRoots(
         };
         for (path.items) |local| {
             const def = alias_defs.getPtr(local).?;
-            def.root = root;
+            def.root = .of(root);
             def.root_state = .complete;
         }
     }
@@ -444,7 +451,11 @@ const Pass = struct {
             if (!try self.scalarizeProc(proc_id, body)) break;
             changed = true;
         }
-        if (changed) try erased_owner.resolveProcReuseSources(self.allocator, self.store, self.layouts, proc_id);
+        if (changed) {
+            var scratch = erased_owner.Scratch.init(self.allocator);
+            defer scratch.deinit();
+            try erased_owner.resolveProcReuseSources(&scratch, self.store, self.layouts, proc_id);
+        }
     }
 
     fn deinit(self: *Pass) void {
@@ -515,14 +526,6 @@ const Pass = struct {
         }
     }
 
-    fn noteDescUse(self: *Pass, desc: LIR.BoxyDescRef) ScalarizeError!void {
-        if (desc.localOrNull()) |local| try self.noteUse(local);
-    }
-
-    fn noteDictUse(self: *Pass, dict: LIR.BoxyDictRef) ScalarizeError!void {
-        if (dict.localOrNull()) |local| try self.noteUse(local);
-    }
-
     fn noteFieldRead(self: *Pass, source: LIR.LocalId, stmt: LIR.CFStmtId) ScalarizeError!void {
         try self.field_reads.note(source, stmt);
         if (self.struct_builds.getPtr(source)) |build| build.uses += 1;
@@ -553,7 +556,6 @@ const Pass = struct {
     fn isSameStruct(self: *const Pass, lhs: LIR.LocalId, rhs: LIR.LocalId) bool {
         const lhs_data = self.store.getLocal(lhs);
         const rhs_data = self.store.getLocal(rhs);
-        if (lhs_data.boxy_desc != null or rhs_data.boxy_desc != null) return false;
         if (lhs_data.layout_idx != rhs_data.layout_idx) return false;
         return self.layouts.getLayout(lhs_data.layout_idx).tag == .struct_;
     }
@@ -580,7 +582,7 @@ const Pass = struct {
             .stmt = stmt,
             .variant_index = assign.variant_index,
             .discriminant = assign.discriminant,
-            .payload = assign.payload,
+            .payload = .of(assign.payload),
         });
     }
 
@@ -629,7 +631,7 @@ const Pass = struct {
             const target = entry.key_ptr.*;
             if (!self.transparent.contains(target)) continue;
             const source = entry.value_ptr.source;
-            entry.value_ptr.next_sibling = self.alias_children.get(source);
+            entry.value_ptr.next_sibling = .of(self.alias_children.get(source));
             try self.alias_children.put(source, target);
             if (self.transparentRoot(source)) |root| {
                 if (self.struct_builds.getPtr(root)) |build| build.uses += 1;
@@ -642,7 +644,7 @@ const Pass = struct {
         if (!self.transparent.contains(source)) return source;
         const def = self.alias_defs.get(source).?;
         std.debug.assert(def.root_state == .complete);
-        return def.root;
+        return def.root.get();
     }
 
     /// The transparent aliases rooted at `param`, in dependency order, plus
@@ -684,7 +686,7 @@ const Pass = struct {
             const def = self.alias_defs.get(target).?;
             try closure.locals.append(self.allocator, target);
             try closure.stmts.append(self.allocator, def.stmt);
-            if (def.next_sibling) |sibling| try self.alias_work.append(self.allocator, sibling);
+            if (def.next_sibling.get()) |sibling| try self.alias_work.append(self.allocator, sibling);
             if (self.alias_children.get(target)) |child| try self.alias_work.append(self.allocator, child);
             if (self.field_reads.get(target)) |reads| {
                 try closure.reads.appendSlice(self.allocator, reads);
@@ -762,19 +764,6 @@ const Pass = struct {
                     .assign_call,
                     .assign_call_erased,
                     .assign_packed_erased_fn,
-                    .assign_boxy_desc_ref,
-                    .assign_boxy_dict_ref,
-                    .assign_boxy_box,
-                    .assign_boxy_record_update,
-                    .assign_boxy_unbox,
-                    .assign_boxy_adapt,
-                    .assign_boxy_inspect,
-                    .assign_boxy_eq,
-                    .assign_boxy_hash,
-                    .assign_boxy_tag,
-                    .assign_boxy_tag_payload,
-                    .boxy_tag_match,
-                    .assign_call_dict,
                     .assign_low_level,
                     .assign_list,
                     .assign_struct,
@@ -782,6 +771,7 @@ const Pass = struct {
                     .store_struct,
                     .store_tag,
                     .set_local,
+                    .dyn,
                     .debug,
                     .expect,
                     .expect_err,
@@ -957,7 +947,6 @@ const Pass = struct {
 
     fn singleVariantPayloadLayout(self: *const Pass, local: LIR.LocalId) ?layout_mod.Idx {
         const local_data = self.store.getLocal(local);
-        if (local_data.boxy_desc != null) return null;
         const local_layout = self.layouts.getLayout(local_data.layout_idx);
         if (local_layout.tag != .tag_union) return null;
         const info = self.layouts.getTagUnionInfo(local_layout);
@@ -1176,10 +1165,10 @@ const Pass = struct {
         const payload_layout = self.singleVariantPayloadLayout(local) orelse return false;
         const site = sites[0];
         if (self.removed.contains(site.stmt)) return false;
-        const payload = site.payload orelse return false;
+        const payload = site.payload.get() orelse return false;
         if (site.variant_index != 0 or site.discriminant != 0) return false;
         const assign = self.store.getCFStmtImmediate(site.stmt).assign_tag;
-        if (assign.target_desc != .none or self.store.getLocal(payload).layout_idx != payload_layout) return false;
+        if (self.store.getLocal(payload).layout_idx != payload_layout) return false;
 
         var closure = try self.aliasClosureOf(local);
         defer closure.deinit(self.allocator);
@@ -1304,10 +1293,9 @@ const Pass = struct {
             if (write.op.source == param or self.singleVariantPayloadLayout(write.op.source) != payload_layout) return false;
         }
         for (direct_builds) |site| {
-            const payload = site.payload orelse return false;
+            const payload = site.payload.get() orelse return false;
             if (site.variant_index != 0 or site.discriminant != 0) return false;
-            const assign = self.store.getCFStmtImmediate(site.stmt).assign_tag;
-            if (assign.target_desc != .none or self.store.getLocal(payload).layout_idx != payload_layout) return false;
+            if (self.store.getLocal(payload).layout_idx != payload_layout) return false;
         }
 
         var claimed = collections.DenseMap(LIR.CFStmtId, void).init(self.allocator);
@@ -1360,7 +1348,7 @@ const Pass = struct {
             const assign = self.store.getCFStmtImmediate(site.stmt).assign_tag;
             try self.store.replaceCFStmt(site.stmt, .{ .set_local = .{
                 .target = payload_param,
-                .value = site.payload.?,
+                .value = site.payload.get().?,
                 .mode = .initialize_join_param,
                 .next = assign.next,
             } }, scalarizeOrigin(self.store.stmtOrigin(site.stmt)));
@@ -1477,7 +1465,6 @@ const Pass = struct {
         const param_local = self.store.getLocal(param);
         const param_layout = self.layouts.getLayout(param_local.layout_idx);
         if (param_layout.tag != .struct_) return false;
-        if (param_local.boxy_desc != null) return false;
 
         const info = self.layouts.getStructInfo(param_layout);
         var field_count: usize = 0;
@@ -1888,13 +1875,13 @@ const Pass = struct {
     fn patchRemovedEdges(self: *Pass, proc_id: LIR.LirProcSpecId) ScalarizeError!void {
         if (self.removed.count() == 0) return;
         const proc = self.store.getProcSpecPtr(proc_id);
-        if (proc.body) |body| {
-            proc.body = self.resolveRemoved(body);
+        if (proc.body.get()) |body| {
+            proc.body = .some(self.resolveRemoved(body));
         }
 
         self.visited.clearRetainingCapacity();
         self.stack.clearRetainingCapacity();
-        try self.stack.append(self.allocator, proc.body.?);
+        try self.stack.append(self.allocator, proc.body.get().?);
         while (self.stack.pop()) |current| {
             if (self.visited.contains(current)) continue;
             try self.visited.put(current, {});
@@ -1918,19 +1905,6 @@ const Pass = struct {
                 .assign_call,
                 .assign_call_erased,
                 .assign_packed_erased_fn,
-                .assign_boxy_desc_ref,
-                .assign_boxy_dict_ref,
-                .assign_boxy_box,
-                .assign_boxy_record_update,
-                .assign_boxy_unbox,
-                .assign_boxy_adapt,
-                .assign_boxy_inspect,
-                .assign_boxy_eq,
-                .assign_boxy_hash,
-                .assign_boxy_tag,
-                .assign_boxy_tag_payload,
-                .boxy_tag_match,
-                .assign_call_dict,
                 .assign_low_level,
                 .assign_list,
                 .assign_struct,
@@ -1938,6 +1912,7 @@ const Pass = struct {
                 .store_struct,
                 .store_tag,
                 .set_local,
+                .dyn,
                 .debug,
                 .expect,
                 .expect_err,
@@ -2004,24 +1979,12 @@ const Pass = struct {
                 .assign_call,
                 .assign_call_erased,
                 .assign_packed_erased_fn,
-                .assign_boxy_desc_ref,
-                .assign_boxy_dict_ref,
-                .assign_boxy_box,
-                .assign_boxy_record_update,
-                .assign_boxy_unbox,
-                .assign_boxy_adapt,
-                .assign_boxy_inspect,
-                .assign_boxy_eq,
-                .assign_boxy_hash,
-                .assign_boxy_tag,
-                .assign_boxy_tag_payload,
-                .boxy_tag_match,
-                .assign_call_dict,
                 .assign_low_level,
                 .assign_list,
                 .store_struct,
                 .store_tag,
                 .set_local,
+                .dyn,
                 .debug,
                 .expect,
                 .expect_err,
@@ -2099,9 +2062,6 @@ const Pass = struct {
                 .assign_literal => |assign| try self.noteWrite(assign.target),
                 .init_uninitialized => |initialize| try self.noteWrite(initialize.target),
                 .assign_call => |assign| {
-                    if (self.store.stmtRowOrDefault(assign.extra).result_desc) |result_desc| {
-                        if (result_desc.localOrNull()) |local| try self.noteUse(local);
-                    }
                     const args = self.store.getLocalSpan(assign.args);
                     for (0..args.len) |index| try self.noteUse(GuardedList.at(args, index));
                     try self.noteWrite(assign.target);
@@ -2109,113 +2069,15 @@ const Pass = struct {
                 .assign_call_erased => |assign_stmt| {
                     const assign = self.store.stmtRow(assign_stmt.data);
                     try self.noteUse(assign.closure);
-                    if (assign.result_desc) |result_desc| {
-                        if (result_desc.localOrNull()) |local| try self.noteUse(local);
-                    }
-                    if (assign.reuse_source) |reuse_source| try self.noteUse(reuse_source);
+                    if (assign.reuse_source.get()) |reuse_source| try self.noteUse(reuse_source);
                     const args = self.store.getLocalSpan(assign.args);
                     for (0..args.len) |index| try self.noteUse(GuardedList.at(args, index));
                     try self.noteWrite(assign_stmt.target);
-                    if (assign.out_desc) |out_desc| try self.noteWrite(out_desc);
                 },
                 .assign_packed_erased_fn => |assign_stmt| {
                     const assign = self.store.stmtRow(assign_stmt.data);
-                    if (assign.capture) |capture| try self.noteUse(capture);
-                    if (assign.result_desc) |result_desc| {
-                        if (result_desc.localOrNull()) |local| try self.noteUse(local);
-                    }
-                    if (assign.reuse) |reuse| try self.noteUse(reuse);
-                    try self.noteWrite(assign_stmt.target);
-                },
-                .assign_boxy_desc_ref => |assign_stmt| {
-                    const assign = self.store.stmtRow(assign_stmt.data);
-                    try self.noteDescUse(assign.desc);
-                    if (assign.tag_residual_for) |desc| try self.noteDescUse(desc);
-                    const captures = self.store.getLocalSpan(assign.captures);
-                    for (0..GuardedList.borrowLen(captures)) |index| try self.noteUse(GuardedList.at(captures, index));
-                    try self.noteWrite(assign_stmt.target);
-                },
-                .assign_boxy_dict_ref => |assign| {
-                    try self.noteDictUse(assign.dict);
-                    const captures = self.store.getLocalSpan(assign.captures);
-                    for (0..GuardedList.borrowLen(captures)) |index| try self.noteUse(GuardedList.at(captures, index));
-                    try self.noteWrite(assign.target);
-                },
-                .assign_boxy_box => |assign_stmt| {
-                    const assign = self.store.stmtRow(assign_stmt.data);
-                    try self.noteUse(assign.payload);
-                    if (assign.payload_desc) |desc| try self.noteDescUse(desc);
-                    try self.noteWrite(assign_stmt.target);
-                },
-                .assign_boxy_record_update => |assign_stmt| {
-                    const assign = self.store.stmtRow(assign_stmt.data);
-                    try self.noteUse(assign.base);
-                    try self.noteUse(assign.fields);
-                    try self.noteDescUse(assign.base_desc);
-                    try self.noteDescUse(assign.fields_desc);
-                    try self.noteWrite(assign_stmt.target);
-                },
-                .assign_boxy_unbox => |assign_stmt| {
-                    const assign = self.store.stmtRow(assign_stmt.data);
-                    try self.noteUse(assign.source);
-                    try self.noteDescUse(assign.source_desc);
-                    if (assign.target_desc) |desc| try self.noteDescUse(desc);
-                    try self.noteWrite(assign_stmt.target);
-                },
-                .assign_boxy_adapt => |assign_stmt| {
-                    const assign = self.store.stmtRow(assign_stmt.data);
-                    try self.noteUse(assign.source);
-                    if (assign.source_desc) |desc| try self.noteDescUse(desc);
-                    if (assign.target_desc) |desc| try self.noteDescUse(desc);
-                    try self.noteWrite(assign_stmt.target);
-                },
-                .assign_boxy_inspect => |assign_stmt| {
-                    const assign = self.store.stmtRow(assign_stmt.data);
-                    try self.noteUse(assign.source);
-                    try self.noteDescUse(assign.source_desc);
-                    try self.noteWrite(assign_stmt.target);
-                },
-                .assign_boxy_eq => |assign_stmt| {
-                    const assign = self.store.stmtRow(assign_stmt.data);
-                    try self.noteUse(assign.lhs);
-                    try self.noteUse(assign.rhs);
-                    try self.noteDescUse(assign.desc);
-                    try self.noteWrite(assign_stmt.target);
-                },
-                .assign_boxy_hash => |assign_stmt| {
-                    const assign = self.store.stmtRow(assign_stmt.data);
-                    try self.noteUse(assign.value);
-                    try self.noteUse(assign.hasher);
-                    try self.noteDescUse(assign.desc);
-                    try self.noteWrite(assign_stmt.target);
-                },
-                .assign_boxy_tag => |assign_stmt| {
-                    const assign = self.store.stmtRow(assign_stmt.data);
-                    try self.noteDescUse(assign.target_desc);
-                    if (assign.payload) |payload| try self.noteUse(payload);
-                    if (assign.payload_desc) |desc| try self.noteDescUse(desc);
-                    try self.noteWrite(assign_stmt.target);
-                },
-                .assign_boxy_tag_payload => |assign_stmt| {
-                    const assign = self.store.stmtRow(assign_stmt.data);
-                    try self.noteUse(assign.source);
-                    try self.noteDescUse(assign.source_desc);
-                    try self.noteWrite(assign_stmt.target);
-                    if (assign.target_desc) |target_desc| try self.noteWrite(target_desc);
-                },
-                .boxy_tag_match => |s| {
-                    try self.noteUse(s.source);
-                    try self.noteDescUse(self.store.stmtRow(s.source_desc));
-                },
-                .assign_call_dict => |assign_stmt| {
-                    const assign = self.store.stmtRow(assign_stmt.data);
-                    try self.noteDictUse(assign.dict);
-                    const args = self.store.getLocalSpan(assign.args);
-                    for (0..GuardedList.borrowLen(args)) |index| try self.noteUse(GuardedList.at(args, index));
-                    const arg_descs = self.store.getLocalSpan(assign.arg_descs);
-                    for (0..GuardedList.borrowLen(arg_descs)) |index| try self.noteUse(GuardedList.at(arg_descs, index));
-                    const hidden_args = self.store.getLocalSpan(assign.hidden_args);
-                    for (0..GuardedList.borrowLen(hidden_args)) |index| try self.noteUse(GuardedList.at(hidden_args, index));
+                    if (assign.capture.get()) |capture| try self.noteUse(capture);
+                    if (assign.reuse.get()) |reuse| try self.noteUse(reuse);
                     try self.noteWrite(assign_stmt.target);
                 },
                 .assign_low_level => |assign| {
@@ -2237,7 +2099,6 @@ const Pass = struct {
                     }
                 },
                 .assign_tag => |assign| {
-                    if (self.store.optionalStmtRow(assign.target_desc)) |target_desc| try self.noteDescUse(target_desc);
                     if (assign.payload) |payload| {
                         try self.noteUse(payload);
                         if (self.tag_builds.getPtr(payload)) |build| build.payload_uses += 1;
@@ -2251,6 +2112,10 @@ const Pass = struct {
                 .store_tag => |assign| {
                     try self.noteUse(assign.dest);
                     if (assign.payload) |payload| try self.noteUse(payload);
+                },
+                .dyn => |assign| {
+                    if (assign.target) |target| try self.noteWrite(target);
+                    try DynOps.Operands.of(self.store.stmtRow(assign.data)).each(self.store, self, noteUse);
                 },
                 .set_local => |assign| {
                     if (assign.mode == .initialize_join_param) {
@@ -2424,7 +2289,7 @@ fn testLiteralInitializedStruct(procedure_local: bool) (Allocator.Error || error
         .name = store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(12),
         .args = LIR.LocalSpan.empty(),
-        .body = join,
+        .body = .some(join),
         .ret_layout = .i64,
     }, .none);
 
@@ -2434,7 +2299,7 @@ fn testLiteralInitializedStruct(procedure_local: bool) (Allocator.Error || error
         .identity = LIR.ProcIdentity.forTest(@intCast(store.procSpecCount())),
         .name = store.freshSyntheticSymbol(),
         .args = try store.addLocalSpan(&.{noop_arg}),
-        .body = noop_body,
+        .body = .some(noop_body),
         .ret_layout = .i64,
     }, .none);
     if (procedure_local) {
@@ -2446,7 +2311,7 @@ fn testLiteralInitializedStruct(procedure_local: bool) (Allocator.Error || error
     } else {
         try run(store, &f.layouts);
     }
-    try testing.expectEqual(noop_body, store.getProcSpecImmediate(noop).body.?);
+    try testing.expectEqual(noop_body, store.getProcSpecImmediate(noop).body.get().?);
     try testing.expectEqual(noop_arg, store.getCFStmtImmediate(noop_body).ret.value);
 
     // The join now carries two parameters, the field reads are aliases of
@@ -2476,78 +2341,6 @@ fn testLiteralInitializedStruct(procedure_local: bool) (Allocator.Error || error
     // The text literal now flows straight to the first snapshot.
     const new_text_assign = store.getCFStmtImmediate(text_assign).assign_literal;
     try testing.expectEqual(set_state, new_text_assign.next);
-}
-
-test "scalarize keeps descriptor-bearing struct join parameters" {
-    var f = try ScalarizeTest.init(testing.allocator);
-    defer f.deinit();
-    f.store.runtime_contract = .boxy;
-    const store = &f.store;
-
-    const state = try store.addLocal(.{ .layout_idx = f.pair });
-    const state_desc = try store.addLocal(.{ .layout_idx = .opaque_ptr });
-    try store.setLocalBoxyDesc(state, .{ .local = state_desc });
-    const num = try store.addLocal(.{ .layout_idx = .i64 });
-    const text = try store.addLocal(.{ .layout_idx = .str });
-    const wrapper = try store.addLocal(.{ .layout_idx = f.pair });
-    const n = try store.addLocal(.{ .layout_idx = .i64 });
-    const s = try store.addLocal(.{ .layout_idx = .str });
-    const join_id = f.freshJoinPointId();
-
-    const ret = try store.addCFStmt(.{ .ret = .{ .value = n } }, .test_fixture);
-    const read_s = try store.addCFStmt(.{ .assign_ref = .{
-        .target = s,
-        .op = .field(state, 1),
-        .next = ret,
-    } }, .test_fixture);
-    const read_n = try store.addCFStmt(.{ .assign_ref = .{
-        .target = n,
-        .op = .field(state, 0),
-        .next = read_s,
-    } }, .test_fixture);
-    const jump = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
-    const set_state = try store.addCFStmt(.{ .set_local = .{
-        .target = state,
-        .value = wrapper,
-        .mode = .initialize_join_param,
-        .next = jump,
-    } }, .test_fixture);
-    const build = try store.addCFStmt(.{ .assign_struct = .{
-        .target = wrapper,
-        .fields = try store.addLocalSpan(&.{ num, text }),
-        .next = set_state,
-    } }, .test_fixture);
-    const text_assign = try store.addCFStmt(.{ .assign_literal = .{
-        .target = text,
-        .value = .{ .str_literal = try store.insertStringView("x", 0, 1) },
-        .next = build,
-    } }, .test_fixture);
-    const num_assign = try store.addCFStmt(.{ .assign_literal = .{
-        .target = num,
-        .value = .{ .i64_literal = .{ .value = 1, .layout_idx = .i64 } },
-        .next = text_assign,
-    } }, .test_fixture);
-    const join = try store.addCFStmt(.{ .join = .{
-        .id = join_id,
-        .params = try store.addLocalSpan(&.{state}),
-        .body = read_n,
-        .remainder = num_assign,
-    } }, .test_fixture);
-    _ = try store.addProcSpec(.{
-        .name = store.freshSyntheticSymbol(),
-        .identity = LIR.ProcIdentity.forTest(11),
-        .args = try store.addLocalSpan(&.{state_desc}),
-        .body = join,
-        .ret_layout = .i64,
-    }, .none);
-
-    try run(store, &f.layouts);
-
-    const params = store.getLocalSpan(store.getCFStmtImmediate(join).join.params);
-    try testing.expectEqual(@as(usize, 1), params.len);
-    try testing.expectEqual(state, GuardedList.at(params, 0));
-    try testing.expectEqual(state, store.getCFStmtImmediate(read_n).assign_ref.op.source);
-    try testing.expectEqual(state, store.getCFStmtImmediate(read_s).assign_ref.op.source);
 }
 
 test "scalarize keeps parameters with whole-value uses" {
@@ -2608,7 +2401,7 @@ test "scalarize keeps parameters with whole-value uses" {
         .name = store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(10),
         .args = LIR.LocalSpan.empty(),
-        .body = join,
+        .body = .some(join),
         .ret_layout = .i64,
     }, .none);
 
@@ -2674,7 +2467,7 @@ test "scalarize splits a parameter built directly by a struct literal" {
         .name = store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(9),
         .args = LIR.LocalSpan.empty(),
-        .body = join,
+        .body = .some(join),
         .ret_layout = .i64,
     }, .none);
 
@@ -2775,7 +2568,7 @@ test "scalarize sees through pure aliases to field reads" {
         .name = store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(8),
         .args = LIR.LocalSpan.empty(),
-        .body = join,
+        .body = .some(join),
         .ret_layout = .i64,
     }, .none);
 
@@ -2792,7 +2585,7 @@ test "scalarize sees through pure aliases to field reads" {
     const new_read_s = store.getCFStmtImmediate(read_s).assign_ref;
     try testing.expectEqual(GuardedList.at(params, 1), new_read_s.op.source);
     try testing.expectEqual(read_n, store.getCFStmtImmediate(join).join.body);
-    try testing.expectEqual(join, store.getProcSpecImmediate(proc).body);
+    try testing.expectEqual(join, store.getProcSpecImmediate(proc).body.get().?);
 }
 
 test "scalarize keeps parameters whose alias escapes whole" {
@@ -2854,7 +2647,7 @@ test "scalarize keeps parameters whose alias escapes whole" {
         .name = store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(7),
         .args = LIR.LocalSpan.empty(),
-        .body = join,
+        .body = .some(join),
         .ret_layout = f.pair,
     }, .none);
 
@@ -2918,7 +2711,7 @@ test "scalarize seeds field parameters from a non-literal initializer" {
         .name = store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(6),
         .args = LIR.LocalSpan.empty(),
-        .body = join,
+        .body = .some(join),
         .ret_layout = .i64,
     }, .none);
 
@@ -3020,7 +2813,7 @@ test "scalarize splits a parameter shared by two joins" {
         .name = store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(5),
         .args = LIR.LocalSpan.empty(),
-        .body = outer,
+        .body = .some(outer),
         .ret_layout = .i64,
     }, .none);
 
@@ -3080,7 +2873,7 @@ test "scalarize batches independent constructors without recollecting each one" 
         .name = store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(4),
         .args = try store.addLocalSpan(&.{ number, text }),
-        .body = body,
+        .body = .some(body),
         .ret_layout = .i64,
     }, .none);
     var metrics = Metrics{};
@@ -3126,7 +2919,7 @@ test "scalarize dissolves nested wrappers in one round" {
         .name = store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(5),
         .args = try store.addLocalSpan(wrappers[0..1]),
-        .body = body,
+        .body = .some(body),
         .ret_layout = .i64,
     }, .none);
     var metrics = Metrics{};
@@ -3134,7 +2927,7 @@ test "scalarize dissolves nested wrappers in one round" {
     // One eliminating round and one confirming round, each collecting the
     // proc's statements twice.
     try testing.expect(metrics.collected_statements <= 4 * (2 * depth + 1));
-    const final_body = store.getProcSpecImmediate(@fromBackingInt(@intCast(@as(u32, 0)))).body.?;
+    const final_body = store.getProcSpecImmediate(@fromBackingInt(@intCast(@as(u32, 0)))).body.get().?;
     const first = store.getCFStmt(final_body);
     try testing.expect(first == .assign_ref);
     try testing.expectEqual(reads[0], first.assign_ref.target);
@@ -3161,13 +2954,13 @@ test "scalarize propagates escaping alias chains in linear work" {
         .name = store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(3),
         .args = try store.addLocalSpan(aliases[0..1]),
-        .body = body,
+        .body = .some(body),
         .ret_layout = fixture.pair,
     }, .none);
     var metrics = Metrics{};
     try runMeasured(store, &fixture.layouts, &metrics);
     try testing.expect(metrics.alias_edges <= aliases.len);
-    try testing.expectEqual(body, store.getProcSpecImmediate(@fromBackingInt(@intCast(@as(u32, 0)))).body.?);
+    try testing.expectEqual(body, store.getProcSpecImmediate(@fromBackingInt(@intCast(@as(u32, 0)))).body.get().?);
 }
 
 test "scalarize keeps a constructor with an alias definition and its source" {
@@ -3205,11 +2998,11 @@ test "scalarize keeps a constructor with an alias definition and its source" {
         .name = store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(2),
         .args = try store.addLocalSpan(&.{ first, second, text }),
-        .body = original,
+        .body = .some(original),
         .ret_layout = .i64,
     }, .none);
     try run(store, &fixture.layouts);
-    try testing.expectEqual(original, store.getProcSpecImmediate(proc).body.?);
+    try testing.expectEqual(original, store.getProcSpecImmediate(proc).body.get().?);
     try testing.expect(store.getCFStmtImmediate(read).assign_ref.op.kind == .field);
     try testing.expectEqual(alias, store.getCFStmtImmediate(read).assign_ref.op.source);
 }
@@ -3239,11 +3032,11 @@ test "scalarize propagates an escaping whole value through a long alias chain" {
     }
     body = try store.addCFStmt(.{ .assign_ref = .{ .target = field, .op = .field(record, 0), .next = body } }, .test_fixture);
     const build = try store.addCFStmt(.{ .assign_struct = .{ .target = record, .fields = try store.addLocalSpan(&.{ num, text }), .next = body } }, .test_fixture);
-    const proc_id = try store.addProcSpec(.{ .name = store.freshSyntheticSymbol(), .identity = LIR.ProcIdentity.forTest(1), .args = try store.addLocalSpan(&.{ num, text }), .body = build, .ret_layout = f.pair }, .none);
+    const proc_id = try store.addProcSpec(.{ .name = store.freshSyntheticSymbol(), .identity = LIR.ProcIdentity.forTest(1), .args = try store.addLocalSpan(&.{ num, text }), .body = .some(build), .ret_layout = f.pair }, .none);
     try run(store, &f.layouts);
     // The field read does not justify deleting the constructor: the last
     // alias returns the entire record, so that use must reach its producer.
-    try testing.expectEqual(build, store.getProcSpecImmediate(proc_id).body.?);
+    try testing.expectEqual(build, store.getProcSpecImmediate(proc_id).body.get().?);
     try testing.expect(store.getCFStmtImmediate(build).* == .assign_struct);
     try testing.expectEqual(result, store.getCFStmtImmediate(ret).ret.value);
 }
@@ -3272,11 +3065,11 @@ test "scalarize alias roots share resolved tails and identify cycles explicitly"
     for (0..10_000) |index| {
         const def = aliases.get(@fromBackingInt(@intCast(@as(u32, @intCast(index))))).?;
         try testing.expectEqual(.complete, def.root_state);
-        try testing.expectEqual(@as(LIR.LocalId, @fromBackingInt(@intCast(10_000))), def.root.?);
+        try testing.expectEqual(@as(LIR.LocalId, @fromBackingInt(@intCast(10_000))), def.root.get().?);
     }
     for (10_001..10_004) |index| {
         const def = aliases.get(@fromBackingInt(@intCast(@as(u32, @intCast(index))))).?;
         try testing.expectEqual(.complete, def.root_state);
-        try testing.expectEqual(null, def.root);
+        try testing.expectEqual(null, def.root.get());
     }
 }

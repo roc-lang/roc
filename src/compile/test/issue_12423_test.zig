@@ -92,9 +92,6 @@ fn expectRecursiveCallSlotsHaveLifetimes(
     var codegen = llvm_codegen.MonoLlvmCodeGen.initForLinkedObject(
         std.testing.allocator,
         &lowered.lir_result.store,
-        lowered.lir_result.boxy_erased_arg_desc_offsets.items,
-        lowered.lir_result.boxy_erased_arg_desc_params.items,
-        lowered.lir_result.boxy_worker_procs.items,
         builtin.target,
     );
     defer codegen.deinit();
@@ -144,5 +141,5 @@ test "issue 12423: LLVM slots addressed by out-of-line calls carry lifetime mark
     // passes must be bracketed by `llvm.lifetime.start` / `llvm.lifetime.end`,
     // so the four exclusive branches can share stack space instead of
     // `walk`'s frame holding every call site's slots at once.
-    try harness.runLoweredInspection(app_body, .{ .proc_debug_names = true }, expectRecursiveCallSlotsHaveLifetimes);
+    try harness.runLoweredInspection(app_body, .{}, expectRecursiveCallSlotsHaveLifetimes);
 }

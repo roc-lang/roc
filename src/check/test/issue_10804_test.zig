@@ -185,6 +185,34 @@ test "issue 10804: a declaration that grows its own formal is rejected before co
     try test_env.assertOneTypeError("Invalid Recursive Type");
 }
 
+// An unnamed field stays out of the backing row but instantiates with it, so
+// growth through one has no last level either.
+test "issue 10804: a declaration that grows its own formal through an unnamed field is rejected" {
+    const source =
+        \\Nest(a) := { x : U8, _ : [Done, More(Nest(List(a)))], y : U8 }
+        \\nest : Nest(Str)
+        \\nest = { x: 1, y: 2 }
+    ;
+
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeError("Invalid Recursive Type");
+}
+
+test "issue 10804: an unnamed field may recur at the declaration's own formal" {
+    const source =
+        \\Nest(a) := { x : a, _ : [Done, More(Nest(a))], y : U8 }
+        \\nest : Nest(Str)
+        \\nest = { x: "s", y: 2 }
+    ;
+
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+
+    try test_env.assertNoErrors();
+}
+
 // A formal passed straight through leaves the application the same size, so
 // applying a declaration to a sibling's larger argument is not growth.
 test "issue 10804: two applications of one declaration may differ in size" {
@@ -338,11 +366,11 @@ test "issue 10804: an optional field inside a nested derived codec checks" {
 test "issue 10804: an imported type's derived encoder_for still validates its components" {
     const source_a =
         \\Data := [Url(Str)]
-        \\Chart :: { data : Data }.{
+        \\A :: { data : Data }.{
         \\  encoder_for : _
+        \\  make : Str -> A
+        \\  make = |url| { data: Data.Url(url) }
         \\}
-        \\make : Str -> Chart
-        \\make = |url| { data: Data.Url(url) }
     ;
     var test_env_a = try TestEnv.init("A", source_a);
     defer test_env_a.deinit();
@@ -378,7 +406,7 @@ test "issue 10804: imported generalized derived codec revalidates accepted and r
     // scheme. Import copying replays this exact relation under B's
     // substitution instead of treating A's successful open validation as a
     // proof for every concrete use.
-    try std.testing.expect(test_env_a.module_env.binding_scheme_codec_requirements.items.items.len > 0);
+    try std.testing.expect(test_env_a.module_env.binding_scheme_codec_requirements.items().len > 0);
 
     const accepted_source =
         \\import A

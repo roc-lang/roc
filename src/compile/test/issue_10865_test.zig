@@ -67,7 +67,7 @@ fn expectTypeHeaderResult(source: []const u8, expected_title: ?[]const u8) Issue
     defer arena_impl.deinit();
     const arena = arena_impl.allocator();
 
-    var builtin_modules = try eval.BuiltinModules.init(gpa);
+    var builtin_modules = try eval.BuiltinModules.init(gpa, std.testing.io);
     defer builtin_modules.deinit();
 
     var coord = try Coordinator.init(
@@ -79,6 +79,7 @@ fn expectTypeHeaderResult(source: []const u8, expected_title: ?[]const u8) Issue
         build_options.compiler_compatibility_id,
         null,
         CoreCtx.default(gpa, arena, io),
+        .lss,
     );
     defer coord.deinit();
     coord.enable_hosted_transform = true;

@@ -52,11 +52,11 @@ NO CHANGE
 		(e-nominal-external
 			(builtin)
 			(e-tag (name "False")))
-		(e-call (constraint-fn-var 257)
-			(e-lookup-associated-resolved (source "Bool.not") (builtin) (target-node "18446") (target-def "18446"))
+		(e-call (constraint-fn-var 258)
+			(e-lookup-associated-resolved (source "Bool.not") (builtin) (target-node "19253") (target-def "19253"))
 			(e-tag (name "True")))
-		(e-call (constraint-fn-var 262)
-			(e-lookup-associated-resolved (source "Bool.not") (builtin) (target-node "18446") (target-def "18446"))
+		(e-call (constraint-fn-var 263)
+			(e-lookup-associated-resolved (source "Bool.not") (builtin) (target-node "19253") (target-def "19253"))
 			(e-tag (name "False")))
 		(e-if
 			(if-branches
@@ -70,15 +70,15 @@ NO CHANGE
 		(e-if
 			(if-branches
 				(if-branch
-					(e-call (constraint-fn-var 279)
-						(e-lookup-associated-resolved (source "Bool.not") (builtin) (target-node "18446") (target-def "18446"))
+					(e-call (constraint-fn-var 280)
+						(e-lookup-associated-resolved (source "Bool.not") (builtin) (target-node "19253") (target-def "19253"))
 						(e-tag (name "True")))
 					(e-nominal-external
 						(builtin)
 						(e-tag (name "True")))))
 			(if-else
-				(e-call (constraint-fn-var 290)
-					(e-lookup-associated-resolved (source "Bool.not") (builtin) (target-node "18446") (target-def "18446"))
+				(e-call (constraint-fn-var 291)
+					(e-lookup-associated-resolved (source "Bool.not") (builtin) (target-node "19253") (target-def "19253"))
 					(e-tag (name "True")))))))
 ~~~
 # TYPES

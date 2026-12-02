@@ -52,8 +52,16 @@ pub const Rep = enum(u8) {
 /// A memory value can name an immutable byte range in another local instead
 /// of owning another slot. Offsets come only from committed LIR layouts.
 pub const View = struct { source: LocalId, offset: u32 };
-/// The storage used by a memory local in the current procedure.
-pub const Place = union(enum) { slot, parameter, view: View };
+/// Where a record or tag construction stores one operand: record field
+/// `field` (its original index), or the payload of the tag whose
+/// discriminant is `payload`.
+pub const Construction = union(enum) { field: u32, payload: u32 };
+/// The storage used by a memory local in the current procedure. A `view`'s
+/// definition writes nothing: it names bytes its owner already holds. A
+/// `part` is an operand of a record or tag construction whose own definition
+/// writes its bytes where the construction stores them, inside the storage
+/// owner, so the construction leaves them in place instead of copying them.
+pub const Place = union(enum) { slot, parameter, view: View, part: View };
 
 /// How the emitter accesses one operand.
 pub const Access = enum {
@@ -122,6 +130,7 @@ pub fn lowLevelAccess(op: LowLevel) OpAccess {
         .num_float_sub,
         .num_float_mul,
         .dec_mul,
+        .dec_mul_saturated,
         .num_div_by,
         .num_div_by_checked,
         .num_div_trunc_by,
@@ -237,6 +246,7 @@ pub fn lowLevelAccess(op: LowLevel) OpAccess {
         .str_static_small_word_eq,
         .str_static_small_word_caseless_eq,
         .str_concat,
+        .str_append,
         .str_contains,
         .str_trim,
         .str_trim_start,
@@ -268,6 +278,7 @@ pub fn lowLevelAccess(op: LowLevel) OpAccess {
         .str_from_utf8,
         .str_split_on,
         .str_join_with,
+        .str_from_parts,
         .str_inspect,
         .u8_to_str,
         .i8_to_str,
@@ -297,8 +308,6 @@ pub fn lowLevelAccess(op: LowLevel) OpAccess {
         .list_sublist,
         .list_sublist_borrowed,
         .list_prepend,
-        .list_take_first,
-        .list_take_last,
         .list_reverse,
         .list_reserve,
         .list_reserve_for_append,
@@ -308,6 +317,7 @@ pub fn lowLevelAccess(op: LowLevel) OpAccess {
         .list_map_can_reuse,
         .list_map_cast_unsafe,
         .list_map_extract_unsafe,
+        .list_move_out_unsafe,
         .list_map_write_unsafe,
         .list_item_size_at_most,
         .dict_pseudo_seed,
@@ -628,6 +638,8 @@ pub fn lowLevelAccess(op: LowLevel) OpAccess {
         .box_unbox_borrowed,
         .box_prepare_update,
         .erased_capture_load,
+        .erased_capture_load_borrowed,
+        .erased_capture_take,
         .ptr_alloca,
         .box_alloc_zeroed,
         .ptr_store,
@@ -656,6 +668,24 @@ places: std.ArrayList(Place) = .empty,
 inventory: std.ArrayList(LocalId) = .empty,
 view_states: std.ArrayList(ViewState) = .empty,
 view_work: std.ArrayList(LocalId) = .empty,
+/// Locals taking part in deferred string-match captures, which the emitter
+/// materializes outside the statements that LIR says access them.
+deferred: std.AutoHashMapUnmanaged(u32, void) = .empty,
+/// Whole-value copies between locals, as (source, target).
+copies: std.ArrayList([2]LocalId) = .empty,
+/// Construction operands the emitter could define in place, in walk order.
+part_candidates: std.ArrayList(PartCandidate) = .empty,
+/// The most parts any `str_from_parts` of the procedure concatenates.
+max_str_parts: u32 = 0,
+/// By local id, the next member of its storage owner's group, or
+/// `no_member`. Meaningful only while parts are placed.
+group_next: std.ArrayList(u32) = .empty,
+/// By storage owner, the last member of its group.
+group_tail: std.ArrayList(u32) = .empty,
+/// By storage owner, the part whose definition writes the owner first.
+group_first: std.AutoHashMapUnmanaged(u32, LocalId) = .empty,
+/// Parts whose definitions are the first writes of their owners' bytes.
+first_parts: std.AutoHashMapUnmanaged(u32, void) = .empty,
 /// Whether some operand of the current procedure needs the local's address,
 /// by local id. Cleared from the procedure's inventory.
 addressed: std.ArrayList(bool) = .empty,
@@ -670,13 +700,30 @@ planned: std.ArrayList(CFStmtId) = .empty,
 value_accesses: std.ArrayList(ValueAccesses) = .empty,
 merge_nodes: std.ArrayList(MergeNode) = .empty,
 pairs: std.ArrayList(MergePair) = .empty,
+/// The locals that hold one string literal wherever they are read, in the
+/// order their definitions were walked. During planning, every local a string
+/// literal assignment or a copy of such a local defines.
+str_literal_defs: std.ArrayList(StrLiteralDef) = .empty,
+/// By local: one more than its index in `str_literal_defs`, or zero.
+str_literal_slots: std.ArrayList(u32) = .empty,
 
 const ValueAccesses = struct { start: u32, end: u32, definition: ?u32 = null };
 
 const ViewState = enum { untracked, candidate, pending, visiting, resolved, parameter };
+const no_member = std.math.maxInt(u32);
+const PartCandidate = struct { target: LocalId, part: LocalId, offset: u32 };
 
 const MergeNode = struct { position: u32, node: u32, stmt: u32 };
 const MergePair = struct { stmt: u32, local: LocalId };
+
+/// A local whose one definition assigns a string literal, so every read of
+/// it reads that literal.
+const StrLiteralDef = struct {
+    local: LocalId,
+    literal: lir.LIR.StrLiteral,
+    /// The local this one copies, for a copy.
+    source: ?LocalId,
+};
 
 pub fn init(allocator: Allocator) Self {
     return .{ .allocator = allocator, .indexes = StackPlan.Indexes.init(allocator) };
@@ -685,10 +732,19 @@ pub fn init(allocator: Allocator) Self {
 pub fn deinit(self: *Self) void {
     self.indexes.deinit();
     self.reps.deinit(self.allocator);
+    self.str_literal_defs.deinit(self.allocator);
+    self.str_literal_slots.deinit(self.allocator);
     self.places.deinit(self.allocator);
     self.inventory.deinit(self.allocator);
     self.view_states.deinit(self.allocator);
     self.view_work.deinit(self.allocator);
+    self.deferred.deinit(self.allocator);
+    self.copies.deinit(self.allocator);
+    self.part_candidates.deinit(self.allocator);
+    self.group_next.deinit(self.allocator);
+    self.group_tail.deinit(self.allocator);
+    self.group_first.deinit(self.allocator);
+    self.first_parts.deinit(self.allocator);
     self.addressed.deinit(self.allocator);
     self.ssa_locals.deinit(self.allocator);
     self.merges.deinit(self.allocator);
@@ -717,8 +773,35 @@ pub fn place(self: *const Self, local: LocalId) Place {
 /// The local owning the bytes read through `local`, after view flattening.
 pub fn storageRoot(self: *const Self, local: LocalId) LocalId {
     return switch (self.place(local)) {
-        .view => |view| view.source,
+        .view, .part => |view| view.source,
         .slot, .parameter => local,
+    };
+}
+
+/// Where `local`'s bytes start in its `storageRoot`'s.
+pub fn storageOffset(self: *const Self, local: LocalId) u32 {
+    return switch (self.place(local)) {
+        .view, .part => |view| view.offset,
+        .slot, .parameter => 0,
+    };
+}
+
+/// Whether `local` takes part in a deferred string-match capture: the
+/// emitter writes its bytes, or reads them, outside the statements LIR says
+/// access it, so it neither shares nor lends storage and keeps its slot for
+/// the whole activation.
+pub fn isDeferredCapture(self: *const Self, local: LocalId) bool {
+    return self.deferred.contains(@backingInt(local));
+}
+
+/// How `local`'s definition writes the bytes of its `storageRoot`, for
+/// lifetime solving over storage owners. A view's definition writes none of
+/// them. A part's writes its own range: the owner's first part makes the
+/// owner's bytes live, and every later part keeps the bytes before it live.
+pub fn ownerDefinition(self: *const Self, local: LocalId) StackPlan.AliasDefinition {
+    return switch (self.place(local)) {
+        .part => if (self.first_parts.contains(@backingInt(local))) .writes else .updates,
+        .slot, .parameter, .view => .reads,
     };
 }
 
@@ -734,6 +817,27 @@ pub fn ssaLocals(self: *const Self) []const LocalId {
     return self.ssa_locals.items;
 }
 
+/// The string literal `local` holds wherever it is read: its only definition
+/// assigns that literal, or copies a local that holds it. Null for a local
+/// defined any other way. While the procedure is being planned, it answers
+/// for every local some statement defines either way.
+pub fn strLiteral(self: *const Self, local: LocalId) ?lir.LIR.StrLiteral {
+    const raw = @backingInt(local);
+    if (raw >= self.str_literal_slots.items.len) return null;
+    const slot = self.str_literal_slots.items[raw];
+    return if (slot == 0) null else self.str_literal_defs.items[slot - 1].literal;
+}
+
+/// Record that a statement defines `local` as `literal`, directly or by
+/// copying `source`.
+fn noteStrLiteralDef(self: *Self, local: LocalId, literal: lir.LIR.StrLiteral, source: ?LocalId) Allocator.Error!void {
+    const slot = &self.str_literal_slots.items[@backingInt(local)];
+    // A second definition disqualifies the local once definitions are counted.
+    if (slot.* != 0) return;
+    try self.str_literal_defs.append(self.allocator, .{ .local = local, .literal = literal, .source = source });
+    slot.* = @intCast(self.str_literal_defs.items.len);
+}
+
 /// Forget the planned procedure.
 pub fn clear(self: *Self) void {
     for (self.inventory.items) |local| {
@@ -741,6 +845,14 @@ pub fn clear(self: *Self) void {
         self.view_states.items[@backingInt(local)] = .untracked;
     }
     self.inventory.clearRetainingCapacity();
+    for (self.str_literal_defs.items) |def| self.str_literal_slots.items[@backingInt(def.local)] = 0;
+    self.str_literal_defs.clearRetainingCapacity();
+    self.deferred.clearRetainingCapacity();
+    self.copies.clearRetainingCapacity();
+    self.part_candidates.clearRetainingCapacity();
+    self.max_str_parts = 0;
+    self.group_first.clearRetainingCapacity();
+    self.first_parts.clearRetainingCapacity();
     for (self.ssa_locals.items) |local| self.reps.items[@backingInt(local)] = .memory;
     self.ssa_locals.clearRetainingCapacity();
     self.merges.clearRetainingCapacity();
@@ -755,8 +867,12 @@ pub fn clear(self: *Self) void {
 /// (how the prologue binds parameter `index`), `callAccess(call, operand)`
 /// (how a direct call passes argument `operand.arg` or receives its result),
 /// `isShared(stmt)` (the emitter enters `stmt` through a shared block),
-/// `borrowParam(index)` (the ABI supplies stable parameter storage), and
-/// `memoryView(assign)` (the committed byte range of an aggregate alias).
+/// `borrowParam(index)` (the ABI supplies stable parameter storage),
+/// `memoryView(assign)` (the committed byte range of an aggregate alias),
+/// `partOffset(target, operand, construction)` (where a record or tag
+/// construction stores one operand in its target's own slot), `slotSize(local)` (the bytes of a
+/// memory local's storage), and `returnAccess()` (how a `ret` reads its
+/// value).
 pub fn plan(
     self: *Self,
     store: *const LirStore,
@@ -773,6 +889,11 @@ pub fn plan(
         @memset(self.reps.items[old_len..], .memory);
         try self.addressed.resize(self.allocator, local_count);
         @memset(self.addressed.items[old_len..], false);
+    }
+    if (self.str_literal_slots.items.len < local_count) {
+        const old_len = self.str_literal_slots.items.len;
+        try self.str_literal_slots.resize(self.allocator, local_count);
+        @memset(self.str_literal_slots.items[old_len..], 0);
     }
     if (self.places.items.len < local_count) {
         const old_len = self.places.items.len;
@@ -810,13 +931,78 @@ pub fn plan(
         if ((try self.visited.getOrPut(self.allocator, @backingInt(id))).found_existing) continue;
         const stmt = store.getCFStmt(id);
         self.noteAddressedOperands(store, stmt, ops);
-        if (stmt == .assign_ref) {
-            if (ops.memoryView(stmt.assign_ref)) |view| {
-                self.view_states.items[@backingInt(stmt.assign_ref.target)] = .candidate;
-                self.view_states.items[@backingInt(view.source)] = .candidate;
-            }
+        switch (stmt) {
+            .assign_ref => |assign| {
+                if (ops.memoryView(assign)) |view| {
+                    self.view_states.items[@backingInt(assign.target)] = .candidate;
+                    self.view_states.items[@backingInt(view.source)] = .candidate;
+                }
+                switch (assign.op.kind) {
+                    .local, .list_reinterpret, .nominal => try self.copies.append(self.allocator, .{ assign.op.source, assign.target }),
+                    .discriminant, .field, .tag_payload, .tag_payload_struct => {},
+                }
+                // Only a copy walked after its source's definition is
+                // recorded.
+                if (assign.op.kind == .local) {
+                    if (self.strLiteral(assign.op.source)) |literal| try self.noteStrLiteralDef(assign.target, literal, assign.op.source);
+                }
+            },
+            .set_local => |assign| try self.copies.append(self.allocator, .{ assign.value, assign.target }),
+            .str_match => |s| try self.noteDeferredCaptures(store, s.source, store.stmtRow(s.data).steps),
+            .str_match_set => |s| {
+                const arms = store.getStrMatchArms(s.arms);
+                for (0..arms.len) |i| try self.noteDeferredCaptures(store, s.source, GuardedList.at(arms, i).steps);
+            },
+            .assign_low_level => |assign| if (assign.op == .str_from_parts) {
+                self.max_str_parts = @max(self.max_str_parts, @as(u32, @intCast(assign.args.len)));
+            },
+            .assign_struct => |assign| {
+                const fields = store.getLocalSpan(assign.fields);
+                for (0..fields.len) |i| {
+                    try self.notePartCandidate(assign.target, GuardedList.at(fields, i), .{ .field = @intCast(i) }, ops);
+                }
+            },
+            .assign_tag => |assign| if (assign.payload) |payload| {
+                try self.notePartCandidate(assign.target, payload, .{ .payload = assign.discriminant }, ops);
+            },
+            .assign_literal => |assign| switch (assign.value) {
+                .str_literal => |literal| try self.noteStrLiteralDef(assign.target, literal, null),
+                .i64_literal, .i128_literal, .f64_literal, .f32_literal, .dec_literal, .static_data, .bytes_literal, .proc_ref => {},
+            },
+            .init_uninitialized,
+            .dyn,
+            .assign_call,
+            .assign_call_erased,
+            .assign_packed_erased_fn,
+            .assign_list,
+            .store_struct,
+            .store_tag,
+            .debug,
+            .expect,
+            .expect_err,
+            .runtime_error,
+            .comptime_exhaustiveness_failed,
+            .incref,
+            .decref,
+            .decref_if_initialized,
+            .free,
+            .switch_stmt,
+            .switch_initialized_payload,
+            .join,
+            .jump,
+            .ret,
+            .crash,
+            => {},
         }
         try lir.BodyClone.appendSuccessors(store, &self.work, id, self.allocator);
+    }
+    // A copy of a deferred capture defers too (the emitter's `copyLocal`).
+    var changed = self.deferred.count() != 0;
+    while (changed) {
+        changed = false;
+        for (self.copies.items) |copy| {
+            if (self.deferred.contains(@backingInt(copy[0])) and !(try self.deferred.getOrPut(self.allocator, @backingInt(copy[1]))).found_existing) changed = true;
+        }
     }
 
     var param_count: usize = 0;
@@ -833,15 +1019,32 @@ pub fn plan(
     const has_memory_candidates = for (self.inventory.items) |local| {
         if (self.view_states.items[@backingInt(local)] == .candidate) break true;
     } else false;
-    if (self.ssa_locals.items.len == 0 and !has_memory_candidates) return;
+    if (self.ssa_locals.items.len == 0 and !has_memory_candidates and self.str_literal_defs.items.len == 0) return;
     try self.classify(store, params, param_count, root, ops);
+}
+
+fn notePartCandidate(self: *Self, target: LocalId, part: LocalId, construction: Construction, ops: anytype) Allocator.Error!void {
+    const offset = ops.partOffset(target, part, construction) orelse return;
+    self.view_states.items[@backingInt(target)] = .candidate;
+    self.view_states.items[@backingInt(part)] = .candidate;
+    try self.part_candidates.append(self.allocator, .{ .target = target, .part = part, .offset = offset });
+}
+
+fn noteDeferredCaptures(self: *Self, store: *const LirStore, source: LocalId, steps: lir.LIR.StrMatchStepSpan) Allocator.Error!void {
+    try self.deferred.put(self.allocator, @backingInt(source), {});
+    const captures = store.getStrMatchSteps(steps);
+    for (0..captures.len) |i| switch (GuardedList.at(captures, i).capture) {
+        .discard => {},
+        .view => |view| try self.deferred.put(self.allocator, @backingInt(view), {}),
+    };
 }
 
 const Tracked = struct {
     plan: *const Self,
 
     pub fn tracks(self: Tracked, local: LocalId) bool {
-        return self.plan.rep(local) != .memory or self.plan.view_states.items[@backingInt(local)] != .untracked;
+        return self.plan.rep(local) != .memory or self.plan.view_states.items[@backingInt(local)] != .untracked or
+            self.plan.strLiteral(local) != null;
     }
 
     pub fn statement(_: Tracked, _: *StackPlan, _: u32, _: lir.LIR.CFStmt) Allocator.Error!void {}
@@ -865,12 +1068,7 @@ fn planMemory(self: *Self, store: *const LirStore, stack: *StackPlan, params: Lo
     }
     for (self.planned.items) |id| {
         const stmt = store.getCFStmt(id);
-        if (stmt == .join) {
-            const locals = store.getLocalSpan(stmt.join.params);
-            for (0..locals.len) |i| {
-                if (stack.localIndex(GuardedList.at(locals, i))) |index| stack.values.items[index].mutable = true;
-            }
-        } else if (stmt == .set_local) {
+        if (stmt == .set_local and stmt.set_local.mode != .initialize_join_param) {
             if (stack.localIndex(stmt.set_local.target)) |index| stack.values.items[index].mutable = true;
         } else if (stmt == .init_uninitialized) {
             if (stack.localIndex(stmt.init_uninitialized.target)) |index| stack.values.items[index].mutable = true;
@@ -885,6 +1083,9 @@ fn planMemory(self: *Self, store: *const LirStore, stack: *StackPlan, params: Lo
         // A layout can also have an SSA carrier (Bool is a tag union). An
         // addressed alias must materialize that value, not borrow its address.
         if (self.rep(view.source) != .memory) continue;
+        // The emitter writes a deferred capture's bytes when it first needs
+        // them, not at its definition.
+        if (self.isDeferredCapture(target) or self.isDeferredCapture(view.source)) continue;
         const t = stack.localIndex(target).?;
         const s = stack.localIndex(view.source).?;
         if (stack.values.items[t].definitions != 1 or stack.values.items[t].mutable or
@@ -937,6 +1138,117 @@ fn planMemory(self: *Self, store: *const LirStore, stack: *StackPlan, params: Lo
             self.view_states.items[raw] = .resolved;
         }
     }
+    try self.placeParts(store, stack, ops);
+}
+
+/// Define construction operands in place, inside the storage their record or
+/// tag construction stores them in.
+///
+/// A part shares its owner's bytes from its own definition on, so the part's
+/// definition and its owner's must both be the only definitions of
+/// immutable, non-parameter locals, and no local that reads the bytes the
+/// part's definitions write may be live on entry to any of those
+/// definitions: neither the owner, nor a view of it, nor an enclosing
+/// aggregate the owner is itself a part of. Every definition that writes an
+/// owner's bytes lies in the owner's definition's block, so the earliest of
+/// them is the first write on every path that reaches the owner's (see
+/// `ownerDefinition`).
+fn placeParts(self: *Self, store: *const LirStore, stack: *StackPlan, ops: anytype) Allocator.Error!void {
+    const local_count = store.localCount();
+    if (self.group_next.items.len < local_count) {
+        try self.group_next.resize(self.allocator, local_count);
+        try self.group_tail.resize(self.allocator, local_count);
+    }
+    if (self.part_candidates.items.len == 0) return;
+    for (self.inventory.items) |local| {
+        self.group_next.items[@backingInt(local)] = no_member;
+        self.group_tail.items[@backingInt(local)] = @backingInt(local);
+    }
+    for (self.inventory.items) |local| {
+        if (self.place(local) != .view) continue;
+        self.appendMember(self.storageRoot(local), local);
+    }
+    for (self.part_candidates.items) |candidate| {
+        try self.placePart(stack, candidate.target, candidate.part, candidate.offset, ops);
+    }
+    var firsts = self.group_first.valueIterator();
+    while (firsts.next()) |first| try self.first_parts.put(self.allocator, @backingInt(first.*), {});
+}
+
+fn appendMember(self: *Self, root: LocalId, member: LocalId) void {
+    const tail = self.group_tail.items[@backingInt(root)];
+    self.group_next.items[tail] = @backingInt(member);
+    self.group_tail.items[@backingInt(root)] = self.group_tail.items[@backingInt(member)];
+}
+
+/// The definition node of `local`, which has exactly one.
+fn definitionNode(self: *const Self, stack: *const StackPlan, local: LocalId) u32 {
+    return self.value_accesses.items[stack.localIndex(local).?].definition.?;
+}
+
+/// Whether `local` may share storage it does not own the definition of:
+/// a memory local defined once, never replaced, and not captured lazily.
+fn singleDefinitionMemory(self: *const Self, stack: *const StackPlan, local: LocalId) bool {
+    if (self.rep(local) != .memory or self.isDeferredCapture(local)) return false;
+    if (self.view_states.items[@backingInt(local)] == .parameter) return false;
+    const index = stack.localIndex(local) orelse return false;
+    const value = stack.values.items[index];
+    return value.definitions == 1 and !value.mutable;
+}
+
+fn placePart(self: *Self, stack: *StackPlan, target: LocalId, part: LocalId, offset: u32, ops: anytype) Allocator.Error!void {
+    if (part == target or self.place(part) != .slot) return;
+    switch (self.place(target)) {
+        .slot, .part => {},
+        .parameter, .view => return,
+    }
+    if (!self.singleDefinitionMemory(stack, part) or !self.singleDefinitionMemory(stack, target)) return;
+    const root = self.storageRoot(target);
+    if (root == part) return;
+    const base = self.storageOffset(target) + offset;
+    const part_definition = self.definitionNode(stack, part);
+    const root_definition = self.definitionNode(stack, root);
+    if (stack.nodeBlock(part_definition) != stack.nodeBlock(root_definition)) return;
+
+    // No reader of the bytes the part's group writes may be live where one
+    // of the group's definitions writes them.
+    const accesses = stack.sortedAccesses();
+    const end = base + ops.slotSize(part);
+    var member = @backingInt(root);
+    while (member != no_member) : (member = self.group_next.items[member]) {
+        const reader: LocalId = @fromBackingInt(@intCast(member));
+        const start = self.storageOffset(reader);
+        if (start >= end or base >= start + ops.slotSize(reader)) continue;
+        const reader_index = stack.localIndex(reader).?;
+        const span = self.value_accesses.items[reader_index];
+        var writer = @backingInt(part);
+        while (writer != no_member) : (writer = self.group_next.items[writer]) {
+            const local: LocalId = @fromBackingInt(@intCast(writer));
+            if (local != part and self.place(local) != .part) continue;
+            if (stack.liveIn(reader_index, accesses[span.start..span.end], self.definitionNode(stack, local))) return;
+        }
+    }
+
+    var cursor = @backingInt(part);
+    while (cursor != no_member) : (cursor = self.group_next.items[cursor]) {
+        const place_ptr = &self.places.items[cursor];
+        place_ptr.* = switch (place_ptr.*) {
+            .slot => .{ .part = .{ .source = root, .offset = base } },
+            .view => |view| .{ .view = .{ .source = root, .offset = base + view.offset } },
+            .part => |view| .{ .part = .{ .source = root, .offset = base + view.offset } },
+            .parameter => unreachable, // the part's group holds only the part (a slot) and its views and parts
+        };
+    }
+    self.appendMember(root, part);
+
+    const part_first = self.group_first.get(@backingInt(part)) orelse part;
+    _ = self.group_first.remove(@backingInt(part));
+    const entry = try self.group_first.getOrPut(self.allocator, @backingInt(root));
+    if (!entry.found_existing or
+        stack.nodePosition(self.definitionNode(stack, part_first)) < stack.nodePosition(self.definitionNode(stack, entry.value_ptr.*)))
+    {
+        entry.value_ptr.* = part_first;
+    }
 }
 
 /// Split the SSA locals into dominating and merged ones, and give every merge
@@ -968,6 +1280,14 @@ fn classify(self: *Self, store: *const LirStore, params: LocalSpan, param_count:
     }
 
     try self.planMemory(store, &stack_plan, params, root, ops);
+
+    // Keep the locals whose candidate definition is their only one, and
+    // whose copied local, walked before them, was kept.
+    for (self.str_literal_defs.items) |def| {
+        const value = stack_plan.values.items[stack_plan.localIndex(def.local).?];
+        const copies_literal = if (def.source) |source| self.strLiteral(source) != null else true;
+        if (value.definitions != 1 or value.mutable or !copies_literal) self.str_literal_slots.items[@backingInt(def.local)] = 0;
+    }
 
     const entry = self.indexes.nodeOf(root).?;
     var any_merged = false;
@@ -1069,7 +1389,9 @@ fn noteAddressedOperands(self: *Self, store: *const LirStore, stmt: lir.LIR.CFSt
     switch (stmt) {
         // Writes nothing: the local keeps whatever it held.
         .init_uninitialized => {},
-        .assign_ref => |assign| switch (assign.op.kind) {
+        .assign_ref => |assign| if (store.getLocal(assign.target).dyn != null) {
+            self.noteAllAddressed(store, stmt);
+        } else switch (assign.op.kind) {
             // A copy reads and writes values in either representation.
             .local, .list_reinterpret, .nominal => {},
             // The aggregate is read in memory; the result is a value.
@@ -1077,19 +1399,21 @@ fn noteAddressedOperands(self: *Self, store: *const LirStore, stmt: lir.LIR.CFSt
         },
         .assign_literal => |assign| switch (assign.value) {
             .i64_literal, .i128_literal, .f64_literal, .f32_literal, .dec_literal => {},
-            .str_literal, .boxy_dynamic_num_literal, .boxy_dynamic_frac_literal, .static_data, .bytes_literal, .proc_ref => self.markAddressed(assign.target),
+            .str_literal, .static_data, .bytes_literal, .proc_ref => self.markAddressed(assign.target),
         },
         .assign_call => |call| {
             const extra = store.stmtRowOrDefault(call.extra);
-            if (extra.out_desc) |out_desc| self.markAddressed(out_desc);
-            if (extra.result_desc) |desc| if (desc.localOrNull()) |local| self.markAddressed(local);
             // A pending drive writes the result through its address.
             if (extra.drive.canDriveHere()) self.markAddressed(call.target);
-            if (!extra.replaces_frame) self.noteAccess(call.target, ops.callAccess(call, .result));
+            if (extra.frame_call == .ordinary) self.noteAccess(call.target, ops.callAccess(call, .result));
             const args = store.getLocalSpan(call.args);
             for (0..args.len) |i| self.noteAccess(GuardedList.at(args, i), ops.callAccess(call, .{ .arg = i }));
         },
-        .assign_low_level => |assign| {
+        // A list operation over an element descriptor reaches every
+        // operand through its address.
+        .assign_low_level => |assign| if (store.stmtRowOrDefault(assign.extra).dyn_elem_desc) {
+            self.noteAllAddressed(store, stmt);
+        } else {
             const access = lowLevelAccess(assign.op);
             self.noteAccess(assign.target, access.target());
             const args = store.getLocalSpan(assign.args);
@@ -1097,35 +1421,25 @@ fn noteAddressedOperands(self: *Self, store: *const LirStore, stmt: lir.LIR.CFSt
         },
         // The aggregate is built in memory from field values.
         inline .assign_list, .assign_struct => |assign| self.markAddressed(assign.target),
-        .assign_tag => |assign| {
-            self.markAddressed(assign.target);
-            if (store.optionalStmtRow(assign.target_desc)) |desc| if (desc.localOrNull()) |local| self.markAddressed(local);
-        },
+        .assign_tag => |assign| self.markAddressed(assign.target),
         .store_struct => |assign| self.markAddressed(assign.dest),
         .store_tag => |assign| self.markAddressed(assign.dest),
-        // A copy reads and writes values in either representation.
-        .set_local => {},
+        // A copy reads and writes values in either representation, except
+        // a copy to or from a dynamic local, which copies the bytes at the
+        // two addresses.
+        .set_local => |assign| if (store.getLocal(assign.target).dyn != null or store.getLocal(assign.value).dyn != null) {
+            self.markAddressed(assign.target);
+            self.markAddressed(assign.value);
+        },
         .expect => {},
         .switch_stmt => {},
         .switch_initialized_payload => |sw| self.markAddressed(sw.payload),
         .decref_if_initialized => |dec| self.markAddressed(dec.value),
-        .ret => {},
+        .ret => |ret| self.noteAccess(ret.value, ops.returnAccess()),
         .join, .jump, .runtime_error, .comptime_exhaustiveness_failed => {},
         .assign_call_erased,
         .assign_packed_erased_fn,
-        .assign_boxy_desc_ref,
-        .assign_boxy_dict_ref,
-        .assign_boxy_box,
-        .assign_boxy_record_update,
-        .assign_boxy_unbox,
-        .assign_boxy_adapt,
-        .assign_boxy_inspect,
-        .assign_boxy_eq,
-        .assign_boxy_hash,
-        .assign_boxy_tag,
-        .assign_boxy_tag_payload,
-        .boxy_tag_match,
-        .assign_call_dict,
+        .dyn,
         .debug,
         .expect_err,
         .crash,
@@ -1141,6 +1455,9 @@ fn noteAddressedOperands(self: *Self, store: *const LirStore, stmt: lir.LIR.CFSt
 const TestOps = struct {
     store: *const LirStore,
     local_alias_views: bool = false,
+    /// Construction operands that are not scalar carriers are stored at
+    /// 8 bytes per operand index.
+    parts: bool = false,
 
     pub fn isCandidate(self: TestOps, local: LocalId) bool {
         return switch (self.store.getLocal(local).layout_idx) {
@@ -1162,6 +1479,18 @@ const TestOps = struct {
         return null;
     }
 
+    pub fn partOffset(self: TestOps, _: LocalId, operand: LocalId, construction: Construction) ?u32 {
+        if (!self.parts or self.isCandidate(operand)) return null;
+        return switch (construction) {
+            .field => |index| index * 8,
+            .payload => 0,
+        };
+    }
+
+    pub fn slotSize(_: TestOps, _: LocalId) u32 {
+        return 8;
+    }
+
     pub fn callAccess(_: TestOps, _: @FieldType(lir.LIR.CFStmt, "assign_call"), _: CallOperand) Access {
         return .value;
     }
@@ -1169,13 +1498,17 @@ const TestOps = struct {
     pub fn isShared(_: TestOps, _: CFStmtId) bool {
         return false;
     }
+
+    pub fn returnAccess(_: TestOps) Access {
+        return .value;
+    }
 };
 
 /// Join point ids a fixture mints in order, like a lowerer's per-proc counter.
-const JoinPointIds = struct {
+pub const JoinPointIds = struct {
     next: u32 = 0,
 
-    fn fresh(self: *JoinPointIds) lir.LIR.JoinPointId {
+    pub fn fresh(self: *JoinPointIds) lir.LIR.JoinPointId {
         const id: lir.LIR.JoinPointId = @fromBackingInt(self.next);
         self.next += 1;
         return id;
@@ -1342,11 +1675,20 @@ test "a local live into a shared continuation from two arms merges there" {
         pub fn memoryView(self: @This(), assign: @FieldType(lir.LIR.CFStmt, "assign_ref")) ?View {
             return self.inner.memoryView(assign);
         }
+        pub fn partOffset(self: @This(), target: LocalId, operand: LocalId, construction: Construction) ?u32 {
+            return self.inner.partOffset(target, operand, construction);
+        }
+        pub fn slotSize(self: @This(), local: LocalId) u32 {
+            return self.inner.slotSize(local);
+        }
         pub fn callAccess(self: @This(), call: @FieldType(lir.LIR.CFStmt, "assign_call"), operand: CallOperand) Access {
             return self.inner.callAccess(call, operand);
         }
         pub fn isShared(self: @This(), stmt: CFStmtId) bool {
             return stmt == self.shared;
+        }
+        pub fn returnAccess(self: @This()) Access {
+            return self.inner.returnAccess();
         }
     };
     var value_plan = Self.init(gpa);
@@ -1360,8 +1702,8 @@ test "issue 12505 memory aliases share immutable parameters but retain mutable s
     const gpa = std.testing.allocator;
     var store = LirStore.init(gpa);
     defer store.deinit();
-    // The test policy admits aliases of an addressable layout. Production
-    // admission uses committed struct and inline tag layouts instead.
+    // The test policy admits whole-value aliases of an addressable layout,
+    // as production admission does for strings.
     const input = try store.addLocal(.{ .layout_idx = .str });
     const replacement = try store.addLocal(.{ .layout_idx = .str });
     const snapshot = try store.addLocal(.{ .layout_idx = .str });
@@ -1405,11 +1747,106 @@ test "issue 12505 memory aliases share immutable parameters but retain mutable s
     try std.testing.expect(plan_value.place(snapshot) == .slot);
     try std.testing.expectEqual(snapshot, plan_value.place(alias).view.source);
 
-    // Joining mutable storage also prevents treating the join's value as a
-    // permanently immutable origin, even when the join has no body writes.
+    // Multiple incoming writes require a snapshot even when both incoming
+    // values are themselves immutable.
     var join_points = JoinPointIds{};
-    const join = try store.addCFStmt(.{ .join = .{ .id = join_points.fresh(), .params = try store.addLocalSpan(&.{snapshot}), .body = read_snapshot, .remainder = original } }, .test_fixture);
-    try plan_value.plan(&store, params, frame, join, ops);
+    const join_id = join_points.fresh();
+    const jump = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const first = try store.addCFStmt(.{ .set_local = .{ .target = snapshot, .value = input, .mode = .initialize_join_param, .next = jump } }, .test_fixture);
+    const second = try store.addCFStmt(.{ .set_local = .{ .target = snapshot, .value = replacement, .mode = .initialize_join_param, .next = jump } }, .test_fixture);
+    const cond = try store.addLocal(.{ .layout_idx = .bool });
+    const choose = try store.addCFStmt(.{ .switch_stmt = .{ .cond = cond, .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = first }}), .default_branch = second } }, .test_fixture);
+    const join = try store.addCFStmt(.{ .join = .{ .id = join_id, .params = try store.addLocalSpan(&.{snapshot}), .body = read_snapshot, .remainder = choose } }, .test_fixture);
+    try plan_value.plan(&store, try store.addLocalSpan(&.{ input, replacement, cond }), frame, join, ops);
     try std.testing.expect(plan_value.place(snapshot) == .slot);
     try std.testing.expect(plan_value.place(alias) == .slot);
+}
+
+test "issue 12819 single-definition join views are refreshed on each loop iteration" {
+    const gpa = std.testing.allocator;
+    var store = LirStore.init(gpa);
+    defer store.deinit();
+    const input = try store.addLocal(.{ .layout_idx = .str });
+    const done = try store.addLocal(.{ .layout_idx = .bool });
+    const joined = try store.addLocal(.{ .layout_idx = .str });
+    const alias = try store.addLocal(.{ .layout_idx = .str });
+    const chained = try store.addLocal(.{ .layout_idx = .str });
+    var join_points = JoinPointIds{};
+    const join_id = join_points.fresh();
+    const jump = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const initialize = try store.addCFStmt(.{ .set_local = .{ .target = joined, .value = input, .mode = .initialize_join_param, .next = jump } }, .test_fixture);
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = chained } }, .test_fixture);
+    const branch = try store.addCFStmt(.{ .switch_stmt = .{ .cond = done, .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = ret }}), .default_branch = initialize } }, .test_fixture);
+    const chain = try store.addCFStmt(.{ .assign_ref = .{ .target = chained, .op = .local(alias), .next = branch } }, .test_fixture);
+    const read = try store.addCFStmt(.{ .assign_ref = .{ .target = alias, .op = .local(joined), .next = chain } }, .test_fixture);
+    const body = try store.addCFStmt(.{ .join = .{ .id = join_id, .params = try store.addLocalSpan(&.{joined}), .body = read, .remainder = initialize } }, .test_fixture);
+    var value_plan = Self.init(gpa);
+    defer value_plan.deinit();
+    try value_plan.plan(&store, try store.addLocalSpan(&.{ input, done }), try store.addLocalSpan(&.{ joined, alias, chained }), body, TestOps{ .store = &store, .local_alias_views = true });
+    try std.testing.expectEqual(joined, value_plan.place(alias).view.source);
+    try std.testing.expectEqual(joined, value_plan.place(chained).view.source);
+}
+
+test "construction operands are defined in place inside the aggregate that stores them" {
+    const gpa = std.testing.allocator;
+    var store = LirStore.init(gpa);
+    defer store.deinit();
+    const input = try store.addLocal(.{ .layout_idx = .str });
+    const first = try store.addLocal(.{ .layout_idx = .str });
+    const second = try store.addLocal(.{ .layout_idx = .str });
+    const record = try store.addLocal(.{ .layout_idx = .str });
+    const callee_param = try store.addLocal(.{ .layout_idx = .str });
+    const callee = try store.addProcSpec(.{ .name = .fromRaw(1), .identity = lir.LIR.ProcIdentity.forTest(1), .args = try store.addLocalSpan(&.{callee_param}), .ret_layout = .str }, .none);
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = record } }, .test_fixture);
+    const build = try store.addCFStmt(.{ .assign_struct = .{ .target = record, .fields = try store.addLocalSpan(&.{ first, second }), .next = ret } }, .test_fixture);
+    const make_second = try store.addCFStmt(.{ .assign_call = .{ .target = second, .proc = callee, .args = try store.addLocalSpan(&.{input}), .next = build } }, .test_fixture);
+    const make_first = try store.addCFStmt(.{ .assign_call = .{ .target = first, .proc = callee, .args = try store.addLocalSpan(&.{input}), .next = make_second } }, .test_fixture);
+    var value_plan = Self.init(gpa);
+    defer value_plan.deinit();
+    try value_plan.plan(&store, try store.addLocalSpan(&.{input}), try store.addLocalSpan(&.{ first, second, record }), make_first, TestOps{ .store = &store, .parts = true });
+    try std.testing.expectEqual(View{ .source = record, .offset = 0 }, value_plan.place(first).part);
+    try std.testing.expectEqual(View{ .source = record, .offset = 8 }, value_plan.place(second).part);
+    try std.testing.expect(value_plan.place(record) == .slot);
+    // The first part's definition begins the record's bytes; the second
+    // keeps the first's alive.
+    try std.testing.expectEqual(StackPlan.AliasDefinition.writes, value_plan.ownerDefinition(first));
+    try std.testing.expectEqual(StackPlan.AliasDefinition.updates, value_plan.ownerDefinition(second));
+    try std.testing.expectEqual(StackPlan.AliasDefinition.reads, value_plan.ownerDefinition(record));
+}
+
+test "a construction operand keeps its own slot while the previous aggregate is still read" {
+    const gpa = std.testing.allocator;
+    var store = LirStore.init(gpa);
+    defer store.deinit();
+    const input = try store.addLocal(.{ .layout_idx = .str });
+    const done = try store.addLocal(.{ .layout_idx = .bool });
+    const field = try store.addLocal(.{ .layout_idx = .str });
+    const previous = try store.addLocal(.{ .layout_idx = .str });
+    const record = try store.addLocal(.{ .layout_idx = .str });
+    const callee_param = try store.addLocal(.{ .layout_idx = .str });
+    const callee = try store.addProcSpec(.{ .name = .fromRaw(1), .identity = lir.LIR.ProcIdentity.forTest(1), .args = try store.addLocalSpan(&.{callee_param}), .ret_layout = .str }, .none);
+    var join_points = JoinPointIds{};
+    const join_id = join_points.fresh();
+    // Each iteration defines the field, then reads the record the previous
+    // iteration built, then builds a new one: the field's definition must
+    // not write into bytes the read still needs.
+    const jump = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = previous } }, .test_fixture);
+    const branch = try store.addCFStmt(.{ .switch_stmt = .{ .cond = done, .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = ret }}), .default_branch = jump } }, .test_fixture);
+    const build = try store.addCFStmt(.{ .assign_struct = .{ .target = record, .fields = try store.addLocalSpan(&.{field}), .next = branch } }, .test_fixture);
+    const read_previous = try store.addCFStmt(.{ .assign_call = .{ .target = previous, .proc = callee, .args = try store.addLocalSpan(&.{record}), .next = build } }, .test_fixture);
+    const make_field = try store.addCFStmt(.{ .assign_call = .{ .target = field, .proc = callee, .args = try store.addLocalSpan(&.{input}), .next = read_previous } }, .test_fixture);
+    const body = try store.addCFStmt(.{ .join = .{ .id = join_id, .params = .empty(), .body = make_field, .remainder = jump } }, .test_fixture);
+    var value_plan = Self.init(gpa);
+    defer value_plan.deinit();
+    try value_plan.plan(&store, try store.addLocalSpan(&.{ input, done }), try store.addLocalSpan(&.{ field, previous, record }), body, TestOps{ .store = &store, .parts = true });
+    try std.testing.expect(value_plan.place(field) == .slot);
+
+    // Reading the record only after it is rebuilt lets the field live in it.
+    const read_after = try store.addCFStmt(.{ .assign_call = .{ .target = previous, .proc = callee, .args = try store.addLocalSpan(&.{record}), .next = branch } }, .test_fixture);
+    const build_first = try store.addCFStmt(.{ .assign_struct = .{ .target = record, .fields = try store.addLocalSpan(&.{field}), .next = read_after } }, .test_fixture);
+    const make_field_first = try store.addCFStmt(.{ .assign_call = .{ .target = field, .proc = callee, .args = try store.addLocalSpan(&.{input}), .next = build_first } }, .test_fixture);
+    const reordered = try store.addCFStmt(.{ .join = .{ .id = join_id, .params = .empty(), .body = make_field_first, .remainder = jump } }, .test_fixture);
+    try value_plan.plan(&store, try store.addLocalSpan(&.{ input, done }), try store.addLocalSpan(&.{ field, previous, record }), reordered, TestOps{ .store = &store, .parts = true });
+    try std.testing.expectEqual(View{ .source = record, .offset = 0 }, value_plan.place(field).part);
 }

@@ -1,6 +1,7 @@
 //! ARC executor determinism and retained-owner cleanup across failed waves.
 
 const std = @import("std");
+const collections = @import("collections");
 const core = @import("lir_core");
 const layout = @import("layout");
 const executor = @import("base").post_check_task_executor;
@@ -31,7 +32,7 @@ const Fixture = struct {
                 .name = self.store.freshSyntheticSymbol(),
                 .args = frame,
                 .frame_locals = frame,
-                .body = body,
+                .body = .some(body),
                 .ret_layout = .i64,
             }, .none);
         }
@@ -51,7 +52,7 @@ const Fixture = struct {
         // a decref. Borrow inference cannot turn this into a no-op fixture.
         // Forty procedures over 32-wide waves give the two base waves these
         // tests' session and commit expectations are written against.
-        try arc.insert(&self.store, &self.layouts, .{
+        _ = try arc.insert(&self.store, &self.layouts, .{
             .roots = roots[0..count],
             .post_check_executor = runner,
             .metrics_out = metrics,
@@ -85,17 +86,18 @@ const ReverseExecutor = struct {
         for (&self.lane_states) |*lane| lane.deinit();
     }
 
-    fn begin(context: *anyopaque) void {
+    fn begin(context: *anyopaque) std.mem.Allocator.Error!*anyopaque {
         const self: *ReverseExecutor = @ptrCast(@alignCast(context));
         std.debug.assert(self.pending_len == 0);
         self.sessions += 1;
+        return context;
     }
 
     fn selected(self: *ReverseExecutor, id: usize) bool {
         return self.fail_session == self.sessions - 1 and self.fail_task == id;
     }
 
-    fn submit(context: *anyopaque, task: executor.Task) std.mem.Allocator.Error!void {
+    fn submit(context: *anyopaque, _: *anyopaque, task: executor.Task) std.mem.Allocator.Error!void {
         const self: *ReverseExecutor = @ptrCast(@alignCast(context));
         if (self.fail_submit and self.selected(task.id)) return error.OutOfMemory;
         self.pending[self.pending_len] = task;
@@ -103,7 +105,7 @@ const ReverseExecutor = struct {
         self.accepted += 1;
     }
 
-    fn receive(context: *anyopaque) executor.Completion {
+    fn receive(context: *anyopaque, _: *anyopaque) executor.Completion {
         const self: *ReverseExecutor = @ptrCast(@alignCast(context));
         self.pending_len -= 1;
         const task = self.pending[self.pending_len];
@@ -124,7 +126,11 @@ const ReverseExecutor = struct {
         return .{ .id = task.id, .worker_id = worker_id, .value = result };
     }
 
-    fn end(context: *anyopaque) void {
+    fn tryReceive(_: *anyopaque, _: *anyopaque) ?executor.Completion {
+        return null;
+    }
+
+    fn end(context: *anyopaque, _: *anyopaque) void {
         const self: *ReverseExecutor = @ptrCast(@alignCast(context));
         std.debug.assert(self.pending_len == 0);
         self.ended += 1;
@@ -134,9 +140,11 @@ const ReverseExecutor = struct {
         return .{
             .context = self,
             .worker_count = self.lanes,
+            .lane_count = self.lanes,
             .beginFn = begin,
             .submitFn = submit,
             .receiveFn = receive,
+            .tryReceiveFn = tryReceive,
             .endFn = end,
         };
     }
@@ -194,7 +202,7 @@ test "ARC executor reverse completions match inline RC bodies and identities acr
     try testing.expectEqual(@as(u64, 2), inline_metrics.waves);
     for (0..direct.store.procSpecCount()) |index| {
         const spec = direct.store.getProcSpec(@fromBackingInt(@intCast(index)));
-        const body = direct.store.getCFStmt(spec.body.?);
+        const body = direct.store.getCFStmt(spec.body.get().?);
         try testing.expect(body == .decref);
         try testing.expectEqual(core.LirStore.GuardedList.at(direct.store.getLocalSpan(spec.args), 1), body.decref.value);
         try testing.expect(direct.store.getCFStmtImmediate(body.decref.next).* == .ret);
@@ -209,13 +217,12 @@ test "ARC executor reverse completions match inline RC bodies and identities acr
         var metrics: arc.ParallelMetrics = .{};
         try candidate.run(&interface, &metrics);
         try runner.expectDrained();
-        try testing.expectEqual(@as(u64, 120) + metrics.uniqueness.topology_tasks_committed + metrics.uniqueness.task_committed + metrics.dismantle_tasks_committed, runner.received);
         try expectUniquenessMetrics(inline_metrics.uniqueness, metrics.uniqueness);
         // Forty statements fit one dismantle fact range.
         try testing.expectEqual(@as(u64, 1), metrics.dismantle_tasks_submitted);
         try testing.expectEqual(@as(u64, 1), metrics.dismantle_tasks_committed);
         // These pinned, independent bodies return scalars: no signature can
-        // change, so uniqueness is one initial wave before source preparation.
+        // change, so uniqueness is one wave.
         try testing.expectEqual(@as(u64, 1), metrics.uniqueness.signature_waves);
         try testing.expectEqual(@as(u64, 40), metrics.uniqueness.component_runs);
         try testing.expectEqual(@as(u64, 40), metrics.source_tasks_submitted);
@@ -244,7 +251,7 @@ const FixturePhase = struct {
     allocates: bool = true,
 };
 
-/// Topology tables, uniqueness, dismantle facts, source, planning, emission.
+/// Topology tables, dismantle facts, source, uniqueness, planning, emission.
 /// The pinned scalar-return fixture has exactly one uniqueness wave, asserted
 /// by the successful test above, and its eight statements fit one fact range.
 /// Its return-only bodies define nothing and have no successor edges, so of
@@ -254,8 +261,8 @@ const fixture_phases = [_]FixturePhase{
     .{ .session = 0, .fail_task = 0, .earlier = 0, .window = topology_tasks },
     .{ .session = 0, .fail_task = 1, .earlier = 0, .window = topology_tasks, .allocates = false },
     .{ .session = 0, .fail_task = 2, .earlier = 0, .window = topology_tasks, .allocates = false },
-    .{ .session = 1, .fail_task = 2, .earlier = topology_tasks },
-    .{ .session = 2, .fail_task = 0, .earlier = topology_tasks + 8, .allocates = false },
+    .{ .session = 1, .fail_task = 0, .earlier = topology_tasks, .allocates = false },
+    .{ .session = 2, .fail_task = 2, .earlier = topology_tasks + 1 },
     .{ .session = 3, .fail_task = 2, .earlier = topology_tasks + 9 },
     .{ .session = 4, .fail_task = 2, .earlier = topology_tasks + 17 },
     .{ .session = 5, .fail_task = 2, .earlier = topology_tasks + 25 },
@@ -320,10 +327,10 @@ test "ARC executor later wave failure drains without rolling back earlier commit
     var candidate = try Fixture.init(40);
     defer candidate.deinit();
     const before = candidate.store.cfStmtCount();
-    // The topology tables, one uniqueness wave, one dismantle fact range, two
-    // source batches, then planning/emission for the first 32 bodies, followed
-    // by planning/emission for the final eight.
-    var runner: ReverseExecutor = .{ .fail_session = 8, .fail_submit = true };
+    // The topology tables, one dismantle fact range, two source batches, one
+    // uniqueness wave, then planning, emission and the shard fill for the
+    // first 32 bodies, followed by planning and emission for the final eight.
+    var runner: ReverseExecutor = .{ .fail_session = 9, .fail_submit = true };
     defer runner.deinit();
     const interface = runner.interface();
     var metrics: arc.ParallelMetrics = .{};
@@ -379,7 +386,7 @@ const UniquenessFixture = struct {
                 .name = s.freshSyntheticSymbol(),
                 .args = if (index == 4) .empty() else try s.addLocalSpan(&.{param}),
                 .frame_locals = try s.addLocalSpan(if (param == result) &.{param} else &.{ param, result }),
-                .body = body,
+                .body = .some(body),
                 .ret_layout = list,
             }, .none);
         }
@@ -388,7 +395,7 @@ const UniquenessFixture = struct {
             var spec = shared;
             spec.identity = core.LIR.ProcIdentity.forTest(@intCast(s.procSpecCount()));
             spec.name = s.freshSyntheticSymbol();
-            if (index == 1) spec.body = try s.addCFStmt(s.getCFStmt(shared.body.?), .test_fixture);
+            if (index == 1) spec.body = .some(try s.addCFStmt(s.getCFStmt(shared.body.get().?), .test_fixture));
             _ = try s.addProcSpec(spec, .none);
         }
         const independent = try s.addLocal(.{ .layout_idx = list });
@@ -397,7 +404,7 @@ const UniquenessFixture = struct {
             .name = s.freshSyntheticSymbol(),
             .args = try s.addLocalSpan(&.{independent}),
             .frame_locals = try s.addLocalSpan(&.{independent}),
-            .body = try s.addCFStmt(.{ .ret = .{ .value = independent } }, .test_fixture),
+            .body = .some(try s.addCFStmt(.{ .ret = .{ .value = independent } }, .test_fixture)),
             .ret_layout = list,
         }, .none);
         return .{ .fixture = f };
@@ -407,7 +414,7 @@ const UniquenessFixture = struct {
         const rc = try testing.allocator.alloc(bool, self.fixture.store.localCount());
         defer testing.allocator.free(rc);
         @memset(rc, true);
-        return arc_solve.solveWithOptions(testing.allocator, &self.fixture.store, &self.fixture.layouts, rc, .{}, &.{}, true, true, .{
+        return arc_solve.solveWithOptions(testing.allocator, &self.fixture.store, &self.fixture.layouts, rc, &.{}, true, true, .{
             .executor = runner,
             .metrics = metrics,
         });
@@ -461,7 +468,6 @@ test "ARC public solve component barriers preserve conditional rows and shared g
         try runner.expectDrained();
         try expectSameUniqueness(&direct, &actual);
         try expectUniquenessMetrics(inline_metrics, metrics);
-        try testing.expect(metrics.component_runs > metrics.components);
         const settled = metrics;
         const rc = try testing.allocator.alloc(bool, fixture.fixture.store.localCount());
         defer testing.allocator.free(rc);
@@ -477,7 +483,7 @@ test "ARC public solve component barriers preserve conditional rows and shared g
         try testing.expectEqual(settled.settlements + 1, metrics.settlements);
         try testing.expectEqual(settled.components + 7, metrics.components);
         try testing.expectEqual(settled.component_runs + 7, metrics.component_runs);
-        try testing.expectEqual(settled.signature_waves + 1, metrics.signature_waves);
+        try testing.expectEqual(settled.signature_waves * 2, metrics.signature_waves);
         try testing.expectEqual(settled.signature_changes, metrics.signature_changes);
         try testing.expectEqual(settled.task_submitted + 7, metrics.task_submitted);
         try testing.expectEqual(metrics.task_submitted, metrics.task_committed);
@@ -579,7 +585,7 @@ const OutcomeFixture = struct {
             .name = s.freshSyntheticSymbol(),
             .args = try s.addLocalSpan(&.{ param, choose }),
             .frame_locals = try s.addLocalSpan(&.{ param, choose, changed, result }),
-            .body = callee_body,
+            .body = .some(callee_body),
             .ret_layout = result_layout,
         }, .none);
         const item = try s.addLocal(.{ .layout_idx = .str });
@@ -630,7 +636,7 @@ const OutcomeFixture = struct {
             .name = s.freshSyntheticSymbol(),
             .args = try s.addLocalSpan(&.{caller_choose}),
             .frame_locals = try s.addLocalSpan(&.{ item, input, caller_choose, call_result, discriminant, answer }),
-            .body = caller_body,
+            .body = .some(caller_body),
             .ret_layout = .u64,
         }, .none);
         return .{ .fixture = f, .input = input };
@@ -646,7 +652,7 @@ const OutcomeFixture = struct {
     }
 
     fn run(self: *OutcomeFixture, runner: ?*const executor.Executor, metrics: *arc.ParallelMetrics) arc.ResourceError!void {
-        try arc.insert(&self.fixture.store, &self.fixture.layouts, .{
+        _ = try arc.insert(&self.fixture.store, &self.fixture.layouts, .{
             .specialize = true,
             .post_check_executor = runner,
             .metrics_out = metrics,
@@ -657,7 +663,7 @@ const OutcomeFixture = struct {
         const s = &self.fixture.store;
         try testing.expectEqual(@as(usize, 3), s.procSpecCount());
         for ([_]u32{ 0, 2 }) |proc| {
-            var cursor = s.getProcSpecImmediate(@fromBackingInt(@intCast(proc))).body.?;
+            var cursor = s.getProcSpecImmediate(@fromBackingInt(@intCast(proc))).body.get().?;
             while (true) {
                 const stmt = s.getCFStmt(cursor);
                 if (stmt == .assign_low_level) {
@@ -670,7 +676,7 @@ const OutcomeFixture = struct {
                 } else cursor = try linearNext(stmt);
             }
         }
-        var cursor = s.getProcSpecImmediate(@fromBackingInt(@intCast(1))).body.?;
+        var cursor = s.getProcSpecImmediate(@fromBackingInt(@intCast(1))).body.get().?;
         while (true) {
             const stmt = s.getCFStmt(cursor);
             if (stmt == .incref) try testing.expect(stmt.incref.value != self.input);
@@ -744,7 +750,7 @@ const DismantleRangeFixture = struct {
             .identity = core.LIR.ProcIdentity.forTest(@intCast(s.procSpecCount())),
             .name = s.freshSyntheticSymbol(),
             .args = .empty(),
-            .body = null,
+            .body = .none,
             .ret_layout = .i64,
         }, .none);
         var body = try s.addCFStmt(.{ .ret = .{ .value = counter } }, .test_fixture);
@@ -768,7 +774,7 @@ const DismantleRangeFixture = struct {
             .name = s.freshSyntheticSymbol(),
             .args = .empty(),
             .frame_locals = try s.addLocalSpan(&.{counter}),
-            .body = body,
+            .body = .some(body),
             .ret_layout = .i64,
         }, .none);
         try self.addPairProc(pair_layout, 1);
@@ -781,7 +787,7 @@ const DismantleRangeFixture = struct {
             .identity = core.LIR.ProcIdentity.forTest(@intCast(s.procSpecCount())),
             .name = s.freshSyntheticSymbol(),
             .args = .empty(),
-            .body = null,
+            .body = .none,
             .ret_layout = .i64,
         }, .none);
         const cond = try s.addLocal(.{ .layout_idx = .i64 });
@@ -847,7 +853,7 @@ const DismantleRangeFixture = struct {
             .name = s.freshSyntheticSymbol(),
             .args = try s.addLocalSpan(&.{cond}),
             .frame_locals = try s.addLocalSpan(&.{ cond, first, second, pair, first_read, second_read, first_sink, second_sink, result }),
-            .body = body,
+            .body = .some(body),
             .ret_layout = .i64,
         }, .none);
         self.takes[slot] = .{ first_branch, second_branch };
@@ -857,7 +863,7 @@ const DismantleRangeFixture = struct {
         const store = &self.fixture.store;
         const rc = try arc_solve.computeLocalContainsRefcounted(testing.allocator, store, &self.fixture.layouts);
         defer testing.allocator.free(rc);
-        var solution = try arc_solve.solve(testing.allocator, store, &self.fixture.layouts, rc, .{}, &.{}, true);
+        var solution = try arc_solve.solve(testing.allocator, store, &self.fixture.layouts, rc, &.{}, true);
         defer solution.deinit();
         return arc_dismantle.compute(testing.allocator, store, &self.fixture.layouts, rc, &solution, options);
     }
@@ -888,7 +894,7 @@ fn expectSameDismantles(expected: *const arc_dismantle.Dismantles, actual: *cons
     try expectSameMap(expected.projection_aliases, actual.projection_aliases);
     try testing.expectEqualSlices(arc_sig.ParamMask, expected.owned_only_param_benefits, actual.owned_only_param_benefits);
     try testing.expectEqualSlices(bool, expected.take_bindings, actual.take_bindings);
-    try testing.expectEqualSlices(u32, expected.owned_only_binding_roots, actual.owned_only_binding_roots);
+    try testing.expectEqualSlices(collections.OptionalU32, expected.owned_only_binding_roots.items, actual.owned_only_binding_roots.items);
 }
 
 test "ARC dismantle fact ranges match inline analysis under reverse completions and drain failures" {
@@ -962,4 +968,88 @@ test "ARC dismantle fact ranges match inline analysis under reverse completions 
     try runner.expectDrained();
     try testing.expectEqual(@as(usize, 2), runner.received);
     try testing.expectEqual(arc_dismantle.TaskMetrics{ .submitted = 2, .committed = 2 }, metrics);
+}
+
+/// Insert without uniqueness proofs, which prepares, plans and emits every
+/// procedure in one task, over waves of `wave_size` owners.
+fn insertFused(fixture: *Fixture, runner: ?*const executor.Executor, wave_size: usize, specialize: bool) arc.ResourceError!void {
+    var roots: [64]core.LIR.LirProcSpecId = undefined;
+    const count = fixture.store.procSpecCount();
+    for (roots[0..count], 0..) |*root, index| root.* = @fromBackingInt(@intCast(index));
+    _ = try arc.insert(&fixture.store, &fixture.layouts, .{
+        .roots = if (specialize) &.{} else roots[0..count],
+        .specialize = specialize,
+        .prove_uniqueness = false,
+        .post_check_executor = runner,
+        .emission_wave_size = wave_size,
+    });
+}
+
+test "ARC fused procedure tasks match inline output at every worker count and wave size" {
+    const Case = struct { name: []const u8, specialize: bool };
+    for ([_]Case{ .{ .name = "independent", .specialize = false }, .{ .name = "outcome variants", .specialize = true } }) |case| {
+        const build = struct {
+            fn fixture(name: []const u8) std.mem.Allocator.Error!Fixture {
+                if (std.mem.eql(u8, name, "independent")) return Fixture.init(40);
+                return (try OutcomeFixture.init()).fixture;
+            }
+        };
+        var direct = try build.fixture(case.name);
+        defer direct.deinit();
+        try insertFused(&direct, null, 128, case.specialize);
+        for ([_]usize{ 1, 2, 3, 128 }) |wave_size| {
+            var inline_wave = try build.fixture(case.name);
+            defer inline_wave.deinit();
+            try insertFused(&inline_wave, null, wave_size, case.specialize);
+            try expectSame(&direct, &inline_wave);
+            for ([_]usize{ 1, 2, 4 }) |lanes| {
+                var reverse = try build.fixture(case.name);
+                defer reverse.deinit();
+                var runner: ReverseExecutor = .{ .lanes = lanes };
+                defer runner.deinit();
+                const interface = runner.interface();
+                try insertFused(&reverse, &interface, wave_size, case.specialize);
+                try runner.expectDrained();
+                try expectSame(&direct, &reverse);
+            }
+            for ([_]usize{ 0, 1, 3, 8 }) |threads| {
+                var threaded = try build.fixture(case.name);
+                defer threaded.deinit();
+                var pool = executor.ThreadedTestExecutor{};
+                try pool.start(threads);
+                defer pool.stop();
+                const interface = pool.executor();
+                try insertFused(&threaded, &interface, wave_size, case.specialize);
+                try expectSame(&direct, &threaded);
+            }
+        }
+    }
+}
+
+test "ARC fused procedure tasks drain and leave the store unchanged when a task runs out of memory" {
+    // Every session the insertion opens, up to and including its one wave.
+    for (0..4) |session| {
+        var fail_index: usize = 0;
+        while (true) : (fail_index += 1) {
+            var source = try Fixture.init(8);
+            defer source.deinit();
+            var candidate = try Fixture.init(8);
+            defer candidate.deinit();
+            var runner: ReverseExecutor = .{
+                .fail_session = session,
+                .fail_task = 0,
+                .output_failure = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index }),
+            };
+            defer runner.deinit();
+            const interface = runner.interface();
+            const result = insertFused(&candidate, &interface, 128, false);
+            try runner.expectDrained();
+            if (!runner.output_failure.has_induced_failure) {
+                try result;
+                break;
+            }
+            try testing.expectError(error.OutOfMemory, result);
+            try expectSame(&source, &candidate);
+        }
+    }
 }

@@ -11,16 +11,15 @@
 
 const std = @import("std");
 const base = @import("base");
+const collections = @import("collections");
 const check = @import("check");
 const layout = @import("layout");
 const hosted = @import("hosted.zig");
 
 const StringLiteral = base.StringLiteral;
-const names = check.CheckedNames;
 
 /// Capability established by lowering, preserved by artifacts, and consumed
-/// mechanically by execution backends. Only explicit Boxy lowering enables
-/// descriptor operations; specialized indirect calls have an exact native ABI.
+/// mechanically by execution backends (design.md "Runtime Lowering Strategy").
 pub const RuntimeContract = enum(u8) { specialized, boxy };
 
 /// Global identifier (opaque 64-bit id).
@@ -47,12 +46,6 @@ pub const Symbol = packed struct(u64) {
     pub fn hash(self: Symbol) u64 {
         return self.id;
     }
-
-    pub const none: Symbol = .{ .id = std.math.maxInt(u64) };
-
-    pub fn isNone(self: Symbol) bool {
-        return self.id == none.id;
-    }
 };
 
 /// Content identity of a lowered procedure: a digest of everything that
@@ -70,22 +63,6 @@ pub const ProcIdentity = extern struct {
 
     /// Bytes that every procedure symbol name begins with.
     pub const symbol_name_prefix = "roc__p";
-
-    /// Bytes that every C-ABI entry symbol name begins with: the entry a
-    /// linked object-cache object exports for a procedure, which callers
-    /// compiled by any backend reach through the platform C ABI.
-    pub const c_abi_entry_name_prefix = "roc__c";
-
-    comptime {
-        std.debug.assert(c_abi_entry_name_prefix.len == symbol_name_prefix.len);
-    }
-
-    /// Write this procedure's C-ABI entry symbol into caller-owned storage.
-    pub fn writeCAbiEntryName(self: ProcIdentity, buffer: *[symbol_name_len]u8) []u8 {
-        @memcpy(buffer[0..c_abi_entry_name_prefix.len], c_abi_entry_name_prefix);
-        buffer[c_abi_entry_name_prefix.len..].* = self.symbolHex();
-        return buffer;
-    }
 
     /// Length of a procedure symbol name. The identity encoding fixes it: the
     /// prefix plus the hex of the leading 128 bits.
@@ -138,9 +115,36 @@ pub const ProcIdentity = extern struct {
         }
     };
 
+    /// Identity of the ownership variant of this procedure that a demand
+    /// selects (design.md "Mode Specialization"): its parameter modes
+    /// (`borrowed_params`, bit i set for a borrowed position i), its return
+    /// mode (`ret_mode`, 0 borrowed and 1 owned), the positions it seeds
+    /// born-unique, and then each of its outcome rows, through
+    /// `OwnershipVariantBuilder.outcome`.
+    pub fn ownershipVariant(self: ProcIdentity, borrowed_params: u16, ret_mode: u8, unique_params: u16) OwnershipVariantBuilder {
+        var key = self.deriving("arc-variant");
+        key.update(std.mem.asBytes(&std.mem.nativeToLittle(u16, borrowed_params)));
+        key.update(&[_]u8{ret_mode});
+        key.update(std.mem.asBytes(&std.mem.nativeToLittle(u16, unique_params)));
+        return .{ .key = key };
+    }
+
+    pub const OwnershipVariantBuilder = struct {
+        key: DerivedBuilder,
+
+        /// Add one outcome row, in discriminant order.
+        pub fn outcome(self: *OwnershipVariantBuilder, discriminant: u32, restituted_params: u16) void {
+            self.key.update(std.mem.asBytes(&std.mem.nativeToLittle(u32, discriminant)));
+            self.key.update(std.mem.asBytes(&std.mem.nativeToLittle(u16, restituted_params)));
+        }
+
+        pub fn finish(self: *OwnershipVariantBuilder) ProcIdentity {
+            return self.key.finish();
+        }
+    };
+
     /// Identity of a procedure that exists only within one program and is
-    /// never an object-cache entry: Boxy lowering output, whose programs do
-    /// not use the cache. `raw` is the program-local symbol.
+    /// never an object-cache entry. `raw` is the program-local symbol.
     pub fn programLocal(role: []const u8, raw: u64) ProcIdentity {
         var hasher = base.TypeDigestHasher.init();
         hasher.update("roc.proc.program-local.v1");
@@ -167,68 +171,27 @@ pub const LocalId = enum(u32) {
     _,
 };
 
-/// Identifier for one boxy runtime type descriptor owned by a LIR program.
-pub const BoxyTypeDescId = enum(u32) { _ };
-
-/// Identifier for one boxy runtime dictionary owned by a LIR program.
-pub const BoxyDictId = enum(u32) { _ };
-
-/// Identifier for one explicit boxy representation adapter plan.
-pub const BoxyAdapterId = enum(u32) { _ };
-
-/// Runtime lookup of one hidden descriptor carried by a dictionary method
-/// slot. This is the exact descriptor passed to the selected method worker.
-pub const BoxyDictMethodHiddenDesc = struct {
-    pub const Shape = enum(u32) { worker, requirement };
-
-    dict: LocalId,
-    method: names.MethodNameId,
-    method_slot: u32,
-    hidden_index: u32,
-    shape: Shape = .worker,
-};
-
-/// Reference to type-descriptor data available to boxy LIR.
-pub const BoxyDescRef = union(enum) {
-    static: BoxyTypeDescId,
-    local: LocalId,
-    runtime: u32,
-    dict_method_hidden: BoxyDictMethodHiddenDesc,
-
-    pub fn localOrNull(self: BoxyDescRef) ?LocalId {
-        return switch (self) {
-            .static, .runtime, .dict_method_hidden => null,
-            .local => |local| local,
-        };
-    }
-};
-
-/// Reference to dictionary data available to boxy LIR.
-pub const BoxyDictRef = union(enum) {
-    static: BoxyDictId,
-    local: LocalId,
-    /// A dictionary the runtime materialized from a template; only runtime
-    /// tables hold it.
-    runtime: u32,
-
-    pub fn localOrNull(self: BoxyDictRef) ?LocalId {
-        return switch (self) {
-            .static, .runtime => null,
-            .local => |local| local,
-        };
-    }
-};
-
 /// Identifier of a stored statement/control-flow node.
 pub const CFStmtId = enum(u32) {
     _,
 };
 
-/// Identifier of one virtual source frame introduced by inlining.
+/// Identifier of one virtual source frame introduced by inlining, or `none`.
+/// A frame's id is its row in `LirStore.inline_scopes` as a
+/// `collections.OptionalU32`, so a zeroed column holds `none`.
 pub const InlineScopeId = enum(u32) {
+    none = 0,
     _,
 
-    pub const none: InlineScopeId = @fromBackingInt(@intCast(std.math.maxInt(u32)));
+    /// The id of the frame at `inline_scopes` row `row_index`.
+    pub fn fromRow(row_index: u32) InlineScopeId {
+        return @fromBackingInt(@backingInt(collections.OptionalU32.some(row_index)));
+    }
+
+    /// The `inline_scopes` row of a frame.
+    pub fn row(self: InlineScopeId) u32 {
+        return @as(collections.OptionalU32, @fromBackingInt(@backingInt(self))).get().?;
+    }
 };
 
 /// A virtual source frame retained independently of physical procedures.
@@ -314,9 +277,6 @@ pub const OriginKind = union(enum(u8)) {
     loop_append_promote,
     /// `tag_case_fusion`: fused join and redirected producer edges.
     tag_case_fusion,
-    /// `forwarding_join_inline`: statement produced when inlining a forwarding
-    /// join body.
-    forwarding_join_inline,
     /// `comptime_value_guards`: failure guard wrapped around a compile-time
     /// value use.
     comptime_value_guard,
@@ -337,7 +297,7 @@ pub const OriginKind = union(enum(u8)) {
     pub fn isArcInserted(self: OriginKind) bool {
         return switch (self) {
             .arc_incref, .arc_decref, .arc_dismantle => true,
-            .source, .lowering_glue, .derived, .scaffold, .join_scalarize, .box_reuse, .return_slot, .str_append_fuse, .loop_append_promote, .tag_case_fusion, .forwarding_join_inline, .comptime_value_guard, .trmc, .range_prove => false,
+            .source, .lowering_glue, .derived, .scaffold, .join_scalarize, .box_reuse, .return_slot, .str_append_fuse, .loop_append_promote, .tag_case_fusion, .comptime_value_guard, .trmc, .range_prove => false,
         };
     }
 
@@ -361,7 +321,7 @@ pub const OriginKind = union(enum(u8)) {
         return switch (self) {
             .arc_incref, .arc_decref => |rc| .{ .tag = std.meta.activeTag(self), .reason = @backingInt(rc.reason), .subject_local = @backingInt(rc.subject_local) },
             .arc_dismantle => |glue| .{ .tag = .arc_dismantle, .subject_local = @backingInt(glue.subject_local) },
-            .source, .lowering_glue, .derived, .scaffold, .join_scalarize, .box_reuse, .return_slot, .str_append_fuse, .loop_append_promote, .tag_case_fusion, .forwarding_join_inline, .comptime_value_guard, .trmc, .range_prove => .{ .tag = std.meta.activeTag(self) },
+            .source, .lowering_glue, .derived, .scaffold, .join_scalarize, .box_reuse, .return_slot, .str_append_fuse, .loop_append_promote, .tag_case_fusion, .comptime_value_guard, .trmc, .range_prove => .{ .tag = std.meta.activeTag(self) },
         };
     }
 };
@@ -382,7 +342,7 @@ pub const StoredOriginKind = extern struct {
             .arc_incref => .{ .arc_incref = .{ .subject_local = @fromBackingInt(self.subject_local), .reason = @fromBackingInt(self.reason) } },
             .arc_decref => .{ .arc_decref = .{ .subject_local = @fromBackingInt(self.subject_local), .reason = @fromBackingInt(self.reason) } },
             .arc_dismantle => .{ .arc_dismantle = .{ .subject_local = @fromBackingInt(self.subject_local) } },
-            inline .source, .lowering_glue, .derived, .scaffold, .join_scalarize, .box_reuse, .return_slot, .str_append_fuse, .loop_append_promote, .tag_case_fusion, .forwarding_join_inline, .comptime_value_guard, .trmc, .range_prove => |tag| tag,
+            inline .source, .lowering_glue, .derived, .scaffold, .join_scalarize, .box_reuse, .return_slot, .str_append_fuse, .loop_append_promote, .tag_case_fusion, .comptime_value_guard, .trmc, .range_prove => |tag| tag,
         };
     }
 };
@@ -404,7 +364,8 @@ pub const RcReason = enum(u8) {
     /// signature (`RcSig` param mode owned) demands ownership of an argument
     /// that stays live after the call.
     owned_param_demand,
-    /// `ArcPlanStep.pre_retain` of the closure when `reuse_closure` is false.
+    /// `ArcPlanStep.pre_retain` of the closure of a deferred erased call that
+    /// does not transfer it: the pending call's own reference.
     closure_call_capture,
     /// `ArcPlanStep.pre_retain` of a reuse source that must survive
     /// (`preserve_reuse_source` / `transfer.preserve_reuse`).
@@ -416,12 +377,10 @@ pub const RcReason = enum(u8) {
     low_level_arg_effect,
     /// `LowLevel.RcEffect.retain_result` without `skip_result_retain`.
     low_level_result_effect,
-    /// `assign_call_dict` argument outside `ArcPlanStep.transfer_mask`: the
-    /// dictionary method takes ownership of an argument the caller keeps.
-    dict_call_arg,
-    /// `box_unbox` normalization to `box_unbox_borrowed`: the payload retain
-    /// paired with the `consumed_box` release of the outer box.
-    box_unbox_normalize,
+    /// Dead-lender read normalization (`box_unbox` to `box_unbox_borrowed`,
+    /// `erased_capture_load` to `erased_capture_load_borrowed`): the result
+    /// retain paired with the `consumed_lender` release of the allocation.
+    dead_lender_normalize,
     /// `transfer_mask`/`transfer_positions` complement: an element stored into
     /// a newly built list, struct, or tag while still owned elsewhere.
     stored_in_aggregate,
@@ -441,18 +400,16 @@ pub const RcReason = enum(u8) {
     /// `ArcPlanStep.post_release` (`postStmtDeaths` / unused call result): the
     /// value's last use is this statement.
     dead_after_stmt,
-    /// `ArcPlanStep.pre_release_extra` of an `assign_boxy_desc_ref`
-    /// (`planValuesInvalidatedByDescriptorUpdate`): owned values whose
-    /// descriptor the statement rebinds.
-    descriptor_invalidated,
     /// `ArcPlanStep.pre_release_extra` (`releaseTailCallerFrame`): owned state
     /// of a frame that a tail call replaces.
     tail_call_frame,
-    /// Closure released after a call that did not reuse it (`reuse_closure`
-    /// false).
-    closure_after_call,
-    /// Boxed value released after a consuming unbox.
-    consumed_box,
+    /// `ArcPlanStep.pre_release_extra` (`wholeMoveResidual`): the fields of a
+    /// retained aggregate that nothing reads after the call it is moved into.
+    moved_aggregate_dead_fields,
+    /// The allocation a consuming dead-lender read takes its result out of:
+    /// the box of a consuming unbox, the reuse argument of a consuming
+    /// capture load.
+    consumed_lender,
     /// `ArcPlanTerminal.stop.releases`: owned state minus the switch
     /// summary's common keep set.
     switch_branch_balance,
@@ -525,13 +482,14 @@ pub const LiteralRejectionKind = enum(u8) {
     interpolation,
 };
 
-/// The source literal a literal-rejection crash reports: the checked
-/// expression, in its owning module, whose `from_numeral`, `from_quote`, or
+/// The source literal a literal-rejection crash reports: the literal, in its
+/// owning module, whose `from_numeral`, `from_quote`, or
 /// `from_interpolation` conversion returned `Err`.
 pub const LiteralRejectionSite = struct {
     owner: LoweringModuleId,
-    /// The literal's `CheckedExprId` in `owner`.
-    checked_expr: u32,
+    /// The literal's CIR node in `owner`: an expression, or a custom literal
+    /// pattern.
+    node: u32,
     kind: LiteralRejectionKind,
 };
 
@@ -583,9 +541,13 @@ pub const ComptimeSite = struct {
     /// the module of whichever compile-time root happens to execute it.
     owner: LoweringModuleId,
     region: base.Region,
-    checked_site: ?CheckedExhaustivenessSiteId = null,
+    checked_site: collections.OptionalId(CheckedExhaustivenessSiteId) = .none,
     proc: LirProcSpecId,
 };
+
+comptime {
+    std.debug.assert(@sizeOf(ComptimeSite) == 24);
+}
 
 /// Identifier of a join point targeted by `jump`.
 pub const JoinPointId = enum(u32) {
@@ -595,7 +557,65 @@ pub const JoinPointId = enum(u32) {
 /// One explicitly typed LIR local.
 pub const Local = struct {
     layout_idx: layout.Idx,
-    boxy_desc: ?BoxyDescRef = null,
+    /// Set exactly for a local of `dynamic` layout.
+    dyn: ?DynLocal = null,
+    /// Checked, closed-row product structure, independent of runtime offsets.
+    /// Present only for descriptor-sized records/tuples. Field layouts may
+    /// themselves be dynamic; their descriptors are explicit producer data.
+    product: StmtRowId(ProductShape) = .none,
+};
+
+/// Closed product ownership metadata. Physical offsets remain descriptor-defined.
+pub const ProductShape = struct {
+    /// Layout indices in semantic field order (not runtime offset order).
+    layouts: U32Span,
+    /// First ownership slot per field, followed by the total slot count.
+    slots: U32Span,
+    /// One descriptor per field, in the same order as `layouts`.
+    descriptors: LocalSpan,
+    /// One word per field, nonzero where the field's stored slot is a
+    /// recursion box in some instantiation: a take of such a field moves its
+    /// value out of the slot and releases the box (`RefExtra`). Empty when
+    /// no field's slot can be boxed.
+    boxable: U32Span = .empty(),
+};
+
+/// What a `dynamic` local's value is (design.md "Dynamic Values In LIR"):
+/// bytes described by the runtime descriptor in `desc`, a local defined
+/// before the dynamic local's storage is allocated or addressed.
+pub const DynLocal = struct {
+    desc: LocalId,
+    storage: DynStorage,
+};
+
+/// Where the bytes of a `dynamic` local live, which decides how its address
+/// is set.
+pub const DynStorage = enum(u32) {
+    /// The procedure's dynamic frame region. The backend reserves
+    /// `desc.size` bytes at `desc.alignment` for the local when it executes
+    /// the procedure's `dyn` `frame_alloc` statement, which follows every
+    /// descriptor read the region's sizes depend on. Writing such a local
+    /// (the target of a call or `dyn` operation, a join parameter a jump
+    /// assigns, a `set_local` target) writes its bytes there.
+    frame,
+    /// A procedure parameter: the caller passes the address of storage it
+    /// owns, and the local is that address.
+    param,
+    /// Storage inside another value: the `dyn` statement that defines the
+    /// local sets its address. Such a local borrows from the value it points
+    /// into.
+    view,
+    /// The procedure's own result storage (`LirProcSpec.dyn_result`): the
+    /// caller passes its address after the explicit arguments.
+    result,
+    /// Frame storage for an erased callable whose capture record `desc`
+    /// describes (design.md "Frame Callables"), placed by `frame_alloc`
+    /// in the dynamic frame region beside the `frame` locals: 16 bytes
+    /// ending in the callable's refcount word, then the erased-callable
+    /// header and the capture, at 16-byte alignment. The local is the
+    /// callable's data pointer; only a `DynOp.closure` naming it as its
+    /// `frame` writes there.
+    frame_callable,
 };
 
 /// Span into flat local-id storage.
@@ -630,96 +650,13 @@ pub const U64Span = extern struct {
     }
 };
 
-/// Span into a boxy side-table pool.
-pub const BoxySpan = extern struct {
-    start: u32 = 0,
-    len: u32 = 0,
-
-    pub fn empty() BoxySpan {
-        return .{};
-    }
-};
-
-/// Dense program-local identity for a Boxy tag or field spelling.
-pub const BoxyNameId = @import("BoxyNames.zig").Id;
-
-/// Exact tag payload selected while navigating a runtime descriptor.
-pub const BoxyTagPayloadRead = struct {
-    tag_name: BoxyNameId,
-    payload_index: u32,
-};
-
-/// Stable identity of one erased-call argument descriptor. `descriptor_index`
-/// is the pre-order position among descriptor requirements rooted at the
-/// explicit argument.
-pub const ErasedArgDescKey = extern struct {
-    arg_index: u32,
-    descriptor_index: u32,
-};
-
-/// Capture-storage destination for one keyed erased-call argument descriptor.
-pub const ErasedArgDescOffset = extern struct {
-    key: ErasedArgDescKey,
-    offset: u32,
-};
-
-/// How an erased-procedure descriptor parameter is initialized.
-pub const ErasedArgDescRead = enum(u8) {
-    /// The parameter consumes its exact call-site key.
-    call_key,
-    /// The parameter reads nested descriptor `source_nested_index` of its
-    /// parent.
-    nested,
-    /// The parameter reads payload `source_nested_index` of tag
-    /// `source_tag_name` in its parent's tag variants.
-    tag_payload,
-    /// The parameter reads its parent's open-row extension descriptor.
-    tag_ext,
-};
-
-/// Hidden erased-procedure parameter initialized from one keyed call-site
-/// descriptor operand.
-pub const ErasedArgDescParam = extern struct {
-    key: ErasedArgDescKey,
-    local: LocalId,
-    /// For a parameter read from its parent, the descriptor index of that
-    /// already-bound parent within the same explicit argument.
-    source_descriptor_index: u32,
-    /// Nested descriptor slot or tag payload position read from the parent.
-    source_nested_index: u32,
-    /// Tag whose payload a `tag_payload` read names.
-    source_tag_name: BoxyNameId,
-    read: ErasedArgDescRead,
-    /// The bytes alignment adds after `read`, declared so that every byte of
-    /// the struct is defined wherever its raw bytes are persisted.
-    _padding: [3]u8 = @as([3]u8, @splat(0)),
-};
-
-/// How a boxy operation observes or transfers its source value.
-pub const BoxyTransferMode = enum {
-    borrow,
-    copy,
-    move,
-};
-
-/// Explicit helper selected by ARC/lowering for one RC statement.
-///
-/// `.concrete` is the canonical layout-keyed helper used by the LSS pipeline.
-/// `.boxy` is a descriptor-keyed helper selected by boxy lowering for values
-/// whose refcounted payload shape is known only through runtime type metadata.
+/// Explicit helper selected by ARC/lowering for one RC statement: the
+/// canonical layout-keyed helper.
 pub const RcHelper = union(enum) {
     concrete: layout.RcHelper,
-    boxy: BoxyDescRef,
 
     pub fn fromConcrete(helper: layout.RcHelper) RcHelper {
         return .{ .concrete = helper };
-    }
-
-    pub fn concreteOrNull(self: RcHelper) ?layout.RcHelper {
-        return switch (self) {
-            .concrete => |helper| helper,
-            .boxy => null,
-        };
     }
 };
 
@@ -820,7 +757,13 @@ pub fn strMatchStep(source: []const u8, cursor: usize, delimiter: []const u8, ta
         };
     }
 
-    const found = strMatchDelimiter(source, cursor, delimiter) orelse return null;
+    const search = @import("builtins").delimiter;
+    const found = if (delimiter.len <= search.max_inline_len)
+        std.mem.findPos(u8, source, cursor, delimiter) orelse return null
+    else blk: {
+        const pos = search.Plan.init(delimiter).find(source, cursor, delimiter);
+        break :blk if (pos != source.len) pos else return null;
+    };
     return .{
         .capture_start = cursor,
         .capture_end = found,
@@ -834,16 +777,6 @@ pub fn strMatchEndMatches(source_len: usize, cursor: usize, end: StrPatternEnd) 
         .exact => cursor == source_len,
         .tail => cursor <= source_len,
     };
-}
-
-fn strMatchDelimiter(source: []const u8, cursor: usize, delimiter: []const u8) ?usize {
-    if (delimiter.len == 0) return cursor;
-    if (delimiter.len > source.len - cursor) return null;
-
-    const candidate = std.mem.findScalarPos(u8, source, cursor, delimiter[0]) orelse return null;
-    if (delimiter.len > source.len - candidate) return null;
-    if (!std.mem.eql(u8, source[candidate..][0..delimiter.len], delimiter)) return null;
-    return candidate;
 }
 
 /// Span into flat string-match-step storage.
@@ -906,16 +839,6 @@ pub const LiteralValue = union(enum) {
     f32_literal: f32,
     dec_literal: i128 align(4),
     str_literal: StrLiteral,
-    /// A numeric literal whose runtime representation is only known through a
-    /// descriptor (a literal pattern matched against an erased scrutinee).
-    /// The runtime encodes `value` per the descriptor's payload layout and
-    /// boxes it into the dynamic-storage target.
-    boxy_dynamic_num_literal: StmtRowId(BoxyDynamicNumLiteral),
-    /// A fractional numeric literal whose runtime representation is only known
-    /// through a descriptor. The runtime re-encodes the `RocDec` bits per the
-    /// descriptor's payload layout (`Dec`, `F64`, or `F32`) and boxes it into
-    /// the dynamic-storage target.
-    boxy_dynamic_frac_literal: StmtRowId(BoxyDynamicFracLiteral),
     static_data: StaticDataLiteral,
     bytes_literal: ListLiteral,
     proc_ref: LirProcSpecId,
@@ -1002,6 +925,9 @@ pub const RefOp = packed struct(u128) {
 /// Platform-hosted proc metadata used for external proc ABIs.
 pub const HostedProc = hosted.Proc;
 
+/// An optional `HostedProc` at its own size.
+pub const OptionalHostedProc = collections.OptionalStruct(HostedProc, "dispatch_index");
+
 /// One explicit switch branch keyed by an integer branch value.
 pub const CFSwitchBranch = struct {
     value: u64,
@@ -1042,6 +968,47 @@ pub const JoinPointSpan = extern struct {
     }
 };
 
+/// A run of consecutive rows of one store column.
+pub const RowRange = extern struct {
+    start: u32 = 0,
+    len: u32 = 0,
+
+    /// The position of row `id` within this range, if the range holds it.
+    pub inline fn offsetOf(self: RowRange, id: u32) ?u32 {
+        const offset = id -% self.start;
+        return if (offset < self.len) offset else null;
+    }
+};
+
+/// The rows one appended run of a procedure's body occupies in each column a
+/// procedure rewrite can write (design.md "Statement Storage"). Lowering
+/// appends a body as one chunk, and each committed rewrite of the procedure
+/// appends one more.
+pub const BodyChunk = extern struct {
+    cf_stmts: RowRange = .{},
+    cf_switch_branches: RowRange = .{},
+    str_match_arms: RowRange = .{},
+    join_points: RowRange = .{},
+
+    /// Whether the chunk holds no row at all.
+    pub fn isEmpty(self: BodyChunk) bool {
+        return self.cf_stmts.len == 0 and self.cf_switch_branches.len == 0 and
+            self.str_match_arms.len == 0 and self.join_points.len == 0;
+    }
+};
+
+/// A procedure's body chunks, in the order they were appended: a span of the
+/// store's chunk list.
+pub const BodyChunkSpan = extern struct {
+    start: u32,
+    len: u32,
+
+    /// Returns an empty chunk span.
+    pub fn empty() BodyChunkSpan {
+        return .{ .start = 0, .len = 0 };
+    }
+};
+
 /// Explicit ARC meaning of a `set_local` write. ARC insertion consumes this
 /// directly; it must not derive the meaning from control-flow shape.
 /// How an RC statement's count update must be performed. `atomic` is always
@@ -1067,16 +1034,55 @@ pub const SetLocalWriteMode = enum {
 pub const ErasedCallableOnDrop = union(enum) {
     none,
     rc_helper: layout.RcHelperKey,
-    boxy_capture: struct {
-        capture_layout: layout.Idx,
-        desc_field_offset: u32,
-    },
+
+    /// The producer's matching retain plan for an independently copied capture.
+    pub fn copyCallback(self: ErasedCallableOnDrop) ErasedCallableOnDrop {
+        return switch (self) {
+            .none => .none,
+            .rc_helper => |key| .{ .rc_helper = .{ .op = .incref, .layout_idx = key.layout_idx } },
+        };
+    }
 };
 
 /// Concrete callable ABI used to enter a LIR procedure.
 pub const ProcAbi = enum {
     roc,
     erased_callable,
+    /// The uniform erased-callable ABI as a `.boxy` worker receives it: the
+    /// procedure has at most one explicit argument, the packed argument
+    /// record itself (a closed struct, or a `param` dynamic local whose
+    /// address is the `args` pointer), its capture pointer in
+    /// `erased_capture_arg`, its reuse input in `erased_reuse_arg`, and its
+    /// result written to the `ret` pointer (a `dyn_result` local when the
+    /// result is dynamic). It writes no `out_desc`.
+    erased_record,
+};
+
+/// The unit a procedure is emitted with (design.md "Mode Specialization",
+/// emission units). A direct call demands an ownership variant of its callee
+/// only when the two procedures share a unit, except the outcome-restitution
+/// variant a callee's object publishes (`LirProcSpec.rc_outcomes`), which a
+/// call from any unit may demand; otherwise a call across units adapts to
+/// the callee's solved base signature as a call to an object-cache procedure
+/// does. The specialized lowering puts every procedure in `program`; `.boxy`
+/// gives a module's own workers that module's unit and every worker that is
+/// not one module's `isolated`, which shares with nothing.
+pub const EmissionUnit = enum(u32) {
+    program = 0,
+    isolated = 1,
+    _,
+
+    /// The unit of lowering module `index`.
+    pub fn module(index: u32) EmissionUnit {
+        return @fromBackingInt(@intCast(index + 2));
+    }
+
+    /// Whether a call from a procedure in `caller` may demand a variant of a
+    /// procedure in `callee`.
+    pub fn shares(caller: EmissionUnit, callee: EmissionUnit) bool {
+        if (caller == .isolated or callee == .isolated) return false;
+        return caller == callee;
+    }
 };
 
 /// Where the erased calls a callee left pending are run. A tail call through
@@ -1118,18 +1124,6 @@ pub const PendingDrive = enum(u8) {
     }
 };
 
-/// What a procedure does when it returns early because a call is pending.
-/// Whoever makes that call converts its result to this procedure's return
-/// layout in the procedure's place.
-pub const PendingReturn = struct {
-    /// The descriptor the last skipped conversion would have stored the
-    /// result as, when it is one the procedure holds before the call.
-    result_desc: ?BoxyDescRef,
-    /// The last skipped conversion stores the result under the descriptor
-    /// the value arrives with, so `result_desc` names none.
-    keeps_own_desc: bool = false,
-};
-
 /// Identity shared by procedures that reach one another through
 /// frame-replacing calls. It names the group only; it is not a procedure id.
 pub const TailGroupId = enum(u32) { _ };
@@ -1138,7 +1132,19 @@ pub const TailGroupId = enum(u32) { _ };
 pub const TailCalls = struct {
     head: CFStmtId,
     loop: JoinPointId,
+    /// The statement the loop begins at, when it is not the body's first:
+    /// the statements before it run once per call.
+    entry: collections.OptionalId(CFStmtId) = .none,
+    /// The locals the loop carries, one per argument of a self call, when
+    /// they are not the procedure's own arguments: a `.boxy` procedure
+    /// carries a dynamic parameter that its self calls change in a frame
+    /// local its entry copies the parameter into (design.md "Tail Return
+    /// Continuations"). Empty when the loop carries the arguments.
+    params: LocalSpan = .empty(),
 };
+
+/// An optional `TailCalls` at its own size.
+pub const OptionalTailCalls = collections.OptionalStruct(TailCalls, "head");
 
 /// Which tail-recursion rewrite the TRMC pass (src/lir/trmc.zig) applied to a
 /// proc. Consumed by TRMC debug output, test assertions, and the interpreter's
@@ -1192,40 +1198,55 @@ pub const CrashMessage = union(enum) {
 /// changes one of its fields adds a new row and points the statement at it,
 /// and statements copied from one another share their rows. `none` names no
 /// row; it is valid only for an optional row, whose absence means every field
-/// of the row has its default.
+/// of the row has its default. A row's id is its position in its column plus
+/// one, so a zeroed statement field holds `none`.
 pub fn StmtRowId(comptime T: type) type {
     return enum(u32) {
-        none = std.math.maxInt(u32),
+        none = 0,
         _,
 
+        const Self = @This();
+
         pub const Row = T;
+
+        /// The id of position `index` of the row's column.
+        pub fn fromPosition(index: u32) Self {
+            return @fromBackingInt(@backingInt(collections.OptionalU32.some(index)));
+        }
+
+        /// The position of a row in its column.
+        pub fn position(self: Self) u32 {
+            return @as(collections.OptionalU32, @fromBackingInt(@backingInt(self))).get().?;
+        }
     };
 }
 
 /// The fields of `CFStmt.assign_call` that most calls leave unset, stored
-/// out of line: cold-path and frame-replacement flags, descriptors, and the
-/// tail-drive pass's facts.
+/// out of line: cold-path and frame-replacement flags and the tail-drive
+/// pass's facts.
 pub const CallExtra = struct {
     is_cold: bool = false,
     /// Set by ARC emission on a call to a procedure in the caller's own
     /// call-graph SCC whose next statement returns `target`: the caller
     /// frame owns nothing afterwards, so every backend must replace that
     /// frame with the callee's instead of growing the stack.
-    replaces_frame: bool = false,
+    frame_call: FrameCall = .ordinary,
     /// Set by the tail-drive pass on a call whose callee can return with
     /// an erased call pending.
     drive: PendingDrive = .none,
-    result_desc: ?BoxyDescRef = null,
-    /// Fresh descriptor local initialized with the descriptor governing
-    /// the value written to `target` when the callee produces that
-    /// descriptor during execution.
-    out_desc: ?LocalId = null,
-    /// Set by the tail-drive pass on a call whose value reaches the
-    /// procedure's return only through representation conversions. When
-    /// a call is still pending after this statement, the procedure
-    /// returns at once without a value: the caller that makes the pending
-    /// call stores its result in the representation that caller reads.
-    returns_pending: ?PendingReturn = null,
+};
+
+/// The lifetime of dynamic argument addresses on a direct call. A carry
+/// owns raw storage, not an extra reference to any Roc value in that storage.
+pub const FrameCall = enum(u2) {
+    ordinary,
+    /// No carry is passed: every dynamic address outlives this frame.
+    forward,
+    /// Forward the addresses and hand the callee the incoming carry.
+    transfer,
+    /// Copy all dynamic arguments before releasing the old carry: even an
+    /// unchanged argument may name bytes owned by that carry.
+    relocate,
 };
 
 /// The fields of `CFStmt.crash` that most crashes leave unset, stored out of
@@ -1249,6 +1270,17 @@ pub const RefExtra = struct {
     /// this exact path state; evaluators must not inspect those stale
     /// field bytes as live values.
     residual_shell_absent_fields: U32Span = .empty(),
+    /// Set by lowering on a `tag_payload_struct` read of a dynamic tag union
+    /// whose payload slot is a recursion box in some instantiation: the
+    /// counterpart of `ProductShape.boxable` for a tag's only payload.
+    payload_boxable: bool = false,
+    /// Set by ARC on a take out of a dynamic value whose slot can be a
+    /// recursion box: a field its product shape marks `boxable`, or a
+    /// `payload_boxable` tag payload. The read moves the value into the
+    /// target's own storage, and the slot it leaves is released with the
+    /// source's descriptor: a slot that is a recursion box gives up its
+    /// allocation, and any other slot holds nothing further.
+    releases_recursion_box: bool = false,
 };
 
 /// The fields of `CFStmt.assign_low_level` that only particular operations
@@ -1275,7 +1307,14 @@ pub const LowLevelExtra = struct {
     /// Committed output element layout for `list_map_can_reuse`. Consumers
     /// with different storage representations use this explicit fact rather
     /// than reconstructing the transform function return type.
-    map_output_elem: ?layout.Idx = null,
+    map_output_elem: collections.OptionalId(layout.Idx) = .none,
+    /// Set on a list operation a `.boxy` generic body emits: its last
+    /// argument is the `opaque_ptr` descriptor of the list's elements, which
+    /// supplies the element width, alignment, and reference counting the
+    /// monomorphic form reads from a static element layout. List arguments
+    /// and results of such an operation may be dynamic locals (addresses of
+    /// the list values).
+    dyn_elem_desc: bool = false,
     /// Exact in-range byte alignment count proved by range analysis.
     /// Only `simd_concat_shift_bytes` uses this; null retains the dynamic
     /// operation. Backends consume this fact without inspecting definitions.
@@ -1298,18 +1337,9 @@ pub const StaticDataLiteral = struct {
 };
 
 /// The reference-count helper of a `CFStmt.incref`, `decref`, or `free`:
-/// a concrete layout helper inline, or a Boxy descriptor helper whose
-/// descriptor is stored out of line.
+/// a concrete layout helper inline.
 pub const RcHelperRef = union(enum) {
     concrete: layout.RcHelper,
-    boxy: StmtRowId(BoxyDescRef),
-
-    pub fn concreteOrNull(self: RcHelperRef) ?layout.RcHelper {
-        return switch (self) {
-            .concrete => |helper| helper,
-            .boxy => null,
-        };
-    }
 };
 
 /// Whether a direct call is a producer-proven self-tail site, and the next
@@ -1317,17 +1347,20 @@ pub const RcHelperRef = union(enum) {
 /// ARC; no backend tail-call inference is required.
 pub const TailCallLink = enum(u32) {
     /// The call is not a self-tail site.
-    none = std.math.maxInt(u32),
+    none = 0,
     /// The call is the last self-tail site of its chain.
-    last = std.math.maxInt(u32) - 1,
+    last = 1,
     /// The call is a self-tail site; the value is the next site's
-    /// `CFStmtId`.
+    /// `CFStmtId` plus `first_next`.
     _,
+
+    const first_next: u32 = 2;
 
     /// The link of a self-tail site whose chain continues at `next`.
     pub fn site(next_site: ?CFStmtId) TailCallLink {
         const id = next_site orelse return .last;
-        return @fromBackingInt(@backingInt(id));
+        std.debug.assert(@backingInt(id) < max_cf_stmt_count);
+        return @fromBackingInt(@backingInt(id) + first_next);
     }
 
     pub fn isSite(self: TailCallLink) bool {
@@ -1338,25 +1371,18 @@ pub const TailCallLink = enum(u32) {
     pub fn next(self: TailCallLink) ?CFStmtId {
         std.debug.assert(self != .none);
         if (self == .last) return null;
-        return @fromBackingInt(@backingInt(self));
+        return @fromBackingInt(@backingInt(self) - first_next);
     }
 };
 
-/// The largest statement count, leaving the top two `CFStmtId` values for
-/// `TailCallLink`'s tags.
+/// The largest statement count, so every `CFStmtId` plus
+/// `TailCallLink.first_next` fits a `TailCallLink`.
 pub const max_cf_stmt_count: u32 = std.math.maxInt(u32) - 1;
 
 /// The fields of a `LiteralValue.static_data` read set only for a
 /// compile-time list of copies of one value, stored out of line.
 pub const LiteralExtra = struct {
-    /// The argument-free procedure that builds the same list fresh. ARC
-    /// chooses one form per read—the static datum when nothing the value
-    /// reaches needs it unique, the fresh build when its birth lets ARC
-    /// prove a mutating consumer's argument unique—and clears this, so no
-    /// consumer after ARC sees it set.
-    fresh_alternative: ?LirProcSpecId = null,
-    /// The list's item count, which the read's value has in either form ARC
-    /// chooses. Range proving binds it as the list's length.
+    /// The statically known list length, for range proofs.
     list_len: ?u64 = null,
 };
 
@@ -1387,85 +1413,54 @@ pub const I128Literal = struct {
     layout_idx: layout.Idx,
 };
 
-/// The payload of `LiteralValue.boxy_dynamic_num_literal`, stored out of line.
-pub const BoxyDynamicNumLiteral = struct {
-    value: i128,
-    desc: BoxyDescRef,
-    /// Encoding used when the descriptor is erased (carries no concrete
-    /// payload layout): the literal kind's default numeric layout, which
-    /// is also how the checker's defaulting encodes the values such a
-    /// literal meets.
-    default_layout: layout.Idx,
-};
-
-/// The payload of `LiteralValue.boxy_dynamic_frac_literal`, stored out of
-/// line.
-pub const BoxyDynamicFracLiteral = struct {
-    dec_bits: i128,
-    desc: BoxyDescRef,
-    /// Encoding used when the descriptor is erased and carries no concrete
-    /// payload layout.
-    default_layout: layout.Idx,
-};
-
 /// The fields of `CFStmt.assign_call_erased` other than its target and successor,
 /// stored out of line (see `StmtRowId`).
 pub const ErasedCallData = struct {
     closure: LocalId,
     args: LocalSpan,
-    /// Boxy-only layouts for runtime argument adaptation. Specialized calls
-    /// use their locals and `arg_plan` and leave this span empty.
-    arg_layouts: BoxySpan = BoxySpan.empty(),
-    /// Exact descriptors for descriptor-bearing explicit arguments, in
-    /// the callee function representation's traversal order.
-    arg_descs: LocalSpan = LocalSpan.empty(),
-    /// Keys parallel to `arg_descs` in the program's Boxy key table.
-    arg_desc_keys: BoxySpan = BoxySpan.empty(),
-    /// Descriptor requested by the callable type at this call site.
-    result_desc: ?BoxyDescRef = null,
-    /// Fresh descriptor local initialized with the descriptor governing
-    /// the value written to `target`.
-    out_desc: ?LocalId = null,
     arg_plan: ErasedCallArgsPlanId,
-    /// Consume the allocation denoted by `closure` as the destination for
-    /// an erased-callable result.
-    /// The erased callee may repack it when the returned capture payload has
-    /// the same committed size and alignment; otherwise it releases the
-    /// consumed allocation and returns a fresh one. At the machine ABI this
-    /// passes the callable data pointer as the nullable fifth argument.
+    /// Set by ARC emission, never by lowering: the call transfers one owned
+    /// unit of the allocation denoted by `closure` to the callee, because
+    /// that unit dies at the call (design.md "Destination-Passing Results
+    /// and Allocation Reuse"). The callee reads its captures out of the
+    /// transferred allocation, may repack it as an erased-callable result,
+    /// and otherwise releases it. At the machine ABI this passes the callable
+    /// data pointer as the nullable fifth argument. Without it the call
+    /// borrows `closure` and passes null.
     reuse_closure: bool = false,
-    /// Ownership source consumed by `reuse_closure`. This may be an outer
+    /// The local whose ownership unit a transfer moves. This may be an outer
     /// transparent nominal/tag wrapper of `closure`; both must denote the
     /// same erased-callable allocation, while this local carries its owned
     /// unit. Debug certification proves that allocation identity through
-    /// the exact representation-transparent producer chain.
-    reuse_source: ?LocalId = null,
+    /// the exact representation-transparent producer chain. Absent names
+    /// `closure` itself.
+    reuse_source: collections.OptionalId(LocalId) = .none,
+    /// The call's result holds exactly one erased-callable slot, so the
+    /// callee can repack a transferred allocation as its result. Such a call
+    /// is solved as demanding its closure's unit.
+    result_reuse: bool = false,
     /// Set by ARC emission on an erased call whose value the procedure
-    /// returns, as it is or after representation conversions only: the
-    /// call is left pending instead of made. The pending call owns the
-    /// reference to `closure` this statement was given, and whoever runs
-    /// it releases that reference afterwards. `target` holds no value
-    /// until a `drive` replaces it.
+    /// returns: the call is left pending instead of made. The pending call owns the
+    /// reference to `closure` this statement was given. The driver transfers
+    /// it for `reuse_closure`, otherwise releases it after the call.
+    /// `target` holds no value until a `drive` replaces it.
     deferred: bool = false,
     /// Set by the tail-drive pass: where calls pending after this
     /// statement are run.
     drive: PendingDrive = .none,
-    /// Set by the tail-drive pass on a deferred call whose value is
-    /// converted before the procedure returns it. When the call is still
-    /// pending after this statement, the procedure returns at once.
-    returns_pending: ?PendingReturn = null,
 };
 
 /// The fields of `CFStmt.assign_packed_erased_fn` other than its target and successor,
 /// stored out of line (see `StmtRowId`).
 pub const PackedErasedFnData = struct {
     proc: LirProcSpecId,
-    capture: ?LocalId,
-    capture_layout: ?layout.Idx,
+    capture: collections.OptionalId(LocalId),
+    capture_layout: collections.OptionalId(layout.Idx),
     on_drop: ErasedCallableOnDrop,
-    /// Exact descriptor of the worker result stored in compiler-private
-    /// callable metadata. Host-created callables carry no such metadata.
-    result_desc: ?BoxyDescRef = null,
+    /// Explicit retain callback for copying the inline capture.
+    on_copy: ErasedCallableOnDrop = .none,
+    /// Frozen callbacks see the runtime prefix too, without a hot-reload adapter.
+    frozen_capture_layout: collections.OptionalId(layout.Idx) = .none,
     /// Optional local containing a consumed erased callable allocation to
     /// repack. The local itself is present statically, but its runtime value
     /// may be null when an ABI caller declined to transfer ownership.
@@ -1475,124 +1470,198 @@ pub const PackedErasedFnData = struct {
     /// consumed allocation is uniquely owned at the statement. Otherwise,
     /// consumers must runtime-check uniqueness and take the fresh allocate
     /// path when the old allocation is shared.
-    reuse: ?LocalId = null,
+    reuse: collections.OptionalId(LocalId) = .none,
     reuse_unique: bool = false,
+    /// Set after ARC on a packing whose callable never outlives the frame
+    /// building it (design.md "Frame Callables"): the callable lives in
+    /// storage the procedure reserves for this statement, with the frame
+    /// marker as its reference count, so retains and releases of it do
+    /// nothing. Its capture record stays with the `capture` local, which
+    /// releases it where the callable dies. A frame packing has no `reuse`.
+    frame: bool = false,
 };
 
-/// The fields of `CFStmt.assign_boxy_desc_ref` other than its target and successor,
-/// stored out of line (see `StmtRowId`).
-pub const BoxyDescRefData = struct {
-    desc: BoxyDescRef,
-    nested_index: ?u32 = null,
-    /// Resolve the descriptor governing the allocation payload of a value
-    /// stored in this committed Box layout. This is distinct from an
-    /// ordinary nested read because Box descriptors may be box-self or
-    /// payload-direct.
-    box_payload_layout: ?layout.Idx = null,
-    tag_payload: ?BoxyTagPayloadRead = null,
-    tag_ext: bool = false,
-    tag_residual_for: ?BoxyDescRef = null,
-    captures: LocalSpan = .{ .start = 0, .len = 0 },
+/// The byte offset of word `index` of a type table whose words are
+/// `ptr_bytes` wide. The table's producer writes
+/// each word here and every consumer of `DynOp.table_entry` reads it here, so
+/// this is the one place the table format names a word's position.
+pub fn tableEntryOffset(index: u32, ptr_bytes: u32) u32 {
+    return index * ptr_bytes;
+}
+
+/// One operation of a `CFStmt.dyn` statement, stored out of line (design.md
+/// "Dynamic Values In LIR", "Type Descriptors", "Dictionaries").
+///
+/// Descriptor, plan, and type table operands are locals of `opaque_ptr`
+/// layout: a `static_data` read, or a word of the procedure's type table
+/// (`table_entry`). Descriptors, plans, and tables are immortal static data
+/// and never reference counted. A field or variant is named by its position
+/// (`DynIndex`), never by its name.
+///
+/// Ownership: an operation that defines a `view` target borrows the target
+/// from its `base` operand, as an `assign_ref` of a component does; `copy`
+/// makes its target an alias of `src`, as an `assign_ref` of a local does;
+/// `record`, `tuple`, `tag`, `list`, and `box` consume their value operands
+/// into the target, as `assign_struct`, `assign_tag`, and `assign_list` do;
+/// `eq`, `hash`, `inspect`, and `tag_discriminant` borrow their value
+/// operands; `call_erased` consumes `args` and borrows `closure`, or
+/// consumes one unit of it when the call is owned (`reuse_closure`).
+pub const DynOp = union(enum) {
+    /// Allocate the procedure's dynamic frame region and set the address of
+    /// every `frame` dynamic local. Exactly one per procedure with such
+    /// locals, after every operation its descriptors depend on and before any
+    /// use of those locals. Has no target.
+    frame_alloc,
+
+    // -- Type tables --
+
+    /// Word `index` of the type table at `table` (an `opaque_ptr` local),
+    /// read at `tableEntryOffset(index, pointer width)`. A table is
+    /// immutable static data, so every read of a word yields the same value:
+    /// a descriptor, a plan, or another table (target `opaque_ptr`), an
+    /// immortal dictionary or literal thunk (target `erased_callable`), or a
+    /// field's or variant's position (target `u32`, the word's low 32 bits
+    /// on a little-endian target, whatever its pointer width). The target
+    /// holds the word as a `static_data` literal read holds its value: image
+    /// data, whose reference counting `immortal_locals` elides.
+    table_entry: struct { table: LocalId, index: u32 },
+
+    // -- Values --
+
+    /// Copy `desc.size` bytes from `src` to the target. Reference counts are
+    /// separate (`incref`/`decref` of the target as of any alias).
+    copy: struct { src: LocalId, desc: LocalId },
+    /// Field `field_index` (its semantic index) of the record or tuple
+    /// `base` described by `desc`. The target is a `view` dynamic local, or
+    /// a closed local the field's bytes are loaded into.
+    field_addr: struct { base: LocalId, desc: LocalId, field_index: DynIndex },
+    /// Element `index` (a `u64` local) of the list `list`, whose elements
+    /// `elem_desc` describes. The caller has checked the bound.
+    list_item_addr: struct { list: LocalId, elem_desc: LocalId, index: LocalId },
+    /// The payload of the box `box`, whose payload `desc` describes.
+    box_payload_addr: struct { box: LocalId, desc: LocalId },
+    /// The discriminant (target: `u32`) of the tag union `base`.
+    tag_discriminant: struct { base: LocalId, desc: LocalId },
+    /// Payload `payload_index` of the active tag in `base`, selected by its
+    /// stored discriminant. The producer has established that this tag holds
+    /// the target's payload type (a matched arm or a known constructor).
+    /// The only payload of a tag whose payload can hold refcounted data is
+    /// read by `assign_ref` `tag_payload_struct` instead, an
+    /// ownership-complete projection (design.md "Resources Over Layouts").
+    tag_payload_addr: struct { base: LocalId, desc: LocalId, payload_index: u32 },
+    /// Build the record or tuple `desc` describes from `fields`, given in
+    /// semantic index order.
+    record: struct { desc: LocalId, fields: LocalSpan },
+    /// Build the record `desc` describes from the record `base`, which
+    /// `base_desc` describes, by the update plan `plan` (an `opaque_ptr`
+    /// local; `boxy_runtime.desc.update_value_flag`): each field the plan
+    /// gives a value takes that one of `values`, and every other field the
+    /// base's field the plan names. The operation consumes the base before
+    /// it returns and moves the replacements into the result. Supply their
+    /// ownership before entry: a replacement may borrow from the base.
+    record_update: struct { base: LocalId, base_desc: LocalId, desc: LocalId, plan: LocalId, values: LocalSpan },
+    /// Build the variant whose discriminant is `discriminant` of the tag
+    /// union `desc` describes from `payloads`.
+    tag: struct { desc: LocalId, discriminant: DynIndex, payloads: LocalSpan },
+    /// Build a list of `elems`, whose elements `elem_desc` describes.
+    list: struct { elem_desc: LocalId, elems: LocalSpan },
+    /// Box `payload`, which `desc` describes.
+    box: struct { desc: LocalId, payload: LocalId },
+    /// A box whose payload `desc` describes, zeroed: the slot of a recursive
+    /// value (design.md "Recursive values"), filled by `slot_store` once
+    /// the value is built.
+    slot_alloc: struct { desc: LocalId },
+    /// Move `value`, which `desc` describes, into the zeroed payload of the
+    /// box `slot`; the target is the filled slot. `slot` and `value` are
+    /// consumed.
+    slot_store: struct { slot: LocalId, value: LocalId, desc: LocalId },
+    /// Structural equality (target: `Bool`) honoring nominal overrides.
+    eq: struct { lhs: LocalId, rhs: LocalId, desc: LocalId },
+    /// Structural hashing of `value` into `hasher` (target: the hasher's
+    /// layout) honoring nominal overrides.
+    hash: struct { hasher: LocalId, value: LocalId, desc: LocalId },
+    /// `Str.inspect` rendering (target: `Str`) honoring nominal overrides.
+    /// `names` (an `opaque_ptr` local) is the names block of `desc`'s type,
+    /// which holds its labels and tag names (`boxy_runtime.desc.Names`;
+    /// null for a type with neither).
+    inspect: struct { value: LocalId, desc: LocalId, names: LocalId },
+    /// Call the erased callable `closure` in the uniform erased-callable ABI:
+    /// `args` holds the complete packed argument block, or is null for no
+    /// arguments. A single argument may supply the block directly: its bytes
+    /// have the same size and alignment, at offset zero. Such an operand must
+    /// have frame or caller-provided storage, not be a dynamic view that a
+    /// deferred call's pre-call releases can invalidate. ARC consumes that
+    /// operand's ownership unit as usual. The result is written to the target.
+    call_erased: struct {
+        closure: LocalId,
+        args: ?LocalId,
+        /// Set by ARC emission, never by lowering: the call transfers one
+        /// ownership unit of `closure`'s allocation to the callee through the
+        /// erased ABI's reuse channel, because that unit dies at the call
+        /// (design.md "Destination-Passing Results and Allocation Reuse").
+        /// A deferred transferring call's pending record transfers the unit
+        /// when the call is driven.
+        reuse_closure: bool = false,
+        /// The local whose ownership unit a transfer moves, which denotes
+        /// `closure`'s allocation (`lir/erased_owner.zig`). Absent names
+        /// `closure` itself.
+        reuse_source: collections.OptionalId(LocalId) = .none,
+        /// The call's result holds exactly one erased-callable slot, so the
+        /// callee can repack a transferred allocation as its result. Such a
+        /// call is solved as demanding its closure's unit.
+        result_reuse: bool = false,
+        /// Set by ARC emission on a call whose value the procedure returns:
+        /// the call is left pending instead of made, owning one reference to
+        /// `closure` and the argument record (design.md "Deferred Erased
+        /// Calls"). The target holds no value until a `drive` replaces it.
+        deferred: bool = false,
+        /// Set by the tail-drive pass: where calls pending after this
+        /// statement are run.
+        drive: PendingDrive = .none,
+    },
+    /// An erased callable of `proc` (an `erased_record` procedure) whose
+    /// capture is the dynamic record `capture`, consumed. The record's first
+    /// word is its own descriptor and its second the allocation's capture
+    /// capacity (design.md "Function Values"); the callable's `on_drop` is
+    /// the runtime's shared capture drop, which releases the record through
+    /// the first word. `reuse` is a consumed erased-callable allocation the
+    /// runtime repacks in place when it is unique (or `reuse_unique` says
+    /// ARC proved it) and the record fits its capacity; otherwise the
+    /// callable is a fresh allocation and `reuse` is released. Its runtime
+    /// value may be null, which transfers nothing.
+    ///
+    /// Set after ARC on a closure whose callable never outlives its frame
+    /// (design.md "Frame Callables"): `frame` is a `frame_callable` local,
+    /// the callable is built in its storage with the frame marker as its
+    /// reference count, and its capture record stays with `capture`, which
+    /// releases it where the callable dies. Such a closure has no `reuse`.
+    closure: struct { proc: LirProcSpecId, capture: LocalId, reuse: ?LocalId = null, reuse_unique: bool = false, frame: ?LocalId = null },
+    /// A `view` dynamic target over the bytes at `address` (an `opaque_ptr`
+    /// local), which the target's descriptor describes; it borrows from
+    /// whatever owns those bytes: `owner`, the local holding an ownership
+    /// unit of the allocation the bytes are in (an erased worker's reuse
+    /// argument for its capture record), or the address when the procedure
+    /// holds no unit of them.
+    view: struct { address: LocalId, owner: ?LocalId = null },
+    /// The value `src` (borrowed) rebuilt as an owned value by the coercion
+    /// plan `plan` (an `opaque_ptr` local; `boxy_runtime.desc.AdaptPlan`),
+    /// which converts between two descriptors of one type whose record
+    /// fields may differ in storage (design.md "Field Kinds"): a field the
+    /// destination stores in a presence slot is wrapped `#Present`, and a
+    /// presence slot it stores inline is unwrapped; the program crashes
+    /// when that slot is `#Missing`. A tag row the destination widens is
+    /// re-tagged by the plan's discriminants (design.md "Sealed Result
+    /// Rows"); a conversion between two closed types is a static conversion
+    /// worker instead.
+    adapt: struct { src: LocalId, plan: LocalId },
 };
 
-/// The fields of `CFStmt.assign_boxy_box` other than its target and successor,
-/// stored out of line (see `StmtRowId`).
-pub const BoxyBoxData = struct {
-    payload: LocalId,
-    payload_layout: layout.Idx,
-    source_desc: ?BoxyDescRef = null,
-    payload_desc: ?BoxyDescRef = null,
-    payload_mode: BoxyTransferMode = .move,
-};
-
-/// The fields of `CFStmt.assign_boxy_record_update` other than its target and successor,
-/// stored out of line (see `StmtRowId`).
-pub const BoxyRecordUpdateData = struct {
-    base: LocalId,
-    base_desc: BoxyDescRef,
-    fields: LocalId,
-    fields_layout: layout.Idx,
-    fields_desc: BoxyDescRef,
-};
-
-/// The fields of `CFStmt.assign_boxy_unbox` other than its target and successor,
-/// stored out of line (see `StmtRowId`).
-pub const BoxyUnboxData = struct {
-    source: LocalId,
-    source_desc: BoxyDescRef,
-    target_desc: ?BoxyDescRef = null,
-    target_layout: layout.Idx,
-    source_mode: BoxyTransferMode = .borrow,
-};
-
-/// The fields of `CFStmt.assign_boxy_adapt` other than its target and successor,
-/// stored out of line (see `StmtRowId`).
-pub const BoxyAdaptData = struct {
-    source: LocalId,
-    adapter: BoxyAdapterId,
-    source_desc: ?BoxyDescRef,
-    target_desc: ?BoxyDescRef,
-    source_mode: BoxyTransferMode,
-};
-
-/// The fields of `CFStmt.assign_boxy_inspect` other than its target and successor,
-/// stored out of line (see `StmtRowId`).
-pub const BoxyInspectData = struct {
-    source: LocalId,
-    source_desc: BoxyDescRef,
-    source_mode: BoxyTransferMode = .borrow,
-};
-
-/// The fields of `CFStmt.assign_boxy_eq` other than its target and successor,
-/// stored out of line (see `StmtRowId`).
-pub const BoxyEqData = struct {
-    lhs: LocalId,
-    rhs: LocalId,
-    desc: BoxyDescRef,
-};
-
-/// The fields of `CFStmt.assign_boxy_hash` other than its target and successor,
-/// stored out of line (see `StmtRowId`).
-pub const BoxyHashData = struct {
-    value: LocalId,
-    hasher: LocalId,
-    desc: BoxyDescRef,
-};
-
-/// The fields of `CFStmt.assign_boxy_tag` other than its target and successor,
-/// stored out of line (see `StmtRowId`).
-pub const BoxyTagData = struct {
-    target_desc: BoxyDescRef,
-    tag_name: BoxyNameId,
-    payload: ?LocalId = null,
-    payload_layout: layout.Idx = .zst,
-    payload_desc: ?BoxyDescRef = null,
-    payload_mode: BoxyTransferMode = .move,
-};
-
-/// The fields of `CFStmt.assign_boxy_tag_payload` other than its target and successor,
-/// stored out of line (see `StmtRowId`).
-pub const BoxyTagPayloadData = struct {
-    target_desc: ?LocalId = null,
-    source: LocalId,
-    source_desc: BoxyDescRef,
-    tag_name: BoxyNameId,
-    payload_index: u32,
-    source_mode: BoxyTransferMode = .borrow,
-};
-
-/// The fields of `CFStmt.assign_call_dict` other than its target and successor,
-/// stored out of line (see `StmtRowId`).
-pub const CallDictData = struct {
-    dict: BoxyDictRef,
-    method: names.MethodNameId,
-    method_slot: u32,
-    args: LocalSpan,
-    /// Descriptor pointer locals parallel to `args`.
-    arg_descs: LocalSpan = .empty(),
-    hidden_args: LocalSpan = .empty(),
-    result_desc: ?BoxyDescRef = null,
-    is_cold: bool = false,
+/// An integer operand of a dynamic operation: a value lowering knows, or a
+/// `u32` local holding a type table word (design.md "Type Tables"), for a
+/// position a generic body's instantiation fixes.
+pub const DynIndex = union(enum) {
+    immediate: u32,
+    local: LocalId,
 };
 
 /// The fields of `CFStmt.decref_if_initialized` other than its condition,
@@ -1643,89 +1712,6 @@ pub const CFStmt = union(enum) {
         data: StmtRowId(PackedErasedFnData),
         next: CFStmtId,
     },
-    assign_boxy_desc_ref: struct {
-        target: LocalId,
-        data: StmtRowId(BoxyDescRefData),
-        next: CFStmtId,
-    },
-    assign_boxy_dict_ref: struct {
-        target: LocalId,
-        dict: BoxyDictRef,
-        /// The frame locals a template dictionary's method slots name; the
-        /// assignment materializes the template with their values.
-        captures: LocalSpan = .{ .start = 0, .len = 0 },
-        next: CFStmtId,
-    },
-    assign_boxy_box: struct {
-        target: LocalId,
-        data: StmtRowId(BoxyBoxData),
-        next: CFStmtId,
-    },
-    /// Box a copy of the record `base`, whose layout only `base_desc`
-    /// knows, in which every field `fields_desc` names takes its value from
-    /// the `fields` record payload instead. A record update never changes a
-    /// field's type, so the result has `base`'s exact runtime representation
-    /// and descriptor. `base` is borrowed and `fields` is consumed.
-    assign_boxy_record_update: struct {
-        target: LocalId,
-        data: StmtRowId(BoxyRecordUpdateData),
-        next: CFStmtId,
-    },
-    assign_boxy_unbox: struct {
-        target: LocalId,
-        data: StmtRowId(BoxyUnboxData),
-        next: CFStmtId,
-    },
-    assign_boxy_adapt: struct {
-        target: LocalId,
-        data: StmtRowId(BoxyAdaptData),
-        next: CFStmtId,
-    },
-    assign_boxy_inspect: struct {
-        target: LocalId,
-        data: StmtRowId(BoxyInspectData),
-        next: CFStmtId,
-    },
-    /// `target` (a Bool) is whether the borrowed `lhs` and `rhs`, both stored
-    /// as `desc` describes, are equal under derived `is_eq`: each component
-    /// whose type declares its own `is_eq` compares with that method, named
-    /// by the descriptor's equality method slot.
-    assign_boxy_eq: struct {
-        target: LocalId,
-        data: StmtRowId(BoxyEqData),
-        next: CFStmtId,
-    },
-    /// `target` (a Hasher) is `hasher` fed the borrowed `value`, stored as
-    /// `desc` describes, under derived `to_hash`: each component whose type
-    /// declares its own `to_hash` hashes with that method, named by the
-    /// descriptor's hash method slot.
-    assign_boxy_hash: struct {
-        target: LocalId,
-        data: StmtRowId(BoxyHashData),
-        next: CFStmtId,
-    },
-    assign_boxy_tag: struct {
-        target: LocalId,
-        data: StmtRowId(BoxyTagData),
-        next: CFStmtId,
-    },
-    assign_boxy_tag_payload: struct {
-        target: LocalId,
-        data: StmtRowId(BoxyTagPayloadData),
-        next: CFStmtId,
-    },
-    boxy_tag_match: struct {
-        source: LocalId,
-        source_desc: StmtRowId(BoxyDescRef),
-        tag_name: BoxyNameId,
-        on_match: CFStmtId,
-        on_miss: CFStmtId,
-    },
-    assign_call_dict: struct {
-        target: LocalId,
-        data: StmtRowId(CallDictData),
-        next: CFStmtId,
-    },
     assign_low_level: struct {
         target: LocalId,
         op: LowLevel,
@@ -1743,18 +1729,13 @@ pub const CFStmt = union(enum) {
     },
     assign_struct: struct {
         target: LocalId,
+        /// One per field in checked field order; none when the target's
+        /// layout is zero-sized, which stores no field.
         fields: LocalSpan,
-        /// A static descriptor ARC adopts for the aggregate when a constructed
-        /// field carries a runtime descriptor, so the aggregate is released
-        /// through the descriptor rather than its box-free concrete layout;
-        /// `none` when there is none.
-        contents_desc: StmtRowId(BoxyDescRef) = .none,
         next: CFStmtId,
     },
     assign_tag: struct {
         target: LocalId,
-        /// The tag union's descriptor, when it carries one; `none` otherwise.
-        target_desc: StmtRowId(BoxyDescRef) = .none,
         variant_index: u32,
         discriminant: u32,
         payload: ?LocalId,
@@ -1798,6 +1779,13 @@ pub const CFStmt = union(enum) {
         message: LocalId,
         /// Source region of the `?` expression, for failure reporting.
         region: base.Region,
+    },
+    /// An operation on dynamic values, descriptors, or type tables
+    /// (`DynOp`). `target` is null only for `frame_alloc`.
+    dyn: struct {
+        target: ?LocalId,
+        data: StmtRowId(DynOp),
+        next: CFStmtId,
     },
     /// Compiler-generated impossible execution path. This is terminal.
     runtime_error: void,
@@ -1926,14 +1914,17 @@ pub const ComptimeValueRef = struct {
 
 /// What it means for generated code to fail at one statement, beyond
 /// crashing there. Every identity but a literal producer's stays meaningful in
-/// every compilation of the program (`LirStore.failureMeaning`).
+/// every compilation of the program (`LirStore.failureMeaning`): a module is
+/// named by the identity its lowering gives it
+/// (`LirStore.lowering_module_identities`), which a program's table reads back
+/// as a checked key (`Program.Result.meaningByCheckedKey`).
 pub const FailureMeaning = union(enum) {
     /// Code checking rejected and already reported.
     checked_error,
-    /// A literal conversion rejecting the literal at `checked_expr`.
+    /// A literal conversion rejecting the literal at CIR node `node`.
     literal_rejection: struct {
         module: [32]u8,
-        checked_expr: u32,
+        node: u32,
         kind: LiteralRejectionKind,
     },
     /// An exhaustiveness failure at a checked site.
@@ -1948,10 +1939,10 @@ pub const FailureMeaning = union(enum) {
     },
 };
 
-/// Return whether an erased call's reuse flag and consumed ownership source
-/// describe the same optional reuse operation.
-pub fn erasedCallReuseFieldsMatch(assign: anytype) bool {
-    return assign.reuse_closure == (assign.reuse_source != null);
+/// The local whose ownership unit an erased call transfers when its closure
+/// dies at the call: the explicit reuse source, or the closure itself.
+pub fn erasedCallOwner(assign: anytype) LocalId {
+    return assign.reuse_source.get() orelse assign.closure;
 }
 
 /// What a procedure body contains, recorded by whoever emitted its statements.
@@ -1965,7 +1956,7 @@ pub fn erasedCallReuseFieldsMatch(assign: anytype) bool {
 /// introduces a shape into a body it rewrites sets that shape's flag itself.
 /// Debug builds verify the superset property by also running each pass on
 /// the procedures its shapes excluded.
-pub const ProcShapes = packed struct(u16) {
+pub const ProcShapes = packed struct(u32) {
     /// A direct call to the procedure itself, in any position.
     self_call: bool = false,
     /// A loop: a join reached again by a back edge, whether lowered from a
@@ -1976,7 +1967,8 @@ pub const ProcShapes = packed struct(u16) {
     interned_call_result: bool = false,
     /// A direct call whose result is a string.
     str_call: bool = false,
-    /// A local assigned static data or a packed byte literal.
+    /// A local assigned static data (a static-data literal, or a word of a
+    /// type table) or a packed byte literal.
     static_literal: bool = false,
     /// A box allocation.
     box_box: bool = false,
@@ -2001,10 +1993,17 @@ pub const ProcShapes = packed struct(u16) {
     /// A checked integer division or remainder, whose divisor a value-range
     /// proof can show nonzero.
     checked_division: bool = false,
-    _padding: u1 = 0,
+    /// A local assigned a string literal.
+    str_literal: bool = false,
+    /// An erased call, whose reuse source is resolved once every rewrite
+    /// before ARC has run.
+    erased_call: bool = false,
+    /// A function value packing, which may be built in its frame.
+    erased_pack: bool = false,
+    reserved: u14 = 0,
 
     pub fn merged(self: ProcShapes, other: ProcShapes) ProcShapes {
-        return @bitCast(@as(u16, @bitCast(self)) | @as(u16, @bitCast(other)));
+        return @bitCast(@as(u32, @bitCast(self)) | @as(u32, @bitCast(other)));
     }
 };
 
@@ -2019,69 +2018,43 @@ pub const LirProcSpec = struct {
     /// and emission policy; equal revisions across separate lowers prove nothing.
     native_code_revision: u64 = 0,
     args: LocalSpan,
-    /// Producer-authored provenance for a function normalized from an
-    /// iterator pipeline. Dev-only structural fusion consumes this bit; it
-    /// must never infer the scope from symbols or LIR body shape.
-    iterator_fusion_scope: bool = false,
     /// Hidden erased-callable ownership input. Every erased-callable ABI proc
     /// records its final argument here, regardless of whether its result can
     /// reuse the allocation. Its local has erased-callable layout so ARC always
     /// consumes a non-null transfer; its runtime pointer may be null when the
     /// caller declines reuse. Internal Roc-ABI destination variants preserve
     /// this marker when they forward the same input.
-    erased_reuse_arg: ?LocalId = null,
+    erased_reuse_arg: collections.OptionalId(LocalId) = .none,
     /// Packed explicit-argument layout required by the erased-callable ABI.
-    erased_call_args: ?ErasedCallArgsPlanId = null,
+    erased_call_args: collections.OptionalId(ErasedCallArgsPlanId) = .none,
     /// Complete producer-authored inventory, unique and sorted by LocalId.
     /// Passes adding fresh locals must preserve this ordering.
     frame_locals: LocalSpan = LocalSpan.empty(),
     join_points: JoinPointSpan = JoinPointSpan.empty(),
-    body: ?CFStmtId = null,
+    body: collections.OptionalId(CFStmtId) = .none,
+    /// Where the body's rows lie, from lowering until the procedure-local
+    /// rewrites finish (`LirStore.procBodyChunks`); empty otherwise.
+    body_chunks: BodyChunkSpan = BodyChunkSpan.empty(),
     ret_layout: layout.Idx,
-    /// Exact descriptor source for a descriptor-governed return value.
-    /// Dictionary dispatch thunks consume this directly; backends never derive
-    /// it by inspecting the procedure body.
-    ret_desc: ?BoxyDescRef = null,
-    /// Frame-local descriptor source produced while this procedure executes.
-    /// Internal direct calls expose it through `assign_call.out_desc`; it is
-    /// intentionally separate from externally resolvable `ret_desc`.
-    runtime_ret_desc: ?LocalId = null,
-    /// Keyed byte offsets of hidden descriptor fields in this erased worker's
-    /// capture value, in increasing (argument, descriptor) key order.
-    erased_arg_desc_offsets: BoxySpan = .{},
-    /// Boxy-only layouts for runtime argument adaptation. Specialized workers
-    /// carry their exact ABI in argument locals and `erased_call_args`.
-    erased_arg_layouts: BoxySpan = .{},
-    /// Hidden descriptor parameters supplied for this erased invocation, in
-    /// increasing (argument, descriptor) key order.
-    erased_arg_desc_params: BoxySpan = .{},
     /// Hidden capture-pointer parameter for an erased callable procedure.
-    erased_capture_arg: ?LocalId = null,
-    /// Capture layout of this erased worker's callable values that compile-time
-    /// evaluation froze into static data. No packing statement builds those
-    /// values, so backends register the worker with the Boxy runtime at
-    /// startup, for the capture this layout describes.
-    static_erased_capture_layout: ?layout.Idx = null,
+    erased_capture_arg: collections.OptionalId(LocalId) = .none,
+    /// For a procedure whose result is dynamic (`ret_layout` is the dynamic
+    /// layout): the `result` dynamic local addressing the storage the caller
+    /// passes after the explicit arguments.
+    dyn_result: collections.OptionalId(LocalId) = .none,
     abi: ProcAbi = .roc,
-    /// This callable can be invoked as an external function pointer before a
-    /// normal Roc root runs, so its entry must initialize the embedded Boxy
-    /// runtime before executing the body.
-    boxy_runtime_entry: bool = false,
+    /// The emission unit a direct call must share with this procedure to
+    /// demand an ownership variant of it.
+    emission_unit: EmissionUnit = .program,
     /// This closed proc exists only so target static-data materialization can
     /// execute its exact post-layout construction. Runtime backends register
     /// and emit only ordinary procedures.
     is_static_initializer: bool = false,
     /// Hosted call ABI metadata, when this proc is provided by the platform.
-    hosted: ?HostedProc = null,
-    /// Set when the object cache provides this proc's code: the proc has no
-    /// body here, its `identity` names the cache entry, and its `rc_*`
-    /// fields carry the ownership signature the entry was compiled with.
+    hosted: OptionalHostedProc = .none,
+    /// The procedure is supplied by another emission unit. Its `rc_*` fields
+    /// carry the ownership facts declared by that unit.
     external: bool = false,
-    /// For an `external` proc, the object-cache key its entry was served
-    /// under, which locates the entry's artifact. Its identity cannot: a
-    /// procedure named by site has one identity for every version of its
-    /// code.
-    cache_key: ?[32]u8 = null,
     /// For a procedure whose identity names its template by site rather than
     /// content (`Mono.FnTemplate.site_identity`): its identity together with
     /// its module's content key, which names its code. Cached code of the
@@ -2097,27 +2070,35 @@ pub const LirProcSpec = struct {
     /// procedure's current body; ARC pins its base signature to the one its
     /// types determine (`Lowerer.markStableSignatures`).
     stable_signature: bool = false,
-    /// The Monotype function this procedure lowers, which keys the producer's
-    /// summary of the compile-time roots its code reads
-    /// (`SpecComptimeReads.fnReads`); null for a procedure no Monotype
-    /// function names.
-    source_monotype_fn: ?u32 = null,
-    /// Checked defining module for an app-independent direct template offer.
-    /// Null keeps generated, nested, and app-dependent code program-scoped.
-    cache_provider_module: ?[32]u8 = null,
-    /// Set on an `external` proc whose cache entry is a linked object rather
-    /// than spliced code: callers reach it through its C-ABI entry
-    /// (`ProcIdentity.writeCAbiEntryName`), classified from its argument and
-    /// return layouts by `layout.abi`.
-    c_abi_entry: bool = false,
+    /// Set with `external` on a procedure another object of the same link
+    /// defines (design.md "Per-Module Output"): it has no body here, its
+    /// symbol (`ProcIdentity.writeSymbolName`) is an undefined reference the
+    /// linker resolves, and callers reach it with the backend's own Roc
+    /// convention, exactly as they reach a procedure compiled beside them.
+    /// Its `rc_*` fields carry the signature the defining object solved.
+    linked: bool = false,
+    /// A procedure this object defines for other objects of the link: its
+    /// symbol has global binding and it is a root of reachability and ARC.
+    exported: bool = false,
+    /// Set by `.boxy` lowering on a worker another module's object may call:
+    /// an exported worker of a module unit, or a program's worker of the
+    /// kinds a module unit exports. ARC selects the same cross-unit base and
+    /// outcome conventions whether or not the worker has a linker export.
+    module_worker: bool = false,
     /// Exact self-tail sites produced by LIR construction, consumed by TRMC/TCE.
-    tail_calls: ?TailCalls = null,
+    tail_calls: OptionalTailCalls = .none,
     /// Set by the tail-drive pass on an erased-callable procedure with an
     /// `unless_caller_drives` statement: its entry records whether the
     /// erased-call runtime made the call.
     reads_caller_drives: bool = false,
+    /// Set by the tail-drive pass on a procedure with a statement that defers
+    /// an erased call or makes a call that can leave one pending. The
+    /// procedure has a pending cell: its caller's (`takesPendingCell`), the
+    /// runtime's, or one in its own frame.
+    uses_pending_cell: bool = false,
     /// Producer-owned tail-drive summary. Cached bodies retain this fact so
-    /// callers make a pending erased call before reading its result.
+    /// callers make a pending erased call before reading its result, and
+    /// pass the cell it goes in (`takesPendingCell`).
     may_leave_pending: bool = false,
     /// Tail-recursion rewrite applied by the TRMC pass, if any.
     tail_transform: TailTransform = .none,
@@ -2126,14 +2107,20 @@ pub const LirProcSpec = struct {
     /// passed in memory to a frame-replacing call cannot live in the frame
     /// being replaced, so a backend that passes arguments that way gives
     /// every member of a group one storage contract for them.
-    tail_group: ?TailGroupId = null,
+    tail_group: collections.OptionalId(TailGroupId) = .none,
+    /// Whether this procedure takes a tail carry (`takesTailCarry`). ARC sets
+    /// it on dynamic-parameter members of a group that relocates storage.
+    /// Wholly forwarding groups need no owner to pass or release. A body-less
+    /// `external` proc gets the value its object published, because the
+    /// group is a fact of bodies only the defining unit holds.
+    tail_carry: bool = false,
     /// What the body contains, for pass admission.
     shapes: ProcShapes = .{},
     /// Explicit native-stack probing requirement for this proc.
     stack_probe: StackProbe = .default,
     /// Final ARC ownership signature persisted for indirect runtime dispatch.
     /// Ordinary direct calls have this information in their rewritten call
-    /// sites; dictionary thunks register it with the Boxy runtime explicitly.
+    /// sites.
     rc_borrowed_params: u64 = 0,
     rc_ret_borrowed: bool = false,
     rc_ret_lenders: u64 = 0,
@@ -2149,26 +2136,56 @@ pub const LirProcSpec = struct {
     rc_ret_unique: bool = false,
     rc_ret_unique_fields: u64 = 0,
     rc_ret_conditions: U32Span = U32Span.empty(),
-    /// The inline plan inlines this proc's body at its direct calls, so it has
-    /// a procedure only where a call could not inline it or it is a value. A
-    /// program that takes a cache hit for it before inlining (a pack program
-    /// takes hits during specialization) could not inline it, so the object
-    /// cache never offers it.
-    inlined_at_calls: bool = false,
-    /// Set by ARC on a solved base proc when a call to it may demand an
-    /// ownership variant emitted from its body (an owned field take, outcome
-    /// restitution, a same-SCC tail transfer, or, under mode specialization,
-    /// a born-unique seed or an owned return). An object-cache entry carries
-    /// only the base signature and no body, so a proc with this bit set is
-    /// never offered as one.
-    rc_variant_demandable: bool = false,
+    /// The outcome table of the outcome-restitution variant this procedure's
+    /// object publishes (design.md "Outcome-Conditioned Argument
+    /// Restitution", emission units), as one discriminant word and one
+    /// restituted-parameter mask word per row, sorted by discriminant; empty
+    /// when it publishes none. ARC sets it on a published exported worker,
+    /// whose object always emits that variant, and a body-less `external`
+    /// proc gets it back from the export record, so a call in any unit may
+    /// demand the variant (`ProcIdentity.ownershipVariant` names it).
+    rc_outcomes: U32Span = U32Span.empty(),
+    /// Bit `i` set: parameter `i` is a function value this procedure never
+    /// lets outlive its call (design.md "Frame Callables"), so a caller may
+    /// pass it a callable built in the caller's own frame. Solved after ARC
+    /// for a procedure with a body (`FrameCallables.solveParams`); a
+    /// body-less `external` proc gets the mask its object published.
+    nonescaping_fn_params: u64 = 0,
+    /// Bit `i` set: some call may hand parameter `i`'s callable over to
+    /// its callee through the erased ABI's reuse channel, whose body then
+    /// finds the captures unshared when the callable dies there. A caller
+    /// keeps a callable whose captures hold reference-counted data on the
+    /// heap for such a parameter, so a capture the body updates is still
+    /// updated in place. Solved and published with `nonescaping_fn_params`.
+    capture_reuse_fn_params: u64 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(LirProcSpec) == 256);
+    }
 
     /// The body ARC analyzes and places reference counts in. A static
     /// initializer is construction-only LIR that the static data
     /// materializer evaluates and no backend emits, so nothing calls it and a
     /// reference count in it would never run: ARC sees it as having none.
     pub fn arcBody(self: *const LirProcSpec) ?CFStmtId {
-        return if (self.is_static_initializer) null else self.body;
+        return if (self.is_static_initializer) null else self.body.get();
+    }
+
+    /// Whether direct calls pass this procedure the cell it leaves a pending
+    /// call in, as a hidden parameter after every other. Only Roc code calls
+    /// such a procedure. One anything else can enter makes its own pending
+    /// calls, and an erased-callable one reads the cell from its invocation.
+    pub fn takesPendingCell(self: LirProcSpec) bool {
+        return self.abi == .roc and self.may_leave_pending;
+    }
+
+    /// Whether this procedure takes a tail carry: a hidden parameter after
+    /// its arguments and dynamic result holding the storage a frame-replacing
+    /// call moved its dynamic arguments into, because their bytes lived in
+    /// the frame it replaced. The procedure releases its carry when it
+    /// returns, or transfers it on a `transfer` edge. Ordinary callers pass null.
+    pub fn takesTailCarry(self: LirProcSpec) bool {
+        return self.abi == .roc and self.tail_carry;
     }
 };
 
@@ -2182,23 +2199,6 @@ test "a statement occupies one 32-byte slot" {
 test "Symbol size and alignment" {
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(Symbol));
     try std.testing.expectEqual(@as(usize, 8), @alignOf(Symbol));
-}
-
-test "RcHelper distinguishes concrete layout helpers from boxy descriptor helpers" {
-    const concrete = RcHelper.fromConcrete(.{ .op = .incref, .layout_idx = .str });
-    const concrete_key = concrete.concreteOrNull() orelse return error.TestExpectedEqual;
-    try std.testing.expectEqual(layout.RcOp.incref, concrete_key.op);
-    try std.testing.expectEqual(layout.Idx.str, concrete_key.layout_idx);
-
-    const boxy = RcHelper{ .boxy = .{ .static = @fromBackingInt(@intCast(7)) } };
-    try std.testing.expect(boxy.concreteOrNull() == null);
-    switch (boxy) {
-        .boxy => |desc| switch (desc) {
-            .static => |id| try std.testing.expectEqual(@as(u32, 7), @backingInt(id)),
-            .local, .runtime, .dict_method_hidden => return error.TestExpectedEqual,
-        },
-        .concrete => return error.TestExpectedEqual,
-    }
 }
 
 /// Original evaluated failure site, retained when a frozen value propagates a crash.

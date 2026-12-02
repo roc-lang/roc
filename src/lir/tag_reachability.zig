@@ -25,11 +25,10 @@ pub fn run(result: *LirProgram.Result) Allocator.Error!void {
     try pass.run();
 }
 
-const payload_struct_slot = std.math.maxInt(u32);
-
 const PayloadSlot = struct {
     variant: u32,
-    payload: u32,
+    /// The payload field read; absent for a read of the whole payload struct.
+    payload: collections.OptionalU32,
 };
 
 /// Known discriminants of a tag value. Discriminants below 64 are bits of
@@ -203,7 +202,7 @@ const Pass = struct {
     fn seedBoundaries(self: *Pass) Allocator.Error!void {
         for (0..self.store.procSpecCount()) |proc_index| {
             const proc = self.store.getProcSpecImmediate(@fromBackingInt(@intCast(@as(u32, @intCast(proc_index)))));
-            if (proc.body == null or proc.hosted != null) {
+            if (proc.body == .none or proc.hosted.get() != null) {
                 _ = self.proc_returns[proc_index].markAll(self.allocator);
             }
             const args = self.store.getLocalSpan(proc.args);
@@ -220,7 +219,7 @@ const Pass = struct {
             changed = false;
             for (0..self.store.procSpecCount()) |proc_index| {
                 const proc = self.store.getProcSpecImmediate(@fromBackingInt(@intCast(@as(u32, @intCast(proc_index)))));
-                const body = proc.body orelse continue;
+                const body = proc.body.get() orelse continue;
                 if (try self.analyzeProc(@fromBackingInt(@intCast(@as(u32, @intCast(proc_index)))), body)) {
                     changed = true;
                 }
@@ -248,14 +247,7 @@ const Pass = struct {
                 if (callee_index >= self.proc_returns.len) tagReachabilityInvariant("callee proc id exceeded proc table");
                 return try self.localInfoMut(s.target).mergeFrom(self.allocator, &self.proc_returns[callee_index]);
             },
-            .assign_call_erased => |inline_s| {
-                const s = self.store.stmtRow(inline_s.data);
-                var changed = self.localInfoMut(inline_s.target).markAll(self.allocator);
-                if (s.out_desc) |out_desc| {
-                    if (self.localInfoMut(out_desc).markAll(self.allocator)) changed = true;
-                }
-                return changed;
-            },
+            .assign_call_erased => |s| return self.localInfoMut(s.target).markAll(self.allocator),
             .assign_struct => |s| return try self.localInfoMut(s.target).addConstruction(self.allocator, stmt_id),
             .assign_tag => |s| {
                 const target = self.localInfoMut(s.target);
@@ -269,22 +261,10 @@ const Pass = struct {
             inline .init_uninitialized,
             .assign_literal,
             .assign_packed_erased_fn,
-            .assign_boxy_desc_ref,
-            .assign_boxy_dict_ref,
-            .assign_boxy_box,
-            .assign_boxy_record_update,
-            .assign_boxy_unbox,
-            .assign_boxy_adapt,
-            .assign_boxy_inspect,
-            .assign_boxy_eq,
-            .assign_boxy_hash,
-            .assign_boxy_tag,
-            .assign_boxy_tag_payload,
-            .assign_call_dict,
             .assign_low_level,
             .assign_list,
             => |s| return self.localInfoMut(s.target).markAll(self.allocator),
-            .boxy_tag_match,
+            .dyn => |s| return if (s.target) |target| self.localInfoMut(target).markAll(self.allocator) else false,
             .store_struct,
             .store_tag,
             .debug,
@@ -316,11 +296,11 @@ const Pass = struct {
             .field => self.mergeFieldRead(target, op.source, op.index),
             .tag_payload => self.mergePayloadRead(target, op.source, .{
                 .variant = op.tag_discriminant,
-                .payload = op.index,
+                .payload = .some(op.index),
             }),
             .tag_payload_struct => self.mergePayloadRead(target, op.source, .{
                 .variant = op.tag_discriminant,
-                .payload = payload_struct_slot,
+                .payload = .none,
             }),
         };
     }
@@ -354,9 +334,9 @@ const Pass = struct {
             const stmt = self.store.getCFStmtImmediate(construction);
             if (stmt.* != .assign_tag or stmt.assign_tag.discriminant != slot.variant) continue;
             const payload = stmt.assign_tag.payload orelse continue;
-            if (slot.payload == payload_struct_slot) {
-                if (try self.localInfoMut(target).mergeFrom(self.allocator, self.localInfo(payload))) changed = true;
-            } else if (try self.mergeFieldFromInfo(target, self.localInfo(payload), slot.payload)) {
+            if (slot.payload.get()) |field_index| {
+                if (try self.mergeFieldFromInfo(target, self.localInfo(payload), field_index)) changed = true;
+            } else if (try self.localInfoMut(target).mergeFrom(self.allocator, self.localInfo(payload))) {
                 changed = true;
             }
         }
@@ -388,8 +368,8 @@ const Pass = struct {
             defer kept.deinit(self.allocator);
             for (0..branches.len) |index| {
                 const branch = GuardedList.at(branches, index);
-                if (branch.value > std.math.maxInt(u32)) continue;
-                if (tags.contains(@intCast(branch.value))) {
+                const tag = std.math.cast(u32, branch.value) orelse continue;
+                if (tags.contains(tag)) {
                     try kept.append(self.allocator, branch);
                 }
             }
@@ -439,7 +419,7 @@ const Pass = struct {
 
         for (0..self.store.procSpecCount()) |proc_index| {
             const proc = self.store.getProcSpecPtr(@fromBackingInt(@intCast(@as(u32, @intCast(proc_index)))));
-            if (proc.body) |body| proc.body = self.resolveRedirect(body);
+            if (proc.body.get()) |body| proc.body = .some(self.resolveRedirect(body));
             const join_points = self.store.getJoinPointSpanMut(proc.join_points);
             for (0..join_points.len) |index| {
                 const join_point = GuardedList.atPtr(join_points, index);
@@ -543,7 +523,7 @@ test "tag reachability bypasses call result and direct payload switches" {
         .name = LIR.Symbol.fromRaw(1),
         .identity = LIR.ProcIdentity.forTest(8),
         .args = LIR.LocalSpan.empty(),
-        .body = callee_body,
+        .body = .some(callee_body),
         .ret_layout = f.outer_layout,
     }, .none);
 
@@ -591,7 +571,7 @@ test "tag reachability bypasses call result and direct payload switches" {
         .name = LIR.Symbol.fromRaw(2),
         .identity = LIR.ProcIdentity.forTest(3),
         .args = try store.addLocalSpan(&[_]LIR.LocalId{caller_ret}),
-        .body = caller_body,
+        .body = .some(caller_body),
         .ret_layout = f.inner_layout,
     }, .none);
     try f.result.root_procs.append(testing.allocator, caller);
@@ -652,7 +632,7 @@ test "tag reachability tracks per-payload tags through payload structs" {
         .name = LIR.Symbol.fromRaw(4),
         .identity = LIR.ProcIdentity.forTest(7),
         .args = LIR.LocalSpan.empty(),
-        .body = callee_body,
+        .body = .some(callee_body),
         .ret_layout = outer_layout,
     }, .none);
 
@@ -686,7 +666,7 @@ test "tag reachability tracks per-payload tags through payload structs" {
         .name = LIR.Symbol.fromRaw(5),
         .identity = LIR.ProcIdentity.forTest(2),
         .args = LIR.LocalSpan.empty(),
-        .body = caller_body,
+        .body = .some(caller_body),
         .ret_layout = f.inner_layout,
     }, .none);
     try f.result.root_procs.append(testing.allocator, caller);
@@ -807,7 +787,7 @@ test "tag reachability preserves nested tag variants extracted across a loop joi
         .name = LIR.Symbol.fromRaw(11),
         .identity = LIR.ProcIdentity.forTest(6),
         .args = LIR.LocalSpan.empty(),
-        .body = body,
+        .body = .some(body),
         .ret_layout = f.inner_layout,
     }, .none);
     try f.result.root_procs.append(testing.allocator, proc);
@@ -860,7 +840,7 @@ test "tag reachability removes impossible explicit branches from multi-value set
         .name = LIR.Symbol.fromRaw(3),
         .identity = LIR.ProcIdentity.forTest(5),
         .args = LIR.LocalSpan.empty(),
-        .body = body,
+        .body = .some(body),
         .ret_layout = f.inner_layout,
     }, .none);
     try f.result.root_procs.append(testing.allocator, proc);
@@ -918,7 +898,7 @@ test "tag reachability keeps unrelated live discriminant reads" {
         .name = LIR.Symbol.fromRaw(6),
         .identity = LIR.ProcIdentity.forTest(4),
         .args = LIR.LocalSpan.empty(),
-        .body = body,
+        .body = .some(body),
         .ret_layout = .u16,
     }, .none);
     try f.result.root_procs.append(testing.allocator, proc);
@@ -960,7 +940,7 @@ test "tag reachability retains branches for arg-derived tags" {
         .name = LIR.Symbol.fromRaw(7),
         .identity = LIR.ProcIdentity.forTest(3),
         .args = try store.addLocalSpan(&[_]LIR.LocalId{arg}),
-        .body = body,
+        .body = .some(body),
         .ret_layout = f.outer_layout,
     }, .none);
     try f.result.root_procs.append(testing.allocator, proc);
@@ -984,12 +964,12 @@ test "tag reachability retains branches for hosted call results" {
         .name = LIR.Symbol.fromRaw(8),
         .identity = LIR.ProcIdentity.forTest(2),
         .args = LIR.LocalSpan.empty(),
-        .body = null,
+        .body = .none,
         .ret_layout = f.outer_layout,
-        .hosted = .{
+        .hosted = .some(.{
             .symbol = try store.insertString("roc_test_hosted"),
             .dispatch_index = 0,
-        },
+        }),
     }, .none);
 
     const result = try f.local(f.outer_layout);
@@ -1017,7 +997,7 @@ test "tag reachability retains branches for hosted call results" {
         .name = LIR.Symbol.fromRaw(9),
         .identity = LIR.ProcIdentity.forTest(1),
         .args = LIR.LocalSpan.empty(),
-        .body = body,
+        .body = .some(body),
         .ret_layout = f.outer_layout,
     }, .none);
     try f.result.root_procs.append(testing.allocator, proc);
@@ -1066,7 +1046,7 @@ test "tag reachability retains branches for erased call results" {
         .name = LIR.Symbol.fromRaw(10),
         .identity = LIR.ProcIdentity.forTest(1),
         .args = try store.addLocalSpan(&[_]LIR.LocalId{closure}),
-        .body = body,
+        .body = .some(body),
         .ret_layout = f.outer_layout,
     }, .none);
     try f.result.root_procs.append(testing.allocator, proc);
