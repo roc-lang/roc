@@ -63,7 +63,7 @@ replayed in Debug).
 
 Raw-byte targets (`tokenize`, `parse`, `canonicalize`) read their input as Roc
 source, so a reproducer keeps its meaning. Generator targets (`format`,
-`typecheck`, `build`, `build-errors`) turn input bytes into a program through
+`check-syntax`, `typecheck`, `build`, `build-errors`) turn input bytes into a program through
 the generator's sequence of decisions: when that order changes, the same bytes
 generate a different program and an old reproducer no longer tests its bug.
 Their corpora therefore hold only fixed byte patterns that smoke-test the
@@ -105,7 +105,8 @@ reachable:
   per module and compiles each with a backend, so `.boxy` at `--opt=dev`
   mirrors `roc run --no-cache` instead, on the host target: a dev run without a
   cache lowers the whole program.
-- `fuzz-typecheck` reads the strategy from its first input byte, and
+- `fuzz-typecheck` and `fuzz-check-syntax` read the strategy from their first
+  input byte, and
   `fuzz-canonicalize` from its last byte, which is not part of the source. A
   Roc file ending in a newline selects `.boxy`, the `roc check` default.
 

@@ -64,6 +64,9 @@ Available fuzz targets:
 - `fuzz-tokenize` - Tokenizer testing
 - `fuzz-canonicalize` - Canonicalization testing
 - `fuzz-typecheck` - Type checking generated well-typed Roc programs
+- `fuzz-check-syntax` - `roc check` on the generator behind `fuzz-format`: mostly ill-typed modules that use nearly all of Roc's syntax, with a crash-only oracle
+- `fuzz-build` - Building generated well-typed apps against a generated platform
+- `fuzz-build-errors` - Lowering generated programs with expressions written at a wrong type, which must still lower
 
 ## Generating a Corpus
 
@@ -125,7 +128,7 @@ Use the matching repro executable for each fuzz target, for example:
 ```
 
 The repro executables include extra debug output and full stack traces. The
-build, typecheck and canonicalize repros also print the compiler configuration
+build, build-errors, typecheck, check-syntax and canonicalize repros also print the compiler configuration
 the input selects, as the `roc` command it mirrors.
 
 ## Minimizing Test Cases

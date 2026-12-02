@@ -56,7 +56,7 @@ jobs:
 
       # Replays the checked-in corpus (test/fuzzing/corpus/<target>/: seeds
       # and past crash reproducers) through every fuzz target's repro
-      # executable, build-errors included. Deterministic, unlike the
+      # executable, build-errors and check-syntax included. Deterministic, unlike the
       # SHA-derived input this replaced.
       - name: Replay the fuzz corpus
         run: zig build run-test-fuzz-corpus
@@ -100,7 +100,7 @@ jobs:
       - name: Link every fuzz executable
         run: |
           set -euo pipefail
-          for target in tokenize parse format canonicalize typecheck build build-errors; do
+          for target in tokenize parse format canonicalize typecheck build build-errors check-syntax; do
             zig build -Dfuzz -Doptimize=ReleaseSafe -Dtarget=native-native-gnu -Dsystem-afl "build-fuzz-${target}"
           done
 
