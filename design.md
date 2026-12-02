@@ -18140,7 +18140,11 @@ Other solved-graph mutations:
   over every settled tag and record row normalizes the rows that repeat a
   label; rows with invalid content or conflicting occurrences are set to `err`
   after every diagnostic has snapshotted the graph, so no checked module data
-  can contain an invalid row.
+  can contain an invalid row. A tag row whose open tail also ends a record row
+  is invalid content: a row variable is one kind of row, and a variable that
+  is only ever a row's tail (a rigid written as both `{ ..a }` and `[A, ..a]`)
+  is never unified with either row's structure. Alias declarations, which no
+  value reaches, apply the same rule in `validateAliasRows`.
 - `omitRowLabels` (`setVarContent`)—policy: Row Union Normalization
   (above). Rewrites the row part holding an outer copy of a repeated label to
   omit it, after relating the occurrences through ordinary unification.

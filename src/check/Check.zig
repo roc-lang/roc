@@ -10238,6 +10238,18 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
     defer invalid_rows.deinit(self.gpa);
     var repeating_rows: std.ArrayListUnmanaged(Var) = .empty;
     defer repeating_rows.deinit(self.gpa);
+    // A row variable is a record row or a tag-union row, never both. Unifying
+    // a variable with structure of one kind and then the other is already a
+    // mismatch, but a variable that ends two rows as their open tail is never
+    // unified with either row's structure: a rigid written as both `{ ..a }`
+    // and `[A, ..a]` reaches here with no diagnostic. Each record row's open
+    // tail maps to the first record row ending at it, and each tag row ending
+    // at an open tail waits until every record row has been seen.
+    var record_row_tails: collections.DenseMapUnmanaged(Var, Var) = .empty;
+    defer record_row_tails.deinit(self.gpa);
+    const TagRowTail = struct { row: Var, tail: Var, repeats: bool };
+    var tag_row_tails: std.ArrayListUnmanaged(TagRowTail) = .empty;
+    defer tag_row_tails.deinit(self.gpa);
 
     for (row_roots.items) |row_root| {
         seen_names.clearRetainingCapacity();
@@ -10248,6 +10260,7 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
         };
         var current = row_root;
         var invalid_at: ?Var = null;
+        var open_tail: ?Var = null;
         var repeats = false;
 
         while (true) {
@@ -10288,10 +10301,28 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
                         .tag_union, .empty_record, .empty_tag_union, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => break,
                     },
                 },
-                .flex, .rigid, .err => break,
+                .flex, .rigid => {
+                    open_tail = resolved.var_;
+                    break;
+                },
+                .err => break,
                 .field_presence => {
                     invalid_at = resolved.var_;
                     break;
+                },
+            }
+        }
+
+        if (open_tail) |tail| {
+            std.debug.assert(invalid_at == null);
+            switch (row_kind) {
+                .fields => {
+                    const entry = try record_row_tails.getOrPut(self.gpa, tail);
+                    if (!entry.found_existing) entry.value_ptr.* = row_root;
+                },
+                .tags => {
+                    try tag_row_tails.append(self.gpa, .{ .row = row_root, .tail = tail, .repeats = repeats });
+                    continue;
                 },
             }
         }
@@ -10307,6 +10338,26 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
             try repeating_rows.append(self.gpa, row_root);
         }
     }
+
+    // A tag row whose open tail also ends a record row is invalid exactly as
+    // if that tail had been unified with the record row: the tag row's
+    // extension is a record. The tag row is blamed and recovered, so the
+    // shared tail is left the tail of record rows alone.
+    for (tag_row_tails.items) |tag_row| {
+        if (record_row_tails.get(tag_row.tail)) |record_row| {
+            const problem_idx = try self.reportInvalidRow(.tag_union, record_row, env, self.getRegionAt(tag_row.row), .none);
+            self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.types.actual_var = tag_row.row;
+            self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.actual_region = self.getRegionAt(tag_row.row);
+            try invalid_rows.append(self.gpa, tag_row.row);
+        } else if (tag_row.repeats) {
+            try repeating_rows.append(self.gpa, tag_row.row);
+        }
+    }
+    std.mem.sort(Var, repeating_rows.items, {}, struct {
+        fn lessThan(_: void, a: Var, b: Var) bool {
+            return @backingInt(a) < @backingInt(b);
+        }
+    }.lessThan);
 
     // Row roots are in ascending var order, so normalization order, and
     // therefore every diagnostic, is independent of traversal order.
@@ -30708,6 +30759,11 @@ const AliasRowFrame = union(enum) {
 /// contributes. Field names collected so far live in a run of
 /// `alias_row_names` starting at `names_base`.
 const RecordRowFrame = struct {
+    /// The record this row starts at.
+    row: Var,
+    /// The flex or rigid variable the row's extension chain ends at, once the
+    /// chain has been exhausted.
+    open_tail: ?Var = null,
     names_base: u32,
     fields: types_mod.RecordField.SafeMultiList.Range,
     idx: u32 = 0,
@@ -30727,6 +30783,11 @@ const RecordRowFrame = struct {
 /// contributes. Tag names collected so far live in a run of `alias_row_names`
 /// starting at `names_base`.
 const TagRowFrame = struct {
+    /// The tag union this row starts at.
+    row: Var,
+    /// The flex or rigid variable the row's extension chain ends at, once the
+    /// chain has been exhausted.
+    open_tail: ?Var = null,
     names_base: u32,
     tags: types_mod.Tag.SafeMultiList.Range,
     idx: u32 = 0,
@@ -30762,6 +30823,13 @@ fn validateAliasRowsHelp(
         frames.items.len = frames_base;
         self.truncateAliasRowNames(names_base);
     }
+    // A row variable is a record row or a tag-union row, never both; see
+    // `validateSettledValueRows`. Each record row's open tail maps to the
+    // first record row ending at it, checked once every row has been seen.
+    var record_row_tails: collections.DenseMapUnmanaged(Var, Var) = .empty;
+    defer record_row_tails.deinit(self.gpa);
+    var tag_row_tails: std.ArrayListUnmanaged(struct { row: Var, tail: Var }) = .empty;
+    defer tag_row_tails.deinit(self.gpa);
     try frames.append(self.gpa, .{ .node = root_var });
 
     while (frames.items.len > frames_base) {
@@ -30778,6 +30846,11 @@ fn validateAliasRowsHelp(
                 switch (try self.stepRecordRow(frame, env, region)) {
                     .suspended => {},
                     .finished => {
+                        // A finished step pushed nothing, so `frame` is still the top.
+                        if (frame.open_tail) |tail| {
+                            const entry = try record_row_tails.getOrPut(self.gpa, tail);
+                            if (!entry.found_existing) entry.value_ptr.* = frame.row;
+                        }
                         frames.items.len -= 1;
                         self.truncateAliasRowNames(row_names_base);
                     },
@@ -30789,12 +30862,20 @@ fn validateAliasRowsHelp(
                 switch (try self.stepTagRow(frame, env, region)) {
                     .suspended => {},
                     .finished => {
+                        // A finished step pushed nothing, so `frame` is still the top.
+                        if (frame.open_tail) |tail| try tag_row_tails.append(self.gpa, .{ .row = frame.row, .tail = tail });
                         frames.items.len -= 1;
                         self.truncateAliasRowNames(row_names_base);
                     },
                     .failed => return false,
                 }
             },
+        }
+    }
+    for (tag_row_tails.items) |tag_row| {
+        if (record_row_tails.get(tag_row.tail)) |record_row| {
+            _ = try self.failAliasRow(.tag_union, record_row, env, region);
+            return false;
         }
     }
     return true;
@@ -30824,6 +30905,7 @@ fn stepAliasRowNode(
             },
             .record => |record| {
                 try self.alias_row_frames.append(self.gpa, .{ .record_row = .{
+                    .row = resolved.var_,
                     .names_base = @intCast(self.alias_row_names.items.len),
                     .fields = record.fields,
                     .ext = record.ext,
@@ -30832,6 +30914,7 @@ fn stepAliasRowNode(
             },
             .tag_union => |tag_union| {
                 try self.alias_row_frames.append(self.gpa, .{ .tag_row = .{
+                    .row = resolved.var_,
                     .names_base = @intCast(self.alias_row_names.items.len),
                     .tags = tag_union.tags,
                     .report_var = tag_union.ext,
@@ -30977,7 +31060,11 @@ fn stepRecordRow(self: *Self, frame: *RecordRowFrame, env: *Env, region: Region)
                                 return try self.failAliasRow(.record, current, env, region);
                             },
                         },
-                        .flex, .rigid, .field_presence, .err => return .finished,
+                        .flex, .rigid => {
+                            frame.open_tail = resolved.var_;
+                            return .finished;
+                        },
+                        .field_presence, .err => return .finished,
                     }
                 }
             },
@@ -31068,6 +31155,7 @@ fn stepTagRow(self: *Self, frame: *TagRowFrame, env: *Env, region: Region) Alloc
                         },
                         .flex, .rigid => {
                             try self.types.requireTagRow(current);
+                            frame.open_tail = resolved.var_;
                             return .finished;
                         },
                         .field_presence, .err => return .finished,
