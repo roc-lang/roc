@@ -5757,16 +5757,69 @@ fn add_fuzz_target(
     tracy: ?[]const u8,
     name: []const u8,
 ) void {
+    // Two lanes per target. The main lane (`fuzz-<name>`, `repro-<name>`)
+    // compiles the fuzzed compiler ReleaseSafe for throughput. The Debug lane
+    // (`fuzz-<name>-debug`, `repro-<name>-debug`) compiles it Debug, so every
+    // `builtin.mode == .debug` cross-check (the ARC certifier, the LIR store
+    // and Monotype identity checks, ...) runs and the developer-diagnostic
+    // variables are honored. It is far slower per execution, so it is a second,
+    // lower-volume lane, built only on request rather than by `zig build -Dfuzz`.
+    const lanes = [_]FuzzLane{
+        .{
+            .suffix = "",
+            // Work around instrumentation bugs on mac without giving up perf on linux.
+            .fuzz_optimize = if (target.result.os.tag == .macos) .debug else .safe,
+            .repro_optimize = optimize,
+            .default_build = true,
+        },
+        .{ .suffix = "-debug", .fuzz_optimize = .debug, .repro_optimize = .debug, .default_build = false },
+    };
+    for (lanes) |lane| {
+        addFuzzLane(b, fuzz, build_afl, use_system_afl, vendored_afl, no_bin, run_args, target, roc_modules, compiled_builtins_module, write_compiled_builtins, tracy, name, lane);
+    }
+}
+
+/// One build of a fuzz target: the fuzz object's optimize mode and the names
+/// its steps and executables get.
+const FuzzLane = struct {
+    /// Appended to `fuzz-<name>`, `repro-<name>` and their step names.
+    suffix: []const u8,
+    /// The optimize mode of the fuzzed code, in both the AFL++ executable and
+    /// the repro executable.
+    fuzz_optimize: OptimizeMode,
+    /// The optimize mode of the repro executable's own command line driver.
+    repro_optimize: OptimizeMode,
+    /// Whether `zig build` installs this lane's repro executable and
+    /// `zig build -Dfuzz` its AFL++ executable. Otherwise only the lane's own
+    /// `build-*` and `run-*` steps build them.
+    default_build: bool,
+};
+
+fn addFuzzLane(
+    b: *std.Build,
+    fuzz: bool,
+    build_afl: bool,
+    use_system_afl: bool,
+    vendored_afl: ?VendoredAfl,
+    no_bin: bool,
+    run_args: []const []const u8,
+    target: ResolvedTarget,
+    roc_modules: modules.RocModules,
+    compiled_builtins_module: *std.Build.Module,
+    write_compiled_builtins: *Step.WriteFile,
+    tracy: ?[]const u8,
+    name: []const u8,
+    lane: FuzzLane,
+) void {
     // We always include the repro scripts (no dependencies).
     // We only include the fuzzing scripts if `-Dfuzz` is set.
     const root_source_file = b.path(b.fmt("test/fuzzing/fuzz-{s}.zig", .{name}));
     const fuzz_obj = b.addObject(.{
-        .name = b.fmt("{s}_obj", .{name}),
+        .name = b.fmt("{s}{s}_obj", .{ name, lane.suffix }),
         .root_module = b.createModule(.{
             .root_source_file = root_source_file,
             .target = target,
-            // Work around instrumentation bugs on mac without giving up perf on linux.
-            .optimize = if (target.result.os.tag == .macos) .debug else .safe,
+            .optimize = lane.fuzz_optimize,
         }),
     });
     configureBackend(fuzz_obj, target);
@@ -5774,8 +5827,11 @@ fn add_fuzz_target(
     fuzz_obj.root_module.link_libc = true;
     fuzz_obj.root_module.stack_check = false;
     // Enable coverage instrumentation for AFL++ when building fuzz targets.
+    // Only the LLVM backend emits it: a Debug object built by Zig's
+    // self-hosted backend would have no `__sancov_guards` section to link.
     if (fuzz and build_afl) {
         fuzz_obj.sanitize_coverage_trace_pc_guard = true;
+        fuzz_obj.use_llvm = true;
     }
 
     roc_modules.addAll(fuzz_obj);
@@ -5783,16 +5839,16 @@ fn add_fuzz_target(
     fuzz_obj.step.dependOn(&write_compiled_builtins.step);
     add_tracy(b, roc_modules.build_options, fuzz_obj, target, false, tracy);
 
-    const name_exe = b.fmt("fuzz-{s}", .{name});
-    const name_repro = b.fmt("repro-{s}", .{name});
-    const build_repro_step = b.step(b.fmt("build-repro-{s}", .{name}), b.fmt("Build fuzz reproduction for {s}", .{name}));
-    const run_repro_step = b.step(b.fmt("run-repro-{s}", .{name}), b.fmt("Run fuzz reproduction for {s}", .{name}));
+    const name_exe = b.fmt("fuzz-{s}{s}", .{ name, lane.suffix });
+    const name_repro = b.fmt("repro-{s}{s}", .{ name, lane.suffix });
+    const build_repro_step = b.step(b.fmt("build-repro-{s}{s}", .{ name, lane.suffix }), b.fmt("Build fuzz reproduction for {s}{s}", .{ name, lane.suffix }));
+    const run_repro_step = b.step(b.fmt("run-repro-{s}{s}", .{ name, lane.suffix }), b.fmt("Run fuzz reproduction for {s}{s}", .{ name, lane.suffix }));
     const repro_exe = b.addExecutable(.{
         .name = name_repro,
         .root_module = b.createModule(.{
             .root_source_file = b.path("test/fuzzing/fuzz-repro.zig"),
             .target = target,
-            .optimize = optimize,
+            .optimize = lane.repro_optimize,
             .link_libc = true,
         }),
     });
@@ -5800,11 +5856,29 @@ fn add_fuzz_target(
     repro_exe.root_module.addImport("fuzz_test", fuzz_obj.root_module);
     repro_exe.root_module.addImport("build_options", roc_modules.build_options);
 
-    _ = install_and_run(b, no_bin, repro_exe, null, build_repro_step, run_repro_step, run_args);
+    if (lane.default_build) {
+        _ = install_and_run(b, no_bin, repro_exe, null, build_repro_step, run_repro_step, run_args);
+    } else {
+        // Only this lane's own steps build it, so a plain `zig build` (and a
+        // `-Dno-bin` check, which would type-check the same sources again)
+        // does not compile another copy of the compiler per fuzz target.
+        run_repro_step.dependOn(build_repro_step);
+        if (no_bin) {
+            build_repro_step.dependOn(&repro_exe.step);
+        } else {
+            const install_repro = b.addInstallArtifact(repro_exe, .{});
+            build_repro_step.dependOn(&install_repro.step);
+            const run_repro = b.addRunArtifact(repro_exe);
+            run_repro.step.dependOn(&install_repro.step);
+            if (run_args.len != 0) run_repro.addArgs(run_args);
+            run_repro.addPassthruArgs();
+            run_repro_step.dependOn(&run_repro.step);
+        }
+    }
 
     if (fuzz and build_afl and !no_bin) {
-        const fuzz_step = b.step(b.fmt("build-fuzz-{s}", .{name}), b.fmt("Build fuzz executable for {s}", .{name}));
-        b.default_step.dependOn(fuzz_step);
+        const fuzz_step = b.step(b.fmt("build-fuzz-{s}{s}", .{ name, lane.suffix }), b.fmt("Build fuzz executable for {s}{s}", .{ name, lane.suffix }));
+        if (lane.default_build) b.default_step.dependOn(fuzz_step);
 
         // Both paths link Zig's own pc-guard instrumentation against
         // afl-compiler-rt.o, so no afl-cc has to read Zig's LLVM bitcode
@@ -5812,15 +5886,15 @@ fn add_fuzz_target(
         // Linux, the build requires the gnu ABI (`-Dtarget=native-native-gnu`)
         // so the distro's glibc afl-compiler-rt.o links.
         const fuzz_exe = if (use_system_afl)
-            addSystemAflFuzzExe(b, target, .safe, fuzz_obj) orelse return
+            addSystemAflFuzzExe(b, target, lane.fuzz_optimize, fuzz_obj) orelse return
         else blk: {
             const afl = vendored_afl orelse return;
             fuzz_step.dependOn(afl.tools);
-            break :blk linkAflFuzzExe(b, target, .safe, afl.afl_kit, afl.compiler_rt, fuzz_obj);
+            break :blk linkAflFuzzExe(b, target, lane.fuzz_optimize, afl.afl_kit, afl.compiler_rt, fuzz_obj);
         };
         const install_fuzz = b.addInstallBinFile(fuzz_exe, name_exe);
         fuzz_step.dependOn(&install_fuzz.step);
-        b.getInstallStep().dependOn(&install_fuzz.step);
+        if (lane.default_build) b.getInstallStep().dependOn(&install_fuzz.step);
     }
 }
 
