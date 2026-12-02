@@ -487,6 +487,77 @@ fn formatExprNode(fmt: *Formatter) FormatAstError!void {
     Formatter.discardRegion((try fmt.formatExprWithInfo(@fromBackingInt(@intCast(fmt.ast.root_node_idx)))).region);
 }
 
+/// Whether an ordered header or `exposing` entry named `a_name` (node
+/// `a_node`) sorts before one named `b_name`: uppercase names first, then by
+/// bytes, then in source order.
+fn orderedBefore(a_name: []const u8, a_node: u32, b_name: []const u8, b_node: u32) bool {
+    const a_upper = a_name.len > 0 and std.ascii.isUpper(a_name[0]);
+    const b_upper = b_name.len > 0 and std.ascii.isUpper(b_name[0]);
+    if (a_upper != b_upper) return a_upper;
+    const order = std.mem.order(u8, a_name, b_name);
+    return if (order == .eq) a_node < b_node else order == .lt;
+}
+
+/// Where an ordered entry's name is: in the source, or in the
+/// collection's name buffer when it is pieced together from several tokens.
+const OrderedName = union(enum) {
+    source: []const u8,
+    pooled: struct { start: usize, end: usize },
+
+    fn resolve(name: OrderedName, pool: []const u8) []const u8 {
+        return switch (name) {
+            .source => |text| text,
+            .pooled => |span| pool[span.start..span.end],
+        };
+    }
+};
+
+fn orderedName(ast: *const AST, comptime T: type, idx: T, pool: *std.ArrayList(u8)) FormatAstError!OrderedName {
+    if (T == AST.ExposedItem.Idx) {
+        const item = ast.store.getExposedItem(idx);
+        switch (item) {
+            inline .lower_ident, .upper_ident, .upper_ident_star => |ident, tag| {
+                const qualifiers = ast.store.tokenSlice(ident.qualifiers);
+                const base_name = std.mem.trimStart(u8, ast.resolve(ident.ident), ".");
+                if (qualifiers.len == 0 and tag != .upper_ident_star) return .{ .source = base_name };
+                const start = pool.items.len;
+                for (qualifiers) |qualifier| {
+                    try pool.appendSlice(ast.gpa, std.mem.trimStart(u8, ast.resolve(qualifier), "."));
+                    try pool.append(ast.gpa, '.');
+                }
+                try pool.appendSlice(ast.gpa, base_name);
+                if (tag == .upper_ident_star) try pool.appendSlice(ast.gpa, ".*");
+                return .{ .pooled = .{ .start = start, .end = pool.items.len } };
+            },
+            .malformed => return error.ParsingFailed,
+        }
+    } else {
+        const token = if (T == AST.RecordField.Idx)
+            ast.store.getRecordField(idx).name
+        else if (T == AST.RequiresEntry.Idx)
+            ast.store.getRequiresEntry(idx).entrypoint_name
+        else if (T == AST.SymbolMapEntry.Idx)
+            ast.store.getSymbolMapEntry(idx).symbol
+        else
+            @compileError("unsupported ordered header item");
+        return .{ .source = ast.resolve(token) };
+    }
+}
+
+/// Which of the header's dependency-record entries pins a compiler version
+/// that formatting with `options` replaces with the running compiler's own,
+/// if any.
+fn rocVersionUpgrade(ast: *const AST, header: AST.Header, options: Options) ?Formatter.RocVersionUpgrade {
+    const current = options.compiler_version orelse return null;
+    const field_idx = switch (header) {
+        inline .app, .package, .platform => |h| h.roc_version,
+        .module, .hosted, .type_module, .default_app, .malformed => null,
+    } orelse return null;
+    const pinned = ast.rocVersionText(field_idx) orelse return null;
+    if (!base.roc_version.shouldUpgrade(pinned, current)) return null;
+    return .{ .field = field_idx, .version = current };
+}
+
 /// Formatter for the roc parse ast.
 const Formatter = struct {
     const TypeLayout = enum(u8) {
@@ -1362,59 +1433,9 @@ const Formatter = struct {
             trailing: SourceGap,
 
             fn lessThan(_: void, a: @This(), b: @This()) bool {
-                const a_upper = a.name.len > 0 and std.ascii.isUpper(a.name[0]);
-                const b_upper = b.name.len > 0 and std.ascii.isUpper(b.name[0]);
-                if (a_upper != b_upper) return a_upper;
-                const order = std.mem.order(u8, a.name, b.name);
-                return if (order == .eq) @backingInt(a.idx) < @backingInt(b.idx) else order == .lt;
+                return orderedBefore(a.name, @backingInt(a.idx), b.name, @backingInt(b.idx));
             }
         };
-    }
-
-    /// Where an ordered entry's name is: in the source, or in the
-    /// collection's name buffer when it is pieced together from several tokens.
-    const OrderedName = union(enum) {
-        source: []const u8,
-        pooled: struct { start: usize, end: usize },
-
-        fn resolve(name: OrderedName, pool: []const u8) []const u8 {
-            return switch (name) {
-                .source => |text| text,
-                .pooled => |span| pool[span.start..span.end],
-            };
-        }
-    };
-
-    fn orderedName(fmt: *Formatter, comptime T: type, idx: T, pool: *std.ArrayList(u8)) FormatAstError!OrderedName {
-        if (T == AST.ExposedItem.Idx) {
-            const item = fmt.ast.store.getExposedItem(idx);
-            switch (item) {
-                inline .lower_ident, .upper_ident, .upper_ident_star => |ident, tag| {
-                    const qualifiers = fmt.ast.store.tokenSlice(ident.qualifiers);
-                    const base_name = std.mem.trimStart(u8, fmt.ast.resolve(ident.ident), ".");
-                    if (qualifiers.len == 0 and tag != .upper_ident_star) return .{ .source = base_name };
-                    const start = pool.items.len;
-                    for (qualifiers) |qualifier| {
-                        try pool.appendSlice(fmt.ast.gpa, std.mem.trimStart(u8, fmt.ast.resolve(qualifier), "."));
-                        try pool.append(fmt.ast.gpa, '.');
-                    }
-                    try pool.appendSlice(fmt.ast.gpa, base_name);
-                    if (tag == .upper_ident_star) try pool.appendSlice(fmt.ast.gpa, ".*");
-                    return .{ .pooled = .{ .start = start, .end = pool.items.len } };
-                },
-                .malformed => return error.ParsingFailed,
-            }
-        } else {
-            const token = if (T == AST.RecordField.Idx)
-                fmt.ast.store.getRecordField(idx).name
-            else if (T == AST.RequiresEntry.Idx)
-                fmt.ast.store.getRequiresEntry(idx).entrypoint_name
-            else if (T == AST.SymbolMapEntry.Idx)
-                fmt.ast.store.getSymbolMapEntry(idx).symbol
-            else
-                @compileError("unsupported ordered header item");
-            return .{ .source = fmt.ast.resolve(token) };
-        }
     }
 
     fn flushSourceGap(fmt: *Formatter, gap: SourceGap, spacing: CommentSpacing) error{WriteFailed}!void {
@@ -1480,7 +1501,7 @@ const Formatter = struct {
             const gap = fmt.ast.env.source[gap_start..gap_end];
             const line_end = std.mem.findScalar(u8, gap, '\n') orelse gap.len;
             const inline_end = if (std.mem.findScalar(u8, gap[0..line_end], '#') != null) gap_start + line_end else gap_start;
-            names.appendAssumeCapacity(try fmt.orderedName(T, idx, &name_pool));
+            names.appendAssumeCapacity(try orderedName(&fmt.ast, T, idx, &name_pool));
             entries.appendAssumeCapacity(.{
                 .idx = idx,
                 .name = undefined,
@@ -3995,14 +4016,7 @@ const Formatter = struct {
     /// Which of the header's dependency-record entries pins a compiler version
     /// that this compiler should replace with its own, if any.
     fn plannedRocVersionUpgrade(fmt: *Formatter, header: AST.Header) ?RocVersionUpgrade {
-        const current = fmt.options.compiler_version orelse return null;
-        const field_idx = switch (header) {
-            inline .app, .package, .platform => |h| h.roc_version,
-            .module, .hosted, .type_module, .default_app, .malformed => null,
-        } orelse return null;
-        const pinned = fmt.ast.rocVersionText(field_idx) orelse return null;
-        if (!base.roc_version.shouldUpgrade(pinned, current)) return null;
-        return .{ .field = field_idx, .version = current };
+        return rocVersionUpgrade(&fmt.ast, header, fmt.options);
     }
 
     fn formatPackageDependencyRecord(fmt: *Formatter, packages_idx: AST.Collection.Idx, platform_idx: ?AST.RecordField.Idx) FormatAstError!void {
@@ -5884,55 +5898,339 @@ pub fn moduleFmtsStableWithOptions(gpa: std.mem.Allocator, input: []const u8, de
 }
 
 /// Errors of `moduleFmtsStablePreservingAst`.
-pub const FormatPreservingAstError = FormatTestError || std.Io.Writer.Error || error{AstChanged};
+pub const FormatPreservingAstError = FormatTestError || std.Io.Writer.Error || error{
+    /// The formatted source parses to a different tree than the input once
+    /// the formatter's deliberate rewrites are applied to both.
+    AstChanged,
+    /// The bytes of some string or character literal segment changed.
+    StringContentChanged,
+    /// A formatted line ends in whitespace outside a multiline string.
+    TrailingWhitespace,
+    /// The formatted source nests grouping parentheses directly inside each
+    /// other more deeply than the input does.
+    GroupingsDeepened,
+};
 
-/// `moduleFmtsStable`, also checking that the formatted source parses to the
-/// same tree as `input`, so the formatter kept its meaning: stability alone
-/// accepts output that reparses differently, but stably. Grouping
-/// parentheses, which the formatter adds and removes, are not compared. Only
-/// for inputs the formatter changes in no other way, such as by dropping a
-/// redundant `return`.
+/// `moduleFmtsStable`, also checking with `formattingPreservesMeaning` that
+/// the formatter kept the module's meaning: stability alone accepts output
+/// that reparses differently, but stably.
 pub fn moduleFmtsStablePreservingAst(gpa: std.mem.Allocator, input: []const u8, debug: bool) FormatPreservingAstError![]const u8 {
-    const formatted = try moduleFmtsStable(gpa, input, debug);
+    return moduleFmtsStablePreservingAstWithOptions(gpa, input, debug, .{});
+}
+
+/// `moduleFmtsStablePreservingAst`, formatting with `options`.
+pub fn moduleFmtsStablePreservingAstWithOptions(gpa: std.mem.Allocator, input: []const u8, debug: bool, options: Options) FormatPreservingAstError![]const u8 {
+    const formatted = try moduleFmtsStableWithOptions(gpa, input, debug, options);
     errdefer gpa.free(formatted);
-    const input_tree = try ungroupedSExpr(gpa, input);
-    defer gpa.free(input_tree);
-    const formatted_tree = try ungroupedSExpr(gpa, formatted);
-    defer gpa.free(formatted_tree);
-    std.testing.expectEqualStrings(input_tree, formatted_tree) catch return error.AstChanged;
+    try formattingPreservesMeaning(gpa, input, formatted, options, debug);
     return formatted;
 }
 
-/// The parse tree of a module without source positions, with every grouping
-/// (a compact one-element tuple) replaced by the expression it groups.
-fn ungroupedSExpr(gpa: std.mem.Allocator, source: []const u8) (Allocator.Error || std.Io.Writer.Error)![]u8 {
-    var env = try ModuleEnv.init(gpa, source);
+/// Checks that `formatted`, the result of formatting `input` with `options`,
+/// means what `input` means:
+///
+/// - every string and character literal segment keeps its bytes;
+/// - the two parse to the same tree, without source positions, once the
+///   formatter's deliberate rewrites (`normalizeDeliberateRewrites`) are
+///   applied to both;
+/// - no line of `formatted` ends in whitespace outside a multiline string;
+/// - `formatted` nests grouping parentheses directly inside each other no
+///   more deeply than `input` does, or than one level.
+pub fn formattingPreservesMeaning(gpa: std.mem.Allocator, input: []const u8, formatted: []const u8, options: Options, debug: bool) FormatPreservingAstError!void {
+    if (try trailingWhitespaceOutsideStrings(gpa, formatted)) |offset| {
+        if (debug) std.debug.print("Trailing whitespace at offset {d} of the formatted source\n", .{offset});
+        return error.TrailingWhitespace;
+    }
+
+    // Upgrading a stale `roc` version pin rewrites one string literal; the
+    // input is compared with that rewrite already applied.
+    const expected_source = try sourceWithRocPinUpgraded(gpa, input, options);
+    defer gpa.free(expected_source);
+    var expected = try MeaningSummary.init(gpa, expected_source);
+    defer expected.deinit(gpa);
+    var actual = try MeaningSummary.init(gpa, formatted);
+    defer actual.deinit(gpa);
+
+    if (!sameMultiset(expected.literals.items, actual.literals.items)) {
+        if (debug) {
+            for (expected.literals.items) |text| std.debug.print("input literal: \"{f}\"\n", .{std.zig.fmtString(text)});
+            for (actual.literals.items) |text| std.debug.print("formatted literal: \"{f}\"\n", .{std.zig.fmtString(text)});
+        }
+        return error.StringContentChanged;
+    }
+    if (actual.nested_groupings > @max(expected.nested_groupings, 1)) {
+        if (debug) std.debug.print("Directly nested groupings: input {d}, formatted {d}\n", .{ expected.nested_groupings, actual.nested_groupings });
+        return error.GroupingsDeepened;
+    }
+    if (!std.mem.eql(u8, expected.tree, actual.tree)) {
+        if (debug) std.debug.print("Input tree:\n==========\n{s}\n==========\n\nFormatted tree:\n==========\n{s}\n==========\n\n", .{ expected.tree, actual.tree });
+        return error.AstChanged;
+    }
+}
+
+/// `input` with the header's `roc` version pin replaced by the running
+/// compiler's version when formatting with `options` upgrades it
+/// (`rocVersionUpgrade`). Caller owns the returned slice.
+fn sourceWithRocPinUpgraded(gpa: std.mem.Allocator, input: []const u8, options: Options) Allocator.Error![]u8 {
+    var env = try ModuleEnv.init(gpa, input);
     defer env.deinit();
     const ast = try parse.file(gpa, &env.common);
     defer ast.deinit();
+    const header = ast.store.getHeader(ast.store.getFile().header);
+    const upgrade = rocVersionUpgrade(ast, header, options) orelse return gpa.dupe(u8, input);
+    const value = ast.store.getRecordField(upgrade.field).value.supplied;
+    const token = ast.tokens.resolve(ast.store.singleStringPartToken(value).?);
+    return std.mem.concat(gpa, u8, &.{ input[0..token.start.offset], upgrade.version, input[token.end.offset..] });
+}
 
-    const nodes = &ast.store.nodes;
-    for (0..nodes.len()) |i| {
-        const idx: AST.Expr.Idx = @fromBackingInt(@as(u32, @intCast(i)));
-        if (nodes.get(@fromBackingInt(@as(u32, @intCast(i)))).tag != .tuple) continue;
-        var inner = idx;
-        while (nodes.get(@fromBackingInt(@backingInt(inner))).tag == .tuple and
-            ast.store.getCollectionLayout(inner) == .compact)
-        {
-            const items = ast.store.exprSlice(ast.store.getExpr(inner).tuple.items);
-            if (items.len != 1) break;
-            inner = items[0];
+/// What `formattingPreservesMeaning` compares between a module's source
+/// before and after formatting.
+const MeaningSummary = struct {
+    /// The normalized parse tree, without source positions.
+    tree: []u8,
+    /// The source text of every string part and character literal token.
+    /// Borrowed from the source.
+    literals: std.ArrayList([]const u8),
+    /// The most groupings nested directly inside each other.
+    nested_groupings: u32,
+
+    fn init(gpa: std.mem.Allocator, source: []const u8) FormatPreservingAstError!MeaningSummary {
+        var env = try ModuleEnv.init(gpa, source);
+        defer env.deinit();
+        const ast = try parse.file(gpa, &env.common);
+        defer ast.deinit();
+
+        var literals: std.ArrayList([]const u8) = .empty;
+        errdefer literals.deinit(gpa);
+        for (ast.tokens.tokens.items(.tag), 0..) |tag, index| {
+            switch (tag) {
+                .StringPart, .MalformedStringPart, .SingleQuote, .MalformedSingleQuote => {
+                    const region = ast.tokens.resolve(@intCast(index));
+                    try literals.append(gpa, source[region.start.offset..region.end.offset]);
+                },
+                else => {},
+            }
         }
-        if (inner != idx) nodes.set(@fromBackingInt(@as(u32, @intCast(i))), nodes.get(@fromBackingInt(@backingInt(inner))));
+
+        const nested_groupings = nestedGroupings(ast);
+        try normalizeDeliberateRewrites(gpa, ast);
+
+        var tree = base.SExprTree.init(gpa);
+        defer tree.deinit();
+        try ast.store.getFile().pushToSExprTree(gpa, &env.common, ast, &tree);
+        var output: std.Io.Writer.Allocating = .init(gpa);
+        errdefer output.deinit();
+        try tree.toStringPretty(&output.writer, .skip_linecol);
+        return .{ .tree = try output.toOwnedSlice(), .literals = literals, .nested_groupings = nested_groupings };
     }
 
-    var tree = base.SExprTree.init(gpa);
-    defer tree.deinit();
-    try ast.store.getFile().pushToSExprTree(gpa, &env.common, ast, &tree);
-    var output: std.Io.Writer.Allocating = .init(gpa);
-    errdefer output.deinit();
-    try tree.toStringPretty(&output.writer, .skip_linecol);
-    return output.toOwnedSlice();
+    fn deinit(summary: *MeaningSummary, gpa: std.mem.Allocator) void {
+        gpa.free(summary.tree);
+        summary.literals.deinit(gpa);
+    }
+};
+
+/// Whether `a` and `b` hold the same byte strings, in any order: the
+/// formatter sorts some header entries, which carry string literals with them.
+fn sameMultiset(a: [][]const u8, b: [][]const u8) bool {
+    if (a.len != b.len) return false;
+    std.mem.sort([]const u8, a, {}, lessThanBytes);
+    std.mem.sort([]const u8, b, {}, lessThanBytes);
+    for (a, b) |x, y| {
+        if (!std.mem.eql(u8, x, y)) return false;
+    }
+    return true;
+}
+
+/// The grouped expression or type of a grouping node: a compact one-element
+/// expression tuple, or a parenthesized type. Null for any other node.
+fn groupedNode(ast: *const AST, node: u32) ?u32 {
+    const nodes = &ast.store.nodes;
+    switch (nodes.get(@fromBackingInt(node)).tag) {
+        .tuple => {
+            const idx: AST.Expr.Idx = @fromBackingInt(node);
+            if (ast.store.getCollectionLayout(idx) != .compact) return null;
+            const items = ast.store.exprSlice(ast.store.getExpr(idx).tuple.items);
+            return if (items.len == 1) @backingInt(items[0]) else null;
+        },
+        .ty_parens => return @backingInt(ast.store.getTypeAnno(@fromBackingInt(node)).parens.anno),
+        else => return null,
+    }
+}
+
+/// The length of the longest chain of groupings each directly inside the
+/// previous one, as in `((x))`.
+fn nestedGroupings(ast: *const AST) u32 {
+    var longest: u32 = 0;
+    for (0..ast.store.nodeCount()) |i| {
+        var depth: u32 = 0;
+        var node: u32 = @intCast(i);
+        while (groupedNode(ast, node)) |inner| : (node = inner) depth += 1;
+        longest = @max(longest, depth);
+    }
+    return longest;
+}
+
+/// Rewrite `ast` in place so that it reads the same as the tree formatting
+/// would produce from it, undoing every deliberate formatter rewrite that
+/// changes the parse tree. Applied to both sides of a comparison, so a
+/// rewrite the formatter skips is not reported, only one that changes
+/// meaning. Each rewrite here must preserve meaning on its own.
+///
+/// Deliberate rewrites that need no normalization, because the parse tree
+/// printed without source positions does not record them:
+///
+/// - carriage returns, which the tokenizer reads as trivia;
+/// - a legacy `->` call, which parses to the same pipe node as `|>`; the
+///   parentheses the migration adds are groupings;
+/// - an empty `exposing []` on an import and an empty `hosted {}` or
+///   `requires {}` in a platform header, which the tree does not record;
+/// - layout, comments, separators and trailing commas.
+///
+/// The `roc` version pin upgrade rewrites a string literal, and is applied to
+/// the input source instead (`sourceWithRocPinUpgraded`).
+fn normalizeDeliberateRewrites(gpa: std.mem.Allocator, ast: *AST) FormatAstError!void {
+    const nodes = &ast.store.nodes;
+
+    // Formatting drops an anonymous tag-union `..` that means what its
+    // absence means (`open_rows.zig`). This reads the tree as parsed, so it
+    // runs before anything else changes it.
+    {
+        var discard_buf: [256]u8 = undefined;
+        var discard = std.Io.Writer.Discarding.init(&discard_buf);
+        var fmt = try Formatter.init(ast.*, &discard.writer, .{});
+        defer fmt.deinit();
+        var open_rows = try OpenRows.init(gpa, &fmt.ast);
+        defer open_rows.deinit();
+        try fmt.formatFileWithOpenRows(&open_rows);
+        for (0..ast.store.nodeCount()) |i| {
+            if (!open_rows.isRedundant(@fromBackingInt(@as(u32, @intCast(i))))) continue;
+            nodes.field(.data)[i].rhs = @bitCast(AST.TypeAnno.ExtRhs{ .ext_kind = 0 });
+        }
+    }
+
+    // Formatting drops the keyword of a redundant `return`
+    // (design.md "Redundant explicit returns"). Parsing records them by node,
+    // so this also runs before any node changes.
+    var redundant = ast.redundant_returns.iterator(.{});
+    while (redundant.next()) |i| {
+        switch (nodes.field(.tag)[i]) {
+            // A statement keeps its operand, so `return x` becomes `x`.
+            .@"return" => nodes.field(.tag)[i] = .expr,
+            .return_expr => {
+                var operand = nodes.field(.data)[i].lhs;
+                while (nodes.field(.tag)[operand] == .return_expr and ast.redundant_returns.isSet(operand)) {
+                    operand = nodes.field(.data)[operand].lhs;
+                }
+                nodes.set(@fromBackingInt(@as(u32, @intCast(i))), nodes.get(@fromBackingInt(operand)));
+            },
+            else => unreachable, // parsing marks only return statements and expressions
+        }
+    }
+
+    // Formatting adds and removes grouping parentheses where precedence or
+    // layout calls for them. Each node's grouped node may itself be a
+    // grouping that a later index replaces, so the chain is followed here.
+    for (0..ast.store.nodeCount()) |i| {
+        var inner: u32 = @intCast(i);
+        while (groupedNode(ast, inner)) |next| inner = next;
+        if (inner != i) nodes.set(@fromBackingInt(@as(u32, @intCast(i))), nodes.get(@fromBackingInt(inner)));
+    }
+
+    // Formatting drops a pipe target's direct empty argument list, which
+    // contributes no arguments beyond the piped value: `x |> f()` is
+    // `x |> f`. Not when the callee is itself a call, since `x |> f()()`
+    // calls what `f()` returns.
+    for (0..ast.store.nodeCount()) |i| {
+        const tag = nodes.field(.tag)[i];
+        if (tag != .arrow_call and tag != .arrow_method_call) continue;
+        const right = nodes.field(.data)[i].rhs;
+        if (nodes.field(.tag)[right] != .apply) continue;
+        const apply = ast.store.getExpr(@fromBackingInt(right)).apply;
+        if (apply.args.span.len != 0) continue;
+        switch (ast.store.getExpr(apply.@"fn")) {
+            .apply, .method_call, .nominal_apply => continue,
+            else => nodes.set(@fromBackingInt(right), nodes.get(@fromBackingInt(@backingInt(apply.@"fn")))),
+        }
+    }
+
+    // Formatting sorts header lists and `exposing` lists by name
+    // (`formatOrderedCollection`).
+    switch (ast.store.getHeader(ast.store.getFile().header)) {
+        .app => |a| {
+            try sortOrderedCollection(gpa, ast, AST.ExposedItem.Idx, ast.store.exposedItemSlice(.{ .span = ast.store.getCollection(a.provides).span }));
+            try sortOrderedCollection(gpa, ast, AST.RecordField.Idx, ast.store.recordFieldSlice(.{ .span = ast.store.getCollection(a.packages).span }));
+        },
+        .module => |m| try sortOrderedCollection(gpa, ast, AST.ExposedItem.Idx, ast.store.exposedItemSlice(.{ .span = ast.store.getCollection(m.exposes).span })),
+        .hosted => |h| try sortOrderedCollection(gpa, ast, AST.ExposedItem.Idx, ast.store.exposedItemSlice(.{ .span = ast.store.getCollection(h.exposes).span })),
+        .package => |p| {
+            try sortOrderedCollection(gpa, ast, AST.ExposedItem.Idx, ast.store.exposedItemSlice(.{ .span = ast.store.getCollection(p.exposes).span }));
+            try sortOrderedCollection(gpa, ast, AST.RecordField.Idx, ast.store.recordFieldSlice(.{ .span = ast.store.getCollection(p.packages).span }));
+        },
+        .platform => |p| {
+            try sortOrderedCollection(gpa, ast, AST.RequiresEntry.Idx, ast.store.requiresEntrySlice(p.requires_entries));
+            try sortOrderedCollection(gpa, ast, AST.ExposedItem.Idx, ast.store.exposedItemSlice(.{ .span = ast.store.getCollection(p.exposes).span }));
+            try sortOrderedCollection(gpa, ast, AST.RecordField.Idx, ast.store.recordFieldSlice(.{ .span = ast.store.getCollection(p.packages).span }));
+            try sortOrderedCollection(gpa, ast, AST.SymbolMapEntry.Idx, ast.store.symbolMapEntrySlice(p.provides));
+            try sortOrderedCollection(gpa, ast, AST.SymbolMapEntry.Idx, ast.store.symbolMapEntrySlice(p.hosted));
+        },
+        .type_module, .default_app, .malformed => {},
+    }
+    for (0..ast.store.nodeCount()) |i| {
+        if (nodes.field(.tag)[i] != .import) continue;
+        const import = ast.store.getStatement(@fromBackingInt(@as(u32, @intCast(i)))).import;
+        try sortOrderedCollection(gpa, ast, AST.ExposedItem.Idx, ast.store.exposedItemSlice(import.exposes));
+    }
+}
+
+/// Sort `items` in place into the order `formatOrderedCollection` writes them.
+fn sortOrderedCollection(gpa: std.mem.Allocator, ast: *const AST, comptime T: type, items: []T) FormatAstError!void {
+    const Entry = struct {
+        idx: T,
+        name: OrderedName,
+
+        fn lessThan(pool: []const u8, a: @This(), b: @This()) bool {
+            return orderedBefore(a.name.resolve(pool), @backingInt(a.idx), b.name.resolve(pool), @backingInt(b.idx));
+        }
+    };
+    var pool = std.ArrayList(u8).empty;
+    defer pool.deinit(gpa);
+    const entries = try gpa.alloc(Entry, items.len);
+    defer gpa.free(entries);
+    for (entries, items) |*entry, idx| entry.* = .{ .idx = idx, .name = try orderedName(ast, T, idx, &pool) };
+    std.mem.sort(Entry, entries, @as([]const u8, pool.items), Entry.lessThan);
+    for (items, entries) |*idx, entry| idx.* = entry.idx;
+}
+
+/// The offset of the first whitespace byte that ends a line of `source`
+/// outside a multiline string, if any.
+fn trailingWhitespaceOutsideStrings(gpa: std.mem.Allocator, source: []const u8) Allocator.Error!?usize {
+    var env = try base.CommonEnv.init(gpa, source);
+    defer env.deinit(gpa);
+    var messages: [128]tokenize.Diagnostic = undefined;
+    var tokenizer = try tokenize.Tokenizer.init(&env, gpa, source, &messages);
+    try tokenizer.tokenize(gpa);
+    var output = tokenizer.finishAndDeinit();
+    defer output.tokens.deinit(gpa);
+
+    // String part tokens in source order; only a multiline string's can reach
+    // the end of a line.
+    const tags = output.tokens.tokens.items(.tag);
+    var token: usize = 0;
+    var line_end: usize = 0;
+    while (line_end <= source.len) : (line_end += 1) {
+        if (line_end < source.len and source[line_end] != '\n') continue;
+        var start = line_end;
+        while (start > 0 and (source[start - 1] == ' ' or source[start - 1] == '\t' or source[start - 1] == '\r')) start -= 1;
+        if (start == line_end) continue;
+        while (token < tags.len and output.tokens.resolve(token).end.offset < line_end) token += 1;
+        const inside_string = token < tags.len and
+            (tags[token] == .StringPart or tags[token] == .MalformedStringPart) and
+            output.tokens.resolve(token).start.offset <= start and
+            output.tokens.resolve(token).end.offset >= line_end;
+        if (!inside_string) return start;
+    }
+    return null;
 }
 
 /// True iff `formatted` contains exactly the comments of `input`. Order is not
@@ -10578,4 +10876,134 @@ test "block then branch after a comment-broken condition indents under the condi
     const result = try moduleFmtsStable(std.testing.allocator, input, false);
     defer std.testing.allocator.free(result);
     try std.testing.expectEqualStrings(input, result);
+}
+
+/// Format `input` with `options` through `moduleFmtsStablePreservingAstWithOptions`
+/// and expect `expected`.
+fn expectFormatsPreservingAst(input: []const u8, expected: []const u8, options: Options) !void {
+    const result = try moduleFmtsStablePreservingAstWithOptions(std.testing.allocator, input, false, options);
+    defer std.testing.allocator.free(result);
+    try std.testing.expectEqualStrings(expected, result);
+}
+
+test "meaning oracle accepts a dropped redundant return" {
+    try expectFormatsPreservingAst("f = |x| return return x", "f = |x| x\n", .{});
+    try expectFormatsPreservingAst("f = |x| {\n\tdbg x\n\treturn x\n}\n", "f = |x| {\n\tdbg x\n\tx\n}\n", .{});
+    try expectFormatsPreservingAst("f = |x| if x { return 1 } else { return 2 }\n", "f = |x| if x {\n\t1\n} else {\n\t2\n}\n", .{});
+}
+
+test "meaning oracle accepts a dropped redundant tag union extension" {
+    try expectFormatsPreservingAst("parse : Str -> [Fail, Ok, ..]\nparse = |_| Ok\n", "parse : Str -> [Fail, Ok]\nparse = |_| Ok\n", .{});
+}
+
+test "meaning oracle accepts the legacy arrow migration" {
+    try expectFormatsPreservingAst("a=foo->bar(baz).blah()", "a = (foo |> bar(baz)).blah()\n", .{});
+    try expectFormatsPreservingAst("a=x->f()?", "a = x |> f()?\n", .{});
+}
+
+test "meaning oracle accepts a dropped empty pipe target argument list" {
+    try expectFormatsPreservingAst("a=(x|>foo(),x|>Ok(),x|>(|v|v)())", "a = (x |> foo, x |> Ok, x |> (|v| v))\n", .{});
+    try expectFormatsPreservingAst("x = (foo |> bar()).baz()", "x = (foo |> bar).baz()\n", .{});
+    try expectFormatsPreservingAst("a=x|>receiver.method()()", "a = x |> receiver.method()()\n", .{});
+}
+
+test "meaning oracle accepts sorted header and exposing lists" {
+    try expectFormatsPreservingAst("module [b, A, a]\n\nimport X exposing [z, Y, y]\n", "module [A, a, b]\n\nimport X exposing [Y, y, z]\n", .{});
+    try expectFormatsPreservingAst(
+        "app [main!, Model] { z: \"z.roc\", pf: platform \"p.roc\", a: \"a.roc\" }\n",
+        "app [Model, main!] { a: \"a.roc\", pf: platform \"p.roc\", z: \"z.roc\" }\n",
+        .{},
+    );
+    try expectFormatsPreservingAst(
+        "platform \"pf\"\n\trequires {\n\t\tz! : {} => {},\n\t\ta! : {} => {}\n\t}\n\texposes [B, A]\n\tpackages { z: \"z.roc\", a: \"a.roc\" }\n\tprovides { \"z\": z!, \"a\": a! }\n\thosted { \"y\": y!, \"b\": b! }\n",
+        "platform \"pf\"\n\trequires {\n\t\ta! : {} => {},\n\t\tz! : {} => {}\n\t}\n\texposes [A, B]\n\tpackages { a: \"a.roc\", z: \"z.roc\" }\n\tprovides { \"a\": a!, \"z\": z! }\n\thosted { \"b\": b!, \"y\": y! }\n",
+        .{},
+    );
+}
+
+test "meaning oracle accepts dropped empty header and import lists" {
+    try expectFormatsPreservingAst("import X exposing []\n", "import X\n", .{});
+    try expectFormatsPreservingAst(
+        "platform \"pf\"\n\trequires {} { a! : {} => {} }\n\texposes []\n\tpackages {}\n\tprovides {}\n\thosted {}\n",
+        "platform \"pf\"\n\trequires {\n\t\ta! : {} => {}\n\t}\n\texposes []\n\tpackages {}\n\tprovides {}\n",
+        .{},
+    );
+}
+
+test "meaning oracle accepts normalized carriage returns" {
+    try expectFormatsPreservingAst("x = 1\r\ny = [\r\n\t2,\r\n]\r\n", "x = 1\n\ny = [\n\t2,\n]\n", .{});
+    try expectFormatsPreservingAst("x = 1\ny = [\n\t2,\n]\n", "x = 1\n\ny = [\n\t2,\n]\n", .{});
+}
+
+test "meaning oracle accepts added and removed groupings" {
+    try expectFormatsPreservingAst("x = ((a + b)) * c\n", "x = ((a + b)) * c\n", .{});
+    try expectFormatsPreservingAst("x = if a b else c\n", "x = if (a) b else c\n", .{});
+    try expectFormatsPreservingAst("m : ((S)) -> r\n", "m : ((S)) -> r\n", .{});
+}
+
+test "meaning oracle accepts comments inside an import target" {
+    // The formatter reindents a target's continuation lines and normalizes
+    // its comments; the target names the same module.
+    const result = try moduleFmtsStablePreservingAst(std.testing.allocator, "import p1 #c\n.T2.T3 as T4\n", false);
+    std.testing.allocator.free(result);
+}
+
+test "meaning oracle accepts an upgraded roc version pin" {
+    try expectFormatsPreservingAst(
+        "app [main!] { pf: platform \"p.roc\", roc: \"nightly-2026-July-30-aaaaaaa\" }\n",
+        "app [main!] { pf: platform \"p.roc\", roc: \"nightly-2026-August-1-bbbbbbb\" }\n",
+        .{ .compiler_version = "nightly-2026-August-1-bbbbbbb" },
+    );
+}
+
+/// Expect `formattingPreservesMeaning` to reject `formatted` as the output of
+/// formatting `input` with `options`.
+fn expectMeaningChanged(expected: FormatPreservingAstError, input: []const u8, formatted: []const u8, options: Options) !void {
+    try std.testing.expectError(expected, formattingPreservesMeaning(std.testing.allocator, input, formatted, options, false));
+}
+
+test "meaning oracle rejects a question suffix moved onto a pipe target (issue 10510)" {
+    try expectMeaningChanged(error.AstChanged, "x = a->f()?\n", "x = a |> f?\n", .{});
+}
+
+test "meaning oracle rejects an application whose callee lost its parentheses (issue 11747)" {
+    try expectMeaningChanged(error.AstChanged, "x = (rec.f)(3)\n", "x = rec.f(3)\n", .{});
+}
+
+test "meaning oracle rejects string content dropped after an escape (issue 11928)" {
+    try expectMeaningChanged(error.StringContentChanged, "x = |n| \"Hi ${n}, press \\\\F1 for help.\"\n", "x = |n| \"Hi ${n}, press \\\\\"\n", .{});
+}
+
+test "meaning oracle rejects trailing spaces stripped from a multiline string (issue 12749)" {
+    try expectMeaningChanged(error.StringContentChanged, "x = \\\\first  \n", "x = \\\\first\n", .{});
+}
+
+test "meaning oracle rejects a pipe that drops an empty argument list after a call" {
+    try expectMeaningChanged(error.AstChanged, "x = y |> make()()\n", "x = y |> make()\n", .{});
+}
+
+test "meaning oracle rejects a pipe target that changes between method call and grouping" {
+    try expectMeaningChanged(error.AstChanged, "x = y |> a.b()\n", "x = y |> (a.b())\n", .{});
+}
+
+test "meaning oracle rejects a dropped tag union extension that is not redundant" {
+    try expectMeaningChanged(error.AstChanged, "consume : Range([E, ..]) -> Str\n", "consume : Range([E]) -> Str\n", .{});
+}
+
+test "meaning oracle rejects a kept stale roc version pin" {
+    const app = "app [main!] { pf: platform \"p.roc\", roc: \"nightly-2026-July-30-aaaaaaa\" }\n";
+    try expectMeaningChanged(error.StringContentChanged, app, app, .{ .compiler_version = "nightly-2026-August-1-bbbbbbb" });
+}
+
+test "meaning oracle rejects trailing whitespace outside multiline strings" {
+    try expectMeaningChanged(error.TrailingWhitespace, "x = 1\n", "x = 1 \n", .{});
+    try expectMeaningChanged(error.TrailingWhitespace, "f = |x| {\n\tx\n}\n", "f = |x| {\n\t\n\tx\n}\n", .{});
+    try expectMeaningChanged(error.TrailingWhitespace, "x = 1\n", "x = 1\r\n", .{});
+    try formattingPreservesMeaning(std.testing.allocator, "x = \\\\a  \n", "x = \\\\a  \n", .{}, false);
+}
+
+test "meaning oracle rejects groupings nested deeper than the input's" {
+    try expectMeaningChanged(error.GroupingsDeepened, "x = a\n", "x = ((a))\n", .{});
+    try expectMeaningChanged(error.GroupingsDeepened, "x = (a)\n", "x = ((a))\n", .{});
+    try expectMeaningChanged(error.GroupingsDeepened, "m : S -> r\n", "m : ((S)) -> r\n", .{});
 }

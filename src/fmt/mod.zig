@@ -24,6 +24,10 @@ pub const formatStatement = fmt.formatStatement;
 pub const formatExpr = fmt.formatExpr;
 pub const moduleFmtsStable = fmt.moduleFmtsStable;
 pub const moduleFmtsStableWithOptions = fmt.moduleFmtsStableWithOptions;
+pub const FormatPreservingAstError = fmt.FormatPreservingAstError;
+pub const moduleFmtsStablePreservingAst = fmt.moduleFmtsStablePreservingAst;
+pub const moduleFmtsStablePreservingAstWithOptions = fmt.moduleFmtsStablePreservingAstWithOptions;
+pub const formattingPreservesMeaning = fmt.formattingPreservesMeaning;
 
 test "fmt tests" {
     std.testing.refAllDecls(@This());
