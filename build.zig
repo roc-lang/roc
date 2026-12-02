@@ -5581,6 +5581,7 @@ pub fn build(b: *std.Build) void {
         "typecheck",
         "build",
         "build-errors",
+        "check-syntax",
     };
     // Replays the checked-in corpus `test/fuzzing/corpus/<name>/` through every
     // target's repro executable (see test/fuzzing/README.md). A target without a
