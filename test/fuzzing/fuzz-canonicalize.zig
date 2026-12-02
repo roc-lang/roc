@@ -20,7 +20,7 @@
 //! To run the fuzzer:
 //!  1. zig build -Dfuzz
 //!  2. zig build run-snapshot-tool -- --fuzz-corpus /tmp/corpus  # Optional: generate corpus from snapshots
-//!  3. ./zig-out/AFLplusplus/bin/afl-fuzz -i src/fuzz-corpus/canonicalize -o /tmp/canonicalize-out/ zig-out/bin/fuzz-canonicalize
+//!  3. ./zig-out/AFLplusplus/bin/afl-fuzz -i test/fuzzing/corpus/canonicalize -x src/parse/roc.dict -o /tmp/canonicalize-out/ zig-out/bin/fuzz-canonicalize
 //!
 //! To reproduce a crash:
 //!   ./zig-out/bin/repro-canonicalize /tmp/canonicalize-out/default/crashes/id:000000...
@@ -29,9 +29,9 @@
 //!
 //! ## Corpus
 //!
-//! The initial corpus in src/fuzz-corpus/canonicalize/ contains simple valid Roc programs
-//! that pass parsing and canonicalization. This helps the fuzzer start with good examples
-//! that explore more of the canonicalization code paths rather than getting stuck on
+//! test/fuzzing/corpus/canonicalize/ holds small Roc programs and past crash reproducers.
+//! `zig build run-test-fuzz-corpus` replays it, and it is a good starting corpus: the
+//! programs explore more of the canonicalization code paths than inputs that stop at
 //! parse errors.
 //!
 //! Other afl commands also available in `./zig-out/AFLplusplus/bin`

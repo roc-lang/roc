@@ -5576,8 +5576,12 @@ pub fn build(b: *std.Build) void {
         "build",
         "build-errors",
     };
+    // Replays the checked-in corpus `test/fuzzing/corpus/<name>/` through every
+    // target's repro executable (see test/fuzzing/README.md). A target without a
+    // corpus directory fails this step, not configuration.
+    const run_test_fuzz_corpus_step = b.step("run-test-fuzz-corpus", "Replay the checked-in fuzz corpus through every fuzz target's repro executable");
     for (names) |name| {
-        add_fuzz_target(
+        const repro_exe = add_fuzz_target(
             b,
             fuzz,
             build_afl,
@@ -5593,6 +5597,15 @@ pub fn build(b: *std.Build) void {
             flag_enable_tracy,
             name,
         );
+        if (!no_bin) {
+            const replay = b.addRunArtifact(repro_exe);
+            replay.setName(b.fmt("replay fuzz corpus {s}", .{name}));
+            replay.addDirectoryArg(b.path(b.fmt("test/fuzzing/corpus/{s}", .{name})));
+            // Re-run whenever asked: the corpus is the input, and a Run step does
+            // not hash a directory argument's contents.
+            replay.has_side_effects = true;
+            run_test_fuzz_corpus_step.dependOn(&replay.step);
+        }
     }
 
     test_fixtures.addUpdateStep(&.{build_test_hosts_step});
@@ -5756,7 +5769,7 @@ fn add_fuzz_target(
     write_compiled_builtins: *Step.WriteFile,
     tracy: ?[]const u8,
     name: []const u8,
-) void {
+) *Step.Compile {
     // We always include the repro scripts (no dependencies).
     // We only include the fuzzing scripts if `-Dfuzz` is set.
     const root_source_file = b.path(b.fmt("test/fuzzing/fuzz-{s}.zig", .{name}));
@@ -5812,9 +5825,9 @@ fn add_fuzz_target(
         // Linux, the build requires the gnu ABI (`-Dtarget=native-native-gnu`)
         // so the distro's glibc afl-compiler-rt.o links.
         const fuzz_exe = if (use_system_afl)
-            addSystemAflFuzzExe(b, target, .safe, fuzz_obj) orelse return
+            addSystemAflFuzzExe(b, target, .safe, fuzz_obj) orelse return repro_exe
         else blk: {
-            const afl = vendored_afl orelse return;
+            const afl = vendored_afl orelse return repro_exe;
             fuzz_step.dependOn(afl.tools);
             break :blk linkAflFuzzExe(b, target, .safe, afl.afl_kit, afl.compiler_rt, fuzz_obj);
         };
@@ -5822,6 +5835,7 @@ fn add_fuzz_target(
         fuzz_step.dependOn(&install_fuzz.step);
         b.getInstallStep().dependOn(&install_fuzz.step);
     }
+    return repro_exe;
 }
 
 /// AFL++ built from source (`-Dsystem-afl=false`), so fuzzing needs neither
