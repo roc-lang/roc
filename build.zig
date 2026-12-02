@@ -1197,20 +1197,7 @@ fn addBuiltinUnitTool(
     optimize: OptimizeMode,
     tracy: ?[]const u8,
 ) *Step.Compile {
-    const lowering_policy = b.createModule(.{
-        .root_source_file = b.path("src/cli/lowering_policy.zig"),
-        .imports = &.{
-            .{ .name = "base", .module = roc_modules.base },
-            .{ .name = "check", .module = roc_modules.check },
-            .{ .name = "lir", .module = roc_modules.lir },
-            .{ .name = "postcheck", .module = roc_modules.postcheck },
-            .{ .name = "backend", .module = roc_modules.backend },
-            .{ .name = "builtins", .module = roc_modules.builtins },
-            .{ .name = "compile", .module = roc_modules.compile },
-            .{ .name = "eval", .module = roc_modules.eval },
-            .{ .name = "roc_target", .module = roc_modules.roc_target },
-        },
-    });
+    const lowering_policy = createLoweringPolicyModule(b, roc_modules);
     const tool = b.addExecutable(.{
         .name = name,
         .root_module = b.createModule(.{
@@ -1231,6 +1218,25 @@ fn addBuiltinUnitTool(
     add_tracy(b, roc_modules.build_options, tool, target, false, tracy);
     tool.step.dependOn(&write_compiled_builtins.step);
     return tool;
+}
+
+/// The CLI's lowering policy (`src/cli/lowering_policy.zig`) as a module of
+/// its own, for the tools outside the CLI that lower as it does.
+fn createLoweringPolicyModule(b: *std.Build, roc_modules: modules.RocModules) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("src/cli/lowering_policy.zig"),
+        .imports = &.{
+            .{ .name = "base", .module = roc_modules.base },
+            .{ .name = "check", .module = roc_modules.check },
+            .{ .name = "lir", .module = roc_modules.lir },
+            .{ .name = "postcheck", .module = roc_modules.postcheck },
+            .{ .name = "backend", .module = roc_modules.backend },
+            .{ .name = "builtins", .module = roc_modules.builtins },
+            .{ .name = "compile", .module = roc_modules.compile },
+            .{ .name = "eval", .module = roc_modules.eval },
+            .{ .name = "roc_target", .module = roc_modules.roc_target },
+        },
+    });
 }
 
 /// Link into `exe` the table of Boxy unit entries it carries: the table a
@@ -5793,6 +5799,7 @@ fn add_fuzz_target(
 
     roc_modules.addAll(fuzz_obj);
     fuzz_obj.root_module.addImport("compiled_builtins", compiled_builtins_module);
+    fuzz_obj.root_module.addImport("lowering_policy", createLoweringPolicyModule(b, roc_modules));
     fuzz_obj.step.dependOn(&write_compiled_builtins.step);
     add_tracy(b, roc_modules.build_options, fuzz_obj, target, false, tracy);
 
