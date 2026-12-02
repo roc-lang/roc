@@ -32,7 +32,7 @@ fn defVar(env: *const ModuleEnv, name: []const u8) error{TestUnexpectedResult}!V
 /// Find an associated method's def var by method name via the method-defs map.
 fn methodDefVar(env: *ModuleEnv, name: []const u8) error{TestUnexpectedResult}!Var {
     const idents = env.getIdentStoreConst();
-    for (env.method_defs.entries.items) |entry| {
+    for (env.method_defs.entries.items()) |entry| {
         if (std.mem.eql(u8, name, idents.getText(entry.key.methodIdent()))) {
             return ModuleEnv.varFrom(entry.value.def_idx);
         }
@@ -181,7 +181,7 @@ test "evidence params reach vars bound only inside constraint fn types" {
 }
 
 test "record-tail evidence path is normalized to its logical row field" {
-    var test_env = try TestEnv.init("Test", "");
+    var test_env = try TestEnv.initOpen("Test", "");
     defer test_env.deinit();
 
     const gpa = std.testing.allocator;
@@ -220,7 +220,7 @@ test "record-tail evidence path is normalized to its logical row field" {
 }
 
 test "tag-tail evidence path is normalized to its logical tag payload" {
-    var test_env = try TestEnv.init("Test", "");
+    var test_env = try TestEnv.initOpen("Test", "");
     defer test_env.deinit();
 
     const gpa = std.testing.allocator;
@@ -262,7 +262,7 @@ test "tag-tail evidence path is normalized to its logical tag payload" {
 // the sum of all the depths, quadratic in nesting depth (a literal tens of
 // thousands of levels deep exhausted memory publishing its scheme).
 test "deeply nested evidence paths cost one node per distinct prefix" {
-    var test_env = try TestEnv.init("Test", "");
+    var test_env = try TestEnv.initOpen("Test", "");
     defer test_env.deinit();
 
     const gpa = std.testing.allocator;
@@ -361,7 +361,7 @@ test "imported scheme copy enumerates the same param list as the defining module
     // the dispatch_target scheme-use record.
     const env_b = test_env_b.module_env;
     var found_matching_record = false;
-    for (env_b.scheme_uses.items.items) |record| {
+    for (env_b.scheme_uses.items()) |record| {
         if (record.slot_kind != @backingInt(ModuleEnv.SchemeUseRecord.Slot.dispatch_target)) continue;
 
         var params_b = std.ArrayListUnmanaged(dispatch_evidence.EvidenceParam).empty;

@@ -48,13 +48,14 @@ const base = @import("base");
 const CoreCtx = @import("ctx").CoreCtx;
 
 // 1. Builtins + Coordinator
-var builtins = try eval.BuiltinModules.init(gpa);
+var builtins = try eval.BuiltinModules.init(gpa, io);
 defer builtins.deinit();
 
 var coord = try compile.coordinator.Coordinator.init(
     gpa, .single_threaded, 1,
     target, &builtins, version, null,
     CoreCtx.default(gpa, arena, my_io),
+    .lss,  // the strategy the runtime program in step 5 lowers under
 );
 defer coord.deinit();
 coord.enable_hosted_transform = true;  // if you have host functions
@@ -119,11 +120,10 @@ defer view.deinit();
 //    value the interpreter returns, since big strings point into it.
 var static_strings = try eval.LirInterpreter.buildStaticStrings(gpa, &view.store);
 defer static_strings.deinit();
-var interp = try eval.LirInterpreter.initWithBoxyTables(
+var interp = try eval.LirInterpreter.init(
     gpa,
     &view.store,
     &view.layouts,
-    eval.LirInterpreter.BoxyTables.fromImageView(&view),
     static_strings.view(),
     &my_roc_ops,
 );

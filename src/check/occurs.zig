@@ -63,12 +63,36 @@ pub fn occurs(types_store: *Store, scratch: *Scratch, var_: Var) std.mem.Allocat
     return occursWithMode(types_store, scratch, var_, .args_only);
 }
 
+/// Check `var_`'s own type, without the method requirements of the
+/// variables in it. A cycle through a requirement is never closed, so this
+/// finds exactly the cycles within `var_`'s type; each requirement's type is
+/// a type of its own, which `occurs` checks as a root.
+pub fn occursOwnType(types_store: *Store, scratch: *Scratch, var_: Var) std.mem.Allocator.Error!Result {
+    scratch.reset();
+    var check_occurs = CheckOccurs.init(types_store, scratch, .args_only);
+    check_occurs.requirements = .skip;
+    const result = try check_occurs.occurs(var_, Edge.none);
+    std.debug.assert(!check_occurs.found_valid_cycle);
+    return result;
+}
+
 /// Check a nominal declaration for invalid recursion, resolving nominal
 /// backings through the store's declaration table (see
 /// `NominalBackingMode.declaration_table`). `var_` is the declaration's
 /// statement var, whose content is a nominal application of the declaration.
 pub fn occursDeclarationGraph(types_store: *Store, scratch: *Scratch, var_: Var) std.mem.Allocator.Error!Result {
     return occursWithMode(types_store, scratch, var_, .declaration_table);
+}
+
+/// Add every variable a value-graph `occurs` check of `var_` traverses to
+/// `reached`, without classifying cycles. A variable already in `reached` is
+/// not traversed again, so `reached` must only hold complete earlier results.
+pub fn collectReachable(types_store: *Store, scratch: *Scratch, var_: Var, reached: *DenseMap(Var, void)) std.mem.Allocator.Error!void {
+    scratch.reset();
+    var check_occurs = CheckOccurs.init(types_store, scratch, .args_only);
+    check_occurs.reached = reached;
+    const result = try check_occurs.occurs(var_, Edge.none);
+    std.debug.assert(result == .valid);
 }
 
 fn occursWithMode(types_store: *Store, scratch: *Scratch, var_: Var, mode: NominalBackingMode) std.mem.Allocator.Error!Result {
@@ -78,8 +102,33 @@ fn occursWithMode(types_store: *Store, scratch: *Scratch, var_: Var, mode: Nomin
     // empty edge. Whether the recursion is nominal/anonymous/infinite is decided
     // from the edges *within* the detected cycle, not from the root downward.
     var check_occurs = CheckOccurs.init(types_store, scratch, mode);
-    return try check_occurs.occurs(var_, Edge.none);
+    const result = try check_occurs.occurs(var_, Edge.none);
+    if (result != .valid or !check_occurs.found_valid_cycle) return result;
+
+    // A depth-first traversal classifies only the cycles its back edges
+    // close, each along the path it happened to take. A valid cycle can
+    // finish a variable that an invalid cycle also passes through, and the
+    // invalid cycle's own edge into that variable is then never followed. Only
+    // a declaration graph has valid cycles: one is valid exactly when it
+    // passes through both a recursion-allowed position and a nominal's
+    // backing. So there is no invalid cycle exactly when the graph without
+    // its recursion-allowed edges has no cycle, and neither does the graph
+    // without its nominal-backing edges; each is checked by a traversal that
+    // never follows that kind of edge, in which every cycle is invalid.
+    std.debug.assert(mode == .declaration_table);
+    for ([_]CutEdge{ .recursion_allowed, .nominal_backing }) |cut| {
+        scratch.reset();
+        var without_edge = CheckOccurs.init(types_store, scratch, mode);
+        without_edge.cut = cut;
+        const cut_result = try without_edge.occurs(var_, Edge.none);
+        if (cut_result != .valid) return cut_result;
+    }
+    return .valid;
 }
+
+/// A kind of edge a traversal does not follow as part of a cycle: its target
+/// is checked as a root of its own instead.
+const CutEdge = enum { none, recursion_allowed, nominal_backing };
 
 /// Performs an occurs check on a type variable.
 ///
@@ -99,6 +148,16 @@ const CheckOccurs = struct {
     types_store: *Store,
     scratch: *Scratch,
     nominal_backing_mode: NominalBackingMode,
+    /// When set, the traversal collects every variable it reaches here and
+    /// classifies no cycle (`collectReachable`).
+    reached: ?*DenseMap(Var, void) = null,
+    /// The kind of edge this traversal checks as roots of their own.
+    cut: CutEdge = .none,
+    /// Whether the traversal closed a valid cycle.
+    found_valid_cycle: bool = false,
+    /// Whether the traversal checks each method requirement it reaches as a
+    /// root of its own (`pushConstraintCutRoots`).
+    requirements: enum { check, skip } = .check,
 
     /// Init CheckOccurs
     ///
@@ -114,16 +173,28 @@ const CheckOccurs = struct {
         // Push the first frame
         // Since we know that Scratch.init initializes capacity, we can append
         // assuming capacity here
-        std.debug.assert(self.scratch.stack.items.capacity > 0);
+        std.debug.assert(self.scratch.stack.capacity > 0);
         _ = self.scratch.stack.appendAssumeCapacity(Frame{ .process_var = .{ .var_ = var_, .edge = edge } });
 
         // Process frames
         return try self.occursIter();
     }
 
-    /// Iteratively process frames
+    /// Iteratively process frames, then each root a requirement or a cut edge
+    /// reached (see `Scratch.cut_roots`).
     fn occursIter(self: *Self) std.mem.Allocator.Error!Result {
-        while (self.scratch.stack.items.pop()) |frame| {
+        while (true) {
+            if (try self.occursFrames()) |invalid| return invalid;
+            std.debug.assert(self.scratch.seen.len() == 0);
+            const cut_root = self.scratch.cut_roots.pop() orelse return .valid;
+            try self.pushVarToProcess(cut_root, Edge.none);
+        }
+    }
+
+    /// Process frames until the work stack is empty or an invalid cycle is
+    /// found.
+    fn occursFrames(self: *Self) std.mem.Allocator.Error!?Result {
+        while (self.scratch.stack.pop()) |frame| {
             switch (frame) {
                 .process_var => |start| {
                     const root = self.types_store.resolveVar(start.var_);
@@ -133,6 +204,8 @@ const CheckOccurs = struct {
                         // If we've already visited this var and not returned, then it's not recursive
                         continue;
                     } else if (self.scratch.hasSeenVar(root_var)) |match_idx| {
+                        if (self.reached != null) continue;
+
                         // Recursion point!
 
                         // We've already seen this var during traversal. `edge`
@@ -145,6 +218,7 @@ const CheckOccurs = struct {
                         if (classified == .valid) {
                             // It the recursion was valid (ie passed thru
                             // nominal) then continue processing
+                            self.found_valid_cycle = true;
                             continue;
                         }
 
@@ -156,10 +230,14 @@ const CheckOccurs = struct {
                         // var.
                         const seen_len: usize = @intCast(self.scratch.seen.len());
                         std.debug.assert(seen_len > 0);
-                        self.scratch.err_var = self.scratch.seen.items.items[seen_len - 1].var_;
+                        self.scratch.err_var = self.scratch.seen.items()[seen_len - 1].var_;
 
                         return classified;
                     } else {
+                        if (self.reached) |reached| {
+                            if ((try reached.getOrPut(root_var)).found_existing) continue;
+                        }
+
                         // Push this var to the seen stack
                         try self.scratch.pushSeen(root_var, start.edge);
 
@@ -250,11 +328,8 @@ const CheckOccurs = struct {
                                     try self.pushVarToProcess(arg_var, Edge.none);
                                 }
                             },
-                            .flex => {
-                                // Flex variables are not checked for cycles - they are allowed to have
-                                // self-referential constraints. Only structural content is checked.
-                            },
-                            .rigid => {},
+                            .flex => |flex| try self.pushConstraintCutRoots(flex.constraints),
+                            .rigid => |rigid| try self.pushConstraintCutRoots(rigid.constraints),
                             .field_presence => {
                                 // A resolved field kind is a leaf: the field's
                                 // type lives on the field slot, not here, so
@@ -272,7 +347,7 @@ const CheckOccurs = struct {
             }
         }
 
-        return .valid;
+        return null;
     }
 
     /// Classify a detected cycle using only the edges that lie *within* it.
@@ -286,7 +361,7 @@ const CheckOccurs = struct {
         var recursion_allowed = closing.recursion_allowed;
         var nominal = closing.nominal_backing;
 
-        const entries = self.scratch.seen.items.items;
+        const entries = self.scratch.seen.items();
         var k = match_idx + 1;
         while (k < entries.len) : (k += 1) {
             recursion_allowed = recursion_allowed or entries[k].edge.recursion_allowed;
@@ -307,12 +382,37 @@ const CheckOccurs = struct {
         }
     }
 
+    /// A type variable's method requirements are a condition on the variable,
+    /// not part of its type, so a cycle back through one is valid. Cycles
+    /// within a requirement's own types are not, so each requirement's
+    /// function type is checked later as a root of its own, with nothing on
+    /// the seen stack: a cycle through the requirement is never closed, while
+    /// cycles within its types still are.
+    fn pushConstraintCutRoots(self: *Self, range: types.StaticDispatchConstraint.SafeList.Range) std.mem.Allocator.Error!void {
+        switch (self.requirements) {
+            .check => {},
+            .skip => return,
+        }
+        for (self.types_store.sliceStaticDispatchConstraints(range)) |constraint| {
+            try self.scratch.cut_roots.append(self.scratch.gpa, constraint.fn_var);
+        }
+    }
+
     /// Push a single sub var onto the work stack to be processed later.
     fn pushVarToProcess(self: *Self, sub_var: Var, edge: Edge) std.mem.Allocator.Error!void {
+        if (self.cutsEdge(edge)) return self.scratch.cut_roots.append(self.scratch.gpa, sub_var);
         _ = try self.scratch.stack.append(self.scratch.gpa, Frame{ .process_var = .{
             .var_ = sub_var,
             .edge = edge,
         } });
+    }
+
+    fn cutsEdge(self: *const Self, edge: Edge) bool {
+        return switch (self.cut) {
+            .none => false,
+            .recursion_allowed => edge.recursion_allowed,
+            .nominal_backing => edge.nominal_backing,
+        };
     }
 
     /// Push a record field's reachable variables onto the work stack.
@@ -333,7 +433,8 @@ const CheckOccurs = struct {
 
     /// Push a slice of sub vars onto the work stack to be processed later.
     fn pushVarsToProcess(self: *Self, sub_vars: []Var, edge: Edge) std.mem.Allocator.Error!void {
-        try self.scratch.stack.items.ensureUnusedCapacity(self.scratch.gpa, sub_vars.len);
+        if (self.cutsEdge(edge)) return self.scratch.cut_roots.appendSlice(self.scratch.gpa, sub_vars);
+        try self.scratch.stack.ensureUnusedCapacity(self.scratch.gpa, sub_vars.len);
         for (sub_vars) |sub_var| {
             _ = self.scratch.stack.appendAssumeCapacity(Frame{ .process_var = .{
                 .var_ = sub_var,
@@ -399,6 +500,11 @@ pub const Scratch = struct {
     seen_positions: DenseMap(Var, u32),
     visited: DenseMap(DescStoreIdx, void),
 
+    /// The function types of the method requirements the traversal reached,
+    /// and the targets of the edges it cuts, each checked as a root of its own
+    /// once the work stack is empty.
+    cut_roots: std.ArrayListUnmanaged(Var) = .empty,
+
     /// The var to report when a cycle is detected: the deepest var on the seen
     /// stack (the parent of the cycle-closing edge). Null until a cycle is found.
     err_var: ?Var = null,
@@ -427,13 +533,15 @@ pub const Scratch = struct {
         self.seen.deinit(self.gpa);
         self.seen_positions.deinit();
         self.visited.deinit();
+        self.cut_roots.deinit(self.gpa);
     }
 
     pub fn reset(self: *Self) void {
-        self.stack.items.clearRetainingCapacity();
-        self.seen.items.clearRetainingCapacity();
+        self.stack.clearRetainingCapacity();
+        self.seen.clearRetainingCapacity();
         self.seen_positions.clearRetainingCapacity();
         self.visited.clearRetainingCapacity();
+        self.cut_roots.clearRetainingCapacity();
         self.err_var = null;
     }
 
@@ -456,7 +564,7 @@ pub const Scratch = struct {
     }
 
     fn popSeen(self: *Self) void {
-        const entry = self.seen.items.pop() orelse return;
+        const entry = self.seen.pop() orelse return;
         const removed = self.seen_positions.remove(entry.var_);
         std.debug.assert(removed);
     }
@@ -496,7 +604,7 @@ test "occurs: no recursion through two levels (v1 = Box(v2), v2 = Str)" {
     try types_store.setVarContent(v1, try types_store.mkNominal(
         undefined,
         &.{v2},
-        base.ModuleIdentity.Idx.NONE,
+        @as(base.ModuleIdentity.Idx, @fromBackingInt(1)),
         false,
     ));
     try types_store.setRootVarContent(v2, Content{ .structure = .empty_record });
@@ -564,7 +672,7 @@ test "occurs: recursive alias (v = Alias(List v))" {
         types.TypeIdent{ .ident_idx = undefined },
         backing_var,
         &.{arg},
-        base.ModuleIdentity.Idx.NONE,
+        @as(base.ModuleIdentity.Idx, @fromBackingInt(1)),
     ));
 
     const result = occurs(&types_store, &scratch, v);
@@ -589,7 +697,7 @@ test "occurs: alias with no recursion (v = Alias Str)" {
         types.TypeIdent{ .ident_idx = undefined },
         backing_var,
         &.{arg_var},
-        base.ModuleIdentity.Idx.NONE,
+        @as(base.ModuleIdentity.Idx, @fromBackingInt(1)),
     ));
 
     const result = occurs(&types_store, &scratch, alias_var);
@@ -640,7 +748,7 @@ test "occurs: nested recursive tag union (v = [ Cons(elem, Box(v)) ] )" {
     try types_store.setVarContent(boxed_linked_list, try types_store.mkNominal(
         undefined,
         &.{linked_list},
-        base.ModuleIdentity.Idx.NONE,
+        @as(base.ModuleIdentity.Idx, @fromBackingInt(1)),
         false,
     ));
 
@@ -682,7 +790,7 @@ test "occurs: recursive tag union (v = List: [ Cons(Elem, List), Nil ])" {
     try types_store.setVarContent(nominal_type, try types_store.mkNominal(
         undefined,
         &.{},
-        base.ModuleIdentity.Idx.NONE,
+        @as(base.ModuleIdentity.Idx, @fromBackingInt(1)),
         false,
     ));
 
@@ -721,7 +829,7 @@ test "occurs: recursive tag union with multiple nominals (TypeA := TypeB, TypeB 
     try types_store.setVarContent(type_b_nominal, try types_store.mkNominal(
         undefined,
         &.{},
-        base.ModuleIdentity.Idx.NONE,
+        @as(base.ModuleIdentity.Idx, @fromBackingInt(1)),
         false,
     ));
 
@@ -729,7 +837,7 @@ test "occurs: recursive tag union with multiple nominals (TypeA := TypeB, TypeB 
     try types_store.setVarContent(type_a_nominal, try types_store.mkNominal(
         undefined,
         &.{},
-        base.ModuleIdentity.Idx.NONE,
+        @as(base.ModuleIdentity.Idx, @fromBackingInt(1)),
         false,
     ));
 
@@ -767,7 +875,7 @@ test "occurs: valid nominal recursion does not hide later invalid recursion" {
     try types_store.setVarContent(list_nominal, try types_store.mkNominal(
         undefined,
         &.{},
-        base.ModuleIdentity.Idx.NONE,
+        @as(base.ModuleIdentity.Idx, @fromBackingInt(1)),
         false,
     ));
 
@@ -801,7 +909,7 @@ test "occurs: valid nominal return recursion does not hide invalid argument recu
     try types_store.setVarContent(list_nominal, try types_store.mkNominal(
         undefined,
         &.{},
-        base.ModuleIdentity.Idx.NONE,
+        @as(base.ModuleIdentity.Idx, @fromBackingInt(1)),
         false,
     ));
 
@@ -846,7 +954,7 @@ test "occurs: anonymous recursion in a nominal's type argument is not valid (reg
     try types_store.setVarContent(wrapper, try types_store.mkNominal(
         undefined,
         &.{inner},
-        base.ModuleIdentity.Idx.NONE,
+        @as(base.ModuleIdentity.Idx, @fromBackingInt(1)),
         false,
     ));
 
@@ -883,7 +991,7 @@ test "occurs: value graph never traverses a nominal's backing (args only)" {
     try types_store.setVarContent(n, try types_store.mkNominal(
         undefined,
         &.{},
-        base.ModuleIdentity.Idx.NONE,
+        @as(base.ModuleIdentity.Idx, @fromBackingInt(1)),
         false,
     ));
 

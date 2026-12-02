@@ -20,9 +20,6 @@ const CompileTimeFinalization = @import("compile_time_finalization.zig");
 const Interpreter = @import("interpreter.zig").Interpreter;
 const RuntimeHostEnv = @import("runtime_host.zig");
 const object_image = @import("object_image.zig");
-const boxy_abi = @import("boxy_abi.zig");
-const boxy_runtime = @import("boxy_runtime.zig");
-const BoxyNativeFnTable = boxy_abi.BoxyNativeFnTable;
 const InspectedRun = @import("inspected_run.zig");
 
 const Allocator = std.mem.Allocator;
@@ -74,6 +71,7 @@ pub const Error = Allocator.Error || lir.CheckedPipeline.LowerResourceError || s
     VirtualAllocFailed,
     MprotectFailed,
     VirtualProtectFailed,
+    FlushInstructionCacheFailed,
     InvalidHandle,
     CompilationFailed,
     NoBitcodeModules,
@@ -350,11 +348,8 @@ else
 const EVAL_SHARED_MEMORY_MIN_SIZE: usize = 1024 * 1024 * 1024;
 
 fn configuredSharedMemorySize() usize {
-    if (comptime build_options.shared_memory_size > std.math.maxInt(usize)) {
+    return comptime std.math.cast(usize, build_options.shared_memory_size) orelse
         @compileError("-Dshared-memory-size does not fit in usize for this target");
-    }
-
-    return @intCast(build_options.shared_memory_size);
 }
 
 /// LIR image stored in shared memory, ready for an eval backend to execute.
@@ -400,7 +395,6 @@ pub const RuntimeStaticData = struct {
 pub const BoolRootModule = struct {
     store: *const lir.LirStore,
     layouts: *const LayoutStore,
-    tables: boxy_runtime.BoxyTables,
     /// Bytes the program's erased callables reserve before their captures
     /// (`LirProgram.Result.erased_capture_prefix`).
     erased_capture_prefix: u32,
@@ -409,14 +403,26 @@ pub const BoolRootModule = struct {
     static_data: RuntimeStaticData = .{},
 };
 
+/// Options for compiling native test procedures with the shared executor.
+pub const DevTestOptions = struct {
+    executor: ?base.post_check_task_executor.Executor = null,
+};
+
 /// Timings for JIT-compiling and running boolean test roots with the dev backend.
 pub const DevBoolRootTimingSnapshot = struct {
+    lir_statements: u64 = 0,
+    emitted_procedures: u64 = 0,
+    emitted_entrypoints: u64 = 0,
+    emitted_code_bytes: u64 = 0,
     static_strings_ns: u64 = 0,
     codegen_setup_ns: u64 = 0,
     procedure_codegen_ns: u64 = 0,
     entrypoint_codegen_ns: u64 = 0,
     executable_memory_ns: u64 = 0,
     root_execution_ns: u64 = 0,
+    procedures_emitted: u64 = 0,
+    root_codegen_count: u64 = 0,
+    root_execution_count: u64 = 0,
 };
 
 /// Mutable timing collector for one dev-backend boolean-root evaluation batch.
@@ -483,6 +489,14 @@ pub const BoolRootEvalOutcome = union(enum) {
 pub const BoolRootEvalResult = struct {
     outcome: BoolRootEvalOutcome,
     events: []BoolRootEvent,
+    /// Sparse source-site observations owned by this invocation.
+    expect_observations: []ExpectObservation = &.{},
+};
+
+/// The uncombined counts contributed by one root to an inline expect site.
+pub const ExpectObservation = struct {
+    site: u32,
+    counts: ExpectCounts,
 };
 
 /// Aggregate executions of one dense LIR expect site.
@@ -565,6 +579,7 @@ fn deinitBoolRootEvalOutcome(allocator: Allocator, outcome: BoolRootEvalOutcome)
 fn deinitBoolRootEvalResult(allocator: Allocator, result: BoolRootEvalResult) void {
     deinitBoolRootEvalOutcome(allocator, result.outcome);
     deinitBoolRootEvents(allocator, result.events);
+    allocator.free(result.expect_observations);
 }
 
 /// Free all crash messages, transcript events, and the results slice.
@@ -626,29 +641,46 @@ pub const ComptimeProblemReporting = enum {
 
 /// Options for `parseProgram`.
 pub const ParseOptions = struct {
+    /// Waits on the published modules' key slots.
+    io: std.Io,
     roots: ProgramRoots = .eval,
     /// A Builtin artifact the caller already published and keeps owning.
     pre_published_builtin: ?PrePublishedBuiltin = null,
     problem_reporting: ComptimeProblemReporting = .ignore_comptime_problems,
-    ctfe_options: ?*const CompileTimeFinalization.Options = null,
+    /// Inspect the main module before evaluation replaces its pending
+    /// constant templates with stored values. Imports are still finalized.
+    evaluation_phase: @FieldType(check.CheckedArtifact.PublishInputs, "evaluation_phase") = .immediate,
+    /// The strategy whose evaluator completes the compile-time roots of the
+    /// program and of every import published with it
+    /// (`CompileTimeFinalization.Options.strategy`). The harness's runtime
+    /// programs lower under `.lss` unless a caller asks otherwise, so its
+    /// publication does too; a caller with no runtime consumer names `.boxy`.
+    strategy: base.SpecializationStrategy = .lss,
+    /// Receives the compile-time events of the program's own roots.
+    event_callback: ?CompileTimeFinalization.EventCallback = null,
     /// Filesystem access for `import "path" as x : Str`/`: List(U8)`
     /// statements; the REPL passes its real `CoreCtx`.
     roc_ctx: ?CoreCtx = null,
 };
 
 /// Same as `parseProgram` with published-roots-only selection, reusing a
-/// Builtin artifact the caller has already published.
+/// Builtin artifact the caller has already published. `strategy`'s
+/// evaluator completes the program's compile-time roots.
 pub fn parseAndCanonicalizeProgramPublishedRootsWithBuiltin(
     allocator: Allocator,
+    io: std.Io,
     source_kind: SourceKind,
     source: []const u8,
     imports: []const ModuleSource,
     pre_published_builtin: PrePublishedBuiltin,
     roc_ctx: ?CoreCtx,
+    strategy: base.SpecializationStrategy,
 ) Error!ParsedResources {
     return parseProgram(allocator, source_kind, source, imports, .{
+        .io = io,
         .roots = .published_only,
         .pre_published_builtin = pre_published_builtin,
+        .strategy = strategy,
         .roc_ctx = roc_ctx,
     });
 }
@@ -800,7 +832,8 @@ pub const allocation_test_lower_options: LowerToLirOptions = .{
     .prove_ranges = true,
 };
 
-/// Parse, canonicalize, type-check, and lower to native and wasm LIR.
+/// Parse, canonicalize, type-check, and lower to native and wasm LIR. The
+/// program is published under the strategy it is lowered under.
 pub fn compileProgram(
     allocator: Allocator,
     io: std.Io,
@@ -809,7 +842,7 @@ pub fn compileProgram(
     imports: []const ModuleSource,
     options: LowerToLirOptions,
 ) Error!CompiledProgram {
-    var resources = try parseProgram(allocator, source_kind, source, imports, .{});
+    var resources = try parseProgram(allocator, source_kind, source, imports, .{ .io = io, .strategy = options.specialization_strategy });
     errdefer cleanupParseAndCanonical(allocator, resources);
 
     const lowered = try lowerParsedProgramToLirWithOptions(allocator, io, &resources, .native, options);
@@ -844,12 +877,14 @@ pub fn compileProgramForTargetWithBuiltin(
     pre_published_builtin: PrePublishedBuiltin,
 ) Error!CompiledTargetProgram {
     return compileForTarget(allocator, io, source_kind, source, imports, target_usize, .{
+        .io = io,
         .pre_published_builtin = pre_published_builtin,
-    }, .lss);
+    });
 }
 
-/// Compile one explicit evaluation root for `target_usize` under
-/// `specialization_strategy`.
+/// Compile one explicit evaluation root for `target_usize`. The program is
+/// published and lowered under `parse_options.strategy`, so every value its
+/// runtime program restores is stored in that strategy's representation.
 pub fn compileForTarget(
     allocator: Allocator,
     io: std.Io,
@@ -858,7 +893,6 @@ pub fn compileForTarget(
     imports: []const ModuleSource,
     target_usize: base.target.TargetUsize,
     parse_options: ParseOptions,
-    specialization_strategy: base.SpecializationStrategy,
 ) Error!CompiledTargetProgram {
     var resources = try parseProgram(allocator, source_kind, source, imports, parse_options);
     errdefer cleanupParseAndCanonical(allocator, resources);
@@ -872,7 +906,7 @@ pub fn compileForTarget(
     }
 
     const lowered = try lowerParsedProgramToLirWithOptions(allocator, io, &resources, target_usize, .{
-        .specialization_strategy = specialization_strategy,
+        .specialization_strategy = parse_options.strategy,
     });
     errdefer {
         var owned = lowered;
@@ -894,6 +928,7 @@ pub const InspectedCompileOptions = struct {
     pre_published_builtin: ?PrePublishedBuiltin = null,
     /// Filesystem access for file imports; the REPL passes its real `CoreCtx`.
     roc_ctx: ?CoreCtx = null,
+    /// The strategy the program is published and lowered under.
     specialization_strategy: base.SpecializationStrategy = .lss,
     wasm: WasmLowering = .lower,
 };
@@ -938,8 +973,10 @@ pub fn compileInspectedProgramWithOptions(
     options: InspectedCompileOptions,
 ) Error!CompiledProgram {
     const resources = try parseProgram(allocator, source_kind, source, imports, .{
+        .io = io,
         .roots = .inspected,
         .pre_published_builtin = options.pre_published_builtin,
+        .strategy = options.specialization_strategy,
         .roc_ctx = options.roc_ctx,
     });
     return lowerInspected(allocator, io, resources, options.specialization_strategy, options.wasm);
@@ -948,17 +985,19 @@ pub fn compileInspectedProgramWithOptions(
 /// Parse, check, and publish an inspect-wrapped program without lowering it.
 pub fn parseAndCanonicalizeInspectedProgram(
     allocator: Allocator,
+    io: std.Io,
     source_kind: SourceKind,
     source: []const u8,
     imports: []const ModuleSource,
 ) Error!ParsedResources {
-    return parseProgram(allocator, source_kind, source, imports, .{ .roots = .inspected });
+    return parseProgram(allocator, source_kind, source, imports, .{ .io = io, .roots = .inspected });
 }
 
 /// Same as `parseAndCanonicalizeInspectedProgram` but reuses a pre-published
 /// Builtin artifact owned by the caller.
 pub fn parseAndCanonicalizeInspectedProgramWithBuiltin(
     allocator: Allocator,
+    io: std.Io,
     source_kind: SourceKind,
     source: []const u8,
     imports: []const ModuleSource,
@@ -966,6 +1005,7 @@ pub fn parseAndCanonicalizeInspectedProgramWithBuiltin(
     roc_ctx: ?CoreCtx,
 ) Error!ParsedResources {
     return parseProgram(allocator, source_kind, source, imports, .{
+        .io = io,
         .roots = .inspected,
         .pre_published_builtin = pre_published_builtin,
         .roc_ctx = roc_ctx,
@@ -973,8 +1013,9 @@ pub fn parseAndCanonicalizeInspectedProgramWithBuiltin(
 }
 
 /// Lower already-published inspect-wrapped resources for native and wasm
-/// evaluation. This function takes ownership of `resources`, including when
-/// lowering returns an error.
+/// evaluation under `.lss`, the strategy `parseAndCanonicalizeInspectedProgram`
+/// publishes them under. This function takes ownership of `resources`,
+/// including when lowering returns an error.
 pub fn lowerInspectedProgram(
     allocator: Allocator,
     io: std.Io,
@@ -1046,10 +1087,12 @@ pub fn compileInspectedProgramForTargetWithBuiltin(
     specialization_strategy: base.SpecializationStrategy,
 ) Error!CompiledTargetProgram {
     return compileForTarget(allocator, io, source_kind, source, imports, target_usize, .{
+        .io = io,
         .roots = .inspected,
         .pre_published_builtin = pre_published_builtin,
+        .strategy = specialization_strategy,
         .roc_ctx = roc_ctx,
-    }, specialization_strategy);
+    });
 }
 
 /// Free all resources held by a ParsedResources value.
@@ -1069,12 +1112,14 @@ pub const ComptimePublishOutcome = enum { no_problems, comptime_problems };
 /// instead.
 pub fn publishProgramForComptimeProblems(
     allocator: Allocator,
+    io: std.Io,
     source_kind: SourceKind,
     source: []const u8,
     imports: []const ModuleSource,
     pre_published_builtin: ?PrePublishedBuiltin,
 ) Error!ComptimePublishOutcome {
     const resources = try parseProgram(allocator, source_kind, source, imports, .{
+        .io = io,
         .roots = .published_only,
         .pre_published_builtin = pre_published_builtin,
         .problem_reporting = .report_comptime_problems,
@@ -1111,11 +1156,13 @@ pub const TopLevelExpectRun = struct {
 /// reach are observed and counted in `batch.expect_counts`.
 pub fn devEvalTopLevelExpects(
     allocator: Allocator,
+    io: std.Io,
     source: []const u8,
     imports: []const ModuleSource,
     pre_published_builtin: ?PrePublishedBuiltin,
 ) Error!TopLevelExpectRun {
     const resources = try parseProgram(allocator, .module, source, imports, .{
+        .io = io,
         .roots = .published_only,
         .pre_published_builtin = pre_published_builtin,
     });
@@ -1127,7 +1174,7 @@ pub fn devEvalTopLevelExpects(
     defer requests.deinit(allocator);
     var test_plan = std.ArrayList(lir.CheckedPipeline.RootTestPlanMetadata).empty;
     defer test_plan.deinit(allocator);
-    for (resources.checked_artifact.root_requests.requests) |request| {
+    for (resources.checked_artifact.root_requests.requests.items()) |request| {
         if (request.kind != .test_expect) continue;
         const index: u32 = @intCast(requests.items.len);
         try requests.append(allocator, request);
@@ -1184,7 +1231,7 @@ pub fn devEvalTopLevelExpects(
         std.debug.assert(metadata.kind == .test_expect and metadata.order == request.order);
         regions[index] = switch (request.source) {
             .statement => |statement| resources.module_env.store.getStatementRegion(statement),
-            .def, .expr, .required_binding, .hoisted => {
+            .def, .expr, .required_binding, .hoisted, .literal, .literal_argument => {
                 base.invariant("eval helper invariant violated: test root was not published from an expect statement", .{});
             },
         };
@@ -1195,7 +1242,7 @@ pub fn devEvalTopLevelExpects(
             .symbol_name = symbol_name,
             .proc = root_proc,
             .arg_layouts = arg_layouts,
-            .ret_layout = lowered.lir_result.store.getProcSpec(root_proc).ret_layout,
+            .ret_layout = lowered.lir_result.store.getProcSpecImmediate(root_proc).ret_layout,
         };
         roots_len += 1;
     }
@@ -1203,7 +1250,6 @@ pub fn devEvalTopLevelExpects(
     const batch = try devEvalBoolRootModule(allocator, .{
         .store = &lowered.lir_result.store,
         .layouts = &lowered.lir_result.layouts,
-        .tables = boxy_runtime.BoxyTables.fromResult(&lowered.lir_result),
         .erased_capture_prefix = lowered.lir_result.erased_capture_prefix,
         .roots = roots,
         .expect_site_count = lowered.lir_result.expect_sites.items.len,
@@ -1218,24 +1264,26 @@ pub fn devEvalTopLevelExpects(
 /// Publish a program for an interactive compile-time evaluation while retaining
 /// the exact checked resources that own both its diagnostics and finalized
 /// `ConstStore` values. Unlike the runtime inspected-program helpers, this does
-/// not publish or lower an executable root.
+/// not publish or lower an executable root. `strategy`'s evaluator completes
+/// the program's compile-time roots, the interactive root among them.
 pub fn publishProgramKeepingReportedComptimeProblemsWithBuiltinAndContext(
     allocator: Allocator,
+    io: std.Io,
     source_kind: SourceKind,
     source: []const u8,
     imports: []const ModuleSource,
     pre_published_builtin: PrePublishedBuiltin,
     roc_ctx: ?CoreCtx,
+    strategy: base.SpecializationStrategy,
     event_callback: ?CompileTimeFinalization.EventCallback,
 ) Error!ParsedResources {
-    const ctfe_options: CompileTimeFinalization.Options = .{
-        .event_callback = event_callback,
-    };
     return parseProgram(allocator, source_kind, source, imports, .{
+        .io = io,
         .roots = .comptime_repl,
         .pre_published_builtin = pre_published_builtin,
         .problem_reporting = .report_comptime_problems,
-        .ctfe_options = &ctfe_options,
+        .strategy = strategy,
+        .event_callback = event_callback,
         .roc_ctx = roc_ctx,
     });
 }
@@ -1243,7 +1291,7 @@ pub fn publishProgramKeepingReportedComptimeProblemsWithBuiltinAndContext(
 /// Return the finalized string value of the explicitly published compile-time
 /// REPL root. The returned bytes borrow from `resources`.
 pub fn finalizedComptimeReplStr(resources: *const ParsedResources) Error![]const u8 {
-    for (resources.checked_artifact.compile_time_roots.roots) |root| {
+    for (resources.checked_artifact.compile_time_roots.roots.items()) |root| {
         if (root.kind != .repl_expr) continue;
 
         var node = switch (root.payload) {
@@ -1252,11 +1300,11 @@ pub fn finalizedComptimeReplStr(resources: *const ParsedResources) Error![]const
         };
         while (true) {
             switch (resources.checked_artifact.const_store.get(node)) {
-                .str => |str| return resources.checked_artifact.const_store.strBytes(str),
+                // The root is the inspected `Str`, whose image is its descriptor.
+                .image => |image| return resources.checked_artifact.const_store.image(image).strAt(0),
                 .nominal => |nominal| node = nominal.backing,
+                .boxy_fn,
                 .pending,
-                .zst,
-                .scalar,
                 .list,
                 .box,
                 .tuple,
@@ -1316,14 +1364,23 @@ pub fn parseProgram(
 
     var typed_cir_modules = try check.TypedCIR.Modules.init(allocator, source_modules);
     defer typed_cir_modules.deinit();
+    // One strategy completes every module published here, so each module
+    // holds the representation its readers' evaluator restores.
+    const import_ctfe_options: CompileTimeFinalization.Options = .{ .strategy = options.strategy };
+    const ctfe_options: CompileTimeFinalization.Options = .{
+        .strategy = options.strategy,
+        .event_callback = options.event_callback,
+    };
     const import_artifacts = try publishImportArtifacts(
         allocator,
+        options.io,
         &typed_cir_modules,
         if (checked.builtin_module) |*lm| lm else null,
         checked.extra_modules,
         &builtin_module_owned_by_artifact,
         pre_published_builtin,
         options.problem_reporting,
+        &import_ctfe_options,
     );
     errdefer {
         for (import_artifacts) |*artifact| artifact.deinit(allocator);
@@ -1353,7 +1410,7 @@ pub fn parseProgram(
             const root_name = evalRootName(source_kind, false);
             const root_def_idx = main_checked.can.explicitRootDefByName(root_name) orelse base.invariant("eval helper invariant violated: compile-time REPL root `{s}` was not found", .{root_name});
             const root_def = main_checked.module_env.store.getDef(root_def_idx);
-            if (main_checked.module_env.store.getExpr(root_def.expr) != .e_runtime_error) {
+            if (main_checked.module_env.store.exprKind(root_def.expr) != .e_runtime_error) {
                 const body_expr = main_checked.checker.compileTimeExecutableRootBody(root_def_idx) orelse base.invariant("eval helper invariant violated: compile-time REPL root body was not recorded", .{});
                 explicit_root_storage[0] = .{
                     .kind = .repl_expr,
@@ -1367,35 +1424,24 @@ pub fn parseProgram(
         .published_only => {},
     }
 
-    const selected_hoisted_roots = main_checked.checker.selectedHoistedRoots();
-    var top_level_hoisted_roots = std.ArrayList(check.HoistRoots.SelectedHoistedRoot).empty;
-    defer top_level_hoisted_roots.deinit(allocator);
-    const hoisted_roots = switch (options.roots) {
-        .eval, .inspected, .comptime_repl => roots: {
-            for (selected_hoisted_roots) |root| {
-                if (main_checked.checker.selectedHoistedRootIsTopLevel(root)) {
-                    try top_level_hoisted_roots.append(allocator, root);
-                }
-            }
-            break :roots top_level_hoisted_roots.items;
-        },
-        .published_only => selected_hoisted_roots,
-    };
     var checked_artifact = try check.CheckedArtifact.publishFromTypedModule(
         allocator,
         &typed_cir_modules,
         0,
         .{
             .module_env_storage = .{ .checked_source = main_checked.module_env },
+            // Builtin is the first import, borrowed or published first.
+            .builtin_artifact = .{ .imported = publish_imports[0].key.digest() },
+            .io = options.io,
             .imports = publish_imports,
             .available_artifacts = available_artifacts,
             .explicit_roots = explicit_roots,
-            .hoisted_roots = hoisted_roots,
-            .promoted_local_procedures = main_checked.checker.promotedLocalProcedures(),
-            .compile_time_finalizer = if (options.ctfe_options) |ctfe_options|
-                CompileTimeFinalization.finalizerWithOptions(ctfe_options)
-            else
-                CompileTimeFinalization.finalizer(),
+            .hoisted_roots = switch (options.roots) {
+                .eval, .inspected, .comptime_repl => .top_level,
+                .published_only => .selected,
+            },
+            .compile_time_finalizer = CompileTimeFinalization.finalizerWithOptions(&ctfe_options),
+            .evaluation_phase = options.evaluation_phase,
             .problem_store = switch (options.problem_reporting) {
                 .ignore_comptime_problems => null,
                 .report_comptime_problems => &main_checked.checker.problems,
@@ -1545,7 +1591,6 @@ pub fn parseCheckModule(
         module_env,
         imported_envs,
         auto_imported_types,
-        &module_env.store.regions,
         builtin_ctx,
     );
     checker.fixupTypeWriter();
@@ -1581,6 +1626,8 @@ pub fn parseCheckModule(
 /// Options for lowering checked modules to LIR.
 pub const LowerToLirOptions = struct {
     inline_expects: lir.CheckedPipeline.InlineExpectMode = .run,
+    /// The strategy the program is lowered under, which is the strategy its
+    /// modules were published under (`ParseOptions.strategy`).
     specialization_strategy: base.SpecializationStrategy = .lss,
     inline_mode: lir.CheckedPipeline.InlineMode = .none,
     tag_reachability: bool = false,
@@ -1589,8 +1636,6 @@ pub const LowerToLirOptions = struct {
     /// List.map and List.update paths; the copy paths are still covered by
     /// shared-list, slice, and layout-mismatch cases.
     list_in_place_map: bool = true,
-    /// Root requests to lower instead of the artifact's runtime requests.
-    root_requests: ?[]const check.CheckedArtifact.RootRequest = null,
 };
 
 fn lowerParsedProgramToLirWithOptions(
@@ -1633,12 +1678,13 @@ fn lowerToLirTarget(target_usize: base.target.TargetUsize, options: LowerToLirOp
     };
 }
 
-/// Lower already-published checked modules to a LIR image.
+/// Lower already-published checked modules to a LIR image, under the strategy
+/// the caller published them under (`options.specialization_strategy`).
 pub fn lowerCheckedModuleSetToLir(
     allocator: Allocator,
     io: std.Io,
-    root_module: *check.CheckedArtifact.CheckedModuleArtifact,
-    import_modules: []check.CheckedArtifact.CheckedModuleArtifact,
+    root_module: *const check.CheckedArtifact.CheckedModuleArtifact,
+    import_modules: []const check.CheckedArtifact.CheckedModuleArtifact,
     target_usize: base.target.TargetUsize,
     options: LowerToLirOptions,
 ) Error!LoweredProgram {
@@ -1653,7 +1699,7 @@ pub fn lowerCheckedModuleSetToLir(
 fn lowerCheckedRootWithViews(
     allocator: Allocator,
     io: std.Io,
-    root_module: *check.CheckedArtifact.CheckedModuleArtifact,
+    root_module: *const check.CheckedArtifact.CheckedModuleArtifact,
     import_views: []const check.CheckedArtifact.ImportedModuleView,
     target_usize: base.target.TargetUsize,
     options: LowerToLirOptions,
@@ -1669,8 +1715,11 @@ fn lowerCheckedRootWithViews(
         .root = check.CheckedArtifact.loweringView(root_module),
         .imports = import_views,
     };
-    const roots: lir.CheckedPipeline.RootRequestSet = .{ .requests = options.root_requests orelse root_module.root_requests.runtime_requests };
+    const roots: lir.CheckedPipeline.RootRequestSet = .{ .requests = root_module.root_requests.runtime_requests.items() };
     const target = lowerToLirTarget(target_usize, options);
+    // The modules were published under the strategy they are lowered under,
+    // so every value the program restores, a function value included, is
+    // stored in that strategy's representation.
     var lowered = switch (target.specialization_strategy) {
         .lss => try lir.CheckedPipeline.lowerCheckedModulesToLir(allocator, modules, roots, target),
         .boxy => try CompileTimeFinalization.lowerBoxyRuntime(allocator, modules, roots, target),
@@ -1721,8 +1770,8 @@ fn zeroArgRootInvariant(message: []const u8) noreturn {
 
 fn zeroArgRootBody(module_env: *const ModuleEnv, def_idx: CIR.Def.Idx) ZeroArgRootBody {
     const def = module_env.store.getDef(def_idx);
-    const lambda_idx = switch (module_env.store.getExpr(def.expr)) {
-        .e_closure => |closure| closure.lambda_idx,
+    const lambda_idx = switch (module_env.store.exprKind(def.expr)) {
+        .e_closure => module_env.store.exprView(def.expr).e_closure.get(.lambda_idx),
         .e_lambda => def.expr,
         .e_num,
         .e_frac_f32,
@@ -1783,8 +1832,8 @@ fn zeroArgRootBody(module_env: *const ModuleEnv, def_idx: CIR.Def.Idx) ZeroArgRo
         => zeroArgRootInvariant("compile-time REPL root was not a lambda"),
         .e_deferred_import_ref => base.invariant("compiler invariant violated: deferred import reference reached a stage that runs after import resolution", .{}),
     };
-    const lambda = switch (module_env.store.getExpr(lambda_idx)) {
-        .e_lambda => |lambda| lambda,
+    const lambda = switch (module_env.store.exprKind(lambda_idx)) {
+        .e_lambda => module_env.store.exprView(lambda_idx).e_lambda.decode(),
         .e_num,
         .e_frac_f32,
         .e_frac_f64,
@@ -1853,12 +1902,14 @@ fn zeroArgRootBody(module_env: *const ModuleEnv, def_idx: CIR.Def.Idx) ZeroArgRo
 
 fn publishImportArtifacts(
     allocator: Allocator,
+    io: std.Io,
     typed_cir_modules: *const check.TypedCIR.Modules,
     builtin_module: ?*builtin_static.BuiltinModuleView,
     extra_modules: []CheckedModule,
     builtin_module_owned_by_artifact: *bool,
     pre_published_builtin: ?PrePublishedBuiltin,
     problem_reporting: ComptimeProblemReporting,
+    ctfe_options: *const CompileTimeFinalization.Options,
 ) Error![]check.CheckedArtifact.CheckedModuleArtifact {
     const extra_module_count = extra_modules.len;
     var artifacts = std.ArrayList(check.CheckedArtifact.CheckedModuleArtifact).empty;
@@ -1889,7 +1940,10 @@ fn publishImportArtifacts(
             1,
             .{
                 .module_env_storage = .{ .static_builtin = builtin_module.?.env },
-                .compile_time_finalizer = CompileTimeFinalization.finalizer(),
+                .builtin_artifact = .this_module,
+                .hoisted_roots = .none,
+                .io = io,
+                .compile_time_finalizer = CompileTimeFinalization.finalizerWithOptions(ctfe_options),
             },
         );
         builtin_module_owned_by_artifact.* = true;
@@ -1929,10 +1983,13 @@ fn publishImportArtifacts(
                 module_idx,
                 .{
                     .module_env_storage = .{ .checked_source = extra_modules[extra_i].module_env },
+                    // Builtin is published or borrowed before any other module.
+                    .builtin_artifact = .{ .imported = published_keys.items[0].key.digest() },
+                    .io = io,
                     .imports = published_keys.items,
                     .available_artifacts = available_artifacts,
-                    .promoted_local_procedures = extra_modules[extra_i].checker.promotedLocalProcedures(),
-                    .compile_time_finalizer = CompileTimeFinalization.finalizer(),
+                    .hoisted_roots = .none,
+                    .compile_time_finalizer = CompileTimeFinalization.finalizerWithOptions(ctfe_options),
                     .problem_store = switch (problem_reporting) {
                         .ignore_comptime_problems => null,
                         .report_comptime_problems => &extra_modules[extra_i].checker.problems,
@@ -1981,7 +2038,7 @@ fn directImportsArePublished(
     published: []const check.CheckedArtifact.PublishImportArtifact,
 ) bool {
     const module_env = module.moduleEnvConst();
-    for (module_env.imports.imports.items.items, 0..) |_, i| {
+    for (module_env.imports.imports.items(), 0..) |_, i| {
         const import_idx: CIR.Import.Idx = @fromBackingInt(@intCast(@as(u32, @intCast(i))));
         const resolved_module_idx = module.resolvedImportModule(import_idx) orelse continue;
         var found = false;
@@ -2185,7 +2242,7 @@ fn makeModuleSource(
 fn resolveImportsByModuleIndex(module_envs: []const *ModuleEnv) void {
     for (module_envs) |module_env| {
         module_env.imports.clearResolvedModules();
-        for (module_env.imports.imports.items.items, 0..) |str_idx, i| {
+        for (module_env.imports.imports.items(), 0..) |str_idx, i| {
             const import_name = module_env.getString(str_idx);
             const import_idx: CIR.Import.Idx = @fromBackingInt(@intCast(i));
             if (CIR.Import.isCompilerBuiltinImportName(import_name)) {
@@ -2210,7 +2267,7 @@ fn resolveImportsByModuleIndex(module_envs: []const *ModuleEnv) void {
 
 fn resolveImportsConst(module_env: *ModuleEnv, imported_envs: []const *const ModuleEnv) void {
     module_env.imports.clearResolvedModules();
-    for (module_env.imports.imports.items.items, 0..) |str_idx, i| {
+    for (module_env.imports.imports.items(), 0..) |str_idx, i| {
         const import_name = module_env.getString(str_idx);
         const import_idx: CIR.Import.Idx = @fromBackingInt(@intCast(i));
         if (CIR.Import.isCompilerBuiltinImportName(import_name)) {
@@ -2295,11 +2352,6 @@ fn copyRuntimeHostEvents(allocator: Allocator, runtime_env: *const RuntimeHostEn
     return events;
 }
 
-/// Native addresses of the Boxy runtime wrappers consumed by generated code.
-fn boxyNativeFnTable() BoxyNativeFnTable {
-    return boxy_abi.nativeFnTable();
-}
-
 /// Execute an explicit root module and its completed immutable value graph.
 pub fn devEvalBoolRootModule(allocator: Allocator, module: BoolRootModule, timing: ?*DevBoolRootTiming, max_workers: ?usize) Error!BoolRootEvalBatch {
     return devEvalSharedBoolRootModules(allocator, &.{module}, timing, max_workers);
@@ -2307,11 +2359,16 @@ pub fn devEvalBoolRootModule(allocator: Allocator, module: BoolRootModule, timin
 
 /// Compile one explicitly shared program once, retaining module observation partitions.
 pub fn devEvalSharedBoolRootModules(allocator: Allocator, modules: []const BoolRootModule, timing: ?*DevBoolRootTiming, max_workers: ?usize) Error!BoolRootEvalBatch {
+    return devEvalSharedBoolRootModulesWithOptions(allocator, modules, timing, max_workers, null);
+}
+
+/// The specialized native consumer; null retains the interpreter helpers' and
+/// Boxy caller's in-process emission contract.
+pub fn devEvalSharedBoolRootModulesWithOptions(allocator: Allocator, modules: []const BoolRootModule, timing: ?*DevBoolRootTiming, max_workers: ?usize, artifacts: ?DevTestOptions) Error!BoolRootEvalBatch {
     try validateSharedBoolRootModules(modules);
     const module = modules[0];
     const store = module.store;
     const layouts = module.layouts;
-    const tables = module.tables;
     var root_count: usize = 0;
     var expect_site_count: usize = 0;
     for (modules) |partition| {
@@ -2342,44 +2399,88 @@ pub fn devEvalSharedBoolRootModules(allocator: Allocator, modules: []const BoolR
         defer static_strings.deinit();
         if (timing) |timings| timings.finish(static_strings_started_ns, .static_strings);
 
-        var static_image = backend.StaticDataImage.init(allocator, module.static_data.exports) catch |err| switch (err) {
+        var static_layout = backend.StaticDataImage.Layout.plan(allocator, module.static_data.exports, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => zeroArgRootInvariant("invalid frozen data graph for dev test roots"),
         };
-        defer static_image.deinit();
-        const static_addresses = static_image.lirValueAddresses(allocator, module.static_data.value_count) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => zeroArgRootInvariant("dev test graph omitted an explicit static value slot"),
-        };
-        defer allocator.free(static_addresses);
+        var layout_owned = true;
+        defer if (layout_owned) static_layout.deinit(allocator);
+        var static_image: ?backend.StaticDataImage = null;
+        defer if (static_image) |*image| image.deinit();
+        var static_addresses: ?[]usize = null;
+        defer if (static_addresses) |addresses| allocator.free(addresses);
+        if (artifacts == null) {
+            static_image = backend.StaticDataImage.init(allocator, module.static_data.exports) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => zeroArgRootInvariant("invalid frozen data graph for dev test roots"),
+            };
+            static_addresses = static_image.?.lirValueAddresses(allocator, module.static_data.value_count) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => zeroArgRootInvariant("dev test graph omitted an explicit static value slot"),
+            };
+        }
 
         const codegen_setup_started_ns = if (timing) |timings| timings.start() else 0;
-        var codegen = try HostLirCodeGen.initWithBoxyMetadata(
+        var codegen = try HostLirCodeGen.initWithCapturePrefix(
             allocator,
             store,
             layouts,
             static_strings.view(),
-            tables.erased_arg_desc_offsets,
-            tables.erased_arg_desc_params,
-            tables.worker_procs,
             module.erased_capture_prefix,
             roc_target.host_cpu.level(),
         );
         defer codegen.deinit();
-        codegen.setNativeStaticData(static_addresses);
-        // Worker threads read this table through the codegen'd code while the
-        // parallel run below is still in flight, so it must stay alive until
-        // this function returns.
-        var native_fns = boxyNativeFnTable();
-        codegen.boxy_native_fns = &native_fns;
+        if (artifacts != null) {
+            codegen.generation_mode = .object_file;
+            try codegen.setStaticDataSymbols(module.static_data.exports);
+        } else codegen.setNativeStaticData(static_addresses.?);
+        var splice = backend.dev.HostSplice.init(allocator);
+        defer splice.deinit();
+        if (artifacts != null) splice.reserveStaticData(&static_layout);
         if (timing) |timings| timings.finish(codegen_setup_started_ns, .codegen_setup);
 
         const procedure_codegen_started_ns = if (timing) |timings| timings.start() else 0;
-        try codegen.compileAllProcSpecs(store.getProcSpecs());
+        var demand = std.ArrayList(LirProcSpecId).empty;
+        defer demand.deinit(allocator);
+        for (store.getProcSpecs(), 0..) |proc, index| {
+            // Finalization has already materialized these initializers as
+            // frozen data; their bodies are not runtime procedure demand.
+            if (proc.is_static_initializer) continue;
+            try demand.append(allocator, @fromBackingInt(@intCast(index)));
+        }
         const static_rc_helpers = try backend.collectRequiredRcHelpers(allocator, module.static_data.exports);
         defer allocator.free(static_rc_helpers);
-        try codegen.compileStaticDataRcHelpers(static_rc_helpers);
-        if (timing) |timings| timings.finish(procedure_codegen_started_ns, .procedure_codegen);
+        var retained: ?backend.dev.NativeProcCompiler.Retained = null;
+        defer if (retained) |*owned| owned.deinit();
+        if (artifacts) |options| {
+            var metrics: backend.dev.NativeProcCompiler.Metrics = .{};
+            retained = try backend.dev.NativeProcCompiler.run(HostLirCodeGen, allocator, &codegen, demand.items, .{
+                .target = backend.dev.LirCodeGenMod.host_lir_codegen_target,
+                .executor = options.executor,
+                .static_helpers = static_rc_helpers,
+                .constant_exports = module.static_data.exports,
+                .metrics_out = &metrics,
+            });
+            base.dev_diagnostics.countTestWork(.native_test_procedures, metrics.procedures_emitted);
+            const carried = try retained.?.dataItems(allocator);
+            defer allocator.free(carried);
+            try splice.addDataItems(carried);
+            if (timing) |timings| {
+                timings.snapshot_value.procedures_emitted += metrics.procedures_emitted;
+            }
+        } else {
+            base.dev_diagnostics.countTestWork(.native_test_procedures, demand.items.len);
+            try codegen.compileAllProcSpecs(store.getProcSpecs());
+            try codegen.compileStaticDataRcHelpers(static_rc_helpers);
+        }
+        if (timing) |timings| {
+            timings.snapshot_value.lir_statements += store.getCFStmts().len;
+            for (demand.items) |id| if (codegen.compiledProcSymbol(id) != null) {
+                timings.snapshot_value.emitted_procedures += 1;
+            };
+            timings.finish(procedure_codegen_started_ns, .procedure_codegen);
+        }
+        codegen.generation_mode = .native_execution;
 
         const entry_offsets = try allocator.alloc(usize, roots.len);
         defer allocator.free(entry_offsets);
@@ -2394,11 +2495,24 @@ pub fn devEvalSharedBoolRootModules(allocator: Allocator, modules: []const BoolR
             );
             entry_offsets[i] = entrypoint.offset;
         }
-        if (timing) |timings| timings.finish(entrypoint_codegen_started_ns, .entrypoint_codegen);
+        if (timing) |timings| {
+            timings.finish(entrypoint_codegen_started_ns, .entrypoint_codegen);
+            timings.snapshot_value.root_codegen_count += roots.len;
+        }
 
         const executable_memory_started_ns = if (timing) |timings| timings.start() else 0;
+        if (artifacts != null) try splice.generateHostedStubs(&codegen);
         try codegen.finishImage();
-        var executable = try ExecutableMemory.initWithEntryOffsetAndUnwindInfo(
+        if (timing) |timings| {
+            timings.snapshot_value.emitted_entrypoints += roots.len;
+            timings.snapshot_value.emitted_code_bytes += codegen.getGeneratedCode().len;
+        }
+        var executable = if (artifacts != null) splice.link(&codegen) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.MappingFailed => return error.MmapFailed,
+            error.UnresolvedSymbol => zeroArgRootInvariant("admitted native test code names an unavailable symbol"),
+            error.InvalidRelocation => zeroArgRootInvariant("admitted native test code has an invalid relocation"),
+        } else try ExecutableMemory.initWithEntryOffsetAndUnwindInfo(
             codegen.getGeneratedCode(),
             0,
             codegen.getUnwindFunctions(),
@@ -2410,6 +2524,13 @@ pub fn devEvalSharedBoolRootModules(allocator: Allocator, modules: []const BoolR
             if (timing) |timings| timings.finish(executable_deinit_started_ns, .executable_memory);
         }
 
+        if (artifacts != null) {
+            layout_owned = false;
+            static_image = static_layout.place(allocator, splice.staticDataMemory(&executable)) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => zeroArgRootInvariant("invalid frozen data placement for native tests"),
+            };
+        }
         const Resolver = struct {
             codegen: *const HostLirCodeGen,
             executable: *const ExecutableMemory,
@@ -2417,12 +2538,12 @@ pub fn devEvalSharedBoolRootModules(allocator: Allocator, modules: []const BoolR
                 const self: *@This() = @ptrCast(@alignCast(raw.?));
                 const base_address = @intFromPtr(self.executable.codePtr());
                 if (relocation.rc_helper) |helper| return base_address + (self.codegen.compiledStaticDataRcHelperOffset(helper) orelse return null);
-                const proc = relocation.procedure orelse return null;
+                const proc = relocation.procedure.get() orelse return null;
                 return base_address + (self.codegen.compiledProcSymbol(proc) orelse return null).code_start;
             }
         };
         var resolver = Resolver{ .codegen = &codegen, .executable = &executable };
-        static_image.resolveFunctionRelocations(.{ .context = &resolver, .resolve = Resolver.resolve }) catch |err| switch (err) {
+        static_image.?.resolveFunctionRelocations(.{ .context = &resolver, .resolve = Resolver.resolve }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => zeroArgRootInvariant("dev test graph omitted a callable procedure"),
         };
@@ -2436,11 +2557,8 @@ pub fn devEvalSharedBoolRootModules(allocator: Allocator, modules: []const BoolR
                 const i = call_cursor;
                 call_cursor += 1;
                 calls[i] = .{
-                    .store = store,
-                    .layouts = layouts,
-                    .tables = tables,
+                    .shape = .{ .layouts = layouts, .arg_layouts = root.arg_layouts, .ret_layout = root.ret_layout },
                     .target = .{ .dev = .{ .executable = &executable, .entry_offset = entry_offsets[i] } },
-                    .root = root,
                     .expect_site_count = partition.expect_site_count,
                     .expect_site_base = expect_site_base,
                 };
@@ -2450,7 +2568,12 @@ pub fn devEvalSharedBoolRootModules(allocator: Allocator, modules: []const BoolR
 
         const root_execution_started_ns = if (timing) |timings| timings.start() else 0;
         const batch = runBoolRootCalls(allocator, calls, max_workers, null, null);
-        if (timing) |timings| timings.finish(root_execution_started_ns, .root_execution);
+        if (timing) |timings| {
+            timings.finish(root_execution_started_ns, .root_execution);
+            if (batch) |_| {
+                timings.snapshot_value.root_execution_count += calls.len;
+            } else |_| {}
+        }
         return batch;
     }
 }
@@ -2465,18 +2588,23 @@ fn llvmCompileOptions(allocator: Allocator, target_usize: base.target.TargetUsiz
 
 fn callBoolRoot(
     allocator: Allocator,
-    layouts: *const LayoutStore,
-    store: *const lir.LirStore,
-    tables: boxy_runtime.BoxyTables,
+    shape: ?BoolRootShape,
     target: BoolRootCallTarget,
-    root: BoolRoot,
     call_index: usize,
     event_callback: ?BoolRootEventCallback,
     expect_passed: []u64,
     expect_failed: []u64,
 ) Error!BoolRootEvalResult {
+    base.dev_diagnostics.countTestWork(.test_root_execution, 1);
     var runtime_env = RuntimeHostEnv.init(allocator);
     defer runtime_env.deinit();
+    if (base.dev_diagnostics.isSet(.profile_allocations)) runtime_env.beginAllocationProfile(@frameAddress());
+    defer runtime_env.dumpAllocationProfile(call_index);
+    defer if (base.dev_diagnostics.available) {
+        if (base.dev_diagnostics.isSet(.test_command_work)) {
+            std.debug.print("test-alloc root={d} calls={d} bytes={d}\n", .{ call_index, runtime_env.allocationCallCount(), runtime_env.requested_bytes });
+        }
+    };
     var event_forwarder: RuntimeHostEventForwarder = undefined;
     if (event_callback) |callback| {
         event_forwarder = .{
@@ -2491,23 +2619,11 @@ fn callBoolRoot(
     runtime_env.resetObservation();
     runtime_env.resetAllocationTracker();
     runtime_env.setExpectCounters(expect_passed, expect_failed);
-    const boxy_runtime_instance = if (tables.needsRuntimeForStore(store))
-        try boxy_abi.createRuntimeFromStores(allocator, store, layouts, tables, runtime_env.get_ops())
-    else
-        null;
-    defer if (boxy_runtime_instance) |instance| boxy_abi.deinitRuntime(instance);
-    const previous_boxy_runtime = if (boxy_runtime_instance) |instance|
-        boxy_abi.swapActiveRuntime(instance)
-    else
-        null;
-    defer {
-        if (boxy_runtime_instance != null) _ = boxy_abi.swapActiveRuntime(previous_boxy_runtime);
-    }
 
-    const arg_buffer = try InspectedRun.zeroedEntrypointArgBuffer(allocator, layouts, root.arg_layouts);
+    const arg_buffer = if (shape) |frame| try InspectedRun.zeroedEntrypointArgBuffer(allocator, frame.layouts, frame.arg_layouts) else null;
     defer if (arg_buffer) |buf| allocator.free(buf);
 
-    const ret_buf = try boolRootRetBuffer(allocator, layouts, root.ret_layout);
+    const ret_buf = if (shape) |frame| try boolRootRetBuffer(allocator, frame.layouts, frame.ret_layout) else try zeroedBoolBuffer(allocator);
     defer allocator.free(ret_buf);
 
     // Both backends record a crash at code checking rejected through the
@@ -2517,26 +2633,12 @@ fn callBoolRoot(
     defer crash_boundary.deinit();
     const entered = builtins.in_process_host.enter(runtime_env.get_ops(), RuntimeHostEnv.rocExpectObserved);
     defer builtins.in_process_host.leave(entered);
-    if (crash_boundary.set() == 0) {
-        switch (target) {
-            .llvm => |entry| {
-                entry(
-                    ret_buf.ptr,
-                    if (arg_buffer) |buf| @ptrCast(buf.ptr) else null,
-                );
-            },
-            .dev => |entry| {
-                // Dev-JIT code records the `?` region through the in-process
-                // host's `roc_expect_err_region`; clear any stale value first.
-                _ = builtins.in_process_host.takeExpectErrRegion();
-                entry.executable.callRocABIAt(
-                    entry.entry_offset,
-                    @ptrCast(ret_buf.ptr),
-                    if (arg_buffer) |buf| @ptrCast(buf.ptr) else null,
-                );
-            },
-        }
-    }
+    var root_call: BoolRootEntryCall = .{
+        .target = target,
+        .ret = ret_buf.ptr,
+        .args = if (arg_buffer) |buf| @ptrCast(buf.ptr) else null,
+    };
+    _ = try crash_boundary.run(BoolRootEntryCall, &root_call, BoolRootEntryCall.call);
 
     const outcome: BoolRootEvalOutcome = switch (runtime_env.crashState()) {
         .did_not_crash => .{ .passed = ret_buf[0] != 0 },
@@ -2581,17 +2683,107 @@ const BoolRootCallTarget = union(enum) {
     /// A symbol in an object produced by the LLVM backend and loaded in-process.
     llvm: LlvmBoolRootEntryFn,
     dev: DevBoolRootEntry,
+    /// A test root's wrapper exported by a test unit's image loaded
+    /// in-process (`UnitImageBoolRoot`).
+    unit_image: UnitImageBoolRootEntryFn,
+};
+
+/// One test root's entry, called on the evaluation stack.
+const BoolRootEntryCall = struct {
+    target: BoolRootCallTarget,
+    ret: [*]u8,
+    args: ?*anyopaque,
+
+    fn call(self: *BoolRootEntryCall) void {
+        switch (self.target) {
+            .llvm => |entry| entry(self.ret, self.args),
+            .dev => |entry| {
+                // Dev-JIT code records the `?` region through the in-process
+                // host's `roc_expect_err_region`; clear any stale value first.
+                _ = builtins.in_process_host.takeExpectErrRegion();
+                entry.executable.callRocABIAt(entry.entry_offset, @ptrCast(self.ret), self.args);
+            },
+            .unit_image => |entry| {
+                // Unit-image code records the `?` region like Dev-JIT code.
+                _ = builtins.in_process_host.takeExpectErrRegion();
+                entry(self.ret, self.args);
+            },
+        }
+    }
+};
+
+/// What sizes a root's argument and result buffers.
+const BoolRootShape = struct {
+    layouts: *const LayoutStore,
+    arg_layouts: []const LayoutIdx,
+    ret_layout: LayoutIdx,
 };
 
 const BoolRootCall = struct {
-    store: *const lir.LirStore,
-    layouts: *const LayoutStore,
-    tables: boxy_runtime.BoxyTables,
+    /// Null for a root of a unit image, which takes no arguments and
+    /// returns a `Bool`.
+    shape: ?BoolRootShape,
     target: BoolRootCallTarget,
-    root: BoolRoot,
     expect_site_base: usize = 0,
     expect_site_count: usize = 0,
 };
+
+/// The `(ret_ptr, args_ptr)` wrapper a test unit exports for a test root.
+pub const UnitImageBoolRootEntryFn = *const fn ([*]u8, ?*anyopaque) callconv(.c) void;
+
+/// One test root of a loaded test unit's image.
+pub const UnitImageBoolRoot = struct {
+    entry: UnitImageBoolRootEntryFn,
+};
+
+/// The roots of one planned module, run from loaded test units' images.
+/// Every partition counts into its own copy of the program's sites.
+pub const UnitImageBoolRootModule = struct {
+    roots: []const UnitImageBoolRoot,
+};
+
+/// Run test roots exported by test units' images that the caller loaded
+/// in-process (design.md "Unit-Image Test Execution"). `expect_site_count`
+/// is the number of program-wide expect sites: every loaded image's sites,
+/// each image's starting at the base its `roc__expect_site_base` binds to.
+/// Each module partition counts into its own copy of them, as
+/// `devEvalSharedBoolRootModules` partitions a shared program's.
+pub fn runUnitImageBoolRootModules(allocator: Allocator, modules: []const UnitImageBoolRootModule, expect_site_count: usize, timing: ?*DevBoolRootTiming, max_workers: ?usize) Error!BoolRootEvalBatch {
+    var root_count: usize = 0;
+    for (modules) |module| root_count += module.roots.len;
+    const calls = try allocator.alloc(BoolRootCall, root_count);
+    defer allocator.free(calls);
+    var cursor: usize = 0;
+    var expect_site_base: usize = 0;
+    for (modules) |module| {
+        for (module.roots) |root| {
+            calls[cursor] = .{
+                .shape = null,
+                .target = .{ .unit_image = root.entry },
+                .expect_site_base = expect_site_base,
+                .expect_site_count = expect_site_count,
+            };
+            cursor += 1;
+        }
+        expect_site_base = std.math.add(usize, expect_site_base, expect_site_count) catch return error.OutOfMemory;
+    }
+    const started_ns = if (timing) |timings| timings.start() else 0;
+    const batch = runBoolRootCalls(allocator, calls, max_workers, null, null);
+    if (timing) |timings| {
+        timings.finish(started_ns, .root_execution);
+        if (batch) |_| {
+            timings.snapshot_value.root_execution_count += calls.len;
+        } else |_| {}
+    }
+    return batch;
+}
+
+/// A zeroed buffer for a `Bool` result.
+fn zeroedBoolBuffer(allocator: Allocator) Error![]align(collections.max_roc_alignment.toByteUnits()) u8 {
+    const ret_buf = try allocator.alignedAlloc(u8, collections.max_roc_alignment, 1);
+    ret_buf[0] = 0;
+    return ret_buf;
+}
 
 const BoolRootWorkerState = struct {
     allocator: Allocator,
@@ -2628,16 +2820,31 @@ fn boolRootWorker(args: *BoolRootWorkerArgs) void {
         const expect_end = expect_start + call.expect_site_count;
         state.results[index] = callBoolRoot(
             state.allocator,
-            call.layouts,
-            call.store,
-            call.tables,
+            call.shape,
             call.target,
-            call.root,
             index,
             state.event_callback,
             state.worker_expect_passed[expect_start..expect_end],
             state.worker_expect_failed[expect_start..expect_end],
         ) catch |err| {
+            state.errors[index] = err;
+            return;
+        };
+        var observations = std.ArrayList(ExpectObservation).empty;
+        defer observations.deinit(state.allocator);
+        for (0..call.expect_site_count) |site| {
+            const passed = &state.worker_expect_passed[expect_start + site];
+            const failed = &state.worker_expect_failed[expect_start + site];
+            if (passed.* != 0 or failed.* != 0) {
+                observations.append(state.allocator, .{ .site = @intCast(site), .counts = .{ .passed = passed.*, .failed = failed.* } }) catch |err| {
+                    state.errors[index] = err;
+                    return;
+                };
+                passed.* = 0;
+                failed.* = 0;
+            }
+        }
+        state.results[index].?.expect_observations = observations.toOwnedSlice(state.allocator) catch |err| {
             state.errors[index] = err;
             return;
         };
@@ -2752,11 +2959,11 @@ fn runBoolRootCalls(
 
     const expect_counts = try allocator.alloc(ExpectCounts, total_expect_sites);
     @memset(expect_counts, .{});
-    for (0..worker_count) |worker_index| {
-        const start = worker_index * worker_expect_stride;
-        for (expect_counts, 0..) |*counts, site| {
-            counts.passed +|= worker_expect_passed[start + site];
-            counts.failed +|= worker_expect_failed[start + site];
+    for (calls, results) |call, result| {
+        for (result.expect_observations) |observation| {
+            const counts = &expect_counts[call.expect_site_base + observation.site];
+            counts.passed +|= observation.counts.passed;
+            counts.failed +|= observation.counts.failed;
         }
     }
 
@@ -2768,7 +2975,6 @@ pub fn llvmEvalBoolRootsWithExpectSites(
     allocator: Allocator,
     store: *const lir.LirStore,
     layouts: *const LayoutStore,
-    tables: boxy_runtime.BoxyTables,
     erased_capture_prefix: u32,
     roots: []const BoolRoot,
     expect_site_count: usize,
@@ -2777,7 +2983,6 @@ pub fn llvmEvalBoolRootsWithExpectSites(
     const modules = [_]BoolRootModule{.{
         .store = store,
         .layouts = layouts,
-        .tables = tables,
         .erased_capture_prefix = erased_capture_prefix,
         .roots = roots,
         .expect_site_count = expect_site_count,
@@ -2808,7 +3013,7 @@ fn validateSharedBoolRootModules(modules: []const BoolRootModule) Error!void {
     const program = modules[0];
     for (modules[1..]) |module| {
         if (module.store != program.store or module.layouts != program.layouts or
-            !std.meta.eql(module.tables, program.tables) or module.erased_capture_prefix != program.erased_capture_prefix or
+            module.erased_capture_prefix != program.erased_capture_prefix or
             !std.meta.eql(module.static_data, program.static_data))
             return error.Internal;
     }
@@ -2884,13 +3089,7 @@ pub fn llvmEvalBoolRootModules(
     }
 
     for (programs, 0..) |module, module_index| {
-        var codegen = llvm_compile.MonoLlvmCodeGen.init(
-            allocator,
-            module.store,
-            module.tables.erased_arg_desc_offsets,
-            module.tables.erased_arg_desc_params,
-            module.tables.worker_procs,
-        );
+        var codegen = llvm_compile.MonoLlvmCodeGen.init(allocator, module.store);
         codegen.layout_store = module.layouts;
         codegen.static_data_addresses = addresses[module_index];
         codegen.proc_symbol_mode = .lir_symbol;
@@ -2980,11 +3179,8 @@ pub fn llvmEvalBoolRootModules(
     for (modules) |module| {
         for (module.roots) |root| {
             calls[call_index] = .{
-                .store = module.store,
-                .layouts = module.layouts,
-                .tables = module.tables,
+                .shape = .{ .layouts = module.layouts, .arg_layouts = root.arg_layouts, .ret_layout = root.ret_layout },
                 .target = .{ .llvm = lib.lookup(LlvmBoolRootEntryFn, root.symbol_name) orelse return error.LlvmBackendUnavailable },
-                .root = root,
                 .expect_site_base = expect_site_base,
                 .expect_site_count = module.expect_site_count,
             };
@@ -3017,12 +3213,9 @@ pub fn inspectedRunResult(allocator: Allocator, comptime backend_kind: Inspected
     return try InspectedRun.run(allocator, backend_kind, .{
         .store = &lowered.view.store,
         .layouts = &lowered.view.layouts,
-        .boxy_tables = boxy_runtime.BoxyTables.fromImageView(&lowered.view),
         // An image's program reserves no capture prefix; writing the image
         // checks that.
         .erased_capture_prefix = 0,
-        .boxy_sidecar_blob = lowered.shm.base_ptr[0..lowered.shm.getUsedSize()],
-        .boxy_sidecar_desc = LirImage.BoxySidecar.fromHeader(lowered.image_header),
         .main_proc = lowered.mainProc(),
         .static_data = lowered.view.static_data,
         .static_data_value_count = lowered.view.static_data_value_count,
@@ -3089,11 +3282,10 @@ pub fn lirInterpreterTranscript(allocator: Allocator, lowered: *const LoweredPro
     var static_strings = try Interpreter.buildStaticStrings(allocator, &lowered.view.store);
     defer static_strings.deinit();
 
-    var interp = try Interpreter.initWithBoxyTables(
+    var interp = try Interpreter.init(
         allocator,
         &lowered.view.store,
         &lowered.view.layouts,
-        boxy_runtime.BoxyTables.fromImageView(&lowered.view),
         static_strings.view(),
         runtime_env.get_ops(),
     );
@@ -3209,12 +3401,9 @@ fn wasmProgram(lowered: *const LoweredProgram) InspectedRun.Program {
     return .{
         .store = &lowered.view.store,
         .layouts = &lowered.view.layouts,
-        .boxy_tables = boxy_runtime.BoxyTables.fromImageView(&lowered.view),
         // An image's program reserves no capture prefix; writing the image
         // checks that.
         .erased_capture_prefix = 0,
-        .boxy_sidecar_blob = lowered.shm.base_ptr[0..lowered.shm.getUsedSize()],
-        .boxy_sidecar_desc = LirImage.BoxySidecar.fromHeader(lowered.image_header),
         .main_proc = lowered.mainProc(),
         .static_data = lowered.view.static_data,
         .static_data_value_count = lowered.view.static_data_value_count,

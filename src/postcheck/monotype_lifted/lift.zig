@@ -8,7 +8,10 @@ const Common = @import("../common.zig");
 const Mono = @import("../monotype/ast.zig");
 const MonoType = @import("../monotype/type.zig");
 const Ast = @import("ast.zig");
+const body_copy = @import("body_copy.zig");
+const sequenced = @import("sequenced.zig");
 const checked = @import("check").CheckedModule;
+const BinderId = @import("check").CheckedBodies.BinderId;
 
 const Allocator = std.mem.Allocator;
 const GuardedList = collections.GuardedList;
@@ -110,6 +113,7 @@ pub fn run(
         );
         output.comptime_value_roots = Ast.ProgramList(Common.ComptimeValueRoot, "comptime_value_roots").fromArrayList(owned.comptime_value_roots.takeArrayList());
         output.lowering_modules = Ast.ProgramList(checked.ModuleId, "lowering_modules").fromArrayList(owned.lowering_modules.takeArrayList());
+        output.signature_var_steps = Ast.ProgramList(Mono.SignatureVarStep, "signature_var_steps").fromArrayList(owned.signature_var_steps.takeArrayList());
         output.platform_requirement_filling = owned.platform_requirement_filling;
         output.local_name_table = owned.local_name_table;
         owned.local_name_table = .{};
@@ -153,20 +157,72 @@ pub fn run(
         break :transfer output;
     };
     errdefer program.deinit();
+    program.retains_declared_captures = owned.retains_declared_captures;
 
     const source_view = movedMonoView(&owned, &program);
+    if (@import("builtin").mode == .debug) try assertMonotypeSharingInvariant(allocator, &program, source_view.defs);
     var lifter = try Lifter.init(allocator, source_view, &program);
     defer lifter.deinit();
 
     try lifter.lowerDefsAndRoots();
     program.next_symbol = lifter.symbols.next;
+    try lifter.copySharedExprs();
 
-    try @import("normalize.zig").run(&program);
-
+    try sequenced.verify(&program);
     verifyCaptureInvariants(&program);
 
     owned.deinit();
     return program;
+}
+
+/// Debug builds check the Monotype sharing invariant where lifting consumes
+/// Monotype: no expression with children is reachable twice from the
+/// definitions' bodies, within one body or across bodies. A leaf (a local
+/// read, a literal) may be shared, since lowering it again costs nothing.
+fn assertMonotypeSharingInvariant(allocator: Allocator, program: *const Ast.Program, defs: []const Mono.Def) Allocator.Error!void {
+    const expr_seen = try allocator.alloc(bool, program.exprs.len());
+    defer allocator.free(expr_seen);
+    @memset(expr_seen, false);
+    const stmt_seen = try allocator.alloc(bool, program.stmts.len());
+    defer allocator.free(stmt_seen);
+    @memset(stmt_seen, false);
+    var stack: std.ArrayList(Ast.ExprChild) = .empty;
+    defer stack.deinit(allocator);
+    var children: std.ArrayList(Ast.ExprChild) = .empty;
+    defer children.deinit(allocator);
+    for (defs) |def| {
+        const body = switch (def.body) {
+            .roc => |body| body,
+            .hosted => continue,
+        };
+        try stack.append(allocator, .{ .expr = @fromBackingInt(@backingInt(body)) });
+        while (stack.pop()) |item| {
+            children.clearRetainingCapacity();
+            switch (item) {
+                .expr => |id| {
+                    try Ast.appendChildren(allocator, program, id, &children);
+                    if (expr_seen[@backingInt(id)]) {
+                        if (children.items.len != 0) {
+                            Common.invariantFmt("Monotype expression {d} ({s}) is reachable from two positions", .{
+                                @backingInt(id),
+                                @tagName(program.getExpr(id).data),
+                            });
+                        }
+                        continue;
+                    }
+                    expr_seen[@backingInt(id)] = true;
+                },
+                .stmt => |id| {
+                    if (stmt_seen[@backingInt(id)]) {
+                        Common.invariantFmt("Monotype statement {d} is reachable from two positions", .{@backingInt(id)});
+                    }
+                    stmt_seen[@backingInt(id)] = true;
+                    try Ast.appendStmtChildren(allocator, program, id, &children);
+                },
+            }
+            try stack.appendSlice(allocator, children.items);
+        }
+    }
 }
 
 /// Build the read-only Monotype input view after side arrays have been moved
@@ -229,9 +285,10 @@ fn movedMonoView(source: *const Mono.Program, moved: *const Ast.Program) Mono.Pr
 /// operand span to the recomputed capture slot order. Transformations that
 /// clone or rewrite lifted bodies must call this after they finish mutating the
 /// program, because substitutions can change the capture shape of the rewritten
-/// functions. Replaced bodies remain in the append-only expression store but
-/// are not part of the executable program and therefore need no capture
-/// operands.
+/// functions. A program with `retains_declared_captures` keeps every capture a
+/// function already declares in addition to those its body reads. Replaced
+/// bodies remain in the append-only expression store but are not part of the
+/// executable program and therefore need no capture operands.
 pub fn recomputeCaptures(allocator: Allocator, program: *Ast.Program) Allocator.Error!void {
     var graph = try CaptureDependencyGraph.init(allocator, program, null);
     defer graph.deinit();
@@ -376,24 +433,15 @@ fn checkOperandSpan(program: *const Ast.Program, fn_id: Ast.FnId, operand_span: 
     return null;
 }
 
-/// A lifted function id or none, at the width of one id; `Program` never
-/// gives a function the sentinel id.
-const MaybeFnId = enum(u32) {
-    none = std.math.maxInt(u32),
-    _,
+/// A lifted function id or none, at the width of one id; zero is none.
+const MaybeFnId = collections.OptionalId(Ast.FnId);
 
-    fn of(fn_id: Ast.FnId) MaybeFnId {
-        return @fromBackingInt(@backingInt(fn_id));
-    }
-
-    fn get(self: MaybeFnId) ?Ast.FnId {
-        if (self == .none) return null;
-        return @fromBackingInt(@backingInt(self));
-    }
-};
-
-const DefMap = []MaybeFnId;
-const NestedDefMap = []MaybeFnId;
+/// Each definition's lifted function, written for every definition as soon
+/// as the table is made.
+const DefMap = collections.WriteFirstSlice(Ast.FnId);
+const NestedDefMap = collections.WriteFirstSlice(Ast.FnId);
+/// Each Monotype function's lifted function, absent until registered. Read
+/// before written, so it starts cleared to absent (zero).
 const FnMap = []MaybeFnId;
 
 const MonoFnBody = struct {
@@ -413,6 +461,10 @@ const Lifter = struct {
     fn_bodies: std.ArrayList(?MonoFnBody),
     nested_fn_ids: collections.DenseMap(Ast.FnId, void),
     initialized_fns: collections.DenseMap(Ast.FnId, void),
+    /// Each place the rewrite reached an expression that an earlier holder
+    /// already names. That holder takes a copy of its own of the expression
+    /// once lifting has finished (`copySharedExprs`).
+    shared_exprs: std.ArrayList(SharedExpr),
     symbols: Common.SymbolGen,
     /// Solved capture set per lifted function, indexed by `Ast.FnId`. Computed
     /// as a least fixed point over the function-reference graph before any body
@@ -436,12 +488,13 @@ const Lifter = struct {
             .output = output,
             .expr_done = expr_done,
             .stmt_done = stmt_done,
-            .def_map = &.{},
-            .nested_def_map = &.{},
+            .def_map = .empty,
+            .nested_def_map = .empty,
             .fn_map = &.{},
             .fn_bodies = .empty,
             .nested_fn_ids = collections.DenseMap(Ast.FnId, void).init(allocator),
             .initialized_fns = collections.DenseMap(Ast.FnId, void).init(allocator),
+            .shared_exprs = .empty,
             .symbols = .{ .next = source.next_symbol },
             .fn_captures = &.{},
             .fn_capture_rows = &.{},
@@ -451,12 +504,13 @@ const Lifter = struct {
     fn deinit(self: *Lifter) void {
         self.allocator.free(self.fn_capture_rows);
         self.allocator.free(self.fn_captures);
+        self.shared_exprs.deinit(self.allocator);
         self.initialized_fns.deinit();
         self.nested_fn_ids.deinit();
         self.fn_bodies.deinit(self.allocator);
         if (self.fn_map.len > 0) self.allocator.free(self.fn_map);
-        if (self.nested_def_map.len > 0) self.allocator.free(self.nested_def_map);
-        if (self.def_map.len > 0) self.allocator.free(self.def_map);
+        self.nested_def_map.deinit(self.allocator);
+        self.def_map.deinit(self.allocator);
         self.stmt_done.deinit(self.allocator);
         self.expr_done.deinit(self.allocator);
     }
@@ -465,22 +519,20 @@ const Lifter = struct {
         self.fn_map = try self.allocator.alloc(MaybeFnId, self.source.fns.len);
         @memset(self.fn_map, .none);
 
-        self.def_map = try self.allocator.alloc(MaybeFnId, self.source.defs.len);
-        @memset(self.def_map, .none);
+        self.def_map = try DefMap.init(self.allocator, self.source.defs.len);
 
         for (self.source.defs, 0..) |def, index| {
             const fn_id = try self.output.reserveFnSlot();
             try self.fn_bodies.append(self.allocator, .{ .args = def.args, .body = def.body });
-            self.def_map[index] = .of(fn_id);
-            if (def.fn_id) |source_fn_id| self.registerFn(source_fn_id, fn_id);
+            self.def_map.set(index, fn_id);
+            if (def.fn_id.get()) |source_fn_id| self.registerFn(source_fn_id, fn_id);
         }
 
-        self.nested_def_map = try self.allocator.alloc(MaybeFnId, self.source.nested_defs.len);
-        @memset(self.nested_def_map, .none);
+        self.nested_def_map = try NestedDefMap.init(self.allocator, self.source.nested_defs.len);
         for (self.source.nested_defs, 0..) |def, index| {
             const fn_id = try self.output.reserveFnSlot();
             try self.fn_bodies.append(self.allocator, .{ .args = def.args, .body = .{ .roc = def.body } });
-            self.nested_def_map[index] = .of(fn_id);
+            self.nested_def_map.set(index, fn_id);
             try self.nested_fn_ids.put(fn_id, {});
             self.registerFn(def.fn_id, fn_id);
         }
@@ -488,13 +540,11 @@ const Lifter = struct {
         try self.computeCaptureFixpoint();
 
         for (self.source.defs, 0..) |def, index| {
-            try self.lowerTopLevelDef(self.def_map[index].get() orelse
-                Common.invariant("Monotype definition was not reserved before lifting"), def);
+            try self.lowerTopLevelDef(self.def_map.get(index), def);
         }
 
         for (self.source.nested_defs, 0..) |def, index| {
-            try self.lowerNestedDef(self.nested_def_map[index].get() orelse
-                Common.invariant("Monotype nested definition was not reserved before lifting"), def);
+            try self.lowerNestedDef(self.nested_def_map.get(index), def);
         }
 
         for (0..self.output.fnCount()) |index| {
@@ -507,9 +557,8 @@ const Lifter = struct {
 
         for (self.source.roots) |root| {
             const raw = @backingInt(root.def);
-            if (raw >= self.def_map.len) Common.invariant("Monotype root references a missing definition");
-            const fn_id = self.def_map[raw].get() orelse
-                Common.invariant("Monotype root definition was not lifted");
+            if (raw >= self.def_map.len()) Common.invariant("Monotype root references a missing definition");
+            const fn_id = self.def_map.get(raw);
             try self.output.addRoot(.{
                 .fn_id = fn_id,
                 .request = root.request,
@@ -520,9 +569,8 @@ const Lifter = struct {
         // Literal roots keep their positions, which are their ids.
         for (self.source.literal_roots) |root| {
             const raw = @backingInt(root.def);
-            if (raw >= self.def_map.len) Common.invariant("Monotype literal root references a missing definition");
-            const fn_id = self.def_map[raw].get() orelse
-                Common.invariant("Monotype literal root definition was not lifted");
+            if (raw >= self.def_map.len()) Common.invariant("Monotype literal root references a missing definition");
+            const fn_id = self.def_map.get(raw);
             try self.output.addLiteralRoot(.{
                 .fn_id = fn_id,
                 .module = root.module,
@@ -531,11 +579,10 @@ const Lifter = struct {
         }
 
         for (self.source.layout_requests) |request| {
-            const fn_id = if (request.def) |def| blk: {
+            const fn_id = if (request.def.get()) |def| blk: {
                 const raw = @backingInt(def);
-                if (raw >= self.def_map.len) Common.invariant("Monotype static data layout request references a missing definition");
-                break :blk self.def_map[raw].get() orelse
-                    Common.invariant("Monotype static data layout request definition was not lifted");
+                if (raw >= self.def_map.len()) Common.invariant("Monotype static data layout request references a missing definition");
+                break :blk self.def_map.get(raw);
             } else null;
             try self.output.addLayoutRequest(.{
                 .checked_type = request.checked_type,
@@ -565,22 +612,20 @@ const Lifter = struct {
         const body: Ast.FnBody = switch (def.body) {
             .roc => |body| blk: {
                 const outer_shapes = self.output.beginFnShapes(fn_id);
-                try self.rewriteExpr(body);
+                try self.rewriteExpr(fn_id, body);
                 shapes = self.output.finishFnShapes(outer_shapes);
                 break :blk .{ .roc = body };
             },
-            .hosted => .hosted,
+            .hosted => |vars| .{ .hosted = vars },
         };
-        var source = if (def.fn_id) |source_fn_id| self.defSource(source_fn_id, def.fn_def) else null;
+        var source = if (def.fn_id.get()) |source_fn_id| self.defSource(source_fn_id, def.fn_def) else null;
         if (source) |*template| template.frozen_fn = def.fn_id;
         self.output.setFn(fn_id, .{
             .symbol = def.symbol,
             .source = source,
+            // A served body already passed this normalization. Its scope is
+            // part of source identity even though no body remains to rewrite.
             .root_identity = def.root_identity,
-            .signature = if (def.fn_id) |source_fn_id| switch (self.source.fnSignatureRelation(source_fn_id)) {
-                .independent_roots => null,
-                .exact_graph => source.?.mono_fn_ty,
-            } else null,
             .args = def.args,
             .captures = .empty(),
             .body = body,
@@ -592,18 +637,14 @@ const Lifter = struct {
 
     fn lowerNestedDef(self: *Lifter, fn_id: Ast.FnId, def: Mono.NestedDef) Allocator.Error!void {
         const outer_shapes = self.output.beginFnShapes(fn_id);
-        try self.rewriteExpr(def.body);
+        try self.rewriteExpr(fn_id, def.body);
         const shapes = self.output.finishFnShapes(outer_shapes);
         const capture_span = try self.output.addTypedLocalSpan(self.fn_captures[@backingInt(fn_id)]);
         var source = self.nestedSource(def.fn_id, def.fn_def);
-        source.frozen_fn = def.fn_id;
+        source.frozen_fn = .some(def.fn_id);
         self.output.setFn(fn_id, .{
             .symbol = def.symbol,
             .source = source,
-            .signature = switch (self.source.fnSignatureRelation(def.fn_id)) {
-                .independent_roots => null,
-                .exact_graph => source.mono_fn_ty,
-            },
             .args = def.args,
             .captures = capture_span,
             .body = .{ .roc = def.body },
@@ -618,8 +659,9 @@ const Lifter = struct {
     /// pushed in reverse so they are rewritten in source order; each
     /// expression's completion is pushed before the children it follows.
     const RewriteWork = union(enum) {
-        expr: Mono.ExprId,
-        stmt: Mono.StmtId,
+        expr: struct { id: Mono.ExprId, holder: Holder },
+        /// A statement of a list `holder` holds.
+        stmt: struct { id: Mono.StmtId, holder: Mono.ExprId },
         finish_fn_def: Mono.ExprId,
         finish_call_proc: Mono.ExprId,
         /// A call of a function definition written as its callee.
@@ -638,7 +680,85 @@ const Lifter = struct {
         captures: []const Ast.TypedLocal,
     };
 
-    fn rewriteExpr(self: *Lifter, root: Mono.ExprId) Allocator.Error!void {
+    /// What names an expression the rewrite reaches.
+    const Holder = union(enum) {
+        /// The function whose body the expression is.
+        body: Ast.FnId,
+        /// The expression it stands directly inside, or whose statement
+        /// list holds the statement it is the value of.
+        expr: Mono.ExprId,
+    };
+
+    /// An expression with expressions inside it that `holder` names after an
+    /// earlier holder does, reached while rewriting `owner`'s body.
+    const SharedExpr = struct {
+        holder: Holder,
+        expr: Mono.ExprId,
+        owner: Ast.FnId,
+
+        fn holderOrder(shared: SharedExpr) u64 {
+            return switch (shared.holder) {
+                .body => |fn_id| @backingInt(fn_id),
+                .expr => |expr| (@as(u64, 1) << 32) | @backingInt(expr),
+            };
+        }
+
+        fn lessThan(_: void, lhs: SharedExpr, rhs: SharedExpr) bool {
+            return lhs.holderOrder() < rhs.holderOrder();
+        }
+    };
+
+    /// The rewrite reached `expr` a second time, through `holder`: Monotype
+    /// names one restored constant from every place that reads it.
+    fn noteSharedExpr(self: *Lifter, holder: Holder, expr: Mono.ExprId) Allocator.Error!void {
+        if (self.output.getExpr(expr).data.isLeaf()) return;
+        try self.shared_exprs.append(self.allocator, .{
+            .holder = holder,
+            .expr = expr,
+            .owner = self.output.shapes_owner orelse Common.invariant("a lifted expression was rewritten outside any function body"),
+        });
+    }
+
+    /// Give every holder after an expression's first a copy of its own of
+    /// that expression, so each expression with expressions inside it has
+    /// exactly one parent (design.md "Operand Sequencing"). The first holder
+    /// keeps the original, and nothing else in any body is copied.
+    fn copySharedExprs(self: *Lifter) Allocator.Error!void {
+        const shared = self.shared_exprs.items;
+        if (shared.len == 0) return;
+        const output = self.output;
+        std.mem.sort(SharedExpr, shared, {}, SharedExpr.lessThan);
+        var inside: std.ArrayList(Ast.ExprId) = .empty;
+        defer inside.deinit(self.allocator);
+        var start: usize = 0;
+        while (start < shared.len) {
+            const first = shared[start];
+            var end = start + 1;
+            while (end < shared.len and shared[end].holderOrder() == first.holderOrder()) end += 1;
+            defer start = end;
+
+            // The copies' shapes are their holder's function's.
+            const outer_shapes = output.beginFnShapes(first.owner);
+            switch (first.holder) {
+                .body => |fn_id| {
+                    var function = output.getFn(fn_id);
+                    function.body = .{ .roc = try body_copy.copy(output, first.expr) };
+                    output.setFn(fn_id, function);
+                },
+                .expr => |holder| {
+                    inside.clearRetainingCapacity();
+                    for (shared[start..end]) |entry| try inside.append(self.allocator, entry.expr);
+                    try body_copy.copyInside(output, holder, inside.items);
+                },
+            }
+            const shapes = output.finishFnShapes(outer_shapes);
+            var function = output.getFn(first.owner);
+            function.shapes = function.shapes.merged(shapes);
+            output.setFn(first.owner, function);
+        }
+    }
+
+    fn rewriteExpr(self: *Lifter, fn_id: Ast.FnId, root: Mono.ExprId) Allocator.Error!void {
         var work: std.ArrayList(RewriteWork) = .empty;
         defer {
             for (work.items) |item| switch (item) {
@@ -647,10 +767,10 @@ const Lifter = struct {
             };
             work.deinit(self.allocator);
         }
-        try work.append(self.allocator, .{ .expr = root });
+        try work.append(self.allocator, .{ .expr = .{ .id = root, .holder = .{ .body = fn_id } } });
         while (work.pop()) |item| switch (item) {
-            .expr => |expr_id| try self.pushRewriteExprWork(&work, expr_id),
-            .stmt => |stmt_id| try self.pushRewriteStmtWork(&work, stmt_id),
+            .expr => |expr| try self.pushRewriteExprWork(&work, expr.id, expr.holder),
+            .stmt => |stmt| try self.pushRewriteStmtWork(&work, stmt.id, stmt.holder),
             .finish_fn_def => |expr_id| {
                 const fn_def = self.output.getExpr(expr_id).data.fn_def;
                 const lifted = self.liftedFn(fn_def.fn_id);
@@ -669,28 +789,32 @@ const Lifter = struct {
         };
     }
 
-    fn pushRewriteStmtWork(self: *Lifter, work: *std.ArrayList(RewriteWork), stmt_id: Mono.StmtId) Allocator.Error!void {
+    fn pushRewriteStmtWork(self: *Lifter, work: *std.ArrayList(RewriteWork), stmt_id: Mono.StmtId, holder: Mono.ExprId) Allocator.Error!void {
+        const stmt = self.output.getStmt(stmt_id);
+        const value: ?Mono.ExprId = switch (stmt) {
+            .let_ => |let_| let_.value,
+            .expr, .expect, .dbg => |expr| expr,
+            .return_ => |ret| ret.value,
+            .uninitialized, .crash, .checked_error => null,
+        };
         const index = @backingInt(stmt_id);
-        if (self.stmt_done.isSet(index)) return;
+        if (self.stmt_done.isSet(index)) {
+            // Another list holds this statement too, and so its value.
+            if (value) |expr| try self.noteSharedExpr(.{ .expr = holder }, expr);
+            return;
+        }
         self.stmt_done.set(index);
 
-        const stmt = self.output.getStmt(stmt_id);
         self.output.noteStmtShapes(stmt);
-        switch (stmt) {
-            .uninitialized => {},
-            .let_ => |let_| try work.append(self.allocator, .{ .expr = let_.value }),
-            .expr,
-            .expect,
-            .dbg,
-            => |expr| try work.append(self.allocator, .{ .expr = expr }),
-            .return_ => |ret| try work.append(self.allocator, .{ .expr = ret.value }),
-            .crash, .checked_error => {},
-        }
+        if (value) |expr| try work.append(self.allocator, .{ .expr = .{ .id = expr, .holder = .{ .expr = holder } } });
     }
 
-    fn pushRewriteExprWork(self: *Lifter, work: *std.ArrayList(RewriteWork), expr_id: Mono.ExprId) Allocator.Error!void {
+    fn pushRewriteExprWork(self: *Lifter, work: *std.ArrayList(RewriteWork), expr_id: Mono.ExprId, holder: Holder) Allocator.Error!void {
         const index = @backingInt(expr_id);
-        if (self.expr_done.isSet(index)) return;
+        if (self.expr_done.isSet(index)) {
+            try self.noteSharedExpr(holder, expr_id);
+            return;
+        }
         self.expr_done.set(index);
 
         const output = self.output;
@@ -703,13 +827,14 @@ const Lifter = struct {
             list: *std.ArrayList(RewriteWork),
             allocator: Allocator,
             program: *const Ast.Program,
+            holder: Mono.ExprId,
 
             fn add(children: @This(), item: RewriteWork) Allocator.Error!void {
                 try children.list.append(children.allocator, item);
             }
 
             fn child(children: @This(), child_expr: Mono.ExprId) Allocator.Error!void {
-                try children.add(.{ .expr = child_expr });
+                try children.add(.{ .expr = .{ .id = child_expr, .holder = .{ .expr = children.holder } } });
             }
 
             fn span(children: @This(), items: Ast.Span(Ast.ExprId)) Allocator.Error!void {
@@ -724,10 +849,10 @@ const Lifter = struct {
 
             fn stmts(children: @This(), items: Ast.Span(Ast.StmtId)) Allocator.Error!void {
                 const values = children.program.stmtSpan(items);
-                for (0..values.len) |value_index| try children.add(.{ .stmt = GuardedList.at(values, value_index) });
+                for (0..values.len) |value_index| try children.add(.{ .stmt = .{ .id = GuardedList.at(values, value_index), .holder = children.holder } });
             }
         };
-        const children = Children{ .list = work, .allocator = self.allocator, .program = output };
+        const children = Children{ .list = work, .allocator = self.allocator, .program = output, .holder = expr_id };
         switch (expr.data) {
             .@"unreachable",
             .local,
@@ -773,7 +898,8 @@ const Lifter = struct {
                 try children.child(let_.rest);
             },
             .lambda => |lambda| if (try self.beginLiftedLambda(expr_id, expr.ty, lambda)) |finish| {
-                try children.child(lambda.body);
+                // The body is the lifted function's, not this expression's.
+                try children.add(.{ .expr = .{ .id = lambda.body, .holder = .{ .body = finish.fn_id } } });
                 children.add(.{ .finish_lambda = finish }) catch |err| {
                     self.allocator.free(finish.captures);
                     return err;
@@ -781,9 +907,8 @@ const Lifter = struct {
             },
             .def_ref => |def_id| {
                 const raw = @backingInt(def_id);
-                if (raw >= self.def_map.len) Common.invariant("Monotype definition reference was outside the definition table");
-                const fn_id = self.def_map[raw].get() orelse
-                    Common.invariant("Monotype definition reference reached lifting before its function was registered");
+                if (raw >= self.def_map.len()) Common.invariant("Monotype definition reference was outside the definition table");
+                const fn_id = self.def_map.get(raw);
                 const captures = try self.captureExprSpanForFn(fn_id, expr_id);
                 output.setExprData(expr_id, .{ .fn_ref = .{
                     .fn_id = fn_id,
@@ -834,7 +959,7 @@ const Lifter = struct {
                 for (0..branches.len) |branch_index| {
                     const branch = GuardedList.at(branches, branch_index);
                     try children.stmts(branch.bindings);
-                    if (branch.guard) |guard| try children.child(guard);
+                    if (branch.guard.get()) |guard| try children.child(guard);
                     try children.child(branch.body);
                 }
             },
@@ -925,7 +1050,6 @@ const Lifter = struct {
         self.output.setExprData(expr_id, .{ .call_proc = .{
             .callee = rewritten.callee,
             .args = call.args,
-            .iterator_procedure = call.iterator_procedure,
             .captures = rewritten.captures,
             .is_cold = call.is_cold,
             .demand_shaped = call.demand_shaped,
@@ -959,6 +1083,10 @@ const Lifter = struct {
         defer bound.deinit();
         try bindTypedLocals(self.output, &bound, self.output.typedLocalSpan(lambda.args));
         try captures.collectExpr(lambda.body, &bound);
+        if (self.output.retains_declared_captures) {
+            const stored = self.output.typedLocalSpan(lambda.stored_captures);
+            for (0..stored.len) |index| try captures.addIfFree(GuardedList.at(stored, index).local, &bound);
+        }
         sortCaptureSlots(self.output, captures.items.items);
 
         const capture_exprs = try self.captureOperandSpanForSlots(captures.items.items, &.{}, expr_id);
@@ -983,14 +1111,10 @@ const Lifter = struct {
         const shapes = self.output.finishFnShapes(finish.outer_shapes);
         const capture_span = try self.output.addTypedLocalSpan(finish.captures);
         var source = self.source.fnSource(lambda.fn_id);
-        source.frozen_fn = lambda.fn_id;
+        source.frozen_fn = .some(lambda.fn_id);
         self.output.setFn(fn_id, .{
             .symbol = self.symbols.fresh(),
             .source = source,
-            .signature = switch (self.source.fnSignatureRelation(lambda.fn_id)) {
-                .independent_roots => null,
-                .exact_graph => source.mono_fn_ty,
-            },
             .args = lambda.args,
             .captures = capture_span,
             .body = .{ .roc = lambda.body },
@@ -1280,13 +1404,13 @@ const BoundBinder = struct {
 
 const BoundSet = struct {
     locals: collections.DenseMap(Mono.LocalId, void),
-    binder_heads: collections.DenseMap(checked.PatternBinderId, u32),
+    binder_heads: collections.DenseMap(BinderId, u32),
     binder_entries: std.ArrayList(BoundBinder),
 
     fn init(allocator: Allocator) BoundSet {
         return .{
             .locals = collections.DenseMap(Mono.LocalId, void).init(allocator),
-            .binder_heads = collections.DenseMap(checked.PatternBinderId, u32).init(allocator),
+            .binder_heads = collections.DenseMap(BinderId, u32).init(allocator),
             .binder_entries = .empty,
         };
     }
@@ -1301,7 +1425,7 @@ const BoundSet = struct {
         return (try self.bindingFor(input, local)) != null;
     }
 
-    fn binderIdentity(input: *const Ast.Program, local: Mono.LocalId) ?checked.PatternBinderId {
+    fn binderIdentity(input: *const Ast.Program, local: Mono.LocalId) ?BinderId {
         return input.getLocal(local).identity.binder();
     }
 
@@ -1550,7 +1674,6 @@ const CaptureSet = struct {
         self.program.setExprData(expr_id, .{ .call_proc = .{
             .callee = call.callee,
             .args = call.args,
-            .iterator_procedure = call.iterator_procedure,
             .captures = finalized,
             .is_cold = call.is_cold,
             .demand_shaped = call.demand_shaped,
@@ -1833,7 +1956,7 @@ fn CaptureWalk(comptime Visitor: type) type {
                         for (0..bindings.len) |binding_index| {
                             try walk.push(.{ .stmt = .{ .stmt = GuardedList.at(bindings, binding_index), .ctx = ctx } });
                         }
-                        if (branch.guard) |guard| try walk.child(guard, ctx);
+                        if (branch.guard.get()) |guard| try walk.child(guard, ctx);
                         try walk.child(branch.body, ctx);
                         try walk.push(.end_scope);
                     }
@@ -2075,6 +2198,10 @@ const CaptureDependencyGraph = struct {
             try self.roots.append(self.allocator, root);
             builder.reset();
             try builder.bindTypedLocals(self.program.typedLocalSpan(fn_.args));
+            if (self.program.retains_declared_captures) {
+                const declared = self.program.typedLocalSpan(fn_.captures);
+                for (0..declared.len) |index| try builder.addDirect(root, GuardedList.at(declared, index).local);
+            }
             switch (fn_.body) {
                 .roc => |expr| try builder.collectExpr(expr, root),
                 .hosted => {},
@@ -2265,7 +2392,6 @@ const CaptureDependencyGraph = struct {
                     self.program.setExprData(expr_id, .{ .call_proc = .{
                         .callee = call.callee,
                         .args = call.args,
-                        .iterator_procedure = call.iterator_procedure,
                         .captures = try self.finalizedSpan(edge_id, expr_id),
                         .is_cold = call.is_cold,
                         .demand_shaped = call.demand_shaped,
@@ -2505,7 +2631,7 @@ fn shapeContent(types: *const MonoType.Store, ty: MonoType.TypeId) MonoType.Cont
     while (true) {
         const content = types.get(current);
         if (content == .named) {
-            if (content.named.backing) |backing| {
+            if (content.named.backing.get()) |backing| {
                 current = backing.ty;
                 continue;
             } else {
@@ -2683,14 +2809,14 @@ test "checkCaptureInvariants accepts a well-formed capture and catches a corrupt
     // One capturing function: a single binder-backed capture slot, and a
     // function reference that supplies it with a keyed operand.
     const ty = try program.types.add(.zst);
-    const binder: checked.PatternBinderId = @fromBackingInt(@intCast(1));
+    const binder: BinderId = @fromBackingInt(@intCast(1));
     const cap_local = try program.addLocalWithBinder(@fromBackingInt(@intCast(1)), ty, binder);
     const cap_span = try program.addTypedLocalSpan(&.{.{ .local = cap_local, .ty = ty }});
     const fn_id = try program.addFn(.{
         .symbol = @fromBackingInt(@intCast(1)),
         .args = Ast.Span(Ast.TypedLocal).empty(),
         .captures = cap_span,
-        .body = .hosted,
+        .body = .{ .hosted = .empty() },
         .ret = ty,
     });
     const value = try program.addExpr(.{ .ty = ty, .data = .{ .local = cap_local } });
@@ -2759,7 +2885,7 @@ test "capture finalization supplies the caller's active binder local" {
     defer program.deinit();
 
     const ty = try program.types.add(.zst);
-    const binder: checked.PatternBinderId = @fromBackingInt(@intCast(1));
+    const binder: BinderId = @fromBackingInt(@intCast(1));
     const captured_outer = try program.addLocalWithBinder(@fromBackingInt(@intCast(1)), ty, binder);
     const active_arg = try program.addLocalWithBinder(@fromBackingInt(@intCast(2)), ty, binder);
 
@@ -2806,8 +2932,8 @@ test "capture finalization preserves explicitly keyed capture permutation" {
     defer program.deinit();
 
     const ty = try program.types.add(.zst);
-    const first_binder: checked.PatternBinderId = @fromBackingInt(@intCast(1));
-    const second_binder: checked.PatternBinderId = @fromBackingInt(@intCast(2));
+    const first_binder: BinderId = @fromBackingInt(@intCast(1));
+    const second_binder: BinderId = @fromBackingInt(@intCast(2));
     const first_capture = try program.addLocalWithBinder(@fromBackingInt(@intCast(1)), ty, first_binder);
     const second_capture = try program.addLocalWithBinder(@fromBackingInt(@intCast(2)), ty, second_binder);
     const first_capture_ref = try program.addExpr(.{ .ty = ty, .data = .{ .local = first_capture } });
@@ -2887,7 +3013,7 @@ test "lift boundary normalizes checked capture identity" {
     defer program.deinit();
 
     const ty = try program.types.add(.zst);
-    const binder: checked.PatternBinderId = @fromBackingInt(@intCast(1));
+    const binder: BinderId = @fromBackingInt(@intCast(1));
     const checked_id = checked.CaptureId.fromBinder(binder);
     const rewritten_id = program.nextLiftCaptureId();
     const rewritten_capture = try program.addLocalWithCaptureIdentity(
@@ -2920,7 +3046,7 @@ test "lift boundary preserves an already-lifted capture identity" {
     defer program.deinit();
 
     const ty = try program.types.add(.zst);
-    const binder: checked.PatternBinderId = @fromBackingInt(@intCast(1));
+    const binder: BinderId = @fromBackingInt(@intCast(1));
     const checked_id = checked.CaptureId.fromBinder(binder);
     const lifted_id = program.nextLiftCaptureId();
     const capture = try program.addLocalWithCaptureIdentity(
@@ -2953,7 +3079,7 @@ test "capture graph does not activate an operand for a removed target slot" {
     defer program.deinit();
 
     const ty = try program.types.add(.zst);
-    const binder: checked.PatternBinderId = @fromBackingInt(@intCast(1));
+    const binder: BinderId = @fromBackingInt(@intCast(1));
     const stale_capture = try program.addLocalWithBinder(@fromBackingInt(@intCast(1)), ty, binder);
     const stale_slots = try program.addTypedLocalSpan(&.{.{ .local = stale_capture, .ty = ty }});
     const callee_body = try program.addExpr(.{ .ty = ty, .data = .unit });
@@ -2992,13 +3118,63 @@ test "capture graph does not activate an operand for a removed target slot" {
     try std.testing.expectEqual(@as(usize, 0), program.captureOperandSpan(finalized.captures).len);
 }
 
+test "a program retaining declared captures keeps a slot its body no longer reads, with its operand" {
+    const allocator = std.testing.allocator;
+    var program = initCaptureTestProgram(allocator);
+    defer program.deinit();
+    program.retains_declared_captures = true;
+
+    const ty = try program.types.add(.zst);
+    const binder: BinderId = @fromBackingInt(@intCast(1));
+    const declared = try program.addLocalWithBinder(@fromBackingInt(@intCast(1)), ty, binder);
+    const declared_slots = try program.addTypedLocalSpan(&.{.{ .local = declared, .ty = ty }});
+    const callee_body = try program.addExpr(.{ .ty = ty, .data = .unit });
+    const callee = try program.addFn(.{
+        .symbol = @fromBackingInt(@intCast(1)),
+        .args = .empty(),
+        .captures = declared_slots,
+        .body = .{ .roc = callee_body },
+        .ret = ty,
+    });
+
+    const supplied = try program.addLocal(@fromBackingInt(@intCast(2)), ty);
+    const caller_args = try program.addTypedLocalSpan(&.{.{ .local = supplied, .ty = ty }});
+    const supplied_value = try program.addExpr(.{ .ty = ty, .data = .{ .local = supplied } });
+    const supplied_span = try program.addCaptureOperandSpan(&.{.{
+        .id = checked.CaptureId.fromBinder(binder),
+        .value = supplied_value,
+    }});
+    const reference = try program.addExpr(.{ .ty = ty, .data = .{ .fn_ref = .{
+        .fn_id = callee,
+        .captures = supplied_span,
+    } } });
+    const caller = try program.addFn(.{
+        .symbol = @fromBackingInt(@intCast(3)),
+        .args = caller_args,
+        .captures = .empty(),
+        .body = .{ .roc = reference },
+        .ret = ty,
+    });
+
+    try recomputeCaptures(allocator, &program);
+
+    const slots = program.typedLocalSpan(program.getFn(callee).captures);
+    try std.testing.expectEqual(@as(usize, 1), slots.len);
+    try std.testing.expectEqual(declared, GuardedList.at(slots, 0).local);
+    try std.testing.expectEqual(@as(usize, 0), program.typedLocalSpan(program.getFn(caller).captures).len);
+    const finalized = program.getExpr(reference).data.fn_ref;
+    const operands = program.captureOperandSpan(finalized.captures);
+    try std.testing.expectEqual(@as(usize, 1), operands.len);
+    try std.testing.expectEqual(supplied_value, GuardedList.at(operands, 0).value);
+}
+
 test "capture recomputation excludes replaced bodies from the active invariant" {
     const allocator = std.testing.allocator;
     var program = initCaptureTestProgram(allocator);
     defer program.deinit();
 
     const ty = try program.types.add(.zst);
-    const binder: checked.PatternBinderId = @fromBackingInt(@intCast(1));
+    const binder: BinderId = @fromBackingInt(@intCast(1));
     const stale_capture = try program.addLocalWithBinder(@fromBackingInt(@intCast(1)), ty, binder);
     const stale_slots = try program.addTypedLocalSpan(&.{.{ .local = stale_capture, .ty = ty }});
     const callee_body = try program.addExpr(.{ .ty = ty, .data = .unit });
@@ -3178,7 +3354,7 @@ test "if_initialized_payload reads its payload as a free local" {
     defer program.deinit();
 
     const ty = try program.types.add(.zst);
-    const payload_binder: checked.PatternBinderId = @fromBackingInt(@intCast(1));
+    const payload_binder: BinderId = @fromBackingInt(@intCast(1));
     const payload = try program.addLocalWithBinder(@fromBackingInt(@intCast(1)), ty, payload_binder);
     const cond = try program.addExpr(.{ .ty = ty, .data = .unit });
     const initialized = try program.addExpr(.{ .ty = ty, .data = .unit });

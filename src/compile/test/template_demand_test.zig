@@ -26,7 +26,7 @@ fn expectDemands(source: []const u8, expected: []const struct { []const u8, []co
     defer gpa.free(cwd);
     const path = tmp.dir.realPathFileAlloc(io, "Demand.roc", gpa) catch |err| return setupFailed(err);
     defer gpa.free(path);
-    var build = BuildEnv.init(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, io) catch |err| return setupFailed(err);
+    var build = BuildEnv.init(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, io, .lss) catch |err| return setupFailed(err);
     defer build.deinit();
     build.build(path) catch |err| return setupFailed(err);
     const reports = build.drainReports() catch |err| return setupFailed(err);
@@ -40,8 +40,8 @@ fn expectDemands(source: []const u8, expected: []const struct { []const u8, []co
     const templates = &artifact.checked_procedure_templates;
     for (expected) |entry| {
         const name, const demands = entry;
-        const template = for (templates.templates.items) |*template| {
-            const export_name = artifact.canonical_names.procBase(template.proc_base).export_name orelse continue;
+        const template = for (templates.templates.items()) |*template| {
+            const export_name = artifact.canonical_names.procBase(template.proc_base).export_name.get() orelse continue;
             if (std.mem.eql(u8, artifact.canonical_names.exportNameText(export_name), name)) break template;
         } else {
             std.debug.print("no template named {s}\n", .{name});
@@ -129,5 +129,50 @@ test "demand propagates around recursion" {
         .{ "pong", &.{.none} },
         .{ "look", &.{.full} },
         .{ "seek", &.{.full} },
+    });
+}
+
+test "a nominal argument its backing extends a row with demands all of it" {
+    try expectDemands(
+        \\module [kind_of, label_of, count_of, links]
+        \\Ref(r) := { ..r }
+        \\Labeled(r) := { label : Str, ..r }
+        \\Outer(r) := { inner : Ref(r), n : U64 }
+        \\Chain(r) := [Link({ tag : Str, ..r }, Chain(r)), End]
+        \\kind_of : Ref(r) -> Str
+        \\kind_of = |_ref| "ref"
+        \\label_of : Labeled(r) -> Str
+        \\label_of = |item| item.label
+        \\count_of : Outer(r) -> U64
+        \\count_of = |outer| outer.n
+        \\links : Chain(r) -> U64
+        \\links = |chain| match chain {
+        \\    Chain.Link(_, rest) => 1 + links(rest)
+        \\    Chain.End => 0
+        \\}
+    , &.{
+        .{ "kind_of", &.{.full} },
+        .{ "label_of", &.{.full} },
+        .{ "count_of", &.{.full} },
+        .{ "links", &.{.full} },
+    });
+}
+
+test "a nominal argument demands what its backing does with it" {
+    try expectDemands(
+        \\module [held, ignore_tag, ignore_pair]
+        \\Wrap(a) := List(a)
+        \\Tagged(t) := U64
+        \\Pair(a, b) := (a, List(b))
+        \\held : Wrap(a), U64 -> U64
+        \\held = |_w, n| n
+        \\ignore_tag : Tagged(t), U64 -> U64
+        \\ignore_tag = |_t, n| n
+        \\ignore_pair : Pair(a, b), U64 -> U64
+        \\ignore_pair = |_p, n| n
+    , &.{
+        .{ "held", &.{.none} },
+        .{ "ignore_tag", &.{.none} },
+        .{ "ignore_pair", &.{ .layout, .none } },
     });
 }

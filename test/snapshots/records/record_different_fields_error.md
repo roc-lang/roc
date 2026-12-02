@@ -38,10 +38,10 @@ UNEXPECTED EXPRESSION SYNTAX - record_different_fields_error.md:7:30:7:31
 DECLARATION HAS NO VALUE - record_different_fields_error.md:2:5:2:21
 DECLARATION HAS NO VALUE - record_different_fields_error.md:3:5:3:14
 TYPE MISMATCH - record_different_fields_error.md:4:5:4:15
-MISSING METHOD - record_different_fields_error.md:4:17:4:25
-MISSING METHOD - record_different_fields_error.md:5:17:5:24
+TYPE MISMATCH - record_different_fields_error.md:4:17:4:25
+TYPE MISMATCH - record_different_fields_error.md:5:17:5:24
 DECLARATION HAS NO VALUE - record_different_fields_error.md:6:5:6:21
-MISSING METHOD - record_different_fields_error.md:7:19:7:30
+TYPE MISMATCH - record_different_fields_error.md:7:19:7:30
 # PROBLEMS
 ~~~clojure
 (reports
@@ -572,22 +572,14 @@ MISSING METHOD - record_different_fields_error.md:7:19:7:30
 			(reflow ".")))
 	(report
 		(severity runtime_error)
-		(title "Missing Method")
+		(title "Type Mismatch")
 		(region (start 4 17) (end 4 25))
 		(headline
-			(reflow "This")
-			(reflow " ")
-			(annotated code "from_quote")
-			(reflow " ")
-			(reflow "method is being called on a value whose type doesn't have that method."))
+			(reflow "This string literal is being used where a non-string type is needed."))
 		(document
 			(source-region (file "record_different_fields_error.md") (start 4 17) (end 4 25) (annotation error) (line-text "    PascalCase: \"pascal\","))
 			(line-break)
-			(reflow "The value's type, which does not have a method named ")
-			(annotated code "from_quote")
-			(reflow ",")
-			(reflow " ")
-			(reflow "is:")
+			(reflow "The type was determined to be:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
@@ -596,22 +588,14 @@ MISSING METHOD - record_different_fields_error.md:7:19:7:30
 			(annotation-end)))
 	(report
 		(severity runtime_error)
-		(title "Missing Method")
+		(title "Type Mismatch")
 		(region (start 5 17) (end 5 24))
 		(headline
-			(reflow "This")
-			(reflow " ")
-			(annotated code "from_quote")
-			(reflow " ")
-			(reflow "method is being called on a value whose type doesn't have that method."))
+			(reflow "This string literal is being used where a non-string type is needed."))
 		(document
 			(source-region (file "record_different_fields_error.md") (start 5 17) (end 5 24) (annotation error) (line-text "    kebab-case: \"kebab\","))
 			(line-break)
-			(reflow "The value's type, which does not have a method named ")
-			(annotated code "from_quote")
-			(reflow ",")
-			(reflow " ")
-			(reflow "is:")
+			(reflow "The type was determined to be:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
@@ -631,22 +615,14 @@ MISSING METHOD - record_different_fields_error.md:7:19:7:30
 			(reflow "Add a value body here, or put hosted functions in a platform type mod so they are published through the host boundary.")))
 	(report
 		(severity runtime_error)
-		(title "Missing Method")
+		(title "Type Mismatch")
 		(region (start 7 19) (end 7 30))
 		(headline
-			(reflow "This")
-			(reflow " ")
-			(annotated code "from_quote")
-			(reflow " ")
-			(reflow "method is being called on a value whose type doesn't have that method."))
+			(reflow "This string literal is being used where a non-string type is needed."))
 		(document
 			(source-region (file "record_different_fields_error.md") (start 7 19) (end 7 30) (annotation error) (line-text "    field@symbol: \"at symbol\","))
 			(line-break)
-			(reflow "The value's type, which does not have a method named ")
-			(annotated code "from_quote")
-			(reflow ",")
-			(reflow " ")
-			(reflow "is:")
+			(reflow "The type was determined to be:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
@@ -660,7 +636,7 @@ OpenCurly,
 NamedUnderscore,OpColon,StringStart,StringPart,StringEnd,Comma,
 LowerIdent,OpColon,StringStart,StringPart,StringEnd,Comma,
 UpperIdent,OpColon,StringStart,StringPart,StringEnd,Comma,
-LowerIdent,OpUnaryMinus,LowerIdent,OpColon,StringStart,StringPart,StringEnd,Comma,
+LowerIdent,OpBinaryMinus,LowerIdent,OpColon,StringStart,StringPart,StringEnd,Comma,
 LowerIdent,OpColon,StringStart,StringPart,StringEnd,Comma,
 LowerIdent,OpaqueName,OpColon,StringStart,StringPart,StringEnd,Comma,
 CloseCurly,
@@ -685,8 +661,8 @@ EndOfFile,
 		(e-string
 			(e-string-part (raw "pascal")))
 		(e-malformed (reason "expr_unexpected_token"))
-		(e-ident (raw "kebab"))
-		(unary "-"
+		(e-binop (op "-")
+			(e-ident (raw "kebab"))
 			(e-ident (raw "case")))
 		(e-malformed (reason "expr_unexpected_token"))
 		(e-string
@@ -734,9 +710,8 @@ EndOfFile,
 	(s-expr
 		(e-runtime-error (tag "expr_syntax_error")))
 	(s-expr
-		(e-runtime-error (tag "ident_not_in_scope")))
-	(s-expr
-		(e-unary-minus
+		(e-binop (op "sub")
+			(e-runtime-error (tag "ident_not_in_scope"))
 			(e-runtime-error (tag "ident_not_in_scope"))))
 	(s-expr
 		(e-runtime-error (tag "expr_syntax_error")))

@@ -53,7 +53,7 @@ test "a match branch binder of a literal its patterns reject adds no method repo
         \\        Ok(y) => y.to_str()
         \\        Err(_) => ""
         \\    }
-    , &.{ "Unconditional Condition", "Missing Method" });
+    , &.{ "Unconditional Condition", "Type Mismatch" });
 }
 
 test "a destructured binder of a literal its pattern rejects adds no method report" {
@@ -62,7 +62,7 @@ test "a destructured binder of a literal its pattern rejects adds no method repo
         \\    (a, _b) = "abc"
         \\    a.to_str()
         \\}
-    , &.{"Missing Method"});
+    , &.{"Type Mismatch"});
 }
 
 test "a name bound from a local whose literal a later `?` rejects adds no method report" {
@@ -86,6 +86,46 @@ test "a name bound through a chain of aliases from a literal a later `?` rejects
     , &.{"Type Mismatch"});
 }
 
+test "error recovery: late rejected binder supplies neither branch of a join" {
+    try expectOnlyTypeProblems(
+        \\run = |b| {
+        \\    for y in 5 {
+        \\        v = if b y else y
+        \\        a = List.len(v)
+        \\        c = Str.concat(v, "x")
+        \\        _ = (a, c)
+        \\    }
+        \\    {}
+        \\}
+    , &.{"Missing Method"});
+    try expectOnlyTypeProblems(
+        \\run = |b| {
+        \\    for y in 5 {
+        \\        v = match b {
+        \\            Bool.True => y
+        \\            Bool.False => y
+        \\        }
+        \\        _ = v.len()
+        \\    }
+        \\    {}
+        \\}
+    , &.{"Missing Method"});
+}
+
+test "error recovery: late rejected try scrutinee supplies no payload" {
+    try expectOnlyTypeProblems(
+        \\run = || {
+        \\    for y in 5 {
+        \\        v = y?
+        \\        a = List.len(v)
+        \\        c = Str.concat(v, "x")
+        \\        _ = (a, c)
+        \\    }
+        \\    Ok({})
+        \\}
+    , &.{"Missing Method"});
+}
+
 test "a name bound through a destructure of an alias of a rejected literal adds no method report" {
     try expectOnlyTypeProblems(
         \\run = |_x| {
@@ -94,7 +134,7 @@ test "a name bound through a destructure of an alias of a rejected literal adds 
         \\    c = a
         \\    c.to_str()
         \\}
-    , &.{"Missing Method"});
+    , &.{"Type Mismatch"});
 }
 
 test "a loop binder of a literal whose default is rejected adds no method report" {

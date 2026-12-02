@@ -79,7 +79,7 @@ fn runEmbeddingSequence(
     const arena = arena_impl.allocator();
 
     // 1. Builtins + Coordinator.
-    var builtin_modules = try eval.BuiltinModules.init(gpa);
+    var builtin_modules = try eval.BuiltinModules.init(gpa, std.testing.io);
     defer builtin_modules.deinit();
 
     var coord = try Coordinator.init(
@@ -91,6 +91,7 @@ fn runEmbeddingSequence(
         build_options.compiler_compatibility_id,
         null,
         CoreCtx.default(gpa, arena, std.testing.io),
+        .lss,
     );
     defer coord.deinit();
     coord.enable_hosted_transform = true;
@@ -128,7 +129,7 @@ fn runEmbeddingSequence(
     const imports = try coord.collectImportedArtifactViews(arena, root);
     const relations = try coord.collectRelationArtifactViews(arena, root);
 
-    const lir_roots = try lir.CheckedPipeline.selectPlatformEntrypointRoots(arena, root.root_requests.runtime_requests);
+    const lir_roots = try lir.CheckedPipeline.selectPlatformEntrypointRoots(arena, root.root_requests.runtime_requests.items());
 
     const lowered = try lir.CheckedPipeline.lowerCheckedModulesToLir(
         runtime_alloc,
@@ -199,11 +200,10 @@ fn runEmbeddingSequence(
     // 10. Initialize the interpreter and run the entrypoint.
     var static_strings = try eval.LirInterpreter.buildStaticStrings(gpa, &view.store);
     defer static_strings.deinit();
-    var interp = try eval.LirInterpreter.initWithBoxyTables(
+    var interp = try eval.LirInterpreter.init(
         gpa,
         &view.store,
         &view.layouts,
-        eval.LirInterpreter.BoxyTables.fromImageView(&view),
         static_strings.view(),
         &roc_ops,
     );

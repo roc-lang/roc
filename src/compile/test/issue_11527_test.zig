@@ -69,7 +69,7 @@ fn expectConstantListNotRebuilt(target: lir.CheckedPipeline.TargetConfig) (harne
     const app_path = try tmp_dir.dir.realPathFileAlloc(io, "main.roc", allocator);
     defer allocator.free(app_path);
 
-    var builtin_modules = try eval.BuiltinModules.init(allocator);
+    var builtin_modules = try eval.BuiltinModules.init(allocator, std.testing.io);
     defer builtin_modules.deinit();
     var coord = try Coordinator.init(
         allocator,
@@ -80,6 +80,7 @@ fn expectConstantListNotRebuilt(target: lir.CheckedPipeline.TargetConfig) (harne
         build_options.compiler_compatibility_id,
         null,
         CoreCtx.os(allocator, allocator, io),
+        .lss,
     );
     defer coord.deinit();
     coord.enable_hosted_transform = true;
@@ -94,7 +95,17 @@ fn expectConstantListNotRebuilt(target: lir.CheckedPipeline.TargetConfig) (harne
     try coord.finishCheckedProgram(.executable_artifacts);
     try std.testing.expect(!coord.hasUserErrors());
     const session = &coord.program_session.?;
-    try std.testing.expect(session.completed != null);
+    // The `.boxy` evaluator completed `space_bytes` before the Solved
+    // program was specialized, so that program restores the stored value
+    // and the runtime consumer continues it (design.md "Compile-Time
+    // Evaluation Under `.lss`").
+    try std.testing.expect(session.runtime_stages == .evaluation);
+    try std.testing.expect(space_bytes_evaluated: {
+        for (coord.appRootCheckedArtifact().compile_time_roots.roots.items()) |root| {
+            if (root.kind == .constant and root.payload == .const_node) break :space_bytes_evaluated true;
+        }
+        break :space_bytes_evaluated false;
+    });
 
     var runtime = try session.takeRuntime(allocator, session.runtime_roots, target);
     defer runtime.deinit();
@@ -118,14 +129,14 @@ fn countStaticListReads(result: *const lir.Program.Result) usize {
         if (stmt != .assign_literal) continue;
         switch (stmt.assign_literal.value) {
             .static_data, .bytes_literal => count += 1,
-            .i64_literal, .i128_literal, .f64_literal, .f32_literal, .dec_literal, .str_literal, .boxy_dynamic_num_literal, .boxy_dynamic_frac_literal, .proc_ref => {},
+            .i64_literal, .i128_literal, .f64_literal, .f32_literal, .dec_literal, .str_literal, .proc_ref => {},
         }
     }
     return count;
 }
 
 test "issue 11527: a dev build does not rebuild a small uniform compile-time list constant at every use" {
-    try expectConstantListNotRebuilt(.{ .inline_mode = .wrappers, .spec_constr_clone_inlining = .iterator_fusion });
+    try expectConstantListNotRebuilt(.{ .inline_mode = .wrappers, .spec_constr_clone_inlining = .no_calls });
 }
 
 test "issue 11527: an optimized build does not rebuild a small uniform compile-time list constant at every use" {

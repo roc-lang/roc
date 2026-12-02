@@ -10,10 +10,13 @@ const ctx_mod = @import("ctx");
 const threading = @import("threading.zig");
 
 pub const CacheModule = @import("cache_module.zig").CacheModule;
+/// An acquired cache entry: its open file and lease.
+pub const AcquiredArtifact = @import("artifact_store.zig").Artifact;
 const Allocator = std.mem.Allocator;
 const CoreCtx = ctx_mod.CoreCtx;
 const CacheStats = @import("cache_config.zig").CacheStats;
 const CacheConfig = @import("cache_config.zig").CacheConfig;
+const artifacts = @import("artifact_store.zig");
 
 /// Public `CacheManager` declaration.
 pub const CacheManager = struct {
@@ -27,6 +30,10 @@ pub const CacheManager = struct {
     /// compiler worker threads, so every recording path goes through here while
     /// the file work itself stays outside the lock.
     stats_mutex: threading.Mutex = .init,
+    /// The store every read and write of this manager goes through,
+    /// opened on first use and closed by `deinit`.
+    store: ?*artifacts.Store = null,
+    store_mutex: threading.Mutex = .init,
 
     const Self = @This();
 
@@ -61,6 +68,33 @@ pub const CacheManager = struct {
             .allocator = allocator,
             .stats = CacheStats{},
         };
+    }
+
+    /// Release the cache directory owned by this manager.
+    pub fn deinit(self: *Self) void {
+        if (comptime threading.is_freestanding) return;
+        if (self.store) |store| {
+            store.deinit();
+            self.allocator.destroy(store);
+            self.store = null;
+        }
+    }
+
+    /// The manager's store, opened on first use. Null when the cache
+    /// directory cannot be resolved, which every caller counts as a miss or a
+    /// store failure.
+    fn storeHandle(self: *Self) ?*artifacts.Store {
+        if (comptime threading.is_freestanding) return null;
+        self.store_mutex.lockUncancelable(self.roc_ctx.std_io);
+        defer self.store_mutex.unlock(self.roc_ctx.std_io);
+        if (self.store) |store| return store;
+        const store = self.allocator.create(artifacts.Store) catch return null;
+        store.* = self.openStore(self.allocator) catch {
+            self.allocator.destroy(store);
+            return null;
+        };
+        self.store = store;
+        return store;
     }
 
     pub fn recordStoreFailure(self: *Self) void {
@@ -105,390 +139,304 @@ pub const CacheManager = struct {
         self.stats.recordStoreFor(kind, bytes_written);
     }
 
-    pub fn computeCacheFilePath(self: *Self, cache_key: [32]u8, entries_dir: []const u8) Allocator.Error![]u8 {
-        return computeCacheFilePathIn(self.allocator, cache_key, entries_dir);
+    /// Keep each producer's scope in the direct file identity.
+    pub fn identity(family: artifacts.Family, key: [32]u8, scope: []const u8) artifacts.Identity {
+        return .{
+            .namespace = artifacts.hashBytes(@import("build_options").compiler_compatibility_id),
+            .family = family,
+            .group = artifacts.hashBytes(scope),
+            .key = key,
+        };
     }
 
-    /// Build a cache entry's path using a caller-supplied allocator, so a worker
-    /// thread never allocates from the manager's own allocator.
-    pub fn computeCacheFilePathIn(allocator: Allocator, cache_key: [32]u8, entries_dir: []const u8) Allocator.Error![]u8 {
-        const subdir_buf = std.fmt.bytesToHex(cache_key[0..1], .lower);
-
-        const filename_buf: [cache_file_name_len]u8 = std.fmt.bytesToHex(cache_key[1..32], .lower);
-
-        return std.fs.path.join(allocator, &.{ entries_dir, &subdir_buf, &filename_buf });
+    pub fn openStore(self: *const Self, allocator: Allocator) (Allocator.Error || error{NoHomeDirectory})!artifacts.Store {
+        const root = try self.config.getEffectiveCacheDir(allocator);
+        defer allocator.free(root);
+        return .{ .allocator = allocator, .io = self.roc_ctx.std_io, .root = try std.fs.path.join(allocator, &.{ root, artifacts.format_directory }) };
     }
 
-    /// Hex spelling of the key bytes after the subdirectory byte.
-    const cache_file_name_len = 62;
-
-    /// The subdirectory holding the entry at `cache_path`, a path built by
-    /// `computeCacheFilePathIn`. The file name has no separators, so the join
-    /// put exactly one separator before it.
-    fn cacheSubdirOf(cache_path: []const u8) []const u8 {
-        return cache_path[0 .. cache_path.len - cache_file_name_len - 1];
+    fn familyFor(kind: Kind) artifacts.Family {
+        return switch (kind) {
+            .checked => .checked,
+            .canonicalized => .canonicalized,
+        };
     }
 
-    pub fn storeRawBytes(self: *Self, cache_key: [32]u8, data: []const u8, entries_dir: []const u8, source_name: []const u8) void {
-        self.storeRawBytesIn(self.allocator, .checked, cache_key, data, entries_dir, source_name);
+    pub fn storeRawBytes(self: *Self, key: [32]u8, bytes: []const u8, scope: []const u8, name: []const u8) void {
+        self.storeFamilyBytes(.checked, key, bytes, scope, name);
     }
 
-    /// Store one cache entry, allocating path scratch from `allocator` and
-    /// counting the operation against `kind`'s counters. The source name is
-    /// diagnostic context only; it does not contribute to the cache key.
-    pub fn storeRawBytesIn(
-        self: *Self,
-        allocator: Allocator,
-        kind: Kind,
-        cache_key: [32]u8,
-        data: []const u8,
-        entries_dir: []const u8,
-        source_name: []const u8,
-    ) void {
-        self.storeEntry(allocator, kind, cache_key, .{ .bytes = data }, data.len, entries_dir, source_name);
+    pub fn storeFamilyBytes(self: *Self, family: artifacts.Family, key: [32]u8, bytes: []const u8, scope: []const u8, name: []const u8) void {
+        self.storeEntry(self.allocator, .checked, family, key, .{ .bytes = bytes }, bytes.len, scope, name);
     }
 
-    /// Atomically persist a known-size entry emitted incrementally by its producer.
-    /// The source name is diagnostic context only, as in `storeRawBytesIn`.
-    pub fn storeStream(
-        self: *Self,
-        cache_key: [32]u8,
-        stream: CoreCtx.FileStream,
-        size: usize,
-        entries_dir: []const u8,
-        source_name: []const u8,
-    ) void {
-        self.storeStreamIn(self.allocator, .checked, cache_key, stream, size, entries_dir, source_name);
+    /// File the `size` bytes `stream` writes as a `family` entry.
+    pub fn storeFamilyStream(self: *Self, family: artifacts.Family, key: [32]u8, stream: CoreCtx.FileStream, size: usize, scope: []const u8, name: []const u8) void {
+        self.storeEntry(self.allocator, .checked, family, key, .{ .stream = stream }, size, scope, name);
     }
 
-    /// `storeStream`, allocating path scratch from `allocator` and counting the
-    /// operation against `kind`'s counters.
-    pub fn storeStreamIn(
-        self: *Self,
-        allocator: Allocator,
-        kind: Kind,
-        cache_key: [32]u8,
-        stream: CoreCtx.FileStream,
-        size: usize,
-        entries_dir: []const u8,
-        source_name: []const u8,
-    ) void {
-        self.storeEntry(allocator, kind, cache_key, .{ .stream = stream }, size, entries_dir, source_name);
+    pub fn storeRawBytesIn(self: *Self, allocator: Allocator, kind: Kind, key: [32]u8, bytes: []const u8, scope: []const u8, name: []const u8) void {
+        self.storeEntry(allocator, kind, familyFor(kind), key, .{ .bytes = bytes }, bytes.len, scope, name);
+    }
+
+    pub fn storeStream(self: *Self, key: [32]u8, stream: CoreCtx.FileStream, size: usize, scope: []const u8, name: []const u8) void {
+        self.storeStreamIn(self.allocator, .checked, key, stream, size, scope, name);
+    }
+
+    pub fn storeStreamIn(self: *Self, allocator: Allocator, kind: Kind, key: [32]u8, stream: CoreCtx.FileStream, size: usize, scope: []const u8, name: []const u8) void {
+        self.storeEntry(allocator, kind, familyFor(kind), key, .{ .stream = stream }, size, scope, name);
     }
 
     const EntrySource = union(enum) { bytes: []const u8, stream: CoreCtx.FileStream };
 
-    fn storeEntry(
-        self: *Self,
-        allocator: Allocator,
-        kind: Kind,
-        cache_key: [32]u8,
+    /// A framed file's contents: its length prefix, the entry, its length
+    /// trailer.
+    const FramedEntry = struct {
+        prefix: [artifacts.length_prefix_len]u8,
         source: EntrySource,
-        size: usize,
-        entries_dir: []const u8,
-        source_name: []const u8,
-    ) void {
+        trailer: [artifacts.length_trailer_len]u8,
+
+        fn write(context: *const anyopaque, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            const self: *const FramedEntry = @ptrCast(@alignCast(context));
+            try writer.writeAll(&self.prefix);
+            switch (self.source) {
+                .bytes => |bytes| try writer.writeAll(bytes),
+                .stream => |stream| try stream.write(stream.context, writer),
+            }
+            try writer.writeAll(&self.trailer);
+        }
+    };
+
+    fn storeEntry(self: *Self, allocator: Allocator, kind: Kind, family: artifacts.Family, key: [32]u8, source: EntrySource, size: usize, scope: []const u8, name: []const u8) void {
+        if (comptime threading.is_freestanding) return;
         if (!self.config.enabled) return;
-
-        const cache_path = computeCacheFilePathIn(allocator, cache_key, entries_dir) catch |err| {
-            self.verboseLog(allocator, "Failed to create {s} cache subdirectory in {s} for {s} (key {x}): {}\n", .{ @tagName(kind), entries_dir, source_name, cache_key, err });
+        const store = self.storeHandle() orelse {
             self.recordStoreFailureFor(kind);
             return;
         };
-        defer allocator.free(cache_path);
-
-        self.roc_ctx.makePath(cacheSubdirOf(cache_path)) catch |err| {
-            self.verboseLog(allocator, "Failed to create {s} cache subdirectory in {s} for {s} (key {x}): {}\n", .{ @tagName(kind), entries_dir, source_name, cache_key, err });
+        var stage = store.reserve(identity(family, key, scope)) catch |err| {
+            self.verboseLog(allocator, "Failed to reserve {s} cache entry for {s}: {}\n", .{ @tagName(kind), name, err });
             self.recordStoreFailureFor(kind);
             return;
         };
-
-        // Concurrent compilers can publish the same key. Each writer needs its
-        // own staging file so one rename cannot remove another writer's input.
-        var suffix: [16]u8 = undefined;
-        self.roc_ctx.std_io.random(&suffix);
-        const temp_path = std.fmt.allocPrint(allocator, "{s}.{s}.tmp", .{ cache_path, std.fmt.bytesToHex(suffix, .lower) }) catch |err| {
-            self.verboseLog(allocator, "Failed to allocate cache staging path for {s}: {}\n", .{ source_name, err });
+        defer stage.deinit();
+        const framed: FramedEntry = .{ .prefix = artifacts.lengthPrefix(size), .source = source, .trailer = artifacts.lengthTrailer(size) };
+        const result = if (family.framed())
+            self.roc_ctx.writeFileStream(stage.path, .{ .context = &framed, .write = FramedEntry.write })
+        else switch (source) {
+            .bytes => |bytes| self.roc_ctx.writeFile(stage.path, bytes),
+            .stream => |stream| self.roc_ctx.writeFileStream(stage.path, stream),
+        };
+        result catch |err| {
+            self.verboseLog(allocator, "Failed to write {s} cache entry for {s}: {}\n", .{ @tagName(kind), name, err });
             self.recordStoreFailureFor(kind);
             return;
         };
-        defer allocator.free(temp_path);
-
-        const write_result = switch (source) {
-            .bytes => |data| self.roc_ctx.writeFile(temp_path, data),
-            .stream => |stream| self.roc_ctx.writeFileStream(temp_path, stream),
-        };
-        write_result catch |err| {
-            self.verboseLog(allocator, "Failed to write {s} cache temp file {s} for {s} ({d} bytes): {}\n", .{ @tagName(kind), temp_path, source_name, size, err });
-            self.removeFailedTempFile(allocator, temp_path);
+        if (family.framed()) {
+            // The framing records the length the producer declared, so a
+            // producer that wrote another length must not publish its file.
+            const written = self.roc_ctx.stat(stage.path) catch |err| {
+                self.verboseLog(allocator, "Failed to stat {s} cache entry for {s}: {}\n", .{ @tagName(kind), name, err });
+                self.recordStoreFailureFor(kind);
+                return;
+            };
+            if (written.size != size + artifacts.framing_len) {
+                self.verboseLog(allocator, "Wrote {d} bytes of {s} cache entry for {s}, expected {d}\n", .{ written.size, @tagName(kind), name, size + artifacts.framing_len });
+                self.recordStoreFailureFor(kind);
+                return;
+            }
+        }
+        stage.publish() catch |err| {
+            self.verboseLog(allocator, "Failed to publish {s} cache entry for {s}: {}\n", .{ @tagName(kind), name, err });
             self.recordStoreFailureFor(kind);
             return;
         };
-
-        self.roc_ctx.rename(temp_path, cache_path) catch |err| {
-            self.verboseLog(allocator, "Failed to rename {s} cache file {s} -> {s} for {s} ({d} bytes): {}\n", .{ @tagName(kind), temp_path, cache_path, source_name, size, err });
-            self.removeFailedTempFile(allocator, temp_path);
-            self.recordStoreFailureFor(kind);
-            return;
-        };
-
         self.recordStoreFor(kind, size);
     }
 
-    /// One part of a checked cache entry, written to a staging file before the
-    /// rest of the entry exists. Nothing reads it until the entry is published.
-    pub const StagedPart = struct {
-        /// Owned by the manager's allocator.
-        path: []u8,
-        len: usize,
+    /// An entry's payload read onto the heap, owned by the caller (free
+    /// `bytes` with the manager's allocator), and which file it came from.
+    pub const LoadedBytes = struct {
+        bytes: []const u8,
+        stamp: artifacts.Stamp,
     };
 
-    /// Write `stream` to a staging file beside the checked entry for
-    /// `cache_key`, publishing nothing. Null when the cache is off or the write
-    /// failed; a failure counts as a store failure, since the entry it belonged
-    /// to can no longer be written.
-    pub fn stageCheckedPart(
+    pub fn loadRawBytes(self: *Self, key: [32]u8, scope: []const u8) ?LoadedBytes {
+        return self.loadFamilyBytes(.checked, key, scope);
+    }
+
+    /// Read `family`'s entry for `key` after checking the length it records
+    /// at both ends. A file whose recorded lengths are not its length is
+    /// discarded and missed.
+    pub fn loadFamilyBytes(self: *Self, family: artifacts.Family, key: [32]u8, scope: []const u8) ?LoadedBytes {
+        std.debug.assert(family.framed());
+        if (comptime threading.is_freestanding) return null;
+        if (!self.config.enabled) return null;
+        const store = self.storeHandle() orelse {
+            self.recordMissFor(.checked);
+            return null;
+        };
+        const id = identity(family, key, scope);
+        var artifact = (store.acquire(id) catch null) orelse {
+            self.recordMissFor(.checked);
+            return null;
+        };
+        defer artifact.deinit();
+        var prefix: [artifacts.length_prefix_len]u8 = @splat(0);
+        var trailer: [artifacts.length_trailer_len]u8 = @splat(0);
+        if (artifact.size >= artifacts.framing_len) {
+            const prefix_read = artifact.file.readPositionalAll(store.io, &prefix, 0) catch 0;
+            const trailer_read = artifact.file.readPositionalAll(store.io, &trailer, artifact.size - trailer.len) catch 0;
+            if (prefix_read != prefix.len or trailer_read != trailer.len) {
+                self.recordMissFor(.checked);
+                return null;
+            }
+        }
+        if (!artifacts.lengthsMatch(artifact.size, &prefix, &trailer)) {
+            self.rejectEntry(.checked, family, key, scope, artifact.stamp(), "the lengths it records are not its length of {d} bytes", .{artifact.size});
+            return null;
+        }
+        const payload_len = std.math.cast(usize, artifact.size - artifacts.framing_len) orelse {
+            self.recordMissFor(.checked);
+            return null;
+        };
+        const bytes = self.allocator.alloc(u8, payload_len) catch {
+            self.recordMissFor(.checked);
+            return null;
+        };
+        const len = artifact.file.readPositionalAll(store.io, bytes, artifacts.length_prefix_len) catch 0;
+        if (len != payload_len) {
+            self.allocator.free(bytes);
+            self.recordMissFor(.checked);
+            return null;
+        }
+        self.recordHitFor(.checked, artifact.size);
+        return .{ .bytes = bytes, .stamp = artifact.stamp() };
+    }
+
+    /// Discard a loaded entry that is corrupt: count it as an invalidation of
+    /// `kind`, say why under `--verbose`, and delete its file unless another
+    /// writer has replaced it since it was loaded (`artifacts.Store.discard`),
+    /// so no later build reads it again.
+    pub fn rejectEntry(
         self: *Self,
-        cache_key: [32]u8,
-        stream: CoreCtx.FileStream,
-        size: usize,
-        entries_dir: []const u8,
-        source_name: []const u8,
-    ) ?StagedPart {
-        if (!self.config.enabled) return null;
-        const allocator = self.allocator;
-        const cache_path = computeCacheFilePathIn(allocator, cache_key, entries_dir) catch {
-            self.recordStoreFailureFor(.checked);
-            return null;
-        };
-        defer allocator.free(cache_path);
-        self.roc_ctx.makePath(cacheSubdirOf(cache_path)) catch |err| {
-            self.verboseLog(allocator, "Failed to create checked cache subdirectory in {s} for {s} (key {x}): {}\n", .{ entries_dir, source_name, cache_key, err });
-            self.recordStoreFailureFor(.checked);
-            return null;
-        };
-        // Staged parts are named like the writer's own staging files, so cache
-        // cleanup ages out one left behind by a compilation that never finished.
-        var suffix: [16]u8 = undefined;
-        self.roc_ctx.std_io.random(&suffix);
-        const path = std.fmt.allocPrint(allocator, "{s}.{s}.part.tmp", .{ cache_path, std.fmt.bytesToHex(suffix, .lower) }) catch {
-            self.recordStoreFailureFor(.checked);
-            return null;
-        };
-        self.roc_ctx.writeFileStream(path, stream) catch |err| {
-            self.verboseLog(allocator, "Failed to write checked cache part {s} for {s} ({d} bytes): {}\n", .{ path, source_name, size, err });
-            self.removeFailedTempFile(allocator, path);
-            allocator.free(path);
-            self.recordStoreFailureFor(.checked);
-            return null;
-        };
-        return .{ .path = path, .len = size };
+        kind: Kind,
+        family: artifacts.Family,
+        key: [32]u8,
+        scope: []const u8,
+        stamp: artifacts.Stamp,
+        comptime reason: []const u8,
+        args: anytype,
+    ) void {
+        self.recordInvalidationFor(kind);
+        self.verboseLog(self.allocator, "Discarding corrupt {s} cache entry {s}: " ++ reason ++ "\n", .{ @tagName(family), std.fmt.bytesToHex(key, .lower) } ++ args);
+        if (comptime threading.is_freestanding) return;
+        const store = self.storeHandle() orelse return;
+        store.discard(identity(family, key, scope), stamp);
     }
 
-    /// The bytes of a staged part, owned by `allocator`. Null, counted as a
-    /// store failure, when the staging file can no longer be read whole.
-    pub fn readStagedPart(self: *Self, part: StagedPart, allocator: Allocator) ?[]u8 {
-        const bytes = self.roc_ctx.readFile(part.path, allocator) catch |err| {
-            self.verboseLog(allocator, "Failed to read checked cache part {s}: {}\n", .{ part.path, err });
+    pub fn loadRawBytesMapped(self: *Self, key: [32]u8, scope: []const u8) ?CacheModule.CacheData {
+        return self.loadFamilyMapped(self.allocator, .checked, .checked, key, scope);
+    }
+
+    pub fn loadRawBytesMappedIn(self: *Self, allocator: Allocator, kind: Kind, key: [32]u8, scope: []const u8) ?CacheModule.CacheData {
+        return self.loadFamilyMapped(allocator, kind, familyFor(kind), key, scope);
+    }
+
+    /// File a copy of the file at `source_path` as `family`'s entry for
+    /// `key`, staged beside the entry and renamed into place.
+    pub fn storeFamilyFile(self: *Self, family: artifacts.Family, key: [32]u8, scope: []const u8, source_path: []const u8, name: []const u8) void {
+        std.debug.assert(!family.framed());
+        if (comptime threading.is_freestanding) return;
+        if (!self.config.enabled) return;
+        const store = self.storeHandle() orelse {
             self.recordStoreFailureFor(.checked);
+            return;
+        };
+        var stage = store.reserve(identity(family, key, scope)) catch |err| {
+            self.verboseLog(self.allocator, "Failed to reserve {s} cache entry for {s}: {}\n", .{ @tagName(family), name, err });
+            self.recordStoreFailureFor(.checked);
+            return;
+        };
+        defer stage.deinit();
+        self.roc_ctx.copyFile(source_path, stage.path) catch |err| {
+            self.verboseLog(self.allocator, "Failed to copy {s} into its cache entry: {}\n", .{ name, err });
+            self.recordStoreFailureFor(.checked);
+            return;
+        };
+        stage.publish() catch |err| {
+            self.verboseLog(self.allocator, "Failed to publish {s} cache entry: {}\n", .{ name, err });
+            self.recordStoreFailureFor(.checked);
+            return;
+        };
+        self.recordStoreFor(.checked, 0);
+    }
+
+    /// Acquire `key`'s entry of `family` as an open file, owned by the
+    /// caller until its `deinit`, for a consumer that copies its bytes by
+    /// file range. Null for a miss.
+    pub fn acquireFamily(self: *Self, family: artifacts.Family, key: [32]u8, scope: []const u8) ?artifacts.Artifact {
+        std.debug.assert(!family.framed());
+        if (comptime threading.is_freestanding) return null;
+        if (!self.config.enabled) return null;
+        const store = self.storeHandle() orelse {
+            self.recordMissFor(.checked);
             return null;
         };
-        if (bytes.len != part.len) {
-            allocator.free(bytes);
-            self.recordStoreFailureFor(.checked);
+        const artifact = (store.acquire(identity(family, key, scope)) catch null) orelse {
+            self.recordMissFor(.checked);
+            return null;
+        };
+        self.recordHitFor(.checked, artifact.size);
+        return artifact;
+    }
+
+    /// Map (or read) `family`'s entry for `key` after checking the length it
+    /// records at both ends. A file whose recorded lengths are not its length
+    /// is discarded and missed.
+    pub fn loadFamilyMapped(self: *Self, allocator: Allocator, kind: Kind, family: artifacts.Family, key: [32]u8, scope: []const u8) ?CacheModule.CacheData {
+        std.debug.assert(family.framed());
+        const data = self.mapFamily(allocator, kind, family, key, scope) orelse return null;
+        if (!artifacts.fileLengthsMatch(data.file())) {
+            self.rejectEntry(kind, family, key, scope, data.stamp, "the lengths it records are not its length of {d} bytes", .{data.file().len});
+            data.deinit(allocator);
             return null;
         }
-        return bytes;
-    }
-
-    /// Delete a staged part's file and release it.
-    pub fn discardStagedPart(self: *Self, part: StagedPart) void {
-        self.removeFailedTempFile(self.allocator, part.path);
-        self.allocator.free(part.path);
-    }
-
-    fn removeFailedTempFile(self: *Self, allocator: Allocator, path: []const u8) void {
-        self.roc_ctx.deleteFile(path) catch |err| switch (err) {
-            error.FileNotFound => {},
-            error.AccessDenied, error.IoError => self.verboseLog(allocator, "Failed to remove cache temp file {s}: {}\n", .{ path, err }),
-        };
-    }
-
-    pub fn loadRawBytes(self: *Self, cache_key: [32]u8, entries_dir: []const u8) ?[]const u8 {
-        if (!self.config.enabled) return null;
-
-        const cache_path = self.computeCacheFilePath(cache_key, entries_dir) catch {
-            self.recordMissFor(.checked);
-            return null;
-        };
-        defer self.allocator.free(cache_path);
-
-        if (!self.roc_ctx.fileExists(cache_path)) {
-            self.recordMissFor(.checked);
-            return null;
-        }
-
-        const data = self.roc_ctx.readFile(cache_path, self.allocator) catch |err| {
-            self.verboseLog(self.allocator, "Failed to read cache file {s}: {}\n", .{ cache_path, err });
-            self.recordMissFor(.checked);
-            return null;
-        };
-
-        self.recordHitFor(.checked, data.len);
+        self.recordHitFor(kind, data.file().len);
         return data;
     }
 
-    /// Load a cache entry as a `CacheModule.CacheData`, memory-mapping the file on
-    /// POSIX targets and reading it onto the heap elsewhere. The returned value must
-    /// be released with `CacheData.deinit(self.allocator)`, which unmaps a mapped
-    /// entry and frees a heap-read entry. The caller must keep the entry alive for
-    /// as long as it reads from the returned bytes.
-    pub fn loadRawBytesMapped(self: *Self, cache_key: [32]u8, entries_dir: []const u8) ?CacheModule.CacheData {
-        return self.loadRawBytesMappedIn(self.allocator, .checked, cache_key, entries_dir);
-    }
-
-    /// Load one cache entry, allocating from `allocator` (which must also
-    /// release the returned `CacheData`) and counting the operation against
-    /// `kind`'s counters.
-    pub fn loadRawBytesMappedIn(
-        self: *Self,
-        allocator: Allocator,
-        kind: Kind,
-        cache_key: [32]u8,
-        entries_dir: []const u8,
-    ) ?CacheModule.CacheData {
+    fn mapFamily(self: *Self, allocator: Allocator, kind: Kind, family: artifacts.Family, key: [32]u8, scope: []const u8) ?CacheModule.CacheData {
+        if (comptime threading.is_freestanding) return null;
         if (!self.config.enabled) return null;
-
-        const cache_path = computeCacheFilePathIn(allocator, cache_key, entries_dir) catch {
+        const store = self.storeHandle() orelse {
             self.recordMissFor(kind);
             return null;
         };
-        defer allocator.free(cache_path);
-
-        if (!self.roc_ctx.fileExists(cache_path)) {
+        var artifact = (store.acquire(identity(family, key, scope)) catch null) orelse {
             self.recordMissFor(kind);
+            return null;
+        };
+        defer artifact.deinit();
+        const size = std.math.cast(usize, artifact.size) orelse return null;
+        if (comptime CoreCtx.can_map_files) {
+            if (size != 0) {
+                const region = std.posix.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE }, artifact.file.handle, 0) catch null;
+                if (region) |mapped| {
+                    return .{ .storage = .{ .mapped = .{ .region = mapped, .file_len = size } }, .stamp = artifact.stamp() };
+                }
+            }
+        }
+        const bytes = allocator.alignedAlloc(u8, CacheModule.SERIALIZATION_ALIGNMENT, size) catch return null;
+        const len = artifact.file.readPositionalAll(store.io, bytes, 0) catch {
+            allocator.free(bytes);
+            return null;
+        };
+        if (len != size) {
+            allocator.free(bytes);
             return null;
         }
-
-        // Prefer a copy-on-write mapping of the file. A `roc_ctx` that cannot
-        // map files (a virtual filesystem, a target without `mmap`) yields
-        // `null` and reads onto the heap instead.
-        if (CacheModule.tryMapCacheFile(self.roc_ctx, cache_path)) |mapped| {
-            self.recordHitFor(kind, mapped.data().len);
-            return mapped;
-        }
-
-        const data = self.roc_ctx.readFile(cache_path, allocator) catch |err| {
-            self.verboseLog(allocator, "Failed to read cache file {s}: {}\n", .{ cache_path, err });
-            self.recordMissFor(kind);
-            return null;
-        };
-        defer allocator.free(data);
-
-        const buffer = allocator.alignedAlloc(u8, CacheModule.SERIALIZATION_ALIGNMENT, data.len) catch {
-            self.recordMissFor(kind);
-            return null;
-        };
-        @memcpy(buffer, data);
-
-        self.recordHitFor(kind, buffer.len);
-        return CacheModule.CacheData{ .allocated = buffer };
-    }
-
-    const placement_pointer_magic = "roc-mod-latest-v1";
-    const placement_pointer_len = placement_pointer_magic.len + 32;
-
-    /// Record `key` as the most recently stored checked entry of the module
-    /// filed under `placement`, replacing the previous pointer. A failure
-    /// leaves no pointer and only costs a later edit its reuse.
-    pub fn storePlacementPointer(self: *Self, placement: [32]u8, key: [32]u8) void {
-        if (!self.config.enabled) return;
-        const allocator = self.allocator;
-        const dir = self.config.getCheckedPlacementDir(allocator) catch return;
-        defer allocator.free(dir);
-        const path = computeCacheFilePathIn(allocator, placement, dir) catch return;
-        defer allocator.free(path);
-        self.roc_ctx.makePath(cacheSubdirOf(path)) catch return;
-        var contents: [placement_pointer_len]u8 = undefined;
-        @memcpy(contents[0..placement_pointer_magic.len], placement_pointer_magic);
-        @memcpy(contents[placement_pointer_magic.len..], &key);
-        var suffix: [16]u8 = undefined;
-        self.roc_ctx.std_io.random(&suffix);
-        const temp_path = std.fmt.allocPrint(allocator, "{s}.{s}.tmp", .{ path, std.fmt.bytesToHex(suffix, .lower) }) catch return;
-        defer allocator.free(temp_path);
-        self.roc_ctx.writeFile(temp_path, &contents) catch {
-            self.removeFailedTempFile(allocator, temp_path);
-            return;
-        };
-        self.roc_ctx.rename(temp_path, path) catch self.removeFailedTempFile(allocator, temp_path);
-    }
-
-    /// The key `storePlacementPointer` last recorded for `placement`, or
-    /// null when there is none or it is unreadable.
-    pub fn loadPlacementPointer(self: *Self, placement: [32]u8) ?[32]u8 {
-        if (!self.config.enabled) return null;
-        const allocator = self.allocator;
-        const dir = self.config.getCheckedPlacementDir(allocator) catch return null;
-        defer allocator.free(dir);
-        const path = computeCacheFilePathIn(allocator, placement, dir) catch return null;
-        defer allocator.free(path);
-        var contents: [placement_pointer_len]u8 = undefined;
-        const len = self.roc_ctx.readFileInto(path, &contents) catch return null;
-        if (len != placement_pointer_len or !std.mem.eql(u8, contents[0..placement_pointer_magic.len], placement_pointer_magic)) return null;
-        return contents[placement_pointer_magic.len..].*;
-    }
-
-    /// Replace the literal values file of the program root module filed
-    /// under `placement` with `bytes`. A failure leaves the previous file, or
-    /// none, and only costs a later compilation its reuse.
-    pub fn storeLiteralValues(self: *Self, placement: [32]u8, bytes: []const u8) void {
-        if (!self.config.enabled) return;
-        const allocator = self.allocator;
-        const dir = self.config.getLiteralValuesDir(allocator) catch return;
-        defer allocator.free(dir);
-        const path = computeCacheFilePathIn(allocator, placement, dir) catch return;
-        defer allocator.free(path);
-        self.roc_ctx.makePath(cacheSubdirOf(path)) catch return;
-        var suffix: [16]u8 = undefined;
-        self.roc_ctx.std_io.random(&suffix);
-        const temp_path = std.fmt.allocPrint(allocator, "{s}.{s}.tmp", .{ path, std.fmt.bytesToHex(suffix, .lower) }) catch return;
-        defer allocator.free(temp_path);
-        self.roc_ctx.writeFile(temp_path, bytes) catch {
-            self.removeFailedTempFile(allocator, temp_path);
-            return;
-        };
-        self.roc_ctx.rename(temp_path, path) catch self.removeFailedTempFile(allocator, temp_path);
-    }
-
-    /// The literal values file `storeLiteralValues` last wrote for
-    /// `placement`, or null when there is none or it is unreadable. Owned.
-    pub fn loadLiteralValues(self: *Self, placement: [32]u8) ?[]u8 {
-        if (!self.config.enabled) return null;
-        const allocator = self.allocator;
-        const dir = self.config.getLiteralValuesDir(allocator) catch return null;
-        defer allocator.free(dir);
-        const path = computeCacheFilePathIn(allocator, placement, dir) catch return null;
-        defer allocator.free(path);
-        if (!self.roc_ctx.fileExists(path)) return null;
-        return self.roc_ctx.readFile(path, allocator) catch null;
-    }
-
-    /// Load a checked entry without counting it as a cache lookup: reading a
-    /// module's previous entry for value reuse is not a probe of its key.
-    pub fn loadCheckedEntryUncounted(self: *Self, cache_key: [32]u8) ?CacheModule.CacheData {
-        if (!self.config.enabled) return null;
-        const allocator = self.allocator;
-        const entries_dir = self.config.getCheckedArtifactCacheDir(allocator) catch return null;
-        defer allocator.free(entries_dir);
-        const cache_path = computeCacheFilePathIn(allocator, cache_key, entries_dir) catch return null;
-        defer allocator.free(cache_path);
-        if (!self.roc_ctx.fileExists(cache_path)) return null;
-        if (CacheModule.tryMapCacheFile(self.roc_ctx, cache_path)) |mapped| return mapped;
-        const data = self.roc_ctx.readFile(cache_path, allocator) catch return null;
-        defer allocator.free(data);
-        const buffer = allocator.alignedAlloc(u8, CacheModule.SERIALIZATION_ALIGNMENT, data.len) catch return null;
-        @memcpy(buffer, data);
-        return CacheModule.CacheData{ .allocated = buffer };
+        return .{ .storage = .{ .allocated = bytes }, .stamp = artifact.stamp() };
     }
 
     pub fn getStats(self: *const Self) CacheStats {

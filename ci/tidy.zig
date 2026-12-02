@@ -946,6 +946,7 @@ fn tidyBannedCoreCtxCreation(file: SourceFile, errors: *Errors) void {
         "src/cli/main.zig",
         "src/cli/CliCtx.zig",
         "src/build/builtin_compiler/main.zig",
+        "src/build/builtin_unit.zig",
         "src/snapshot_tool/main.zig",
         "src/playground_wasm/main.zig",
         "src/repl_wasm/main.zig",
@@ -1159,7 +1160,7 @@ fn tidyDeadDeclarationsIsPrivateDeclaration(
             if (context_tag != .keyword_fn and context_tag != .keyword_const) return false;
             declaration_keyword = context_tag;
         } else {
-            if (context_tag == .keyword_inline or context_tag == .string_literal) continue;
+            if (context_tag == .keyword_inline or context_tag == .keyword_noinline or context_tag == .string_literal) continue;
             if (context_tag == .keyword_extern) {
                 saw_extern = true;
                 continue;
@@ -1513,6 +1514,23 @@ test "dead files detector distinguishes private toolchain imports from repositor
     try std.testing.expectEqual(@as(u32, 0), int.definition_count);
 }
 
+test "dead declarations count pub noinline functions as public" {
+    const gpa = std.testing.allocator;
+    const cases = [_]struct { source: [:0]const u8, private: bool }{
+        .{ .source = "pub noinline fn f() void {}\n", .private = false },
+        .{ .source = "noinline fn f() void {}\n", .private = true },
+        .{ .source = "pub inline fn f() void {}\n", .private = false },
+    };
+    for (cases) |case| {
+        var tree = try Ast.parse(gpa, case.source, .{ .mode = .zig });
+        defer tree.deinit(gpa);
+        const name = for (tree.tokens.items(.tag), 0..) |tag, index| {
+            if (tag == .identifier) break @as(Ast.TokenIndex, @intCast(index));
+        } else unreachable;
+        try std.testing.expectEqual(case.private, tidyDeadDeclarationsIsPrivateDeclaration(&tree, name));
+    }
+}
+
 /// Lists all files in the repository.
 ///
 /// Prefers `git ls-files` (matching CI, which runs in a git checkout). Falls
@@ -1663,4 +1681,22 @@ fn hasPathComponent(path: []const u8, component: []const u8) bool {
 fn cut(str: []const u8, delimiter: []const u8) ?struct { []const u8, []const u8 } {
     const index = std.mem.find(u8, str, delimiter) orelse return null;
     return .{ str[0..index], str[index + delimiter.len ..] };
+}
+
+// test/echo/all_syntax_test.roc is the language's all-syntax example, so it
+// must not contain TODO notes; unimplemented syntax is tracked in issues.
+test "all-syntax example contains no TODO notes" {
+    const path = "test/echo/all_syntax_test.roc";
+    const text = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, std.testing.allocator, .limited(1024 * 1024));
+    defer std.testing.allocator.free(text);
+
+    var line_number: usize = 0;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        line_number += 1;
+        if (std.mem.find(u8, line, "TODO") != null) {
+            std.debug.print("{s}:{d}: {s}\n", .{ path, line_number, line });
+            return error.TodoInAllSyntaxExample;
+        }
+    }
 }

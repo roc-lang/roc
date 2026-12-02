@@ -51,7 +51,7 @@ const ProcBuilder = struct {
             .identity = LIR.ProcIdentity.programLocal("test", self.store.next_synthetic_symbol),
             .args = try self.store.addLocalSpan(args),
             .frame_locals = try self.store.addLocalSpan(self.locals.items),
-            .body = body,
+            .body = .some(body),
             .ret_layout = ret_layout,
         }, .none);
     }
@@ -465,7 +465,7 @@ fn hasSelfCall(allocator: Allocator, store: *const LirStore, proc_id: LIR.LirPro
     var visited = collections.DenseMap(CFStmtId, void).init(allocator);
     defer visited.deinit();
 
-    const body = store.getProcSpecImmediate(proc_id).body orelse return false;
+    const body = store.getProcSpecImmediate(proc_id).body.get() orelse return false;
     try work.append(allocator, body);
     while (work.pop()) |stmt_id| {
         const entry = try visited.getOrPut(stmt_id);
@@ -505,11 +505,7 @@ fn hasSelfCall(allocator: Allocator, store: *const LirStore, proc_id: LIR.LirPro
                 try work.append(allocator, s.on_miss);
             },
             .jump, .ret, .crash, .expect_err, .runtime_error, .comptime_exhaustiveness_failed => {},
-            .boxy_tag_match => |s| {
-                try work.append(allocator, s.on_match);
-                try work.append(allocator, s.on_miss);
-            },
-            inline .assign_ref, .assign_literal, .init_uninitialized, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .incref, .decref, .decref_if_initialized, .free, .assign_boxy_desc_ref, .assign_boxy_dict_ref, .assign_boxy_box, .assign_boxy_record_update, .assign_boxy_unbox, .assign_boxy_adapt, .assign_boxy_inspect, .assign_boxy_eq, .assign_boxy_hash, .assign_boxy_tag, .assign_boxy_tag_payload, .assign_call_dict => |s| {
+            inline .assign_ref, .assign_literal, .init_uninitialized, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .dyn, .debug, .expect, .incref, .decref, .decref_if_initialized, .free => |s| {
                 try work.append(allocator, s.next);
             },
         }
@@ -561,7 +557,7 @@ test "trmc transforms the canonical repeat shape and builds correct structure" {
     try std.testing.expectEqual(LIR.TailTransform.trmc, store.getProcSpecImmediate(repeat).tail_transform);
     try std.testing.expect(!(try hasSelfCall(allocator, &store, repeat)));
 
-    try lir.Arc.insert(&store, &layouts, .{});
+    _ = try lir.Arc.insert(&store, &layouts, .{});
 
     var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &store);
     defer static_strings.deinit();
@@ -595,7 +591,7 @@ test "trmc'd repeat escapes the interpreter call-depth cap" {
         var b = ProcBuilder.init(&store);
         defer b.deinit(allocator);
         const repeat = try buildRepeatProc(allocator, &b, &store, peano);
-        try lir.Arc.insert(&store, &layouts, .{});
+        _ = try lir.Arc.insert(&store, &layouts, .{});
 
         var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &store);
         defer static_strings.deinit();
@@ -623,7 +619,7 @@ test "trmc'd repeat escapes the interpreter call-depth cap" {
         defer b.deinit(allocator);
         const repeat = try buildRepeatProc(allocator, &b, &store, peano);
         try lir.Trmc.run(&store, &layouts);
-        try lir.Arc.insert(&store, &layouts, .{});
+        _ = try lir.Arc.insert(&store, &layouts, .{});
 
         var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &store);
         defer static_strings.deinit();
@@ -674,7 +670,7 @@ test "trmc'd repeat is leak-free and allocation-exact when consumed" {
         .name = store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(10),
         .args = try store.addLocalSpan(&.{root_n}),
-        .body = call_repeat,
+        .body = .some(call_repeat),
         .ret_layout = .u64,
     }, .none);
     store.getProcSpecPtr(root).frame_locals = try store.addLocalSpan(&.{ root_n, list, root_zero });
@@ -682,7 +678,7 @@ test "trmc'd repeat is leak-free and allocation-exact when consumed" {
     try lir.Trmc.run(&store, &layouts);
     try std.testing.expectEqual(LIR.TailTransform.trmc, store.getProcSpecImmediate(repeat).tail_transform);
     try std.testing.expectEqual(LIR.TailTransform.none, store.getProcSpecImmediate(root).tail_transform);
-    try lir.Arc.insert(&store, &layouts, .{});
+    _ = try lir.Arc.insert(&store, &layouts, .{});
 
     const n: u64 = 50;
     try std.testing.expectEqual(@as(u64, 0), try runProcU64Args(allocator, &store, &layouts, root, &runtime_env, &.{n}));
@@ -746,7 +742,7 @@ fn buildCountdownProc(allocator: Allocator, b: *ProcBuilder, store: *LirStore) T
 
     store.getProcSpecPtr(proc).frame_locals = try store.addLocalSpan(b.locals.items);
     const tail_sites = try tail_builder.finish(store);
-    store.getProcSpecPtr(proc).tail_calls = tail_sites;
+    store.getProcSpecPtr(proc).tail_calls = .of(tail_sites);
     store.tail_call_builder = null;
     return proc;
 }
@@ -767,7 +763,7 @@ test "tce transforms the countdown shape and escapes the call-depth cap" {
     try lir.Trmc.run(&store, &layouts);
     try std.testing.expectEqual(LIR.TailTransform.tce, store.getProcSpecImmediate(count).tail_transform);
     try std.testing.expect(!(try hasSelfCall(allocator, &store, count)));
-    try lir.Arc.insert(&store, &layouts, .{});
+    _ = try lir.Arc.insert(&store, &layouts, .{});
 
     try std.testing.expectEqual(
         @as(u64, 100_000),
@@ -839,11 +835,11 @@ test "tce loop-back copies swapped params through temps" {
     store.getProcSpecPtr(proc).frame_locals = try store.addLocalSpan(b.locals.items);
 
     const tail_sites = try tail_builder.finish(&store);
-    store.getProcSpecPtr(proc).tail_calls = tail_sites;
+    store.getProcSpecPtr(proc).tail_calls = .of(tail_sites);
     store.tail_call_builder = null;
     try lir.Trmc.run(&store, &layouts);
     try std.testing.expectEqual(LIR.TailTransform.tce, store.getProcSpecImmediate(proc).tail_transform);
-    try lir.Arc.insert(&store, &layouts, .{});
+    _ = try lir.Arc.insert(&store, &layouts, .{});
 
     // Odd swap count returns the second argument; even returns the first.
     // Sequential param writes without temp copies would return garbage.
@@ -991,12 +987,12 @@ test "mixed construct and plain-tail branches both become jumps" {
     store.getProcSpecPtr(proc).frame_locals = try store.addLocalSpan(b.locals.items);
 
     const tail_sites = try tail_builder.finish(&store);
-    store.getProcSpecPtr(proc).tail_calls = tail_sites;
+    store.getProcSpecPtr(proc).tail_calls = .of(tail_sites);
     store.tail_call_builder = null;
     try lir.Trmc.run(&store, &layouts);
     try std.testing.expectEqual(LIR.TailTransform.trmc, store.getProcSpecImmediate(proc).tail_transform);
     try std.testing.expect(!(try hasSelfCall(allocator, &store, proc)));
-    try lir.Arc.insert(&store, &layouts, .{});
+    _ = try lir.Arc.insert(&store, &layouts, .{});
 
     // Depth 2000 makes 2000 recursive calls (1000 S nodes): both rewritten
     // branches must loop for this to survive the 1024-frame cap.
@@ -1191,14 +1187,14 @@ test "tail eligibility distinguishes result uses and mutual recursion from share
         const ret_ra = try store.addCFStmt(.{ .ret = .{ .value = ra } }, .test_fixture);
         const call_b = try store.addCFStmt(.{ .assign_call = .{ .target = ra, .proc = mutual_b, .args = try store.addLocalSpan(&.{}), .next = ret_ra } }, .test_fixture);
         const pa = store.getProcSpecPtr(mutual_a);
-        pa.body = call_b;
+        pa.body = .some(call_b);
         pa.frame_locals = try store.addLocalSpan(&.{ra});
 
         const rb = try b.addLocal(allocator, .u64);
         const ret_rb = try store.addCFStmt(.{ .ret = .{ .value = rb } }, .test_fixture);
         const call_a = try store.addCFStmt(.{ .assign_call = .{ .target = rb, .proc = mutual_a, .args = try store.addLocalSpan(&.{}), .next = ret_rb } }, .test_fixture);
         const pb = store.getProcSpecPtr(mutual_b);
-        pb.body = call_a;
+        pb.body = .some(call_a);
         pb.frame_locals = try store.addLocalSpan(&.{rb});
     }
 
@@ -1234,7 +1230,7 @@ test "tail eligibility distinguishes result uses and mutual recursion from share
         store.setProcSpecBody(proc, switch_stmt);
         store.getProcSpecPtr(proc).frame_locals = try store.addLocalSpan(b.locals.items);
         const sites = try tail_builder.finish(&store);
-        store.getProcSpecPtr(proc).tail_calls = sites;
+        store.getProcSpecPtr(proc).tail_calls = .of(sites);
         break :blk proc;
     };
 
@@ -1321,7 +1317,7 @@ test "tce has no site or forwarding-depth cap and preserves a shared base return
     store.setProcSpecBody(proc, body);
     store.getProcSpecPtr(proc).frame_locals = try store.addLocalSpan(b.locals.items);
     const sites = try builder.finish(&store);
-    store.getProcSpecPtr(proc).tail_calls = sites;
+    store.getProcSpecPtr(proc).tail_calls = .of(sites);
     store.tail_call_builder = null;
     const frame_before = store.getProcSpecImmediate(proc).frame_locals;
     const stmts_before = store.cfStmtCount();
@@ -1333,7 +1329,7 @@ test "tce has no site or forwarding-depth cap and preserves a shared base return
     try std.testing.expectEqual(LIR.TailTransform.tce, store.getProcSpecImmediate(proc).tail_transform);
     try std.testing.expect(!(try hasSelfCall(allocator, &store, proc)));
     try std.testing.expect(store.getCFStmtImmediate(ret).* == .ret);
-    try lir.Arc.insert(&store, &layouts, .{});
+    _ = try lir.Arc.insert(&store, &layouts, .{});
     try std.testing.expectEqual(@as(u64, 0), try runProcU64Args(allocator, &store, &layouts, proc, &runtime_env, &.{96}));
     try runtime_env.checkForLeaks();
 }
@@ -1390,58 +1386,63 @@ test "tail-call proof rejects an intervening effect and a forwarding cycle" {
 }
 
 test "tail-call proof consumes the explicit boxy adapter operation" {
+    // A `.boxy` call whose dynamic result the procedure returns writes it
+    // straight into the procedure's result storage, so the call is a tail
+    // site. A call whose result is adapted to another storage of its record
+    // fields (`dyn.adapt`) before it is returned is not: the adaptation is
+    // real work after the call, which the proof does not forward through.
     const allocator = std.testing.allocator;
-    for ([_]lir.Program.BoxyAdapterOperation{ .relabel, .materialize }) |operation| {
+    for ([_]bool{ false, true }) |adapted| {
         var store = LirStore.init(allocator);
         defer store.deinit();
+        var layouts = try layout.Store.init(allocator, base.target.TargetUsize.native);
+        defer layouts.deinit();
+        const dynamic = try layouts.dynamicLayout();
         var b = ProcBuilder.init(&store);
         defer b.deinit(allocator);
-        const arg = try b.addLocal(allocator, .u64);
-        const result = try b.addLocal(allocator, .u64);
-        const forwarded = try b.addLocal(allocator, .u64);
+        const desc = try b.addLocal(allocator, .opaque_ptr);
+        const other_desc = try b.addLocal(allocator, .opaque_ptr);
+        const adapt_plan = try b.addLocal(allocator, .opaque_ptr);
+        const result = try store.addLocal(.{ .layout_idx = dynamic, .dyn = .{ .desc = desc, .storage = .result } });
+        const call_target = if (adapted)
+            try store.addLocal(.{ .layout_idx = dynamic, .dyn = .{ .desc = other_desc, .storage = .frame } })
+        else
+            result;
         const proc = try store.addProcSpec(.{
             .name = store.freshSyntheticSymbol(),
-            .identity = LIR.ProcIdentity.forTest(4),
-            .args = try store.addLocalSpan(&.{arg}),
-            .ret_layout = .u64,
+            .identity = LIR.ProcIdentity.forTest(6),
+            .args = try store.addLocalSpan(&.{ desc, other_desc, adapt_plan }),
+            .ret_layout = dynamic,
         }, .none);
         var builder = lir.TailCallBuilder.init(allocator, proc);
         defer builder.deinit();
         store.tail_call_builder = &builder;
         defer store.tail_call_builder = null;
-        var adapters: std.ArrayList(lir.Program.BoxyAdapter) = .empty;
-        defer adapters.deinit(allocator);
-        const adapter_id: LIR.BoxyAdapterId = @fromBackingInt(@intCast(adapters.items.len));
-        try adapters.append(allocator, .{
-            .kind = .boxy_to_boxy,
-            .operation = operation,
-            .source_layout = .u64,
-            .target_layout = .u64,
-            .consumes_source = true,
-            .produces_owned_result = true,
-        });
-        builder.adapters = adapters.items;
-        const ret = try store.addCFStmt(.{ .ret = .{ .value = forwarded } }, .test_fixture);
-        const adapt = try store.addCFStmt(.{ .assign_boxy_adapt = .{
-            .target = forwarded,
-            .data = try store.addStmtRow(LIR.BoxyAdaptData, .{
-                .source = result,
-                .source_desc = null,
-                .target_desc = null,
-                .source_mode = .move,
-                .adapter = adapter_id,
-            }),
-            .next = ret,
-        } }, .test_fixture);
-        const call = try store.addCFStmt(.{ .assign_call = .{
+        const ret = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
+        const after_call = if (adapted) try store.addCFStmt(.{ .dyn = .{
             .target = result,
+            .data = try store.addStmtRow(LIR.DynOp, .{ .adapt = .{ .src = call_target, .plan = adapt_plan } }),
+            .next = ret,
+        } }, .test_fixture) else ret;
+        const call = try store.addCFStmt(.{ .assign_call = .{
+            .target = call_target,
             .proc = proc,
-            .args = try store.addLocalSpan(&.{arg}),
-            .next = adapt,
+            .args = try store.addLocalSpan(&.{ desc, other_desc, adapt_plan }),
+            .next = after_call,
         } }, .test_fixture);
         store.setProcSpecBody(proc, call);
+        store.getProcSpecPtr(proc).dyn_result = .of(result);
+        store.getProcSpecPtr(proc).frame_locals = try store.addLocalSpan(b.locals.items);
         const sites = try builder.finish(&store);
-        try std.testing.expectEqual(operation == .relabel, sites != null);
+        store.tail_call_builder = null;
+        if (adapted) {
+            try std.testing.expect(sites == null);
+            try std.testing.expect(!store.getCFStmtImmediate(call).assign_call.tail_call.isSite());
+        } else {
+            try std.testing.expect(sites != null);
+            try std.testing.expectEqual(call, sites.?.head);
+            try std.testing.expect(store.getCFStmtImmediate(call).assign_call.tail_call.isSite());
+        }
     }
 }
 
@@ -1522,7 +1523,7 @@ test "tce parallel transfers preserve every small source graph" {
         store.setProcSpecBody(proc, body);
         store.getProcSpecPtr(proc).frame_locals = try store.addLocalSpan(b.locals.items);
         const sites = try builder.finish(&store);
-        store.getProcSpecPtr(proc).tail_calls = sites;
+        store.getProcSpecPtr(proc).tail_calls = .of(sites);
         store.tail_call_builder = null;
         const frame_before = store.getProcSpecImmediate(proc).frame_locals;
         const locals_before = store.localCount();
@@ -1542,7 +1543,7 @@ test "tce parallel transfers preserve every small source graph" {
         } else {
             try std.testing.expectEqualDeep(frame_before, frame_after);
         }
-        try lir.Arc.insert(&store, &layouts, .{});
+        _ = try lir.Arc.insert(&store, &layouts, .{});
         for ([_]u64{ 1, 2, 7 }) |iterations| {
             var expected = [_]u64{ 11, 17, 23, 31 };
             for (0..iterations) |_| {
@@ -1616,7 +1617,7 @@ test "tce reuses scratch across shrinking and growing procedure frames" {
         frame.* = try store.addLocalSpan(b.locals.items);
         store.getProcSpecPtr(proc.*).frame_locals = frame.*;
         const sites = try builder.finish(&store);
-        store.getProcSpecPtr(proc.*).tail_calls = sites;
+        store.getProcSpecPtr(proc.*).tail_calls = .of(sites);
     }
     try lir.Trmc.run(&store, &layouts);
     for (widths, procs, frames) |width, proc, old_frame| {
@@ -1629,7 +1630,7 @@ test "tce reuses scratch across shrinking and growing procedure frames" {
         for (0..old.len) |index| try std.testing.expectEqual(GuardedList.at(old, index), GuardedList.at(frame, index));
         for (1..frame.len) |index| try std.testing.expect(@backingInt(GuardedList.at(frame, index - 1)) < @backingInt(GuardedList.at(frame, index)));
     }
-    try lir.Arc.insert(&store, &layouts, .{});
+    _ = try lir.Arc.insert(&store, &layouts, .{});
     for (widths, procs) |width, proc| {
         var inputs: [13]u64 = undefined;
         for (inputs[0..width], 0..) |*value, index| value.* = 11 + index;
@@ -1663,7 +1664,7 @@ test "tce emits an identity loop directly into the original call" {
     defer builder.deinit();
     store.tail_call_builder = &builder;
     const ret = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
-    const loc: base.SourceLoc = .{ .file = 0, .line = 7, .column = 3 };
+    const loc: base.SourceLoc = .{ .file = .some(0), .line = 7, .column = 3 };
     var call_origin = LIR.StmtOrigin.test_fixture;
     call_origin.loc = loc;
     const call = try store.addCFStmt(.{ .assign_call = .{
@@ -1674,13 +1675,13 @@ test "tce emits an identity loop directly into the original call" {
     } }, call_origin);
     store.setProcSpecBody(proc, call);
     const sites = try builder.finish(&store);
-    store.getProcSpecPtr(proc).tail_calls = sites;
+    store.getProcSpecPtr(proc).tail_calls = .of(sites);
     store.tail_call_builder = null;
     const stmts_before = store.cfStmtCount();
     try lir.Trmc.run(&store, &layouts);
     try std.testing.expectEqual(stmts_before + 2, store.cfStmtCount());
     try std.testing.expectEqualDeep(loc, store.stmtLoc(call));
-    const join = store.getCFStmtImmediate(store.getProcSpecImmediate(proc).body.?).join;
+    const join = store.getCFStmtImmediate(store.getProcSpecImmediate(proc).body.get().?).join;
     try std.testing.expectEqual(call, join.body);
     try std.testing.expectEqual(join.id, store.getCFStmtImmediate(call).jump.target);
     try std.testing.expect(store.getCFStmtImmediate(ret).* == .ret);

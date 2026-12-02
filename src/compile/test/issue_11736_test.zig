@@ -1,11 +1,12 @@
 //! Regression for a rejected platform value whose nominal backing holds a tag alias.
 
 const std = @import("std");
+const can = @import("can");
 const roc_target = @import("roc_target");
 const compile_build = @import("../compile_build.zig");
 const BuildEnv = compile_build.BuildEnv;
 
-const RequirementTestError = compile_build.InitError || compile_build.BuildRootError ||
+const RequirementTestError = std.mem.Allocator.Error || compile_build.InitError || compile_build.BuildRootError ||
     std.Io.Dir.WriteFileError || std.Io.Dir.RealPathFileAllocError || std.Io.Dir.CreateDirPathError ||
     error{ TestExpectedEqual, TestUnexpectedResult };
 
@@ -54,7 +55,7 @@ test "issue 11736: mistyped requirement containing a tag alias reports a mismatc
     defer gpa.free(cwd);
     const app_path = try tmp_dir.dir.realPathFileAlloc(io, "app.roc", gpa);
     defer gpa.free(app_path);
-    var build_env = try BuildEnv.init(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, io);
+    var build_env = try BuildEnv.init(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, io, .lss);
     defer build_env.deinit();
     try build_env.build(app_path);
 
@@ -146,7 +147,7 @@ fn expectBlockRequirement(value: []const u8, expected_mismatches: usize, compile
     const cache_path = try tmp_dir.dir.realPathFileAlloc(io, "cache", gpa);
     defer gpa.free(cache_path);
     for (0..2) |iteration| {
-        var build_env = try BuildEnv.init(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, io);
+        var build_env = try BuildEnv.init(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, io, .lss);
         defer build_env.deinit();
         const manager = try gpa.create(@import("../cache_manager.zig").CacheManager);
         manager.* = @import("../cache_manager.zig").CacheManager.init(gpa, .{
@@ -173,17 +174,22 @@ fn expectBlockRequirement(value: []const u8, expected_mismatches: usize, compile
         // checker's own diagnostic, so every pairing is cacheable.
         try std.testing.expectEqual(@as(u32, if (iteration == 0) 1 else 0), coord.platform_pairing_count);
         const platform = coord.executableRootCheckedArtifact();
-        for (platform.resolved_value_refs.records) |ref| {
+        const bodies = platform.bodies();
+        try bodies.demandIndex();
+        var resolved_refs_1 = platform.resolved_value_refs.iterator();
+        while (resolved_refs_1.next()) |ref| {
             if (ref.ref != .platform_required_checked_error) continue;
-            const expr = platform.checked_bodies.stored_exprs.items[@backingInt(ref.expr)];
-            try std.testing.expect(expr.data == .runtime_error);
-            try std.testing.expect(expr.diverges and expr.diverges_without_inline_expects);
-            try std.testing.expect(!expr.evaluation_may_be_elided_for_inspect);
+            try std.testing.expect(bodies.exprData(ref.expr) == .runtime_error);
+            try std.testing.expect(try bodies.exprDiverges(ref.expr, .run));
+            try std.testing.expect(try bodies.exprDiverges(ref.expr, .omit));
+            try std.testing.expect(!try bodies.exprEvaluationMayBeElidedForInspect(ref.expr));
         }
         var divergent_statements: usize = 0;
-        for (platform.checked_bodies.stored_statements.items) |statement| {
-            if (statement.diverges) {
-                try std.testing.expect(statement.diverges_without_inline_expects);
+        for (can.CIR.Node.first_idx..bodies.nodeCount()) |raw| {
+            if (bodies.index().nodeKind(@intCast(raw)) != .statement) continue;
+            const statement: can.CIR.Statement.Idx = @fromBackingInt(@intCast(raw));
+            if (try bodies.statementDiverges(statement, .run)) {
+                try std.testing.expect(try bodies.statementDiverges(statement, .omit));
                 divergent_statements += 1;
             }
         }

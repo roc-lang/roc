@@ -59,6 +59,19 @@ const Exemption = struct {
 /// Static data has a constant refcount, which no op can move.
 const cases = [_]Case{
     .{
+        .name = "boxing, unboxing and reboxing an iterator preserve shared captures",
+        .source =
+        \\{
+        \\    text = Str.concat("an iterator capture that cannot fit in a small string", "!")
+        \\    original = Box.box(text.iter_utf8())
+        \\    repacked = Box.box(Box.unbox(original))
+        \\    first = List.from_iter(Box.unbox(repacked))
+        \\    second = List.from_iter(Box.unbox(original))
+        \\    first.len() + second.len()
+        \\}
+        ,
+    },
+    .{
         // A parsed prefix's `rest` is a slice of its argument, so each of
         // these hands back part of an allocation it borrowed or took.
         .name = "numeric prefix parsers slice unique and shared inputs",
@@ -210,6 +223,26 @@ const cases = [_]Case{
         \\        + Str.count_utf8_bytes(shared_upper)
         \\        + Str.count_utf8_bytes(trimmed_capacity)
         \\        + Str.count_utf8_bytes(shared_capacity)
+        \\        + List.len(holder)
+        \\}
+        ,
+    },
+    .{
+        // An interpolated literal writes its parts once into a fresh string
+        // and borrows every part: a shared heap part keeps its count, and a
+        // part used again after the literal is still live.
+        .name = "interpolated literals write their parts once",
+        .source =
+        \\{
+        \\    shared = Str.concat("a string long enough to need the heap ", "plus a tail")
+        \\    holder = [shared, shared]
+        \\    small = Str.concat("ab", "c")
+        \\    joined = "<${shared}|${small}>${shared}"
+        \\    tiny = "${small}${small}"
+        \\    Str.count_utf8_bytes(joined)
+        \\        + Str.count_utf8_bytes(tiny)
+        \\        + Str.count_utf8_bytes(shared)
+        \\        + Str.count_utf8_bytes(small)
         \\        + List.len(holder)
         \\}
         ,
@@ -689,6 +722,110 @@ const cases = [_]Case{
         ,
     },
     .{
+        .name = "list keep_if compacts or copies its input",
+        .source =
+        \\{
+        \\    shared = List.concat(
+        \\        ["a list element long enough to allocate", "another list element long enough"],
+        \\        ["a third list element long enough to allocate"],
+        \\    )
+        \\    holder = [shared, shared]
+        \\    unique_kept = List.keep_if(
+        \\        List.concat(
+        \\            ["a list element long enough to allocate", "another list element long enough"],
+        \\            ["a fourth list element long enough to allocate"],
+        \\        ),
+        \\        |text| text.count_utf8_bytes() > 33,
+        \\    )
+        \\    unique_dropped = List.drop_if(
+        \\        List.concat(
+        \\            ["a list element long enough to allocate", "another list element long enough"],
+        \\            ["a fourth list element long enough to allocate"],
+        \\        ),
+        \\        |text| text.count_utf8_bytes() > 33,
+        \\    )
+        \\    unique_none = List.keep_if(
+        \\        List.concat(
+        \\            ["a list element long enough to allocate", "another list element long enough"],
+        \\            ["a fourth list element long enough to allocate"],
+        \\        ),
+        \\        |_| False,
+        \\    )
+        \\    shared_kept = List.keep_if(shared, |text| text.count_utf8_bytes() > 33)
+        \\    shared_all = List.keep_if(shared, |_| True)
+        \\    shared_none = List.keep_if(shared, |_| False)
+        \\    oks = List.keep_oks(shared, |text| if text.count_utf8_bytes() > 33 { Ok(text) } else { Err(text) })
+        \\    errs = List.keep_errs(
+        \\        List.concat(
+        \\            ["a list element long enough to allocate", "another list element long enough"],
+        \\            ["a fourth list element long enough to allocate"],
+        \\        ),
+        \\        |text| if text.count_utf8_bytes() > 33 { Ok(text) } else { Err(text) },
+        \\    )
+        \\    List.len(unique_kept)
+        \\        + List.len(unique_dropped)
+        \\        + List.len(unique_none)
+        \\        + List.len(shared_kept)
+        \\        + List.len(shared_all)
+        \\        + List.len(shared_none)
+        \\        + List.len(oks)
+        \\        + List.len(errs)
+        \\        + List.len(holder)
+        \\}
+        ,
+    },
+    .{
+        .name = "list keep_while and keep_until return a prefix of their input",
+        .source =
+        \\{
+        \\    shared = List.concat(
+        \\        ["a list element long enough to allocate", "another list element long enough"],
+        \\        ["a third list element long enough to allocate"],
+        \\    )
+        \\    holder = [shared, shared]
+        \\    unique_some = List.keep_while(
+        \\        List.concat(
+        \\            ["a list element long enough to allocate", "another list element long enough"],
+        \\            ["a fourth list element long enough to allocate"],
+        \\        ),
+        \\        |text| text.count_utf8_bytes() > 33,
+        \\    )
+        \\    unique_until = List.keep_until(
+        \\        List.concat(
+        \\            ["a list element long enough to allocate", "another list element long enough"],
+        \\            ["a fourth list element long enough to allocate"],
+        \\        ),
+        \\        |text| text.count_utf8_bytes() < 33,
+        \\    )
+        \\    unique_none = List.keep_while(
+        \\        List.concat(
+        \\            ["a list element long enough to allocate", "another list element long enough"],
+        \\            ["a fourth list element long enough to allocate"],
+        \\        ),
+        \\        |_| False,
+        \\    )
+        \\    unique_all = List.keep_until(
+        \\        List.concat(
+        \\            ["a list element long enough to allocate", "another list element long enough"],
+        \\            ["a fourth list element long enough to allocate"],
+        \\        ),
+        \\        |_| False,
+        \\    )
+        \\    shared_some = List.keep_while(shared, |text| text.count_utf8_bytes() > 33)
+        \\    shared_all = List.keep_while(shared, |_| True)
+        \\    shared_none = List.keep_until(shared, |_| True)
+        \\    List.len(unique_some)
+        \\        + List.len(unique_until)
+        \\        + List.len(unique_none)
+        \\        + List.len(unique_all)
+        \\        + List.len(shared_some)
+        \\        + List.len(shared_all)
+        \\        + List.len(shared_none)
+        \\        + List.len(holder)
+        \\}
+        ,
+    },
+    .{
         .name = "boxed values are allocated, read, and updated",
         .source =
         \\{
@@ -859,13 +996,17 @@ const cases = [_]Case{
         \\apply : Box((Str -> Str)), Str -> Str
         \\apply = |boxed, text| Box.unbox(boxed)(text)
         \\
+        \\make_length : U64 -> Box((Str -> U64))
+        \\make_length = |extra| Box.box(|text| Str.count_utf8_bytes(text) + extra)
+        \\
         \\main = || {
         \\    prefix = Str.concat("a captured prefix long enough ", "to allocate on the heap")
         \\    holder = [prefix, prefix]
         \\    prepend = Box.box(|text| Str.concat(prefix, text))
         \\    once = apply(prepend, "one")
         \\    twice = apply(prepend, "two")
-        \\    Str.count_utf8_bytes(once) + Str.count_utf8_bytes(twice) + List.len(holder)
+        \\    length = Box.unbox(make_length(List.len(holder)))
+        \\    Str.count_utf8_bytes(once) + length(twice)
         \\}
         ,
     },
@@ -892,8 +1033,8 @@ const cases = [_]Case{
         ,
     },
     .{
-        // List rest patterns lower to `list_take_first`/`list_take_last` over
-        // the matched list, and to `list_get_unsafe` for the fixed elements.
+        // A list rest pattern lowers to one `list_sublist` of the matched
+        // list, and its fixed items to `list_get_unsafe`.
         .name = "list rest patterns slice the matched list",
         .source_kind = .module,
         .source =
@@ -1125,6 +1266,7 @@ const cases = [_]Case{
 /// that removes it from this table.
 const exemptions = [_]Exemption{
     .{ .op = .box_unbox, .reason = "allocation-consuming compiled variant is pinned by focused LIR and runtime-helper tests" },
+    .{ .op = .erased_capture_load, .reason = "ARC normalizes the neutral capture load into a borrowing read or an owned capture take" },
     .{ .op = .list_prefetched, .reason = "no LIR producer: lowering splits List.prefetched into an alias of its list and list_prefetch" },
     .{ .op = .list_reverse, .reason = "no producer: List.rev is written in Roc over list_get_unsafe" },
 };
@@ -1135,7 +1277,7 @@ var shared_builtins: ?eval.BuiltinModules = null;
 
 fn sharedPrePublishedBuiltin(allocator: Allocator) SweepError!helpers.PrePublishedBuiltin {
     if (shared_builtins == null) {
-        shared_builtins = try eval.BuiltinModules.init(allocator);
+        shared_builtins = try eval.BuiltinModules.init(allocator, std.testing.io);
     }
     return .{
         .env = shared_builtins.?.builtin_module.env,
@@ -1205,11 +1347,10 @@ fn runCase(allocator: Allocator, case: Case) SweepError!void {
 
     var static_strings = try Interpreter.buildStaticStrings(allocator, &lowered.view.store);
     defer static_strings.deinit();
-    var interp = try Interpreter.initWithBoxyTables(
+    var interp = try Interpreter.init(
         allocator,
         &lowered.view.store,
         &lowered.view.layouts,
-        Interpreter.BoxyTables.fromImageView(&lowered.view),
         static_strings.view(),
         runtime_env.get_ops(),
     );

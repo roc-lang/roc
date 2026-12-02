@@ -1,7 +1,7 @@
 //! Cache configuration and directory management for the Roc compiler cache system.
 //!
-//! This module provides platform-specific cache directory logic that matches
-//! the Rust implementation, ensuring consistency across the codebase.
+//! Resolves the shared native store root and explicit logical cache scopes.
+//! Artifact scopes are identity data; only tooling/package paths are directories.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -9,20 +9,6 @@ const build_options = @import("build_options");
 const CoreCtx = @import("ctx").CoreCtx;
 
 const Allocator = std.mem.Allocator;
-
-/// Name of the per-version subdirectory that holds per-invocation scratch
-/// directories (see `CacheConfig.getScratchDir`).
-pub const scratch_dir_name = "tmp";
-
-/// Prefix of the per-version subdirectories that hold object-cache packs. One
-/// namespace exists per pack format, named by appending the format version, so
-/// packs of different formats never share a directory.
-pub const object_pack_namespace_prefix = "objects-v";
-
-/// The object-cache namespace of pack format `format_version`.
-pub fn objectPackNamespace(comptime format_version: u32) []const u8 {
-    return std.fmt.comptimePrint(object_pack_namespace_prefix ++ "{d}", .{format_version});
-}
 
 const CacheOs = enum { windows, macos, other };
 
@@ -358,7 +344,116 @@ pub const Constants = struct {
     ///      their bodies demand.
     /// 161: generated codec derivations record the renaming their snapshot
     ///      applied to every type that holds a variable.
-    pub const CACHE_VERSION = 161;
+    /// 162: modules publish checking interfaces and imported callable eligibility.
+    /// 163: producer-owned declaration slots and stored checking diagnostics.
+    /// 164: sorted array builders serialize zeroed entry padding and an
+    ///      integer offset that the cache validator checks.
+    /// 165: compile-time reads persist placement and semantic root identity.
+    /// 175: platform invocation scheme uses and deferred diagnostic captures.
+    /// 176: type-store columns serialize independently in declared field order.
+    /// 177: checked-module entries store reproducible checking and evaluation
+    ///      reports beside body-local type context arguments, per-use
+    ///      anonymous structure and generated-codec recurrences.
+    /// 178: checked-module entries combine independently serialized type-store
+    ///      columns with body-local type context arguments, per-use anonymous
+    ///      structure and generated-codec recurrences.
+    /// 179: selected hoisted roots store their optional ids in four bytes.
+    /// 180: stored function recipes name modules the storing module imports.
+    /// 181: type stores list the names of their optional and defaulted fields
+    ///      once, and anonymous structure nothing visible can lift or widen is
+    ///      shared by every use instead of copied per use.
+    /// 183: module envs store their string-literal dedup table, the import
+    ///      store's lookup table and the type store's written flags.
+    /// 184: combines the independent 179 and 183 entry changes.
+    /// 185: combines the independent 181 and 184 entry changes.
+    /// 186: combines the independently merged 183 and 185 entry layouts.
+    /// 187: CIR external nominal construction and pattern nodes record which
+    ///      index space their module refers to, and a reserved-module-name
+    ///      diagnostic node is added.
+    /// 188: a serialized module env records the BLAKE3 digest of its source,
+    ///      and module identities, cache keys and file-dependency content
+    ///      hashes are computed from source digests; a flex variable records
+    ///      whether it is a deferred literal's type. Includes the 187 changes.
+    /// 189: checked artifacts store their type, scheme, blob and proc-base
+    ///      interning tables; combines with the independent 187 entry change.
+    /// 190: type tags record whether they are in their row only because `match`
+    ///      branch patterns asked for them.
+    /// 191: includes both the 188 changes (source digests, deferred-literal
+    ///      flex variables) and the 190 changes (pattern-only type tags).
+    /// 191: combines the independent 189 and 190 entry changes.
+    /// 192: combines the two independent 191 entries, so it includes the 188,
+    ///      189 and 190 changes.
+    /// 192: literal argument roots record their edge owner as their own root
+    ///      source and hold no expression.
+    /// 193: combines the two independent 192 entries.
+    /// 193: a `return` in its function's result position canonicalizes to its
+    ///      operand rather than to a return node.
+    /// 193: on top of the 192 entry layout, uncommitted record and tag tails
+    ///      replace per-use structure, checked variables record uncommitted
+    ///      record tails, type stores list no widening field names, quantified
+    ///      record tails are restricted at every use, record pattern tails are
+    ///      marked, nominal declarations record padding, method requirements on
+    ///      open rows are held on the row variable for the whole record or tag
+    ///      union, and snapshots record which value a requirement is about.
+    /// 194: combines the two independent 193 entries.
+    /// 194: a Boxy lambda's type table refers to its creator's table instead
+    ///      of repeating its creator's inputs, in needs lists, stored function
+    ///      recipes and compiler-only function metadata.
+    /// 194: combines the two independent 193 entries.
+    /// 195: combines the three independent 194 entries.
+    /// 194: checked artifacts index their compile-time roots by pattern.
+    /// 196: combines the 194 entry above with the 195 entry.
+    /// 194: two independent entries. A type descriptor is stored as a 16-byte
+    ///      row: one word of kind, flags, a flex's literal marker, two
+    ///      generalization marks that are always clear in a stored row and a
+    ///      14-bit rank, and a payload of three words. A type store interns
+    ///      the identities of its nominal types and aliases, which their
+    ///      descriptors name by row, and every vars range has its length in
+    ///      the pool slot just before it, so a stored descriptor keeps only a
+    ///      range's start. And checked artifacts index their compile-time
+    ///      roots by pattern.
+    /// 195: combines the two independent 194 entries.
+    /// 197: combines the 196 entry with the 195 entry above, and a stored
+    ///      descriptor's word packs its flags by kind.
+    /// 195: unary `!` canonicalizes to its own node and checks as a dispatch
+    ///      of the operand's `not` method.
+    /// 198: combines the 197 entry with the 195 entry above.
+    /// 199: combines the 198 entry above with selected hoisted roots
+    ///      recording whether a kept root reads their binding, and checked
+    ///      artifacts listing the value-form expressions their bodies keep.
+    /// 194: procedure templates record whether their scheme holds an
+    ///      uncommitted tag tail and list their signature's closed row nodes,
+    ///      and generalized local scopes record whether their scheme holds an
+    ///      uncommitted tag tail.
+    /// 199: combines the 198 entry with the 194 entry above.
+    /// 200: two independent entries. Checked bindings and stored constant
+    ///      types carry no iterator representation fields; and, separately,
+    ///      a combination of the two independent 199 entries.
+    /// 201: unary `!` canonicalizes to a call to `Bool.not`, on top of the 200
+    ///      entry that combines the 199 entries.
+    /// 202: combines the 201 entry with the 200 entry that removes iterator
+    ///      representation fields.
+    /// 203: hoist-root selection judges every closed expression by whether
+    ///      its type holds a function, and a payload-free tag is no root.
+    /// 204: combines the 203 entry with checked envelope versions 51 and 52
+    ///      (compile-time roots the checked-value writer completes when they
+    ///      read only constants it completes, and builtin-conflicting import
+    ///      bindings rejected).
+    /// 205: selected data hoists carry their callable-slot proof and validation
+    /// candidates survive until request eligibility is known.
+    /// 206: absent optional ids and indices are stored as zero.
+    /// 207: each module records the top-level value definition that owns each
+    /// of its nodes.
+    /// 208: remaining absences in backend, runtime and module data are explicit.
+    /// 209: each module records its numeral-node index.
+    /// 210: a default app records its `echo!` among its hosted definitions.
+    /// 211: each module's node store records which expressions are
+    /// literal-only.
+    /// 212: a type store keeps each slot's kind in its payload word, and a
+    /// sealed store keeps only the descriptors and pool entries its classes
+    /// reach.
+    /// 213: whole-file literal nodes name their file dependency.
+    pub const CACHE_VERSION = 213;
 };
 
 /// Configuration for the Roc cache system.
@@ -444,31 +539,12 @@ pub const CacheConfig = struct {
         return std.fs.path.join(allocator, &[_][]const u8{ base_dir, version_dir });
     }
 
-    /// Get the checked-artifact cache directory.
+    /// Logical checked-artifact scope within this compiler compatibility identity.
     pub fn getCheckedArtifactCacheDir(self: Self, allocator: Allocator) (Allocator.Error || error{NoHomeDirectory})![]u8 {
         const version_dir = try self.getVersionCacheDir(allocator);
         defer allocator.free(version_dir);
 
         return std.fs.path.join(allocator, &[_][]const u8{ version_dir, "mod" });
-    }
-
-    /// Pointers from a module's placement to the key of its most recently
-    /// stored checked entry (design.md "Compile-Time Value Reuse Across
-    /// Edits").
-    pub fn getCheckedPlacementDir(self: Self, allocator: Allocator) (Allocator.Error || error{NoHomeDirectory})![]u8 {
-        const version_dir = try self.getVersionCacheDir(allocator);
-        defer allocator.free(version_dir);
-
-        return std.fs.path.join(allocator, &[_][]const u8{ version_dir, "mod-latest" });
-    }
-
-    /// The literal values of each program root module, by the module's
-    /// placement (design.md "Compile-Time Value Reuse Across Edits").
-    pub fn getLiteralValuesDir(self: Self, allocator: Allocator) (Allocator.Error || error{NoHomeDirectory})![]u8 {
-        const version_dir = try self.getVersionCacheDir(allocator);
-        defer allocator.free(version_dir);
-
-        return std.fs.path.join(allocator, &[_][]const u8{ version_dir, "literals" });
     }
 
     /// Exact platform/app composition results, separate from reusable modules.
@@ -478,7 +554,7 @@ pub const CacheConfig = struct {
         return std.fs.path.join(allocator, &.{ version_dir, "pair" });
     }
 
-    /// Get the canonicalized-module cache directory.
+    /// Logical canonicalized-module scope.
     ///
     /// Separate from the checked-artifact directory because the two caches key
     /// their entries on different inputs: a canonicalized entry names one
@@ -497,36 +573,6 @@ pub const CacheConfig = struct {
         defer allocator.free(version_dir);
 
         return std.fs.path.join(allocator, &[_][]const u8{ version_dir, "src" });
-    }
-
-    /// Get the executable cache directory (for cached linked executables).
-    pub fn getExeCacheDir(self: Self, allocator: Allocator) (Allocator.Error || error{NoHomeDirectory})![]u8 {
-        const version_dir = try self.getVersionCacheDir(allocator);
-        defer allocator.free(version_dir);
-
-        return std.fs.path.join(allocator, &[_][]const u8{ version_dir, "exe" });
-    }
-
-    /// Get the scratch directory for per-invocation build outputs and runtime
-    /// executables. Each invocation creates its own unique subdirectory here.
-    ///
-    /// This lives under the user's own cache root rather than the system temp
-    /// directory, so no other user can create or rename entries along the path,
-    /// and executables built here are on the same filesystem as the exe cache
-    /// they get hardlinked into.
-    pub fn getScratchDir(self: Self, allocator: Allocator) (Allocator.Error || error{NoHomeDirectory})![]u8 {
-        const version_dir = try self.getVersionCacheDir(allocator);
-        defer allocator.free(version_dir);
-
-        return std.fs.path.join(allocator, &[_][]const u8{ version_dir, scratch_dir_name });
-    }
-
-    /// Get the test cache directory (for cached test results).
-    pub fn getTestCacheDir(self: Self, allocator: Allocator) (Allocator.Error || error{NoHomeDirectory})![]u8 {
-        const version_dir = try self.getVersionCacheDir(allocator);
-        defer allocator.free(version_dir);
-
-        return std.fs.path.join(allocator, &[_][]const u8{ version_dir, "test" });
     }
 
     /// Get the cache entries directory (alias for module cache dir).
@@ -562,7 +608,7 @@ pub const CacheStats = struct {
     const Self = @This();
 
     /// Which cache an operation belongs to. Every recording call names one, so
-    /// no counter is ever shared between the two caches.
+    /// no counter is shared between caches.
     pub const Kind = enum { checked, canonicalized };
 
     /// Record a cache miss.

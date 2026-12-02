@@ -12,13 +12,14 @@ platform ""
         "roc_init": init_for_host,
         "roc_update": update_for_host!,
         "roc_render": render_for_host,
+        "roc_release_model": release_model_for_host,
     }
     targets: {
         inputs_dir: "targets/",
-        x64musl: { inputs: ["crt1.o", "libhost.a", app, "libc.a"], output: Exe },
-        x64v1musl: { inputs: ["crt1.o", "libhost.a", app, "libc.a"], output: Exe },
-        arm64musl: { inputs: ["crt1.o", "libhost.a", app, "libc.a"], output: Exe },
-        arm64v1musl: { inputs: ["crt1.o", "libhost.a", app, "libc.a"], output: Exe },
+        x64musl: { inputs: ["rcrt1.o", "libhost.a", app, "libc.a"], output: Exe },
+        x64v1musl: { inputs: ["rcrt1.o", "libhost.a", app, "libc.a"], output: Exe },
+        arm64musl: { inputs: ["rcrt1.o", "libhost.a", app, "libc.a"], output: Exe },
+        arm64v1musl: { inputs: ["rcrt1.o", "libhost.a", app, "libc.a"], output: Exe },
         wasm32: {
             inputs: ["host.wasm", app],
             output: Shared,
@@ -43,3 +44,9 @@ render_for_host = |boxed_model| {
     model = Box.unbox(boxed_model)
     (program.render)(model)
 }
+
+## The host cannot release a `Box(Model)`: only Roc knows the model's layout.
+## It hands the box to this function instead, which takes ownership and drops
+## it.
+release_model_for_host : Box(Model) -> {}
+release_model_for_host = |_| {}

@@ -267,15 +267,13 @@ DOES NOT EXIST - syntax_grab_bag.md:175:3:175:15
 DOES NOT EXIST - syntax_grab_bag.md:190:2:190:14
 DOES NOT EXIST - syntax_grab_bag.md:191:2:191:14
 TYPE MISMATCH - syntax_grab_bag.md:70:5:70:8
-MISSING METHOD - syntax_grab_bag.md:99:3:99:8
-MISSING METHOD - syntax_grab_bag.md:101:3:101:8
+TYPE MISMATCH - syntax_grab_bag.md:99:3:99:8
+TYPE MISMATCH - syntax_grab_bag.md:99:3:99:8
 TYPE MISMATCH - syntax_grab_bag.md:84:2:84:2
 TYPE MISMATCH - syntax_grab_bag.md:150:3:150:6
 TOO FEW ARGS - syntax_grab_bag.md:155:2:157:3
 TYPE MISMATCH - syntax_grab_bag.md:167:3:167:3
 DECLARATION HAS NO VALUE - syntax_grab_bag.md:201:1:201:25
-MISSING METHOD - syntax_grab_bag.md:189:26:189:40
-MISSING METHOD - syntax_grab_bag.md:189:26:189:66
 # PROBLEMS
 ~~~clojure
 (reports
@@ -979,22 +977,14 @@ MISSING METHOD - syntax_grab_bag.md:189:26:189:66
 			(reflow "value.")))
 	(report
 		(severity runtime_error)
-		(title "Missing Method")
+		(title "Type Mismatch")
 		(region (start 99 3) (end 99 8))
 		(headline
-			(reflow "This")
-			(reflow " ")
-			(annotated code "from_quote")
-			(reflow " ")
-			(reflow "method is being called on a value whose type doesn't have that method."))
+			(reflow "This string literal is being used where a non-string type is needed."))
 		(document
 			(source-region (file "syntax_grab_bag.md") (start 99 3) (end 99 8) (annotation error) (line-text "\t\t\"foo\" => # After arrow comment"))
 			(line-break)
-			(reflow "The value's type, which does not have a method named ")
-			(annotated code "from_quote")
-			(reflow ",")
-			(reflow " ")
-			(reflow "is:")
+			(reflow "The type was determined to be:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
@@ -1003,27 +993,19 @@ MISSING METHOD - syntax_grab_bag.md:189:26:189:66
 			(annotation-end)))
 	(report
 		(severity runtime_error)
-		(title "Missing Method")
-		(region (start 101 3) (end 101 8))
+		(title "Type Mismatch")
+		(region (start 99 3) (end 99 8))
 		(headline
-			(reflow "This")
-			(reflow " ")
-			(annotated code "from_quote")
-			(reflow " ")
-			(reflow "method is being called on a value whose type doesn't have that method."))
+			(reflow "This string literal is being used where a non-string type is needed."))
 		(document
-			(source-region (file "syntax_grab_bag.md") (start 101 3) (end 101 8) (annotation error) (line-text "\t\t\"foo\" | \"bar\" => 200"))
+			(source-region (file "syntax_grab_bag.md") (start 99 3) (end 99 8) (annotation error) (line-text "\t\t\"foo\" => # After arrow comment"))
 			(line-break)
-			(reflow "The value's type, which does not have a method named ")
-			(annotated code "from_quote")
-			(reflow ",")
-			(reflow " ")
-			(reflow "is:")
+			(reflow "The type was determined to be:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
 			(indent 1)
-			(text "[Blue, Green, Red]")
+			(text "[Blue, Green, Red, ..d] where [d.is_eq : d, d -> Bool]")
 			(annotation-end)))
 	(report
 		(severity runtime_error)
@@ -1074,7 +1056,7 @@ MISSING METHOD - syntax_grab_bag.md:189:26:189:66
 			(line-break)
 			(annotation-start code-block)
 			(indent 1)
-			(text "[Blue, Green, Red]")
+			(text "[Blue, Green, Red, ..d] where [d.is_eq : d, d -> Bool]")
 			(annotation-end)
 			(line-break)
 			(line-break)
@@ -1214,56 +1196,7 @@ MISSING METHOD - syntax_grab_bag.md:189:26:189:66
 			(source-region (file "syntax_grab_bag.md") (start 201 1) (end 201 25) (annotation error) (line-text "tuple : Value((a, b, c))"))
 			(line-break)
 			(line-break)
-			(reflow "Add a value body here, or put hosted functions in a platform type mod so they are published through the host boundary.")))
-	(report
-		(severity runtime_error)
-		(title "Missing Method")
-		(region (start 189 26) (end 189 40))
-		(headline
-			(reflow "This")
-			(reflow " ")
-			(annotated code "static_dispatch_method")
-			(reflow " ")
-			(reflow "call is on")
-			(reflow " ")
-			(reflow "a value whose type never resolved to a concrete type,")
-			(reflow " ")
-			(reflow "so it has no")
-			(reflow " ")
-			(annotated code "static_dispatch_method")
-			(reflow " ")
-			(reflow "method."))
-		(document
-			(source-region (file "syntax_grab_bag.md") (start 189 26) (end 189 40) (annotation error) (line-text "\tstatic_dispatch_style = some_fn(arg1)?.static_dispatch_method()?.next_static_dispatch_method()?.record_field?"))
-			(line-break)
-			(reflow "Using the value somewhere that requires a specific type, or annotating it, will give it one.")))
-	(report
-		(severity runtime_error)
-		(title "Missing Method")
-		(region (start 189 26) (end 189 66))
-		(headline
-			(reflow "This")
-			(reflow " ")
-			(annotated code "next_static_dispatch_method")
-			(reflow " ")
-			(reflow "call is on")
-			(reflow " ")
-			(reflow "a value of type")
-			(reflow " ")
-			(annotated code "ok")
-			(reflow ",")
-			(reflow " ")
-			(reflow "which never resolved to a concrete type,")
-			(reflow " ")
-			(reflow "so it has no")
-			(reflow " ")
-			(annotated code "next_static_dispatch_method")
-			(reflow " ")
-			(reflow "method."))
-		(document
-			(source-region (file "syntax_grab_bag.md") (start 189 26) (end 189 66) (annotation error) (line-text "\tstatic_dispatch_style = some_fn(arg1)?.static_dispatch_method()?.next_static_dispatch_method()?.record_field?"))
-			(line-break)
-			(reflow "Using the value somewhere that requires a specific type, or annotating it, will give it one."))))
+			(reflow "Add a value body here, or put hosted functions in a platform type mod so they are published through the host boundary."))))
 ~~~
 # TOKENS
 ~~~zig

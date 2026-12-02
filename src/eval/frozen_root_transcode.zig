@@ -8,13 +8,14 @@ const compilerInvariant = base.invariant;
 const builtins = @import("builtins");
 const layout = @import("layout");
 const lir = @import("lir");
+const names = @import("check").CanonicalNames;
 const static_data = @import("static_data");
 const frozen_graph = @import("frozen_graph.zig");
 const Allocator = std.mem.Allocator;
 const Program = lir.Program;
 const SymbolId = static_data.StaticDataSymbolId;
 
-const PlanView = struct { plan: Program.ConstPlanId, layout_idx: layout.Idx };
+const PlanView = struct { plan: Program.ConstPlanId, layout_idx: layout.Idx, storage: Program.CaptureSlotStorage = .value };
 
 /// Re-encode a frozen graph from explicit source and destination root plans.
 pub fn transcodeRoot(allocator: Allocator, source_program: *const Program.Result, source_root: Program.ConstRootPlan, source_exports: []const static_data.StaticDataExport, source_symbol: SymbolId, target_program: *const Program.Result, target_root: Program.ConstRootPlan, target_slot: lir.LIR.StaticDataId) Allocator.Error![]static_data.StaticDataExport {
@@ -27,7 +28,7 @@ pub fn transcodeValueSlot(allocator: Allocator, source_program: *const Program.R
     const source_identity = source_slot.compile_time_root orelse invariant("source slot lacks compile-time producer authority");
     const target_identity = target.compile_time_root orelse invariant("target slot lacks compile-time producer authority");
     if (!std.meta.eql(source_identity.module, target_identity.module) or !source_identity.root.eql(target_identity.root) or std.meta.activeTag(source_identity.role) != std.meta.activeTag(target_identity.role)) invariant("paired slots do not name the same producer role");
-    return transcodePlans(allocator, source_program, .{ .plan = source_slot.compile_time_root.?.role.value.plan, .layout_idx = source_slot.layout_idx }, source_exports, source_symbol, target_program, .{ .plan = target.compile_time_root.?.role.value.plan, .layout_idx = target.layout_idx }, target_slot);
+    return transcodePlans(allocator, source_program, .{ .plan = source_slot.compile_time_root.?.role.value.plan, .layout_idx = source_slot.layout_idx, .storage = if (source_slot.representation_of) |view| view.storage else .value }, source_exports, source_symbol, target_program, .{ .plan = target.compile_time_root.?.role.value.plan, .layout_idx = target.layout_idx, .storage = if (target.representation_of) |view| view.storage else .value }, target_slot);
 }
 
 fn transcodePlans(allocator: Allocator, source_program: *const Program.Result, source_root: PlanView, source_exports: []const static_data.StaticDataExport, source_symbol: SymbolId, target_program: *const Program.Result, target_root: PlanView, target_slot: lir.LIR.StaticDataId) Allocator.Error![]static_data.StaticDataExport {
@@ -36,7 +37,7 @@ fn transcodePlans(allocator: Allocator, source_program: *const Program.Result, s
     var builder = Builder{ .graph = .{ .allocator = arena.allocator(), .output = allocator, .program = target_program, .slot = target_slot }, .source_program = source_program, .source_exports = source_exports };
     defer builder.graph.deinit();
     const symbol = try builder.graph.addNode(try Program.staticDataSymbolName(allocator, target_slot), builder.graph.size(target_root.layout_idx), builder.graph.alignment(target_root.layout_idx));
-    try builder.enqueue(source_root.plan, source_root.layout_idx, target_root.plan, target_root.layout_idx, .{ .symbol = source_symbol, .offset = source_exports[@backingInt(source_symbol)].symbol_offset }, .{ .symbol = symbol }, .value, .value);
+    try builder.enqueue(source_root.plan, source_root.layout_idx, target_root.plan, target_root.layout_idx, .{ .symbol = source_symbol, .offset = source_exports[@backingInt(source_symbol)].symbol_offset }, .{ .symbol = symbol }, source_root.storage, target_root.storage);
     var index: usize = 0;
     while (index < builder.jobs.items.len) : (index += 1) try builder.visit(builder.jobs.items[index]);
     return builder.graph.finish();
@@ -63,6 +64,30 @@ pub fn transcodeFailure(allocator: Allocator, source_program: *const Program.Res
 const Destination = frozen_graph.Destination;
 const Job = struct { source_plan: Program.ConstPlanId, source_layout: layout.Idx, plan: Program.ConstPlanId, layout_idx: layout.Idx, source: Destination, dest: Destination, source_storage: Program.CaptureSlotStorage, storage: Program.CaptureSlotStorage };
 const AllocationKey = struct { source: Destination, plan: ?Program.ConstPlanId, layout_idx: layout.Idx, count: usize, kind: enum { value, list, string, erased } };
+const TagPlanPair = struct { source: Program.ConstPlanId, target: Program.ConstPlanId };
+
+/// Join the producer plans' emitted labels in one temporary identity domain.
+/// `checked_name` is a separate identity and need not belong to either result's
+/// const-type name store. A target may omit source variants that never occur in
+/// the frozen value; absence is an invariant failure only if that tag is used.
+fn joinTagVariants(allocator: Allocator, source: []const Program.ConstTagVariant, target: []const Program.ConstTagVariant) Allocator.Error![]const ?u32 {
+    var joined_names = names.CanonicalNameStore.init(allocator);
+    defer joined_names.deinit();
+    var target_by_name = collections.DenseMap(names.TagLabelId, u32).init(allocator);
+    defer target_by_name.deinit();
+    for (target, 0..) |variant, index| {
+        const label = try joined_names.internTagLabel(variant.name);
+        const entry = try target_by_name.getOrPut(label);
+        if (entry.found_existing) invariant("target tag plan repeats an emitted label");
+        entry.value_ptr.* = @intCast(index);
+    }
+    const mapping = try allocator.alloc(?u32, source.len);
+    for (source, mapping) |variant, *slot| {
+        slot.* = if (joined_names.lookupTagLabel(variant.name)) |label| target_by_name.get(label) else null;
+    }
+    return mapping;
+}
+
 const Builder = struct {
     graph: frozen_graph.Graph(AllocationKey),
     source_program: *const Program.Result,
@@ -72,6 +97,20 @@ const Builder = struct {
     source_relocations: std.AutoHashMapUnmanaged(Destination, u32) = .empty,
     /// Source symbols whose relocations `source_relocations` already indexes.
     indexed_sources: collections.DenseMapUnmanaged(SymbolId, void) = .empty,
+    /// Arena-owned source-ordinal to target-ordinal mappings, built once per
+    /// plan pair. Repeated values use the producer mapping without name work.
+    tag_joins: std.AutoHashMapUnmanaged(TagPlanPair, []const ?u32) = .empty,
+
+    fn targetTag(self: *Builder, source_plan: Program.ConstPlanId, target_plan: Program.ConstPlanId, source_index: usize) Allocator.Error!u32 {
+        const pair = TagPlanPair{ .source = source_plan, .target = target_plan };
+        const mapping = self.tag_joins.get(pair) orelse blk: {
+            const joined = try joinTagVariants(self.graph.allocator, self.source_program.const_plans.items[@backingInt(source_plan)].tag_union, self.graph.program.const_plans.items[@backingInt(target_plan)].tag_union);
+            try self.tag_joins.put(self.graph.allocator, pair, joined);
+            break :blk joined;
+        };
+        return mapping[source_index] orelse invariant("target tag absent from plan");
+    }
+
     fn sourceWord(self: *const Builder) usize {
         return self.source_program.layouts.targetUsize().size();
     }
@@ -116,7 +155,7 @@ const Builder = struct {
         try self.jobs.append(self.graph.allocator, .{ .source_plan = sp, .source_layout = sl, .plan = tp, .layout_idx = tl, .source = src, .dest = dest, .source_storage = ss, .storage = ts });
     }
     fn boxed(self: *Builder, job: Job, sp: Program.ConstPlanId, sl: layout.Idx, tp: Program.ConstPlanId, tl: layout.Idx) Allocator.Error!void {
-        const src = try self.pointer(job.source);
+        const src = if (self.sourceSize(sl) == 0) job.source else try self.pointer(job.source);
         const allocation = try self.graph.reserveAllocation(.{ .source = src, .plan = tp, .layout_idx = tl, .count = 1, .kind = .value }, self.graph.size(tl), self.graph.alignment(tl), self.graph.program.layouts.layoutContainsRefcounted(self.graph.program.layouts.getLayout(tl)), null);
         try self.graph.relocate(job.dest, allocation.dest);
         if (allocation.fresh) try self.enqueue(sp, sl, tp, tl, src, allocation.dest, .value, .value);
@@ -143,14 +182,21 @@ const Builder = struct {
         const physical = self.graph.program.layouts.getLayout(job.layout_idx);
         const source_plan = self.source_program.const_plans.items[@backingInt(job.source_plan)];
         const plan = self.graph.program.const_plans.items[@backingInt(job.plan)];
+        if (source_plan == .named) {
+            try self.enqueue(source_plan.named.backing, job.source_layout, job.plan, job.layout_idx, job.source, job.dest, job.source_storage, job.storage);
+            return;
+        }
+        if (plan == .named) {
+            try self.enqueue(job.source_plan, job.source_layout, plan.named.backing, job.layout_idx, job.source, job.dest, job.source_storage, job.storage);
+            return;
+        }
         if (std.meta.activeTag(source_plan) != std.meta.activeTag(plan)) invariant("paired canonical const plan shapes differ");
-        // An explicit `Box` is part of the value; any other box breaks a
-        // recursive type's cycle in that program's layout.
-        const source_boxed = job.source_storage == .recursive_box or (source_physical.tag == .box and source_plan != .box);
-        const target_boxed = job.storage == .recursive_box or (physical.tag == .box and plan != .box);
+        const source_boxed = job.source_storage == .recursive_box or (source_physical.tag == .box and recursionBoxSite(source_plan));
+        const target_boxed = job.storage == .recursive_box or (physical.tag == .box and recursionBoxSite(plan));
         if (try self.recursionBoxed(job, source_boxed, if (source_physical.tag == .box) source_physical.getIdx() else job.source_layout, target_boxed, if (physical.tag == .box) physical.getIdx() else job.layout_idx)) return;
         switch (plan) {
             .pending, .layout_only => invariant("incomplete paired const plan"),
+            .boxy_fn => invariant("a function value's root reached a frozen transcode"),
             .zst => {},
             .scalar => {
                 // CheckedPrimitive has only fixed-width numeric/vector types.
@@ -161,16 +207,13 @@ const Builder = struct {
             },
             .str => try self.string(job),
             .list => |element| try self.list(job, source_plan.list, element),
-            .named => |named| try self.enqueue(source_plan.named.backing, job.source_layout, named.backing, job.layout_idx, job.source, job.dest, .value, .value),
-            .boxy_box => |box| if (self.graph.size(box.layout_idx) != 0) {
-                try self.boxed(job, source_plan.boxy_box.payload, source_plan.boxy_box.layout_idx, box.payload, box.layout_idx);
-            },
+            .named => unreachable, // Explicit nominal wrappers were consumed above.
             .box => |element| switch (physical.tag) {
                 .box_of_zst => try self.graph.writeWord(job.dest, 0),
-                .box => try self.boxed(job, source_plan.box, source_physical.getIdx(), element, physical.getIdx()),
+                .box => try self.boxed(job, source_plan.box, if (source_physical.tag == .box_of_zst) .zst else source_physical.getIdx(), element, physical.getIdx()),
                 .erased_callable => try self.enqueue(source_plan.box, job.source_layout, element, job.layout_idx, job.source, job.dest, .value, .value),
                 .hole => invariant("a demand hole reached a frozen root"),
-                .scalar, .list, .list_of_zst, .struct_, .closure, .zst, .tag_union, .ptr, .erased_box => invariant("invalid box layout"),
+                .scalar, .list, .list_of_zst, .struct_, .closure, .zst, .tag_union, .ptr, .dynamic => invariant("invalid box layout"),
             },
             .tuple, .record => |children_| {
                 if (physical.tag == .box_of_zst) return;
@@ -179,16 +222,13 @@ const Builder = struct {
             },
             .tag_union => |variants| {
                 const disc = self.discriminant(job.source_layout, job.source);
-                const source_variant = for (source_plan.tag_union) |variant| {
-                    if (variant.discriminant == disc) break variant;
+                const source_index = for (source_plan.tag_union, 0..) |variant, index| {
+                    if (variant.discriminant == disc) break index;
                 } else invariant("source tag absent from plan");
-                for (variants) |variant| {
-                    if (variant.discriminant != disc) continue;
-                    self.writeDiscriminant(job.layout_idx, job.dest, disc);
-                    try self.children(source_variant.payloads, self.payload(self.source_program, job.source_layout, disc), variant.payloads, self.payload(self.graph.program, job.layout_idx, disc), job.source, job.dest, true);
-                    return;
-                }
-                invariant("target tag absent from plan");
+                const source_variant = source_plan.tag_union[source_index];
+                const variant = variants[try self.targetTag(job.source_plan, job.plan, source_index)];
+                self.writeDiscriminant(job.layout_idx, job.dest, variant.discriminant);
+                try self.children(source_variant.payloads, self.payload(self.source_program, job.source_layout, disc), variant.payloads, self.payload(self.graph.program, job.layout_idx, variant.discriminant), job.source, job.dest, true);
             },
             .fn_value => |set_id| {
                 const disc = self.discriminant(job.source_layout, job.source);
@@ -218,7 +258,11 @@ const Builder = struct {
         const count = if (small) raw[raw.len - 1] & ~builtins.str.RocStr.small_str_flag else self.readWord(source.offsetBy(2 * self.sourceWord()));
         const src = if (small) source else try self.pointer(source);
         const text = self.sourceBytes(src, count);
-        if (count < 3 * self.graph.word()) {
+        // The capacity the string was evaluated with travels with it. A
+        // string held inline has none of its own beyond its bytes, so it is
+        // inline on the target whenever its bytes fit there.
+        const capacity: u64 = if (small) count else builtins.str.RocStr.decodeCapacityForWidth(self.readWord(source.offsetBy(self.sourceWord())));
+        if (capacity < 3 * self.graph.word()) {
             @memcpy(self.graph.bytes(dest, count), text);
             self.graph.bytes(dest, 3 * self.graph.word())[3 * self.graph.word() - 1] = @as(u8, @intCast(count)) | builtins.str.RocStr.small_str_flag;
             return;
@@ -226,18 +270,29 @@ const Builder = struct {
         const result = try self.graph.reserveAllocation(.{ .source = src, .plan = null, .layout_idx = .str, .count = count, .kind = .string }, count, 1, false, null);
         if (result.fresh) @memcpy(self.graph.bytes(result.dest, count), text);
         try self.graph.relocate(dest, result.dest);
-        try self.graph.writeWord(dest.offsetBy(self.graph.word()), builtins.str.RocStr.encodeCapacityForWidth(count));
+        try self.graph.writeWord(dest.offsetBy(self.graph.word()), builtins.str.RocStr.encodeCapacityForWidth(capacity));
         try self.graph.writeWord(dest.offsetBy(2 * self.graph.word()), count);
     }
     fn list(self: *Builder, job: Job, sp: Program.ConstPlanId, tp: Program.ConstPlanId) Allocator.Error!void {
         const count = self.readWord(job.source.offsetBy(self.sourceWord()));
         try self.graph.writeWord(job.dest.offsetBy(self.graph.word()), count);
-        try self.graph.writeWord(job.dest.offsetBy(2 * self.graph.word()), builtins.list.RocList.encodeCapacityForWidth(count));
         const physical = self.graph.program.layouts.getLayout(job.layout_idx);
-        if (count == 0 or physical.tag == .list_of_zst) return;
-        const sl = self.source_program.layouts.getLayout(job.source_layout).getIdx();
+        const source_physical = self.source_program.layouts.getLayout(job.source_layout);
+        // The capacity the list was evaluated with travels with it. A list
+        // of zero-sized items holds no allocation, so its capacity is a count
+        // alone, bounded by what the destination's word encodes.
+        const source_capacity = builtins.list.RocList.decodeCapacityForWidth(self.readWord(job.source.offsetBy(2 * self.sourceWord())));
+        const capacity = if (physical.tag == .list_of_zst)
+            @max(count, @min(source_capacity, (@as(u64, 1) << @intCast(8 * self.graph.word() - builtins.list.RocList.capacity_shift)) - 1))
+        else
+            source_capacity;
+        try self.graph.writeWord(job.dest.offsetBy(2 * self.graph.word()), builtins.list.RocList.encodeCapacityForWidth(capacity));
+        if (capacity == 0 or physical.tag == .list_of_zst) return;
+        const sl: layout.Idx = if (source_physical.tag == .list_of_zst) .zst else source_physical.getIdx();
         const tl = physical.getIdx();
-        const src = try self.pointer(job.source);
+        // Zero-sized source elements have no allocation. Their destination
+        // may still need storage for a nominal's declared padding.
+        const src = if (self.sourceSize(sl) == 0) job.source else try self.pointer(job.source);
         const result = try self.graph.reserveAllocation(.{ .source = src, .plan = tp, .layout_idx = tl, .count = count, .kind = .list }, std.math.mul(usize, count, self.graph.size(tl)) catch return error.OutOfMemory, self.graph.alignment(tl), self.graph.program.layouts.layoutContainsRefcounted(self.graph.program.layouts.getLayout(tl)), count);
         try self.graph.relocate(job.dest, result.dest);
         if (result.fresh) for (0..count) |i| try self.enqueue(sp, sl, tp, tl, src.offsetBy(i * self.sourceSize(sl)), result.dest.offsetBy(i * self.graph.size(tl)), .value, .value);
@@ -291,75 +346,70 @@ const Builder = struct {
     fn erased(self: *Builder, job: Job, source_set: Program.ErasedFnsId, target_set: Program.ErasedFnsId) Allocator.Error!void {
         const src = try self.pointer(job.source);
         const code = try self.sourceRelocation(src) orelse invariant("erased code lacked relocation");
-        const source_proc = code.procedure orelse invariant("erased code lacked procedure identity");
+        const source_proc = code.procedure.get() orelse invariant("erased code lacked procedure identity");
         const source_entries = self.source_program.erased_fns.items[@backingInt(source_set)].entries;
-        const source_entry = if (code.boxy_recipe) |index| source_entries[index] else for (source_entries) |entry| {
+        const source_entry = for (source_entries) |entry| {
             if (entry.entry == source_proc) break entry;
         } else invariant("erased procedure absent from source plan");
-        if (source_entry.entry != source_proc) invariant("frozen recipe disagreed with its procedure");
         var count: usize = 0;
         for (self.graph.program.erased_fns.items[@backingInt(target_set)].entries) |entry| {
             if (sameErasedFunction(source_entry, entry)) count += 1;
         }
         if (count != 1) invariant("frozen erased callable lacks unique target identity");
-        for (self.graph.program.erased_fns.items[@backingInt(target_set)].entries, 0..) |entry, recipe_index| {
+        for (self.graph.program.erased_fns.items[@backingInt(target_set)].entries) |entry| {
             if (!sameErasedFunction(source_entry, entry)) continue;
             // The target program's erased capture prefix stays zeroed: a
             // static value is never dropped, so nothing reads its header.
             const prefix: usize = self.graph.program.erased_capture_prefix;
-            const capture_offset = std.mem.alignForward(usize, 2 * self.graph.word(), builtins.erased_callable.payload_alignment) + prefix;
+            const capture_offset = builtins.erased_callable.captureOffset(@intCast(self.graph.word())) + prefix;
             const capture_size = prefix + self.graph.size(entry.capture_layout);
-            const result = try self.graph.reserveAllocation(.{ .source = src, .plan = job.plan, .layout_idx = job.layout_idx, .count = 1, .kind = .erased }, capture_offset - prefix + (if (entry.boxy != null) std.mem.alignForward(usize, capture_size, self.graph.word()) + self.graph.word() else capture_size), builtins.erased_callable.payload_alignment, builtins.erased_callable.allocation_has_refcounted_children, null);
+            const allocation_size = capture_offset - prefix + capture_size;
+            const result = try self.graph.reserveAllocation(.{ .source = src, .plan = job.plan, .layout_idx = job.layout_idx, .count = 1, .kind = .erased }, allocation_size, builtins.erased_callable.payload_alignment, builtins.erased_callable.allocation_has_refcounted_children, null);
             try self.graph.relocate(job.dest, result.dest);
             if (!result.fresh) return;
-            try self.graph.node(result.dest).relocations.append(self.graph.allocator, .{ .offset = result.dest.offset, .target_symbol_name = try static_data.procSymbolName(self.graph.allocator, self.graph.program.store.getProcSpec(entry.entry).identity), .kind = .function_pointer, .callable_capture_offset = @intCast(capture_offset), .procedure = entry.entry, .boxy_recipe = if (entry.boxy != null) @intCast(recipe_index) else null });
+            try self.graph.node(result.dest).relocations.append(self.graph.allocator, .{ .offset = result.dest.offset, .target_symbol_name = try static_data.procSymbolName(self.graph.allocator, self.graph.program.store.getProcSpecImmediate(entry.entry).identity), .kind = .function_pointer, .callable_capture_offset = .some(@intCast(capture_offset)), .procedure = .some(entry.entry) });
             switch (entry.on_drop) {
                 .none => {},
-                .rc_helper => |helper| try self.graph.node(result.dest).relocations.append(self.graph.allocator, .{ .offset = result.dest.offset + self.graph.word(), .target_symbol_name = try static_data.atomicRcHelperSymbolName(self.graph.allocator, &self.graph.program.layouts, helper), .kind = .function_pointer, .rc_helper = helper }),
-                .boxy_capture => invariant("frozen callable target lacks durable drop authority"),
+                .rc_helper => |helper| {
+                    try self.graph.node(result.dest).relocations.append(self.graph.allocator, .{ .offset = result.dest.offset + self.graph.word(), .target_symbol_name = try static_data.atomicRcHelperSymbolName(self.graph.allocator, &self.graph.program.layouts, helper), .kind = .function_pointer, .rc_helper = helper });
+                    const copy_helper = layout.RcHelperKey{ .op = .incref, .layout_idx = helper.layout_idx };
+                    try self.graph.node(result.dest).relocations.append(self.graph.allocator, .{ .offset = result.dest.offset + 2 * self.graph.word(), .target_symbol_name = try static_data.atomicRcHelperSymbolName(self.graph.allocator, &self.graph.program.layouts, copy_helper), .kind = .function_pointer, .rc_helper = copy_helper });
+                },
             }
+            try self.graph.writeWord(result.dest.offsetBy(3 * self.graph.word()), capture_size);
 
-            if (entry.boxy) |boxy| {
-                const source_boxy = source_entry.boxy.?;
-                const source_capture_offset = code.callable_capture_offset orelse invariant("erased source lacked capture offset");
-                for (boxy.captures, source_boxy.captures) |capture, source_capture| {
-                    if (capture.slot != source_capture.slot) invariant("paired Boxy captures disagree on field identity");
-                    const source_field = frozen_graph.boxyCaptureLocation(self.source_program, source_entry.capture_layout, source_capture.slot);
-                    const field = frozen_graph.boxyCaptureLocation(self.graph.program, entry.capture_layout, capture.slot);
-                    const dest = result.dest.offsetBy(capture_offset + field.offset);
-                    switch (capture.value) {
-                        .value => |plan| try self.enqueue(source_capture.value.value, source_field.idx, plan, field.idx, src.offsetBy(source_capture_offset + source_field.offset), dest, .value, .value),
-                        .descriptor, .contents_descriptor => |id| try self.graph.relocate(dest, try self.graph.frozenDescriptor(id)),
-                        .dictionary => |id| try self.graph.relocate(dest, try self.graph.frozenDictionary(id)),
-                    }
-                }
-                if (boxy.result_desc) |id| try self.graph.relocate(result.dest.offsetBy(capture_offset - prefix + std.mem.alignForward(usize, capture_size, self.graph.word())), try self.graph.frozenDescriptor(id));
-            } else try self.captures(source_entry.captures, source_entry.capture_layout, entry.captures, entry.capture_layout, src.offsetBy(code.callable_capture_offset orelse invariant("erased source lacked capture offset")), result.dest.offsetBy(capture_offset));
+            try self.captures(source_entry.captures, source_entry.capture_layout, entry.captures, entry.capture_layout, src.offsetBy(code.callable_capture_offset.get() orelse invariant("erased source lacked capture offset")), result.dest.offsetBy(capture_offset));
             return;
         }
         invariant("target erased callable correspondence absent");
     }
 };
+/// Whether a box layout under this plan breaks a recursive type's cycle.
+/// Only the shapes that recurse through their own payloads are boxed for
+/// recursion. An explicit `Box` is part of the value, and a named type's
+/// layout is its backing's, so its backing plan decides.
+fn recursionBoxSite(plan: Program.ConstPlan) bool {
+    return switch (plan) {
+        .tuple, .record, .tag_union, .fn_value => true,
+        .pending, .layout_only, .zst, .scalar, .str, .list, .box, .named, .erased_fn, .boxy_fn => false,
+    };
+}
+
 fn invariant(comptime message: []const u8) noreturn {
     compilerInvariant("frozen root transcode invariant violated: {s}", .{message});
 }
 
 fn sameErasedFunction(source: Program.ErasedFn, target: Program.ErasedFn) bool {
-    if (source.boxy) |boxy| {
-        const other = target.boxy orelse return false;
-        return std.meta.eql(boxy.key, other.key);
-    }
-    if (target.boxy != null) return false;
     return sameFrozenFunction(source.template.?, target.template.?);
 }
 
 fn sameFrozenFunction(source: Program.FnTemplate, target: Program.FnTemplate) bool {
-    return (source.frozen_fn orelse invariant("source callable lacks frozen owner identity")) == (target.frozen_fn orelse invariant("target callable lacks frozen owner identity")) and std.meta.eql(source.frozen_worker, target.frozen_worker) and std.meta.eql(source.frozen_context orelse invariant("source callable lacks solved member identity"), target.frozen_context orelse invariant("target callable lacks solved member identity"));
+    return (source.frozen_fn.get() orelse invariant("source callable lacks frozen owner identity")) == (target.frozen_fn.get() orelse invariant("target callable lacks frozen owner identity")) and std.meta.eql(source.frozen_worker, target.frozen_worker) and std.meta.eql(source.frozen_context orelse invariant("source callable lacks solved member identity"), target.frozen_context orelse invariant("target callable lacks solved member identity"));
 }
 
 fn testSlot(program: *Program.Result, idx: layout.Idx) Allocator.Error!lir.LIR.StaticDataId {
     const id: lir.LIR.StaticDataId = @fromBackingInt(@intCast(program.static_data_values.items.len));
-    try program.static_data_values.append(program.store.allocator, .{ .initializer = null, .layout_idx = idx });
+    try program.static_data_values.append(program.store.allocator, .{ .initializer = .none, .layout_idx = idx });
     return id;
 }
 
@@ -371,6 +421,55 @@ fn testRootSymbol(exports: []const static_data.StaticDataExport) error{TestUnexp
 // These graph-only tests do not read request provenance or solved return types.
 fn testRoot(plan: Program.ConstPlanId, idx: layout.Idx) Program.ConstRootPlan {
     return .{ .root_order = 0, .owner = .first, .request = .{ .order = 0, .module_idx = 0, .kind = .compile_time_constant, .source = undefined, .checked_type = undefined, .abi = .compile_time, .exposure = .private }, .proc = undefined, .ret_layout = idx, .ret_type = undefined, .plan = plan };
+}
+
+fn testContainerPlan(program: *Program.Result, as_list: bool) Allocator.Error!Program.ConstPlanId {
+    const element: Program.ConstPlanId = @fromBackingInt(@intCast(program.const_plans.items.len));
+    try program.const_plans.append(program.store.allocator, .{ .record = &.{} });
+    const container: Program.ConstPlanId = @fromBackingInt(@intCast(program.const_plans.items.len));
+    try program.const_plans.append(program.store.allocator, if (as_list) .{ .list = element } else .{ .box = element });
+    return container;
+}
+
+test "frozen root transcode materializes padded zero-sized list and box payloads" {
+    const allocator = std.testing.allocator;
+    for ([_]base.target.TargetUsize{ .u32, .u64 }) |width| {
+        for ([_]bool{ false, true }) |as_list| {
+            var source = try Program.Result.init(allocator, base.target.TargetUsize.native);
+            defer source.deinit();
+            var target = try Program.Result.init(allocator, width);
+            defer target.deinit();
+            const source_plan = try testContainerPlan(&source, as_list);
+            const target_plan = try testContainerPlan(&target, as_list);
+            // The record has no semantic fields, but its nominal destination
+            // reserves physical padding.
+            const padded = try target.layouts.putStructFields(&.{.{ .index = 0, .layout = .u64 }});
+            const source_layout = try source.layouts.insertLayout(if (as_list) layout.Layout.listOfZst() else layout.Layout.boxOfZst());
+            const target_layout = if (as_list) try target.layouts.insertList(padded) else try target.layouts.insertBox(padded);
+            var list_value = builtins.list.RocList{ .bytes = null, .length = 3, .capacity_or_alloc_ptr = builtins.list.RocList.encodeCapacity(3) };
+            var box_value: usize = 0;
+            const native = try @import("native_root_export.zig").freezeRoot(
+                allocator,
+                &source,
+                try testSlot(&source, source_layout),
+                testRoot(source_plan, source_layout),
+                .{ .ptr = if (as_list) @ptrCast(&list_value) else @ptrCast(&box_value) },
+                .{},
+            );
+            defer static_data.deinitStaticData(allocator, native);
+            try std.testing.expectEqual(@as(usize, 1), native.len);
+            try std.testing.expectEqual(@as(usize, 0), native[0].relocations.len);
+            const converted = try transcodeRoot(allocator, &source, testRoot(source_plan, source_layout), native, try testRootSymbol(native), &target, testRoot(target_plan, target_layout), try testSlot(&target, target_layout));
+            defer static_data.deinitStaticData(allocator, converted);
+            try std.testing.expectEqual(@as(usize, 2), converted.len);
+            try std.testing.expectEqual(@as(usize, 1), converted[0].relocations.len);
+            const pointer = converted[0].relocations[0];
+            const allocation = converted[@backingInt(pointer.target.data_symbol)];
+            const offset = allocation.symbol_offset + @as(usize, @intCast(pointer.addend));
+            const count: usize = if (as_list) 3 else 1;
+            for (allocation.bytes[offset..][0 .. count * 8]) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
+        }
+    }
 }
 
 test "frozen root transcode preserves shared list strings across pointer widths" {
@@ -532,6 +631,39 @@ test "frozen root transcode preserves fixed U64 values on 32-bit targets" {
     try std.testing.expectEqual(value, std.mem.readInt(u64, converted[0].bytes[0..8], .little));
 }
 
+test "frozen root transcode keeps a named type's explicit Box as part of the value" {
+    // `Handle :: Box(U64)` lays out as its backing's box, which is the
+    // user's `Box` rather than one breaking a recursive cycle.
+    const allocator = std.testing.allocator;
+    var source = try Program.Result.init(allocator, @import("base").target.TargetUsize.native);
+    defer source.deinit();
+    var target = try Program.Result.init(allocator, .u32);
+    defer target.deinit();
+    const plan: Program.ConstPlanId = @fromBackingInt(2);
+    var boxes: [2]layout.Idx = undefined;
+    for ([_]*Program.Result{ &source, &target }, 0..) |program, side| {
+        const scalar: Program.ConstPlanId = @fromBackingInt(@intCast(program.const_plans.items.len));
+        try program.const_plans.append(allocator, .scalar);
+        const box: Program.ConstPlanId = @fromBackingInt(@intCast(program.const_plans.items.len));
+        try program.const_plans.append(allocator, .{ .box = scalar });
+        // Graph transcode follows only the backing plan, not the checked name.
+        std.debug.assert(@backingInt(plan) == program.const_plans.items.len);
+        try program.const_plans.append(allocator, .{ .named = .{ .named_type = undefined, .backing = box } });
+        boxes[side] = try program.layouts.insertBox(.u64);
+    }
+    var payload: u64 = 0x123456789abcdef0;
+    var handle: *u64 = &payload;
+    const native = try @import("native_root_export.zig").freezeRoot(allocator, &source, try testSlot(&source, boxes[0]), testRoot(plan, boxes[0]), .{ .ptr = @ptrCast(&handle) }, .{});
+    defer static_data.deinitStaticData(allocator, native);
+    const converted = try transcodeRoot(allocator, &source, testRoot(plan, boxes[0]), native, try testRootSymbol(native), &target, testRoot(plan, boxes[1]), try testSlot(&target, boxes[1]));
+    defer static_data.deinitStaticData(allocator, converted);
+    try std.testing.expectEqual(@as(usize, 4), converted[0].bytes.len);
+    try std.testing.expectEqual(@as(usize, 1), converted[0].relocations.len);
+    const pointer = converted[0].relocations[0];
+    const pointee = converted[@backingInt(pointer.target.data_symbol)].bytes[@intCast(pointer.addend)..];
+    try std.testing.expectEqual(payload, std.mem.readInt(u64, pointee[0..8], .little));
+}
+
 fn recursiveCallable(allocator: Allocator, program: *Program.Result) Allocator.Error!layout.Idx {
     const plan: Program.ConstPlanId = @fromBackingInt(@intCast(program.const_plans.items.len));
     try program.const_plans.append(allocator, .{ .fn_value = @fromBackingInt(@intCast(program.fn_sets.items.len)) });
@@ -539,7 +671,7 @@ fn recursiveCallable(allocator: Allocator, program: *Program.Result) Allocator.E
     const fn_layout = try program.layouts.putTagUnion(&.{box_layout});
     program.layouts.updateLayout(box_layout, layout.Layout.box(fn_layout));
     const captures = try allocator.dupe(Program.CaptureSlot, &.{.{ .id = @fromBackingInt(@intCast(3)), .kind = .lexical, .slot = 0, .ty = undefined, .plan = plan, .storage = .recursive_box }});
-    const variants = try allocator.dupe(Program.FnVariant, &.{.{ .id = undefined, .discriminant = 0, .variant_index = 0, .payload_layout = box_layout, .template = .{ .frozen_fn = 17, .frozen_context = .{ .abi = .finite, .source = 17, .fn_type = 1, .captures = .{ .own = 1 } }, .fn_def = undefined, .source_fn_ty = undefined, .source_fn_key = undefined }, .captures = captures }});
+    const variants = try allocator.dupe(Program.FnVariant, &.{.{ .id = undefined, .discriminant = 0, .variant_index = 0, .payload_layout = box_layout, .template = .{ .frozen_fn = .some(17), .frozen_context = .{ .abi = .finite, .source = 17, .fn_type = 1, .captures = .{ .own = 1 } }, .fn_def = undefined, .source_fn_ty = undefined, .source_fn_key = undefined }, .captures = captures }});
     // Fill every variant identity from its allocated slice index before publication.
     for (variants, 0..) |*variant, index| variant.id = @fromBackingInt(@intCast(index));
     try program.fn_sets.append(allocator, .{ .layout = fn_layout, .variants = variants });
@@ -588,7 +720,7 @@ test "frozen root transcode maps erased worker and drop identities across target
     for ([_]*Program.Result{ &source, &target }) |program| {
         try program.const_plans.append(allocator, .{ .erased_fn = @fromBackingInt(@intCast(program.erased_fns.items.len)) });
     }
-    const template = Program.FnTemplate{ .frozen_fn = 12, .frozen_context = .{ .abi = .erased, .source = 12, .fn_type = 1, .captures = .{ .own = 1 } }, .frozen_worker = @as([96]u8, @splat(1)), .fn_def = undefined, .source_fn_ty = undefined, .source_fn_key = undefined };
+    const template = Program.FnTemplate{ .frozen_fn = .some(12), .frozen_context = .{ .abi = .erased, .source = 12, .fn_type = 1, .captures = .{ .own = 1 } }, .frozen_worker = @as([96]u8, @splat(1)), .fn_def = undefined, .source_fn_ty = undefined, .source_fn_key = undefined };
     var other_template = template;
     other_template.frozen_worker = @as([96]u8, @splat(2));
     const capture = Program.CaptureSlot{ .id = @fromBackingInt(@intCast(5)), .kind = .lexical, .slot = 0, .ty = undefined, .plan = str_plan, .storage = .value };
@@ -617,8 +749,8 @@ test "frozen root transcode maps erased worker and drop identities across target
     defer static_data.deinitStaticData(allocator, converted);
     const root_pointer = converted[0].relocations[0];
     const payload = converted[@backingInt(root_pointer.target.data_symbol)];
-    try std.testing.expectEqual(target_proc, payload.relocations[0].procedure.?);
-    try std.testing.expectEqual(@as(u32, 16), payload.relocations[0].callable_capture_offset.?);
+    try std.testing.expectEqual(target_proc, payload.relocations[0].procedure.get().?);
+    try std.testing.expectEqual(@as(u32, 16), payload.relocations[0].callable_capture_offset.get().?);
     try std.testing.expectEqualDeep(drop.rc_helper, payload.relocations[1].rc_helper.?);
     const capture_offset: usize = @intCast(root_pointer.addend + 16);
     try std.testing.expectEqualStrings("capture", payload.bytes[capture_offset..][0..7]);
@@ -629,7 +761,7 @@ fn failureSlot(allocator: Allocator, program: *Program.Result, root: @import("ch
     const idx = try program.layouts.putStructFields(&.{ .{ .index = 0, .layout = .u8 }, .{ .index = 1, .layout = .str } });
     const data = program.layouts.getLayout(idx).getStruct().idx;
     const id: lir.LIR.StaticDataId = @fromBackingInt(@intCast(program.static_data_values.items.len));
-    try program.static_data_values.append(allocator, .{ .initializer = null, .layout_idx = idx, .compile_time_root = .{ .module = .{ .bytes = @splat(0) }, .root = .{ .checked = root }, .const_locator = null, .role = .{ .failure_message = .{ .failed_field = 0, .message_field = 1, .failed_offset = program.layouts.getStructFieldOffsetByOriginalIndex(data, 0), .message_offset = program.layouts.getStructFieldOffsetByOriginalIndex(data, 1) } } } });
+    try program.static_data_values.append(allocator, .{ .initializer = .none, .layout_idx = idx, .compile_time_root = .{ .module = .{ .bytes = @splat(0) }, .root = .{ .checked = root }, .const_locator = null, .role = .{ .failure_message = .{ .failed_field = 0, .message_field = 1, .failed_offset = program.layouts.getStructFieldOffsetByOriginalIndex(data, 0), .message_offset = program.layouts.getStructFieldOffsetByOriginalIndex(data, 1) } } } });
     return id;
 }
 
@@ -644,7 +776,7 @@ test "frozen root transcode preserves failure flag and message using explicit fi
     defer roots.deinit(allocator);
     const root_id: checked.ComptimeRootId = @fromBackingInt(@intCast(roots.items.len));
     // Transcoding reads only the published root identity, not its source body/type.
-    try roots.append(allocator, .{ .id = root_id, .module_idx = 0, .kind = .constant, .source = undefined, .pattern = null, .expr = undefined, .checked_type = undefined, .request_eligibility = .eligible, .payload = .discarded });
+    try roots.append(allocator, .{ .id = root_id, .module_idx = 0, .kind = .constant, .source = undefined, .pattern = .none, .expr = undefined, .checked_type = undefined, .request_eligibility = .eligible, .payload = .discarded });
     const source_id = try failureSlot(allocator, &source, roots.items[@backingInt(root_id)].id);
     const target_id = try failureSlot(allocator, &target, roots.items[@backingInt(root_id)].id);
     const slot = source.static_data_values.items[@backingInt(source_id)];
@@ -676,7 +808,7 @@ fn reorderedCallable(allocator: Allocator, program: *Program.Result, reverse: bo
     const variants = try allocator.alloc(Program.FnVariant, 2);
     for (variants, 0..) |*variant, i| {
         const has_capture = i == selected;
-        variant.* = .{ .id = @fromBackingInt(@intCast(i)), .discriminant = @intCast(i), .variant_index = @intCast(i), .payload_layout = if (has_capture) .str else .zst, .template = .{ .frozen_fn = if (has_capture) 17 else 18, .frozen_context = .{ .abi = .finite, .source = if (has_capture) 17 else 18, .fn_type = 1, .captures = .{ .own = @intFromBool(has_capture) } }, .fn_def = undefined, .source_fn_ty = undefined, .source_fn_key = undefined }, .captures = if (has_capture) captures else &.{} };
+        variant.* = .{ .id = @fromBackingInt(@intCast(i)), .discriminant = @intCast(i), .variant_index = @intCast(i), .payload_layout = if (has_capture) .str else .zst, .template = .{ .frozen_fn = .some(if (has_capture) 17 else 18), .frozen_context = .{ .abi = .finite, .source = if (has_capture) 17 else 18, .fn_type = 1, .captures = .{ .own = @intFromBool(has_capture) } }, .fn_def = undefined, .source_fn_ty = undefined, .source_fn_key = undefined }, .captures = if (has_capture) captures else &.{} };
     }
     try program.fn_sets.append(allocator, .{ .layout = idx, .variants = variants });
     return .{ .plan = plan, .layout_idx = idx };
@@ -732,7 +864,7 @@ test "frozen root transcode distinguishes zero-sized capture contexts of one fun
                 .discriminant = @intCast(index),
                 .variant_index = @intCast(index),
                 .payload_layout = .zst,
-                .template = .{ .frozen_fn = 17, .frozen_context = .{ .abi = .finite, .source = 9, .fn_type = 12, .captures = .{ .solved = .{ .start = @intCast(context), .len = 1 } } }, .fn_def = undefined, .source_fn_ty = undefined, .source_fn_key = undefined },
+                .template = .{ .frozen_fn = .some(17), .frozen_context = .{ .abi = .finite, .source = 9, .fn_type = 12, .captures = .{ .solved = .{ .start = @intCast(context), .len = 1 } } }, .fn_def = undefined, .source_fn_ty = undefined, .source_fn_key = undefined },
                 .captures = try allocator.dupe(Program.CaptureSlot, &.{.{ .id = @fromBackingInt(@intCast(context)), .kind = .lexical, .slot = 0, .ty = undefined, .plan = unit_plan, .storage = .value }}),
             };
         }
@@ -746,7 +878,7 @@ test "frozen root transcode distinguishes zero-sized capture contexts of one fun
     try std.testing.expectEqual(@as(u8, 0), converted[0].bytes[0]);
 }
 
-test "frozen root transcode re-points a boxed slot at its payload across pointer widths" {
+test "frozen root transcode re-points a boxed slot across pointer widths and independent tag orders" {
     // A constant folded into a recursive tag payload is frozen as a pointer
     // slot with the value in its own node. Transcoding has to follow the
     // relocation rather than read the slot's bytes as the union itself.
@@ -757,22 +889,36 @@ test "frozen root transcode re-points a boxed slot at its payload across pointer
     defer target.deinit();
 
     const Plans = struct {
-        fn append(program: *Program.Result, gpa: Allocator) Allocator.Error!Program.ConstPlanId {
+        fn append(program: *Program.Result, gpa: Allocator, reversed: bool) Allocator.Error!Program.ConstPlanId {
             const str_plan: Program.ConstPlanId = @fromBackingInt(@intCast(program.const_plans.items.len));
             try program.const_plans.append(gpa, .str);
             const variants = try gpa.alloc(Program.ConstTagVariant, 2);
-            variants[0] = .{ .name = try gpa.dupe(u8, "Leaf"), .checked_name = undefined, .discriminant = 0, .payloads = try gpa.alloc(Program.ConstPlanId, 0) };
-            variants[1] = .{ .name = try gpa.dupe(u8, "Wrap"), .checked_name = undefined, .discriminant = 1, .payloads = try gpa.dupe(Program.ConstPlanId, &.{str_plan}) };
+            for (variants, 0..) |*variant, index| {
+                const wraps = index == @as(usize, if (reversed) 0 else 1);
+                const text = if (wraps) "Wrap" else "Leaf";
+                variant.* = .{
+                    .name = try gpa.dupe(u8, text),
+                    .checked_name = try program.const_type_names.internTagLabel(text),
+                    .discriminant = @intCast(index),
+                    .payloads = try gpa.dupe(Program.ConstPlanId, if (wraps) &.{str_plan} else &.{}),
+                };
+            }
             const tag_plan: Program.ConstPlanId = @fromBackingInt(@intCast(program.const_plans.items.len));
             try program.const_plans.append(gpa, .{ .tag_union = variants });
             return tag_plan;
         }
     };
-    const source_plan = try Plans.append(&source, allocator);
-    const target_plan = try Plans.append(&target, allocator);
+    const source_plan = try Plans.append(&source, allocator, false);
+    const target_plan = try Plans.append(&target, allocator, true);
+    const source_variants = source.const_plans.items[@backingInt(source_plan)].tag_union;
+    const target_variants = target.const_plans.items[@backingInt(target_plan)].tag_union;
+    // Equal raw ids in these independent pools name different tags. Matching
+    // checked_name numerically would select Leaf instead of the Wrap payload.
+    try std.testing.expectEqual(source_variants[1].checked_name, target_variants[1].checked_name);
+    try std.testing.expect(source_variants[1].checked_name != target_variants[0].checked_name);
 
     const source_tag = try source.layouts.putTagUnion(&.{ .zst, .str });
-    const target_tag = try target.layouts.putTagUnion(&.{ .zst, .str });
+    const target_tag = try target.layouts.putTagUnion(&.{ .str, .zst });
     const source_box = try source.layouts.insertBox(source_tag);
     const target_box = try target.layouts.insertBox(target_tag);
 
@@ -794,7 +940,7 @@ test "frozen root transcode re-points a boxed slot at its payload across pointer
     defer roots.deinit(allocator);
     const root_id: checked.ComptimeRootId = @fromBackingInt(@intCast(roots.items.len));
     // Transcoding reads only the published root identity, not its source body/type.
-    try roots.append(allocator, .{ .id = root_id, .module_idx = 0, .kind = .constant, .source = undefined, .pattern = null, .expr = undefined, .checked_type = undefined, .request_eligibility = .eligible, .payload = .discarded });
+    try roots.append(allocator, .{ .id = root_id, .module_idx = 0, .kind = .constant, .source = undefined, .pattern = .none, .expr = undefined, .checked_type = undefined, .request_eligibility = .eligible, .payload = .discarded });
 
     const source_slot_id = try boxedValueSlot(&source, source_box, source_plan, roots.items[@backingInt(root_id)].id);
     const native = try @import("native_root_export.zig").freezeRootIntoSlot(
@@ -830,9 +976,32 @@ test "frozen root transcode re-points a boxed slot at its payload across pointer
     const payload_export = converted[@backingInt(payload_pointer.target.data_symbol)];
     const payload_bytes = payload_export.bytes[@intCast(payload_pointer.addend)..];
     const target_data = target.layouts.getTagUnionData(target.layouts.getLayout(target_tag).getTagUnion().idx);
-    try std.testing.expectEqual(@as(u32, 1), target_data.readDiscriminant(payload_bytes.ptr, target.layouts.targetUsize()));
+    try std.testing.expectEqual(@as(u32, 0), target_data.readDiscriminant(payload_bytes.ptr, target.layouts.targetUsize()));
     const str_pointer = payload_export.relocations[0];
     try std.testing.expectEqualStrings(text, converted[@backingInt(str_pointer.target.data_symbol)].bytes[@intCast(str_pointer.addend)..]);
+}
+
+test "frozen root transcode tag identity join cleans up every allocation failure" {
+    // This join consumes only emitted labels and ordinals. Checked ids belong
+    // to other name domains; neither they nor payload/discriminant data is read.
+    const source = [_]Program.ConstTagVariant{
+        .{ .name = "Left", .checked_name = undefined, .discriminant = undefined },
+        .{ .name = "Right", .checked_name = undefined, .discriminant = undefined },
+        .{ .name = "Absent", .checked_name = undefined, .discriminant = undefined },
+    };
+    const target = [_]Program.ConstTagVariant{
+        .{ .name = "Right", .checked_name = undefined, .discriminant = undefined },
+        .{ .name = "Left", .checked_name = undefined, .discriminant = undefined },
+    };
+    const Attempt = struct {
+        fn run(allocator: Allocator, from: []const Program.ConstTagVariant, to: []const Program.ConstTagVariant) (Allocator.Error || error{TestExpectedEqual})!void {
+            const mapping = try joinTagVariants(allocator, from, to);
+            defer allocator.free(mapping);
+            try std.testing.expectEqualSlices(?u32, &.{ 1, 0, null }, mapping);
+        }
+    };
+    var no_resize = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
+    try std.testing.checkAllAllocationFailures(no_resize.allocator(), Attempt.run, .{ source[0..], target[0..] });
 }
 
 fn boxedValueSlot(
@@ -842,10 +1011,10 @@ fn boxedValueSlot(
     root: @import("check").CheckedArtifact.ComptimeRootId,
 ) Allocator.Error!lir.LIR.StaticDataId {
     const failure_slot: lir.LIR.StaticDataId = @fromBackingInt(@intCast(program.static_data_values.items.len));
-    try program.static_data_values.append(program.store.allocator, .{ .initializer = null, .layout_idx = .zst });
+    try program.static_data_values.append(program.store.allocator, .{ .initializer = .none, .layout_idx = .zst });
     const id: lir.LIR.StaticDataId = @fromBackingInt(@intCast(program.static_data_values.items.len));
     try program.static_data_values.append(program.store.allocator, .{
-        .initializer = null,
+        .initializer = .none,
         .layout_idx = box_idx,
         .compile_time_root = .{
             .module = .{},
@@ -855,85 +1024,4 @@ fn boxedValueSlot(
         },
     });
     return id;
-}
-
-test "frozen root transcode preserves Boxy recipe identity and generic boxed captures" {
-    const allocator = std.testing.allocator;
-    const Fixture = struct {
-        proc: lir.LIR.LirProcSpecId,
-        plan: Program.ConstPlanId,
-        callable: layout.Idx,
-        capture: layout.Idx,
-        string_desc: Program.BoxyTypeDescId,
-        fn init(program: *Program.Result, reverse: bool) std.mem.Allocator.Error!@This() {
-            const gpa = std.testing.allocator;
-            const proc = try program.store.addProcSpec(.{ .name = lir.Symbol.fromRaw(42), .identity = lir.LIR.ProcIdentity.forTest(1), .args = .empty(), .ret_layout = .zst }, .none);
-            const callable = try program.layouts.insertErasedCallable();
-            const capture = try program.layouts.putStructFields(&.{ .{ .index = 0, .layout = try program.layouts.insertErasedBox() }, .{ .index = 1, .layout = .opaque_ptr } });
-            const entries = try gpa.alloc(Program.ErasedFn, 2);
-            var string_desc: Program.BoxyTypeDescId = undefined;
-            for (0..2) |index| {
-                const string = (index == 1) != reverse;
-                const payload_layout: layout.Idx = if (string) .str else .u64;
-                const payload: Program.ConstPlanId = @fromBackingInt(@intCast(program.const_plans.items.len));
-                try program.const_plans.append(gpa, if (string) .str else .scalar);
-                const boxed: Program.ConstPlanId = @fromBackingInt(@intCast(program.const_plans.items.len));
-                try program.const_plans.append(gpa, .{ .boxy_box = .{ .payload = payload, .layout_idx = payload_layout } });
-                const desc: Program.BoxyTypeDescId = @fromBackingInt(@intCast(program.boxy_type_descs.items.len));
-                try program.boxy_type_descs.append(gpa, .{ .payload_layout = payload_layout, .contains_refcounted = string, .shape = .primitive, .closure = .closed });
-                if (string) string_desc = desc;
-                entries[index] = .{ .entry = proc, .capture_layout = capture, .boxy = .{
-                    .key = @splat(if (string) 1 else 2),
-                    .result_desc = desc,
-                    .captures = try gpa.dupe(Program.BoxyFrozenCapture, &.{ .{ .slot = 0, .value = .{ .value = boxed } }, .{ .slot = 1, .value = .{ .descriptor = desc } } }),
-                } };
-            }
-            const plan: Program.ConstPlanId = @fromBackingInt(@intCast(program.const_plans.items.len));
-            try program.const_plans.append(gpa, .{ .erased_fn = @fromBackingInt(@intCast(program.erased_fns.items.len)) });
-            try program.erased_fns.append(gpa, .{ .layout = callable, .entries = entries });
-            return .{ .proc = proc, .plan = plan, .callable = callable, .capture = capture, .string_desc = string_desc };
-        }
-    };
-    var source = try Program.Result.init(allocator, @import("base").target.TargetUsize.native);
-    defer source.deinit();
-    var target = try Program.Result.init(allocator, .u32);
-    defer target.deinit();
-    const source_fixture = try Fixture.init(&source, false);
-    const target_fixture = try Fixture.init(&target, true);
-    var host = @import("runtime_host.zig").init(allocator);
-    defer host.deinit();
-    const runtime = try @import("boxy_abi.zig").createRuntimeFromStores(allocator, &source.store, &source.layouts, @import("boxy_runtime.zig").BoxyTables.fromResult(&source), host.get_ops());
-    defer @import("boxy_abi.zig").deinitRuntime(runtime);
-    var string = builtins.str.RocStr.fromSliceSmall("capture");
-    var capture: [2]usize = @splat(0);
-    const source_struct = source.layouts.getLayout(source_fixture.capture).getStruct().idx;
-    capture[source.layouts.getStructFieldOffsetByOriginalIndex(source_struct, 0) / @sizeOf(usize)] = @intFromPtr(&string);
-    capture[source.layouts.getStructFieldOffsetByOriginalIndex(source_struct, 1) / @sizeOf(usize)] = @intFromPtr(&source.boxy_type_descs.items[@backingInt(source_fixture.string_desc)]);
-    var pointer = @intFromPtr(&capture);
-    const Resolver = struct {
-        fn resolve(context: ?*anyopaque, data: [*]u8) error{RuntimeError}!@import("native_root_export.zig").CallableResolution {
-            const proc: *const lir.LIR.LirProcSpecId = @ptrCast(@alignCast(context.?));
-            return .{ .proc = proc.*, .capture_ptr = data };
-        }
-    };
-    var proc = source_fixture.proc;
-    const native = try @import("native_root_export.zig").freezeRoot(allocator, &source, try testSlot(&source, source_fixture.callable), testRoot(source_fixture.plan, source_fixture.callable), .{ .ptr = @ptrCast(&pointer) }, .{ .context = &proc, .resolve = Resolver.resolve, .runtime = &runtime.runtime });
-    defer static_data.deinitStaticData(allocator, native);
-    const native_pointer = native[0].relocations[0];
-    try std.testing.expectEqual(@as(u32, 1), native[@backingInt(native_pointer.target.data_symbol)].relocations[0].boxy_recipe.?);
-    const converted = try transcodeRoot(allocator, &source, testRoot(source_fixture.plan, source_fixture.callable), native, try testRootSymbol(native), &target, testRoot(target_fixture.plan, target_fixture.callable), try testSlot(&target, target_fixture.callable));
-    defer static_data.deinitStaticData(allocator, converted);
-    const root_pointer = converted[0].relocations[0];
-    const closure = converted[@backingInt(root_pointer.target.data_symbol)];
-    try std.testing.expectEqual(@as(u32, 0), closure.relocations[0].boxy_recipe.?);
-    try std.testing.expectEqual(target_fixture.proc, closure.relocations[0].procedure.?);
-    const target_struct = target.layouts.getLayout(target_fixture.capture).getStruct().idx;
-    const value_offset = @as(u64, @intCast(root_pointer.addend)) + closure.relocations[0].callable_capture_offset.? + target.layouts.getStructFieldOffsetByOriginalIndex(target_struct, 0);
-    const value_pointer = for (closure.relocations) |relocation| {
-        if (relocation.offset == value_offset) break relocation;
-    } else return error.TestUnexpectedResult;
-    const payload = converted[@backingInt(value_pointer.target.data_symbol)];
-    const offset: usize = @intCast(value_pointer.addend);
-    try std.testing.expectEqualStrings("capture", payload.bytes[offset..][0..7]);
-    try std.testing.expectEqual(@as(u8, 0x87), payload.bytes[offset + 11]);
 }

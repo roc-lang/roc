@@ -240,6 +240,12 @@ LLVMTargetMachineRef ZigLLVMCreateTargetMachine(LLVMTargetRef T, const char *Tri
 }
 
 namespace {
+// Path of the time-trace report to write. Empty disables time tracing; a
+// developer who wants a trace sets a path here and rebuilds the compiler.
+constexpr const char *kTimeTraceFile = "";
+// Minimum duration, in milliseconds, of an event recorded in the time trace.
+constexpr unsigned kTimeTraceGranularityMs = 500U;
+
 // LLVM's time profiler can provide a hierarchy view of the time spent
 // in each component. It generates JSON report in Chrome's "Trace Event"
 // format. So the report can be easily visualized by the Chrome browser.
@@ -250,14 +256,11 @@ struct TimeTracerRAII {
   bool EnableTimeTrace;
 
   TimeTracerRAII(StringRef ProgramName, StringRef OF)
-    : TimeTraceGranularity(500U),
-      TimeTraceFile(std::getenv("ZIG_LLVM_TIME_TRACE_FILE")),
+    : TimeTraceGranularity(kTimeTraceGranularityMs),
+      TimeTraceFile(kTimeTraceFile),
       OutputFilename(OF),
       EnableTimeTrace(!TimeTraceFile.empty()) {
     if (EnableTimeTrace) {
-      if (const char *G = std::getenv("ZIG_LLVM_TIME_TRACE_GRANULARITY"))
-        TimeTraceGranularity = (unsigned)std::atoi(G);
-
       llvm::timeTraceProfilerInitialize(TimeTraceGranularity, ProgramName);
     }
   }
@@ -395,10 +398,11 @@ static bool emitWithBinStream(LLVMTargetMachineRef targ_machine_ref, LLVMModuleR
     if (options->no_target_libcalls) {
         tlii->disableAllFunctions();
     }
-    // Compiled Roc code may call only the C routines every provider owes it
-    // (`shim_symbols.c_memory_set` and `c_math_set`). Darwin's pattern fills
-    // are not among them: neither the freestanding default platform nor the
-    // compiler's in-process loader defines them.
+    // Compiled Roc code may call only the C routines its own private runtime
+    // or its provider defines (`shim_symbols.llvm_private_runtime_set`,
+    // `c_memory_set` and `c_math_set`). Darwin's pattern fills are not among
+    // them: neither the private runtime, the freestanding default platform,
+    // nor the compiler's in-process loader defines them.
     tlii->setUnavailable(LibFunc_memset_pattern4);
     tlii->setUnavailable(LibFunc_memset_pattern8);
     tlii->setUnavailable(LibFunc_memset_pattern16);
@@ -449,11 +453,6 @@ static bool emitWithBinStream(LLVMTargetMachineRef targ_machine_ref, LLVMModuleR
 
     pass_builder.registerOptimizerLastEPCallback([&](ModulePassManager &module_pm, OptimizationLevel level, ThinOrFullLTOPhase lto_phase) {
         if (!early_san) {
-            // Code coverage instrumentation.
-            if (options->sancov) {
-                module_pm.addPass(SanitizerCoveragePass(getSanCovOptions(options->coverage)));
-            }
-
             // Thread sanitizer
             if (options->tsan) {
                 module_pm.addPass(ModuleThreadSanitizerPass());
@@ -547,6 +546,20 @@ static bool emitWithBinStream(LLVMTargetMachineRef targ_machine_ref, LLVMModuleR
         }
     }
 
+    // Code coverage instrumentation for non-debug builds runs after the late
+    // vectorization and unrolling pass so coverage counters and trace calls do
+    // not block vectorization or get duplicated by unrolling. Debug builds
+    // instrument early via OptimizerEarlyEPCallback.
+    if (!early_san && options->sancov) {
+        module_am.invalidate(llvm_module, PreservedAnalyses::none());
+        ModulePassManager sancov_pm;
+        sancov_pm.addPass(SanitizerCoveragePass(getSanCovOptions(options->coverage)));
+        if (assertions_on) {
+            sancov_pm.addPass(VerifierPass());
+        }
+        sancov_pm.run(llvm_module, module_am);
+    }
+
     // Code generation phase
     codegen_pm.run(llvm_module);
 
@@ -570,8 +583,11 @@ static bool emitWithBinStream(LLVMTargetMachineRef targ_machine_ref, LLVMModuleR
         auto os = raw_string_ostream(out_str);
         TimerGroup::printAll(os);
         TimerGroup::clearAll();
+        // On allocation failure the report stays null, which the caller reports as out of memory.
         auto c_str = (char *)malloc(out_str.length() + 1);
-        strcpy(c_str, out_str.c_str());
+        if (c_str != nullptr) {
+            strcpy(c_str, out_str.c_str());
+        }
         *options->time_report_out = c_str;
     }
     return false;
@@ -643,6 +659,19 @@ bool ZigLLVMGetBrokenDebugInfo(LLVMContextRef context_ref) {
 
 void ZigLLVMParseCommandLineOptions(size_t argc, const char *const *argv) {
     cl::ParseCommandLineOptions(argc, argv);
+}
+
+void ZigLLVMSetMemoryIntrinsicStoreLimit(unsigned limit) {
+    // LLVM's code generator reads these options each time it decides whether
+    // to expand an llvm.memcpy, llvm.memmove or llvm.memset into loads and
+    // stores, and a value of 0 means the target's own limits.
+    auto &options = cl::getRegisteredOptions();
+    for (const char *name : {"max-store-memcpy", "max-store-memmove", "max-store-memset"}) {
+        auto entry = options.find(name);
+        if (entry == options.end())
+            llvm_unreachable("LLVM registers the memory intrinsic store limit options");
+        *static_cast<cl::opt<unsigned> *>(entry->second) = limit;
+    }
 }
 
 // Initialize all LLVM targets for compilation

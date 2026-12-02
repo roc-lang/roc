@@ -21,11 +21,13 @@ const JoinPoint = lir_defs.JoinPoint;
 const JoinPointSpan = lir_defs.JoinPointSpan;
 const InlineScope = lir_defs.InlineScope;
 const InlineScopeId = lir_defs.InlineScopeId;
+const OptionalU32 = collections.OptionalU32;
 const OriginKind = lir_defs.OriginKind;
 const StoredOriginKind = lir_defs.StoredOriginKind;
 const StmtOrigin = lir_defs.StmtOrigin;
 const LirProcSpec = lir_defs.LirProcSpec;
 const LirProcSpecId = lir_defs.LirProcSpecId;
+const BodyChunk = lir_defs.BodyChunk;
 const Local = lir_defs.Local;
 const LocalId = lir_defs.LocalId;
 const LocalSpan = lir_defs.LocalSpan;
@@ -39,12 +41,6 @@ const U32Span = lir_defs.U32Span;
 const ErasedCallArgsPlan = lir_defs.ErasedCallArgsPlan;
 const ErasedCallArgsPlanId = lir_defs.ErasedCallArgsPlanId;
 
-/// Source-level name to use when presenting a specialized LIR proc in debug output.
-pub const ProcDebugName = extern struct {
-    proc: u32,
-    string: base.StringLiteral.Idx,
-};
-
 const Self = @This();
 
 /// Every out-of-line statement row type (see `LIR.StmtRowId`). Each has its
@@ -57,25 +53,13 @@ pub const stmt_row_types = .{
     lir_defs.StrMatchData,
     lir_defs.LiteralExtra,
     lir_defs.JoinExtra,
-    lir_defs.BoxyDescRef,
     lir_defs.I128Literal,
-    lir_defs.BoxyDynamicNumLiteral,
-    lir_defs.BoxyDynamicFracLiteral,
     lir_defs.ErasedCallData,
     lir_defs.PackedErasedFnData,
-    lir_defs.BoxyDescRefData,
-    lir_defs.BoxyBoxData,
-    lir_defs.BoxyRecordUpdateData,
-    lir_defs.BoxyUnboxData,
-    lir_defs.BoxyAdaptData,
-    lir_defs.BoxyInspectData,
-    lir_defs.BoxyEqData,
-    lir_defs.BoxyHashData,
-    lir_defs.BoxyTagData,
-    lir_defs.BoxyTagPayloadData,
-    lir_defs.CallDictData,
     lir_defs.DecrefIfInitializedData,
     lir_defs.CrashExtra,
+    lir_defs.DynOp,
+    lir_defs.ProductShape,
 };
 
 /// Number of out-of-line statement row columns.
@@ -115,6 +99,7 @@ fn holdsRewriteIdentity(comptime T: type) bool {
 /// Whether some optional payload, struct field, or union field type of `T`
 /// satisfies `holds`.
 fn anyFieldType(comptime T: type, comptime holds: fn (comptime type) bool) bool {
+    if (collections.CompactOptionalPayload(T)) |Payload| return holds(Payload);
     const info = @typeInfo(T);
     if (info == .optional) return holds(info.optional.child);
     const field_types: []const type = if (info == .@"struct")
@@ -136,95 +121,69 @@ comptime {
     }
 }
 
-/// Which coordinator rows a procedure rewrite has prepared so far, one bit
-/// per row of each rewritable column. Owned by the caller so the marks keep
-/// their capacity across procedures; a rewrite clears exactly the bits it
-/// set before `cloneForProcRewrite` returns, so between rewrites every bit
-/// is clear.
-pub const RewriteMarks = struct {
-    cf_stmts: std.bit_set.DynamicBitSetUnmanaged = .{},
-    cf_switch_branches: std.bit_set.DynamicBitSetUnmanaged = .{},
-    str_match_arms: std.bit_set.DynamicBitSetUnmanaged = .{},
-    join_points: std.bit_set.DynamicBitSetUnmanaged = .{},
-    allocator: Allocator,
+/// The columns a procedure rewrite can write, each of which a body chunk
+/// holds a range of (`LIR.BodyChunk`).
+pub const rewrite_columns = .{ "cf_stmts", "cf_switch_branches", "str_match_arms", "join_points" };
 
-    pub fn init(allocator: Allocator) RewriteMarks {
-        return .{ .allocator = allocator };
+/// The number of rows of column `field` across `chunks`.
+fn chunkRowCount(chunks: []const BodyChunk, comptime field: []const u8) u32 {
+    var count: u32 = 0;
+    for (chunks) |chunk| count += @field(chunk, field).len;
+    return count;
+}
+
+/// The position of row `id` of column `field` among the rows of `chunks`,
+/// taken in chunk order, if a chunk holds it. A procedure rewrite keeps its
+/// private copy of each column's rows at these positions.
+inline fn chunkPosition(chunks: []const BodyChunk, comptime field: []const u8, id: u32) ?u32 {
+    var first: u32 = 0;
+    for (chunks) |chunk| {
+        const range = @field(chunk, field);
+        if (range.offsetOf(id)) |offset| return first + offset;
+        first += range.len;
     }
+    return null;
+}
 
-    pub fn deinit(self: *RewriteMarks) void {
-        inline for (rewrite_columns) |field| @field(self, field).deinit(self.allocator);
-    }
-
-    /// Cover every row of `source`'s rewritable columns.
-    fn cover(self: *RewriteMarks, source: *const Self) Allocator.Error!void {
-        inline for (rewrite_columns) |field| {
-            const rows = @field(source, field).len();
-            if (@field(self, field).bit_length < rows) try @field(self, field).resize(self.allocator, rows, false);
+/// `chunkPosition` of the first row of a span of `len` rows. A span is
+/// appended in one piece, so the chunk holding its first row holds all of it.
+inline fn chunkSpanPosition(chunks: []const BodyChunk, comptime field: []const u8, start: u32, len: u32) ?u32 {
+    var first: u32 = 0;
+    for (chunks) |chunk| {
+        const range = @field(chunk, field);
+        if (range.offsetOf(start)) |offset| {
+            if (builtin.mode == .debug and len > range.len - offset)
+                base.invariant("LirStore invariant violated: a span of {s} crosses the end of a body chunk", .{field});
+            return first + offset;
         }
+        first += range.len;
     }
-};
+    return null;
+}
 
-/// The global ids a procedure rewrite has prepared in one column, and each
-/// id's position among them. Sparse, prepared copies retain global
-/// identities without allocating a global-sized index: after `finish` the
-/// ids are sorted, so a lookup is a binary search over them. Sorting before
-/// borrowing preserves overlapping spans.
-const RewriteKeys = struct {
-    ids: std.ArrayList(u32) = .empty,
+/// Walks the positions of a column's rows in `chunks` in increasing order,
+/// naming the store row each one copies.
+fn ChunkRows(comptime field: []const u8) type {
+    return struct {
+        chunks: []const BodyChunk,
+        chunk: usize = 0,
+        first: u32 = 0,
 
-    fn deinit(self: *RewriteKeys, allocator: Allocator) void {
-        self.ids.deinit(allocator);
-    }
-
-    /// Record `id` unless `marks` shows it prepared already.
-    fn prepare(self: *RewriteKeys, allocator: Allocator, marks: *std.bit_set.DynamicBitSetUnmanaged, id: u32) Allocator.Error!bool {
-        if (marks.isSet(id)) return false;
-        try self.ids.append(allocator, id);
-        marks.set(id);
-        return true;
-    }
-
-    /// Sort the prepared ids and clear their marks.
-    fn finish(self: *RewriteKeys, marks: *std.bit_set.DynamicBitSetUnmanaged) void {
-        for (self.ids.items) |id| marks.unset(id);
-        std.mem.sort(u32, self.ids.items, {}, std.sort.asc(u32));
-    }
-
-    /// Clear the marks of an unfinished preparation.
-    fn abandon(self: *const RewriteKeys, marks: *std.bit_set.DynamicBitSetUnmanaged) void {
-        for (self.ids.items) |id| marks.unset(id);
-    }
-
-    /// The dense position of `id` among the prepared ids, if prepared.
-    fn lookup(self: *const RewriteKeys, id: u32) ?u32 {
-        var low: usize = 0;
-        var high: usize = self.ids.items.len;
-        while (low < high) {
-            const mid = low + (high - low) / 2;
-            const candidate = self.ids.items[mid];
-            if (candidate == id) return @intCast(mid);
-            if (candidate < id) low = mid + 1 else high = mid;
+        /// The store row at `position`, which is at least every position
+        /// asked before.
+        fn rowAt(self: *@This(), position: u32) u32 {
+            while (position - self.first >= @field(self.chunks[self.chunk], field).len) {
+                self.first += @field(self.chunks[self.chunk], field).len;
+                self.chunk += 1;
+            }
+            return @field(self.chunks[self.chunk], field).start + (position - self.first);
         }
-        return null;
-    }
+    };
+}
 
-    fn index(self: *const RewriteKeys, start: u32, len: u32) ?u32 {
-        const first = self.lookup(start) orelse return null;
-        if (len > 1) {
-            // Sorted unique IDs make endpoint equality sufficient to prove
-            // every row of this span was prepared, without scanning it.
-            const last = first + len - 1;
-            if (last >= self.ids.items.len or self.ids.items[last] != start + len - 1)
-                base.invariant("{s}", .{"LirStore invariant violated: unprepared rewrite span"});
-        }
-        return first;
-    }
-};
-
-/// Private copies of one column's prepared rows, positioned by a
-/// `RewriteKeys`.
-fn RewriteRows(comptime T: type, comptime field: []const u8) type {
+/// Private copies of one column's rows for a procedure rewrite, at their
+/// `chunkPosition`s in the chunks' ranges of column `key_field`.
+fn RewriteRows(comptime T: type, comptime field: []const u8, comptime key_field: []const u8) type {
     return struct {
         rows: GuardedList.List(T, "LirStore." ++ field) = .empty,
         dirty: std.bit_set.DynamicBitSetUnmanaged = .{},
@@ -239,48 +198,54 @@ fn RewriteRows(comptime T: type, comptime field: []const u8) type {
 
         /// Rows are copied from the coordinator only when first borrowed
         /// mutably (see `mark`), so a pass that leaves a procedure untouched
-        /// never copies its body. Until then a prepared row reads through to
-        /// the frozen coordinator.
-        fn finish(self: *Rows, allocator: Allocator, keys: *const RewriteKeys) Allocator.Error!void {
-            try self.rows.appendNTimes(allocator, undefined, keys.ids.items.len);
-            try self.dirty.resize(allocator, keys.ids.items.len, false);
+        /// never copies its body. Until then a row reads through to the
+        /// frozen coordinator.
+        fn finish(self: *Rows, allocator: Allocator, chunks: []const BodyChunk) Allocator.Error!void {
+            const count = chunkRowCount(chunks, key_field);
+            try self.rows.appendNTimes(allocator, undefined, count);
+            try self.dirty.resize(allocator, count, false);
         }
 
-        /// Whether this column's prepared rows hold private copies. Spans may
-        /// overlap and a read may cover more rows than an earlier write, so
-        /// the first mutable borrow copies the whole column: every read of
-        /// the column then sees one owner.
-        fn owned(self: *const Rows, _: u32) bool {
+        /// Whether this column's rows hold private copies. Spans may overlap
+        /// and a read may cover more rows than an earlier write, so the first
+        /// mutable borrow copies the whole column: every read of the column
+        /// then sees one owner, and a reader tests this before looking up a
+        /// row's position.
+        fn owned(self: *const Rows) bool {
             return self.materialized;
         }
 
         /// Materialize the column from the coordinator on its first mutable
-        /// borrow, then record the span as written.
-        fn mark(self: *Rows, keys: *const RewriteKeys, source: *const Self, start: u32, len: u32) u32 {
-            const first = keys.index(start, len) orelse
-                base.invariant("{s}", .{"LirStore invariant violated: unprepared prefix mutation"});
+        /// borrow, then record the `len` rows at `position` as written.
+        fn mark(self: *Rows, chunks: []const BodyChunk, source: *const Self, position: u32, len: u32) void {
             if (!self.materialized) {
-                for (keys.ids.items, 0..) |id, dense_index| {
-                    self.rows.getPtrImmediate(dense_index).* = @field(source, field).get(id);
+                const coordinator_rows = @field(source, field).unsafeRawItemsForView();
+                const private = self.rows.unsafeRawItemsMutForStore();
+                var at: usize = 0;
+                for (chunks) |chunk| {
+                    const range = @field(chunk, key_field);
+                    @memcpy(private[at..][0..range.len], coordinator_rows[range.start..][0..range.len]);
+                    at += range.len;
                 }
                 self.materialized = true;
             }
-            self.dirty.setRangeValue(.{ .start = first, .end = first + len }, true);
-            return first;
+            self.dirty.setRangeValue(.{ .start = position, .end = position + len }, true);
         }
 
-        fn commit(self: *const Rows, keys: *const RewriteKeys, destination: *Self, prefix: BodyPrefix, relocation: BodyRelocation) void {
+        fn commit(self: *const Rows, chunks: []const BodyChunk, destination: *Self, prefix: BodyPrefix, relocation: BodyRelocation) void {
+            var rows: ChunkRows(key_field) = .{ .chunks = chunks };
             var dirty = self.dirty.iterator(.{});
-            while (dirty.next()) |index_| {
-                @field(destination, field).getPtrImmediate(keys.ids.items[index_]).* =
-                    relocateBodyValue(T, self.rows.get(index_), prefix, relocation);
+            while (dirty.next()) |position| {
+                @field(destination, field).getPtrImmediate(rows.rowAt(@intCast(position))).* =
+                    relocateBodyValue(T, self.rows.get(position), prefix, relocation);
             }
         }
 
-        fn changed(self: *const Rows, keys: *const RewriteKeys, source: *const Self) bool {
+        fn changed(self: *const Rows, chunks: []const BodyChunk, source: *const Self) bool {
+            var rows: ChunkRows(key_field) = .{ .chunks = chunks };
             var dirty = self.dirty.iterator(.{});
-            while (dirty.next()) |dense_index| {
-                if (!std.meta.eql(self.rows.get(dense_index), @field(source, field).get(keys.ids.items[dense_index])))
+            while (dirty.next()) |position| {
+                if (!std.meta.eql(self.rows.get(position), @field(source, field).get(rows.rowAt(@intCast(position)))))
                     return true;
             }
             return false;
@@ -288,83 +253,93 @@ fn RewriteRows(comptime T: type, comptime field: []const u8) type {
     };
 }
 
-/// One rewritten column with its own keys.
-fn RewriteColumn(comptime T: type, comptime field: []const u8) type {
-    return struct {
-        keys: RewriteKeys = .{},
-        data: RewriteRows(T, field) = .{},
-
-        const Column = @This();
-
-        fn deinit(self: *Column, allocator: Allocator) void {
-            self.keys.deinit(allocator);
-            self.data.deinit(allocator);
-        }
-
-        fn prepare(self: *Column, allocator: Allocator, marks: *RewriteMarks, id: u32) Allocator.Error!bool {
-            return try self.keys.prepare(allocator, &@field(marks, field), id);
-        }
-
-        fn owned(self: *const Column, dense_index: u32) bool {
-            return self.data.owned(dense_index);
-        }
-
-        fn index(self: *const Column, start: u32, len: u32) ?u32 {
-            return self.keys.index(start, len);
-        }
-
-        fn mark(self: *Column, source: *const Self, start: u32, len: u32) u32 {
-            return self.data.mark(&self.keys, source, start, len);
-        }
-
-        fn commit(self: *const Column, destination: *Self, prefix: BodyPrefix, relocation: BodyRelocation) void {
-            self.data.commit(&self.keys, destination, prefix, relocation);
-        }
-
-        fn changed(self: *const Column, source: *const Self) bool {
-            return self.data.changed(&self.keys, source);
-        }
-    };
-}
-
-const rewrite_columns = .{ "cf_stmts", "cf_switch_branches", "str_match_arms", "join_points" };
-
 /// Statement provenance columns, parallel to `cf_stmts`. A procedure rewrite
-/// keeps their rows for exactly the statements it prepares, positioned by
-/// the statement column's keys, so replacing a prefix statement records the
-/// replacement's stated origin privately and publishes it with the
-/// statement on commit.
+/// keeps their rows for exactly the statements it prepares, at the
+/// statements' positions, so replacing a prefix statement records the
+/// replacement's stated origin privately and publishes it with the statement
+/// on commit.
 const origin_columns = .{ "cf_stmt_sources", "cf_stmt_inline_scopes", "cf_stmt_origin_kinds" };
 
 /// Exists only for opt-in procedure rewrites; ordinary lowering shards do not
-/// allocate overlays. All copies are prepared before infallible mutable borrows.
+/// allocate overlays. A rewrite prepares exactly the rows of the procedure's
+/// body chunks, so preparing it reads no statement; all copies are sized
+/// before infallible mutable borrows.
 const ProcRewrite = struct {
     proc_id: LirProcSpecId,
     proc: LirProcSpec,
-    cf_stmts: RewriteColumn(CFStmt, "cf_stmts") = .{},
-    /// Statement provenance rows, keyed by `cf_stmts.keys`.
-    cf_stmt_sources: RewriteRows(StmtSourceId, "cf_stmt_sources") = .{},
-    cf_stmt_inline_scopes: RewriteRows(InlineScopeId, "cf_stmt_inline_scopes") = .{},
-    cf_stmt_origin_kinds: RewriteRows(StoredOriginKind, "cf_stmt_origin_kinds") = .{},
-    cf_switch_branches: RewriteColumn(CFSwitchBranch, "cf_switch_branches") = .{},
-    str_match_arms: RewriteColumn(StrMatchArm, "str_match_arms") = .{},
-    join_points: RewriteColumn(JoinPoint, "join_points") = .{},
+    /// The procedure's body chunks, copied from the frozen coordinator.
+    chunks: []BodyChunk = &.{},
+    cf_stmts: RewriteRows(CFStmt, "cf_stmts", "cf_stmts") = .{},
+    /// Statement provenance rows, at the statements' positions.
+    cf_stmt_sources: RewriteRows(StmtSourceId, "cf_stmt_sources", "cf_stmts") = .{},
+    cf_stmt_inline_scopes: RewriteRows(InlineScopeId, "cf_stmt_inline_scopes", "cf_stmts") = .{},
+    cf_stmt_origin_kinds: RewriteRows(StoredOriginKind, "cf_stmt_origin_kinds", "cf_stmts") = .{},
+    cf_switch_branches: RewriteRows(CFSwitchBranch, "cf_switch_branches", "cf_switch_branches") = .{},
+    str_match_arms: RewriteRows(StrMatchArm, "str_match_arms", "str_match_arms") = .{},
+    join_points: RewriteRows(JoinPoint, "join_points", "join_points") = .{},
 
     fn deinit(self: *ProcRewrite, allocator: Allocator) void {
         inline for (rewrite_columns) |field| @field(self, field).deinit(allocator);
         inline for (origin_columns) |field| @field(self, field).deinit(allocator);
+        allocator.free(self.chunks);
     }
 
-    /// Typed traversal deliberately stops at unrelated identities and immutable
-    /// spans. It includes producer tail-call links as well as CFG successors.
-    fn prepareValue(self: *ProcRewrite, source: *const Self, allocator: Allocator, marks: *RewriteMarks, comptime T: type, value: T) Allocator.Error!void {
+    /// The position of statement `index` among the prepared statements, if
+    /// prepared. Every chunk lies in the frozen coordinator's statements,
+    /// whose ids are below `stmt_prefix` (the worker's
+    /// `body_prefix.cf_stmts`), so a statement the worker appended is never
+    /// prepared.
+    inline fn preparedStmt(self: *const ProcRewrite, stmt_prefix: u32, index: u32) ?u32 {
+        if (index >= stmt_prefix) return null;
+        return chunkPosition(self.chunks, "cf_stmts", index);
+    }
+
+    /// The position of the span of `len` rows of `field` at `start`, if
+    /// prepared.
+    inline fn preparedSpan(self: *const ProcRewrite, comptime field: []const u8, start: u32, len: u32) ?u32 {
+        return chunkSpanPosition(self.chunks, field, start, len);
+    }
+};
+
+/// Checks a procedure's body chunks against what its body reaches: every
+/// statement, switch branch, string-match arm, and join point the body and
+/// its metadata name, through successors and producer tail-call links, lies
+/// in a chunk, and every span lies in one chunk. Debug builds run it each
+/// time a procedure rewrite prepares a procedure.
+const ChunkCheck = struct {
+    store: *const Self,
+    proc_id: LirProcSpecId,
+    chunks: []const BodyChunk,
+    allocator: Allocator,
+    seen: collections.DenseMap(CFStmtId, void),
+    pending: std.ArrayList(CFStmtId) = .empty,
+
+    fn run(store: *const Self, allocator: Allocator, proc_id: LirProcSpecId, proc: LirProcSpec, chunks: []const BodyChunk) Allocator.Error!void {
+        for (chunks) |chunk| {
+            inline for (rewrite_columns) |field| {
+                const range = @field(chunk, field);
+                if (@as(u64, range.start) + range.len > @field(store, field).len())
+                    base.invariant("LirStore invariant violated: procedure {d} has a body chunk past the end of {s}", .{ @backingInt(proc_id), field });
+            }
+        }
+        var check: ChunkCheck = .{ .store = store, .proc_id = proc_id, .chunks = chunks, .allocator = allocator, .seen = .init(allocator) };
+        defer check.seen.deinit();
+        defer check.pending.deinit(allocator);
+        try check.visit(LirProcSpec, proc);
+        while (check.pending.pop()) |id| try check.visit(CFStmt, store.getCFStmtImmediate(id).*);
+    }
+
+    fn visit(self: *ChunkCheck, comptime T: type, value: T) Allocator.Error!void {
         if (T == CFStmtId) {
-            _ = try self.cf_stmts.prepare(allocator, marks, @backingInt(value));
+            const id = @backingInt(value);
+            if (chunkPosition(self.chunks, "cf_stmts", id) == null)
+                base.invariant("LirStore invariant violated: procedure {d} reaches statement {d} outside its body chunks", .{ @backingInt(self.proc_id), id });
+            if (!(try self.seen.getOrPut(value)).found_existing) try self.pending.append(self.allocator, value);
             return;
         }
         if (T == lir_defs.TailCallLink) {
             if (value.isSite()) {
-                if (value.next()) |next| try self.prepareValue(source, allocator, marks, CFStmtId, next);
+                if (value.next()) |next| try self.visit(CFStmtId, next);
             }
             return;
         }
@@ -374,26 +349,29 @@ const ProcRewrite = struct {
             .{ JoinPointSpan, "join_points", JoinPoint },
         }) |column| {
             if (T == column[0]) {
+                if (value.len == 0) return;
+                if (chunkSpanPosition(self.chunks, column[1], value.start, value.len) == null)
+                    base.invariant("LirStore invariant violated: procedure {d} reaches a span of {s} at {d} outside its body chunks", .{ @backingInt(self.proc_id), column[1], value.start });
                 for (value.start..value.start + value.len) |index| {
-                    const id: u32 = @intCast(index);
-                    if (try @field(self, column[1]).prepare(allocator, marks, id))
-                        try self.prepareValue(source, allocator, marks, column[2], @field(source, column[1]).get(id));
+                    try self.visit(column[2], @field(self.store, column[1]).get(index));
                 }
                 return;
             }
         }
         const info = @typeInfo(T);
-        if (comptime std.meta.activeTag(info) == .optional) {
-            if (value) |payload| try self.prepareValue(source, allocator, marks, info.optional.child, payload);
+        if (comptime collections.CompactOptionalPayload(T)) |Payload| {
+            if (value.get()) |payload| try self.visit(Payload, payload);
+        } else if (comptime std.meta.activeTag(info) == .optional) {
+            if (value) |payload| try self.visit(info.optional.child, payload);
         } else if (comptime std.meta.activeTag(info) == .@"struct") {
             inline for (info.@"struct".field_names, info.@"struct".field_types) |field_name, field_type| {
-                try self.prepareValue(source, allocator, marks, field_type, @field(value, field_name));
+                try self.visit(field_type, @field(value, field_name));
             }
         } else if (comptime std.meta.activeTag(info) == .@"union") {
             const Tag = info.@"union".tag_type orelse return;
             inline for (info.@"union".field_names, info.@"union".field_types) |field_name, field_type| {
                 if (std.meta.activeTag(value) == @field(Tag, field_name)) {
-                    try self.prepareValue(source, allocator, marks, field_type, @field(value, field_name));
+                    try self.visit(field_type, @field(value, field_name));
                     return;
                 }
             }
@@ -403,44 +381,39 @@ const ProcRewrite = struct {
 };
 
 /// The coordinator must remain frozen until every worker in this phase has
-/// finished. Only reachable mutable rows and this procedure's metadata are owned.
+/// finished. Only the procedure's body chunks and its metadata are owned.
 pub fn cloneForProcRewrite(self: *const Self, allocator: Allocator, proc_id: LirProcSpecId) Allocator.Error!Self {
-    var marks = RewriteMarks.init(allocator);
-    defer marks.deinit();
-    return self.cloneForProcRewriteWithMarks(allocator, proc_id, &marks);
-}
-
-/// `cloneForProcRewrite` with the caller's retained marks, whose bits are
-/// all clear again when this returns.
-pub fn cloneForProcRewriteWithMarks(self: *const Self, allocator: Allocator, proc_id: LirProcSpecId, marks: *RewriteMarks) Allocator.Error!Self {
     std.debug.assert(self.body_coordinator == null);
-    try marks.cover(self);
     var result = try self.cloneForBodyShard(allocator);
     errdefer result.deinit();
+    const proc = self.getProcSpec(proc_id);
+    const chunks = self.procBodyChunks(proc_id);
+    if (builtin.mode == .debug) try ChunkCheck.run(self, allocator, proc_id, proc, chunks);
+    // Copied before the rewrite exists, so a failed copy leaves `result`
+    // without one.
+    const owned_chunks = try allocator.dupe(BodyChunk, chunks);
     result.proc_rewrite = .{
         .proc_id = proc_id,
-        .proc = self.getProcSpec(proc_id),
+        .proc = proc,
+        .chunks = owned_chunks,
     };
     const rewrite = &result.proc_rewrite.?;
-    {
-        errdefer inline for (rewrite_columns) |field| @field(rewrite, field).keys.abandon(&@field(marks, field));
-        try rewrite.prepareValue(self, allocator, marks, LirProcSpec, rewrite.proc);
-        var cursor: usize = 0;
-        while (cursor < rewrite.cf_stmts.keys.ids.items.len) : (cursor += 1) {
-            const id = rewrite.cf_stmts.keys.ids.items[cursor];
-            try rewrite.prepareValue(self, allocator, marks, CFStmt, self.getCFStmtImmediate(@fromBackingInt(id)).*);
-        }
-    }
-    inline for (rewrite_columns) |field| @field(rewrite, field).keys.finish(&@field(marks, field));
-    inline for (rewrite_columns) |field| try @field(rewrite, field).data.finish(allocator, &@field(rewrite, field).keys);
-    inline for (origin_columns) |field| try @field(rewrite, field).finish(allocator, &rewrite.cf_stmts.keys);
+    inline for (rewrite_columns) |field| try @field(rewrite, field).finish(allocator, rewrite.chunks);
+    inline for (origin_columns) |field| try @field(rewrite, field).finish(allocator, rewrite.chunks);
     return result;
 }
 
-/// Sorted global statement indices privately prepared by this worker. The
-/// coordinator can validate disjoint ownership before publishing a phase.
-pub fn procRewriteStatementIds(self: *const Self) []const u32 {
-    return self.proc_rewrite.?.cf_stmts.keys.ids.items;
+/// The body chunks of the procedure this worker rewrites: the coordinator
+/// rows it may write. The coordinator can validate disjoint ownership before
+/// publishing a phase.
+pub fn procRewriteChunks(self: *const Self) []const BodyChunk {
+    return self.proc_rewrite.?.chunks;
+}
+
+/// Number of coordinator statements this worker's procedure rewrite
+/// prepared.
+pub fn procRewriteStatementCount(self: *const Self) u32 {
+    return chunkRowCount(self.proc_rewrite.?.chunks, "cf_stmts");
 }
 
 /// Call while the phase's coordinator prefix is still frozen. Mutable access
@@ -449,17 +422,16 @@ pub fn procRewriteChanged(self: *const Self) bool {
     const rewrite = &self.proc_rewrite.?;
     const source = self.body_coordinator.?;
     inline for (rewrite_columns) |field| {
-        if (@field(rewrite, field).changed(source)) return true;
+        if (@field(rewrite, field).changed(rewrite.chunks, source)) return true;
     }
     inline for (origin_columns) |field| {
-        if (@field(rewrite, field).changed(&rewrite.cf_stmts.keys, source)) return true;
+        if (@field(rewrite, field).changed(rewrite.chunks, source)) return true;
     }
     if (!std.meta.eql(rewrite.proc, source.getProcSpec(rewrite.proc_id))) return true;
     inline for (.{
-        "cf_stmts",     "cf_switch_branches", "str_match_steps",       "str_match_arms",
-        "join_points",  "locals",             "local_descs",           "local_ids",
-        "u64s",         "u32s",               "erased_call_arg_plans", "inline_scopes",
-        "stmt_sources",
+        "cf_stmts",    "cf_switch_branches",    "str_match_steps", "str_match_arms",
+        "join_points", "locals",                "local_ids",       "u64s",
+        "u32s",        "erased_call_arg_plans", "inline_scopes",   "stmt_sources",
     }) |field| {
         if (@field(self, field).len() != 0) return true;
     }
@@ -470,22 +442,98 @@ pub fn procRewriteChanged(self: *const Self) bool {
 }
 
 /// Publish in deterministic procedure order, after all phase tasks complete.
-/// appendBodyShard reserves before mutation; the remaining prefix patches cannot
-/// fail. Relocates only phase-generated joins, consistently across suffixes,
-/// prefix patches, and procedure metadata; the coordinator supplies the
-/// allocator range.
+/// Capacity for the procedure's new chunk and appendBodyShard's rows is
+/// reserved before mutation; the remaining prefix patches cannot fail.
+/// Relocates only phase-generated joins, consistently across suffixes, prefix
+/// patches, and procedure metadata; the coordinator supplies the allocator
+/// range. The appended suffix becomes the procedure's next body chunk.
 pub fn commitProcRewriteWithJoinRelocation(self: *Self, worker: *const Self, relocation: ?JoinPointRelocation) AppendBodyError!void {
     std.debug.assert(worker.body_coordinator == self);
     const rewrite = if (worker.proc_rewrite) |*prepared| prepared else base.invariant("{s}", .{"LirStore invariant violated: expected procedure rewrite shard"});
     const shard = try worker.captureBodyShard(worker.body_prefix);
+    try self.body_chunks.ensureUnusedCapacity(self.allocator, rewrite.proc.body_chunks.len + 1);
     const appended = try self.appendBodyShardWithJoinRelocation(shard, null, .empty(), relocation);
     inline for (rewrite_columns) |field|
-        @field(rewrite, field).commit(self, worker.body_prefix, appended.relocation);
+        @field(rewrite, field).commit(rewrite.chunks, self, worker.body_prefix, appended.relocation);
     inline for (origin_columns) |field|
-        @field(rewrite, field).commit(&rewrite.cf_stmts.keys, self, worker.body_prefix, appended.relocation);
+        @field(rewrite, field).commit(rewrite.chunks, self, worker.body_prefix, appended.relocation);
     const spec = self.getProcSpecPtr(rewrite.proc_id);
+    if (builtin.mode == .debug and !std.meta.eql(spec.body_chunks, rewrite.proc.body_chunks))
+        base.invariant("{s}", .{"LirStore invariant violated: a procedure rewrite changed its body chunks"});
     spec.* = relocateBodyValue(LirProcSpec, rewrite.proc, worker.body_prefix, appended.relocation);
     spec.shapes = spec.shapes.merged(worker.shapes);
+    self.appendBodyChunkAssumeCapacity(spec, appended.chunk);
+}
+
+/// Where a body appended directly to a coordinator store starts: the lengths
+/// of the columns a body chunk holds a range of (`recordBodyChunk`).
+pub const BodyMark = struct {
+    cf_stmts: u32,
+    cf_switch_branches: u32,
+    str_match_arms: u32,
+    join_points: u32,
+};
+
+/// The mark a producer takes before it appends a body to this coordinator
+/// store.
+pub fn bodyMark(self: *const Self) BodyMark {
+    std.debug.assert(self.body_coordinator == null);
+    var mark: BodyMark = undefined;
+    inline for (rewrite_columns) |field| @field(mark, field) = @intCast(@field(self, field).len());
+    return mark;
+}
+
+/// Record every row appended to the rewritable columns since `mark` as the
+/// next chunk of `proc`'s body. The producer that took the mark appended
+/// exactly those rows, and only for this body.
+pub fn recordBodyChunk(self: *Self, proc: LirProcSpecId, mark: BodyMark) Allocator.Error!void {
+    var chunk: BodyChunk = .{};
+    inline for (rewrite_columns) |field| {
+        const start = @field(mark, field);
+        @field(chunk, field) = .{ .start = start, .len = @as(u32, @intCast(@field(self, field).len())) - start };
+    }
+    try self.addBodyChunk(proc, chunk);
+}
+
+/// Append `chunk` to `proc`'s body chunks.
+pub fn addBodyChunk(self: *Self, proc: LirProcSpecId, chunk: BodyChunk) Allocator.Error!void {
+    std.debug.assert(self.body_coordinator == null);
+    const spec = self.getProcSpecPtr(proc);
+    try self.body_chunks.ensureUnusedCapacity(self.allocator, spec.body_chunks.len + 1);
+    self.appendBodyChunkAssumeCapacity(spec, chunk);
+}
+
+/// Append `chunk` to the chunks of `spec`, a procedure of this store, with
+/// capacity for all of its chunks and one more reserved. A procedure whose
+/// chunks end the list grows in place; otherwise its chunks move to the end,
+/// and the rows they leave behind are dead until the chunks are released.
+fn appendBodyChunkAssumeCapacity(self: *Self, spec: *LirProcSpec, chunk: BodyChunk) void {
+    if (chunk.isEmpty()) return;
+    const end: u32 = @intCast(self.body_chunks.len());
+    const old = spec.body_chunks;
+    if (old.len == 0 or old.start + old.len != end) {
+        for (old.start..old.start + old.len) |index| self.body_chunks.appendAssumeCapacity(self.body_chunks.get(index));
+        spec.body_chunks.start = end;
+    }
+    self.body_chunks.appendAssumeCapacity(chunk);
+    spec.body_chunks.len = old.len + 1;
+}
+
+/// The chunks `proc`'s body occupies (`LIR.BodyChunk`), in the order they
+/// were appended. A procedure's chunks are recorded from lowering until
+/// `releaseBodyChunks`; procedure-local rewrites rely on them.
+pub fn procBodyChunks(self: *const Self, proc: LirProcSpecId) []const BodyChunk {
+    if (self.body_coordinator) |coordinator| return coordinator.procBodyChunks(proc);
+    const span = self.getProcSpecImmediate(proc).body_chunks;
+    return self.body_chunks.unsafeRawItemsForView()[span.start..][0..span.len];
+}
+
+/// Forget every procedure's body chunks once no procedure-local rewrite will
+/// run again. Later stages append and replace rows without recording chunks.
+pub fn releaseBodyChunks(self: *Self) void {
+    std.debug.assert(self.body_coordinator == null);
+    for (self.proc_specs.unsafeRawItemsMutForStore()) |*spec| spec.body_chunks = .empty();
+    self.body_chunks.clearAndFree(self.allocator);
 }
 
 /// Lengths of the coordinator-owned prefix visible to a body worker.
@@ -498,7 +546,6 @@ pub const BodyPrefix = struct {
     str_match_arms: u32,
     join_points: u32,
     locals: u32,
-    local_descs: u32,
     local_ids: u32,
     u64s: u32,
     u32s: u32,
@@ -507,7 +554,6 @@ pub const BodyPrefix = struct {
     inline_scopes: u32,
     stmt_sources: u32,
     string_bytes: u32,
-    boxy_names: u32,
     proc_specs: u32,
     proc_locs: u32,
     proc_debug_names: u32,
@@ -523,9 +569,6 @@ pub const BodyPrefix = struct {
 pub const BodyShard = struct {
     store: *const Self,
     prefix: BodyPrefix,
-    /// Destination base for the shard's separately owned erased-call layouts.
-    /// Zero preserves spans for callers already using the destination domain.
-    erased_arg_layout_base: u32 = 0,
 };
 
 /// Explicit phase allocator boundary: identities below it belong to the frozen
@@ -544,7 +587,6 @@ pub const BodyRelocation = struct {
     str_match_arms: u32,
     join_points: u32,
     locals: u32,
-    local_descs: u32,
     local_ids: u32,
     u64s: u32,
     u32s: u32,
@@ -556,7 +598,6 @@ pub const BodyRelocation = struct {
     join_point_id_base: u32,
     relocate_join_point_ids: bool,
     join_point_id_first_fresh: u32 = 0,
-    erased_arg_layout_base: u32 = 0,
 
     pub fn local(self: BodyRelocation, prefix: BodyPrefix, id: LocalId) LocalId {
         return relocateBodyValue(LocalId, id, prefix, self);
@@ -581,12 +622,15 @@ pub const AppendedBody = struct {
     relocation: BodyRelocation,
     root: ?CFStmtId,
     frame_locals: LocalSpan,
+    /// The rows the shard's suffix now occupies in the columns a body chunk
+    /// holds a range of: the chunk the body it holds occupies.
+    chunk: BodyChunk,
 };
 
 /// Failures while validating or appending a private body suffix.
 pub const AppendBodyError = Allocator.Error || error{
-    /// A shard attempted to publish coordinator-owned procedure, source-file,
-    /// or Boxy-name metadata.
+    /// A shard attempted to publish coordinator-owned procedure or source-file
+    /// metadata.
     UnsupportedShardMetadata,
     InvalidBodyPrefix,
 };
@@ -635,7 +679,6 @@ pub fn captureBodyPrefix(self: *const Self) BodyPrefix {
         .str_match_arms = @intCast(self.str_match_arms.len()),
         .join_points = @intCast(self.join_points.len()),
         .locals = @intCast(self.locals.len()),
-        .local_descs = @intCast(self.local_descs.len()),
         .local_ids = @intCast(self.local_ids.len()),
         .u64s = @intCast(self.u64s.len()),
         .u32s = @intCast(self.u32s.len()),
@@ -644,7 +687,6 @@ pub fn captureBodyPrefix(self: *const Self) BodyPrefix {
         .inline_scopes = @intCast(self.inline_scopes.len()),
         .stmt_sources = @intCast(self.stmt_sources.len()),
         .string_bytes = self.stringByteCount(),
-        .boxy_names = self.boxyNameCount(),
         .proc_specs = @intCast(self.proc_specs.len()),
         .proc_locs = @intCast(self.proc_locs.len()),
         .proc_debug_names = @intCast(self.proc_debug_names.len()),
@@ -661,19 +703,20 @@ pub fn captureBodyPrefix(self: *const Self) BodyPrefix {
 pub fn cloneForBodyShard(self: *const Self, allocator: Allocator) Allocator.Error!Self {
     var result = Self.init(allocator);
     result.body_coordinator = self;
+    result.runtime_contract = self.runtime_contract;
     result.body_prefix = self.captureBodyPrefix();
-    result.strings_insertable = true;
     result.next_synthetic_symbol = self.next_synthetic_symbol;
+    result.body_symbol_base = self.next_synthetic_symbol;
     return result;
 }
 
 /// Captures the suffix added since `prefix`.
 pub fn captureBodyShard(self: *const Self, prefix: BodyPrefix) AppendBodyError!BodyShard {
-    if (self.body_coordinator) |coordinator| {
+    if (self.body_coordinator != null) {
         if (!std.meta.eql(prefix, self.body_prefix)) return error.InvalidBodyPrefix;
-        if (self.next_synthetic_symbol != coordinator.next_synthetic_symbol or
-            self.boxy_names.count() != 0 or
+        if (self.next_synthetic_symbol != self.body_symbol_base or
             self.proc_specs.len() != 0 or
+            self.body_chunks.len() != 0 or
             self.proc_locs.len() != 0 or
             self.proc_debug_names.len() != 0 or
             self.source_file_bytes.len() != 0 or
@@ -692,7 +735,6 @@ pub fn captureBodyShard(self: *const Self, prefix: BodyPrefix) AppendBodyError!B
         prefix.str_match_arms > self.str_match_arms.len() or
         prefix.join_points > self.join_points.len() or
         prefix.locals > self.locals.len() or
-        prefix.local_descs > self.local_descs.len() or
         prefix.local_ids > self.local_ids.len() or
         prefix.u64s > self.u64s.len() or
         prefix.u32s > self.u32s.len() or
@@ -701,7 +743,6 @@ pub fn captureBodyShard(self: *const Self, prefix: BodyPrefix) AppendBodyError!B
         prefix.inline_scopes > self.inline_scopes.len() or
         prefix.stmt_sources > self.stmt_sources.len() or
         prefix.string_bytes > self.stringByteCount() or
-        prefix.boxy_names > self.boxyNameCount() or
         prefix.proc_specs > self.proc_specs.len() or
         prefix.proc_locs > self.proc_locs.len() or
         prefix.proc_debug_names > self.proc_debug_names.len() or
@@ -716,8 +757,7 @@ pub fn captureBodyShard(self: *const Self, prefix: BodyPrefix) AppendBodyError!B
     if (self.body_coordinator == null and !self.strings.isEntryBoundary(prefix.string_bytes)) {
         return error.InvalidBodyPrefix;
     }
-    if (prefix.boxy_names != self.boxyNameCount() or
-        prefix.proc_specs != self.proc_specs.len() or
+    if (prefix.proc_specs != self.proc_specs.len() or
         prefix.proc_locs != self.proc_locs.len() or
         prefix.proc_debug_names != self.proc_debug_names.len() or
         prefix.source_file_bytes != self.source_file_bytes.len() or
@@ -739,28 +779,30 @@ fn relocateBodyValue(comptime T: type, value: T, prefix: BodyPrefix, bases: Body
     if (comptime isStmtRowId(T)) {
         if (value == .none) return value;
         const column = comptime stmtRowColumn(T.Row);
-        return @fromBackingInt(movedIndex(@backingInt(value), prefix.stmt_rows[column], bases.stmt_rows[column]));
+        return .fromPosition(movedIndex(value.position(), prefix.stmt_rows[column], bases.stmt_rows[column]));
     }
     if (T == lir_defs.TailCallLink) {
         if (!value.isSite()) return value;
         const next = value.next() orelse return value;
         return .site(relocateBodyValue(CFStmtId, next, prefix, bases));
     }
-    if (T == LocalId) return @fromBackingInt(@intCast(movedIndex(@backingInt(value), prefix.locals, bases.locals)));
-    if (T == LocalDescId) {
-        if (value == .none) return value;
-        return @fromBackingInt(movedIndex(@backingInt(value), prefix.local_descs, bases.local_descs));
+    if (T == StoredLocal) {
+        var result = value;
+        if (value.dyn_desc.get()) |desc| result.dyn_desc = .some(relocateBodyValue(LocalId, desc, prefix, bases));
+        result.product = relocateBodyValue(lir_defs.StmtRowId(lir_defs.ProductShape), value.product, prefix, bases);
+        return result;
     }
+    if (T == LocalId) return @fromBackingInt(@intCast(movedIndex(@backingInt(value), prefix.locals, bases.locals)));
     if (T == CFStmtId) return @fromBackingInt(@intCast(movedIndex(@backingInt(value), prefix.cf_stmts, bases.cf_stmts)));
     if (T == ErasedCallArgsPlanId) return @fromBackingInt(@intCast(movedIndex(@backingInt(value), prefix.erased_call_arg_plans, bases.erased_call_arg_plans)));
     if (T == base.StringLiteral.Idx) {
-        if (value == base.StringLiteral.Idx.none) return value;
-        return @fromBackingInt(@intCast(movedIndex(@backingInt(value), prefix.string_bytes, bases.string_bytes)));
+        if (value.isNone() or value.isInPrefix(prefix.string_bytes)) return value;
+        return @fromBackingInt(bases.string_bytes + (@backingInt(value) - prefix.string_bytes));
     }
     if (T == StmtSourceId) return @fromBackingInt(movedIndex(@backingInt(value), prefix.stmt_sources, bases.stmt_sources));
     if (T == InlineScopeId) {
         if (value == InlineScopeId.none) return value;
-        return @fromBackingInt(@intCast(movedIndex(@backingInt(value), prefix.inline_scopes, bases.inline_scopes)));
+        return .fromRow(movedIndex(value.row(), prefix.inline_scopes, bases.inline_scopes));
     }
     if (T == lir_defs.JoinPointId and bases.relocate_join_point_ids) {
         const raw = @backingInt(value);
@@ -776,6 +818,10 @@ fn relocateBodyValue(comptime T: type, value: T, prefix: BodyPrefix, bases: Body
     if (T == U64Span) return if (value.len == 0) value else .{ .start = movedIndex(value.start, prefix.u64s, bases.u64s), .len = value.len };
     if (T == U32Span) return if (value.len == 0) value else .{ .start = movedIndex(value.start, prefix.u32s, bases.u32s), .len = value.len };
 
+    // A compact optional relocates exactly like the `?Payload` it stores.
+    if (comptime collections.CompactOptionalPayload(T)) |Payload| {
+        return T.of(if (value.get()) |payload| relocateBodyValue(Payload, payload, prefix, bases) else null);
+    }
     const type_info = @typeInfo(T);
     if (comptime std.meta.activeTag(type_info) == .optional) {
         if (value) |payload| {
@@ -787,9 +833,6 @@ fn relocateBodyValue(comptime T: type, value: T, prefix: BodyPrefix, bases: Body
         var result = value;
         inline for (type_info.@"struct".field_names, type_info.@"struct".field_types) |field_name, field_type| {
             @field(result, field_name) = relocateBodyValue(field_type, @field(value, field_name), prefix, bases);
-        }
-        if (T == lir_defs.ErasedCallData) {
-            if (result.arg_layouts.len != 0) result.arg_layouts.start += bases.erased_arg_layout_base;
         }
         return result;
     }
@@ -834,6 +877,31 @@ pub fn appendBodyShardWithJoinRelocation(
     frame_locals: LocalSpan,
     relocation: ?JoinPointRelocation,
 ) AppendBodyError!AppendedBody {
+    const reserved = try self.reserveBodyShard(shard, root, frame_locals, relocation);
+    self.fillReservedBodyShard(reserved);
+    return reserved.appended;
+}
+
+/// A body shard whose coordinator identities are assigned and whose rows are
+/// reserved but not yet written (`fillReservedBodyShard`).
+pub const ReservedBodyShard = struct {
+    shard: BodyShard,
+    source_prefix: BodyPrefix,
+    appended: AppendedBody,
+};
+
+/// Assign one body suffix its coordinator identities and reserve its rows,
+/// appending its strings. All capacity is acquired before any logical
+/// mutation, so allocation failure leaves destination lengths and contents
+/// unchanged. The reserved rows hold nothing until `fillReservedBodyShard`
+/// writes them.
+pub fn reserveBodyShard(
+    self: *Self,
+    shard: BodyShard,
+    root: ?CFStmtId,
+    frame_locals: LocalSpan,
+    relocation: ?JoinPointRelocation,
+) AppendBodyError!ReservedBodyShard {
     const source = shard.store;
     const prefix = shard.prefix;
     const source_prefix: BodyPrefix = if (source.body_coordinator != null)
@@ -857,7 +925,6 @@ pub fn appendBodyShardWithJoinRelocation(
         .str_match_arms = @intCast(self.str_match_arms.len()),
         .join_points = @intCast(self.join_points.len()),
         .locals = @intCast(self.locals.len()),
-        .local_descs = @intCast(self.local_descs.len()),
         .local_ids = @intCast(self.local_ids.len()),
         .u64s = @intCast(self.u64s.len()),
         .u32s = @intCast(self.u32s.len()),
@@ -869,7 +936,6 @@ pub fn appendBodyShardWithJoinRelocation(
         .join_point_id_base = if (relocation) |joins| joins.offset else 0,
         .relocate_join_point_ids = relocation != null,
         .join_point_id_first_fresh = if (relocation) |joins| joins.first_fresh else 0,
-        .erased_arg_layout_base = shard.erased_arg_layout_base,
     };
     const stmt_len = source.cf_stmts.len() - source_prefix.cf_stmts;
     if (stmt_len > lir_defs.max_cf_stmt_count - bases.cf_stmts) return error.OutOfMemory;
@@ -877,9 +943,8 @@ pub fn appendBodyShardWithJoinRelocation(
     const source_string_bytes = source.strings.encodedBytesFrom(source_prefix.string_bytes);
     const source_string_entries = source.stringEntryCountFrom(source_prefix.string_bytes) orelse
         return error.InvalidBodyPrefix;
-    if (source_string_bytes.len > std.math.maxInt(u32) - bases.string_bytes) {
-        return error.OutOfMemory;
-    }
+    const source_string_len = std.math.cast(u32, source_string_bytes.len) orelse return error.OutOfMemory;
+    _ = std.math.add(u32, bases.string_bytes, source_string_len) catch return error.OutOfMemory;
 
     // Reserve every destination before the first append. Parallel metadata
     // arrays are reserved and appended alongside their owner arrays.
@@ -902,7 +967,6 @@ pub fn appendBodyShardWithJoinRelocation(
     try self.join_points.ensureUnusedCapacity(self.allocator, source.join_points.len() - source_prefix.join_points);
     try self.locals.ensureUnusedCapacity(self.allocator, local_len);
     try self.local_names.ensureUnusedCapacity(self.allocator, local_len);
-    try self.local_descs.ensureUnusedCapacity(self.allocator, source.local_descs.len() - source_prefix.local_descs);
     try self.local_ids.ensureUnusedCapacity(self.allocator, source.local_ids.len() - source_prefix.local_ids);
     try self.u64s.ensureUnusedCapacity(self.allocator, source.u64s.len() - source_prefix.u64s);
     try self.u32s.ensureUnusedCapacity(self.allocator, source.u32s.len() - source_prefix.u32s);
@@ -921,61 +985,97 @@ pub fn appendBodyShardWithJoinRelocation(
         ));
         self.string_builder.registerExistingAssumeCapacity(&self.strings, destination_id);
     }
-    for (source.inline_scopes.unsafeRawItemsForView()[source_prefix.inline_scopes..]) |item| {
-        self.inline_scopes.appendAssumeCapacity(
-            relocateBodyValue(InlineScope, item, prefix, bases),
-        );
+    self.inline_scopes.addManyUninitializedAssumeCapacity(source.inline_scopes.len() - source_prefix.inline_scopes);
+    self.local_ids.addManyUninitializedAssumeCapacity(source.local_ids.len() - source_prefix.local_ids);
+    self.u64s.addManyUninitializedAssumeCapacity(source.u64s.len() - source_prefix.u64s);
+    self.u32s.addManyUninitializedAssumeCapacity(source.u32s.len() - source_prefix.u32s);
+    self.erased_call_arg_plans.addManyUninitializedAssumeCapacity(source.erased_call_arg_plans.len() - source_prefix.erased_call_arg_plans);
+    inline for (0..stmt_row_column_count) |column| {
+        self.stmt_rows[column].addManyUninitializedAssumeCapacity(source.stmt_rows[column].len() - source_prefix.stmt_rows[column]);
     }
-    const local_ids = source.local_ids.unsafeRawItemsForView();
-    for (local_ids[source_prefix.local_ids..]) |item| self.local_ids.appendAssumeCapacity(relocateBodyValue(LocalId, item, prefix, bases));
-    self.u64s.appendSliceAssumeCapacity(source.u64s.unsafeRawItemsForView()[source_prefix.u64s..]);
-    self.u32s.appendSliceAssumeCapacity(source.u32s.unsafeRawItemsForView()[source_prefix.u32s..]);
-    for (source.erased_call_arg_plans.unsafeRawItemsForView()[source_prefix.erased_call_arg_plans..]) |item| self.erased_call_arg_plans.appendAssumeCapacity(relocateBodyValue(ErasedCallArgsPlan, item, prefix, bases));
-    inline for (stmt_row_types, 0..) |Row, column| {
-        for (source.stmt_rows[column].unsafeRawItemsForView()[source_prefix.stmt_rows[column]..]) |item| {
-            self.stmt_rows[column].appendAssumeCapacity(relocateBodyValue(Row, item, prefix, bases));
-        }
-    }
-    for (source.locals.unsafeRawItemsForView()[source_prefix.locals..]) |item| self.locals.appendAssumeCapacity(relocateBodyValue(StoredLocal, item, prefix, bases));
-    for (source.local_descs.unsafeRawItemsForView()[source_prefix.local_descs..]) |item| self.local_descs.appendAssumeCapacity(relocateBodyValue(lir_defs.BoxyDescRef, item, prefix, bases));
-    for (source.local_names.unsafeRawItemsForView()[source_prefix.locals..]) |name| {
-        self.local_names.appendAssumeCapacity(
-            if (name == no_local_name)
-                no_local_name
-            else
-                @backingInt(relocateBodyValue(
-                    base.StringLiteral.Idx,
-                    @as(base.StringLiteral.Idx, @fromBackingInt(@intCast(name))),
-                    prefix,
-                    bases,
-                )),
-        );
-    }
-    for (source.cf_switch_branches.unsafeRawItemsForView()[source_prefix.cf_switch_branches..]) |item| self.cf_switch_branches.appendAssumeCapacity(relocateBodyValue(CFSwitchBranch, item, prefix, bases));
-    for (source.str_match_steps.unsafeRawItemsForView()[source_prefix.str_match_steps..]) |item| self.str_match_steps.appendAssumeCapacity(relocateBodyValue(StrMatchStep, item, prefix, bases));
-    for (source.str_match_arms.unsafeRawItemsForView()[source_prefix.str_match_arms..]) |item| self.str_match_arms.appendAssumeCapacity(relocateBodyValue(StrMatchArm, item, prefix, bases));
-    for (source.join_points.unsafeRawItemsForView()[source_prefix.join_points..]) |item| self.join_points.appendAssumeCapacity(relocateBodyValue(JoinPoint, item, prefix, bases));
-    for (source.cf_stmts.unsafeRawItemsForView()[source_prefix.cf_stmts..]) |item| self.cf_stmts.appendAssumeCapacity(relocateBodyValue(CFStmt, item, prefix, bases));
-    self.stmt_sources.appendSliceAssumeCapacity(source.stmt_sources.unsafeRawItemsForView()[source_prefix.stmt_sources..]);
-    for (source.cf_stmt_sources.unsafeRawItemsForView()[source_prefix.cf_stmts..]) |source_id| {
-        self.cf_stmt_sources.appendAssumeCapacity(relocateBodyValue(StmtSourceId, source_id, prefix, bases));
-    }
-    for (source.cf_stmt_inline_scopes.unsafeRawItemsForView()[source_prefix.cf_stmts..]) |scope| {
-        self.cf_stmt_inline_scopes.appendAssumeCapacity(
-            relocateBodyValue(InlineScopeId, scope, prefix, bases),
-        );
-    }
-    for (source.cf_stmt_origin_kinds.unsafeRawItemsForView()[source_prefix.cf_stmts..]) |kind| {
-        self.cf_stmt_origin_kinds.appendAssumeCapacity(
-            relocateBodyValue(StoredOriginKind, kind, prefix, bases),
-        );
-    }
+    self.locals.addManyUninitializedAssumeCapacity(local_len);
+    self.local_names.addManyUninitializedAssumeCapacity(local_len);
+    self.cf_switch_branches.addManyUninitializedAssumeCapacity(source.cf_switch_branches.len() - source_prefix.cf_switch_branches);
+    self.str_match_steps.addManyUninitializedAssumeCapacity(source.str_match_steps.len() - source_prefix.str_match_steps);
+    self.str_match_arms.addManyUninitializedAssumeCapacity(source.str_match_arms.len() - source_prefix.str_match_arms);
+    self.join_points.addManyUninitializedAssumeCapacity(source.join_points.len() - source_prefix.join_points);
+    self.cf_stmts.addManyUninitializedAssumeCapacity(stmt_len);
+    self.stmt_sources.addManyUninitializedAssumeCapacity(source.stmt_sources.len() - source_prefix.stmt_sources);
+    self.cf_stmt_sources.addManyUninitializedAssumeCapacity(stmt_len);
+    self.cf_stmt_inline_scopes.addManyUninitializedAssumeCapacity(stmt_len);
+    self.cf_stmt_origin_kinds.addManyUninitializedAssumeCapacity(stmt_len);
 
-    return .{
+    return .{ .shard = shard, .source_prefix = source_prefix, .appended = .{
         .relocation = bases,
         .root = if (root) |id| relocateBodyValue(CFStmtId, id, prefix, bases) else null,
         .frame_locals = relocateBodyValue(LocalSpan, frame_locals, prefix, bases),
-    };
+        .chunk = .{
+            .cf_stmts = .{ .start = bases.cf_stmts, .len = @intCast(stmt_len) },
+            .cf_switch_branches = .{ .start = bases.cf_switch_branches, .len = @intCast(source.cf_switch_branches.len() - source_prefix.cf_switch_branches) },
+            .str_match_arms = .{ .start = bases.str_match_arms, .len = @intCast(source.str_match_arms.len() - source_prefix.str_match_arms) },
+            .join_points = .{ .start = bases.join_points, .len = @intCast(source.join_points.len() - source_prefix.join_points) },
+        },
+    } };
+}
+
+/// Write the rows of a reserved body shard. The rows of different reserved
+/// shards are disjoint, so once every shard of a batch is reserved their
+/// fills may run on different threads; nothing may read the rows or grow the
+/// store until every fill has returned.
+pub fn fillReservedBodyShard(self: *Self, reserved: ReservedBodyShard) void {
+    const source = reserved.shard.store;
+    const prefix = reserved.shard.prefix;
+    const source_prefix = reserved.source_prefix;
+    const bases = reserved.appended.relocation;
+    for (source.inline_scopes.unsafeRawItemsForView()[source_prefix.inline_scopes..], self.inline_scopes.unsafeRawItemsMutForStore()[bases.inline_scopes..][0 .. source.inline_scopes.len() - source_prefix.inline_scopes]) |item, *slot| {
+        slot.* = relocateBodyValue(InlineScope, item, prefix, bases);
+    }
+    for (source.local_ids.unsafeRawItemsForView()[source_prefix.local_ids..], self.local_ids.unsafeRawItemsMutForStore()[bases.local_ids..][0 .. source.local_ids.len() - source_prefix.local_ids]) |item, *slot| {
+        slot.* = relocateBodyValue(LocalId, item, prefix, bases);
+    }
+    @memcpy(self.u64s.unsafeRawItemsMutForStore()[bases.u64s..][0 .. source.u64s.len() - source_prefix.u64s], source.u64s.unsafeRawItemsForView()[source_prefix.u64s..]);
+    @memcpy(self.u32s.unsafeRawItemsMutForStore()[bases.u32s..][0 .. source.u32s.len() - source_prefix.u32s], source.u32s.unsafeRawItemsForView()[source_prefix.u32s..]);
+    for (source.erased_call_arg_plans.unsafeRawItemsForView()[source_prefix.erased_call_arg_plans..], self.erased_call_arg_plans.unsafeRawItemsMutForStore()[bases.erased_call_arg_plans..][0 .. source.erased_call_arg_plans.len() - source_prefix.erased_call_arg_plans]) |item, *slot| {
+        slot.* = relocateBodyValue(ErasedCallArgsPlan, item, prefix, bases);
+    }
+    inline for (stmt_row_types, 0..) |Row, column| {
+        for (source.stmt_rows[column].unsafeRawItemsForView()[source_prefix.stmt_rows[column]..], self.stmt_rows[column].unsafeRawItemsMutForStore()[bases.stmt_rows[column]..][0 .. source.stmt_rows[column].len() - source_prefix.stmt_rows[column]]) |item, *slot| {
+            slot.* = relocateBodyValue(Row, item, prefix, bases);
+        }
+    }
+    const local_len = source.locals.len() - source_prefix.locals;
+    for (source.locals.unsafeRawItemsForView()[source_prefix.locals..], self.locals.unsafeRawItemsMutForStore()[bases.locals..][0..local_len]) |item, *slot| {
+        slot.* = relocateBodyValue(StoredLocal, item, prefix, bases);
+    }
+    for (source.local_names.unsafeRawItemsForView()[source_prefix.locals..], self.local_names.unsafeRawItemsMutForStore()[bases.locals..][0..local_len]) |name, *slot| {
+        slot.* = relocateBodyValue(base.StringLiteral.Idx, name, prefix, bases);
+    }
+    for (source.cf_switch_branches.unsafeRawItemsForView()[source_prefix.cf_switch_branches..], self.cf_switch_branches.unsafeRawItemsMutForStore()[bases.cf_switch_branches..][0 .. source.cf_switch_branches.len() - source_prefix.cf_switch_branches]) |item, *slot| {
+        slot.* = relocateBodyValue(CFSwitchBranch, item, prefix, bases);
+    }
+    for (source.str_match_steps.unsafeRawItemsForView()[source_prefix.str_match_steps..], self.str_match_steps.unsafeRawItemsMutForStore()[bases.str_match_steps..][0 .. source.str_match_steps.len() - source_prefix.str_match_steps]) |item, *slot| {
+        slot.* = relocateBodyValue(StrMatchStep, item, prefix, bases);
+    }
+    for (source.str_match_arms.unsafeRawItemsForView()[source_prefix.str_match_arms..], self.str_match_arms.unsafeRawItemsMutForStore()[bases.str_match_arms..][0 .. source.str_match_arms.len() - source_prefix.str_match_arms]) |item, *slot| {
+        slot.* = relocateBodyValue(StrMatchArm, item, prefix, bases);
+    }
+    for (source.join_points.unsafeRawItemsForView()[source_prefix.join_points..], self.join_points.unsafeRawItemsMutForStore()[bases.join_points..][0 .. source.join_points.len() - source_prefix.join_points]) |item, *slot| {
+        slot.* = relocateBodyValue(JoinPoint, item, prefix, bases);
+    }
+    const stmt_len = source.cf_stmts.len() - source_prefix.cf_stmts;
+    for (source.cf_stmts.unsafeRawItemsForView()[source_prefix.cf_stmts..], self.cf_stmts.unsafeRawItemsMutForStore()[bases.cf_stmts..][0..stmt_len]) |item, *slot| {
+        slot.* = relocateBodyValue(CFStmt, item, prefix, bases);
+    }
+    @memcpy(self.stmt_sources.unsafeRawItemsMutForStore()[bases.stmt_sources..][0 .. source.stmt_sources.len() - source_prefix.stmt_sources], source.stmt_sources.unsafeRawItemsForView()[source_prefix.stmt_sources..]);
+    for (source.cf_stmt_sources.unsafeRawItemsForView()[source_prefix.cf_stmts..], self.cf_stmt_sources.unsafeRawItemsMutForStore()[bases.cf_stmts..][0..stmt_len]) |source_id, *slot| {
+        slot.* = relocateBodyValue(StmtSourceId, source_id, prefix, bases);
+    }
+    for (source.cf_stmt_inline_scopes.unsafeRawItemsForView()[source_prefix.cf_stmts..], self.cf_stmt_inline_scopes.unsafeRawItemsMutForStore()[bases.cf_stmts..][0..stmt_len]) |scope, *slot| {
+        slot.* = relocateBodyValue(InlineScopeId, scope, prefix, bases);
+    }
+    for (source.cf_stmt_origin_kinds.unsafeRawItemsForView()[source_prefix.cf_stmts..], self.cf_stmt_origin_kinds.unsafeRawItemsMutForStore()[bases.cf_stmts..][0..stmt_len]) |kind, *slot| {
+        slot.* = relocateBodyValue(StoredOriginKind, kind, prefix, bases);
+    }
 }
 
 /// Guarded immutable span borrow for a named `LirStore` backing list.
@@ -988,16 +1088,16 @@ pub fn StoreSpanBorrowMut(comptime T: type, comptime field_name: []const u8) typ
     return GuardedList.BorrowSpanMut(T, "LirStore." ++ field_name);
 }
 
+/// Producer-owned execution capability, retained in serialized images.
+runtime_contract: lir_defs.RuntimeContract = .specialized,
+
 cf_stmts: GuardedList.List(CFStmt, "LirStore.cf_stmts"),
 cf_switch_branches: GuardedList.List(CFSwitchBranch, "LirStore.cf_switch_branches"),
 str_match_steps: GuardedList.List(StrMatchStep, "LirStore.str_match_steps"),
 str_match_arms: GuardedList.List(StrMatchArm, "LirStore.str_match_arms"),
 join_points: GuardedList.List(JoinPoint, "LirStore.join_points"),
-/// Per local: its layout and, when it has one, its Boxy descriptor's row in
-/// `local_descs`.
+/// Per local: its layout.
 locals: GuardedList.List(StoredLocal, "LirStore.locals"),
-/// Boxy descriptors of the locals that have one.
-local_descs: GuardedList.List(lir_defs.BoxyDescRef, "LirStore.local_descs"),
 local_ids: GuardedList.List(LocalId, "LirStore.local_ids"),
 u64s: GuardedList.List(u64, "LirStore.u64s"),
 u32s: GuardedList.List(u32, "LirStore.u32s"),
@@ -1006,13 +1106,11 @@ erased_call_arg_plans: GuardedList.List(ErasedCallArgsPlan, "LirStore.erased_cal
 /// entry, named by `LIR.StmtRowId`s held in statements.
 stmt_rows: StmtRowColumns,
 proc_specs: GuardedList.List(LirProcSpec, "LirStore.proc_specs"),
+/// Every procedure's body chunks (`procBodyChunks`), each procedure's in one
+/// span named by its `LirProcSpec.body_chunks`.
+body_chunks: GuardedList.List(BodyChunk, "LirStore.body_chunks"),
 strings: base.StringLiteral.Store,
-/// Boxy semantic names and their transient insertion index.
-boxy_names: @import("BoxyNames.zig") = .{},
 string_builder: base.StringLiteral.BuilderState,
-/// Retained in the serialized store layout; body shards now keep it enabled
-/// because their strings are relocated during ordered commit.
-strings_insertable: bool,
 allocator: Allocator,
 next_synthetic_symbol: u64,
 /// Source file table (module display names) for `SourceLoc.file`, flattened
@@ -1029,11 +1127,13 @@ source_file_qualified_ends: GuardedList.List(u32, "LirStore.source_file_qualifie
 /// comparisons ("does this failed statement belong to the finalized
 /// module?") must use these, never names.
 source_file_identities: GuardedList.List([32]u8, "LirStore.source_file_identities"),
-/// Checked artifact key bytes of each `LoweringModuleId`, written only through
-/// `Program.Result`'s lowering-module table, so code generation can name a
-/// statement's owning module in identities that stay meaningful in every
-/// compilation.
-lowering_module_keys: GuardedList.List([32]u8, "LirStore.lowering_module_keys"),
+/// The identity code generation names each `LoweringModuleId` by in failure
+/// meanings (`failureMeaning`), written only through `Program.Result`'s
+/// lowering-module table: the checked artifact key in a program, and in a
+/// module unit the module's link name, which the unit's object key covers, so
+/// an object reused across compilations names no module by an identity that
+/// changed without changing its key (design.md "Per-Module Output").
+lowering_module_identities: GuardedList.List([32]u8, "LirStore.lowering_module_identities"),
 /// Source location and checked source region per statement, parallel to
 /// `cf_stmts`, as a row of `stmt_sources`. Reference-count statements always
 /// record `SourceLoc.none` and `Region.zero`; they have no source counterpart.
@@ -1055,15 +1155,22 @@ inline_scopes: GuardedList.List(InlineScope, "LirStore.inline_scopes"),
 body_coordinator: ?*const Self,
 /// Logical lengths occupied by `body_coordinator` in a body worker.
 body_prefix: BodyPrefix,
+/// A body worker's synthetic symbol counter when it was cloned: a worker
+/// allocates none, since symbol identities have no body-shard relocation
+/// domain, while its coordinator may allocate them before the worker's
+/// suffix is appended.
+body_symbol_base: u64 = 0,
 /// Private mutable prefix rows for an opt-in procedure rewrite.
 proc_rewrite: ?ProcRewrite = null,
 /// Source location per proc, parallel to `proc_specs`.
 proc_locs: GuardedList.List(base.SourceLoc, "LirStore.proc_locs"),
-/// Source-level debug names for procs that have source names.
-proc_debug_names: GuardedList.List(ProcDebugName, "LirStore.proc_debug_names"),
+/// Source-level debug name per proc, parallel to `proc_specs`: the name to
+/// use when presenting a specialized LIR proc in debug output, or `.none`
+/// for a proc with no source name.
+proc_debug_names: GuardedList.List(base.StringLiteral.Idx, "LirStore.proc_debug_names"),
 /// Source-level name per local, parallel to `locals`: an index into
-/// `strings`, or `no_local_name` for compiler-generated temporaries.
-local_names: GuardedList.List(u32, "LirStore.local_names"),
+/// `strings`, or `.none` for compiler-generated temporaries.
+local_names: GuardedList.List(base.StringLiteral.Idx, "LirStore.local_names"),
 /// Active procedure-construction scope. Never persisted in LIR images or
 /// transferred into another body worker; completed proofs live in LIR itself.
 tail_call_builder: ?*TailCallBuilder = null,
@@ -1074,6 +1181,9 @@ tail_call_builder: ?*TailCallBuilder = null,
 /// The row of `stmt_sources` holding each source this store added. Never
 /// persisted.
 stmt_source_rows: std.AutoHashMapUnmanaged(StmtSource, StmtSourceId) = .empty,
+/// The source `internStmtSource` last interned and the row it returned,
+/// which stays that source's row until `stmt_source_rows` is cleared.
+last_stmt_source: ?struct { source: StmtSource, id: StmtSourceId } = null,
 rc_effect_rows: std.AutoHashMapUnmanaged(lir_defs.LowLevel.RcEffect, lir_defs.StmtRowId(lir_defs.LowLevel.RcEffect)) = .empty,
 /// Shapes of the statements appended to this store since the accumulator was
 /// last reset: the body being lowered, or a procedure rewrite's additions.
@@ -1088,16 +1198,15 @@ pub fn init(allocator: Allocator) Self {
         .str_match_arms = .empty,
         .join_points = .empty,
         .locals = .empty,
-        .local_descs = .empty,
         .local_ids = .empty,
         .u64s = .empty,
         .u32s = .empty,
         .erased_call_arg_plans = .empty,
         .stmt_rows = emptyStmtRows(),
         .proc_specs = .empty,
+        .body_chunks = .empty,
         .strings = base.StringLiteral.Store{},
         .string_builder = .{},
-        .strings_insertable = true,
         .allocator = allocator,
         .next_synthetic_symbol = 0xf000_0000_0000_0000,
         .source_file_bytes = .empty,
@@ -1105,7 +1214,7 @@ pub fn init(allocator: Allocator) Self {
         .source_file_qualified_bytes = .empty,
         .source_file_qualified_ends = .empty,
         .source_file_identities = .empty,
-        .lowering_module_keys = .empty,
+        .lowering_module_identities = .empty,
         .cf_stmt_sources = .empty,
         .stmt_sources = .empty,
         .cf_stmt_inline_scopes = .empty,
@@ -1137,21 +1246,16 @@ pub fn releaseCode(self: *Self) void {
     if (self.body_coordinator != null) base.invariant("{s}", .{"LIR store invariant violated: a body shard cannot release program code"});
     for (0..self.proc_specs.len()) |index| {
         const spec = self.proc_specs.getPtrImmediate(@intCast(index));
-        spec.body = null;
+        spec.body = .none;
+        spec.body_chunks = .empty();
         spec.args = LocalSpan.empty();
         spec.frame_locals = LocalSpan.empty();
         spec.join_points = JoinPointSpan.empty();
-        spec.erased_reuse_arg = null;
-        spec.erased_capture_arg = null;
-        spec.runtime_ret_desc = null;
-        spec.erased_call_args = null;
-        spec.tail_calls = null;
+        spec.erased_reuse_arg = .none;
+        spec.erased_capture_arg = .none;
+        spec.erased_call_args = .none;
+        spec.tail_calls = .none;
         spec.tail_transform = .none;
-        // A descriptor that names a frame local names released storage; a
-        // static or runtime descriptor source is ordinary metadata.
-        if (spec.ret_desc) |ret_desc| {
-            if (ret_desc.localOrNull() != null) spec.ret_desc = null;
-        }
     }
     inline for (.{
         "cf_stmts",
@@ -1160,7 +1264,6 @@ pub fn releaseCode(self: *Self) void {
         "str_match_arms",
         "join_points",
         "locals",
-        "local_descs",
         "local_ids",
         "u64s",
         "u32s",
@@ -1170,6 +1273,7 @@ pub fn releaseCode(self: *Self) void {
         "cf_stmt_inline_scopes",
         "cf_stmt_origin_kinds",
         "local_names",
+        "body_chunks",
     }) |field| {
         @field(self, field).deinit(self.allocator);
         @field(self, field) = .empty;
@@ -1180,6 +1284,7 @@ pub fn releaseCode(self: *Self) void {
     }
     self.rc_effect_rows.clearAndFree(self.allocator);
     self.stmt_source_rows.clearAndFree(self.allocator);
+    self.last_stmt_source = null;
 }
 
 /// Releases all storage owned by this LIR store.
@@ -1192,22 +1297,21 @@ pub fn deinit(self: *Self) void {
     self.str_match_arms.deinit(self.allocator);
     self.join_points.deinit(self.allocator);
     self.locals.deinit(self.allocator);
-    self.local_descs.deinit(self.allocator);
     self.local_ids.deinit(self.allocator);
     self.u64s.deinit(self.allocator);
     self.u32s.deinit(self.allocator);
     self.erased_call_arg_plans.deinit(self.allocator);
     inline for (0..stmt_row_column_count) |column| self.stmt_rows[column].deinit(self.allocator);
     self.proc_specs.deinit(self.allocator);
+    self.body_chunks.deinit(self.allocator);
     self.string_builder.deinit(self.allocator);
     self.strings.deinit(self.allocator);
-    self.boxy_names.deinit(self.allocator);
     self.source_file_bytes.deinit(self.allocator);
     self.source_file_ends.deinit(self.allocator);
     self.source_file_qualified_bytes.deinit(self.allocator);
     self.source_file_qualified_ends.deinit(self.allocator);
     self.source_file_identities.deinit(self.allocator);
-    self.lowering_module_keys.deinit(self.allocator);
+    self.lowering_module_identities.deinit(self.allocator);
     self.cf_stmt_sources.deinit(self.allocator);
     self.stmt_sources.deinit(self.allocator);
     self.stmt_source_rows.deinit(self.allocator);
@@ -1219,9 +1323,6 @@ pub fn deinit(self: *Self) void {
     self.local_names.deinit(self.allocator);
 }
 
-/// Sentinel in `local_names` for locals with no source-level name.
-pub const no_local_name: u32 = std.math.maxInt(u32);
-
 /// Record the source-level name of a local (empty means none).
 pub fn setLocalName(self: *Self, id: LocalId, name: []const u8) Allocator.Error!void {
     if (name.len == 0) return;
@@ -1231,27 +1332,33 @@ pub fn setLocalName(self: *Self, id: LocalId, name: []const u8) Allocator.Error!
         raw - self.body_prefix.locals
     else
         raw;
-    self.local_names.set(local_index, @backingInt(idx));
+    self.local_names.set(local_index, idx);
 }
 
 /// Source-level name of a local, or null for compiler-generated temporaries.
 pub fn localName(self: *const Self, id: LocalId) ?[]const u8 {
-    const raw = self.getLocalNameRaw(id);
-    if (raw == no_local_name) return null;
-    return self.getString(@fromBackingInt(@intCast(raw)));
+    const name = self.getLocalNameRaw(id);
+    if (name == .none) return null;
+    return self.getString(name);
 }
 
 /// Record the source-level debug name of a proc.
 pub fn setProcDebugName(self: *Self, id: LirProcSpecId, name: []const u8) Allocator.Error!void {
     if (name.len == 0) return;
-    try self.setProcDebugNameIndex(id, try self.insertString(name));
+    self.setProcDebugNameIndex(id, try self.insertString(name));
+}
+
+/// Record the source location of a proc added before its body was known.
+pub fn setProcLoc(self: *Self, id: LirProcSpecId, loc: base.SourceLoc) void {
+    self.assertBodyMetadataImmutable();
+    self.proc_locs.set(@backingInt(id), loc);
 }
 
 /// Copy proc source metadata from one proc to another, for compiler-generated variants.
 pub fn copyProcDebugInfo(self: *Self, dst: LirProcSpecId, src: LirProcSpecId) Allocator.Error!void {
     self.proc_locs.set(@backingInt(dst), self.proc_locs.get(@backingInt(src)));
     if (self.procDebugNameIndex(src)) |idx| {
-        try self.setProcDebugNameIndex(dst, idx);
+        self.setProcDebugNameIndex(dst, idx);
     }
 }
 
@@ -1282,22 +1389,14 @@ pub fn procDebugNameString(self: *const Self, id: LirProcSpecId) base.StringLite
 }
 
 fn procDebugNameIndex(self: *const Self, id: LirProcSpecId) ?base.StringLiteral.Idx {
-    const proc = @backingInt(id);
-    for (self.proc_debug_names.unsafeRawItemsForView()) |entry| {
-        if (entry.proc == proc) return entry.string;
-    }
-    return null;
+    if (self.body_coordinator) |coordinator| return coordinator.procDebugNameIndex(id);
+    const string = self.proc_debug_names.get(@backingInt(id));
+    return if (string == base.StringLiteral.Idx.none) null else string;
 }
 
-fn setProcDebugNameIndex(self: *Self, id: LirProcSpecId, string: base.StringLiteral.Idx) Allocator.Error!void {
-    const proc = @backingInt(id);
-    for (self.proc_debug_names.unsafeRawItemsMutForStore()) |*entry| {
-        if (entry.proc == proc) {
-            entry.string = string;
-            return;
-        }
-    }
-    try self.proc_debug_names.append(self.allocator, .{ .proc = proc, .string = string });
+fn setProcDebugNameIndex(self: *Self, id: LirProcSpecId, string: base.StringLiteral.Idx) void {
+    std.debug.assert(self.body_coordinator == null);
+    self.proc_debug_names.set(@backingInt(id), string);
 }
 
 /// Copies the source file table from a lowering stage's program.
@@ -1345,12 +1444,12 @@ pub fn failureMeaning(self: *const Self, stmt: CFStmtId) ?lir_defs.FailureMeanin
         .crash => |crash| crash: {
             if (crash.checked_error) break :crash .checked_error;
             const extra = self.stmtRowOrDefault(crash.extra);
-            if (extra.failed_value) |value| break :crash .{ .failed_value = .{ .module = self.loweringModuleKey(value.owner), .producer = value.producer } };
-            if (extra.literal_rejection) |site| break :crash .{ .literal_rejection = .{ .module = self.loweringModuleKey(site.owner), .checked_expr = site.checked_expr, .kind = site.kind } };
+            if (extra.failed_value) |value| break :crash .{ .failed_value = .{ .module = self.loweringModuleIdentity(value.owner), .producer = value.producer } };
+            if (extra.literal_rejection) |site| break :crash .{ .literal_rejection = .{ .module = self.loweringModuleIdentity(site.owner), .node = site.node, .kind = site.kind } };
             break :crash null;
         },
         .comptime_exhaustiveness_failed => |failed| .{ .exhaustiveness = .{
-            .module = self.loweringModuleKey(failed.owner),
+            .module = self.loweringModuleIdentity(failed.owner),
             .checked_site = failed.checked_site,
         } },
         .init_uninitialized,
@@ -1359,19 +1458,6 @@ pub fn failureMeaning(self: *const Self, stmt: CFStmtId) ?lir_defs.FailureMeanin
         .assign_call,
         .assign_call_erased,
         .assign_packed_erased_fn,
-        .assign_boxy_desc_ref,
-        .assign_boxy_dict_ref,
-        .assign_boxy_box,
-        .assign_boxy_record_update,
-        .assign_boxy_unbox,
-        .assign_boxy_adapt,
-        .assign_boxy_inspect,
-        .assign_boxy_eq,
-        .assign_boxy_hash,
-        .assign_boxy_tag,
-        .assign_boxy_tag_payload,
-        .boxy_tag_match,
-        .assign_call_dict,
         .assign_low_level,
         .assign_list,
         .assign_struct,
@@ -1379,6 +1465,7 @@ pub fn failureMeaning(self: *const Self, stmt: CFStmtId) ?lir_defs.FailureMeanin
         .store_struct,
         .store_tag,
         .set_local,
+        .dyn,
         .debug,
         .expect,
         .expect_err,
@@ -1399,9 +1486,9 @@ pub fn failureMeaning(self: *const Self, stmt: CFStmtId) ?lir_defs.FailureMeanin
 }
 
 /// Checked artifact key bytes of one lowering module.
-pub fn loweringModuleKey(self: *const Self, module: lir_defs.LoweringModuleId) [32]u8 {
-    if (self.body_coordinator) |coordinator| return coordinator.loweringModuleKey(module);
-    return self.lowering_module_keys.get(@backingInt(module));
+pub fn loweringModuleIdentity(self: *const Self, module: lir_defs.LoweringModuleId) [32]u8 {
+    if (self.body_coordinator) |coordinator| return coordinator.loweringModuleIdentity(module);
+    return self.lowering_module_identities.get(@backingInt(module));
 }
 
 /// Deep module content identity of one source file table entry. Use this
@@ -1423,8 +1510,8 @@ pub const StmtSource = struct {
 fn stmtSourceId(self: *const Self, id: CFStmtId) StmtSourceId {
     const index = @backingInt(id);
     if (self.proc_rewrite) |*rewrite| {
-        if (rewrite.cf_stmts.keys.lookup(index)) |private| {
-            if (rewrite.cf_stmt_sources.owned(private)) return rewrite.cf_stmt_sources.rows.get(private);
+        if (rewrite.cf_stmt_sources.owned()) {
+            if (rewrite.preparedStmt(self.body_prefix.cf_stmts, index)) |private| return rewrite.cf_stmt_sources.rows.get(private);
         }
     }
     if (self.body_coordinator) |coordinator| {
@@ -1445,6 +1532,17 @@ fn stmtSource(self: *const Self, id: StmtSourceId) StmtSource {
 
 /// The row holding `source`, adding one when no visible row does.
 fn internStmtSource(self: *Self, source: StmtSource) Allocator.Error!StmtSourceId {
+    // A producer states one source for a run of statements, so the row the
+    // last call returned answers most calls without a lookup.
+    if (self.last_stmt_source) |last| {
+        if (last.source.region.eq(source.region) and std.meta.eql(last.source.loc, source.loc)) return last.id;
+    }
+    const id = try self.lookupOrAddStmtSource(source);
+    self.last_stmt_source = .{ .source = source, .id = id };
+    return id;
+}
+
+fn lookupOrAddStmtSource(self: *Self, source: StmtSource) Allocator.Error!StmtSourceId {
     if (self.body_coordinator) |coordinator| {
         // A body worker reads its frozen coordinator's rows.
         if (coordinator.stmt_source_rows.get(source)) |existing| return existing;
@@ -1453,9 +1551,9 @@ fn internStmtSource(self: *Self, source: StmtSource) Allocator.Error!StmtSourceI
     if (entry.found_existing) return entry.value_ptr.*;
     errdefer self.stmt_source_rows.removeByPtr(entry.key_ptr);
     const index = self.stmt_sources.len() + if (self.body_coordinator != null) self.body_prefix.stmt_sources else 0;
-    if (index > std.math.maxInt(u32)) return error.OutOfMemory;
+    const index32 = std.math.cast(u32, index) orelse return error.OutOfMemory;
     try self.stmt_sources.append(self.allocator, source);
-    entry.value_ptr.* = @fromBackingInt(@intCast(index));
+    entry.value_ptr.* = @fromBackingInt(index32);
     return entry.value_ptr.*;
 }
 
@@ -1468,8 +1566,8 @@ pub fn stmtLoc(self: *const Self, id: CFStmtId) base.SourceLoc {
 pub fn stmtInlineScope(self: *const Self, id: CFStmtId) InlineScopeId {
     const index = @backingInt(id);
     if (self.proc_rewrite) |*rewrite| {
-        if (rewrite.cf_stmts.keys.lookup(index)) |private| {
-            if (rewrite.cf_stmt_inline_scopes.owned(private)) return rewrite.cf_stmt_inline_scopes.rows.get(private);
+        if (rewrite.cf_stmt_inline_scopes.owned()) {
+            if (rewrite.preparedStmt(self.body_prefix.cf_stmts, index)) |private| return rewrite.cf_stmt_inline_scopes.rows.get(private);
         }
     }
     if (self.body_coordinator) |coordinator| {
@@ -1481,7 +1579,7 @@ pub fn stmtInlineScope(self: *const Self, id: CFStmtId) InlineScopeId {
 
 /// Retrieve one virtual source frame.
 pub fn inlineScope(self: *const Self, id: InlineScopeId) InlineScope {
-    const index = @backingInt(id);
+    const index = id.row();
     if (self.body_coordinator) |coordinator| {
         if (index < self.body_prefix.inline_scopes) return coordinator.inlineScope(id);
         return self.inline_scopes.get(index - self.body_prefix.inline_scopes);
@@ -1496,9 +1594,9 @@ pub fn bodyOwnedInlineScopeCount(self: *const Self) usize {
 
 /// Intern one virtual source frame and return its identifier.
 pub fn addInlineScope(self: *Self, scope: InlineScope) Allocator.Error!InlineScopeId {
-    const id: InlineScopeId = @fromBackingInt(@intCast(@as(u32, @intCast(
+    const id: InlineScopeId = .fromRow(@intCast(
         self.inline_scopes.len() + if (self.body_coordinator != null) self.body_prefix.inline_scopes else 0,
-    ))));
+    ));
     try self.inline_scopes.append(self.allocator, scope);
     return id;
 }
@@ -1512,8 +1610,8 @@ pub fn stmtRegion(self: *const Self, id: CFStmtId) base.Region {
 pub fn stmtOriginKind(self: *const Self, id: CFStmtId) OriginKind {
     const index = @backingInt(id);
     if (self.proc_rewrite) |*rewrite| {
-        if (rewrite.cf_stmts.keys.lookup(index)) |private| {
-            if (rewrite.cf_stmt_origin_kinds.owned(private)) return rewrite.cf_stmt_origin_kinds.rows.get(private).unpack();
+        if (rewrite.cf_stmt_origin_kinds.owned()) {
+            if (rewrite.preparedStmt(self.body_prefix.cf_stmts, index)) |private| return rewrite.cf_stmt_origin_kinds.rows.get(private).unpack();
         }
     }
     if (self.body_coordinator) |coordinator| {
@@ -1526,9 +1624,26 @@ pub fn stmtOriginKind(self: *const Self, id: CFStmtId) OriginKind {
 /// Complete provenance of a statement. Rewrites and copies pass this value to
 /// the statement they create in place of the one they replace.
 pub fn stmtOrigin(self: *const Self, id: CFStmtId) StmtOrigin {
+    if (self.proc_rewrite) |*rewrite| {
+        // `replaceCFStmt` writes the three provenance columns together, so
+        // one position lookup serves all of them.
+        if (rewrite.cf_stmt_sources.owned()) {
+            if (rewrite.preparedStmt(self.body_prefix.cf_stmts, @backingInt(id))) |private| {
+                std.debug.assert(rewrite.cf_stmt_inline_scopes.owned() and rewrite.cf_stmt_origin_kinds.owned());
+                const source = self.stmtSource(rewrite.cf_stmt_sources.rows.get(private));
+                return .{
+                    .loc = source.loc,
+                    .region = source.region,
+                    .inline_scope = rewrite.cf_stmt_inline_scopes.rows.get(private),
+                    .kind = rewrite.cf_stmt_origin_kinds.rows.get(private).unpack(),
+                };
+            }
+        }
+    }
+    const source = self.stmtSource(self.stmtSourceId(id));
     return .{
-        .loc = self.stmtLoc(id),
-        .region = self.stmtRegion(id),
+        .loc = source.loc,
+        .region = source.region,
         .inline_scope = self.stmtInlineScope(id),
         .kind = self.stmtOriginKind(id),
     };
@@ -1544,9 +1659,10 @@ pub fn procLoc(self: *const Self, id: LirProcSpecId) base.SourceLoc {
 /// `existing` stored items. Storage past 32-bit positions has exhausted the
 /// representable memory.
 fn spanRange(existing: usize, count: usize) Allocator.Error!struct { start: u32, len: u32 } {
-    const end = std.math.add(usize, existing, count) catch return error.OutOfMemory;
-    if (end > std.math.maxInt(u32)) return error.OutOfMemory;
-    return .{ .start = @intCast(existing), .len = @intCast(count) };
+    const start = std.math.cast(u32, existing) orelse return error.OutOfMemory;
+    const len = std.math.cast(u32, count) orelse return error.OutOfMemory;
+    _ = std.math.add(u32, start, len) catch return error.OutOfMemory;
+    return .{ .start = start, .len = len };
 }
 
 /// Appends `values` to the `field` backing list and returns the span that
@@ -1574,8 +1690,12 @@ inline fn borrowStoreSpan(self: *const Self, comptime T: type, comptime field: [
 /// private copies of, which take precedence.
 inline fn borrowRewritableStoreSpan(self: *const Self, comptime T: type, comptime field: []const u8, comptime getter: anytype, span: anytype) StoreSpanBorrow(T, field) {
     if (self.proc_rewrite) |*rewrite| {
-        if (@field(rewrite, field).index(span.start, span.len)) |private| {
-            if (@field(rewrite, field).owned(private)) return @field(rewrite, field).data.rows.borrowSpan(private, span.len);
+        if (@field(rewrite, field).owned()) {
+            if (rewrite.preparedSpan(field, span.start, span.len)) |private| return @field(rewrite, field).rows.borrowSpan(private, span.len);
+        } else if (builtin.mode == .debug) {
+            // `preparedSpan` checks that a span starting at a prepared row
+            // was prepared whole.
+            _ = rewrite.preparedSpan(field, span.start, span.len);
         }
     }
     return self.borrowStoreSpan(T, field, getter, span);
@@ -1588,8 +1708,10 @@ inline fn borrowStoreSpanMut(self: *Self, comptime T: type, comptime field: []co
     if (span.len == 0) return @field(self, field).borrowSpanMut(0, 0);
     if (self.body_coordinator != null and span.start < @field(self.body_prefix, field)) {
         if (self.proc_rewrite) |*rewrite| {
-            const private = @field(rewrite, field).mark(self.body_coordinator.?, span.start, span.len);
-            return @field(rewrite, field).data.rows.borrowSpanMut(private, span.len);
+            const private = rewrite.preparedSpan(field, span.start, span.len) orelse
+                base.invariant("{s}", .{"LirStore invariant violated: unprepared prefix mutation"});
+            @field(rewrite, field).mark(rewrite.chunks, self.body_coordinator.?, private, span.len);
+            return @field(rewrite, field).rows.borrowSpanMut(private, span.len);
         }
         self.assertBodyMetadataImmutable();
     }
@@ -1604,23 +1726,6 @@ pub fn freshSyntheticSymbol(self: *Self) Symbol {
     return symbol;
 }
 
-fn boxyNameCount(self: *const Self) u32 {
-    if (self.body_coordinator) |coordinator| return coordinator.boxyNameCount();
-    return self.boxy_names.count();
-}
-
-/// Assigns a Boxy identity without inserting bytes into the literal store.
-pub fn insertBoxyName(self: *Self, text: []const u8) Allocator.Error!lir_defs.BoxyNameId {
-    self.assertBodyMetadataImmutable();
-    return self.boxy_names.insert(self.allocator, text);
-}
-
-/// Resolves a Boxy name in the same identity domain used by generated code.
-pub fn getBoxyName(self: *const Self, id: lir_defs.BoxyNameId) []const u8 {
-    if (self.body_coordinator) |coordinator| return coordinator.getBoxyName(id);
-    return self.boxy_names.get(id);
-}
-
 /// Interns a string literal in the store-level string table.
 pub fn insertString(self: *Self, text: []const u8) Allocator.Error!base.StringLiteral.Idx {
     return try self.insertStringAligned(text, 1);
@@ -1628,7 +1733,6 @@ pub fn insertString(self: *Self, text: []const u8) Allocator.Error!base.StringLi
 
 /// Interns string backing bytes with the requested minimum alignment.
 pub fn insertStringAligned(self: *Self, text: []const u8, alignment: u32) Allocator.Error!base.StringLiteral.Idx {
-    self.assertStringsInsertable();
     const local = try self.string_builder.insertAligned(&self.strings, self.allocator, text, alignment);
     if (self.body_coordinator == null) return local;
     return @fromBackingInt(@intCast(std.math.add(
@@ -1674,7 +1778,7 @@ pub fn insertStringViewAligned(
 pub fn getString(self: *const Self, idx: base.StringLiteral.Idx) []const u8 {
     const raw = @backingInt(idx);
     if (self.body_coordinator) |coordinator| {
-        if (raw < self.body_prefix.string_bytes) return coordinator.getString(idx);
+        if (idx.isInPrefix(self.body_prefix.string_bytes)) return coordinator.getString(idx);
         return self.strings.get(@fromBackingInt(@intCast(raw - self.body_prefix.string_bytes)));
     }
     return self.strings.get(idx);
@@ -1696,27 +1800,29 @@ pub fn getStringLiteralBacking(self: *const Self, literal: lir_defs.StrLiteral) 
     return self.getString(literal.backing);
 }
 
-fn assertStringsInsertable(self: *const Self) void {
-    if (self.strings_insertable) return;
-    base.invariant("LirStore invariant violated: attempted to insert into frozen string literal store", .{});
-}
-
 fn assertBodyMetadataImmutable(self: *const Self) void {
     if (self.body_coordinator == null) return;
     base.invariant("LirStore invariant violated: attempted to mutate coordinator metadata from body worker", .{});
 }
 
-/// A row in `local_descs`.
-pub const LocalDescId = enum(u32) {
-    none = std.math.maxInt(u32),
-    _,
-};
-
-/// A local as the store keeps it: the layout every consumer reads, and the
-/// row of its Boxy descriptor, which only Boxy programs have.
+/// A local as the store keeps it: the layout every consumer reads and, for a
+/// dynamic local, its descriptor local and storage (`LIR.DynLocal`).
 pub const StoredLocal = struct {
     layout_idx: layout.Idx,
-    desc: LocalDescId = .none,
+    /// The descriptor local of a dynamic local; absent otherwise.
+    dyn_desc: collections.OptionalId(LocalId) = .none,
+    dyn_storage: lir_defs.DynStorage = .frame,
+    product: lir_defs.StmtRowId(lir_defs.ProductShape) = .none,
+
+    fn fromLocal(local: Local) StoredLocal {
+        const dyn = local.dyn orelse return .{ .layout_idx = local.layout_idx };
+        return .{ .layout_idx = local.layout_idx, .dyn_desc = .some(dyn.desc), .dyn_storage = dyn.storage, .product = local.product };
+    }
+
+    pub fn toLocal(self: StoredLocal) Local {
+        const desc = self.dyn_desc.get() orelse return .{ .layout_idx = self.layout_idx };
+        return .{ .layout_idx = self.layout_idx, .dyn = .{ .desc = desc, .storage = self.dyn_storage }, .product = self.product };
+    }
 };
 
 /// Registers one LIR local and returns its id.
@@ -1724,62 +1830,9 @@ pub fn addLocal(self: *Self, local: Local) Allocator.Error!LocalId {
     const idx = self.locals.len() + if (self.body_coordinator != null) self.body_prefix.locals else 0;
     try self.locals.ensureUnusedCapacity(self.allocator, 1);
     try self.local_names.ensureUnusedCapacity(self.allocator, 1);
-    const desc: LocalDescId = if (local.boxy_desc) |boxy_desc| try self.addLocalDesc(boxy_desc) else .none;
-    self.locals.appendAssumeCapacity(.{ .layout_idx = local.layout_idx, .desc = desc });
-    self.local_names.appendAssumeCapacity(no_local_name);
+    self.locals.appendAssumeCapacity(StoredLocal.fromLocal(local));
+    self.local_names.appendAssumeCapacity(.none);
     return @fromBackingInt(@intCast(@as(u32, @intCast(idx))));
-}
-
-fn addLocalDesc(self: *Self, desc: lir_defs.BoxyDescRef) Allocator.Error!LocalDescId {
-    const idx = self.local_descs.len() + if (self.body_coordinator != null) self.body_prefix.local_descs else 0;
-    if (idx >= @backingInt(LocalDescId.none)) return error.OutOfMemory;
-    try self.local_descs.append(self.allocator, desc);
-    return @fromBackingInt(@intCast(idx));
-}
-
-/// Every local's descriptor row as of one moment, read through the store.
-/// Locals added later read as having none. Empty when no local has a
-/// descriptor.
-pub const LocalDescSnapshot = struct {
-    store: ?*const Self = null,
-    ids: []const LocalDescId = &.{},
-
-    pub fn get(self: LocalDescSnapshot, local: LocalId) ?lir_defs.BoxyDescRef {
-        const index = @backingInt(local);
-        if (index >= self.ids.len) return null;
-        return self.store.?.localDesc(self.ids[index]);
-    }
-
-    pub fn isEmpty(self: LocalDescSnapshot) bool {
-        return self.ids.len == 0;
-    }
-
-    pub fn localCount(self: LocalDescSnapshot) usize {
-        return self.ids.len;
-    }
-
-    pub fn deinit(self: LocalDescSnapshot, allocator: Allocator) void {
-        allocator.free(self.ids);
-    }
-};
-
-/// Snapshot every local's descriptor row; empty when no local has one.
-pub fn snapshotLocalDescs(self: *const Self, allocator: Allocator) Allocator.Error!LocalDescSnapshot {
-    const desc_count = self.local_descs.len() + if (self.body_coordinator != null) self.body_prefix.local_descs else 0;
-    if (desc_count == 0) return .{};
-    const ids = try allocator.alloc(LocalDescId, self.localCount());
-    for (ids, 0..) |*id, index| id.* = self.storedLocal(@fromBackingInt(@intCast(index))).desc;
-    return .{ .store = self, .ids = ids };
-}
-
-fn localDesc(self: *const Self, id: LocalDescId) ?lir_defs.BoxyDescRef {
-    if (id == .none) return null;
-    const index = @backingInt(id);
-    if (self.body_coordinator) |coordinator| {
-        if (index < self.body_prefix.local_descs) return coordinator.localDesc(id);
-        return self.local_descs.get(index - self.body_prefix.local_descs);
-    }
-    return self.local_descs.get(index);
 }
 
 /// Number of stored LIR locals.
@@ -1803,8 +1856,12 @@ fn storedLocal(self: *const Self, id: LocalId) StoredLocal {
 
 /// Returns one stored LIR local.
 pub fn getLocal(self: *const Self, id: LocalId) Local {
-    const stored = self.storedLocal(id);
-    return .{ .layout_idx = stored.layout_idx, .boxy_desc = self.localDesc(stored.desc) };
+    return self.storedLocal(id).toLocal();
+}
+
+/// The descriptor and storage of a dynamic local, or null for any other.
+pub fn localDyn(self: *const Self, id: LocalId) ?lir_defs.DynLocal {
+    return self.storedLocal(id).toLocal().dyn;
 }
 
 /// The layout of one stored LIR local.
@@ -1821,22 +1878,6 @@ pub fn getLocalPtr(self: *Self, id: LocalId) *StoredLocal {
     return self.locals.getPtrImmediate(index - if (self.body_coordinator != null) self.body_prefix.locals else 0);
 }
 
-/// Records the boxy descriptor governing a local's runtime payload.
-pub fn setLocalBoxyDesc(self: *Self, id: LocalId, desc: lir_defs.BoxyDescRef) Allocator.Error!void {
-    const local = self.getLocalPtr(id);
-    if (self.localDesc(local.desc)) |existing| {
-        if (!std.meta.eql(existing, desc)) {
-            base.invariant(
-                "LIR store invariant violated: local {d} was assigned two different boxy descriptors: existing={any} new={any}",
-                .{ @backingInt(id), existing, desc },
-            );
-        }
-        return;
-    }
-    local.desc = try self.addLocalDesc(desc);
-}
-
-/// Attaches descriptor metadata without mutating existing LIR statements.
 /// Stores local ids and returns the corresponding flat-storage span.
 pub fn addLocalSpan(self: *Self, ids: []const LocalId) Allocator.Error!LocalSpan {
     return self.appendStoreSpan(LocalSpan, "local_ids", ids);
@@ -1968,10 +2009,10 @@ pub fn stmtRowCount(self: *const Self, comptime column: usize) usize {
 pub fn addStmtRow(self: *Self, comptime T: type, row: T) Allocator.Error!lir_defs.StmtRowId(T) {
     const column = comptime stmtRowColumn(T);
     const index = self.stmtRowCount(column);
-    // The largest id names no row.
-    if (index >= std.math.maxInt(u32)) return error.OutOfMemory;
+    // A row's id is its position plus one, which must fit in a `u32`.
+    if (std.math.cast(u32, index + 1) == null) return error.OutOfMemory;
     try self.stmt_rows[column].append(self.allocator, row);
-    return @fromBackingInt(@intCast(index));
+    return .fromPosition(@intCast(index));
 }
 
 /// The out-of-line statement row `id` names, which must not be `none`.
@@ -1980,7 +2021,7 @@ pub fn stmtRow(self: *const Self, id: anytype) @TypeOf(id).Row {
     comptime std.debug.assert(isStmtRowId(Id));
     std.debug.assert(id != .none);
     const column = comptime stmtRowColumn(Id.Row);
-    const index = @backingInt(id);
+    const index = id.position();
     if (self.body_coordinator) |coordinator| {
         if (index < self.body_prefix.stmt_rows[column]) return coordinator.stmtRow(id);
         return self.stmt_rows[column].get(index - self.body_prefix.stmt_rows[column]);
@@ -2022,18 +2063,16 @@ pub fn literalExtra(self: *const Self, value: lir_defs.LiteralValue) lir_defs.Li
 
 /// Adds the compact form of a reference-count helper for an `incref`,
 /// `decref`, or `free`.
-pub fn addRcHelperRef(self: *Self, helper: lir_defs.RcHelper) Allocator.Error!lir_defs.RcHelperRef {
+pub fn addRcHelperRef(_: *Self, helper: lir_defs.RcHelper) Allocator.Error!lir_defs.RcHelperRef {
     return switch (helper) {
         .concrete => |concrete| .{ .concrete = concrete },
-        .boxy => |desc| .{ .boxy = try self.addStmtRow(lir_defs.BoxyDescRef, desc) },
     };
 }
 
 /// The reference-count helper a compact helper names.
-pub fn rcHelper(self: *const Self, helper: lir_defs.RcHelperRef) lir_defs.RcHelper {
+pub fn rcHelper(_: *const Self, helper: lir_defs.RcHelperRef) lir_defs.RcHelper {
     return switch (helper) {
         .concrete => |concrete| .{ .concrete = concrete },
-        .boxy => |desc| .{ .boxy = self.stmtRow(desc) },
     };
 }
 
@@ -2082,9 +2121,14 @@ pub fn replaceCFStmt(self: *Self, id: CFStmtId, stmt: CFStmt, origin: StmtOrigin
     if (self.body_coordinator != null and index < self.body_prefix.cf_stmts) {
         if (self.proc_rewrite) |*rewrite| {
             const coordinator = self.body_coordinator.?;
-            rewrite.cf_stmt_sources.rows.getPtrImmediate(rewrite.cf_stmt_sources.mark(&rewrite.cf_stmts.keys, coordinator, index, 1)).* = source;
-            rewrite.cf_stmt_inline_scopes.rows.getPtrImmediate(rewrite.cf_stmt_inline_scopes.mark(&rewrite.cf_stmts.keys, coordinator, index, 1)).* = origin.inline_scope;
-            rewrite.cf_stmt_origin_kinds.rows.getPtrImmediate(rewrite.cf_stmt_origin_kinds.mark(&rewrite.cf_stmts.keys, coordinator, index, 1)).* = origin.kind.pack();
+            const private = rewrite.preparedStmt(self.body_prefix.cf_stmts, index) orelse
+                base.invariant("{s}", .{"LirStore invariant violated: unprepared prefix mutation"});
+            rewrite.cf_stmt_sources.mark(rewrite.chunks, coordinator, private, 1);
+            rewrite.cf_stmt_sources.rows.getPtrImmediate(private).* = source;
+            rewrite.cf_stmt_inline_scopes.mark(rewrite.chunks, coordinator, private, 1);
+            rewrite.cf_stmt_inline_scopes.rows.getPtrImmediate(private).* = origin.inline_scope;
+            rewrite.cf_stmt_origin_kinds.mark(rewrite.chunks, coordinator, private, 1);
+            rewrite.cf_stmt_origin_kinds.rows.getPtrImmediate(private).* = origin.kind.pack();
         } else if (!std.meta.eql(self.stmtOrigin(id), origin)) self.assertBodyMetadataImmutable();
     } else {
         const own = index - if (self.body_coordinator != null) self.body_prefix.cf_stmts else 0;
@@ -2110,8 +2154,8 @@ pub fn getCFStmt(self: *const Self, id: CFStmtId) CFStmt {
     self.verifyCFStmtId(id);
     const index = @backingInt(id);
     if (self.proc_rewrite) |*rewrite| {
-        if (rewrite.cf_stmts.keys.lookup(index)) |private| {
-            if (rewrite.cf_stmts.owned(private)) return rewrite.cf_stmts.data.rows.get(private);
+        if (rewrite.cf_stmts.owned()) {
+            if (rewrite.preparedStmt(self.body_prefix.cf_stmts, index)) |private| return rewrite.cf_stmts.rows.get(private);
         }
     }
     if (self.body_coordinator) |coordinator| {
@@ -2129,8 +2173,8 @@ pub fn getCFStmtImmediate(self: *const Self, id: CFStmtId) *const CFStmt {
     self.verifyCFStmtId(id);
     const index = @backingInt(id);
     if (self.proc_rewrite) |*rewrite| {
-        if (rewrite.cf_stmts.keys.lookup(index)) |private| {
-            if (rewrite.cf_stmts.owned(private)) return rewrite.cf_stmts.data.rows.getPtrConstImmediate(private);
+        if (rewrite.cf_stmts.owned()) {
+            if (rewrite.preparedStmt(self.body_prefix.cf_stmts, index)) |private| return rewrite.cf_stmts.rows.getPtrConstImmediate(private);
         }
     }
     if (self.body_coordinator) |coordinator| {
@@ -2146,7 +2190,10 @@ pub fn getCFStmtPtr(self: *Self, id: CFStmtId) *CFStmt {
     const index = @backingInt(id);
     if (self.body_coordinator != null and index < self.body_prefix.cf_stmts) {
         if (self.proc_rewrite) |*rewrite| {
-            return rewrite.cf_stmts.data.rows.getPtrImmediate(rewrite.cf_stmts.mark(self.body_coordinator.?, index, 1));
+            const private = rewrite.preparedStmt(self.body_prefix.cf_stmts, index) orelse
+                base.invariant("{s}", .{"LirStore invariant violated: unprepared prefix mutation"});
+            rewrite.cf_stmts.mark(rewrite.chunks, self.body_coordinator.?, private, 1);
+            return rewrite.cf_stmts.rows.getPtrImmediate(private);
         }
         self.assertBodyMetadataImmutable();
     }
@@ -2179,6 +2226,21 @@ pub fn addLowLevelStmt(
         .op = op,
         .rc_effect = try self.addRcEffect(op.rcEffect()),
         .args = try self.addLocalSpan(args),
+        .next = next,
+    } }, origin);
+}
+
+/// Appends `target = op` (a `dyn` statement) followed by `next`.
+pub fn addDynStmt(
+    self: *Self,
+    target: ?LocalId,
+    op: lir_defs.DynOp,
+    next: CFStmtId,
+    origin: StmtOrigin,
+) Allocator.Error!CFStmtId {
+    return self.addCFStmt(.{ .dyn = .{
+        .target = target,
+        .data = try self.addStmtRow(lir_defs.DynOp, op),
         .next = next,
     } }, origin);
 }
@@ -2246,14 +2308,15 @@ pub fn addProcSpec(self: *Self, proc: LirProcSpec, loc: base.SourceLoc) Allocato
     // has accumulated shapes for; a placeholder is overwritten exactly when
     // its body is lowered.
     var spec = proc;
-    if (spec.body != null) spec.shapes = spec.shapes.merged(self.shapes);
+    if (spec.body != .none) spec.shapes = spec.shapes.merged(self.shapes);
     try self.proc_specs.append(self.allocator, spec);
     try self.proc_locs.append(self.allocator, loc);
+    try self.proc_debug_names.append(self.allocator, base.StringLiteral.Idx.none);
     return @fromBackingInt(@intCast(@as(u32, @intCast(idx))));
 }
 
 /// Record the statement-level procedure shapes one appended statement implies.
-fn noteStmtShapes(self: *Self, stmt: CFStmt) void {
+pub fn noteStmtShapes(self: *Self, stmt: CFStmt) void {
     switch (stmt) {
         .assign_call => |call| {
             // Only a tail-call builder names the procedure a statement belongs
@@ -2274,7 +2337,8 @@ fn noteStmtShapes(self: *Self, stmt: CFStmt) void {
         },
         .assign_literal => |assign| switch (assign.value) {
             .static_data, .bytes_literal => self.shapes.static_literal = true,
-            .i64_literal, .i128_literal, .f64_literal, .f32_literal, .dec_literal, .str_literal, .proc_ref, .boxy_dynamic_num_literal, .boxy_dynamic_frac_literal => {},
+            .str_literal => self.shapes.str_literal = true,
+            .i64_literal, .i128_literal, .f64_literal, .f32_literal, .dec_literal, .proc_ref => {},
         },
         .assign_low_level => |assign| {
             if (assign.op == .box_box) self.shapes.box_box = true;
@@ -2292,23 +2356,17 @@ fn noteStmtShapes(self: *Self, stmt: CFStmt) void {
         .switch_stmt => self.shapes.switch_stmt = true,
         .assign_struct => self.shapes.struct_build = true,
         .assign_tag => self.shapes.tag_build = true,
+        // A type table word is static data.
+        .dyn => |dyn| {
+            const row = self.stmtRow(dyn.data);
+            if (row == .table_entry) self.shapes.static_literal = true;
+            if (row == .call_erased) self.shapes.erased_call = true;
+            if (row == .closure) self.shapes.erased_pack = true;
+        },
+        .assign_call_erased => self.shapes.erased_call = true,
+        .assign_packed_erased_fn => self.shapes.erased_pack = true,
         .init_uninitialized,
         .assign_ref,
-        .assign_call_erased,
-        .assign_packed_erased_fn,
-        .assign_boxy_desc_ref,
-        .assign_boxy_dict_ref,
-        .assign_boxy_box,
-        .assign_boxy_record_update,
-        .assign_boxy_unbox,
-        .assign_boxy_adapt,
-        .assign_boxy_inspect,
-        .assign_boxy_eq,
-        .assign_boxy_hash,
-        .assign_boxy_tag,
-        .assign_boxy_tag_payload,
-        .boxy_tag_match,
-        .assign_call_dict,
         .assign_list,
         .store_struct,
         .store_tag,
@@ -2337,7 +2395,7 @@ pub fn procSpecCount(self: *const Self) usize {
     return self.proc_specs.len() + if (self.body_coordinator != null) self.body_prefix.proc_specs else 0;
 }
 
-/// Number of stored proc debug-name entries.
+/// Number of rows in the proc debug-name column.
 pub fn procDebugNameCount(self: *const Self) usize {
     return self.proc_debug_names.len();
 }
@@ -2355,14 +2413,14 @@ pub fn getProcSpec(self: *const Self, idx: LirProcSpecId) LirProcSpec {
 /// Updates the body for a stored proc specification.
 pub fn setProcSpecBody(self: *Self, idx: LirProcSpecId, body: ?CFStmtId) void {
     const proc = self.getProcSpecPtr(idx);
-    proc.body = body;
+    proc.body = .of(body);
     proc.shapes = proc.shapes.merged(self.shapes);
 }
 
 /// Updates body and final join points after all fallible/appending work has completed.
 pub fn setProcSpecBodyAndJoinPoints(self: *Self, idx: LirProcSpecId, body: ?CFStmtId, join_points: JoinPointSpan) void {
     const proc = self.getProcSpecPtr(idx);
-    proc.body = body;
+    proc.body = .of(body);
     proc.join_points = join_points;
     proc.shapes = proc.shapes.merged(self.shapes);
 }
@@ -2398,6 +2456,7 @@ test "procedure rewrite shards preserve frozen prefixes and relocate ordered com
     var coordinator = Self.init(allocator);
     defer coordinator.deinit();
     const old_local = try coordinator.addLocal(.{ .layout_idx = .u64 });
+    const first_mark = coordinator.bodyMark();
     const ret = try coordinator.addCFStmt(.{ .ret = .{ .value = old_local } }, .test_fixture);
     const branches = try coordinator.addCFSwitchBranches(&.{.{ .value = 0, .body = ret }});
     const root = try coordinator.addCFStmt(.{ .switch_stmt = .{
@@ -2415,25 +2474,28 @@ test "procedure rewrite shards preserve frozen prefixes and relocate ordered com
         .name = coordinator.freshSyntheticSymbol(),
         .args = .empty(),
         .ret_layout = .u64,
-        .body = root,
+        .body = .some(root),
         .join_points = joins,
     }, .none);
+    try coordinator.recordBodyChunk(first, first_mark);
+    const second_mark = coordinator.bodyMark();
     const other_ret = try coordinator.addCFStmt(.{ .ret = .{ .value = old_local } }, .test_fixture);
     const second = try coordinator.addProcSpec(.{
         .identity = lir_defs.ProcIdentity.forTest(@intCast(coordinator.procSpecCount())),
         .name = coordinator.freshSyntheticSymbol(),
         .args = .empty(),
         .ret_layout = .u64,
-        .body = other_ret,
+        .body = .some(other_ret),
     }, .none);
+    try coordinator.recordBodyChunk(second, second_mark);
     // Unrelated prefix size must not determine per-worker owned storage.
     for (0..10000) |_| _ = try coordinator.addCFStmt(.{ .ret = .{ .value = old_local } }, .test_fixture);
     var a = try coordinator.cloneForProcRewrite(allocator, first);
     defer a.deinit();
     var b = try coordinator.cloneForProcRewrite(allocator, second);
     defer b.deinit();
-    try std.testing.expectEqual(@as(usize, 2), a.proc_rewrite.?.cf_stmts.data.rows.len());
-    try std.testing.expectEqual(@as(usize, 1), b.proc_rewrite.?.cf_stmts.data.rows.len());
+    try std.testing.expectEqual(@as(usize, 2), a.proc_rewrite.?.cf_stmts.rows.len());
+    try std.testing.expectEqual(@as(usize, 1), b.proc_rewrite.?.cf_stmts.rows.len());
     try std.testing.expectEqual(@as(usize, 0), a.cf_stmts.len());
     try std.testing.expect(!a.procRewriteChanged());
     _ = a.getCFStmtPtr(ret);
@@ -2451,9 +2513,9 @@ test "procedure rewrite shards preserve frozen prefixes and relocate ordered com
     } };
     GuardedList.atPtr(a.getCFSwitchBranchesMut(branches), 0).body = appended_a;
     GuardedList.atPtr(a.getJoinPointSpanMut(joins), 0).params = span_a;
-    a.getProcSpecPtr(first).body = appended_a;
+    a.getProcSpecPtr(first).body = .some(appended_a);
     a.getProcSpecPtr(first).frame_locals = span_a;
-    a.getProcSpecPtr(first).tail_calls = .{ .head = appended_a, .loop = @fromBackingInt(@intCast(77)) };
+    a.getProcSpecPtr(first).tail_calls = .some(.{ .head = appended_a, .loop = @fromBackingInt(@intCast(77)) });
     a.getProcSpecPtr(first).tail_transform = .tce;
     const local_b = try b.addLocal(.{ .layout_idx = .u64 });
     const appended_b = try b.addCFStmt(.{ .ret = .{ .value = local_b } }, .test_fixture);
@@ -2464,32 +2526,42 @@ test "procedure rewrite shards preserve frozen prefixes and relocate ordered com
         .args = span_b,
         .next = appended_b,
     } };
-    b.getProcSpecPtr(second).body = appended_b;
+    b.getProcSpecPtr(second).body = .some(appended_b);
     b.getProcSpecPtr(second).frame_locals = span_b;
-    try std.testing.expectEqual(root, coordinator.getProcSpec(first).body.?);
+    try std.testing.expectEqual(root, coordinator.getProcSpec(first).body.get().?);
     try std.testing.expectEqual(old_local, coordinator.getCFStmt(ret).ret.value);
     try std.testing.expectEqual(ret, GuardedList.at(coordinator.getCFSwitchBranches(branches), 0).body);
     try std.testing.expectEqual(appended_a, GuardedList.at(a.getCFSwitchBranches(branches), 0).body);
-    try std.testing.expectEqual(other_ret, a.getProcSpec(second).body.?);
+    try std.testing.expectEqual(other_ret, a.getProcSpec(second).body.get().?);
     try std.testing.expect(a.procRewriteChanged());
     try std.testing.expect(b.procRewriteChanged());
     try coordinator.commitProcRewriteWithJoinRelocation(&a, null);
     try coordinator.commitProcRewriteWithJoinRelocation(&b, null);
     const committed_a = coordinator.getProcSpec(first);
     const committed_b = coordinator.getProcSpec(second);
-    try std.testing.expectEqual(appended_a, committed_a.body.?);
-    try std.testing.expectEqual(@backingInt(appended_b) + 1, @backingInt(committed_b.body.?));
-    try std.testing.expectEqual(committed_a.body.?, coordinator.getCFStmt(ret).assign_call.next);
-    try std.testing.expectEqual(committed_a.body.?, coordinator.getCFStmt(ret).assign_call.tail_call.next().?);
-    try std.testing.expectEqual(committed_a.body.?, committed_a.tail_calls.?.head);
-    try std.testing.expectEqual(@as(u32, 77), @backingInt(committed_a.tail_calls.?.loop));
+    try std.testing.expectEqual(appended_a, committed_a.body.get().?);
+    try std.testing.expectEqual(@backingInt(appended_b) + 1, @backingInt(committed_b.body.get().?));
+    try std.testing.expectEqual(committed_a.body.get().?, coordinator.getCFStmt(ret).assign_call.next);
+    try std.testing.expectEqual(committed_a.body.get().?, coordinator.getCFStmt(ret).assign_call.tail_call.next().?);
+    try std.testing.expectEqual(committed_a.body.get().?, committed_a.tail_calls.get().?.head);
+    try std.testing.expectEqual(@as(u32, 77), @backingInt(committed_a.tail_calls.get().?.loop));
     try std.testing.expectEqual(lir_defs.TailTransform.tce, committed_a.tail_transform);
     try std.testing.expectEqual(committed_a.frame_locals, coordinator.getCFStmt(ret).assign_call.args);
     try std.testing.expectEqual(committed_a.frame_locals, GuardedList.at(coordinator.getJoinPointSpan(joins), 0).params);
     try std.testing.expectEqual(@backingInt(local_b) + 1, @backingInt(coordinator.getCFStmt(other_ret).assign_call.target));
     try std.testing.expectEqual(coordinator.getCFStmt(other_ret).assign_call.target, GuardedList.at(coordinator.getLocalSpan(committed_b.frame_locals), 0));
     try std.testing.expectEqual(committed_b.frame_locals, coordinator.getCFStmt(other_ret).assign_call.args);
-    try std.testing.expectEqual(committed_b.body.?, coordinator.getCFStmt(other_ret).assign_call.next);
+    try std.testing.expectEqual(committed_b.body.get().?, coordinator.getCFStmt(other_ret).assign_call.next);
+    // Each commit's suffix became the procedure's next chunk.
+    const chunks_a = coordinator.procBodyChunks(first);
+    try std.testing.expectEqual(@as(usize, 2), chunks_a.len);
+    try std.testing.expectEqual(lir_defs.RowRange{ .start = @backingInt(committed_a.body.get().?), .len = 1 }, chunks_a[1].cf_stmts);
+    const chunks_b = coordinator.procBodyChunks(second);
+    try std.testing.expectEqual(@as(usize, 2), chunks_b.len);
+    try std.testing.expectEqual(lir_defs.RowRange{ .start = @backingInt(other_ret), .len = 1 }, chunks_b[0].cf_stmts);
+    try std.testing.expectEqual(lir_defs.RowRange{ .start = @backingInt(committed_b.body.get().?), .len = 1 }, chunks_b[1].cf_stmts);
+    coordinator.releaseBodyChunks();
+    try std.testing.expectEqual(@as(usize, 0), coordinator.procBodyChunks(first).len);
 }
 
 test "procedure rewrite relocates only generated joins across simultaneous shards" {
@@ -2502,6 +2574,7 @@ test "procedure rewrite relocates only generated joins across simultaneous shard
     var roots: [2]CFStmtId = undefined;
     var old_spans: [2]JoinPointSpan = undefined;
     for (0..2) |i| {
+        const mark = coordinator.bodyMark();
         roots[i] = try coordinator.addCFStmt(.{ .jump = .{ .target = source } }, .test_fixture);
         old_spans[i] = try coordinator.addJoinPointSpan(&.{.{ .id = source, .params = .empty(), .body = roots[i] }});
         procs[i] = try coordinator.addProcSpec(.{
@@ -2509,9 +2582,10 @@ test "procedure rewrite relocates only generated joins across simultaneous shard
             .name = coordinator.freshSyntheticSymbol(),
             .args = .empty(),
             .ret_layout = .zst,
-            .body = roots[i],
+            .body = .some(roots[i]),
             .join_points = old_spans[i],
         }, .none);
+        try coordinator.recordBodyChunk(procs[i], mark);
     }
     var a = try coordinator.cloneForProcRewrite(allocator, procs[0]);
     defer a.deinit();
@@ -2535,13 +2609,13 @@ test "procedure rewrite relocates only generated joins across simultaneous shard
         worker.getCFStmtPtr(roots[i]).jump.target = fresh;
         // An old join row can point to generated statements without changing identity.
         GuardedList.atPtr(worker.getJoinPointSpanMut(old_spans[i]), 0).body = destination;
-        worker.getProcSpecPtr(procs[i]).body = destination;
+        worker.getProcSpecPtr(procs[i]).body = .some(destination);
         worker.getProcSpecPtr(procs[i]).join_points = try worker.addJoinPointSpan(&.{
             .{ .id = source, .params = .empty(), .body = external },
             .{ .id = fresh, .params = .empty(), .body = clone },
             .{ .id = @fromBackingInt(@intCast(101)), .params = .empty(), .body = external },
         });
-        worker.getProcSpecPtr(procs[i]).tail_calls = .{ .head = roots[i], .loop = if (i == 0) source else fresh };
+        worker.getProcSpecPtr(procs[i]).tail_calls = .some(.{ .head = roots[i], .loop = if (i == 0) source else fresh });
     }
     try std.testing.expectEqualDeep(a.body_prefix, b.body_prefix);
     for ([_]*Self{ &a, &b }, 0..) |worker, i| {
@@ -2549,7 +2623,7 @@ test "procedure rewrite relocates only generated joins across simultaneous shard
         const offset: u32 = @intCast(i * 2);
         try coordinator.commitProcRewriteWithJoinRelocation(worker, .{ .first_fresh = 100, .offset = offset });
         const proc = coordinator.getProcSpec(procs[i]);
-        const destination = coordinator.getCFStmt(proc.body.?).join;
+        const destination = coordinator.getCFStmt(proc.body.get().?).join;
         const clone = coordinator.getCFStmt(destination.body).join;
         try std.testing.expectEqual(100 + offset, @backingInt(destination.id));
         try std.testing.expectEqual(101 + offset, @backingInt(clone.id));
@@ -2559,12 +2633,12 @@ test "procedure rewrite relocates only generated joins across simultaneous shard
         try std.testing.expectEqual(destination.id, coordinator.getCFStmt(roots[i]).jump.target);
         const old = GuardedList.at(coordinator.getJoinPointSpan(old_spans[i]), 0);
         try std.testing.expectEqual(source, old.id);
-        try std.testing.expectEqual(proc.body.?, old.body);
+        try std.testing.expectEqual(proc.body.get().?, old.body);
         const joins = coordinator.getJoinPointSpan(proc.join_points);
         try std.testing.expectEqual(source, GuardedList.at(joins, 0).id);
         try std.testing.expectEqual(destination.id, GuardedList.at(joins, 1).id);
         try std.testing.expectEqual(clone.id, GuardedList.at(joins, 2).id);
-        try std.testing.expectEqual(if (i == 0) source else destination.id, proc.tail_calls.?.loop);
+        try std.testing.expectEqual(if (i == 0) source else destination.id, proc.tail_calls.get().?.loop);
     }
 }
 
@@ -2573,6 +2647,7 @@ test "procedure rewrite prepares tail chains and overlapping arm spans" {
     var coordinator = Self.init(allocator);
     defer coordinator.deinit();
     const local = try coordinator.addLocal(.{ .layout_idx = .str });
+    const mark = coordinator.bodyMark();
     const ret = try coordinator.addCFStmt(.{ .ret = .{ .value = local } }, .test_fixture);
     const proc = try coordinator.addProcSpec(.{
         .identity = lir_defs.ProcIdentity.forTest(@intCast(coordinator.procSpecCount())),
@@ -2613,14 +2688,16 @@ test "procedure rewrite prepares tail chains and overlapping arm spans" {
         .arms = arms,
         .on_miss = nested,
     } }, .test_fixture);
-    coordinator.getProcSpecPtr(proc).body = root;
-    coordinator.getProcSpecPtr(proc).tail_calls = .{ .head = head, .loop = @fromBackingInt(@intCast(42)) };
+    coordinator.getProcSpecPtr(proc).body = .some(root);
+    coordinator.getProcSpecPtr(proc).tail_calls = .some(.{ .head = head, .loop = @fromBackingInt(@intCast(42)) });
+    try coordinator.recordBodyChunk(proc, mark);
     var worker = try coordinator.cloneForProcRewrite(allocator, proc);
     defer worker.deinit();
-    try std.testing.expectEqualSlices(u32, &.{
-        @backingInt(ret), @backingInt(tail), @backingInt(head), @backingInt(nested), @backingInt(root),
-    }, worker.procRewriteStatementIds());
-    try std.testing.expectEqual(@as(usize, 2), worker.proc_rewrite.?.str_match_arms.data.rows.len());
+    // The one chunk holds the statements the body reaches through the tail
+    // chain and both arm spans.
+    try std.testing.expectEqual(@as(u32, 5), worker.procRewriteStatementCount());
+    try std.testing.expectEqual(lir_defs.RowRange{ .start = @backingInt(ret), .len = 5 }, worker.procRewriteChunks()[0].cf_stmts);
+    try std.testing.expectEqual(@as(usize, 2), worker.proc_rewrite.?.str_match_arms.rows.len());
     const appended = try worker.addCFStmt(.{ .ret = .{ .value = local } }, .test_fixture);
     GuardedList.atPtr(worker.getStrMatchArmsMut(subset), 0).on_match = appended;
     worker.getCFStmtPtr(tail).assign_call.tail_call = .site(appended);
@@ -2638,14 +2715,16 @@ test "procedure rewrite allocation failures leave coordinator unchanged" {
             var coordinator = Self.init(allocator);
             defer coordinator.deinit();
             const local = try coordinator.addLocal(.{ .layout_idx = .u64 });
+            const mark = coordinator.bodyMark();
             const ret = try coordinator.addCFStmt(.{ .ret = .{ .value = local } }, .test_fixture);
             const proc = try coordinator.addProcSpec(.{
                 .identity = lir_defs.ProcIdentity.forTest(@intCast(coordinator.procSpecCount())),
                 .name = coordinator.freshSyntheticSymbol(),
                 .args = .empty(),
                 .ret_layout = .u64,
-                .body = ret,
+                .body = .some(ret),
             }, .none);
+            try coordinator.recordBodyChunk(proc, mark);
             const prefix = coordinator.captureBodyPrefix();
             const metadata = coordinator.getProcSpec(proc);
             var worker = try coordinator.cloneForProcRewrite(allocator, proc);
@@ -2656,8 +2735,8 @@ test "procedure rewrite allocation failures leave coordinator unchanged" {
                 appended = try worker.addCFStmt(.{ .ret = .{ .value = new_local } }, .test_fixture);
             }
             worker.getCFStmtPtr(ret).* = .{ .init_uninitialized = .{ .target = local, .next = appended } };
-            worker.getProcSpecPtr(proc).body = appended;
-            worker.getProcSpecPtr(proc).tail_calls = .{ .head = appended, .loop = @fromBackingInt(@intCast(100)) };
+            worker.getProcSpecPtr(proc).body = .some(appended);
+            worker.getProcSpecPtr(proc).tail_calls = .some(.{ .head = appended, .loop = @fromBackingInt(@intCast(100)) });
             worker.getProcSpecPtr(proc).join_points = try worker.addJoinPointSpan(&.{.{
                 .id = @fromBackingInt(@intCast(100)),
                 .params = .empty(),
@@ -2669,8 +2748,8 @@ test "procedure rewrite allocation failures leave coordinator unchanged" {
                 try std.testing.expectEqual(local, coordinator.getCFStmt(ret).ret.value);
                 return err;
             };
-            try std.testing.expectEqual(appended, coordinator.getProcSpec(proc).body.?);
-            try std.testing.expectEqual(@as(u32, 102), @backingInt(coordinator.getProcSpec(proc).tail_calls.?.loop));
+            try std.testing.expectEqual(appended, coordinator.getProcSpec(proc).body.get().?);
+            try std.testing.expectEqual(@as(u32, 102), @backingInt(coordinator.getProcSpec(proc).tail_calls.get().?.loop));
         }
     };
     // Heap-layout dependent remaps would vary the allocation count between runs.
@@ -2690,6 +2769,43 @@ test "body shard rejects generated symbol identities" {
     try std.testing.expectError(error.UnsupportedShardMetadata, worker.captureBodyShard(prefix));
 }
 
+test "body shard appends after its coordinator allocated a symbol" {
+    var coordinator = Self.init(std.testing.allocator);
+    defer coordinator.deinit();
+    const local = try coordinator.addLocal(.{ .layout_idx = .zst });
+    var worker = try coordinator.cloneForBodyShard(std.testing.allocator);
+    defer worker.deinit();
+    const prefix = worker.captureBodyPrefix();
+    const root = try worker.addCFStmt(.{ .ret = .{ .value = local } }, .test_fixture);
+    _ = coordinator.freshSyntheticSymbol();
+    const appended = try coordinator.appendBodyShard(try worker.captureBodyShard(prefix), root, .empty(), null);
+    try std.testing.expect(coordinator.getCFStmtImmediate(appended.root.?).* == .ret);
+}
+
+test "body shard preserves a trailing coordinator empty literal backing index" {
+    var coordinator = Self.init(std.testing.allocator);
+    defer coordinator.deinit();
+    const literal = try coordinator.insertStringView("", 0, 0);
+
+    var worker = try coordinator.cloneForBodyShard(std.testing.allocator);
+    defer worker.deinit();
+    try std.testing.expectEqualStrings("", worker.getString(literal.backing));
+    const local = try worker.addLocal(.{ .layout_idx = .str });
+    const ret = try worker.addCFStmt(.{ .ret = .{ .value = local } }, .test_fixture);
+    const root = try worker.addCFStmt(.{ .assign_literal = .{
+        .target = local,
+        .value = .{ .str_literal = literal },
+        .next = ret,
+    } }, .test_fixture);
+    const shard = try worker.captureBodyShard(worker.captureBodyPrefix());
+
+    // An earlier commit advanced the destination, but this backing belongs to the frozen prefix.
+    _ = try coordinator.insertString("x");
+    const appended = try coordinator.appendBodyShard(shard, root, .empty(), null);
+    const relocated = coordinator.getCFStmt(appended.root.?).assign_literal.value.str_literal;
+    try std.testing.expectEqual(literal.backing, relocated.backing);
+}
+
 test "body shard relocates nonzero local and body suffixes" {
     var coordinator = Self.init(std.testing.allocator);
     defer coordinator.deinit();
@@ -2700,8 +2816,8 @@ test "body shard relocates nonzero local and body suffixes" {
         .source_identity = lir_defs.ProcIdentity.forTest(123),
         .copies_site_code = false,
         .source_name = coordinator_name,
-        .source_loc = .{ .file = 1, .line = 2, .column = 3 },
-        .call_site = .{ .file = 4, .line = 5, .column = 6 },
+        .source_loc = .{ .file = .some(1), .line = 2, .column = 3 },
+        .call_site = .{ .file = .some(4), .line = 5, .column = 6 },
         .parent = .none,
     });
 
@@ -2713,13 +2829,13 @@ test "body shard relocates nonzero local and body suffixes" {
 
     const body_local = try worker.addLocal(.{ .layout_idx = .zst });
     try worker.setLocalName(body_local, "body_local");
-    const body_name: base.StringLiteral.Idx = @fromBackingInt(@intCast(worker.getLocalNameRaw(body_local)));
+    const body_name = worker.getLocalNameRaw(body_local);
     const worker_inline_scope = try worker.addInlineScope(.{
         .source_identity = lir_defs.ProcIdentity.forTest(456),
         .copies_site_code = false,
         .source_name = body_name,
-        .source_loc = .{ .file = 2, .line = 3, .column = 4 },
-        .call_site = .{ .file = 5, .line = 6, .column = 7 },
+        .source_loc = .{ .file = .some(2), .line = 3, .column = 4 },
+        .call_site = .{ .file = .some(5), .line = 6, .column = 7 },
         .parent = body_inline_scope,
     });
     const frame = try worker.addLocalSpan(&.{ body_local, global });
@@ -2730,7 +2846,7 @@ test "body shard relocates nonzero local and body suffixes" {
         .size = 16,
         .alignment = 8,
     });
-    const body_loc: base.SourceLoc = .{ .file = 7, .line = 8, .column = 9 };
+    const body_loc: base.SourceLoc = .{ .file = .some(7), .line = 8, .column = 9 };
     const body_region = base.Region.from_raw_offsets(10, 20);
     const ret = try worker.addCFStmt(.{ .ret = .{ .value = body_local } }, .{
         .loc = body_loc,
@@ -2779,8 +2895,8 @@ test "body shard relocates nonzero local and body suffixes" {
         .source_identity = lir_defs.ProcIdentity.forTest(789),
         .copies_site_code = false,
         .source_name = destination_name,
-        .source_loc = .{ .file = 8, .line = 9, .column = 10 },
-        .call_site = .{ .file = 11, .line = 12, .column = 13 },
+        .source_loc = .{ .file = .some(8), .line = 9, .column = 10 },
+        .call_site = .{ .file = .some(11), .line = 12, .column = 13 },
         .parent = body_inline_scope,
     });
 
@@ -3006,13 +3122,8 @@ test "body shard reads coordinator prefix without copying it" {
     try std.testing.expectEqual(suffix_local, worker.getCFStmt(suffix_stmt).ret.value);
 }
 
-/// Returns one stored proc debug-name entry.
-pub fn getProcDebugName(self: *const Self, index: usize) ProcDebugName {
-    return self.proc_debug_names.get(index);
-}
-
 /// Returns the raw local-name table entry for the given local id.
-pub fn getLocalNameRaw(self: *const Self, id: LocalId) u32 {
+pub fn getLocalNameRaw(self: *const Self, id: LocalId) base.StringLiteral.Idx {
     const index = @backingInt(id);
     if (self.body_coordinator) |coordinator| {
         if (index < self.body_prefix.locals) return coordinator.getLocalNameRaw(id);
@@ -3021,42 +3132,31 @@ pub fn getLocalNameRaw(self: *const Self, id: LocalId) u32 {
     return self.local_names.get(index);
 }
 
-/// Remaps proc debug-name entries and drops names for pruned procs.
-pub fn compactProcDebugNames(self: *Self, old_to_new: []const ?LirProcSpecId) void {
-    var write: usize = 0;
-    const names = self.proc_debug_names.unsafeRawItemsMutForStore();
-    for (names) |entry| {
-        if (entry.proc >= old_to_new.len) continue;
-        const new_proc = old_to_new[entry.proc] orelse continue;
-        names[write] = .{
-            .proc = @backingInt(new_proc),
-            .string = entry.string,
-        };
-        write += 1;
-    }
-    self.proc_debug_names.shrinkRetainingCapacity(write);
-}
-
-/// Compacts proc specs and their parallel source-location table in place.
+/// Compacts proc specs and their parallel source-location and debug-name
+/// tables in place.
 pub fn compactProcSpecs(self: *Self, reachable: []const bool) void {
     std.debug.assert(reachable.len == self.proc_specs.len());
     std.debug.assert(self.proc_specs.len() == self.proc_locs.len());
+    std.debug.assert(self.proc_specs.len() == self.proc_debug_names.len());
 
     var write: usize = 0;
     const proc_specs = self.proc_specs.unsafeRawItemsMutForStore();
     const proc_locs = self.proc_locs.unsafeRawItemsMutForStore();
-    for (proc_specs, proc_locs, 0..) |proc, loc, index| {
+    const proc_debug_names = self.proc_debug_names.unsafeRawItemsMutForStore();
+    for (proc_specs, proc_locs, proc_debug_names, 0..) |proc, loc, debug_name, index| {
         if (!reachable[index]) continue;
         proc_specs[write] = proc;
         proc_locs[write] = loc;
+        proc_debug_names[write] = debug_name;
         write += 1;
     }
     self.proc_specs.shrinkRetainingCapacity(write);
     self.proc_locs.shrinkRetainingCapacity(write);
+    self.proc_debug_names.shrinkRetainingCapacity(write);
 }
 
 /// Compacts control-flow statements and their parallel debug metadata in place,
-/// drops every out-of-line row no remaining statement names, and releases the
+/// drops every out-of-line row no remaining statement or local names, and releases the
 /// capacity the removed statements and rows occupied.
 pub fn compactCFStmts(self: *Self, reachable: *const std.bit_set.DynamicBitSetUnmanaged) Allocator.Error!void {
     std.debug.assert(self.body_coordinator == null and self.proc_rewrite == null);
@@ -3085,46 +3185,48 @@ pub fn compactCFStmts(self: *Self, reachable: *const std.bit_set.DynamicBitSetUn
     try self.compactStmtRows();
 }
 
-/// Marks a remapped row that no statement names.
-const unnamed_stmt_row = std.math.maxInt(u32);
-
-/// Drops every out-of-line row no statement names, renumbering the rest in
+/// Drops every out-of-line row no statement or local names, renumbering the rest in
 /// order. Every remap is allocated before any row moves, so allocation
-/// failure leaves the store unchanged.
+/// failure leaves the store unchanged. A remap is absent for a row nothing
+/// names; marking and the renumbering sweep read every entry, so each remap
+/// starts cleared to absent (zero).
 fn compactStmtRows(self: *Self) Allocator.Error!void {
-    var remaps: [stmt_row_column_count][]u32 = undefined;
+    var remaps: [stmt_row_column_count][]OptionalU32 = undefined;
     var allocated: usize = 0;
     defer for (remaps[0..allocated]) |remap| self.allocator.free(remap);
     inline for (0..stmt_row_column_count) |column| {
-        remaps[column] = try self.allocator.alloc(u32, self.stmt_rows[column].len());
+        remaps[column] = try self.allocator.alloc(OptionalU32, self.stmt_rows[column].len());
         allocated += 1;
-        @memset(remaps[column], unnamed_stmt_row);
+        @memset(remaps[column], .none);
     }
     for (self.cf_stmts.unsafeRawItemsMutForStore()) |*stmt| visitStmtRowIds(CFStmt, stmt, &remaps, .mark);
+    for (self.locals.unsafeRawItemsMutForStore()) |*local| visitStmtRowIds(StoredLocal, local, &remaps, .mark);
     inline for (0..stmt_row_column_count) |column| {
         const rows = self.stmt_rows[column].unsafeRawItemsMutForStore();
         var write: u32 = 0;
         for (remaps[column], 0..) |*remap, index| {
-            if (remap.* == unnamed_stmt_row) continue;
-            remap.* = write;
+            if (remap.* == .none) continue;
+            remap.* = .some(write);
             rows[write] = rows[index];
             write += 1;
         }
         self.stmt_rows[column].shrinkAndFree(self.allocator, write);
     }
     for (self.cf_stmts.unsafeRawItemsMutForStore()) |*stmt| visitStmtRowIds(CFStmt, stmt, &remaps, .rename);
+    for (self.locals.unsafeRawItemsMutForStore()) |*local| visitStmtRowIds(StoredLocal, local, &remaps, .rename);
     self.rc_effect_rows.clearRetainingCapacity();
 }
 
 /// Marks (`.mark`) or renames to their remapped ids (`.rename`) the
 /// out-of-line row ids a statement value holds.
-fn visitStmtRowIds(comptime T: type, value: *T, remaps: *[stmt_row_column_count][]u32, comptime action: enum { mark, rename }) void {
+fn visitStmtRowIds(comptime T: type, value: *T, remaps: *[stmt_row_column_count][]OptionalU32, comptime action: enum { mark, rename }) void {
     if (comptime isStmtRowId(T)) {
         if (value.* == .none) return;
         const remap = remaps[comptime stmtRowColumn(T.Row)];
         switch (action) {
-            .mark => remap[@backingInt(value.*)] = 0,
-            .rename => value.* = @fromBackingInt(remap[@backingInt(value.*)]),
+            // Any present value marks the row; the sweep renumbers it.
+            .mark => remap[value.position()] = .some(0),
+            .rename => value.* = .fromPosition(remap[value.position()].get().?),
         }
         return;
     }
@@ -3172,25 +3274,6 @@ pub fn procNeedsStackProbe(self: *const Self, layouts: *const layout.Store, proc
     return false;
 }
 
-test "body shards borrow Boxy identities and reject added Boxy metadata" {
-    const allocator = std.testing.allocator;
-    var coordinator = Self.init(allocator);
-    defer coordinator.deinit();
-    const name = try coordinator.insertBoxyName("Only");
-    var worker = try coordinator.cloneForBodyShard(allocator);
-    defer worker.deinit();
-    try std.testing.expectEqualStrings("Only", worker.getBoxyName(name));
-    try std.testing.expectEqual(@as(u32, 0), worker.boxy_names.count());
-    const prefix = worker.captureBodyPrefix();
-    _ = try worker.captureBodyShard(prefix);
-    // A shard must never publish locally assigned ids into the coordinator.
-    _ = try worker.boxy_names.insert(allocator, "Different");
-    try std.testing.expectError(error.UnsupportedShardMetadata, worker.captureBodyShard(prefix));
-    const coordinator_prefix = coordinator.captureBodyPrefix();
-    _ = try coordinator.insertBoxyName("Later");
-    try std.testing.expectError(error.UnsupportedShardMetadata, coordinator.captureBodyShard(coordinator_prefix));
-}
-
 test "source file table stores names and module identity per entry" {
     const gpa = std.testing.allocator;
     var store = Self.init(gpa);
@@ -3216,45 +3299,6 @@ test "source file table stores names and module identity per entry" {
     try std.testing.expectEqual(@as([32]u8, @splat(1)), store.sourceFileModuleIdentity(0));
     try std.testing.expectEqual(@as([32]u8, @splat(2)), store.sourceFileModuleIdentity(1));
     try std.testing.expectEqual(@as([32]u8, @splat(3)), store.sourceFileModuleIdentity(2));
-}
-
-test "body shard relocates erased-call layouts into the program table" {
-    const allocator = std.testing.allocator;
-    var layouts = try layout.Store.init(allocator, .u64);
-    defer layouts.deinit();
-    var coordinator = Self.init(allocator);
-    defer coordinator.deinit();
-    const closure = try coordinator.addLocal(.{ .layout_idx = .u64 });
-    var worker = try coordinator.cloneForBodyShard(allocator);
-    defer worker.deinit();
-    const prefix = worker.captureBodyPrefix();
-    const arg = try worker.addLocal(.{ .layout_idx = .u64 });
-    const result = try worker.addLocal(.{ .layout_idx = .u64 });
-    const ret = try worker.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
-    const call = try worker.addCFStmt(.{ .assign_call_erased = .{
-        .target = result,
-        .data = try worker.addStmtRow(lir_defs.ErasedCallData, .{
-            .closure = closure,
-            .args = try worker.addLocalSpan(&.{arg}),
-            .arg_layouts = .{ .start = 1, .len = 1 },
-            .arg_plan = try worker.internErasedCallArgsPlan(&layouts, &.{.u64}),
-        }),
-        .next = ret,
-    } }, .test_fixture);
-    var runtime_layouts: std.ArrayList(layout.Idx) = .empty;
-    defer runtime_layouts.deinit(allocator);
-    try runtime_layouts.appendSlice(allocator, &.{ .u8, .u16 });
-    var shard = try worker.captureBodyShard(prefix);
-    shard.erased_arg_layout_base = @intCast(runtime_layouts.items.len);
-    try runtime_layouts.appendSlice(allocator, &.{ .u32, .u64 });
-    const appended = try coordinator.appendBodyShard(shard, call, .empty(), null);
-    const relocated_stmt = coordinator.getCFStmt(appended.root.?).assign_call_erased;
-    const relocated = coordinator.stmtRow(relocated_stmt.data);
-    try std.testing.expectEqual(@as(u32, 3), relocated.arg_layouts.start);
-    try std.testing.expectEqual(@as(u32, 1), relocated.arg_layouts.len);
-    try std.testing.expectEqual(layout.Idx.u64, runtime_layouts.items[relocated.arg_layouts.start]);
-    try std.testing.expectEqual(appended.relocation.local(prefix, result), relocated_stmt.target);
-    try std.testing.expectEqual(closure, relocated.closure);
 }
 
 test "body shard relocates producer tail-call links" {
@@ -3321,11 +3365,84 @@ fn testTailCallRelocation(existing_join: ?u32) (AppendBodyError || error{ TestEx
     const head = relocated_sites.head;
     try std.testing.expectEqual(100 + loop_id, @backingInt(relocated_sites.loop));
     if (existing_join) |id| {
-        try std.testing.expectEqual(100 + id, @backingInt(coordinator.getCFStmt(appended.root.?).join.id));
+        try std.testing.expectEqual(100 + id, @backingInt(coordinator.getCFStmtImmediate(appended.root.?).join.id));
     }
     try std.testing.expectEqual(appended.relocation.stmt(prefix, second), head);
-    const link = coordinator.getCFStmt(head).assign_call.tail_call.next().?;
+    const link = coordinator.getCFStmtImmediate(head).assign_call.tail_call.next().?;
     try std.testing.expectEqual(appended.relocation.stmt(prefix, first), link);
-    try std.testing.expect(coordinator.getCFStmt(link).assign_call.tail_call.next() == null);
+    try std.testing.expect(coordinator.getCFStmtImmediate(link).assign_call.tail_call.next() == null);
     try std.testing.expect(coordinator.tail_call_builder == null);
+}
+
+test "dynamic product metadata relocates with a body shard" {
+    const allocator = std.testing.allocator;
+    var layouts = try layout.Store.init(allocator, .u64);
+    defer layouts.deinit();
+    const dynamic = try layouts.dynamicLayout();
+    var coordinator = Self.init(allocator);
+    defer coordinator.deinit();
+    _ = try coordinator.addLocal(.{ .layout_idx = .opaque_ptr });
+    var worker = try coordinator.cloneForBodyShard(allocator);
+    defer worker.deinit();
+    const prefix = worker.captureBodyPrefix();
+    const desc = try worker.addLocal(.{ .layout_idx = .opaque_ptr });
+    const product = try worker.addLocal(.{
+        .layout_idx = dynamic,
+        .dyn = .{ .desc = desc, .storage = .param },
+        .product = try worker.addStmtRow(lir_defs.ProductShape, .{
+            .layouts = try worker.addU32Span(&.{@backingInt(dynamic)}),
+            .slots = try worker.addU32Span(&.{ 0, 1 }),
+            .descriptors = try worker.addLocalSpan(&.{desc}),
+        }),
+    });
+    const frame = try worker.addLocalSpan(&.{ desc, product });
+    const ret = try worker.addCFStmt(.{ .ret = .{ .value = product } }, .test_fixture);
+    const shard = try worker.captureBodyShard(prefix);
+    // Simulate a different worker committing first, shifting each suffix.
+    for (0..3) |_| _ = try coordinator.addLocal(.{ .layout_idx = .u64 });
+    _ = try coordinator.addU32Span(&.{99});
+    _ = try coordinator.addStmtRow(lir_defs.ProductShape, .{ .layouts = .empty(), .slots = .empty(), .descriptors = .empty() });
+    const appended = try coordinator.appendBodyShard(shard, ret, frame, null);
+    const moved = coordinator.getLocalSpan(appended.frame_locals);
+    const moved_desc = GuardedList.at(moved, 0);
+    const moved_product = coordinator.getLocal(GuardedList.at(moved, 1));
+    try std.testing.expect(moved_desc != desc);
+    try std.testing.expectEqual(moved_desc, moved_product.dyn.?.desc);
+    const shape = coordinator.stmtRow(moved_product.product);
+    try std.testing.expectEqual(moved_desc, GuardedList.at(coordinator.getLocalSpan(shape.descriptors), 0));
+    try std.testing.expectEqual(@as(u32, @backingInt(dynamic)), GuardedList.at(coordinator.getU32Span(shape.layouts), 0));
+    try std.testing.expectEqual(@as(u32, 1), GuardedList.at(coordinator.getU32Span(shape.slots), 1));
+}
+
+test "dynamic product metadata survives statement row compaction" {
+    const allocator = std.testing.allocator;
+    var layouts = try layout.Store.init(allocator, .u64);
+    defer layouts.deinit();
+    const dynamic = try layouts.dynamicLayout();
+    var store = Self.init(allocator);
+    defer store.deinit();
+    const desc = try store.addLocal(.{ .layout_idx = .opaque_ptr });
+    // An unused row ahead of the shared live row forces its id to change.
+    _ = try store.addStmtRow(lir_defs.ProductShape, .{ .layouts = .empty(), .slots = .empty(), .descriptors = .empty() });
+    const shape = try store.addStmtRow(lir_defs.ProductShape, .{
+        .layouts = try store.addU32Span(&.{@backingInt(dynamic)}),
+        .slots = try store.addU32Span(&.{ 0, 1 }),
+        .descriptors = try store.addLocalSpan(&.{desc}),
+    });
+    const value = try store.addLocal(.{ .layout_idx = dynamic, .dyn = .{ .desc = desc, .storage = .param }, .product = shape });
+    const alias = try store.addLocal(store.getLocal(value));
+    _ = try store.addCFStmt(.{ .ret = .{ .value = value } }, .test_fixture);
+    var reachable = try std.bit_set.DynamicBitSetUnmanaged.initFull(allocator, 1);
+    defer reachable.deinit(allocator);
+    try store.compactCFStmts(&reachable);
+    const moved = store.getLocal(value).product;
+    try std.testing.expect(moved != shape);
+    try std.testing.expectEqual(moved, store.getLocal(alias).product);
+    const product = store.stmtRow(moved);
+    try std.testing.expectEqual(desc, GuardedList.at(store.getLocalSpan(product.descriptors), 0));
+    try std.testing.expectEqual(@as(u32, @backingInt(dynamic)), GuardedList.at(store.getU32Span(product.layouts), 0));
+    try std.testing.expectEqual(@as(u32, 1), GuardedList.at(store.getU32Span(product.slots), 1));
+    // Repeated compaction preserves sharing and the already-renumbered id.
+    try store.compactCFStmts(&reachable);
+    try std.testing.expectEqual(moved, store.getLocal(value).product);
 }

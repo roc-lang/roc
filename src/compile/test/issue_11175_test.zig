@@ -2,6 +2,7 @@
 //! checked errors instead of reaching the literal conversion invariant.
 
 const std = @import("std");
+const check = @import("check");
 const roc_target = @import("roc_target");
 const compile_build = @import("../compile_build.zig");
 const BuildEnv = compile_build.BuildEnv;
@@ -37,7 +38,7 @@ test "issue 11175: a numeral parameter pattern typed as a nominal reports rather
     defer gpa.free(cwd);
     const module_path = try tmp_dir.dir.realPathFileAlloc(io, "Pt.roc", gpa);
     defer gpa.free(module_path);
-    var build_env = try BuildEnv.init(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, io);
+    var build_env = try BuildEnv.init(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, io, .lss);
     defer build_env.deinit();
     try build_env.build(module_path);
 
@@ -74,7 +75,7 @@ fn expectPublishedPatterns(body: []const u8, expected_error: ?[]const u8) Patter
     defer gpa.free(cwd);
     const path = try tmp.dir.realPathFileAlloc(io, "Repro.roc", gpa);
     defer gpa.free(path);
-    var build = try BuildEnv.init(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, io);
+    var build = try BuildEnv.init(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, io, .lss);
     defer build.deinit();
     try build.build(path);
     const reports = try build.drainReports();
@@ -94,11 +95,16 @@ fn expectPublishedPatterns(body: []const u8, expected_error: ?[]const u8) Patter
     // A failed pattern cannot discard an independent definition's checked body.
     const artifact = build.findModuleByPath(path).?.semanticData().?.checked_artifact.?;
     var found_good = false;
-    for (0..artifact.checked_bodies.stored_exprs.items.len) |i| {
-        const expr = artifact.checked_bodies.expr(@fromBackingInt(@intCast(i)));
-        const text = source[expr.source_region.start.offset..expr.source_region.end.offset];
+    const bodies = artifact.bodies();
+    try bodies.demandIndex();
+    const store = &artifact.moduleEnvConst().store;
+    for (check.CheckedBodies.first_node..bodies.nodeCount()) |i| {
+        if (bodies.index().nodeKind(@intCast(i)) != .expr) continue;
+        const expr: check.CheckedBodies.ExprId = @fromBackingInt(@intCast(i));
+        const region = store.getExprRegion(expr);
+        const text = source[region.start.offset..region.end.offset];
         if (std.mem.eql(u8, text, "123")) {
-            try std.testing.expect(expr.data == .numeral);
+            try std.testing.expect(bodies.exprData(expr) == .numeral);
             found_good = true;
         }
     }
@@ -142,13 +148,13 @@ test "issue 11175: local destructure failure publishes" {
         \\    (3, n) = (Pt({ depth: 0, n: 0 }), 1)
         \\    n
         \\}
-    , "Missing Method");
+    , "Type Mismatch");
 }
 
 test "issue 11175: top-level destructure failure publishes" {
     try expectPublishedPatterns(
         \\(3, f) = (Pt({ depth: 0, n: 0 }), 1)
-    , "Missing Method");
+    , "Type Mismatch");
 }
 
 test "issue 11175: loop pattern failure publishes" {
@@ -159,7 +165,7 @@ test "issue 11175: loop pattern failure publishes" {
         \\    }
         \\    0
         \\}
-    , "Missing Method");
+    , "Type Mismatch");
 }
 
 test "issue 11175: builtin literal patterns remain valid" {
@@ -230,7 +236,7 @@ test "issue 11175: importers can consume rejected and independent destructure ex
     defer gpa.free(cwd);
     const path = try tmp.dir.realPathFileAlloc(io, "Consumer.roc", gpa);
     defer gpa.free(path);
-    var build = try BuildEnv.init(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, io);
+    var build = try BuildEnv.init(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, io, .lss);
     defer build.deinit();
     try build.build(path);
     try std.testing.expect(build.findModuleByPath(path).?.semanticData().?.checked_artifact != null);

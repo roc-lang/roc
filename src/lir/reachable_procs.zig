@@ -6,6 +6,7 @@
 //! explicit callable data.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const base = @import("base");
 const collections = @import("collections");
 const core = @import("lir_core");
@@ -17,41 +18,22 @@ const LirStore = core.LirStore;
 const GuardedList = collections.GuardedList;
 const BodyClone = @import("body_clone.zig");
 
-/// `Pass.old_stmt_to_new` entry of a statement no procedure reaches.
-const pruned_stmt: LIR.CFStmtId = @fromBackingInt(std.math.maxInt(u32));
-
 /// Remove proc specs unreachable from roots, closed static initializers, and
 /// explicit constant callable plans, then rewrite every retained proc reference
 /// to the compact id space.
 pub fn run(result: *LirProgram.Result) Allocator.Error!void {
-    try compactProgram(result, null, false);
-}
-
-/// Compact as `run` does, but keep every keyed specialization procedure as
-/// well: a pack program offers those from its manifest even when the only
-/// call to one was inlined into its export wrapper.
-pub fn runKeepingSpecializations(result: *LirProgram.Result) Allocator.Error!void {
-    try compactProgram(result, null, true);
-}
-
-/// Compact with both keyed specialization procedures and completed frozen
-/// data as explicit roots.
-pub fn runKeepingSpecializationsWithFrozen(result: *LirProgram.Result, frozen: *LirProgram.FrozenStaticData) Allocator.Error!void {
-    try compactProgram(result, frozen, true);
+    try compactProgram(result, null);
 }
 
 /// Compact a completed runtime program together with the explicit frozen
 /// procedure and data-symbol references retained from compile-time execution.
 pub fn runWithFrozen(result: *LirProgram.Result, frozen: *LirProgram.FrozenStaticData) Allocator.Error!void {
-    try compactProgram(result, frozen, false);
+    try compactProgram(result, frozen);
 }
 
-fn compactProgram(result: *LirProgram.Result, frozen: ?*LirProgram.FrozenStaticData, keep_specializations: bool) Allocator.Error!void {
+fn compactProgram(result: *LirProgram.Result, frozen: ?*LirProgram.FrozenStaticData) Allocator.Error!void {
     var pass = try Pass.init(result, frozen);
     defer pass.deinit();
-    if (keep_specializations) {
-        for (result.spec_procs.items) |spec_proc| try pass.markProc(spec_proc.proc);
-    }
     try pass.run();
 }
 
@@ -69,8 +51,6 @@ pub fn collectProcDemand(
     defer pass.deinit();
     for (roots) |root| try pass.markProc(root);
     for (0..materialized.len) |index| try pass.markFrozenExport(@fromBackingInt(@intCast(index)));
-    try pass.markBoxyTableProcs();
-    for (result.boxy_worker_procs.items) |proc| try pass.markProc(proc);
     try pass.drainProcQueue();
     var demanded = std.ArrayList(LIR.LirProcSpecId).empty;
     errdefer demanded.deinit(allocator);
@@ -85,31 +65,27 @@ const Pass = struct {
     result: *LirProgram.Result,
     frozen: ?*LirProgram.FrozenStaticData,
     reachable_exports: []bool,
-    old_export_to_new: []?LirProgram.StaticDataSymbolId,
-    static_data_exports: []?LirProgram.StaticDataSymbolId,
+    old_export_to_new: collections.OptionalIndexColumn(LirProgram.StaticDataSymbolId),
+    static_data_exports: collections.OptionalIndexColumn(LirProgram.StaticDataSymbolId),
     store: *LirStore,
     allocator: Allocator,
     reachable: []bool,
-    old_to_new: []?LIR.LirProcSpecId,
+    old_to_new: collections.OptionalIndexColumn(LIR.LirProcSpecId),
     reachable_stmts: std.bit_set.DynamicBitSetUnmanaged,
-    /// The compact id of each reachable statement; `pruned_stmt` for the rest.
-    old_stmt_to_new: []LIR.CFStmtId,
+    /// The compact id of each reachable statement; absent for the rest.
+    old_stmt_to_new: collections.OptionalIndexColumn(LIR.CFStmtId),
     visited_stmts: std.bit_set.DynamicBitSetUnmanaged,
     visited_plans: []bool,
     reachable_static_data: []bool,
-    old_static_data_to_new: []?LIR.StaticDataId,
+    old_static_data_to_new: collections.OptionalIndexColumn(LIR.StaticDataId),
     proc_queue: std.ArrayList(LIR.LirProcSpecId),
+    static_data_queue: std.ArrayList(LIR.StaticDataId),
     export_queue: std.ArrayList(LirProgram.StaticDataSymbolId),
     plan_stack: std.ArrayList(LirProgram.ConstPlanId),
     stmt_stack: std.ArrayList(LIR.CFStmtId),
     /// The compile-time values this program's own roots produce, which a
     /// program with completed values evaluates itself; built on first use.
     own_values: ?std.AutoHashMapUnmanaged(OwnValue, void) = null,
-    /// `Result.served_callees` grouped by entry: the callees of `proc` are
-    /// `served_callees[served_starts[proc]..served_starts[proc + 1]]`. Both
-    /// are empty when the program takes no entry with served callees.
-    served_starts: []u32,
-    served_callees: []LIR.LirProcSpecId,
 
     const OwnValue = struct { module: [32]u8, tag: u8, index: u32 };
 
@@ -126,7 +102,7 @@ const Pass = struct {
             var own = std.AutoHashMapUnmanaged(OwnValue, void).empty;
             errdefer own.deinit(self.allocator);
             for (self.result.const_roots.items) |root| {
-                const id = root.request.compile_time_root orelse continue;
+                const id = root.request.compile_time_root.get() orelse continue;
                 try own.put(self.allocator, ownValue(self.result.lowering_modules.items[@backingInt(root.owner)], .{ .checked = id }), {});
             }
             for (self.result.literal_roots.items) |root| try own.put(self.allocator, ownValue(root.module, .{ .literal = root.id }), {});
@@ -146,9 +122,8 @@ const Pass = struct {
         errdefer allocator.free(reachable);
         @memset(reachable, false);
 
-        const old_to_new = try allocator.alloc(?LIR.LirProcSpecId, proc_count);
-        errdefer allocator.free(old_to_new);
-        @memset(old_to_new, null);
+        var old_to_new = try collections.OptionalIndexColumn(LIR.LirProcSpecId).initFilled(allocator, proc_count);
+        errdefer old_to_new.deinit(allocator);
 
         var visited_stmts = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, stmt_count);
         errdefer visited_stmts.deinit(allocator);
@@ -156,9 +131,8 @@ const Pass = struct {
         var reachable_stmts = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, stmt_count);
         errdefer reachable_stmts.deinit(allocator);
 
-        const old_stmt_to_new = try allocator.alloc(LIR.CFStmtId, stmt_count);
-        errdefer allocator.free(old_stmt_to_new);
-        @memset(old_stmt_to_new, pruned_stmt);
+        var old_stmt_to_new = try collections.OptionalIndexColumn(LIR.CFStmtId).initFilled(allocator, stmt_count);
+        errdefer old_stmt_to_new.deinit(allocator);
 
         const visited_plans = try allocator.alloc(bool, plan_count);
         errdefer allocator.free(visited_plans);
@@ -168,56 +142,30 @@ const Pass = struct {
         errdefer allocator.free(reachable_static_data);
         @memset(reachable_static_data, false);
 
-        const old_static_data_to_new = try allocator.alloc(?LIR.StaticDataId, static_data_count);
-        errdefer allocator.free(old_static_data_to_new);
-        @memset(old_static_data_to_new, null);
+        var old_static_data_to_new = try collections.OptionalIndexColumn(LIR.StaticDataId).initFilled(allocator, static_data_count);
+        errdefer old_static_data_to_new.deinit(allocator);
 
         const export_count = if (frozen) |data| data.exports.len else 0;
         const reachable_exports = try allocator.alloc(bool, export_count);
         errdefer allocator.free(reachable_exports);
         @memset(reachable_exports, false);
-        const old_export_to_new = try allocator.alloc(?LirProgram.StaticDataSymbolId, export_count);
-        errdefer allocator.free(old_export_to_new);
-        @memset(old_export_to_new, null);
-        const static_data_exports = try allocator.alloc(?LirProgram.StaticDataSymbolId, static_data_count);
-        errdefer allocator.free(static_data_exports);
-        @memset(static_data_exports, null);
+        var old_export_to_new = try collections.OptionalIndexColumn(LirProgram.StaticDataSymbolId).initFilled(allocator, export_count);
+        errdefer old_export_to_new.deinit(allocator);
+        var static_data_exports = try collections.OptionalIndexColumn(LirProgram.StaticDataSymbolId).initFilled(allocator, static_data_count);
+        errdefer static_data_exports.deinit(allocator);
         if (frozen) |data| {
             for (data.exports, 0..) |item, index| {
                 if (item.value_id) |value_id| {
                     const raw = @backingInt(value_id);
-                    if (raw >= static_data_count or static_data_exports[raw] != null) reachableProcInvariant("frozen data slot identity is missing or duplicated");
-                    static_data_exports[raw] = @fromBackingInt(@intCast(index));
+                    if (raw >= static_data_count or static_data_exports.get(raw) != null) reachableProcInvariant("frozen data slot identity is missing or duplicated");
+                    static_data_exports.set(raw, @fromBackingInt(@intCast(index)));
                 }
-            }
-        }
-
-        const edges = result.served_callees.items;
-        const served_starts = try allocator.alloc(u32, if (edges.len == 0) 0 else proc_count + 1);
-        errdefer allocator.free(served_starts);
-        const served_callees = try allocator.alloc(LIR.LirProcSpecId, edges.len);
-        errdefer allocator.free(served_callees);
-        if (edges.len != 0) {
-            @memset(served_starts, 0);
-            for (edges) |edge| {
-                if (@backingInt(edge.entry) >= proc_count) reachableProcInvariant("served callee entry exceeds proc_specs len");
-                served_starts[@backingInt(edge.entry) + 1] += 1;
-            }
-            for (1..served_starts.len) |index| served_starts[index] += served_starts[index - 1];
-            const cursor = try allocator.dupe(u32, served_starts[0..proc_count]);
-            defer allocator.free(cursor);
-            for (edges) |edge| {
-                const slot = &cursor[@backingInt(edge.entry)];
-                served_callees[slot.*] = edge.callee;
-                slot.* += 1;
             }
         }
 
         return .{
             .result = result,
             .frozen = frozen,
-            .served_starts = served_starts,
-            .served_callees = served_callees,
             .reachable_exports = reachable_exports,
             .old_export_to_new = old_export_to_new,
             .static_data_exports = static_data_exports,
@@ -232,6 +180,7 @@ const Pass = struct {
             .reachable_static_data = reachable_static_data,
             .old_static_data_to_new = old_static_data_to_new,
             .proc_queue = .empty,
+            .static_data_queue = .empty,
             .export_queue = .empty,
             .plan_stack = .empty,
             .stmt_stack = .empty,
@@ -240,22 +189,21 @@ const Pass = struct {
 
     fn deinit(self: *Pass) void {
         if (self.own_values) |*own| own.deinit(self.allocator);
-        self.allocator.free(self.served_callees);
-        self.allocator.free(self.served_starts);
-        self.allocator.free(self.static_data_exports);
-        self.allocator.free(self.old_export_to_new);
+        self.static_data_exports.deinit(self.allocator);
+        self.old_export_to_new.deinit(self.allocator);
         self.allocator.free(self.reachable_exports);
         self.stmt_stack.deinit(self.allocator);
         self.proc_queue.deinit(self.allocator);
+        self.static_data_queue.deinit(self.allocator);
         self.export_queue.deinit(self.allocator);
         self.plan_stack.deinit(self.allocator);
-        self.allocator.free(self.old_static_data_to_new);
+        self.old_static_data_to_new.deinit(self.allocator);
         self.allocator.free(self.reachable_static_data);
         self.allocator.free(self.visited_plans);
         self.visited_stmts.deinit(self.allocator);
-        self.allocator.free(self.old_stmt_to_new);
+        self.old_stmt_to_new.deinit(self.allocator);
         self.reachable_stmts.deinit(self.allocator);
-        self.allocator.free(self.old_to_new);
+        self.old_to_new.deinit(self.allocator);
         self.allocator.free(self.reachable);
     }
 
@@ -263,9 +211,13 @@ const Pass = struct {
         for (self.result.root_procs.items) |proc| {
             try self.markProc(proc);
         }
+        for (self.result.exported_procs.items) |proc| {
+            try self.markProc(proc);
+        }
         for (self.result.const_roots.items) |root| {
             try self.markProc(root.proc);
             try self.markConstPlan(root.plan);
+            if (root.stored) |stored| try self.markConstPlan(stored.plan);
             // The evaluation publishes into this slot, so the slot outlives
             // having no reader in this program.
             if (root.value_slot) |slot| try self.markStaticData(slot);
@@ -277,14 +229,13 @@ const Pass = struct {
         }
         for (self.result.requested_layouts.items) |request| {
             try self.markConstPlan(request.plan);
-            if (request.initializer) |initializer| try self.markProc(initializer);
+            if (request.initializer.get()) |initializer| try self.markProc(initializer);
         }
         if (self.frozen) |data| {
             for (data.exports, 0..) |item, index| {
                 if (item.is_exported) try self.markFrozenExport(@fromBackingInt(@intCast(index)));
             }
         }
-        try self.markBoxyTableProcs();
 
         try self.drainProcQueue();
         self.assignCompactProcIds();
@@ -297,11 +248,8 @@ const Pass = struct {
         self.remapStaticDataInitializers();
         try self.remapFrozenExports();
         try self.remapErasedFns();
-        try self.remapBoxyTableProcs();
         self.remapComptimeSites();
-        self.remapProcDebugNames();
         self.compactProcSpecs();
-        try self.rebuildBoxyWorkerProcs();
         try self.compactCFStmts();
         self.compactStaticDataValues();
         try self.verifyReachableProcRefs();
@@ -316,20 +264,15 @@ const Pass = struct {
     }
 
     fn drainProcQueue(self: *Pass) Allocator.Error!void {
-        while (self.proc_queue.pop()) |proc| {
-            try self.markProcBodyEdges(proc);
+        while (self.proc_queue.items.len != 0 or self.static_data_queue.items.len != 0) {
+            while (self.proc_queue.pop()) |proc| try self.markProcBodyEdges(proc);
+            try self.drainStaticDataQueue();
         }
     }
 
     fn markProcBodyEdges(self: *Pass, proc_id: LIR.LirProcSpecId) Allocator.Error!void {
         const proc = self.store.getProcSpecImmediate(proc_id);
-        // A served entry is body-less; its code's calls by identity are
-        // edges of their own.
-        if (self.served_starts.len != 0) {
-            const index = @backingInt(proc_id);
-            for (self.served_callees[self.served_starts[index]..self.served_starts[index + 1]]) |callee| try self.markProc(callee);
-        }
-        if (proc.body) |body| try self.stmt_stack.append(self.allocator, body);
+        if (proc.body.get()) |body| try self.stmt_stack.append(self.allocator, body);
         const join_points = self.store.getJoinPointSpan(proc.join_points);
         for (0..join_points.len) |index| {
             const join_point = GuardedList.at(join_points, index);
@@ -343,18 +286,10 @@ const Pass = struct {
             self.visited_stmts.set(stmt_index);
             self.reachable_stmts.set(stmt_index);
 
-            // The fresh form of a literal stays available until ARC chooses.
             const refs = stmtRefs(self.store, self.store.getCFStmt(stmt_id));
             for (refs.procs) |callee| if (callee) |id| try self.markProc(id);
             if (refs.static_data) |id| try self.markStaticData(id);
             try BodyClone.appendSuccessors(self.store, &self.stmt_stack, stmt_id, self.allocator);
-        }
-    }
-
-    fn markBoxyTableProcs(self: *Pass) Allocator.Error!void {
-        for (self.result.boxy_method_slots.items) |slot| {
-            if (!slot.present) continue;
-            try self.markProc(slot.proc);
         }
     }
 
@@ -374,10 +309,10 @@ const Pass = struct {
                 .zst,
                 .scalar,
                 .str,
+                .boxy_fn,
                 => {},
                 .list => |elem| try self.plan_stack.append(self.allocator, elem),
                 .box => |boxed| try self.plan_stack.append(self.allocator, boxed),
-                .boxy_box => |boxed| try self.plan_stack.append(self.allocator, boxed.payload),
                 .tuple => |items| try self.plan_stack.appendSlice(self.allocator, items),
                 .record => |fields| try self.plan_stack.appendSlice(self.allocator, fields),
                 .tag_union => |variants| {
@@ -395,39 +330,46 @@ const Pass = struct {
                     for (set.entries) |entry| {
                         try self.markProc(entry.entry);
                         for (entry.captures) |capture| try self.plan_stack.append(self.allocator, capture.plan);
-                        if (entry.boxy) |boxy| for (boxy.captures) |capture| switch (capture.value) {
-                            .value => |plan| try self.plan_stack.append(self.allocator, plan),
-                            .descriptor, .contents_descriptor, .dictionary => {},
-                        };
                     }
                 },
             }
         }
     }
 
-    fn markStaticData(self: *Pass, root_id: LIR.StaticDataId) Allocator.Error!void {
-        // A value slot reaches its failure slot, which is marked next.
-        var next: ?LIR.StaticDataId = root_id;
-        while (next) |id| {
-            next = null;
+    fn markStaticData(self: *Pass, id: LIR.StaticDataId) Allocator.Error!void {
+        const index = @backingInt(id);
+        if (index >= self.result.static_data_values.items.len) reachableProcInvariant("static data reference exceeds static_data_values len");
+        if (self.reachable_static_data[index]) return;
+        self.reachable_static_data[index] = true;
+        try self.static_data_queue.append(self.allocator, id);
+    }
+
+    fn drainStaticDataQueue(self: *Pass) Allocator.Error!void {
+        while (self.static_data_queue.pop()) |id| {
             const index = @backingInt(id);
-            if (index >= self.result.static_data_values.items.len) reachableProcInvariant("static data reference exceeds static_data_values len");
-            if (self.reachable_static_data[index]) return;
-            self.reachable_static_data[index] = true;
             try self.markStaticDataOwner(index);
-            if (self.result.static_data_values.items[index].compile_time_root) |root| {
-                if (root.role == .value) next = root.role.value.failure_slot;
+            const value = self.result.static_data_values.items[index];
+            if (value.representation_of) |source| try self.markStaticData(source.slot);
+            if (!self.static_data_exports.isPresent(index)) {
+                if (value.parts) |parts| for (parts.children) |child| try self.markStaticData(child);
+            }
+            if (value.compile_time_root) |root| {
+                if (root.role == .value) try self.markStaticData(root.role.value.failure_slot);
             }
         }
     }
 
     fn markStaticDataOwner(self: *Pass, index: usize) Allocator.Error!void {
-        if (self.static_data_exports[index]) |export_id| {
+        if (self.static_data_exports.get(index)) |export_id| {
             try self.markFrozenExport(export_id);
-        } else if (self.result.static_data_values.items[index].initializer) |initializer| {
+        } else if (self.result.static_data_values.items[index].initializer.get()) |initializer| {
             try self.markProc(initializer);
+        } else if (self.result.static_data_values.items[index].parts) |parts| {
+            if (parts.kind == .callable) try self.markProc(parts.kind.callable.proc);
         } else if (self.result.static_data_values.items[index].stored) |stored| {
             try self.markConstPlan(stored.plan);
+        } else if (self.result.static_data_values.items[index].callable.get()) |procedure| {
+            try self.markProc(procedure);
         } else if (self.frozen != null) {
             // A program lowered after some compile-time values completed
             // evaluates the rest itself.
@@ -448,9 +390,9 @@ const Pass = struct {
             if (self.reachable_exports[index]) continue;
             self.reachable_exports[index] = true;
             const item = data.exports[index];
-            if (item.value_id) |value_id| self.reachable_static_data[@backingInt(value_id)] = true;
+            if (item.value_id) |value_id| try self.markStaticData(value_id);
             for (item.relocations) |relocation| {
-                if (relocation.procedure) |procedure| try self.markProc(procedure);
+                if (relocation.procedure.get()) |procedure| try self.markProc(procedure);
                 switch (relocation.target) {
                     .named => {},
                     .data_symbol => |target| try self.export_queue.append(self.allocator, target),
@@ -463,7 +405,7 @@ const Pass = struct {
         var next: u32 = 0;
         for (self.reachable, 0..) |is_reachable, old_index| {
             if (!is_reachable) continue;
-            self.old_to_new[old_index] = @fromBackingInt(@intCast(next));
+            self.old_to_new.set(old_index, @fromBackingInt(@intCast(next)));
             next += 1;
         }
     }
@@ -472,7 +414,7 @@ const Pass = struct {
         var next: u32 = 0;
         var reachable = self.reachable_stmts.iterator(.{});
         while (reachable.next()) |old_index| {
-            self.old_stmt_to_new[old_index] = @fromBackingInt(@intCast(next));
+            self.old_stmt_to_new.set(old_index, @fromBackingInt(next));
             next += 1;
         }
     }
@@ -481,7 +423,7 @@ const Pass = struct {
         var next: u32 = 0;
         for (self.reachable_static_data, 0..) |is_reachable, old_index| {
             if (!is_reachable) continue;
-            self.old_static_data_to_new[old_index] = @fromBackingInt(@intCast(next));
+            self.old_static_data_to_new.set(old_index, @fromBackingInt(@intCast(next)));
             next += 1;
         }
     }
@@ -491,7 +433,7 @@ const Pass = struct {
         for (0..self.store.procSpecCount()) |index| {
             if (!self.reachable[index]) continue;
             const proc = self.store.getProcSpec(@fromBackingInt(@intCast(@as(u32, @intCast(index)))));
-            if (proc.body) |body| try self.remapStmtProcRefs(body);
+            if (proc.body.get()) |body| try self.remapStmtProcRefs(body);
             const join_points = self.store.getJoinPointSpan(proc.join_points);
             for (0..join_points.len) |join_index| {
                 const join_point = GuardedList.at(join_points, join_index);
@@ -527,37 +469,24 @@ const Pass = struct {
                 data.proc = self.remapProc(data.proc);
                 packed_fn.data = try self.store.addStmtRow(LIR.PackedErasedFnData, data);
             },
+            .dyn => |*dyn| {
+                var op = self.store.stmtRow(dyn.data);
+                switch (op) {
+                    .closure => |*closure| closure.proc = self.remapProc(closure.proc),
+                    .frame_alloc, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .call_erased, .view, .adapt => {},
+                }
+                if (op == .closure) dyn.data = try self.store.addStmtRow(LIR.DynOp, op);
+            },
             .assign_literal => |*literal| {
                 switch (literal.value) {
                     .proc_ref => |*proc| proc.* = self.remapProc(proc.*),
                     .static_data => |*read| read.id = self.remapStaticData(read.id),
-                    .i64_literal, .i128_literal, .f64_literal, .f32_literal, .dec_literal, .str_literal, .boxy_dynamic_num_literal, .boxy_dynamic_frac_literal, .bytes_literal => {},
-                }
-                if (literal.value == .static_data) {
-                    const read = &literal.value.static_data;
-                    var copies = self.store.stmtRowOrDefault(read.copies);
-                    if (copies.fresh_alternative) |fresh| {
-                        copies.fresh_alternative = self.remapProc(fresh);
-                        read.copies = try self.store.addStmtRow(LIR.LiteralExtra, copies);
-                    }
+                    .i64_literal, .i128_literal, .f64_literal, .f32_literal, .dec_literal, .str_literal, .bytes_literal => {},
                 }
             },
             .init_uninitialized,
             .assign_ref,
             .assign_call_erased,
-            .assign_boxy_desc_ref,
-            .assign_boxy_dict_ref,
-            .assign_boxy_box,
-            .assign_boxy_record_update,
-            .assign_boxy_unbox,
-            .assign_boxy_adapt,
-            .assign_boxy_inspect,
-            .assign_boxy_eq,
-            .assign_boxy_hash,
-            .assign_boxy_tag,
-            .assign_boxy_tag_payload,
-            .boxy_tag_match,
-            .assign_call_dict,
             .assign_low_level,
             .assign_list,
             .assign_struct,
@@ -590,7 +519,7 @@ const Pass = struct {
         for (0..self.store.procSpecCount()) |index| {
             if (!self.reachable[index]) continue;
             const proc = self.store.getProcSpecPtr(@fromBackingInt(@intCast(@as(u32, @intCast(index)))));
-            if (proc.body) |body| proc.body = self.remapStmt(body);
+            if (proc.body.get()) |body| proc.body = .some(self.remapStmt(body));
             const join_points = self.store.getJoinPointSpanMut(proc.join_points);
             for (0..join_points.len) |join_index| {
                 const join_point = GuardedList.atPtr(join_points, join_index);
@@ -603,28 +532,9 @@ const Pass = struct {
         for (self.result.root_procs.items) |*proc| {
             proc.* = self.remapProc(proc.*);
         }
-        // An entry that was unreachable takes its served callees with it.
-        var kept_served: usize = 0;
-        for (self.result.served_callees.items) |edge| {
-            const entry = self.old_to_new[@backingInt(edge.entry)] orelse continue;
-            self.result.served_callees.items[kept_served] = .{ .entry = entry, .callee = self.remapProc(edge.callee) };
-            kept_served += 1;
+        for (self.result.exported_procs.items) |*proc| {
+            proc.* = self.remapProc(proc.*);
         }
-        self.result.served_callees.shrinkRetainingCapacity(kept_served);
-        // A specialization whose procedure was unreachable leaves the table.
-        const trace = base.dev_diagnostics.isSet(.pack_trace);
-        var kept: usize = 0;
-        for (self.result.spec_procs.items) |spec_proc| {
-            const new_proc = self.old_to_new[@backingInt(spec_proc.proc)] orelse {
-                if (trace) std.debug.print("drop-spec key={x} name={s}\n", .{ spec_proc.key[0..8], self.result.store.procDebugName(spec_proc.proc) orelse "" });
-                continue;
-            };
-            var remapped = spec_proc;
-            remapped.proc = new_proc;
-            self.result.spec_procs.items[kept] = remapped;
-            kept += 1;
-        }
-        self.result.spec_procs.shrinkRetainingCapacity(kept);
     }
 
     fn remapConstRoots(self: *Pass) void {
@@ -640,11 +550,25 @@ const Pass = struct {
 
     fn remapStaticDataInitializers(self: *Pass) void {
         for (self.result.requested_layouts.items) |*request| {
-            if (request.initializer) |initializer| request.initializer = self.remapProc(initializer);
+            if (request.initializer.get()) |initializer| request.initializer = .some(self.remapProc(initializer));
         }
         for (self.result.static_data_values.items, 0..) |*value, index| {
             if (!self.reachable_static_data[index]) continue;
-            if (value.initializer) |initializer| value.initializer = self.remapProc(initializer);
+            if (value.initializer.get()) |initializer| value.initializer = .some(self.remapProc(initializer));
+            if (value.callable.get()) |procedure| value.callable = .some(self.remapProc(procedure));
+            if (value.representation_of) |*source| source.slot = self.remapStaticData(source.slot);
+            if (value.parts) |*parts| {
+                if (self.static_data_exports.isPresent(index)) {
+                    // Frozen bytes and relocations replace these edges.
+                    // Discard them only during actual compaction, never
+                    // during read-only code-demand collection.
+                    self.allocator.free(parts.children);
+                    value.parts = null;
+                } else {
+                    for (parts.children) |*child| child.* = self.remapStaticData(child.*);
+                    if (parts.kind == .callable) parts.kind.callable.proc = self.remapProc(parts.kind.callable.proc);
+                }
+            }
             if (value.compile_time_root) |*root| {
                 if (root.role == .value) {
                     root.role.value.failure_slot = self.remapStaticData(root.role.value.failure_slot);
@@ -695,7 +619,7 @@ const Pass = struct {
         var count: usize = 0;
         for (self.reachable_exports, 0..) |keep, index| {
             if (!keep) continue;
-            self.old_export_to_new[index] = @fromBackingInt(@intCast(count));
+            self.old_export_to_new.set(index, @fromBackingInt(@intCast(count)));
             count += 1;
         }
         const compact = try data.allocator.alloc(LirProgram.StaticDataExport, count);
@@ -730,7 +654,7 @@ const Pass = struct {
             for (item.relocations, relocations) |source, *dest| {
                 dest.* = source;
                 dest.owns_target_symbol_name = false;
-                if (source.procedure) |proc| dest.procedure = self.remapProc(proc);
+                if (source.procedure.get()) |proc| dest.procedure = .some(self.remapProc(proc));
                 switch (source.target) {
                     .named => {
                         if (named_targets.get(source.target_symbol_name)) |existing| {
@@ -744,7 +668,7 @@ const Pass = struct {
                         }
                     },
                     .data_symbol => |old_target| {
-                        dest.target = .{ .data_symbol = self.old_export_to_new[@backingInt(old_target)] orelse
+                        dest.target = .{ .data_symbol = self.old_export_to_new.get(@backingInt(old_target)) orelse
                             reachableProcInvariant("retained frozen relocation targets pruned data") };
                     },
                 }
@@ -767,7 +691,6 @@ const Pass = struct {
             data.allocator.free(item.symbol_name);
             if (!self.reachable_exports[index]) {
                 data.allocator.free(item.bytes);
-                data.allocator.free(item.empty_list_capacities);
             }
             for (item.relocations) |relocation| {
                 if (relocation.owns_target_symbol_name) data.allocator.free(relocation.target_symbol_name);
@@ -793,7 +716,6 @@ const Pass = struct {
                         @import("check").ConstStore.freeVector(self.allocator, template.evidence);
                         if (template.evidence_frames.len > 0) self.allocator.free(template.evidence_frames);
                     }
-                    if (entry.boxy) |boxy| self.allocator.free(boxy.captures);
                 }
                 if (old_entries.len > 0) self.allocator.free(old_entries);
                 set.entries = &.{};
@@ -813,26 +735,10 @@ const Pass = struct {
                         @import("check").ConstStore.freeVector(self.allocator, template.evidence);
                         if (template.evidence_frames.len > 0) self.allocator.free(template.evidence_frames);
                     }
-                    if (entry.boxy) |boxy| self.allocator.free(boxy.captures);
                 }
             }
             if (old_entries.len > 0) self.allocator.free(old_entries);
             set.entries = new_entries;
-        }
-    }
-
-    fn remapBoxyTableProcs(self: *Pass) Allocator.Error!void {
-        var origins: @TypeOf(self.result.boxy_frozen_method_origins) = .empty;
-        errdefer origins.deinit(self.allocator);
-        var entries = self.result.boxy_frozen_method_origins.iterator();
-        while (entries.next()) |entry| {
-            if (self.maybeRemapProc(entry.key_ptr.*)) |adapter| try origins.put(self.allocator, adapter, entry.value_ptr.*);
-        }
-        self.result.boxy_frozen_method_origins.deinit(self.allocator);
-        self.result.boxy_frozen_method_origins = origins;
-        for (self.result.boxy_method_slots.items) |*slot| {
-            if (!slot.present) continue;
-            slot.proc = self.remapProc(slot.proc);
         }
     }
 
@@ -844,41 +750,8 @@ const Pass = struct {
         }
     }
 
-    fn remapProcDebugNames(self: *Pass) void {
-        self.store.compactProcDebugNames(self.old_to_new);
-    }
-
     fn compactProcSpecs(self: *Pass) void {
         self.store.compactProcSpecs(self.reachable);
-    }
-
-    /// Publish the exact dense proc set the runtime can reach through a Boxy
-    /// method slot. Building this once at the proc-compaction boundary keeps
-    /// every backend from rediscovering and deduplicating the same set.
-    fn rebuildBoxyWorkerProcs(self: *Pass) Allocator.Error!void {
-        self.result.boxy_worker_procs.clearRetainingCapacity();
-
-        const proc_count = self.store.procSpecCount();
-        const selected = try self.allocator.alloc(bool, proc_count);
-        defer self.allocator.free(selected);
-        @memset(selected, false);
-
-        var selected_count: usize = 0;
-        for (self.result.boxy_method_slots.items) |slot| {
-            if (!slot.present) continue;
-            const proc_index = @backingInt(slot.proc);
-            if (proc_index >= proc_count) {
-                reachableProcInvariant("boxy method worker exceeds compact proc_specs len");
-            }
-            if (!selected[proc_index]) selected_count += 1;
-            selected[proc_index] = true;
-        }
-
-        try self.result.boxy_worker_procs.ensureTotalCapacity(self.allocator, selected_count);
-        for (selected, 0..) |is_selected, proc_index| {
-            if (!is_selected) continue;
-            self.result.boxy_worker_procs.appendAssumeCapacity(@fromBackingInt(@intCast(@as(u32, @intCast(proc_index)))));
-        }
     }
 
     fn compactCFStmts(self: *Pass) Allocator.Error!void {
@@ -888,18 +761,26 @@ const Pass = struct {
     fn compactStaticDataValues(self: *Pass) void {
         var write: usize = 0;
         for (self.result.static_data_values.items, 0..) |value, old_index| {
-            if (!self.reachable_static_data[old_index]) continue;
+            if (!self.reachable_static_data[old_index]) {
+                if (value.parts) |parts| self.allocator.free(parts.children);
+                continue;
+            }
             self.result.static_data_values.items[write] = value;
             write += 1;
         }
         self.result.static_data_values.shrinkRetainingCapacity(write);
     }
 
+    /// Checks compiler invariants only, so release builds skip the scan.
     fn verifyReachableProcRefs(self: *Pass) Allocator.Error!void {
+        if (builtin.mode != .debug) return;
         const proc_count = self.store.procSpecCount();
         const stmt_count = self.store.cfStmtCount();
         for (self.result.root_procs.items) |proc| {
             if (@backingInt(proc) >= proc_count) reachableProcInvariant("root proc exceeds compact proc_specs len");
+        }
+        for (self.result.exported_procs.items) |proc| {
+            if (@backingInt(proc) >= proc_count) reachableProcInvariant("exported proc exceeds compact proc_specs len");
         }
         for (self.result.const_roots.items) |root| {
             if (@backingInt(root.proc) >= proc_count) reachableProcInvariant("const root proc exceeds compact proc_specs len");
@@ -908,7 +789,7 @@ const Pass = struct {
             if (@backingInt(root.proc) >= proc_count) reachableProcInvariant("literal root proc exceeds compact proc_specs len");
         }
         for (self.result.requested_layouts.items) |request| {
-            if (request.initializer) |initializer| {
+            if (request.initializer.get()) |initializer| {
                 self.verifyProcRef(initializer, proc_count);
                 if (!self.store.getProcSpecImmediate(initializer).is_static_initializer) {
                     reachableProcInvariant("requested static initializer was marked as a runtime proc");
@@ -919,20 +800,23 @@ const Pass = struct {
             }
         }
         for (self.result.static_data_values.items) |value| {
-            if (value.initializer) |initializer| {
+            if (value.initializer.get()) |initializer| {
                 self.verifyProcRef(initializer, proc_count);
                 if (!self.store.getProcSpecImmediate(initializer).is_static_initializer) {
                     reachableProcInvariant("internal static initializer was marked as a runtime proc");
                 }
             }
+            if (value.callable.get()) |procedure| {
+                self.verifyProcRef(procedure, proc_count);
+                if (self.store.getProcSpecImmediate(procedure).is_static_initializer) {
+                    reachableProcInvariant("a static callable named a static initializer");
+                }
+            }
         }
-        for (0..self.store.procDebugNameCount()) |index| {
-            const entry = self.store.getProcDebugName(index);
-            if (entry.proc >= proc_count) reachableProcInvariant("proc debug name exceeds compact proc_specs len");
-        }
+        if (self.store.procDebugNameCount() != proc_count) reachableProcInvariant("proc debug names are not parallel to compact proc_specs");
         for (0..self.store.procSpecCount()) |proc_index| {
             const proc = self.store.getProcSpecImmediate(@fromBackingInt(@intCast(@as(u32, @intCast(proc_index)))));
-            if (proc.body) |body| self.verifyStmtRef(body, stmt_count) else if (proc.hosted == null and !proc.external) {
+            if (proc.body.get()) |body| self.verifyStmtRef(body, stmt_count) else if (proc.hosted.get() == null and !proc.external) {
                 reachableProcInvariant("retained Roc proc has no body");
             }
             const join_points = self.store.getJoinPointSpan(proc.join_points);
@@ -952,22 +836,20 @@ const Pass = struct {
 
     fn maybeRemapProc(self: *Pass, old: LIR.LirProcSpecId) ?LIR.LirProcSpecId {
         const index = @backingInt(old);
-        if (index >= self.old_to_new.len) reachableProcInvariant("proc reference exceeds old proc_specs len");
-        return self.old_to_new[index];
+        if (index >= self.old_to_new.len()) reachableProcInvariant("proc reference exceeds old proc_specs len");
+        return self.old_to_new.get(index);
     }
 
     fn remapStaticData(self: *Pass, old: LIR.StaticDataId) LIR.StaticDataId {
         const index = @backingInt(old);
-        if (index >= self.old_static_data_to_new.len) reachableProcInvariant("static data reference exceeds old static_data_values len");
-        return self.old_static_data_to_new[index] orelse reachableProcInvariant("reachable static data edge pointed at pruned static data");
+        if (index >= self.old_static_data_to_new.len()) reachableProcInvariant("static data reference exceeds old static_data_values len");
+        return self.old_static_data_to_new.get(index) orelse reachableProcInvariant("reachable static data edge pointed at pruned static data");
     }
 
     fn remapStmt(self: *Pass, old: LIR.CFStmtId) LIR.CFStmtId {
         const index = @backingInt(old);
-        if (index >= self.old_stmt_to_new.len) reachableProcInvariant("stmt reference exceeds old cf_stmts len");
-        const new = self.old_stmt_to_new[index];
-        if (new == pruned_stmt) reachableProcInvariant("reachable stmt edge pointed at pruned stmt");
-        return new;
+        if (index >= self.old_stmt_to_new.len()) reachableProcInvariant("stmt reference exceeds old cf_stmts len");
+        return self.old_stmt_to_new.get(index) orelse reachableProcInvariant("reachable stmt edge pointed at pruned stmt");
     }
 
     fn verifyProcRef(_: *Pass, proc: LIR.LirProcSpecId, proc_count: usize) void {
@@ -996,7 +878,7 @@ const Pass = struct {
 
 /// The procedure and static-data references one statement carries: a call's
 /// callee, a packed erased function's entry, and a literal's procedure,
-/// fresh alternative, or static data slot.
+/// or static data slot.
 const StmtRefs = struct {
     procs: [2]?LIR.LirProcSpecId = .{ null, null },
     static_data: ?LIR.StaticDataId = null,
@@ -1006,32 +888,22 @@ fn stmtRefs(store: *const LirStore, stmt: LIR.CFStmt) StmtRefs {
     switch (stmt) {
         .assign_call => |call| return .{ .procs = .{ call.proc, null } },
         .assign_packed_erased_fn => |packed_fn| return .{ .procs = .{ store.stmtRow(packed_fn.data).proc, null } },
+        .dyn => |dyn| return switch (store.stmtRow(dyn.data)) {
+            .closure => |closure| .{ .procs = .{ closure.proc, null } },
+            .frame_alloc, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .call_erased, .view, .adapt => .{},
+        },
         .assign_literal => |literal| {
             var refs: StmtRefs = .{};
-            refs.procs[1] = store.literalExtra(literal.value).fresh_alternative;
             switch (literal.value) {
                 .proc_ref => |proc| refs.procs[0] = proc,
                 .static_data => |read| refs.static_data = read.id,
-                .i64_literal, .i128_literal, .f64_literal, .f32_literal, .dec_literal, .str_literal, .boxy_dynamic_num_literal, .boxy_dynamic_frac_literal, .bytes_literal => {},
+                .i64_literal, .i128_literal, .f64_literal, .f32_literal, .dec_literal, .str_literal, .bytes_literal => {},
             }
             return refs;
         },
         .init_uninitialized,
         .assign_ref,
         .assign_call_erased,
-        .assign_boxy_desc_ref,
-        .assign_boxy_dict_ref,
-        .assign_boxy_box,
-        .assign_boxy_record_update,
-        .assign_boxy_unbox,
-        .assign_boxy_adapt,
-        .assign_boxy_inspect,
-        .assign_boxy_eq,
-        .assign_boxy_hash,
-        .assign_boxy_tag,
-        .assign_boxy_tag_payload,
-        .boxy_tag_match,
-        .assign_call_dict,
         .assign_low_level,
         .assign_list,
         .assign_struct,
@@ -1074,7 +946,7 @@ test "reachable proc pass compacts proc specs and remaps root ids" {
         .name = result.store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(7),
         .args = LIR.LocalSpan.empty(),
-        .body = live_body,
+        .body = .some(live_body),
         .ret_layout = .zst,
     }, .none);
 
@@ -1083,7 +955,7 @@ test "reachable proc pass compacts proc specs and remaps root ids" {
         .name = result.store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(6),
         .args = LIR.LocalSpan.empty(),
-        .body = dead_callee_body,
+        .body = .some(dead_callee_body),
         .ret_layout = .zst,
     }, .none);
     const dead_caller_ret = try result.store.addCFStmt(.{ .ret = .{ .value = value } }, .test_fixture);
@@ -1097,7 +969,7 @@ test "reachable proc pass compacts proc specs and remaps root ids" {
         .name = result.store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(5),
         .args = LIR.LocalSpan.empty(),
-        .body = dead_caller_body,
+        .body = .some(dead_caller_body),
         .ret_layout = .zst,
     }, .none);
 
@@ -1112,7 +984,7 @@ test "reachable proc pass compacts proc specs and remaps root ids" {
         .name = result.store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(2),
         .args = LIR.LocalSpan.empty(),
-        .body = root_body,
+        .body = .some(root_body),
         .ret_layout = .zst,
     }, .none);
     try result.root_procs.append(std.testing.allocator, root_proc);
@@ -1123,7 +995,7 @@ test "reachable proc pass compacts proc specs and remaps root ids" {
     try std.testing.expectEqual(@as(usize, 3), result.store.cfStmtCount());
     try std.testing.expectEqual(@as(u32, 1), @backingInt(result.root_procs.items[0]));
     const compact_root = result.store.getProcSpec(result.root_procs.items[0]);
-    const call = result.store.getCFStmtImmediate(compact_root.body.?).assign_call;
+    const call = result.store.getCFStmtImmediate(compact_root.body.get().?).assign_call;
     try std.testing.expectEqual(@as(u32, 0), @backingInt(call.proc));
 }
 
@@ -1137,7 +1009,7 @@ test "reachable proc pass follows static initializer proc refs" {
         .name = result.store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(6),
         .args = LIR.LocalSpan.empty(),
-        .body = callable_body,
+        .body = .some(callable_body),
         .ret_layout = .zst,
     }, .none);
 
@@ -1151,14 +1023,14 @@ test "reachable proc pass follows static initializer proc refs" {
         .name = result.store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(5),
         .args = LIR.LocalSpan.empty(),
-        .body = initializer_body,
+        .body = .some(initializer_body),
         .ret_layout = .zst,
         .is_static_initializer = true,
     }, .none);
 
     const static_data: LIR.StaticDataId = @fromBackingInt(@intCast(@as(u32, @intCast(result.static_data_values.items.len))));
     try result.static_data_values.append(std.testing.allocator, .{
-        .initializer = initializer,
+        .initializer = .some(initializer),
         .layout_idx = .zst,
     });
 
@@ -1172,7 +1044,7 @@ test "reachable proc pass follows static initializer proc refs" {
         .name = result.store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(4),
         .args = LIR.LocalSpan.empty(),
-        .body = root_body,
+        .body = .some(root_body),
         .ret_layout = .zst,
     }, .none);
     try result.root_procs.append(std.testing.allocator, root_proc);
@@ -1181,11 +1053,11 @@ test "reachable proc pass follows static initializer proc refs" {
 
     try std.testing.expectEqual(@as(usize, 3), result.store.procSpecCount());
     try std.testing.expectEqual(@as(usize, 1), result.static_data_values.items.len);
-    try std.testing.expectEqual(@as(u32, 1), @backingInt(result.static_data_values.items[0].initializer.?));
+    try std.testing.expectEqual(@as(u32, 1), @backingInt(result.static_data_values.items[0].initializer.get().?));
     try std.testing.expectEqual(@as(u32, 2), @backingInt(result.root_procs.items[0]));
-    const compact_initializer = result.store.getProcSpec(result.static_data_values.items[0].initializer.?);
+    const compact_initializer = result.store.getProcSpec(result.static_data_values.items[0].initializer.get().?);
     try std.testing.expect(compact_initializer.is_static_initializer);
-    const initializer_proc_ref = result.store.getCFStmtImmediate(compact_initializer.body.?).assign_literal.value.proc_ref;
+    const initializer_proc_ref = result.store.getCFStmtImmediate(compact_initializer.body.get().?).assign_literal.value.proc_ref;
     try std.testing.expectEqual(@as(u32, 0), @backingInt(initializer_proc_ref));
 }
 
@@ -1199,7 +1071,7 @@ test "reachable proc pass follows packed erased callable refs in static initiali
         .name = result.store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(5),
         .args = LIR.LocalSpan.empty(),
-        .body = callable_body,
+        .body = .some(callable_body),
         .ret_layout = .zst,
     }, .none);
 
@@ -1208,8 +1080,8 @@ test "reachable proc pass follows packed erased callable refs in static initiali
         .target = value,
         .data = try result.store.addStmtRow(LIR.PackedErasedFnData, .{
             .proc = callable_proc,
-            .capture = null,
-            .capture_layout = null,
+            .capture = .none,
+            .capture_layout = .none,
             .on_drop = .none,
         }),
         .next = initializer_ret,
@@ -1218,14 +1090,14 @@ test "reachable proc pass follows packed erased callable refs in static initiali
         .name = result.store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(4),
         .args = LIR.LocalSpan.empty(),
-        .body = initializer_body,
+        .body = .some(initializer_body),
         .ret_layout = .zst,
         .is_static_initializer = true,
     }, .none);
 
     const static_data: LIR.StaticDataId = @fromBackingInt(@intCast(@as(u32, @intCast(result.static_data_values.items.len))));
     try result.static_data_values.append(std.testing.allocator, .{
-        .initializer = initializer,
+        .initializer = .some(initializer),
         .layout_idx = .zst,
     });
 
@@ -1239,7 +1111,7 @@ test "reachable proc pass follows packed erased callable refs in static initiali
         .name = result.store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(3),
         .args = LIR.LocalSpan.empty(),
-        .body = root_body,
+        .body = .some(root_body),
         .ret_layout = .zst,
     }, .none);
     try result.root_procs.append(std.testing.allocator, root_proc);
@@ -1248,67 +1120,12 @@ test "reachable proc pass follows packed erased callable refs in static initiali
 
     try std.testing.expectEqual(@as(usize, 3), result.store.procSpecCount());
     try std.testing.expectEqual(@as(usize, 1), result.static_data_values.items.len);
-    try std.testing.expectEqual(@as(u32, 1), @backingInt(result.static_data_values.items[0].initializer.?));
+    try std.testing.expectEqual(@as(u32, 1), @backingInt(result.static_data_values.items[0].initializer.get().?));
     try std.testing.expectEqual(@as(u32, 2), @backingInt(result.root_procs.items[0]));
-    const compact_initializer = result.store.getProcSpec(result.static_data_values.items[0].initializer.?);
+    const compact_initializer = result.store.getProcSpec(result.static_data_values.items[0].initializer.get().?);
     try std.testing.expect(compact_initializer.is_static_initializer);
-    const packed_erased_proc = result.store.stmtRow(result.store.getCFStmtImmediate(compact_initializer.body.?).assign_packed_erased_fn.data).proc;
+    const packed_erased_proc = result.store.stmtRow(result.store.getCFStmtImmediate(compact_initializer.body.get().?).assign_packed_erased_fn.data).proc;
     try std.testing.expectEqual(@as(u32, 0), @backingInt(packed_erased_proc));
-}
-
-test "reachable proc pass publishes exact deduplicated boxy worker procs" {
-    var result = try LirProgram.Result.init(std.testing.allocator, base.target.TargetUsize.native);
-    defer result.deinit();
-
-    const value = try result.store.addLocal(.{ .layout_idx = .zst });
-    const ret = try result.store.addCFStmt(.{ .ret = .{ .value = value } }, .test_fixture);
-
-    const ignored_proc = try result.store.addProcSpec(.{
-        .name = result.store.freshSyntheticSymbol(),
-        .identity = LIR.ProcIdentity.forTest(4),
-        .args = LIR.LocalSpan.empty(),
-        .body = ret,
-        .ret_layout = .zst,
-    }, .none);
-    const first_worker = try result.store.addProcSpec(.{
-        .name = result.store.freshSyntheticSymbol(),
-        .identity = LIR.ProcIdentity.forTest(3),
-        .args = LIR.LocalSpan.empty(),
-        .body = ret,
-        .ret_layout = .zst,
-    }, .none);
-    const second_worker = try result.store.addProcSpec(.{
-        .name = result.store.freshSyntheticSymbol(),
-        .identity = LIR.ProcIdentity.forTest(2),
-        .args = LIR.LocalSpan.empty(),
-        .body = ret,
-        .ret_layout = .zst,
-    }, .none);
-    const root_proc = try result.store.addProcSpec(.{
-        .name = result.store.freshSyntheticSymbol(),
-        .identity = LIR.ProcIdentity.forTest(1),
-        .args = LIR.LocalSpan.empty(),
-        .body = ret,
-        .ret_layout = .zst,
-    }, .none);
-    try result.root_procs.append(std.testing.allocator, root_proc);
-
-    // This pass only inspects each slot's presence and worker proc; method
-    // identities are deliberately never read here.
-    try result.boxy_method_slots.appendSlice(std.testing.allocator, &.{
-        .{ .method = undefined, .proc = second_worker },
-        .{ .method = undefined, .proc = second_worker },
-        .{ .method = undefined, .proc = first_worker },
-        .{ .present = false, .method = undefined, .proc = ignored_proc },
-    });
-
-    try run(&result);
-
-    try std.testing.expectEqual(@as(usize, 3), result.store.procSpecCount());
-    try std.testing.expectEqual(@as(usize, 2), result.boxy_worker_procs.items.len);
-    try std.testing.expectEqual(@as(u32, 0), @backingInt(result.boxy_worker_procs.items[0]));
-    try std.testing.expectEqual(@as(u32, 1), @backingInt(result.boxy_worker_procs.items[1]));
-    try std.testing.expectEqual(@as(u32, 2), @backingInt(result.root_procs.items[0]));
 }
 
 test "frozen runtime data prunes witnesses and remaps callable and data identities" {
@@ -1321,7 +1138,7 @@ test "frozen runtime data prunes witnesses and remaps callable and data identiti
         .name = result.store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(3),
         .args = .empty(),
-        .body = ret,
+        .body = .some(ret),
         .ret_layout = .zst,
         .is_static_initializer = true,
     }, .none);
@@ -1330,13 +1147,13 @@ test "frozen runtime data prunes witnesses and remaps callable and data identiti
         .identity = LIR.ProcIdentity.forTest(2),
         .native_code_revision = 7,
         .args = .empty(),
-        .body = ret,
+        .body = .some(ret),
         .ret_layout = .zst,
     }, .none);
     const discarded_slot: LIR.StaticDataId = @fromBackingInt(@intCast(result.static_data_values.items.len));
-    try result.static_data_values.append(allocator, .{ .initializer = null, .layout_idx = .zst });
+    try result.static_data_values.append(allocator, .{ .initializer = .none, .layout_idx = .zst });
     const retained_slot: LIR.StaticDataId = @fromBackingInt(@intCast(result.static_data_values.items.len));
-    try result.static_data_values.append(allocator, .{ .initializer = null, .layout_idx = .zst });
+    try result.static_data_values.append(allocator, .{ .initializer = .none, .layout_idx = .zst });
     const body = try result.store.addCFStmt(.{ .assign_literal = .{
         .target = local,
         .value = .{ .static_data = .{ .id = retained_slot } },
@@ -1347,7 +1164,7 @@ test "frozen runtime data prunes witnesses and remaps callable and data identiti
         .identity = LIR.ProcIdentity.forTest(1),
         .native_code_revision = 11,
         .args = .empty(),
-        .body = body,
+        .body = .some(body),
         .ret_layout = .zst,
     }, .none);
     try result.root_procs.append(allocator, runtime);
@@ -1358,7 +1175,6 @@ test "frozen runtime data prunes witnesses and remaps callable and data identiti
             .bytes = try allocator.alloc(u8, 0),
             .alignment = 1,
             .is_exported = false,
-            .empty_list_capacities = try allocator.dupe(LirProgram.EmptyListCapacity, &.{.{ .offset = 0, .capacity = 16 + index }}),
         };
     }
     var frozen = LirProgram.FrozenStaticData{ .allocator = allocator, .exports = exports };
@@ -1379,7 +1195,7 @@ test "frozen runtime data prunes witnesses and remaps callable and data identiti
         .target_symbol_name = shared_name,
         .owns_target_symbol_name = true,
         .kind = .function_pointer,
-        .procedure = callable,
+        .procedure = .some(callable),
     };
     exports[0].relocations = discarded_relocations;
     const callable_relocations = try allocator.alloc(LirProgram.StaticDataRelocation, 1);
@@ -1387,7 +1203,7 @@ test "frozen runtime data prunes witnesses and remaps callable and data identiti
         .offset = 0,
         .target_symbol_name = shared_name,
         .kind = .function_pointer,
-        .procedure = callable,
+        .procedure = .some(callable),
     };
     exports[2].relocations = callable_relocations;
 
@@ -1402,13 +1218,11 @@ test "frozen runtime data prunes witnesses and remaps callable and data identiti
     try std.testing.expectEqualStrings("roc__d0_1", frozen.exports[1].symbol_name);
     try std.testing.expectEqual(@as(u32, 1), @backingInt(frozen.exports[0].relocations[0].target.data_symbol));
     try std.testing.expectEqualStrings(frozen.exports[1].symbol_name, frozen.exports[0].relocations[0].target_symbol_name);
-    try std.testing.expectEqual(@as(u32, 0), @backingInt(frozen.exports[1].relocations[0].procedure.?));
+    try std.testing.expectEqual(@as(u32, 0), @backingInt(frozen.exports[1].relocations[0].procedure.get().?));
     try std.testing.expectEqualStrings("callable", frozen.exports[1].relocations[0].target_symbol_name);
     try std.testing.expect(frozen.exports[1].relocations[0].owns_target_symbol_name);
-    try std.testing.expectEqual(@as(u64, 7), result.store.getProcSpecImmediate(frozen.exports[1].relocations[0].procedure.?).native_code_revision);
+    try std.testing.expectEqual(@as(u64, 7), result.store.getProcSpecImmediate(frozen.exports[1].relocations[0].procedure.get().?).native_code_revision);
     try std.testing.expectEqual(@as(u64, 11), result.store.getProcSpecImmediate(result.root_procs.items[0]).native_code_revision);
-    try std.testing.expectEqual(@as(u64, 17), frozen.exports[0].empty_list_capacities[0].capacity);
-    try std.testing.expectEqual(@as(u64, 18), frozen.exports[1].empty_list_capacities[0].capacity);
 }
 
 test "CTFE code demand retains union identities and omits runtime-only procedure" {
@@ -1422,11 +1236,18 @@ test "CTFE code demand retains union identities and omits runtime-only procedure
         .name = result.store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(2),
         .args = .empty(),
-        .body = ret,
+        .body = .some(ret),
         .ret_layout = .zst,
     }, .none);
     try result.root_procs.appendSlice(allocator, &.{ procs[0], procs[1] });
+    const callable_slot: LIR.StaticDataId = @fromBackingInt(@intCast(result.static_data_values.items.len));
+    try result.static_data_values.append(allocator, .{
+        .initializer = .none,
+        .layout_idx = .opaque_ptr,
+        .parts = .{ .kind = .{ .callable = .{ .proc = procs[2] } }, .children = try allocator.alloc(LIR.StaticDataId, 0) },
+    });
     var exports = [_]LirProgram.StaticDataExport{.{
+        .value_id = callable_slot,
         .symbol_name = "callable",
         .bytes = &.{},
         .alignment = 1,
@@ -1434,7 +1255,7 @@ test "CTFE code demand retains union identities and omits runtime-only procedure
         .relocations = &.{.{
             .offset = 0,
             .target_symbol_name = "callable_proc",
-            .procedure = procs[2],
+            .procedure = .some(procs[2]),
             .kind = .function_pointer,
         }},
     }};
@@ -1443,62 +1264,9 @@ test "CTFE code demand retains union identities and omits runtime-only procedure
     try std.testing.expectEqualSlices(LIR.LirProcSpecId, &.{ procs[0], procs[2] }, demand);
     try std.testing.expectEqual(@as(usize, 3), result.store.procSpecCount());
     try std.testing.expectEqualSlices(LIR.LirProcSpecId, &.{ procs[0], procs[1] }, result.root_procs.items);
-    for (result.store.getProcSpecs()) |proc| try std.testing.expectEqual(ret, proc.body.?);
-    try std.testing.expectEqual(@as(u32, 2), @backingInt(exports[0].relocations[0].procedure.?));
-}
-
-test "served entries reach the callees their code calls by identity" {
-    const allocator = std.testing.allocator;
-    var result = try LirProgram.Result.init(allocator, base.target.TargetUsize.native);
-    defer result.deinit();
-    const local = try result.store.addLocal(.{ .layout_idx = .zst });
-    const ret = try result.store.addCFStmt(.{ .ret = .{ .value = local } }, .test_fixture);
-    var callees: [2]LIR.LirProcSpecId = undefined;
-    for (&callees, 0..) |*proc, index| proc.* = try result.store.addProcSpec(.{
-        .name = result.store.freshSyntheticSymbol(),
-        .identity = LIR.ProcIdentity.forTest(@intCast(index + 1)),
-        .args = .empty(),
-        .body = ret,
-        .ret_layout = .zst,
-    }, .none);
-    var entries: [2]LIR.LirProcSpecId = undefined;
-    for (&entries, 0..) |*proc, index| proc.* = try result.store.addProcSpec(.{
-        .name = result.store.freshSyntheticSymbol(),
-        .identity = LIR.ProcIdentity.forTest(@intCast(index + 3)),
-        .args = .empty(),
-        .body = null,
-        .ret_layout = .zst,
-        .external = true,
-    }, .none);
-    const call = try result.store.addCFStmt(.{ .assign_call = .{
-        .target = local,
-        .proc = entries[0],
-        .args = LIR.LocalSpan.empty(),
-        .next = ret,
-    } }, .test_fixture);
-    const root = try result.store.addProcSpec(.{
-        .name = result.store.freshSyntheticSymbol(),
-        .identity = LIR.ProcIdentity.forTest(5),
-        .args = .empty(),
-        .body = call,
-        .ret_layout = .zst,
-    }, .none);
-    try result.root_procs.append(allocator, root);
-    try result.served_callees.appendSlice(allocator, &.{
-        .{ .entry = entries[1], .callee = callees[1] },
-        .{ .entry = entries[0], .callee = callees[0] },
-    });
-
-    const demand = try collectProcDemand(allocator, &result, &.{root}, &.{});
-    defer allocator.free(demand);
-    try std.testing.expectEqualSlices(LIR.LirProcSpecId, &.{ callees[0], entries[0], root }, demand);
-
-    try run(&result);
-    try std.testing.expectEqual(@as(u32, 3), result.store.procSpecCount());
-    try std.testing.expectEqual(@as(usize, 1), result.served_callees.items.len);
-    const edge = result.served_callees.items[0];
-    try std.testing.expectEqual(LIR.ProcIdentity.forTest(1), result.store.getProcSpec(edge.callee).identity);
-    try std.testing.expectEqual(LIR.ProcIdentity.forTest(3), result.store.getProcSpec(edge.entry).identity);
+    for (result.store.getProcSpecs()) |proc| try std.testing.expectEqual(ret, proc.body.get().?);
+    try std.testing.expectEqual(@as(u32, 2), @backingInt(exports[0].relocations[0].procedure.get().?));
+    try std.testing.expectEqual(procs[2], result.static_data_values.items[0].parts.?.kind.callable.proc);
 }
 
 test "erased callable pruning frees evidence for fully and partly discarded sets" {
@@ -1507,8 +1275,8 @@ test "erased callable pruning frees evidence for fully and partly discarded sets
     defer result.deinit();
     const local = try result.store.addLocal(.{ .layout_idx = .zst });
     const body = try result.store.addCFStmt(.{ .ret = .{ .value = local } }, .test_fixture);
-    const live = try result.store.addProcSpec(.{ .name = result.store.freshSyntheticSymbol(), .identity = LIR.ProcIdentity.forTest(1), .args = .empty(), .body = body, .ret_layout = .zst }, .none);
-    const dead = try result.store.addProcSpec(.{ .name = result.store.freshSyntheticSymbol(), .identity = LIR.ProcIdentity.forTest(1), .args = .empty(), .body = body, .ret_layout = .zst }, .none);
+    const live = try result.store.addProcSpec(.{ .name = result.store.freshSyntheticSymbol(), .identity = LIR.ProcIdentity.forTest(1), .args = .empty(), .body = .some(body), .ret_layout = .zst }, .none);
+    const dead = try result.store.addProcSpec(.{ .name = result.store.freshSyntheticSymbol(), .identity = LIR.ProcIdentity.forTest(1), .args = .empty(), .body = .some(body), .ret_layout = .zst }, .none);
     try result.root_procs.append(allocator, live);
     const callable_layout = try result.layouts.insertErasedCallable();
     for ([_][]const LIR.LirProcSpecId{ &.{dead}, &.{ live, dead } }) |procs| {
@@ -1523,7 +1291,7 @@ test "erased callable pruning frees evidence for fully and partly discarded sets
                     .source_fn_ty = undefined,
                     .source_fn_key = undefined,
                     .evidence = .{ .nodes = try allocator.dupe(@import("check").ConstStore.ConstFnEvidence, &.{.checked_error}) },
-                    .evidence_frames = try allocator.dupe(@import("check").ConstStore.ConstFnEvidenceFrame, &.{.{ .scope_id = .root, .parent = null, .roots_start = 0, .roots_len = 1 }}),
+                    .evidence_frames = try allocator.dupe(@import("check").ConstStore.ConstFnEvidenceFrame, &.{.{ .scope_id = .root, .parent = .none, .roots_start = 0, .roots_len = 1 }}),
                 },
             };
         }
@@ -1534,21 +1302,4 @@ test "erased callable pruning frees evidence for fully and partly discarded sets
     try std.testing.expectEqual(@as(usize, 1), result.erased_fns.items[1].entries.len);
     try std.testing.expectEqual(@as(usize, 1), result.erased_fns.items[1].entries[0].template.?.evidence.nodes.len);
     try std.testing.expectEqual(@as(usize, 1), result.erased_fns.items[1].entries[0].template.?.evidence_frames.len);
-}
-
-test "reachable proc pass retains frozen method provenance after implementation inlining" {
-    const gpa = std.testing.allocator;
-    var result = try LirProgram.Result.init(gpa, @import("base").target.TargetUsize.native);
-    defer result.deinit();
-    const local = try result.store.addLocal(.{ .layout_idx = .zst });
-    const body = try result.store.addCFStmt(.{ .ret = .{ .value = local } }, .test_fixture);
-    const implementation_identity = LIR.ProcIdentity.forTest(81);
-    _ = try result.store.addProcSpec(.{ .name = result.store.freshSyntheticSymbol(), .identity = implementation_identity, .args = .empty(), .body = body, .ret_layout = .zst }, .none);
-    const adapter = try result.store.addProcSpec(.{ .name = result.store.freshSyntheticSymbol(), .identity = LIR.ProcIdentity.forTest(82), .args = .empty(), .body = body, .ret_layout = .zst }, .none);
-    try result.root_procs.append(gpa, adapter);
-    const origin = LirProgram.BoxyFrozenMethodOrigin{ .worker = implementation_identity, .requirement_module = .{ .bytes = @splat(0) }, .requirement_type = @fromBackingInt(@intCast(1)), .callable_module = .{ .bytes = @splat(0) }, .callable_type = @fromBackingInt(@intCast(2)) };
-    try result.boxy_frozen_method_origins.put(gpa, adapter, origin);
-    try run(&result);
-    try std.testing.expectEqual(@as(usize, 1), result.store.procSpecCount());
-    try std.testing.expectEqualDeep(origin, result.boxy_frozen_method_origins.get(result.root_procs.items[0]).?);
 }

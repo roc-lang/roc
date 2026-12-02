@@ -5,7 +5,7 @@
 //! callable layout selected by direct LIR lowering.
 
 const std = @import("std");
-const DigestGraph = @import("../type_digest.zig").Graph;
+const recursive_digest = @import("base").recursive_digest;
 const TypeDigestHasher = @import("base").TypeDigestHasher;
 const check = @import("check");
 const collections = @import("collections");
@@ -51,16 +51,16 @@ pub const Span = extern struct {
 pub const Field = struct {
     name: names.RecordFieldNameId,
     ty: TypeId,
-    value_ty: ?TypeId = null,
-    default: ?MonoType.FieldDefault,
+    value_ty: collections.OptionalId(TypeId) = .none,
+    default: MonoType.OptionalFieldDefault,
 };
 
 /// Capture record field entry.
 pub const CaptureField = struct {
     symbol: Common.Symbol,
-    binder: ?check.CheckedModule.PatternBinderId,
-    capture_id: ?check.CheckedModule.CaptureId = null,
-    checked_capture_id: ?check.CheckedModule.CaptureId = null,
+    binder: collections.OptionalId(check.CheckedBodies.BinderId),
+    capture_id: collections.OptionalId(check.CheckedModule.CaptureId) = .none,
+    checked_capture_id: collections.OptionalId(check.CheckedModule.CaptureId) = .none,
     capture_kind: check.CheckedModule.ConstCaptureKind = .lexical,
     /// Type the function body observes when it reads this capture.
     ty: TypeId,
@@ -80,8 +80,13 @@ pub const FnVariant = struct {
     id: FnVariantId,
     source: Common.Symbol,
     target: FnId,
-    capture_ty: ?TypeId,
+    capture_ty: collections.OptionalId(TypeId),
 };
+
+comptime {
+    std.debug.assert(@sizeOf(CaptureField) == 64);
+    std.debug.assert(@sizeOf(FnVariant) == 16);
+}
 
 /// One entry of a nominal record's declared fields. Mirrors
 /// `MonoType.DeclaredField`; consumed by layout and descriptor planning.
@@ -97,13 +102,9 @@ pub const Content = union(enum) {
         named_type: MonoType.NamedType,
         def: MonoType.TypeDef,
         kind: MonoType.NamedKind,
-        builtin_owner: ?static_dispatch.BuiltinOwner = null,
+        builtin_owner: collections.OptionalEnum(static_dispatch.BuiltinOwner) = .none,
         args: Span,
-        backing: ?struct {
-            ty: TypeId,
-            use: MonoType.BackingUse,
-            authority: MonoType.BackingAuthority = .checked_public,
-        } = null,
+        backing: OptionalNamedBacking = .none,
         /// Declared fields for a nominal/opaque record backing; empty otherwise.
         declared_order: Span = Span.empty(),
     },
@@ -128,6 +129,21 @@ pub const Content = union(enum) {
 
 /// Payload stored by `Content.named`.
 pub const NamedContent = std.meta.fieldInfo(Content, .named).type;
+
+/// The backing of a named type: its type and how far later stages may read it.
+pub const NamedBacking = struct {
+    ty: TypeId,
+    use: MonoType.BackingUse,
+    authority: MonoType.BackingAuthority = .checked_public,
+};
+
+/// An optional `NamedBacking` at its own size.
+pub const OptionalNamedBacking = collections.OptionalStruct(NamedBacking, "ty");
+
+comptime {
+    std.debug.assert(@sizeOf(NamedContent) == 76);
+    std.debug.assert(@sizeOf(Field) == 20);
+}
 
 /// Payload stored by `Content.erased_fn`.
 pub const ErasedFnContent = std.meta.fieldInfo(Content, .erased_fn).type;
@@ -436,15 +452,10 @@ pub const Store = struct {
                 writeBytes(hasher, "named");
                 hasher.update(&named.named_type.module.bytes);
                 writeBytes(hasher, name_store.moduleIdentityBytes(named.def.module));
-                writeOptionalU32(hasher, named.def.source_decl);
+                writeOptionalU32(hasher, named.def.source_decl.get());
                 writeBytes(hasher, name_store.typeNameText(named.def.type_name));
-                writeOptionalDigest(hasher, named.def.generated);
-                writeBytes(hasher, @tagName(named.def.iterator_representation));
-                writeBytes(hasher, @tagName(named.def.iterator_kind));
-                writeU32(hasher, named.def.iterator_depth);
-                writeIteratorTopology(hasher, name_store, named.def.iterator_topology);
                 writeBytes(hasher, @tagName(named.kind));
-                if (named.builtin_owner) |owner| {
+                if (named.builtin_owner.get()) |owner| {
                     writeBytes(hasher, "builtin");
                     writeBytes(hasher, @tagName(owner));
                 } else {
@@ -459,8 +470,8 @@ pub const Store = struct {
                 for (0..field_slice.len) |index| {
                     const field = GuardedList.at(field_slice, index);
                     writeBytes(hasher, name_store.recordFieldLabelText(field.name));
-                    MonoType.writeFieldDefaultDigest(name_store, hasher, field.default);
-                    if (field.value_ty) |value_ty| {
+                    MonoType.writeFieldDefaultDigest(name_store, hasher, field.default.get());
+                    if (field.value_ty.get()) |value_ty| {
                         writeBytes(hasher, "field-optional-value");
                         try scratch.child(hasher, value_ty);
                     } else {
@@ -501,7 +512,7 @@ pub const Store = struct {
                 for (0..variant_slice.len) |index| {
                     const variant = GuardedList.at(variant_slice, index);
                     try writeVariantDigest(hasher, targets, variant);
-                    if (variant.capture_ty) |capture_ty| {
+                    if (variant.capture_ty.get()) |capture_ty| {
                         writeBytes(hasher, "capture");
                         try scratch.child(hasher, capture_ty);
                     } else {
@@ -525,7 +536,7 @@ pub const Store = struct {
                 for (0..variant_slice.len) |index| {
                     const variant = GuardedList.at(variant_slice, index);
                     try writeVariantDigest(hasher, targets, variant);
-                    if (variant.capture_ty) |capture_ty| {
+                    if (variant.capture_ty.get()) |capture_ty| {
                         writeBytes(hasher, "capture");
                         try scratch.child(hasher, capture_ty);
                     } else {
@@ -537,7 +548,7 @@ pub const Store = struct {
             .zst => writeBytes(hasher, "zst"),
             .hole => writeBytes(hasher, "hole"),
         }
-        scratch.graph.setScalar(scratch.node_by_type.get(ty).?, hasher.finalResult());
+        scratch.graph.endNode(scratch.node_by_type.get(ty).?, hasher.finalResult());
     }
 
     fn writeTypeSpanDigest(
@@ -559,22 +570,30 @@ pub const Store = struct {
 /// resolved identity survives a request because Lambda Mono types are mutable.
 const DigestScratch = struct {
     allocator: std.mem.Allocator,
-    graph: DigestGraph,
+    graph: recursive_digest.Graph,
+    settled: recursive_digest.Settled,
     node_by_type: collections.DenseMap(TypeId, u32),
     pending: std.ArrayList(TypeId) = .empty,
 
     fn init(allocator: std.mem.Allocator) DigestScratch {
-        return .{ .allocator = allocator, .graph = DigestGraph.init(allocator), .node_by_type = collections.DenseMap(TypeId, u32).init(allocator) };
+        return .{
+            .allocator = allocator,
+            .graph = recursive_digest.Graph.init(allocator),
+            .settled = recursive_digest.Settled.init(allocator, "roc.lambda-mono.type.v3"),
+            .node_by_type = collections.DenseMap(TypeId, u32).init(allocator),
+        };
     }
 
     fn deinit(self: *DigestScratch) void {
         self.graph.deinit();
+        self.settled.deinit();
         self.node_by_type.deinit();
         self.pending.deinit(self.allocator);
     }
 
     fn reset(self: *DigestScratch) void {
         self.graph.reset();
+        self.settled.clear();
         self.node_by_type.clearRetainingCapacity();
         self.pending.clearRetainingCapacity();
     }
@@ -592,7 +611,7 @@ const DigestScratch = struct {
         // Mark the position of every edge among the scalar data, while the
         // graph separately retains the exact ordered child identities.
         writeBytes(hasher, "child");
-        try self.graph.putChild(try self.discover(ty));
+        try self.graph.putChild(.{ .node = try self.discover(ty) });
     }
 
     fn run(self: *DigestScratch, store: *const Store, name_store: *const names.NameStore, ty: TypeId, targets: ?Store.CallableTargets) std.mem.Allocator.Error!names.TypeDigest {
@@ -602,9 +621,9 @@ const DigestScratch = struct {
             const node = self.node_by_type.get(pending_ty).?;
             self.graph.beginNode(node);
             try store.encodeDigestNode(name_store, self, targets, pending_ty);
-            self.graph.endNode(node);
         }
-        return .{ .bytes = try self.graph.resolve(root) };
+        try self.graph.resolve(&self.settled, null);
+        return .{ .bytes = self.graph.digest(root) };
     }
 };
 
@@ -636,7 +655,7 @@ test "Lambda Mono content digest names callables by target identity, not program
         for (shape, &variants, 0..) |variant, *out, position| {
             const capture = try store.add(.{ .capture_record = try store.addCaptureFields(&.{.{
                 .symbol = @fromBackingInt(@intCast(variant.capture_symbol)),
-                .binder = null,
+                .binder = .none,
                 .ty = captured,
                 .storage_ty = captured,
             }}) });
@@ -644,7 +663,7 @@ test "Lambda Mono content digest names callables by target identity, not program
                 .id = @fromBackingInt(@intCast(position)),
                 .source = @fromBackingInt(@intCast(variant.source)),
                 .target = @fromBackingInt(@intCast(variant.target)),
-                .capture_ty = capture,
+                .capture_ty = .some(capture),
             };
         }
         const callable = try store.add(.{ .callable = try store.addFnVariants(&variants) });
@@ -672,14 +691,14 @@ test "Lambda Mono digest terminates recursive erased captures independent of all
         const callable = if (i == 0) third else first;
         try store.set(capture, .{ .capture_record = try store.addCaptureFields(&.{.{
             .symbol = @fromBackingInt(@intCast(7)),
-            .binder = null,
+            .binder = .none,
             .ty = record,
             .storage_ty = record,
         }}) });
         try store.set(record, .{ .record = try store.addFields(&.{.{
             .name = field_name,
             .ty = callable,
-            .default = null,
+            .default = .none,
         }}) });
         try store.set(callable, .{
             .erased_fn = .{
@@ -688,7 +707,7 @@ test "Lambda Mono digest terminates recursive erased captures independent of all
                     .id = undefined, // Assigned by addFnVariants.
                     .source = @fromBackingInt(@intCast(8)),
                     .target = @fromBackingInt(@intCast(9)),
-                    .capture_ty = capture,
+                    .capture_ty = .some(capture),
                 }}),
             },
         });
@@ -720,7 +739,7 @@ test "Lambda Mono digest distinguishes recursive edges and callable targets" {
                 .id = undefined, // Assigned by addFnVariants.
                 .source = @fromBackingInt(@intCast(1)),
                 .target = @fromBackingInt(@intCast(i)),
-                .capture_ty = root,
+                .capture_ty = .some(root),
             }}),
         });
         digest.* = try store.typeDigest(&name_store, root);
@@ -847,36 +866,6 @@ fn writeOptionalU32(hasher: *TypeDigestHasher, value: ?u32) void {
     }
 }
 
-fn writeOptionalDigest(hasher: *TypeDigestHasher, value: ?names.TypeDigest) void {
-    if (value) |digest| {
-        hasher.update(&[_]u8{1});
-        hasher.update(&digest.bytes);
-    } else {
-        hasher.update(&[_]u8{0});
-    }
-}
-
-fn writeIteratorTopology(
-    hasher: *TypeDigestHasher,
-    name_store: *const names.NameStore,
-    topology: ?MonoType.IteratorTopology,
-) void {
-    const value = topology orelse {
-        writeBytes(hasher, "no-iterator-topology");
-        return;
-    };
-    writeBytes(hasher, "iterator-topology");
-    writeBytes(hasher, name_store.recordFieldLabelText(value.len_field));
-    writeBytes(hasher, name_store.recordFieldLabelText(value.step_field));
-    writeBytes(hasher, name_store.tagLabelText(value.known_tag));
-    writeBytes(hasher, name_store.tagLabelText(value.unknown_tag));
-    writeBytes(hasher, name_store.tagLabelText(value.done_tag));
-    writeBytes(hasher, name_store.tagLabelText(value.one_tag));
-    writeBytes(hasher, name_store.tagLabelText(value.skip_tag));
-    writeBytes(hasher, name_store.recordFieldLabelText(value.item_field));
-    writeBytes(hasher, name_store.recordFieldLabelText(value.rest_field));
-}
-
 fn writeU32(hasher: *TypeDigestHasher, value: u32) void {
     const little = std.mem.nativeToLittle(u32, value);
     hasher.update(std.mem.asBytes(&little));
@@ -898,15 +887,15 @@ test "lambda mono callable variants receive store-local ids" {
 
     const capture_ty = try store.add(.zst);
     const variants = try store.addFnVariants(&.{
-        .{ .id = @fromBackingInt(@intCast(99)), .source = @fromBackingInt(@intCast(7)), .target = @fromBackingInt(@intCast(70)), .capture_ty = capture_ty },
-        .{ .id = @fromBackingInt(@intCast(99)), .source = @fromBackingInt(@intCast(8)), .target = @fromBackingInt(@intCast(80)), .capture_ty = null },
+        .{ .id = @fromBackingInt(@intCast(99)), .source = @fromBackingInt(@intCast(7)), .target = @fromBackingInt(@intCast(70)), .capture_ty = .some(capture_ty) },
+        .{ .id = @fromBackingInt(@intCast(99)), .source = @fromBackingInt(@intCast(8)), .target = @fromBackingInt(@intCast(80)), .capture_ty = .none },
     });
     const callable = try store.add(.{ .callable = variants });
 
     const stored_variants = store.fnVariantSpan(store.get(callable).callable);
     try std.testing.expectEqual(@as(FnVariantId, @fromBackingInt(@intCast(variants.start))), GuardedList.at(stored_variants, 0).id);
     try std.testing.expectEqual(@as(FnVariantId, @fromBackingInt(@intCast(1))), GuardedList.at(stored_variants, 1).id);
-    try std.testing.expectEqual(capture_ty, GuardedList.at(stored_variants, 0).capture_ty.?);
+    try std.testing.expectEqual(capture_ty, GuardedList.at(stored_variants, 0).capture_ty.get().?);
 }
 
 test "lambda mono empty spans use shared empty descriptor" {
@@ -915,10 +904,10 @@ test "lambda mono empty spans use shared empty descriptor" {
 
     const unit = try store.add(.zst);
     const nonempty_span = try store.addSpan(&.{unit});
-    const nonempty_fields = try store.addFields(&.{.{ .name = @fromBackingInt(@intCast(1)), .ty = unit, .default = null }});
-    const nonempty_capture_fields = try store.addCaptureFields(&.{.{ .symbol = @fromBackingInt(@intCast(2)), .binder = null, .ty = unit, .storage_ty = unit }});
+    const nonempty_fields = try store.addFields(&.{.{ .name = @fromBackingInt(@intCast(1)), .ty = unit, .default = .none }});
+    const nonempty_capture_fields = try store.addCaptureFields(&.{.{ .symbol = @fromBackingInt(@intCast(2)), .binder = .none, .ty = unit, .storage_ty = unit }});
     const nonempty_tags = try store.addTags(&.{.{ .name = @fromBackingInt(@intCast(3)), .checked_name = @fromBackingInt(@intCast(3)), .payloads = nonempty_span }});
-    const nonempty_variants = try store.addFnVariants(&.{.{ .id = @fromBackingInt(@intCast(99)), .source = @fromBackingInt(@intCast(4)), .target = @fromBackingInt(@intCast(40)), .capture_ty = unit }});
+    const nonempty_variants = try store.addFnVariants(&.{.{ .id = @fromBackingInt(@intCast(99)), .source = @fromBackingInt(@intCast(4)), .target = @fromBackingInt(@intCast(40)), .capture_ty = .some(unit) }});
     try std.testing.expect(nonempty_span.len == 1);
     try std.testing.expect(nonempty_fields.len == 1);
     try std.testing.expect(nonempty_capture_fields.len == 1);

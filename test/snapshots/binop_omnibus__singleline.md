@@ -55,36 +55,34 @@ NO CHANGE
 (e-if
 	(if-branches
 		(if-branch
-			(e-dispatch-call (method "is_gt") (constraint-fn-var 300)
-				(receiver
-					(e-match
-						(match
-							(cond
-								(e-tag (name "Err")
-									(args
-										(e-runtime-error (tag "ident_not_in_scope")))))
-							(branches
-								(branch
-									(patterns
-										(pattern (degenerate false)
-											(p-nominal-external (builtin)
-												(p-applied-tag))))
-									(value
-										(e-lookup-local
-											(p-assign (ident "#ok")))))
-								(branch
-									(patterns
-										(pattern (degenerate false)
-											(p-nominal-external (builtin)
-												(p-applied-tag))))
-									(value
-										(e-num (value "12"))))))))
-				(args
-					(e-dispatch-call (method "times") (constraint-fn-var 297)
-						(receiver
-							(e-num (value "5")))
-						(args
-							(e-num (value "5"))))))
+			(e-binop (op "gt")
+				(e-match
+					(match
+						(cond
+							(e-tag (name "Err")
+								(args
+									(e-runtime-error (tag "ident_not_in_scope")))))
+						(branches
+							(branch
+								(patterns
+									(pattern (degenerate false)
+										(p-nominal-external (builtin)
+											(p-applied-tag))))
+								(value
+									(e-lookup-local
+										(p-assign (ident "#ok")))))
+							(branch
+								(patterns
+									(pattern (degenerate false)
+										(p-nominal-external (builtin)
+											(p-applied-tag))))
+								(value
+									(e-num (value "12")))))))
+				(e-dispatch-call (method "times") (constraint-fn-var 277)
+					(receiver
+						(e-num (value "5")))
+					(args
+						(e-num (value "5")))))
 			(e-nominal-external
 				(builtin)
 				(e-tag (name "True")))))
@@ -95,18 +93,18 @@ NO CHANGE
 					(e-if
 						(if-branches
 							(if-branch
-								(e-dispatch-call (method "is_lt") (constraint-fn-var 333)
+								(e-dispatch-call (method "is_lt") (constraint-fn-var 289)
 									(receiver
-										(e-dispatch-call (method "plus") (constraint-fn-var 323)
+										(e-dispatch-call (method "plus") (constraint-fn-var 286)
 											(receiver
 												(e-num (value "13")))
 											(args
 												(e-num (value "2")))))
 									(args
 										(e-num (value "5"))))
-								(e-dispatch-call (method "is_gte") (constraint-fn-var 360)
+								(e-dispatch-call (method "is_gte") (constraint-fn-var 295)
 									(receiver
-										(e-dispatch-call (method "minus") (constraint-fn-var 350)
+										(e-dispatch-call (method "minus") (constraint-fn-var 292)
 											(receiver
 												(e-num (value "10")))
 											(args
@@ -121,11 +119,11 @@ NO CHANGE
 						(builtin)
 						(e-tag (name "True")))))
 			(if-else
-				(e-dispatch-call (method "is_lte") (constraint-fn-var 399)
+				(e-dispatch-call (method "is_lte") (constraint-fn-var 313)
 					(receiver
 						(e-num (value "12")))
 					(args
-						(e-dispatch-call (method "div_by") (constraint-fn-var 396)
+						(e-dispatch-call (method "div_by") (constraint-fn-var 310)
 							(receiver
 								(e-num (value "3")))
 							(args

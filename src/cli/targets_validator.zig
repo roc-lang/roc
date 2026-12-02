@@ -242,11 +242,11 @@ pub fn createValidationReport(
 
             try report.document.addText("The targets section declares:");
             try report.document.addLineBreak();
-            try report.document.addText("  - `files`: Directory containing target-specific files");
+            try report.document.addText("  - `inputs_dir`: Directory containing target-specific files");
             try report.document.addLineBreak();
-            try report.document.addText("  - `exe`: Targets that build executables");
+            try report.document.addText("  - Each target has its own entry, such as `arm64mac`");
             try report.document.addLineBreak();
-            try report.document.addText("  - Each target lists files to link in order, with `app` for the Roc application");
+            try report.document.addText("  - `inputs`: Files to link in order, with `app` for the Roc application");
             try report.document.addLineBreak();
 
             return report;
@@ -666,8 +666,8 @@ test "TargetsConfig.fromAST extracts targets configuration" {
     defer ast.deinit();
 
     // Try to extract targets config from the AST
-    var path_diagnostic: target_mod.InvalidTargetPathDiagnostic = undefined;
-    const maybe_config = try TargetsConfig.fromAST(allocator, ast, &path_diagnostic);
+    var config_diagnostic: target_mod.TargetsConfigDiagnostic = undefined;
+    const maybe_config = try TargetsConfig.fromAST(allocator, ast, &config_diagnostic);
     try std.testing.expect(maybe_config != null);
 
     const config = maybe_config.?;

@@ -29,6 +29,7 @@ const BuildEnvHandle = @import("build_env_handle.zig").BuildEnvHandle;
 const doc_comments = @import("doc_comments.zig");
 const rename_rules = @import("rename.zig");
 const code_action = @import("code_action.zig");
+const source_symbols = @import("source_symbols.zig");
 
 const BuildEnv = compile.BuildEnv;
 const CacheManager = compile.CacheManager;
@@ -619,7 +620,17 @@ pub const SyntaxChecker = struct {
         }
     }
 
-    pub fn check(self: *SyntaxChecker, uri: []const u8, override_text: ?[]const u8, workspace_root: ?[]const u8) CheckError![]Diagnostics.PublishDiagnostics {
+    /// Check the document and return the diagnostics to publish, grouped by
+    /// URI. Once `cancel_request` is set the build is abandoned and this
+    /// returns `error.Canceled`, leaving every retained build, content hash,
+    /// and published-URI record as it was before the call.
+    pub fn check(
+        self: *SyntaxChecker,
+        uri: []const u8,
+        override_text: ?[]const u8,
+        workspace_root: ?[]const u8,
+        cancel_request: ?*const std.atomic.Value(bool),
+    ) CheckError![]Diagnostics.PublishDiagnostics {
         self.mutex.lockUncancelable(self.std_io);
         defer self.mutex.unlock(self.std_io);
 
@@ -633,15 +644,18 @@ pub const SyntaxChecker = struct {
         }
 
         // Check if content has changed using hash comparison BEFORE building.
-        // This avoids unnecessary rebuilds on focus/blur events.
+        // This avoids unnecessary rebuilds on focus/blur events. The new hash
+        // is recorded only once the build completes, so a canceled build
+        // never makes the next check of the same text skip.
+        var hashed_path: ?[:0]u8 = null;
+        defer if (hashed_path) |a| self.allocator.free(a);
         if (override_text) |text| {
             const path = try uri_util.uriToPath(self.allocator, uri);
             defer self.allocator.free(path);
 
-            const abs_path: ?[:0]u8 = try self.realAbsolutePath(path);
-            defer if (abs_path) |a| self.allocator.free(a);
+            hashed_path = try self.realAbsolutePath(path);
 
-            if (abs_path) |ap| {
+            if (hashed_path) |ap| {
                 const new_hash = contentHash(text);
                 const old_hash = self.content_hashes.get(ap);
 
@@ -666,23 +680,33 @@ pub const SyntaxChecker = struct {
                         new_hash[0..4].*,
                     });
                 }
-
-                const entry = try self.content_hashes.getOrPut(self.allocator, ap);
-                if (!entry.found_existing) {
-                    entry.key_ptr.* = self.allocator.dupe(u8, ap) catch |err| {
-                        self.content_hashes.removeByPtr(entry.key_ptr);
-                        return err;
-                    };
-                }
-                entry.value_ptr.* = new_hash;
             }
         }
 
-        const env_handle = try self.createFreshBuildEnv();
+        const env_handle = try self.createBuildEnv();
+        var env_handle_installed = false;
+        errdefer if (!env_handle_installed) env_handle.release(owner_build);
         const env = env_handle.envPtr();
+        env.setCancelRequest(cancel_request);
 
         var session = try BuildSession.init(self.allocator, self.std_io, env, uri, override_text, self.workspace_root);
         defer session.deinit();
+        // The flag is reused for later checks, which this build, once
+        // retained for queries, must not observe.
+        env.setCancelRequest(null);
+
+        self.installBuildEnv(env_handle);
+        env_handle_installed = true;
+        if (hashed_path) |ap| {
+            const entry = try self.content_hashes.getOrPut(self.allocator, ap);
+            if (!entry.found_existing) {
+                entry.key_ptr.* = self.allocator.dupe(u8, ap) catch |err| {
+                    self.content_hashes.removeByPtr(entry.key_ptr);
+                    return err;
+                };
+            }
+            entry.value_ptr.* = contentHash(override_text.?);
+        }
 
         const absolute_path = session.absolute_path;
         try self.recordClientDocument(uri, absolute_path);
@@ -824,9 +848,14 @@ pub const SyntaxChecker = struct {
     /// Creates a fresh BuildEnv for a new build.
     /// The previous build_env is moved to previous_build_env for module lookups.
     fn createFreshBuildEnv(self: *SyntaxChecker) SyntaxBuildEnvError!*BuildEnvHandle {
-        self.logDebug(.build, "createFreshBuildEnv: prev_build_env={any} build_env={any}", .{ self.previous_build_env != null, self.build_env != null });
+        const handle = try self.createBuildEnv();
+        self.installBuildEnv(handle);
+        return handle;
+    }
 
-        // Release the previous_build_env owner first.
+    /// Make `handle`, created by `createBuildEnv`, the current build_env.
+    /// The current one becomes previous_build_env for module lookups.
+    fn installBuildEnv(self: *SyntaxChecker, handle: *BuildEnvHandle) void {
         if (self.previous_build_env) |old_prev| {
             old_prev.release(owner_previous);
             self.previous_build_env = null;
@@ -837,7 +866,20 @@ pub const SyntaxChecker = struct {
             current.retain(owner_previous);
             current.release(owner_build);
             self.previous_build_env = current;
-            self.build_env = null;
+        }
+        self.build_env = handle;
+    }
+
+    /// Create a fresh BuildEnv owned under `owner_build` but not yet
+    /// installed. previous_build_env is released first, since installing
+    /// the new one replaces it, so at most two builds are retained while
+    /// this one runs.
+    fn createBuildEnv(self: *SyntaxChecker) SyntaxBuildEnvError!*BuildEnvHandle {
+        self.logDebug(.build, "createBuildEnv: prev_build_env={any} build_env={any}", .{ self.previous_build_env != null, self.build_env != null });
+
+        if (self.previous_build_env) |old_prev| {
+            old_prev.release(owner_previous);
+            self.previous_build_env = null;
         }
 
         // Create a fresh BuildEnv. The LSP reuses one pre-published Builtin
@@ -853,6 +895,8 @@ pub const SyntaxChecker = struct {
             cwd,
             self.std_io,
             builtin_modules,
+            // A check has no runtime consumer.
+            .boxy,
         );
         errdefer env.deinit();
         env.compiler_version = build_options.compiler_compatibility_id;
@@ -866,9 +910,7 @@ pub const SyntaxChecker = struct {
         }
 
         const debug_handles = self.debug.build or self.debug.syntax or self.debug.server;
-        const handle = try BuildEnvHandle.create(self.allocator, env, cwd, owner_build, debug_handles);
-        self.build_env = handle;
-        return handle;
+        return BuildEnvHandle.create(self.allocator, env, cwd, owner_build, debug_handles);
     }
 
     fn sharedBuiltinModules(self: *SyntaxChecker) (Allocator.Error || eval.BuiltinModules.InitError)!*eval.BuiltinModules {
@@ -877,7 +919,7 @@ pub const SyntaxChecker = struct {
         const builtin_modules = try self.allocator.create(eval.BuiltinModules);
         errdefer self.allocator.destroy(builtin_modules);
 
-        builtin_modules.* = try eval.BuiltinModules.init(self.allocator);
+        builtin_modules.* = try eval.BuiltinModules.init(self.allocator, self.std_io);
         self.builtin_modules = builtin_modules;
         return builtin_modules;
     }
@@ -1238,9 +1280,9 @@ pub const SyntaxChecker = struct {
         // Prefer lookup expression semantics when hovering over identifiers in
         // calls (e.g. `multiply(…)`): callers expect the callee's function type
         // and docs, not the enclosing call expression's return type.
-        var lookup_result_opt = cir_queries.findLookupAtOffset(module_env, target_offset);
+        var lookup_result_opt = cir_queries.findLookupNoWiderThan(module_env, target_offset, result.region);
         if (lookup_result_opt == null and result.region.start.offset != target_offset) {
-            lookup_result_opt = cir_queries.findLookupAtOffset(module_env, result.region.start.offset);
+            lookup_result_opt = cir_queries.findLookupNoWiderThan(module_env, result.region.start.offset, result.region);
         }
 
         var hover_type_var = if (lookup_result_opt) |lookup_result|
@@ -1289,9 +1331,9 @@ pub const SyntaxChecker = struct {
         // When we already have a lookup expression, resolve directly to avoid
         // region/offset ambiguity around delimiters.
         const documentation = if (lookup_result_opt) |lookup_result|
-            try self.resolveDocForLookup(env, module_env, build.absolute_path, lookup_result)
+            try self.resolveDocForLookup(env, build.handle, module_env, build.absolute_path, lookup_result, hover_type_var)
         else
-            try self.findDocumentationForDeclarationName(module_env, target_offset);
+            try self.findDocumentationForDeclarationName(env, build.handle, module_env, target_offset, hover_type_var);
 
         defer if (documentation) |doc| self.allocator.free(doc);
 
@@ -1310,28 +1352,33 @@ pub const SyntaxChecker = struct {
         };
     }
 
-    /// Documentation of the declaration whose name is at `offset`: a def's
-    /// pattern, a declaration statement's pattern, or a type declaration's
-    /// header.
-    fn findDocumentationForDeclarationName(self: *SyntaxChecker, module_env: *ModuleEnv, offset: u32) Allocator.Error!?[]const u8 {
+    /// Documentation of the declaration whose name is at `offset`: a binding
+    /// (see `bindingDoc`) or a type declaration's header.
+    fn findDocumentationForDeclarationName(
+        self: *SyntaxChecker,
+        env: *BuildEnv,
+        handle: *BuildEnvHandle,
+        module_env: *ModuleEnv,
+        offset: u32,
+        type_var: types.Var,
+    ) Allocator.Error!?[]const u8 {
         const source = module_env.common.source;
         const store = &module_env.store;
 
-        for (store.sliceDefs(module_env.all_defs)) |def_idx| {
-            const def = store.getDef(def_idx);
-            if (cir_queries.regionContainsOffset(store.getPatternRegion(def.pattern), offset)) {
-                return try doc_comments.extractDocForDef(self.allocator, source, store, def);
+        for (try handle.scopeBindings(module_env)) |binding| {
+            if (cir_queries.regionContainsOffset(store.getPatternRegion(binding.pattern_idx), offset)) {
+                return try self.bindingDoc(env, module_env, binding.owner, type_var);
             }
         }
 
         for (store.sliceStatements(module_env.all_statements)) |stmt_idx| {
             const stmt = store.getSourceStatement(stmt_idx);
-            const name_region = switch (stmt) {
-                .s_decl => |decl| store.getPatternRegion(decl.pattern),
-                .s_var => |var_stmt| store.getPatternRegion(var_stmt.pattern_idx),
-                .s_var_uninitialized => |var_stmt| store.getPatternRegion(var_stmt.pattern_idx),
-                .s_alias_decl => |alias| store.getRegionAt(@fromBackingInt(@backingInt(alias.header))),
-                .s_nominal_decl => |nominal| store.getRegionAt(@fromBackingInt(@backingInt(nominal.header))),
+            const header = switch (stmt) {
+                .s_alias_decl => |alias| alias.header,
+                .s_nominal_decl => |nominal| nominal.header,
+                .s_decl,
+                .s_var,
+                .s_var_uninitialized,
                 .s_reassign,
                 .s_crash,
                 .s_dbg,
@@ -1350,7 +1397,7 @@ pub const SyntaxChecker = struct {
                 .s_runtime_error,
                 => continue,
             };
-            if (cir_queries.regionContainsOffset(name_region, offset)) {
+            if (cir_queries.regionContainsOffset(store.getRegionAt(@fromBackingInt(@backingInt(header))), offset)) {
                 return try doc_comments.extractDocForStatement(self.allocator, source, store, stmt, stmt_idx);
             }
         }
@@ -1358,51 +1405,74 @@ pub const SyntaxChecker = struct {
         return null;
     }
 
-    /// Resolve documentation for a local lookup, external lookup, or attached method dispatch.
-    fn resolveDocForLookup(
+    /// Documentation of a binding of type `type_var`: the doc comment of the
+    /// declaration that owns it, or, when it has none, the doc comment of the
+    /// declaration of its checked type.
+    fn bindingDoc(
         self: *SyntaxChecker,
         env: *BuildEnv,
         module_env: *ModuleEnv,
+        owner: scope_map.Binding.Owner,
+        type_var: types.Var,
+    ) Allocator.Error!?[]const u8 {
+        if (try doc_comments.extractDocForBinding(self.allocator, module_env.common.source, &module_env.store, owner)) |doc| return doc;
+        return try self.findTypeDeclarationDoc(env, module_env, type_var);
+    }
+
+    /// Documentation of the alias or nominal type declaration that `type_var`
+    /// resolves to, read from the module that declares it.
+    fn findTypeDeclarationDoc(self: *SyntaxChecker, env: *BuildEnv, module_env: *ModuleEnv, type_var: types.Var) Allocator.Error!?[]const u8 {
+        const type_owner = resolveMethodOwnerForLookup(module_env, type_var) orelse return null;
+        const owner_env = methodOwnerModuleEnv(env, module_env, type_owner) orelse return null;
+        const owner_store = &owner_env.store;
+        return try doc_comments.extractDocForStatement(
+            self.allocator,
+            owner_env.common.source,
+            owner_store,
+            owner_store.getSourceStatement(type_owner.owner),
+            type_owner.owner,
+        );
+    }
+
+    /// Resolve documentation for a local lookup, external lookup, or attached
+    /// method dispatch. A looked-up value whose declaration has no doc comment
+    /// shows the doc comment of its type's declaration.
+    fn resolveDocForLookup(
+        self: *SyntaxChecker,
+        env: *BuildEnv,
+        handle: *BuildEnvHandle,
+        module_env: *ModuleEnv,
         doc_path: []const u8,
         lookup_result: cir_queries.LookupResult,
+        type_var: types.Var,
     ) Allocator.Error!?[]const u8 {
-        const source = module_env.common.source;
-        const store = &module_env.store;
         const expr_idx = switch (lookup_result) {
             .expr => |idx| idx,
             .field_access => return null,
         };
-        const expr = store.getSourceExpr(expr_idx);
+        const expr = module_env.store.getSourceExpr(expr_idx);
 
         const expr_tag = std.meta.activeTag(expr);
         if (expr_tag == .e_lookup_local) {
             const lookup = expr.e_lookup_local;
-            // Local lookup - resolve to the owning def or statement
-            if (module_lookup.findDefOwningPattern(module_env, lookup.pattern_idx)) |def| {
-                return try doc_comments.extractDocForDef(self.allocator, source, store, def);
+            for (try handle.scopeBindings(module_env)) |binding| {
+                if (binding.pattern_idx == lookup.pattern_idx) {
+                    return try self.bindingDoc(env, module_env, binding.owner, type_var);
+                }
             }
-            if (module_lookup.findStatementOwningPattern(module_env, lookup.pattern_idx)) |result| {
-                return try doc_comments.extractDocForStatement(self.allocator, source, store, result.stmt, result.idx);
-            }
-
-            // Some local bindings are nested inside expressions (e.g. block
-            // locals) and are not owned by top-level defs/statements. Fall
-            // back to doc extraction directly from the bound pattern region.
-            return try doc_comments.extractDocCommentBefore(
-                self.allocator,
-                source,
-                store.getPatternRegion(lookup.pattern_idx).start.offset,
-            );
+            return null;
         }
         if (expr_tag == .e_lookup_external) {
             const lookup = expr.e_lookup_external;
             const target_env = importedEnvForImport(env, module_env, doc_path, lookup.module_idx) orelse return null;
-            return try findDocForValueNode(self.allocator, target_env, lookup.target_node_idx);
+            return try findDocForValueNode(self.allocator, target_env, lookup.target_node_idx) orelse
+                try self.findTypeDeclarationDoc(env, module_env, type_var);
         }
         if (expr_tag == .e_lookup_associated_resolved) {
             const resolved = expr.e_lookup_associated_resolved;
             const target_env = moduleEnvForIdentity(env, module_env, resolved.module_identity) orelse return null;
-            return try doc_comments.extractDocForDef(self.allocator, target_env.common.source, &target_env.store, target_env.store.getDef(resolved.target_def_idx));
+            return try doc_comments.extractDocForDef(self.allocator, target_env.common.source, &target_env.store, target_env.store.getDef(resolved.target_def_idx)) orelse
+                try self.findTypeDeclarationDoc(env, module_env, type_var);
         }
         if (expr_tag == .e_dispatch_call) {
             const method_call = expr.e_dispatch_call;
@@ -1657,7 +1727,7 @@ pub const SyntaxChecker = struct {
             }
         }
 
-        const file_deps = module_env.file_dependencies.items.items;
+        const file_deps = module_env.file_dependencies.items();
         for (file_deps) |dep| {
             if (cir_queries.regionContainsOffset(dep.region(), target_offset)) {
                 const path_text = module_env.getString(dep.relative_path);
@@ -1894,15 +1964,15 @@ pub const SyntaxChecker = struct {
         if (store.nodes.get(node_idx).tag != .def) return null;
         const def = store.getDef(@fromBackingInt(value_node));
         const ident = module_lookup.extractIdentFromPattern(store, def.pattern) orelse return null;
-        for (module_env.method_idents.entries.items) |entry| {
-            if (entry.key.owner_module == ModuleEnv.MethodOwner.self_module and entry.value.eql(ident)) return entry.key.owner;
+        for (module_env.method_idents.entries.items()) |entry| {
+            if (entry.value.eql(ident)) return entry.key.owner;
         }
         return null;
     }
 
     /// The checked environment `module_env`'s import `import_idx` resolved to.
     fn importedEnvForImport(env: *BuildEnv, module_env: *ModuleEnv, doc_path: []const u8, import_idx: CIR.Import.Idx) ?*ModuleEnv {
-        const import_name = module_env.common.getString(module_env.imports.imports.items.items[@backingInt(import_idx)]);
+        const import_name = module_env.common.getString(module_env.imports.imports.items()[@backingInt(import_idx)]);
         return env.importedModuleEnv(doc_path, import_name);
     }
 
@@ -1965,14 +2035,14 @@ pub const SyntaxChecker = struct {
     }
 
     fn findTagInTypeAnno(store: *const can.NodeStore, common: *const base.CommonEnv, type_anno_idx: CIR.TypeAnno.Idx, tag_name: []const u8) ?Region {
-        const type_anno = store.getTypeAnno(type_anno_idx);
-        switch (type_anno) {
-            .tag_union => |tu| {
+        switch (store.typeAnnoKind(type_anno_idx)) {
+            .tag_union => {
+                const tu = store.typeAnnoView(type_anno_idx).tag_union.decode();
                 const tags_slice = store.sliceTypeAnnos(tu.tags);
                 for (tags_slice) |tag_idx| {
-                    const tag = store.getTypeAnno(tag_idx);
-                    if (tag == .tag) {
-                        const name = common.idents.getText(tag.tag.name);
+                    const tag = store.typeAnnoAs(tag_idx, .tag);
+                    if (tag != null) {
+                        const name = common.idents.getText(tag.?.name);
                         if (std.mem.eql(u8, name, tag_name)) {
                             return store.getTypeAnnoRegion(tag_idx);
                         }
@@ -1982,7 +2052,8 @@ pub const SyntaxChecker = struct {
                     if (findTagInTypeAnno(store, common, ext_idx, tag_name)) |r| return r;
                 }
             },
-            .tag => |t| {
+            .tag => {
+                const t = store.typeAnnoView(type_anno_idx).tag.decode();
                 const name = common.idents.getText(t.name);
                 if (std.mem.eql(u8, name, tag_name)) {
                     return store.getTypeAnnoRegion(type_anno_idx);
@@ -2032,42 +2103,45 @@ pub const SyntaxChecker = struct {
         // 1. If the tag reference carries an explicit external nominal import identity,
         // navigate directly to that imported module and declaration.
         if (tag_ref.nominal_external) |nom_ext| {
-            const import_idx_int = @backingInt(nom_ext.module_idx);
-            if (import_idx_int < module_env.imports.imports.len()) {
-                const string_idx = module_env.imports.imports.items.items[import_idx_int];
-                const module_name = module_env.common.getString(string_idx);
-                const env = build_env;
-                const importing_pkg = env.findPackageForModulePath(doc_path);
-                const mod_state_opt = if (std.mem.find(u8, module_name, ".") != null)
-                    env.findModuleByQualifiedNameInPackage(importing_pkg, module_name)
-                else
-                    env.findModuleByNameInPackage(importing_pkg, module_name);
-                if (mod_state_opt) |mod_state| {
-                    if (mod_state.moduleEnv()) |target_mod_env| {
-                        const target_node_idx: CIR.Node.Idx = @fromBackingInt(@intCast(nom_ext.target_node_idx));
-                        const node_tag = target_mod_env.store.nodes.get(target_node_idx).tag;
-                        if (node_tag == .statement_nominal_decl or node_tag == .statement_alias_decl) {
-                            const stmt = target_mod_env.store.getSourceStatement(@fromBackingInt(@backingInt(target_node_idx)));
-                            const maybe_anno = typeDeclAnno(stmt);
-                            if (maybe_anno) |anno_idx| {
-                                if (findTagInTypeAnno(&target_mod_env.store, &target_mod_env.common, anno_idx, tag_name)) |tag_region| {
-                                    const range = cir_queries.regionToRange(target_mod_env, tag_region) orelse return null;
-                                    const module_uri = noteOom(oom, self.uriForPath(mod_state.path)) orelse return null;
-                                    return DefinitionResult{
-                                        .uri = module_uri,
-                                        .range = range,
-                                    };
-                                }
+            const found_mod_state: ?*compile.coordinator.ModuleState = switch (nom_ext.module) {
+                .import => |import_idx| blk: {
+                    const import_idx_int = @backingInt(import_idx);
+                    if (import_idx_int >= module_env.imports.imports.len()) break :blk null;
+                    const string_idx = module_env.imports.imports.items()[import_idx_int];
+                    const module_name = module_env.common.getString(string_idx);
+                    const importing_pkg = build_env.findPackageForModulePath(doc_path);
+                    break :blk if (std.mem.find(u8, module_name, ".") != null)
+                        build_env.findModuleByQualifiedNameInPackage(importing_pkg, module_name)
+                    else
+                        build_env.findModuleByNameInPackage(importing_pkg, module_name);
+                },
+                .identity => |identity| findModuleByContentIdentity(build_env, module_env.moduleIdentityHash(identity)),
+            };
+            if (found_mod_state) |mod_state| {
+                if (mod_state.moduleEnv()) |target_mod_env| {
+                    const target_node_idx: CIR.Node.Idx = @fromBackingInt(@intCast(nom_ext.target_node_idx));
+                    const node_tag = target_mod_env.store.nodes.get(target_node_idx).tag;
+                    if (node_tag == .statement_nominal_decl or node_tag == .statement_alias_decl) {
+                        const stmt = target_mod_env.store.getSourceStatement(@fromBackingInt(@backingInt(target_node_idx)));
+                        const maybe_anno = typeDeclAnno(stmt);
+                        if (maybe_anno) |anno_idx| {
+                            if (findTagInTypeAnno(&target_mod_env.store, &target_mod_env.common, anno_idx, tag_name)) |tag_region| {
+                                const range = cir_queries.regionToRange(target_mod_env, tag_region) orelse return null;
+                                const module_uri = noteOom(oom, self.uriForPath(mod_state.path)) orelse return null;
+                                return DefinitionResult{
+                                    .uri = module_uri,
+                                    .range = range,
+                                };
                             }
                         }
-                        if (findTagInModuleEnv(target_mod_env, tag_name)) |tag_region| {
-                            const range = cir_queries.regionToRange(target_mod_env, tag_region) orelse return null;
-                            const module_uri = noteOom(oom, self.uriForPath(mod_state.path)) orelse return null;
-                            return DefinitionResult{
-                                .uri = module_uri,
-                                .range = range,
-                            };
-                        }
+                    }
+                    if (findTagInModuleEnv(target_mod_env, tag_name)) |tag_region| {
+                        const range = cir_queries.regionToRange(target_mod_env, tag_region) orelse return null;
+                        const module_uri = noteOom(oom, self.uriForPath(mod_state.path)) orelse return null;
+                        return DefinitionResult{
+                            .uri = module_uri,
+                            .range = range,
+                        };
                     }
                 }
             }
@@ -2267,9 +2341,9 @@ pub const SyntaxChecker = struct {
         const region = module_env.store.getTypeAnnoRegion(type_anno_idx);
         if (!cir_queries.regionContainsOffset(region, target_offset)) return null;
 
-        const type_anno = module_env.store.getTypeAnno(type_anno_idx);
-        switch (type_anno) {
-            .lookup => |lookup| {
+        switch (module_env.store.typeAnnoKind(type_anno_idx)) {
+            .lookup => {
+                const lookup = module_env.store.typeAnnoView(type_anno_idx).lookup.decode();
                 const type_name = module_env.common.idents.getText(lookup.name);
                 self.logDebug(.build, "[DEF] TypeAnno.lookup: type='{s}', base={s}", .{
                     type_name,
@@ -2277,7 +2351,8 @@ pub const SyntaxChecker = struct {
                 });
                 return self.resolveTypeBase(build_env, module_env, doc_path, current_uri, lookup.base, oom);
             },
-            .apply => |apply| {
+            .apply => {
+                const apply = module_env.store.typeAnnoView(type_anno_idx).apply.decode();
                 // Type with args like `List(Str)` - check args first, then the base type
                 const args_slice = module_env.store.sliceTypeAnnos(apply.args);
                 for (args_slice) |arg_idx| {
@@ -2293,7 +2368,8 @@ pub const SyntaxChecker = struct {
                 });
                 return self.resolveTypeBase(build_env, module_env, doc_path, current_uri, apply.base, oom);
             },
-            .record => |rec| {
+            .record => {
+                const rec = module_env.store.typeAnnoView(type_anno_idx).record.decode();
                 // Check record field types
                 const fields_slice = module_env.store.sliceAnnoRecordFields(rec.fields);
                 for (fields_slice) |field_idx| {
@@ -2304,7 +2380,8 @@ pub const SyntaxChecker = struct {
                 }
                 return null;
             },
-            .tag_union => |tu| {
+            .tag_union => {
+                const tu = module_env.store.typeAnnoView(type_anno_idx).tag_union.decode();
                 // Check tag types
                 const tags_slice = module_env.store.sliceTypeAnnos(tu.tags);
                 for (tags_slice) |tag_idx| {
@@ -2319,7 +2396,8 @@ pub const SyntaxChecker = struct {
                 }
                 return null;
             },
-            .tag => |t| {
+            .tag => {
+                const t = module_env.store.typeAnnoView(type_anno_idx).tag.decode();
                 // Check tag argument types
                 const args_slice = module_env.store.sliceTypeAnnos(t.args);
                 for (args_slice) |arg_idx| {
@@ -2329,7 +2407,8 @@ pub const SyntaxChecker = struct {
                 }
                 return null;
             },
-            .@"fn" => |f| {
+            .@"fn" => {
+                const f = module_env.store.typeAnnoView(type_anno_idx).@"fn".decode();
                 // Check function argument and return types
                 const args_slice = module_env.store.sliceTypeAnnos(f.args);
                 for (args_slice) |arg_idx| {
@@ -2342,7 +2421,8 @@ pub const SyntaxChecker = struct {
                 }
                 return null;
             },
-            .tuple => |t| {
+            .tuple => {
+                const t = module_env.store.typeAnnoView(type_anno_idx).tuple.decode();
                 // Check tuple element types
                 const elems_slice = module_env.store.sliceTypeAnnos(t.elems);
                 for (elems_slice) |elem_idx| {
@@ -2352,7 +2432,8 @@ pub const SyntaxChecker = struct {
                 }
                 return null;
             },
-            .parens => |p| {
+            .parens => {
+                const p = module_env.store.typeAnnoView(type_anno_idx).parens.decode();
                 // Unwrap and recurse
                 return self.findTypeAnnoAtOffset(build_env, module_env, doc_path, current_uri, p.anno, target_offset, oom);
             },
@@ -2506,6 +2587,11 @@ pub const SyntaxChecker = struct {
 
         // Convert LSP position to byte offset
         const target_offset = pos.positionToOffset(module_env, line, character) orelse return null;
+
+        const symbols = try build.handle.sourceSymbols(module_env, resolveSourceMethod);
+        if (symbols.at(target_offset)) |occurrence| {
+            return HighlightResult{ .regions = try symbols.ranges(occurrence.pattern, true) };
+        }
 
         // Resolve the symbol at this position. The cursor may sit on the
         // definition or on any reference to it; both resolve to the pattern
@@ -2971,6 +3057,10 @@ pub const SyntaxChecker = struct {
 
         const module_env = build.getModuleEnv() orelse return null;
         const target_offset = pos.positionToOffset(module_env, line, character) orelse return null;
+        const symbols = try build.handle.sourceSymbols(module_env, resolveSourceMethod);
+        if (symbols.at(target_offset)) |occurrence| {
+            return ReferencesResult{ .regions = try symbols.ranges(occurrence.pattern, include_declaration) };
+        }
         const target_pattern = cir_queries.resolveSymbolAtOffset(module_env, target_offset) orelse return null;
 
         var regions: std.ArrayList(LspRange) = .empty;
@@ -3038,7 +3128,7 @@ pub const SyntaxChecker = struct {
         for (bindings) |binding| {
             if (@backingInt(binding.pattern_idx) == @backingInt(target_pattern)) continue;
             if (!std.mem.eql(u8, module_env.common.idents.getText(binding.ident), new_name)) continue;
-            if (binding.visible_from <= target.visible_to and target.visible_from <= binding.visible_to) {
+            if (scope_map.ScopeMap.scopesOverlap(binding, target)) {
                 return .taken;
             }
         }
@@ -3060,6 +3150,10 @@ pub const SyntaxChecker = struct {
         /// The binding's own declaration could not be pinned to exactly its
         /// name, so rewriting it would take neighbouring source with it.
         declaration_not_isolated,
+        /// Generic or implicit dispatch has no unambiguous editable name.
+        ambiguous_method,
+        /// The edited document could not preserve the original binding graph.
+        changes_resolution,
     };
 
     /// The edits a rename produces, all within the requested document.
@@ -3122,20 +3216,13 @@ pub const SyntaxChecker = struct {
 
         const module_env = build.getModuleEnv() orelse return null;
         const target_offset = pos.positionToOffset(module_env, line, character) orelse return null;
-        const target = renameTargetAt(module_env, target_offset) orelse return null;
-        if (cir_queries.declarationNameRegion(module_env, target.pattern) == null) return null;
-
-        const regions = try self.collectSymbolRegions(module_env, target.pattern);
-        defer self.allocator.free(regions);
-
-        // Prompt on the occurrence the cursor is actually in, not on the
-        // definition, so the editor highlights what the user clicked.
-        const cursor_range = rangeContaining(regions, line, character) orelse return null;
-
-        const name = module_env.common.idents.getText(target.ident);
+        const symbols = try build.handle.sourceSymbols(module_env, resolveSourceMethod);
+        const occurrence = symbols.at(target_offset) orelse return null;
+        const binding = symbols.bindings.get(occurrence.pattern) orelse return null;
+        if (!symbols.complete(occurrence.pattern)) return null;
         return PrepareRenameResult{
-            .range = cursor_range,
-            .placeholder = try self.allocator.dupe(u8, name),
+            .range = cir_queries.regionToRange(module_env, occurrence.region) orelse return null,
+            .placeholder = try self.allocator.dupe(u8, binding.name),
         };
     }
 
@@ -3169,33 +3256,76 @@ pub const SyntaxChecker = struct {
         const target_offset = pos.positionToOffset(module_env, line, character) orelse
             return RenameOutcome{ .rejected = .not_a_local_binding };
 
-        const target = renameTargetAt(module_env, target_offset) orelse
+        const symbols = try build.handle.sourceSymbols(module_env, resolveSourceMethod);
+        const occurrence = symbols.at(target_offset) orelse
             return RenameOutcome{ .rejected = .not_a_local_binding };
-
-        // Renaming the uses while leaving the declaration behind is exactly the
-        // partial rewrite this must not produce.
-        if (cir_queries.declarationNameRegion(module_env, target.pattern) == null) {
+        const binding = symbols.bindings.get(occurrence.pattern) orelse
             return RenameOutcome{ .rejected = .declaration_not_isolated };
-        }
-
-        const old_name = module_env.common.idents.getText(target.ident);
+        if (!symbols.complete(occurrence.pattern)) return RenameOutcome{ .rejected = .ambiguous_method };
+        const old_name = binding.name;
         if (try rename_rules.checkNewName(self.allocator, old_name, new_name)) |rejection| {
             return RenameOutcome{ .rejected = .{ .bad_new_name = rejection } };
         }
 
-        switch (try checkNewNameAgainstScope(build.handle, module_env, target.pattern, new_name)) {
-            .clear => {},
-            .taken => return RenameOutcome{ .rejected = .name_already_in_scope },
-            .scope_unavailable => return RenameOutcome{ .rejected = .scope_unavailable },
+        if (binding.associated) {
+            if (!std.mem.eql(u8, old_name, new_name) and
+                !try self.validateAssociatedRename(&build, symbols, occurrence.pattern, uri, new_name))
+            {
+                return RenameOutcome{ .rejected = .changes_resolution };
+            }
+        } else {
+            switch (try checkNewNameAgainstScope(build.handle, module_env, occurrence.pattern, new_name)) {
+                .clear => {},
+                .taken => return RenameOutcome{ .rejected = .name_already_in_scope },
+                .scope_unavailable => return RenameOutcome{ .rejected = .scope_unavailable },
+            }
         }
 
-        const regions = try self.collectSymbolRegions(module_env, target.pattern);
+        const regions = try symbols.ranges(occurrence.pattern, true);
         errdefer self.allocator.free(regions);
 
         return RenameOutcome{ .edits = .{
             .regions = regions,
             .old_name = try self.allocator.dupe(u8, old_name),
         } };
+    }
+
+    /// Checking the edit uses the compiler's real associated-name resolution,
+    /// including aliases and forward references. The speculative build is never
+    /// installed as the open document or published, and never edits source files.
+    fn validateAssociatedRename(
+        self: *SyntaxChecker,
+        original: *DocumentBuild,
+        symbols: *const source_symbols.Index,
+        pattern: CIR.Pattern.Idx,
+        uri: []const u8,
+        new_name: []const u8,
+    ) QueryError!bool {
+        var edit = try symbols.edit(pattern, new_name);
+        defer edit.deinit();
+        // createBuildEnv can release the previous build; keep the original
+        // explicitly alive even if this query was answered from that snapshot.
+        original.handle.retain("rename_validation");
+        defer original.handle.release("rename_validation");
+        const candidate = try self.createBuildEnv();
+        defer candidate.release(owner_build);
+        var session = try BuildSession.init(self.allocator, self.std_io, candidate.envPtr(), uri, edit.text.items, self.workspace_root);
+        defer session.deinit();
+        if (!session.build_succeeded or !documentParsedCleanly(candidate.envPtr(), session.absolute_path)) return false;
+        if (!original.has_reports and self.documentHasReports(session.absolute_path, session.drained_reports)) return false;
+        const env = session.getModuleEnv() orelse return false;
+        const after = try candidate.sourceSymbols(env, resolveSourceMethod);
+        const declaration = symbols.bindings.get(pattern) orelse return false;
+        const renamed = after.at(edit.mapRegion(declaration.region).start.offset) orelse return false;
+        if (!after.complete(renamed.pattern)) return false;
+        return symbols.preservesBindings(after, &edit);
+    }
+
+    fn resolveSourceMethod(env: *ModuleEnv, receiver: CIR.Expr.Idx, method: base.Ident.Idx) source_symbols.MethodTarget {
+        const owner = resolveMethodOwnerForLookup(env, ModuleEnv.varFrom(receiver)) orelse return .unresolved;
+        if (owner.builtin_origin or owner.origin_module != env.selfModuleIdentity()) return .external;
+        const binding = env.lookupMethodBindingForOwnerConst(owner.owner, method) orelse return .unresolved;
+        return .{ .local = env.store.getDef(binding.def_idx).pattern };
     }
 
     /// Find the pattern_idx at the given offset.
@@ -3856,54 +3986,6 @@ fn extractSymbolFromDecl(
         line_offsets,
         if (is_function) .function else .variable,
     );
-}
-
-/// The binding a rename request refers to.
-const RenameTarget = struct {
-    pattern: CIR.Pattern.Idx,
-    ident: base.Ident.Idx,
-};
-
-/// Resolve a source offset to a binding that can be renamed.
-///
-/// Only a plain `assign` pattern names a single binding whose every occurrence
-/// this server can account for. Destructuring, literal, and tag patterns bind
-/// through structure that a name-for-name rewrite cannot express, so they are
-/// refused rather than half-renamed.
-fn renameTargetAt(module_env: *ModuleEnv, offset: u32) ?RenameTarget {
-    const pattern_idx = cir_queries.resolveSymbolAtOffset(module_env, offset) orelse return null;
-    return switch (module_env.store.getSourcePattern(pattern_idx)) {
-        .assign => |assign| .{ .pattern = pattern_idx, .ident = assign.ident },
-        .var_assign => |assign| .{ .pattern = pattern_idx, .ident = assign.ident },
-        .as,
-        .applied_tag,
-        .nominal,
-        .nominal_external,
-        .record_destructure,
-        .list,
-        .tuple,
-        .num_literal,
-        .small_dec_literal,
-        .dec_literal,
-        .frac_f32_literal,
-        .frac_f64_literal,
-        .num_from_numeral_literal,
-        .str_literal,
-        .str_interpolation,
-        .underscore,
-        .runtime_error,
-        => null,
-        .deferred_import_ref => base.invariant("compiler invariant violated: deferred import reference pattern reached a stage that runs after import resolution", .{}),
-    };
-}
-
-/// Find the collected range that contains the given position.
-fn rangeContaining(regions: []const cir_queries.LspRange, line: u32, character: u32) ?cir_queries.LspRange {
-    for (regions) |range| {
-        if (range.start_line != line or range.end_line != line) continue;
-        if (character >= range.start_col and character <= range.end_col) return range;
-    }
-    return null;
 }
 
 /// How much of a rendered type an inlay hint shows.

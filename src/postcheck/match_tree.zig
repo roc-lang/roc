@@ -1,8 +1,8 @@
-//! Decision-tree match compiler shared by both LIR lowerers.
+//! Decision-tree match compiler for LIR lowering.
 //!
 //! The direct solved-to-LIR lowering (`.lss`) reads Lambda Solved patterns
-//! through its `MatchTreeCtx`; Boxy lowering (`.boxy`) reads checked patterns
-//! and its representation plan through its own. Both get the sharing
+//! through its `MatchTreeCtx`, and `.boxy` lowering reads checked patterns
+//! through its `Ctx` (`boxy/match.zig`). A lowerer gets the sharing
 //! invariant and the statement-count lint below.
 //!
 //! This module turns a `match` (a list of branches, each a pattern plus an
@@ -1100,6 +1100,7 @@ pub fn Compiler(comptime Ctx: type) type {
         /// lirLocalForOcc(step: Step, ty, parent: ?LirLocal) LirLocal
         /// lirLocalDiscriminant/lirLocalU64() LirLocal
         /// isZstLirLocal(LirLocal) bool
+        /// defineZst(target, next) CFStmtId
         /// readDiscriminant(target, source, next) CFStmtId
         /// readField(target, ty, source, index, next) CFStmtId
         /// readTagPayload(target, ty, source, variant, index, single, next) CFStmtId
@@ -1645,7 +1646,10 @@ pub fn Compiler(comptime Ctx: type) type {
                         },
                         .value => {
                             const target = locals.value.?;
-                            if (self.ctx.isZstLirLocal(target)) continue;
+                            if (self.ctx.isZstLirLocal(target)) {
+                                current = try self.ctx.defineZst(target, current);
+                                continue;
+                            }
                             const parent = self.valueLocal(env, entry.parent);
                             current = switch (entry.step) {
                                 .root => current, // pre-seeded scrutinee

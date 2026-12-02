@@ -10,8 +10,10 @@ const testing = std.testing;
 const mem = std.mem;
 const install = @import("install.zig");
 const linker = @import("linker.zig");
+const wasm_memory = @import("roc_target").wasm_memory;
 const RocTarget = @import("target.zig").RocTarget;
 const ResolutionConfig = @import("compile").package_resolution.Config;
+const AnsiStreams = @import("CliCtx.zig").AnsiStreams;
 
 const bytes_per_mb = 1024 * 1024;
 
@@ -36,12 +38,21 @@ pub const CliArgs = union(enum) {
     version,
     docs: DocsArgs,
     deps: DepsArgs,
+    loc: LocArgs,
     bump: BumpArgs,
     install: InstallArgs,
     experimental_lsp: ExperimentalLspArgs,
     help: []const u8,
     licenses,
     problem: ArgProblem,
+
+    /// Ordinary commands detect their own destinations; watch children use the parent's.
+    pub fn watchReplayAnsi(self: CliArgs) ?AnsiStreams {
+        return switch (self) {
+            inline .check, .test_cmd, .build => |args| if (args.watch_inputs_file != null) args.watch_ansi else null,
+            .run, .docs, .deps, .help, .problem, .fmt, .bundle, .unbundle, .repl, .glue, .version, .bump, .install, .loc, .experimental_lsp, .licenses => null,
+        };
+    }
 
     pub fn deinit(self: CliArgs, alloc: mem.Allocator) void {
         const tag = std.meta.activeTag(self);
@@ -58,21 +69,26 @@ pub const ParsedArgs = struct {
     no_color: bool,
 };
 
+/// The settings of `global_flags`, which every command accepts.
+const Globals = struct {
+    no_color: bool = false,
+};
+
 /// Errors that can occur due to bad input while parsing the arguments
 pub const ArgProblem = union(enum) {
     missing_flag_value: struct {
         flag: []const u8,
     },
     unexpected_argument: struct { cmd: []const u8, arg: []const u8 },
-    /// A dash-prefixed argument, before any `--`, that names none of the
-    /// command's flags.
+    /// A dash-prefixed argument, where the command reads flags, that names
+    /// none of its flags.
     unknown_flag: struct {
         /// The command's name; empty for the command that runs with no word.
         cmd: []const u8,
         arg: []const u8,
         /// The command's flag whose name `arg` most likely misspells.
         suggestion: ?[]const u8,
-        /// Whether the command passes the arguments after `--` to the app it runs.
+        /// Whether the command passes the arguments after its source to the app it runs.
         passes_args_to_app: bool,
     },
     // Bare `roc <shorthand>` is rejected so the subcommand namespace can never
@@ -101,31 +117,7 @@ pub const Choice = struct {
 };
 
 /// The optimization strategy for the compilation of a Roc program
-pub const OptLevel = enum {
-    dev,
-    interpreter,
-    speed,
-    size,
-
-    /// What choosing the level means, for the help of flags that take one.
-    fn description(self: OptLevel) []const u8 {
-        return switch (self) {
-            .dev => "native dev backend, fast compilation",
-            .interpreter => "interpreted, no code generation",
-            .speed => "LLVM, optimized for execution speed",
-            .size => "LLVM, optimized for binary size",
-        };
-    }
-
-    /// Convert to the backend evaluation enum used by internal modules
-    pub fn toBackend(self: OptLevel) @import("eval").EvalBackend {
-        return switch (self) {
-            .interpreter => .interpreter,
-            .dev => .dev,
-            .size, .speed => .llvm,
-        };
-    }
-};
+pub const OptLevel = @import("lowering_policy.zig").OptLevel;
 
 /// Default optimization level for commands that favor fast compilation over
 /// fast output—`run`, `test`, `repl`, and `glue` all default here.
@@ -167,64 +159,6 @@ pub const ReplaceDepArgs = struct {
     }
 };
 
-const replace_dep_flag = "--replace-dep";
-
-const ReplaceDepExtraction = struct {
-    /// The arguments with every `--replace-dep OLD NEW` triple removed.
-    /// Owned by the caller; the strings themselves are borrowed.
-    args: []const []const u8,
-    replace_deps: ReplaceDepArgs,
-    problem: ?ArgProblem,
-};
-
-/// Pull every `--replace-dep OLD NEW` out of `args`. The flag takes two
-/// separate arguments so URLs and paths need no escaping rules. Arguments
-/// after `--` belong to the app being run and are left alone.
-fn extractReplaceDeps(alloc: mem.Allocator, args: []const []const u8) mem.Allocator.Error!ReplaceDepExtraction {
-    var rest = try std.array_list.Managed([]const u8).initCapacity(alloc, args.len);
-    errdefer rest.deinit();
-    var replace_deps: ReplaceDepArgs = .{};
-    var problem: ?ArgProblem = null;
-
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        const arg = args[i];
-        if (mem.eql(u8, arg, "--")) {
-            rest.appendSliceAssumeCapacity(args[i..]);
-            break;
-        }
-        if (!mem.eql(u8, arg, replace_dep_flag)) {
-            if (mem.startsWith(u8, arg, replace_dep_flag ++ "=") and problem == null) {
-                problem = .{ .invalid_flag_value = .{
-                    .flag = replace_dep_flag,
-                    .value = arg[replace_dep_flag.len + 1 ..],
-                    .expected = .{ .stated = "The flag takes two separate arguments instead: --replace-dep OLD NEW." },
-                } };
-                continue;
-            }
-            rest.appendAssumeCapacity(arg);
-            continue;
-        }
-        if (i + 2 >= args.len or mem.eql(u8, args[i + 1], "--") or mem.eql(u8, args[i + 2], "--")) {
-            if (problem == null) problem = .{ .missing_flag_value = .{ .flag = replace_dep_flag ++ " OLD NEW" } };
-            break;
-        }
-        if (replace_deps.len == ReplaceDepArgs.max) {
-            if (problem == null) problem = .{ .invalid_flag_value = .{
-                .flag = replace_dep_flag,
-                .value = args[i + 1],
-                .expected = .{ .stated = std.fmt.comptimePrint("A single invocation can replace at most {d} dependencies.", .{ReplaceDepArgs.max}) },
-            } };
-        } else {
-            replace_deps.items[replace_deps.len] = .{ .old = args[i + 1], .new = args[i + 2] };
-            replace_deps.len += 1;
-        }
-        i += 2;
-    }
-
-    return .{ .args = try rest.toOwnedSlice(), .replace_deps = replace_deps, .problem = problem };
-}
-
 /// The file a command reads when no path is given.
 const default_roc_file = "main.roc";
 
@@ -264,10 +198,20 @@ pub const CheckArgs = struct {
     verbose: bool = false, // enable verbose output
     watch: bool = false, // rerun check when source inputs change
     watch_inputs_file: ?[]const u8 = null, // internal: write watch input paths and byte states here
+    watch_ansi: AnsiStreams = .{},
     max_threads: ?usize = null, // max worker threads (null = auto, 1 = single-threaded)
     resolve_limits: ResolveLimitArgs = .{}, // package download size limits
     root_source_url: ?[]const u8 = null, // internal: bundle URL provenance when the source was a URL or installed shorthand
     main_source_url: ?[]const u8 = null, // internal: bundle URL provenance when --main was a URL or installed shorthand
+    opt: OptLevel = default_dev_opt, // accepted so one command line serves every command; checking ignores it
+    specialization_strategy: ?SpecializationStrategy = null, // explicit CTFE override; checking defaults to Boxy
+};
+
+/// How a build that `roc` runs starts its published executable: the
+/// `argv[0]` the program sees and the arguments after it.
+pub const RunOutput = struct {
+    argv0: []const u8,
+    app_args: []const []const u8,
 };
 
 /// Arguments for `roc build`
@@ -285,12 +229,14 @@ pub const BuildArgs = struct {
     no_cache: bool = false, // disable compilation caching
     watch: bool = false, // rebuild when source inputs change
     watch_inputs_file: ?[]const u8 = null, // internal: write watch input paths and byte states here
+    watch_ansi: AnsiStreams = .{},
     max_threads: ?usize = null, // max worker threads (null = auto, 1 = single-threaded)
-    wasm_memory: ?usize = null, // initial memory size for WASM targets (default: sized from data segments plus the stack)
-    wasm_stack_size: ?usize = null, // stack size for WASM targets (default: 8MB)
+    wasm_memory: ?u64 = null, // initial memory size for WASM targets (default: sized from data segments plus the stack)
+    wasm_stack_size: ?u64 = null, // stack size for WASM targets (default: 8MB)
     require_executable_output: bool = false, // reject static/shared library targets
     require_host_runnable_output: bool = false, // internal: reject targets that cannot run on this host
     suppress_build_status: bool = false, // suppress "Built..." output (used by `roc` execution)
+    run_output: ?RunOutput = null, // internal: start the published executable before releasing the build's state (used by `roc` execution)
     resolve_limits: ResolveLimitArgs = .{}, // package download size limits
     synthetic_output_basename: ?[]const u8 = null, // internal: default output name when the source was a shorthand/URL, not a path
     root_source_url: ?[]const u8 = null, // internal: bundle URL provenance when the source was a URL or installed shorthand
@@ -313,6 +259,7 @@ pub const TestArgs = struct {
     no_cache: bool = false, // disable compilation caching, force re-run all tests
     watch: bool = false, // rerun tests when source inputs change
     watch_inputs_file: ?[]const u8 = null, // internal: write watch input paths and byte states here
+    watch_ansi: AnsiStreams = .{},
     max_threads: ?usize = null, // max worker threads (null = auto, 1 = single-threaded)
     resolve_limits: ResolveLimitArgs = .{}, // package download size limits
     root_source_url: ?[]const u8 = null, // internal: bundle URL provenance when the source was a URL or installed shorthand
@@ -347,11 +294,19 @@ pub const DocsArgs = struct {
     no_cache: bool = false, // disable cache
     verbose: bool = false, // enable verbose output
     serve: bool = false, // start an HTTP server after generating docs
+    search_config: ?[]const u8 = null, // optional tab-separated search categories, documents, and terms
     with_lang_ref: bool = false, // include the language reference articles from docs/langref
     builtins: bool = false, // document the builtin module embedded in this compiler instead of a file
     resolve_limits: ResolveLimitArgs = .{}, // package download size limits
     root_source_url: ?[]const u8 = null, // internal: bundle URL provenance when the source was a URL or installed shorthand
     main_source_url: ?[]const u8 = null, // internal: bundle URL provenance when --main was a URL or installed shorthand
+};
+
+/// Arguments for `roc loc`
+pub const LocArgs = struct {
+    path: []const u8 = default_roc_file,
+    no_cache: bool = false,
+    resolve_limits: ResolveLimitArgs = .{},
 };
 
 /// Arguments for `roc deps`
@@ -383,7 +338,7 @@ pub const ExperimentalLspArgs = struct {
 /// Arguments for `roc repl`
 pub const ReplArgs = struct {
     opt: OptLevel = default_dev_opt,
-    specialization_strategy: ?SpecializationStrategy = null,
+    specialization_strategy: ?SpecializationStrategy = null, // accepted so one command line serves every command; REPL evaluation ignores it
 };
 
 /// Arguments for `roc glue`
@@ -394,6 +349,7 @@ pub const GlueArgs = struct {
     opt: OptLevel = default_dev_opt,
     specialization_strategy: ?SpecializationStrategy = null,
     no_cache: bool = false, // disable compilation caching
+    verbose: bool = false, // enable verbose output including cache statistics
 };
 
 /// How a flag is written on the command line, which is also the comparison
@@ -408,6 +364,11 @@ const FlagForm = enum {
     attached,
     /// `--name <value>`, matched exactly, taking the next argument as its value.
     separate,
+    /// `--name <old> <new>`, matched exactly, taking the next two arguments as
+    /// one more replacement in a `ReplaceDepArgs` field.
+    pair,
+    /// `--name`, matched exactly. Sets a `bool` field of `Globals`.
+    global,
     /// `--`: every later argument is positional.
     terminator,
     /// Matched exactly; the command answers with the compiler's version.
@@ -435,13 +396,11 @@ const Flag = struct {
     value_name: []const u8 = "",
     /// The flag's description in help. Null keeps the flag out of help. Help
     /// appends what the declaration already states: the accepted `levels`,
-    /// the `range`, and the field's default.
+    /// the bounds of `int`, and the field's default.
     help: ?[]const u8 = null,
-    /// What an integer value must be, as the end of "The value must be ...",
-    /// for the problem reported when it is not.
-    valid: []const u8 = "",
-    /// Inclusive bounds of an integer value.
-    range: ?[2]i32 = null,
+    /// What an integer value must be. Every flag that sets an integer field
+    /// declares one.
+    int: ?IntRule = null,
     /// The optimization levels an `OptLevel` field accepts.
     levels: []const OptLevel = std.enums.values(OptLevel),
 
@@ -449,8 +408,8 @@ const Flag = struct {
     fn spelling(comptime flag: Flag) []const u8 {
         const value = switch (flag.form) {
             .attached => "=" ++ flag.value_name,
-            .separate => " " ++ flag.value_name,
-            .toggle, .terminator, .version, .rejected, .documented => "",
+            .separate, .pair => " " ++ flag.value_name,
+            .toggle, .global, .terminator, .version, .rejected, .documented => "",
         };
         return (if (flag.short) |short| "  " ++ short ++ ", " else "      ") ++ flag.name ++ value;
     }
@@ -461,12 +420,87 @@ const Flag = struct {
         const path = flag.field orelse return text;
         const field = fieldInfoAt(Parsed, path);
         if (field.type == OptLevel) text = text ++ " " ++ optLevelHelp(flag.levels);
-        if (flag.range) |range| text = text ++ std.fmt.comptimePrint(" ({d}-{d})", .{ range[0], range[1] });
+        if (flag.int) |rule| text = text ++ rule.helpNote();
         const default = field.defaultValue() orelse return text;
         if (field.type == OptLevel) return text ++ " [default: " ++ @tagName(default) ++ "]";
         if (field.type == []const u8) return text ++ " [default: " ++ default ++ "]";
         if (@typeInfo(field.type) == .int) return text ++ std.fmt.comptimePrint(" [default: {d}]", .{default});
         return text;
+    }
+};
+
+/// What an integer flag's value must be. Parsing accepts exactly the values
+/// the rule admits, and the problem reported for any other value states the
+/// rule, so what a flag accepts and what it says it accepts are one declaration.
+const IntRule = struct {
+    /// The smallest value accepted.
+    min: u64,
+    /// The largest value accepted. Null accepts everything the flag's field holds.
+    max: ?u64 = null,
+    /// Accepted values are whole multiples of this.
+    multiple_of: u64 = 1,
+    /// What the value counts, such as "bytes".
+    unit: ?[]const u8 = null,
+    /// What a value of 0 means, for a rule under which 0 is not a quantity.
+    zero_means: ?[]const u8 = null,
+
+    /// The rule for a flag that overrides a wasm size a platform header sets.
+    fn bytes(comptime size: wasm_memory.SizeRule) IntRule {
+        return .{ .min = size.min, .max = size.max, .multiple_of = size.multiple_of, .unit = "bytes" };
+    }
+
+    /// The largest value of `Int` the rule accepts.
+    fn largest(comptime rule: IntRule, comptime Int: type) Int {
+        const widest: u64 = std.math.maxInt(Int);
+        return @intCast(@min(rule.max orelse widest, widest));
+    }
+
+    fn accepts(comptime rule: IntRule, comptime Int: type, number: Int) bool {
+        if (number < rule.min or number > rule.largest(Int)) return false;
+        return @rem(number, @as(Int, @intCast(rule.multiple_of))) == 0;
+    }
+
+    /// The rule as a sentence, for the problem reported when a value breaks
+    /// it. `past_field` is for a value too large for `Int` under a rule with
+    /// no `max`: the sentence then names the bound the value exceeded.
+    fn sentence(comptime rule: IntRule, comptime Int: type, comptime past_field: bool) []const u8 {
+        if (rule.multiple_of == 0) @compileError("an integer flag's values cannot be multiples of 0");
+        if (rule.zero_means != null and rule.min != 0) @compileError("an integer flag that gives 0 a meaning must accept 0");
+        if (rule.min > rule.largest(Int) or rule.min % rule.multiple_of != 0) @compileError("an integer flag's smallest value must be one it accepts");
+
+        const multiple = rule.multiple_of > 1;
+        var text: []const u8 = "The value must be ";
+        var bounded = multiple;
+        if (multiple) {
+            text = text ++ std.fmt.comptimePrint("a {s}multiple of {d}", .{ if (rule.min == 0 and rule.max == null) "non-negative " else "", rule.multiple_of });
+        } else if (rule.max != null) {
+            text = text ++ "an integer";
+        } else {
+            text = text ++ switch (rule.min) {
+                0 => "a non-negative integer",
+                1 => "a positive integer",
+                else => "an integer",
+            };
+        }
+        if (rule.max != null) {
+            text = text ++ std.fmt.comptimePrint(" between {d} and {d}", .{ rule.min, rule.largest(Int) });
+            bounded = true;
+        } else if (rule.min > 1 or (multiple and rule.min > 0)) {
+            text = text ++ std.fmt.comptimePrint(" no smaller than {d}", .{rule.min});
+            bounded = true;
+        }
+        if (rule.unit) |unit| text = text ++ (if (bounded) " " else " number of ") ++ unit;
+        if (past_field) text = text ++ std.fmt.comptimePrint(" no larger than {d}", .{rule.largest(Int)});
+        if (rule.zero_means) |meaning| text = text ++ " (0 for " ++ meaning ++ ")";
+        return text ++ ".";
+    }
+
+    /// The bounds as help shows them after a flag's description, for a rule
+    /// that is nothing but a range of integers.
+    fn helpNote(comptime rule: IntRule) []const u8 {
+        const max = rule.max orelse return "";
+        if (rule.multiple_of != 1) return "";
+        return std.fmt.comptimePrint(" ({d}-{d})", .{ rule.min, max });
     }
 };
 
@@ -494,8 +528,8 @@ fn optLevelChoices(comptime levels: []const OptLevel) []const Choice {
 
 /// The values `--specialize` accepts, as `SpecializationStrategy.fromCliValue` reads them.
 const specialization_choices = [_]Choice{
-    .{ .name = "yes", .description = "lambda-set specialization (default)" },
-    .{ .name = "no", .description = "experimental boxy lowering" },
+    .{ .name = "yes", .description = "lambda-set specialization (the --opt=speed default)" },
+    .{ .name = "no", .description = "boxy lowering (the default otherwise)" },
 };
 
 /// A struct field's name, type and default, in the shape the argument checks read.
@@ -578,6 +612,10 @@ const Command = struct {
     rest: ?[]const u8 = null,
     /// The one element `rest` holds when no argument reached it.
     rest_default: ?[]const u8 = null,
+    /// Whether `rest` holds the arguments of the app the command runs. Every
+    /// argument after the last positional then reaches `rest` exactly as
+    /// written, so the command reads its flags only before then.
+    rest_is_app_args: bool = false,
     /// The fields no argument sets: the command's implementation fills them.
     derived: []const []const u8 = &.{},
 
@@ -589,15 +627,16 @@ const Command = struct {
     /// The command's own flags followed by the shared ones it accepts.
     fn allFlags(comptime cmd: Command) []const Flag {
         const shared: []const Flag = switch (cmd.resolve) {
-            .none => &.{},
-            .limits => &limit_flags,
+            .none => &.{rejected_replace_dep_flag},
+            .limits => &(limit_flags ++ [_]Flag{rejected_replace_dep_flag}),
             .limits_and_replace_deps => &replace_dep_and_limit_flags,
         };
-        return cmd.flags ++ shared;
+        return cmd.flags ++ shared ++ global_flags;
     }
 
     /// Whether leaving `flag` out is a problem: it sets a field that has no default.
     fn requires(comptime cmd: Command, comptime flag: Flag) bool {
+        if (flag.form == .global) return false;
         const path = flag.field orelse return false;
         if (fieldInfoAt(cmd.Args(), path).defaultValue() != null) return false;
         if (flag.form != .attached and flag.form != .separate) {
@@ -613,6 +652,14 @@ const Command = struct {
     fn check(comptime cmd: Command) void {
         @setEvalBranchQuota(100_000);
         const flags = cmd.allFlags();
+        if (cmd.rest_is_app_args and (cmd.rest == null or cmd.positionals.len == 0)) {
+            @compileError(cmd.name ++ " passes the arguments after its positionals to the app, so it needs both");
+        }
+        for (flags) |flag| {
+            if (flag.form == .pair and fieldInfoAt(cmd.Args(), flag.field.?).type != ReplaceDepArgs) {
+                @compileError(flag.name ++ " takes two arguments, so it must set a ReplaceDepArgs field");
+            }
+        }
         const Parsed = cmd.Args();
         if (Parsed == void) return;
         for (cmd.derived) |name| {
@@ -633,6 +680,7 @@ const Command = struct {
             }
             var flagged = false;
             for (flags) |flag| {
+                if (flag.form == .global) continue;
                 if (flag.marks) |name| flagged = flagged or mem.eql(u8, name, field.name);
                 if (flag.field) |path| flagged = flagged or mem.eql(u8, mem.sliceTo(path, '.'), field.name);
             }
@@ -648,9 +696,8 @@ const Command = struct {
         const names = comptime flag_names: {
             var names: []const []const u8 = &.{"--help"};
             for (cmd.allFlags()) |flag| {
-                if (flag.form == .terminator or flag.form == .rejected) continue;
-                // A documented flag's name may be followed by its arguments.
-                names = names ++ .{flag.name[0 .. mem.findScalar(u8, flag.name, ' ') orelse flag.name.len]};
+                if (flag.form == .terminator or flag.form == .rejected or flag.form == .documented) continue;
+                names = names ++ .{flag.name};
             }
             break :flag_names names;
         };
@@ -714,7 +761,7 @@ const limit_flags = [_]Flag{
         .form = .attached,
         .field = "resolve_limits.max_package_mb",
         .value_name = "<N>",
-        .valid = "a size in MB (0 for unlimited)",
+        .int = .{ .min = 0, .unit = "MB", .zero_means = "unlimited" },
         .help = std.fmt.comptimePrint("Per-package decompressed size limit in MB (default: {d}, 0 for unlimited)", .{
             ResolutionConfig.default_max_package_expanded_bytes / bytes_per_mb,
         }),
@@ -724,7 +771,7 @@ const limit_flags = [_]Flag{
         .form = .attached,
         .field = "resolve_limits.max_transitive_mb",
         .value_name = "<N>",
-        .valid = "a size in MB (0 for unlimited)",
+        .int = .{ .min = 0, .unit = "MB", .zero_means = "unlimited" },
         .help = std.fmt.comptimePrint(
             \\Combined size limit in MB for each direct dependency's transitive packages
             \\(defaults: packages {d}, platforms {d}; 0 for unlimited)
@@ -736,11 +783,11 @@ const limit_flags = [_]Flag{
     },
 };
 
-/// `extractReplaceDeps` consumes `--replace-dep` before any command parses, so
-/// the commands that accept it only document it.
 const replace_dep_and_limit_flags = [_]Flag{.{
-    .name = replace_dep_flag ++ " OLD NEW",
-    .form = .documented,
+    .name = "--replace-dep",
+    .form = .pair,
+    .field = "resolve_limits.replace_deps",
+    .value_name = "OLD NEW",
     .help =
     \\Load NEW wherever a dependency declares exactly OLD, for this invocation only.
     \\Each is a complete package URL or a path to a root .roc file; repeatable.
@@ -748,12 +795,19 @@ const replace_dep_and_limit_flags = [_]Flag{.{
     ,
 }} ++ limit_flags;
 
+/// Commands that resolve no dependencies have none to replace.
+const rejected_replace_dep_flag: Flag = .{ .name = "--replace-dep", .form = .rejected };
+
+/// The flags every command accepts, wherever it reads flags. They may also
+/// come before the command's name.
+const global_flags = [_]Flag{.{ .name = "--no-color", .form = .global, .field = "no_color" }};
+
 const specialize_flag: Flag = .{
     .name = "--specialize",
     .form = .attached,
     .field = "specialization_strategy",
     .value_name = "<yes|no>",
-    .help = "Use lambda-set specialization (yes, default) or experimental boxy lowering (no)",
+    .help = "Select compile-time and runtime lowering: lambda-set specialization (yes, the --opt=speed default) or boxy (no); check defaults to no",
 };
 
 const target_flag: Flag = .{
@@ -770,11 +824,15 @@ const target_flag: Flag = .{
         },
 };
 
-/// Internal: names the file a watched command writes its input paths and byte states to.
-const watch_inputs_file_flag: Flag = .{ .name = "--watch-inputs-file", .form = .attached, .field = "watch_inputs_file" };
+/// Internal protocol for commands whose output the watcher captures and replays.
+const watch_child_flags = [_]Flag{
+    .{ .name = "--watch-inputs-file", .form = .attached, .field = "watch_inputs_file" },
+    .{ .name = "--watch-ansi-stdout", .field = "watch_ansi.stdout" },
+    .{ .name = "--watch-ansi-stderr", .field = "watch_ansi.stderr" },
+};
 
 fn jobsFlag(comptime help: []const u8) Flag {
-    return .{ .name = "--jobs", .short = "-j", .form = .attached, .field = "max_threads", .value_name = "<N>", .valid = "a positive integer", .help = help };
+    return .{ .name = "--jobs", .short = "-j", .form = .attached, .field = "max_threads", .value_name = "<N>", .int = .{ .min = 1 }, .help = help };
 }
 
 const jobs_flag = jobsFlag("Max worker threads for parallel compilation (default: auto-detect CPU count)");
@@ -801,7 +859,7 @@ const commands = [_]Command{
         .tag = .run,
         .summary = "Run a .roc file, a bundle URL, or an installed shorthand",
         .about = "Run a Roc application",
-        .usage = " [OPTIONS] [SOURCE] [-- [ARGS_FOR_APP]...]",
+        .usage = " [OPTIONS] [SOURCE] [ARGS_FOR_APP]...",
         .details =
         \\SOURCE may be:
         \\  a .roc file path        roc run main.roc
@@ -811,12 +869,14 @@ const commands = [_]Command{
         \\Running an installed shorthand executes the optimized binary that was
         \\built at install time; no compilation or network access is needed.
         \\File and URL sources accept the same options as the default `roc` command.
+        \\Every argument after SOURCE is passed to the app exactly as written.
         ,
         .flags = &run_flags,
         .resolve = .limits_and_replace_deps,
         .min_column = 33,
         .positionals = &.{.{ .field = "path" }},
         .rest = "app_args",
+        .rest_is_app_args = true,
         .derived = &run_derived,
     },
     .{
@@ -848,7 +908,7 @@ const commands = [_]Command{
         .summary = "Build a binary from the given .roc file, but don't run it",
         .usage = " [OPTIONS] [ROC_FILE]",
         .arguments = "  [ROC_FILE] The .roc file to build [default: " ++ default_roc_file ++ "]",
-        .flags = &.{
+        .flags = &(watch_child_flags ++ [_]Flag{
             .{ .name = "--output", .form = .attached, .field = "output", .value_name = "<output>", .help = "The full path to the output binary, including filename. To specify directory only, specify a path that ends in a directory separator (e.g. a slash)" },
             .{ .name = "--opt", .form = .attached, .field = "opt", .value_name = "<opt>", .help = "Build mode:" },
             specialize_flag,
@@ -860,11 +920,10 @@ const commands = [_]Command{
             .{ .name = "--timings", .field = "timings", .help = "Show how long each compilation phase took (shown automatically when a build is slow)" },
             .{ .name = "--no-cache", .field = "no_cache", .help = "Disable compilation caching" },
             .{ .name = "--watch", .field = "watch", .help = "Rebuild when source inputs change" },
-            watch_inputs_file_flag,
             jobs_flag,
-            .{ .name = "--wasm-memory", .form = .attached, .field = "wasm_memory", .value_name = "<bytes>", .valid = "a positive integer number of bytes", .help = "Initial memory size for WASM targets in bytes (default: sized from data segments plus the stack)" },
-            .{ .name = "--wasm-stack-size", .form = .attached, .field = "wasm_stack_size", .value_name = "<bytes>", .valid = "a positive integer number of bytes", .help = std.fmt.comptimePrint("Stack size for WASM targets in bytes (default: {d} = {d}MB)", .{ linker.DEFAULT_WASM_STACK_SIZE, linker.DEFAULT_WASM_STACK_SIZE / bytes_per_mb }) },
-        },
+            .{ .name = "--wasm-memory", .form = .attached, .field = "wasm_memory", .value_name = "<bytes>", .int = IntRule.bytes(wasm_memory.memory_size), .help = std.fmt.comptimePrint("Initial memory size for WASM targets in bytes, a multiple of {d} (default: sized from data segments plus the stack)", .{wasm_memory.memory_size.multiple_of}) },
+            .{ .name = "--wasm-stack-size", .form = .attached, .field = "wasm_stack_size", .value_name = "<bytes>", .int = IntRule.bytes(wasm_memory.stack_size), .help = std.fmt.comptimePrint("Stack size for WASM targets in bytes, a multiple of {d} (default: {d} = {d}MB)", .{ wasm_memory.stack_size.multiple_of, linker.DEFAULT_WASM_STACK_SIZE, linker.DEFAULT_WASM_STACK_SIZE / bytes_per_mb }) },
+        }),
         .resolve = .limits_and_replace_deps,
         .min_column = 37,
         .positionals = &.{.{ .field = "path" }},
@@ -872,6 +931,7 @@ const commands = [_]Command{
             "require_executable_output",
             "require_host_runnable_output",
             "suppress_build_status",
+            "run_output",
             "synthetic_output_basename",
             "root_source_url",
             "synthetic_default_platform",
@@ -890,7 +950,7 @@ const commands = [_]Command{
         .arguments = "  [ROC_FILES]...  The .roc files to bundle [default: " ++ default_roc_file ++ "]",
         .flags = &.{
             .{ .name = "--output-dir", .form = .separate, .field = "output_dir", .value_name = "<PATH>", .help = "Directory to output the bundle to [default: current directory]" },
-            .{ .name = "--compression", .form = .separate, .field = "compression_level", .value_name = "<N>", .range = .{ 1, 22 }, .help = "Compression level" },
+            .{ .name = "--compression", .form = .separate, .field = "compression_level", .value_name = "<N>", .int = .{ .min = 1, .max = 22 }, .help = "Compression level" },
         },
         .rest = "paths",
         .rest_default = default_roc_file,
@@ -919,7 +979,7 @@ const commands = [_]Command{
         ,
         .usage = " [OPTIONS] [ROC_FILE]",
         .arguments = "  [ROC_FILE] The .roc file to test [default: " ++ default_roc_file ++ "]",
-        .flags = &.{
+        .flags = &(watch_child_flags ++ [_]Flag{
             .{ .name = "--opt", .form = .attached, .field = "opt", .value_name = "<opt>", .help = "Execution mode:" },
             specialize_flag,
             .{ .name = "--main", .form = .attached, .field = "main", .value_name = "<main>", .help = "The .roc file of the main app/package module to resolve dependencies from" },
@@ -927,9 +987,8 @@ const commands = [_]Command{
             .{ .name = "--timings", .field = "timings", .help = "Show how long each compilation and test phase took" },
             .{ .name = "--no-cache", .field = "no_cache", .help = "Disable compilation caching, force re-run all tests" },
             .{ .name = "--watch", .field = "watch", .help = "Re-run when source inputs change" },
-            watch_inputs_file_flag,
             jobs_flag,
-        },
+        }),
         .resolve = .limits_and_replace_deps,
         .min_column = 38,
         .positionals = &.{.{ .field = "path" }},
@@ -980,6 +1039,7 @@ const commands = [_]Command{
             .{ .name = "--opt", .form = .attached, .field = "opt", .value_name = "<opt>", .levels = &.{ .dev, .size, .speed }, .help = "Compile and run the glue spec with" },
             specialize_flag,
             .{ .name = "--no-cache", .field = "no_cache", .help = "Disable compilation caching" },
+            .{ .name = "--verbose", .field = "verbose", .help = "Enable verbose output including cache statistics" },
         },
         .positionals = &.{
             .{ .field = "glue_spec", .missing = "Error: Missing required argument <GLUE_SPEC>\n\n" },
@@ -999,17 +1059,17 @@ const commands = [_]Command{
         .summary = "Check the code for problems, but don't build or run it",
         .usage = " [OPTIONS] [ROC_FILE]",
         .arguments = "  [ROC_FILE]  The .roc file to check [default: " ++ default_roc_file ++ "]",
-        .flags = &.{
-            .{ .name = "--specialize", .form = .rejected },
+        .flags = &(watch_child_flags ++ [_]Flag{
+            .{ .name = "--opt", .form = .attached, .field = "opt" },
+            .{ .name = "--specialize", .form = .attached, .field = "specialization_strategy" },
             .{ .name = "--main", .form = .attached, .field = "main", .value_name = "<main>", .help = "The .roc file of the main app/package module to resolve dependencies from" },
             .{ .name = "--time", .field = "time", .help = "Print timing information for each compilation phase. Will not print anything if everything is cached." },
             .{ .name = "--timings", .field = "timings", .help = "Show how long each compilation phase took (shown automatically when checking is slow)" },
             .{ .name = "--no-cache", .field = "no_cache", .help = "Disable caching" },
             .{ .name = "--verbose", .field = "verbose", .help = "Enable verbose output including cache statistics" },
             .{ .name = "--watch", .field = "watch", .help = "Re-run when source inputs change" },
-            watch_inputs_file_flag,
             jobs_flag,
-        },
+        }),
         .resolve = .limits_and_replace_deps,
         .positionals = &.{.{ .field = "path" }},
         .derived = &.{ "root_source_url", "main_source_url" },
@@ -1025,6 +1085,7 @@ const commands = [_]Command{
             .{ .name = "--main", .form = .attached, .field = "main", .value_name = "<main>", .help = "The .roc file of the main app/package module to resolve dependencies from" },
             .{ .name = "--output", .form = .attached, .field = "output", .value_name = "<dir>", .help = "Output directory for generated documentation" },
             .{ .name = "--serve", .field = "serve", .help = "Start an HTTP server to view the documentation" },
+            .{ .name = "--search-config", .form = .attached, .field = "search_config", .value_name = "<file>", .help = "Add search categories, documents, and curated terms from a TSV file" },
             .{ .name = "--with-lang-ref", .field = "with_lang_ref", .help = "Include the language reference articles from docs/langref" },
             .{ .name = "--builtins", .field = "builtins", .help = "Document the builtins of this roc compiler instead of a .roc file" },
             .{ .name = "--time", .field = "time", .help = "Print timing information for each compilation phase. Will not print anything if everything is cached." },
@@ -1034,6 +1095,23 @@ const commands = [_]Command{
         .resolve = .limits_and_replace_deps,
         .positionals = &.{.{ .field = "path" }},
         .derived = &.{ "root_source_url", "main_source_url" },
+    },
+    .{
+        .name = "loc",
+        .tag = .loc,
+        .summary = "Count lines of Roc source across the import graph",
+        .about =
+        \\Count lines of Roc source across the import graph, counting shared files once.
+        \\Report application, package, or platform lines separately from local and
+        \\HTTPS dependencies, with a second count excluding comments and blank lines.
+        \\Only imported modules and their package headers are counted. No type
+        \\checking or code execution is performed. Uncached dependencies are downloaded.
+        ,
+        .usage = " [OPTIONS] [ROC_FILE]",
+        .arguments = "  [ROC_FILE]  The root .roc file [default: " ++ default_roc_file ++ "]",
+        .flags = &.{.{ .name = "--no-cache", .field = "no_cache", .help = "Disable source import caching" }},
+        .resolve = .limits_and_replace_deps,
+        .positionals = &.{.{ .field = "path" }},
     },
     .{
         .name = "deps",
@@ -1158,13 +1236,14 @@ const default_command: Command = .{
         break :command_roster lines;
     },
     .arguments = "  [ROC_FILE]         The .roc file of an app to run [default: " ++ default_roc_file ++ "]\n" ++
-        "  [ARGS_FOR_APP]...  Arguments to pass into the app being run\n" ++
-        "                     e.g. `roc app.roc -- arg1 arg2`",
+        "  [ARGS_FOR_APP]...  Arguments to pass into the app being run, exactly as written\n" ++
+        "                     e.g. `roc app.roc arg1 --flag2`",
     .flags = &run_flags,
     .resolve = .limits_and_replace_deps,
     .min_column = 37,
     .positionals = &.{.{ .field = "path" }},
     .rest = "app_args",
+    .rest_is_app_args = true,
     .derived = &run_derived,
 };
 
@@ -1173,92 +1252,56 @@ pub fn parse(alloc: mem.Allocator, std_io: std.Io, args: []const []const u8) Par
     return (try parseWithGlobalOptions(alloc, std_io, args)).command;
 }
 
-/// Parse CLI-wide options before dispatching to a command parser.
+/// Parse the arguments, along with the CLI-wide options of `global_flags`.
 ///
-/// `--no-color` is consumed before command parsing so every command shares one
-/// explicit output setting. Arguments after `--` belong to the executed Roc
-/// application and remain untouched.
+/// A global flag may come before the command's name, and every command also
+/// reads it among its own flags, so it never reaches an app as one of its
+/// arguments.
 pub fn parseWithGlobalOptions(alloc: mem.Allocator, std_io: std.Io, args: []const []const u8) ParseError!ParsedArgs {
-    var command_args = try alloc.alloc([]const u8, args.len);
-    defer alloc.free(command_args);
-
-    var no_color = false;
-    var after_separator = false;
-    var command_arg_count: usize = 0;
-    for (args) |arg| {
-        if (mem.eql(u8, arg, "--")) after_separator = true;
-        if (!after_separator and mem.eql(u8, arg, "--no-color")) {
-            no_color = true;
-            continue;
+    var globals: Globals = .{};
+    var first: usize = 0;
+    leading: while (first < args.len) : (first += 1) {
+        inline for (global_flags) |flag| {
+            if (mem.eql(u8, args[first], flag.name)) {
+                @field(globals, flag.field.?) = true;
+                continue :leading;
+            }
         }
-        command_args[command_arg_count] = arg;
-        command_arg_count += 1;
+        break;
     }
-
-    return .{
-        .command = try parseCommand(alloc, std_io, command_args[0..command_arg_count]),
-        .no_color = no_color,
-    };
+    const command = try parseCommand(alloc, std_io, &globals, args[first..]);
+    return .{ .command = command, .no_color = globals.no_color };
 }
 
-fn parseCommand(alloc: mem.Allocator, std_io: std.Io, all_args: []const []const u8) ParseError!CliArgs {
-    const extraction = try extractReplaceDeps(alloc, all_args);
-    defer alloc.free(extraction.args);
-    if (extraction.problem) |problem| return CliArgs{ .problem = problem };
-    const args = extraction.args;
-    const replace_deps = extraction.replace_deps;
-
+fn parseCommand(alloc: mem.Allocator, std_io: std.Io, globals: *Globals, args: []const []const u8) ParseError!CliArgs {
     if (args.len > 0) {
         inline for (commands) |cmd| {
             if (mem.eql(u8, args[0], cmd.name)) {
-                // Only commands that load a dependency graph acquire replacement
-                // behavior. The others reject the flag by command name before
-                // command-specific parsing, so a `--help` or a missing-argument
-                // problem in that command cannot hide it.
-                if (cmd.resolve != .limits_and_replace_deps and replace_deps.len > 0) {
-                    return unexpectedArgument(cmd.name, replace_dep_flag);
-                }
-                const parsed = if (cmd.tag == .help)
+                return if (cmd.tag == .help)
                     CliArgs{ .help = main_help }
                 else if (cmd.tag == .run)
                     // `roc run` accepts everything the default run accepts, plus
                     // installed shorthands (which the default run rejects to keep
                     // the subcommand namespace separate from the shorthand namespace).
-                    try parseRun(cmd, alloc, args[1..])
+                    try parseRun(cmd, alloc, globals, args[1..])
                 else if (cmd.tag == .unbundle)
-                    try parseUnbundle(cmd, alloc, std_io, args[1..])
+                    try parseUnbundle(cmd, alloc, std_io, globals, args[1..])
                 else if (cmd.tag == .docs)
-                    try parseDocs(cmd, alloc, args[1..])
+                    try parseDocs(cmd, alloc, globals, args[1..])
                 else
-                    try parseArgsFor(cmd, alloc, args[1..]);
-                return withReplaceDeps(cmd, alloc, parsed, replace_deps, all_args[0]);
+                    try parseArgsFor(cmd, alloc, globals, args[1..]);
             }
         }
     }
-    const parsed = try parseRun(default_command, alloc, args);
-    return withReplaceDeps(default_command, alloc, parsed, replace_deps, if (all_args.len > 0) all_args[0] else "");
-}
-
-/// Hands a parsed command the invocation's `--replace-dep` occurrences. Help
-/// and problems pass through; any other outcome that is not the command's own
-/// variant has nowhere to put them, so the flag is unexpected there.
-fn withReplaceDeps(comptime cmd: Command, alloc: mem.Allocator, parsed: CliArgs, replace_deps: ReplaceDepArgs, first_arg: []const u8) CliArgs {
-    if (replace_deps.len == 0 or parsed == .help or parsed == .problem) return parsed;
-    if (cmd.resolve == .limits_and_replace_deps and parsed == cmd.tag) {
-        var result = parsed;
-        @field(result, @tagName(cmd.tag)).resolve_limits.replace_deps = replace_deps;
-        return result;
-    }
-    parsed.deinit(alloc);
-    return unexpectedArgument(first_arg, replace_dep_flag);
+    return parseRun(default_command, alloc, globals, args);
 }
 
 const main_help = default_command.helpText();
 
 /// `roc docs`. `--builtins` documents the compiler's embedded builtin module,
 /// so there is no file to document and no main file to resolve packages from.
-fn parseDocs(comptime cmd: Command, alloc: mem.Allocator, args: []const []const u8) mem.Allocator.Error!CliArgs {
-    const parsed = try parseArgsFor(cmd, alloc, args);
+fn parseDocs(comptime cmd: Command, alloc: mem.Allocator, globals: *Globals, args: []const []const u8) mem.Allocator.Error!CliArgs {
+    const parsed = try parseArgsFor(cmd, alloc, globals, args);
     if (parsed != .docs or !parsed.docs.builtins) return parsed;
     for (args) |arg| {
         if (arg.len == 0 or arg[0] != '-') {
@@ -1278,10 +1321,11 @@ fn unexpectedArgument(cmd: []const u8, arg: []const u8) CliArgs {
 }
 
 /// Parses the arguments after a command's name from its `Command` declaration.
-/// Each flag is recognized by the comparison its form names. Before `--`, a
-/// dash-prefixed argument no flag recognizes is an unknown flag, and any other
-/// argument is positional.
-fn parseArgsFor(comptime cmd: Command, alloc: mem.Allocator, args: []const []const u8) mem.Allocator.Error!CliArgs {
+/// Each flag is recognized by the comparison its form names. Flags end at
+/// `--`, and also at the last positional of a command that passes the rest to
+/// an app. Before then, a dash-prefixed argument no flag recognizes is an
+/// unknown flag; any other argument fills the next positional, then `rest`.
+fn parseArgsFor(comptime cmd: Command, alloc: mem.Allocator, globals: *Globals, args: []const []const u8) mem.Allocator.Error!CliArgs {
     comptime cmd.check();
     const Parsed = cmd.Args();
     const flags = comptime cmd.allFlags();
@@ -1340,6 +1384,33 @@ fn parseArgsFor(comptime cmd: Command, alloc: mem.Allocator, args: []const []con
                         flags_given[flag_index] = true;
                         continue :next_arg;
                     },
+                    .pair => {
+                        const spelled = flag.name ++ " " ++ flag.value_name;
+                        if (mem.eql(u8, arg, flag.name)) {
+                            if (i + 2 >= args.len or mem.eql(u8, args[i + 1], "--") or mem.eql(u8, args[i + 2], "--")) {
+                                return .{ .problem = .{ .missing_flag_value = .{ .flag = spelled } } };
+                            }
+                            const replacements = fieldAt(&parsed, flag.field.?);
+                            if (replacements.len == ReplaceDepArgs.max) return .{ .problem = .{ .invalid_flag_value = .{
+                                .flag = flag.name,
+                                .value = args[i + 1],
+                                .expected = .{ .stated = std.fmt.comptimePrint("A single invocation can replace at most {d} dependencies.", .{ReplaceDepArgs.max}) },
+                            } } };
+                            replacements.items[replacements.len] = .{ .old = args[i + 1], .new = args[i + 2] };
+                            replacements.len += 1;
+                            i += 2;
+                            continue :next_arg;
+                        }
+                        if (mem.startsWith(u8, arg, flag.name ++ "=")) return .{ .problem = .{ .invalid_flag_value = .{
+                            .flag = flag.name,
+                            .value = arg[flag.name.len + 1 ..],
+                            .expected = .{ .stated = "The flag takes two separate arguments instead: " ++ spelled ++ "." },
+                        } } };
+                    },
+                    .global => if (mem.eql(u8, arg, flag.name)) {
+                        @field(globals, flag.field.?) = true;
+                        continue :next_arg;
+                    },
                     .terminator => if (mem.eql(u8, arg, flag.name)) {
                         flags_ended = true;
                         continue :next_arg;
@@ -1354,15 +1425,15 @@ fn parseArgsFor(comptime cmd: Command, alloc: mem.Allocator, args: []const []con
                 .cmd = cmd.name,
                 .arg = arg,
                 .suggestion = cmd.closestFlag(arg),
-                .passes_args_to_app = cmd.tag == .run,
+                .passes_args_to_app = cmd.rest_is_app_args,
             } } };
-
-            inline for (cmd.positionals, 0..) |positional, index| {
-                if (positional_count == index) {
-                    @field(parsed, positional.field) = arg;
-                    positional_count += 1;
-                    continue :next_arg;
-                }
+        }
+        inline for (cmd.positionals, 0..) |positional, index| {
+            if (positional_count == index) {
+                @field(parsed, positional.field) = arg;
+                positional_count += 1;
+                if (cmd.rest_is_app_args and positional_count == cmd.positionals.len) flags_ended = true;
+                continue :next_arg;
             }
         }
         if (cmd.rest == null) return unexpectedArgument(cmd.name, arg);
@@ -1393,16 +1464,6 @@ fn parseArgsFor(comptime cmd: Command, alloc: mem.Allocator, args: []const []con
 /// the field accepts; `written` is the spelling of the flag to report.
 fn setFlagValue(comptime flag: Flag, field: anytype, written: []const u8, value: []const u8) ?ArgProblem {
     const Field = @TypeOf(field.*);
-    const expected: ExpectedValue = comptime if (Field == OptLevel)
-        .{ .choices = optLevelChoices(flag.levels) }
-    else if (Field == ?SpecializationStrategy)
-        .{ .choices = &specialization_choices }
-    else if (flag.range) |range|
-        .{ .stated = std.fmt.comptimePrint("The value must be an integer between {d} and {d}.", .{ range[0], range[1] }) }
-    else
-        .{ .stated = "The value must be " ++ flag.valid ++ "." };
-    const invalid: ArgProblem = .{ .invalid_flag_value = .{ .flag = written, .value = value, .expected = expected } };
-
     if (Field == []const u8 or Field == ?[]const u8) {
         field.* = value;
     } else if (Field == OptLevel) {
@@ -1412,23 +1473,35 @@ fn setFlagValue(comptime flag: Flag, field: anytype, written: []const u8, value:
                 return null;
             }
         }
-        return invalid;
+        return invalidFlagValue(written, value, .{ .choices = comptime optLevelChoices(flag.levels) });
     } else if (Field == ?SpecializationStrategy) {
-        field.* = SpecializationStrategy.fromCliValue(value) orelse return invalid;
+        field.* = SpecializationStrategy.fromCliValue(value) orelse
+            return invalidFlagValue(written, value, .{ .choices = &specialization_choices });
     } else {
-        if (comptime flag.range == null and flag.valid.len == 0) @compileError(flag.name ++ " takes an integer, so it must state what the integer must be");
+        const rule = comptime flag.int orelse @compileError(flag.name ++ " takes an integer, so it must declare what the integer must be");
         const Int = if (@typeInfo(Field) == .optional) @typeInfo(Field).optional.child else Field;
-        const number = std.fmt.parseInt(Int, value, 10) catch return invalid;
-        if (flag.range) |range| {
-            if (number < range[0] or number > range[1]) return invalid;
-        }
+        const broken: ExpectedValue = .{ .stated = comptime rule.sentence(Int, false) };
+        const number = std.fmt.parseInt(Int, value, 10) catch |err| switch (err) {
+            error.InvalidCharacter => return invalidFlagValue(written, value, broken),
+            // No rule accepts a negative value, so one breaks the rule
+            // itself. Any other value is past what the field holds.
+            error.Overflow => return invalidFlagValue(written, value, if (rule.max != null or value[0] == '-')
+                broken
+            else
+                .{ .stated = comptime rule.sentence(Int, true) }),
+        };
+        if (!rule.accepts(Int, number)) return invalidFlagValue(written, value, broken);
         field.* = number;
     }
     return null;
 }
 
-fn parseRun(comptime cmd: Command, alloc: mem.Allocator, args: []const []const u8) mem.Allocator.Error!CliArgs {
-    var parsed = try parseArgsFor(cmd, alloc, args);
+fn invalidFlagValue(written: []const u8, value: []const u8, expected: ExpectedValue) ArgProblem {
+    return .{ .invalid_flag_value = .{ .flag = written, .value = value, .expected = expected } };
+}
+
+fn parseRun(comptime cmd: Command, alloc: mem.Allocator, globals: *Globals, args: []const []const u8) mem.Allocator.Error!CliArgs {
+    var parsed = try parseArgsFor(cmd, alloc, globals, args);
     if (parsed != .run) return parsed;
 
     const run = &parsed.run;
@@ -1442,8 +1515,8 @@ fn parseRun(comptime cmd: Command, alloc: mem.Allocator, args: []const []const u
     return parsed;
 }
 
-fn parseUnbundle(comptime cmd: Command, alloc: mem.Allocator, std_io: std.Io, args: []const []const u8) ParseError!CliArgs {
-    const parsed = try parseArgsFor(cmd, alloc, args);
+fn parseUnbundle(comptime cmd: Command, alloc: mem.Allocator, std_io: std.Io, globals: *Globals, args: []const []const u8) ParseError!CliArgs {
+    const parsed = try parseArgsFor(cmd, alloc, globals, args);
     if (parsed != .unbundle or parsed.unbundle.paths.len > 0) return parsed;
 
     // If no paths specified, default to all .tar.zst files in current directory
@@ -1483,15 +1556,15 @@ test "specialization strategy parsing" {
         try testing.expectEqual(SpecializationStrategy.lss, result.run.specialization_strategy.?);
     }
     {
-        const result = try parse(gpa, testing.io, &[_][]const u8{ "foo.roc", "--specialize=no" });
+        const result = try parse(gpa, testing.io, &[_][]const u8{ "--specialize=no", "foo.roc" });
         defer result.deinit(gpa);
         try testing.expectEqual(SpecializationStrategy.boxy, result.run.specialization_strategy.?);
     }
     {
-        const result = try parse(gpa, testing.io, &[_][]const u8{ "foo.roc", "--", "--specialize=no" });
+        const result = try parse(gpa, testing.io, &[_][]const u8{ "foo.roc", "--specialize=no" });
         defer result.deinit(gpa);
         try testing.expectEqual(@as(?SpecializationStrategy, null), result.run.specialization_strategy);
-        try testing.expectEqualStrings("--specialize=no", result.run.app_args[0]);
+        try testing.expectEqualSlices([]const u8, &.{"--specialize=no"}, result.run.app_args);
     }
     {
         const result = try parse(gpa, testing.io, &[_][]const u8{"--specialize"});
@@ -1526,10 +1599,10 @@ test "specialization strategy parsing" {
         try testing.expectEqual(SpecializationStrategy.lss, result.glue.specialization_strategy.?);
     }
     {
-        const result = try parse(gpa, testing.io, &[_][]const u8{ "check", "--specialize=no" });
+        const result = try parse(gpa, testing.io, &[_][]const u8{ "check", "--specialize=no", "--opt=dev" });
         defer result.deinit(gpa);
-        try testing.expectEqualStrings("check", result.problem.unexpected_argument.cmd);
-        try testing.expectEqualStrings("--specialize=no", result.problem.unexpected_argument.arg);
+        try testing.expectEqual(SpecializationStrategy.boxy, result.check.specialization_strategy.?);
+        try testing.expectEqual(OptLevel.dev, result.check.opt);
     }
 }
 
@@ -1586,7 +1659,7 @@ test "default roc command" {
         try testing.expectEqual(.version, std.meta.activeTag(result));
     }
     {
-        const result = try parse(gpa, testing.io, &[_][]const u8{ "ignored.roc", "--version" });
+        const result = try parse(gpa, testing.io, &[_][]const u8{ "--version", "ignored.roc" });
         defer result.deinit(gpa);
         try testing.expectEqual(.version, std.meta.activeTag(result));
     }
@@ -1601,12 +1674,12 @@ test "default roc command" {
         try testing.expectEqual(.help, std.meta.activeTag(result));
     }
     {
-        const result = try parse(gpa, testing.io, &[_][]const u8{ "ignored.roc", "--help" });
+        const result = try parse(gpa, testing.io, &[_][]const u8{ "--help", "ignored.roc" });
         defer result.deinit(gpa);
         try testing.expectEqual(.help, std.meta.activeTag(result));
     }
     {
-        const result = try parse(gpa, testing.io, &[_][]const u8{ "foo.roc", "--opt=speed" });
+        const result = try parse(gpa, testing.io, &[_][]const u8{ "--opt=speed", "foo.roc" });
         defer result.deinit(gpa);
         try testing.expectEqualStrings("foo.roc", result.run.path);
         try testing.expectEqual(.speed, result.run.opt);
@@ -1621,46 +1694,43 @@ test "default roc command" {
         defer result.deinit(gpa);
         try testing.expectEqualStrings("notreal", result.problem.invalid_flag_value.value);
     }
-    // Test -- separator: args after -- should go to app_args
+    // Every argument after the file reaches the app as written, `--` included.
     {
         const result = try parse(gpa, testing.io, &[_][]const u8{ "foo.roc", "--", "arg1", "arg2" });
         defer result.deinit(gpa);
         try testing.expectEqualStrings("foo.roc", result.run.path);
-        try testing.expectEqual(@as(usize, 2), result.run.app_args.len);
-        try testing.expectEqualStrings("arg1", result.run.app_args[0]);
-        try testing.expectEqualStrings("arg2", result.run.app_args[1]);
+        try testing.expectEqualSlices([]const u8, &.{ "--", "arg1", "arg2" }, result.run.app_args);
     }
-    // Test -- separator is not included in app_args
+    // roc's own flag names after the file are the app's arguments.
     {
-        const result = try parse(gpa, testing.io, &[_][]const u8{ "foo.roc", "--", "onlyarg" });
-        defer result.deinit(gpa);
-        try testing.expectEqual(@as(usize, 1), result.run.app_args.len);
-        try testing.expectEqualStrings("onlyarg", result.run.app_args[0]);
-    }
-    // Test flags after -- are treated as app args, not roc flags
-    {
-        const result = try parse(gpa, testing.io, &[_][]const u8{ "foo.roc", "--", "--help", "-v", "--version" });
+        const result = try parse(gpa, testing.io, &[_][]const u8{ "foo.roc", "--help", "-v", "--version", "--opt=speed", "--watch", "-j4" });
         defer result.deinit(gpa);
         try testing.expectEqual(.run, std.meta.activeTag(result));
-        try testing.expectEqual(@as(usize, 3), result.run.app_args.len);
-        try testing.expectEqualStrings("--help", result.run.app_args[0]);
-        try testing.expectEqualStrings("-v", result.run.app_args[1]);
-        try testing.expectEqualStrings("--version", result.run.app_args[2]);
+        try testing.expectEqual(.dev, result.run.opt);
+        try testing.expect(!result.run.explicit_watch);
+        try testing.expectEqual(@as(?usize, null), result.run.max_threads);
+        try testing.expectEqualSlices([]const u8, &.{ "--help", "-v", "--version", "--opt=speed", "--watch", "-j4" }, result.run.app_args);
     }
-    // Test -- with flags before it still parses roc flags
+    // Flags before the file are roc's.
     {
-        const result = try parse(gpa, testing.io, &[_][]const u8{ "--opt=speed", "foo.roc", "--", "arg1" });
+        const result = try parse(gpa, testing.io, &[_][]const u8{ "--opt=speed", "foo.roc", "arg1" });
         defer result.deinit(gpa);
         try testing.expectEqualStrings("foo.roc", result.run.path);
         try testing.expectEqual(.speed, result.run.opt);
-        try testing.expectEqual(@as(usize, 1), result.run.app_args.len);
-        try testing.expectEqualStrings("arg1", result.run.app_args[0]);
+        try testing.expectEqualSlices([]const u8, &.{"arg1"}, result.run.app_args);
     }
-    // Test -- without any args after it
+    // `--` before the file ends roc's flags; the next argument is the file.
     {
-        const result = try parse(gpa, testing.io, &[_][]const u8{ "foo.roc", "--" });
+        const result = try parse(gpa, testing.io, &[_][]const u8{ "--opt=speed", "--", "-x.roc", "--fast", "--" });
         defer result.deinit(gpa);
-        try testing.expectEqualStrings("foo.roc", result.run.path);
+        try testing.expectEqualStrings("-x.roc", result.run.path);
+        try testing.expectEqual(.speed, result.run.opt);
+        try testing.expectEqualSlices([]const u8, &.{ "--fast", "--" }, result.run.app_args);
+    }
+    {
+        const result = try parse(gpa, testing.io, &[_][]const u8{"--"});
+        defer result.deinit(gpa);
+        try testing.expectEqualStrings("main.roc", result.run.path);
         try testing.expectEqual(@as(usize, 0), result.run.app_args.len);
     }
 }
@@ -2116,14 +2186,32 @@ test "roc repl" {
     }
 }
 
-test "global no-color is not forwarded to the app" {
+test "global no-color before the app's file is roc's, and after it is the app's" {
     const gpa = testing.allocator;
-
-    const parsed = try parseWithGlobalOptions(gpa, testing.io, &[_][]const u8{ "--no-color", "app.roc", "--", "--no-color" });
-    defer parsed.command.deinit(gpa);
-
-    try testing.expect(parsed.no_color);
-    try testing.expectEqualSlices([]const u8, &.{"--no-color"}, parsed.command.run.app_args);
+    {
+        const parsed = try parseWithGlobalOptions(gpa, testing.io, &[_][]const u8{ "--no-color", "app.roc", "--no-color" });
+        defer parsed.command.deinit(gpa);
+        try testing.expect(parsed.no_color);
+        try testing.expectEqualSlices([]const u8, &.{"--no-color"}, parsed.command.run.app_args);
+    }
+    {
+        const parsed = try parseWithGlobalOptions(gpa, testing.io, &[_][]const u8{ "--opt=dev", "--no-color", "app.roc" });
+        defer parsed.command.deinit(gpa);
+        try testing.expect(parsed.no_color);
+        try testing.expectEqual(@as(usize, 0), parsed.command.run.app_args.len);
+    }
+    {
+        const parsed = try parseWithGlobalOptions(gpa, testing.io, &[_][]const u8{ "run", "app.roc", "--no-color" });
+        defer parsed.command.deinit(gpa);
+        try testing.expect(!parsed.no_color);
+        try testing.expectEqualSlices([]const u8, &.{"--no-color"}, parsed.command.run.app_args);
+    }
+    {
+        const parsed = try parseWithGlobalOptions(gpa, testing.io, &[_][]const u8{ "--no-color", "check", "--no-color", "app.roc" });
+        defer parsed.command.deinit(gpa);
+        try testing.expect(parsed.no_color);
+        try testing.expectEqualStrings("app.roc", parsed.command.check.path);
+    }
 }
 
 test "roc glue" {
@@ -2218,6 +2306,12 @@ test "roc version" {
         defer result.deinit(gpa);
         try testing.expectEqual(.help, std.meta.activeTag(result));
     }
+}
+
+test "roc docs search config" {
+    const result = try parse(testing.allocator, testing.io, &.{ "docs", "--search-config=search.tsv" });
+    defer result.deinit(testing.allocator);
+    try testing.expectEqualStrings("search.tsv", result.docs.search_config.?);
 }
 
 test "roc docs" {
@@ -2471,12 +2565,11 @@ test "roc install" {
 test "roc run subcommand" {
     const gpa = testing.allocator;
     {
-        const result = try parse(gpa, testing.io, &[_][]const u8{ "run", "tokei", "--", "arg1", "arg2" });
+        const result = try parse(gpa, testing.io, &[_][]const u8{ "run", "tokei", "arg1", "--arg2" });
         defer result.deinit(gpa);
         try testing.expectEqualStrings("tokei", result.run.path);
         try testing.expect(result.run.via_run_subcommand);
-        try testing.expectEqual(@as(usize, 2), result.run.app_args.len);
-        try testing.expectEqualStrings("arg1", result.run.app_args[0]);
+        try testing.expectEqualSlices([]const u8, &.{ "arg1", "--arg2" }, result.run.app_args);
     }
     {
         const result = try parse(gpa, testing.io, &[_][]const u8{ "run", "app.roc" });
@@ -2500,13 +2593,13 @@ test "roc run subcommand" {
         try testing.expectEqual(.help, std.meta.activeTag(result));
     }
     {
-        const result = try parse(gpa, testing.io, &[_][]const u8{ "run", "tokei", "--watch" });
+        const result = try parse(gpa, testing.io, &[_][]const u8{ "run", "--watch", "tokei" });
         defer result.deinit(gpa);
         try testing.expect(result.run.explicit_watch);
         try testing.expect(!result.run.explicit_opt);
     }
     {
-        const result = try parse(gpa, testing.io, &[_][]const u8{ "run", "tokei", "--opt=dev" });
+        const result = try parse(gpa, testing.io, &[_][]const u8{ "run", "--opt=dev", "tokei" });
         defer result.deinit(gpa);
         try testing.expect(result.run.explicit_opt);
     }
@@ -2620,13 +2713,14 @@ test "--replace-dep takes two arguments, repeats, and is position-independent" {
         try testing.expectEqual(@as(usize, 1), result.deps.resolve_limits.replace_deps.len);
         try testing.expectEqualStrings("main.roc", result.deps.path);
     }
-    // Implicit and explicit run both accept it; app args after `--` are untouched.
+    // Implicit and explicit run both accept it before the app's file; after
+    // the file, it is one of the app's arguments.
     {
-        const result = try parse(gpa, testing.io, &[_][]const u8{ "app.roc", "--replace-dep", url, "../pkg/main.roc", "--", "--replace-dep", "x", "y" });
+        const result = try parse(gpa, testing.io, &[_][]const u8{ "--replace-dep", url, "../pkg/main.roc", "app.roc", "--replace-dep", "x", "y" });
         defer result.deinit(gpa);
         try testing.expectEqual(@as(usize, 1), result.run.resolve_limits.replace_deps.len);
-        try testing.expectEqual(@as(usize, 3), result.run.app_args.len);
-        try testing.expectEqualStrings("--replace-dep", result.run.app_args[0]);
+        try testing.expectEqualStrings("app.roc", result.run.path);
+        try testing.expectEqualSlices([]const u8, &.{ "--replace-dep", "x", "y" }, result.run.app_args);
     }
     {
         const result = try parse(gpa, testing.io, &[_][]const u8{ "run", "--replace-dep", url, "../pkg/main.roc", "app.roc" });
@@ -2675,10 +2769,6 @@ test "--replace-dep rejects missing values, the = form, and non-resolving comman
         try testing.expectEqualStrings("glue", result.problem.unexpected_argument.cmd);
         try testing.expectEqualStrings("--replace-dep", result.problem.unexpected_argument.arg);
     }
-    {
-        const result = try parse(gpa, testing.io, &[_][]const u8{ "help", "--replace-dep", url, "../pkg/main.roc" });
-        try testing.expectEqualStrings("help", result.problem.unexpected_argument.cmd);
-    }
     // Resolving commands still get their own help and problems.
     {
         const result = try parse(gpa, testing.io, &[_][]const u8{ "check", "--replace-dep", url, "../pkg/main.roc", "--help" });
@@ -2704,9 +2794,8 @@ test "issue 12353: an unknown flag is reported as one, for every command" {
     const Case = struct { args: []const []const u8, cmd: []const u8, suggestion: ?[]const u8, passes_args_to_app: bool };
     for ([_]Case{
         .{ .args = &.{ "run", "--bork" }, .cmd = "run", .suggestion = null, .passes_args_to_app = true },
-        .{ .args = &.{ "run", "app.roc", "--bork" }, .cmd = "run", .suggestion = null, .passes_args_to_app = true },
         .{ .args = &.{"--bork"}, .cmd = "", .suggestion = null, .passes_args_to_app = true },
-        .{ .args = &.{ "app.roc", "-x" }, .cmd = "", .suggestion = null, .passes_args_to_app = true },
+        .{ .args = &.{ "--opt=dev", "-x" }, .cmd = "", .suggestion = null, .passes_args_to_app = true },
         // spellchecker:ignore-next-line
         .{ .args = &.{ "run", "--targt=x64mac" }, .cmd = "run", .suggestion = "--target", .passes_args_to_app = true },
         .{ .args = &.{ "run", "--optimise" }, .cmd = "run", .suggestion = null, .passes_args_to_app = true },
@@ -2740,15 +2829,53 @@ test "issue 12353: a flag-like file or app argument is written with ./ or after 
         try testing.expectEqualStrings("./--bork", result.run.path);
     }
     {
-        const result = try parse(gpa, testing.io, &.{ "run", "app.roc", "--", "--bork" });
+        const result = try parse(gpa, testing.io, &.{ "run", "--", "--bork" });
         defer result.deinit(gpa);
-        try testing.expectEqualStrings("app.roc", result.run.path);
-        try testing.expectEqualSlices([]const u8, &.{"--bork"}, result.run.app_args);
+        try testing.expectEqualStrings("--bork", result.run.path);
     }
     {
         const result = try parse(gpa, testing.io, &.{ "check", "./-x.roc" });
         defer result.deinit(gpa);
         try testing.expectEqualStrings("./-x.roc", result.check.path);
+    }
+}
+
+test "issue 12623: dash arguments after the app file go to the app, so shebang scripts can take flags" {
+    // repro for https://github.com/roc-lang/roc/issues/12623
+    // `./script.roc --fast x` runs as `roc ./script.roc --fast x`; the app
+    // receives `--fast` and `x` rather than roc reporting an unknown flag.
+    const gpa = testing.allocator;
+    {
+        const result = try parse(gpa, testing.io, &.{ "./script.roc", "--fast", "x" });
+        defer result.deinit(gpa);
+        try testing.expectEqual(.run, std.meta.activeTag(result));
+        try testing.expectEqualStrings("./script.roc", result.run.path);
+        try testing.expectEqualSlices([]const u8, &.{ "--fast", "x" }, result.run.app_args);
+    }
+    {
+        const result = try parse(gpa, testing.io, &.{ "run", "./script.roc", "--fast", "x" });
+        defer result.deinit(gpa);
+        try testing.expectEqual(.run, std.meta.activeTag(result));
+        try testing.expectEqualStrings("./script.roc", result.run.path);
+        try testing.expectEqualSlices([]const u8, &.{ "--fast", "x" }, result.run.app_args);
+    }
+}
+
+test "issue 12623: a shebang line may end roc's flags with --, and the app still gets every argument" {
+    const gpa = testing.allocator;
+    // `#!/usr/bin/env -S roc --` runs `./script.roc -- --fast` as
+    // `roc -- ./script.roc -- --fast`.
+    {
+        const result = try parse(gpa, testing.io, &.{ "--", "./script.roc", "--", "--fast" });
+        defer result.deinit(gpa);
+        try testing.expectEqualStrings("./script.roc", result.run.path);
+        try testing.expectEqualSlices([]const u8, &.{ "--", "--fast" }, result.run.app_args);
+    }
+    {
+        const result = try parse(gpa, testing.io, &.{ "run", "--", "./script.roc", "--help" });
+        defer result.deinit(gpa);
+        try testing.expectEqualStrings("./script.roc", result.run.path);
+        try testing.expectEqualSlices([]const u8, &.{"--help"}, result.run.app_args);
     }
 }
 
@@ -2785,10 +2912,17 @@ test "every flag sets the field its table entry names" {
             };
 
             inline for (comptime cmd.allFlags()) |flag| {
-                if (flag.field) |path| {
+                if (comptime flag.form == .global) {
+                    var globals: Globals = .{};
+                    const result = try parseArgsFor(cmd, gpa, &globals, required ++ &[_][]const u8{flag.name});
+                    defer result.deinit(gpa);
+                    try testing.expectEqual(cmd.tag, std.meta.activeTag(result));
+                    try testing.expect(@field(globals, flag.field.?));
+                } else if (flag.field) |path| {
                     const spellings: []const []const u8 = comptime if (flag.short) |short| &.{ flag.name, short } else &.{flag.name};
                     inline for (spellings) |written| {
-                        const result = try parseArgsFor(cmd, gpa, required ++ comptime flagSample(cmd, flag, written));
+                        var globals: Globals = .{};
+                        const result = try parseArgsFor(cmd, gpa, &globals, required ++ comptime flagSample(cmd, flag, written));
                         defer result.deinit(gpa);
                         try testing.expectEqual(cmd.tag, std.meta.activeTag(result));
 
@@ -2805,8 +2939,12 @@ test "every flag sets the field its table entry names" {
                             try testing.expectEqualStrings("sample", value);
                         } else if (Field == ?[]const u8) {
                             try testing.expectEqualStrings("sample", value.?);
+                        } else if (Field == ReplaceDepArgs) {
+                            try testing.expectEqual(@as(usize, 1), value.len);
+                            try testing.expectEqualStrings("old", value.items[0].old);
+                            try testing.expectEqualStrings("new", value.items[0].new);
                         } else {
-                            try testing.expectEqual(@as(Field, 7), value);
+                            try testing.expectEqual(@as(Field, comptime sampleInt(flag)), value);
                         }
                         if (flag.marks) |name| try testing.expect(@field(args, name));
                     }
@@ -2814,6 +2952,12 @@ test "every flag sets the field its table entry names" {
             }
         }
     }
+}
+
+/// The smallest value above 0 that the integer `flag` accepts.
+fn sampleInt(comptime flag: Flag) u64 {
+    const rule = flag.int.?;
+    return @max(rule.min, rule.multiple_of);
 }
 
 /// A command line that gives `flag` a value its field accepts, spelled `written`.
@@ -2826,13 +2970,16 @@ fn flagSample(comptime cmd: Command, comptime flag: Flag, comptime written: []co
         "no"
     else if (Field == []const u8 or Field == ?[]const u8)
         "sample"
+    else if (flag.int != null)
+        std.fmt.comptimePrint("{d}", .{sampleInt(flag)})
     else
-        "7";
+        "";
     return switch (flag.form) {
         .toggle => &.{written},
         .attached => &.{written ++ (if (mem.eql(u8, written, flag.name)) "=" else "") ++ sample},
         .separate => &.{ written, sample },
-        .terminator, .version, .rejected, .documented => @compileError(flag.name ++ " takes no value, so it has no sample command line"),
+        .pair => &.{ written, "old", "new" },
+        .global, .terminator, .version, .rejected, .documented => @compileError(flag.name ++ " takes no value, so it has no sample command line"),
     };
 }
 
@@ -2841,6 +2988,8 @@ test "every listed flag is in its command's help, and no unlisted one is" {
         if (cmd.tag != .help) {
             const help = comptime cmd.helpText();
             inline for (comptime cmd.allFlags()) |flag| {
+                // A command documents a global flag with an entry of its own.
+                if (comptime flag.form == .global) continue;
                 const listed = std.mem.find(u8, help, comptime flag.spelling() ++ " ") != null or
                     std.mem.find(u8, help, comptime flag.spelling() ++ "\n") != null;
                 try testing.expectEqual(flag.help != null, listed);
@@ -2905,10 +3054,19 @@ test "numeric flag values report what they must be" {
         .{ .args = &.{ "bundle", "--compression", "23" }, .flag = "--compression", .stated = "The value must be an integer between 1 and 22." },
         .{ .args = &.{ "bundle", "--compression", "0" }, .flag = "--compression", .stated = "The value must be an integer between 1 and 22." },
         .{ .args = &.{ "bundle", "--compression", "x" }, .flag = "--compression", .stated = "The value must be an integer between 1 and 22." },
-        .{ .args = &.{ "build", "--wasm-memory=x" }, .flag = "--wasm-memory", .stated = "The value must be a positive integer number of bytes." },
-        .{ .args = &.{ "build", "--wasm-stack-size=-1" }, .flag = "--wasm-stack-size", .stated = "The value must be a positive integer number of bytes." },
-        .{ .args = &.{ "check", "--max-package-mb=x" }, .flag = "--max-package-mb", .stated = "The value must be a size in MB (0 for unlimited)." },
+        .{ .args = &.{ "bundle", "--compression", "99999999999" }, .flag = "--compression", .stated = "The value must be an integer between 1 and 22." },
+        .{ .args = &.{ "build", "--wasm-memory=x" }, .flag = "--wasm-memory", .stated = "The value must be a multiple of 65536 between 65536 and 4294967296 bytes." },
+        .{ .args = &.{ "build", "--wasm-memory=0" }, .flag = "--wasm-memory", .stated = "The value must be a multiple of 65536 between 65536 and 4294967296 bytes." },
+        .{ .args = &.{ "build", "--wasm-stack-size=-1" }, .flag = "--wasm-stack-size", .stated = "The value must be a multiple of 16 between 16 and 4294967280 bytes." },
+        .{ .args = &.{ "build", "--wasm-stack-size=0" }, .flag = "--wasm-stack-size", .stated = "The value must be a multiple of 16 between 16 and 4294967280 bytes." },
+        .{ .args = &.{ "check", "--max-package-mb=x" }, .flag = "--max-package-mb", .stated = "The value must be a non-negative integer number of MB (0 for unlimited)." },
+        .{ .args = &.{ "check", "--max-package-mb=-1" }, .flag = "--max-package-mb", .stated = "The value must be a non-negative integer number of MB (0 for unlimited)." },
+        .{ .args = &.{ "check", "--max-transitive-mb=4294967296" }, .flag = "--max-transitive-mb", .stated = "The value must be a non-negative integer number of MB no larger than 4294967295 (0 for unlimited)." },
         .{ .args = &.{ "check", "--jobs=x" }, .flag = "--jobs", .stated = "The value must be a positive integer." },
+        .{ .args = &.{ "check", "--jobs=0" }, .flag = "--jobs", .stated = "The value must be a positive integer." },
+        .{ .args = &.{ "check", "--jobs=-1" }, .flag = "--jobs", .stated = "The value must be a positive integer." },
+        .{ .args = &.{ "check", "--jobs=" }, .flag = "--jobs", .stated = "The value must be a positive integer." },
+        .{ .args = &.{ "check", "--jobs=99999999999999999999" }, .flag = "--jobs", .stated = std.fmt.comptimePrint("The value must be a positive integer no larger than {d}.", .{std.math.maxInt(usize)}) },
     };
     for (cases) |case| {
         const result = try parse(gpa, testing.io, case.args);
@@ -2921,6 +3079,51 @@ test "numeric flag values report what they must be" {
         defer result.deinit(gpa);
         try testing.expectEqual(@as(i32, 22), result.bundle.compression_level);
         try testing.expectEqualStrings("out", result.bundle.output_dir.?);
+    }
+}
+
+test "issue 13368: integer flags reject every value their stated requirement excludes" {
+    const gpa = testing.allocator;
+    const rejected = [_]struct { args: []const []const u8, flag: []const u8 }{
+        .{ .args = &.{ "check", "--jobs=0" }, .flag = "--jobs" },
+        .{ .args = &.{ "check", "-j0" }, .flag = "-j" },
+        .{ .args = &.{ "build", "--wasm-memory=0" }, .flag = "--wasm-memory" },
+        .{ .args = &.{ "build", "--wasm-memory=1" }, .flag = "--wasm-memory" },
+        .{ .args = &.{ "build", "--wasm-memory=65537" }, .flag = "--wasm-memory" },
+        .{ .args = &.{ "build", "--wasm-memory=4295032832" }, .flag = "--wasm-memory" },
+        .{ .args = &.{ "build", "--wasm-stack-size=0" }, .flag = "--wasm-stack-size" },
+        .{ .args = &.{ "build", "--wasm-stack-size=1" }, .flag = "--wasm-stack-size" },
+        .{ .args = &.{ "build", "--wasm-stack-size=24" }, .flag = "--wasm-stack-size" },
+        .{ .args = &.{ "build", "--wasm-stack-size=4294967296" }, .flag = "--wasm-stack-size" },
+    };
+    for (rejected) |case| {
+        const result = try parse(gpa, testing.io, case.args);
+        defer result.deinit(gpa);
+        try testing.expect(result == .problem);
+        try testing.expectEqualStrings(case.flag, result.problem.invalid_flag_value.flag);
+    }
+    {
+        const result = try parse(gpa, testing.io, &.{ "check", "--jobs=1" });
+        defer result.deinit(gpa);
+        try testing.expectEqual(@as(?usize, 1), result.check.max_threads);
+    }
+    {
+        const result = try parse(gpa, testing.io, &.{ "build", "--wasm-memory=65536", "--wasm-stack-size=16" });
+        defer result.deinit(gpa);
+        try testing.expectEqual(@as(?u64, 65536), result.build.wasm_memory);
+        try testing.expectEqual(@as(?u64, 16), result.build.wasm_stack_size);
+    }
+    {
+        const result = try parse(gpa, testing.io, &.{ "build", "--wasm-memory=4294967296", "--wasm-stack-size=4294967280" });
+        defer result.deinit(gpa);
+        try testing.expectEqual(@as(?u64, 4294967296), result.build.wasm_memory);
+        try testing.expectEqual(@as(?u64, 4294967280), result.build.wasm_stack_size);
+    }
+    {
+        const result = try parse(gpa, testing.io, &.{ "check", "--max-package-mb=0", "--max-transitive-mb=0" });
+        defer result.deinit(gpa);
+        try testing.expectEqual(@as(?u32, 0), result.check.resolve_limits.max_package_mb);
+        try testing.expectEqual(@as(?u32, 0), result.check.resolve_limits.max_transitive_mb);
     }
 }
 
@@ -2951,6 +3154,7 @@ test "golden help: roc --help" {
         \\  version          Print the Roc compiler's version
         \\  check            Check the code for problems, but don't build or run it
         \\  docs             Generate documentation for a Roc package or platform
+        \\  loc              Count lines of Roc source across the import graph
         \\  deps             Print the dependency tree of a Roc app, package, or platform
         \\  bump             Compare a package's public API against a previous version and report the required semver bump
         \\  experimental-lsp Start the experimental language server (LSP) implementation
@@ -2959,12 +3163,12 @@ test "golden help: roc --help" {
         \\
         \\Arguments:
         \\  [ROC_FILE]         The .roc file of an app to run [default: main.roc]
-        \\  [ARGS_FOR_APP]...  Arguments to pass into the app being run
-        \\                     e.g. `roc app.roc -- arg1 arg2`
+        \\  [ARGS_FOR_APP]...  Arguments to pass into the app being run, exactly as written
+        \\                     e.g. `roc app.roc arg1 --flag2`
         \\
         \\Options:
         \\      --opt=<opt>                    Execution mode: dev (native dev backend, fast compilation), interpreter (interpreted, no code generation), speed (LLVM, optimized for execution speed), or size (LLVM, optimized for binary size) [default: dev]
-        \\      --specialize=<yes|no>          Use lambda-set specialization (yes, default) or experimental boxy lowering (no)
+        \\      --specialize=<yes|no>          Select compile-time and runtime lowering: lambda-set specialization (yes, the --opt=speed default) or boxy (no); check defaults to no
         \\      --target=<target>              Target to compile for. A v1 in the name (x64v1musl) targets the oldest CPUs of that architecture. Defaults to native target with musl for static linking. One of:
         \\                                       x64musl, arm64musl, arm32musl                           - Linux (static, portable)
         \\                                       x64glibc, x64linux, arm64linux, arm64glibc, arm32linux  - Linux (dynamic, faster)
@@ -2993,7 +3197,7 @@ test "golden help: roc run --help" {
     try expectHelp(&.{ "run", "--help" },
         \\Run a Roc application
         \\
-        \\Usage: roc run [OPTIONS] [SOURCE] [-- [ARGS_FOR_APP]...]
+        \\Usage: roc run [OPTIONS] [SOURCE] [ARGS_FOR_APP]...
         \\
         \\SOURCE may be:
         \\  a .roc file path        roc run main.roc
@@ -3003,10 +3207,11 @@ test "golden help: roc run --help" {
         \\Running an installed shorthand executes the optimized binary that was
         \\built at install time; no compilation or network access is needed.
         \\File and URL sources accept the same options as the default `roc` command.
+        \\Every argument after SOURCE is passed to the app exactly as written.
         \\
         \\Options:
         \\      --opt=<opt>                Execution mode: dev (native dev backend, fast compilation), interpreter (interpreted, no code generation), speed (LLVM, optimized for execution speed), or size (LLVM, optimized for binary size) [default: dev]
-        \\      --specialize=<yes|no>      Use lambda-set specialization (yes, default) or experimental boxy lowering (no)
+        \\      --specialize=<yes|no>      Select compile-time and runtime lowering: lambda-set specialization (yes, the --opt=speed default) or boxy (no); check defaults to no
         \\      --target=<target>          Target to compile for. A v1 in the name (x64v1musl) targets the oldest CPUs of that architecture. Defaults to native target with musl for static linking. One of:
         \\                                   x64musl, arm64musl, arm32musl                           - Linux (static, portable)
         \\                                   x64glibc, x64linux, arm64linux, arm64glibc, arm32linux  - Linux (dynamic, faster)
@@ -3072,7 +3277,7 @@ test "golden help: roc build --help" {
         \\Options:
         \\      --output=<output>              The full path to the output binary, including filename. To specify directory only, specify a path that ends in a directory separator (e.g. a slash)
         \\      --opt=<opt>                    Build mode: dev (native dev backend, fast compilation), interpreter (interpreted, no code generation), speed (LLVM, optimized for execution speed), or size (LLVM, optimized for binary size) [default: speed]
-        \\      --specialize=<yes|no>          Use lambda-set specialization (yes, default) or experimental boxy lowering (no)
+        \\      --specialize=<yes|no>          Select compile-time and runtime lowering: lambda-set specialization (yes, the --opt=speed default) or boxy (no); check defaults to no
         \\      --target=<target>              Target to compile for. A v1 in the name (x64v1musl) targets the oldest CPUs of that architecture. Defaults to native target with musl for static linking. One of:
         \\                                       x64musl, arm64musl, arm32musl                           - Linux (static, portable)
         \\                                       x64glibc, x64linux, arm64linux, arm64glibc, arm32linux  - Linux (dynamic, faster)
@@ -3090,8 +3295,8 @@ test "golden help: roc build --help" {
         \\      --no-cache                     Disable compilation caching
         \\      --watch                        Rebuild when source inputs change
         \\  -j, --jobs=<N>                     Max worker threads for parallel compilation (default: auto-detect CPU count)
-        \\      --wasm-memory=<bytes>          Initial memory size for WASM targets in bytes (default: sized from data segments plus the stack)
-        \\      --wasm-stack-size=<bytes>      Stack size for WASM targets in bytes (default: 8388608 = 8MB)
+        \\      --wasm-memory=<bytes>          Initial memory size for WASM targets in bytes, a multiple of 65536 (default: sized from data segments plus the stack)
+        \\      --wasm-stack-size=<bytes>      Stack size for WASM targets in bytes, a multiple of 16 (default: 8388608 = 8MB)
         \\      --replace-dep OLD NEW    Load NEW wherever a dependency declares exactly OLD, for this invocation only.
         \\                               Each is a complete package URL or a path to a root .roc file; repeatable.
         \\                               Run `roc deps` to see the declared sources
@@ -3152,7 +3357,7 @@ test "golden help: roc test --help" {
         \\
         \\Options:
         \\      --opt=<opt>                     Execution mode: dev (native dev backend, fast compilation), interpreter (interpreted, no code generation), speed (LLVM, optimized for execution speed), or size (LLVM, optimized for binary size) [default: dev]
-        \\      --specialize=<yes|no>           Use lambda-set specialization (yes, default) or experimental boxy lowering (no)
+        \\      --specialize=<yes|no>           Select compile-time and runtime lowering: lambda-set specialization (yes, the --opt=speed default) or boxy (no); check defaults to no
         \\      --main=<main>                   The .roc file of the main app/package module to resolve dependencies from
         \\      --verbose                       Enable verbose output showing individual test results
         \\      --timings                       Show how long each compilation and test phase took
@@ -3179,7 +3384,7 @@ test "golden help: roc repl --help" {
         \\
         \\Options:
         \\      --opt=<opt>            Execution mode: dev (native dev backend, fast compilation), interpreter (interpreted, no code generation), speed (LLVM, optimized for execution speed), or size (LLVM, optimized for binary size) [default: dev]
-        \\      --specialize=<yes|no>  Use lambda-set specialization (yes, default) or experimental boxy lowering (no)
+        \\      --specialize=<yes|no>  Select compile-time and runtime lowering: lambda-set specialization (yes, the --opt=speed default) or boxy (no); check defaults to no
         \\  -h, --help                 Print help
         \\
     );
@@ -3219,8 +3424,9 @@ test "golden help: roc glue --help" {
         \\
         \\Options:
         \\      --opt=<opt>            Compile and run the glue spec with dev (native dev backend, fast compilation), size (LLVM, optimized for binary size), or speed (LLVM, optimized for execution speed) [default: dev]
-        \\      --specialize=<yes|no>  Use lambda-set specialization (yes, default) or experimental boxy lowering (no)
+        \\      --specialize=<yes|no>  Select compile-time and runtime lowering: lambda-set specialization (yes, the --opt=speed default) or boxy (no); check defaults to no
         \\      --no-cache             Disable compilation caching
+        \\      --verbose              Enable verbose output including cache statistics
         \\  -h, --help                 Print help
         \\
     );
@@ -3277,14 +3483,15 @@ test "golden help: roc docs --help" {
         \\  [ROC_FILE]  The .roc file to generate docs for [default: main.roc]
         \\
         \\Options:
-        \\      --main=<main>    The .roc file of the main app/package module to resolve dependencies from
-        \\      --output=<dir>   Output directory for generated documentation [default: generated-docs]
-        \\      --serve          Start an HTTP server to view the documentation
-        \\      --with-lang-ref  Include the language reference articles from docs/langref
-        \\      --builtins       Document the builtins of this roc compiler instead of a .roc file
-        \\      --time           Print timing information for each compilation phase. Will not print anything if everything is cached.
-        \\      --no-cache       Disable caching
-        \\      --verbose        Enable verbose output including cache statistics
+        \\      --main=<main>           The .roc file of the main app/package module to resolve dependencies from
+        \\      --output=<dir>          Output directory for generated documentation [default: generated-docs]
+        \\      --serve                 Start an HTTP server to view the documentation
+        \\      --search-config=<file>  Add search categories, documents, and curated terms from a TSV file
+        \\      --with-lang-ref         Include the language reference articles from docs/langref
+        \\      --builtins              Document the builtins of this roc compiler instead of a .roc file
+        \\      --time                  Print timing information for each compilation phase. Will not print anything if everything is cached.
+        \\      --no-cache              Disable caching
+        \\      --verbose               Enable verbose output including cache statistics
         \\      --replace-dep OLD NEW    Load NEW wherever a dependency declares exactly OLD, for this invocation only.
         \\                               Each is a complete package URL or a path to a root .roc file; repeatable.
         \\                               Run `roc deps` to see the declared sources
@@ -3292,7 +3499,7 @@ test "golden help: roc docs --help" {
         \\      --max-transitive-mb=<N>  Combined size limit in MB for each direct dependency's transitive packages
         \\                               (defaults: packages 100, platforms 512; 0 for unlimited)
         \\                               Also caps each platform bundle during extraction
-        \\  -h, --help           Print help
+        \\  -h, --help                  Print help
         \\
     );
 }
@@ -3387,4 +3594,18 @@ test "golden help: roc licenses --help" {
         \\  -h, --help  Print help
         \\
     );
+}
+
+test "roc loc defaults to main.roc and accepts source and dependency options" {
+    const gpa = testing.allocator;
+    const defaults = try parse(gpa, testing.io, &.{"loc"});
+    try testing.expectEqualStrings("main.roc", defaults.loc.path);
+    const explicit = try parse(gpa, testing.io, &.{ "loc", "pkg/main.roc", "--no-cache", "--replace-dep", "old/main.roc", "new/main.roc" });
+    try testing.expectEqualStrings("pkg/main.roc", explicit.loc.path);
+    try testing.expect(explicit.loc.no_cache);
+    try testing.expectEqual(@as(usize, 1), explicit.loc.resolve_limits.replace_deps.len);
+    const extra = try parse(gpa, testing.io, &.{ "loc", "a.roc", "b.roc" });
+    try testing.expectEqualStrings("b.roc", extra.problem.unexpected_argument.arg);
+    const help = try parse(gpa, testing.io, &.{ "loc", "--help" });
+    try testing.expect(std.mem.find(u8, help.help, "without") != null or std.mem.find(u8, help.help, "excluding comments") != null);
 }

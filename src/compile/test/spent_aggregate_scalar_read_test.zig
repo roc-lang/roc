@@ -97,7 +97,8 @@ test "a scalar read through a struct field after its record's units moved certif
 
     const roc_ctx = CoreCtx.os(gpa, gpa, io);
     var cache_manager = CacheManager.init(gpa, .{ .enabled = false }, roc_ctx);
-    var builtin_modules = try eval.BuiltinModules.init(gpa);
+    defer cache_manager.deinit();
+    var builtin_modules = try eval.BuiltinModules.init(gpa, std.testing.io);
     defer builtin_modules.deinit();
     var coord = try Coordinator.init(
         gpa,
@@ -108,6 +109,7 @@ test "a scalar read through a struct field after its record's units moved certif
         build_options.compiler_compatibility_id,
         &cache_manager,
         roc_ctx,
+        .lss,
     );
     defer coord.deinit();
     coord.enable_hosted_transform = true;

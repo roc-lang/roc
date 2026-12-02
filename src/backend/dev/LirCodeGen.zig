@@ -42,6 +42,11 @@ const aarch64 = @import("aarch64/mod.zig");
 const CallingConventionMod = @import("CallingConvention.zig");
 const roc_target_mod = @import("roc_target");
 const RocTarget = roc_target_mod.RocTarget;
+const isaOf = @import("isa.zig").isaOf;
+const Abi = @import("isa.zig").Abi;
+const abiOf = @import("isa.zig").abiOf;
+const abiOfOrNull = @import("isa.zig").abiOfOrNull;
+const host_isa = @import("isa.zig").host;
 const CpuLevel = roc_target_mod.CpuLevel;
 
 // Num builtin functions for 128-bit integer operations
@@ -52,10 +57,14 @@ const CpuLevel = roc_target_mod.CpuLevel;
 // with 24-byte RocList struct returns on aarch64
 
 const Relocation = @import("Relocation.zig").IndexedRelocation;
-const RuntimeRef = @import("Relocation.zig").RuntimeRef;
+const relocation_mod = @import("Relocation.zig");
 const collections = @import("collections");
 const SymbolTable = @import("SymbolTable.zig");
+const UnitImage = @import("UnitImage.zig");
 const StackPlan = lir.StackPlan;
+const boxy_runtime = @import("boxy_runtime");
+const BoxyListOp = boxy_runtime.compiled.ListOp;
+const BoxyListOpRequest = boxy_runtime.compiled.ListOpRequest;
 const coff = @import("object/coff.zig");
 
 const StaticStringData = @import("StaticStringData.zig");
@@ -64,7 +73,6 @@ const LirStore = lir.LirStore;
 const Symbol = lir.Symbol;
 const JoinPointId = lir.JoinPointId;
 const LocalId = lir.LocalId;
-const boxy_call_plan = @import("../boxy_call_plan.zig");
 const LocalSpan = lir.LocalSpan;
 // Layout store for accessing struct/tag field offsets
 const LayoutStore = layout.Store;
@@ -118,6 +126,10 @@ fn hostDropInRcStatement() noreturn {
     base.invariant("Dev/codegen invariant violated: RC statement used a host-shaped drop adapter", .{});
 }
 
+fn queuedDropInRcStatement() noreturn {
+    base.invariant("Dev/codegen invariant violated: RC statement used a queued drop helper", .{});
+}
+
 /// Identity of one compiled RC helper: the canonical layout plan plus the
 /// count-update atomicity the helper's own updates use. Atomic and
 /// single-thread helpers are compiled separately, so a helper's body never
@@ -131,10 +143,10 @@ const RcHelperVariant = struct {
     atomicity: RcAtomicity,
 
     /// Pack the variant into a stable integer for the helper caches.
-    /// `RcHelperKey.encode` occupies bits 0..33, so the atomicity bit is
+    /// `RcHelperKey.encode` occupies its low `encoded_bits` bits, so the atomicity bit is
     /// placed above it.
     fn encode(self: RcHelperVariant) u64 {
-        return (@as(u64, @backingInt(self.atomicity)) << 34) | self.key.encode();
+        return (@as(u64, @backingInt(self.atomicity)) << RcHelperKey.encoded_bits) | self.key.encode();
     }
 };
 
@@ -143,26 +155,13 @@ pub fn staticDataRcHelperKey(key: RcHelperKey) u64 {
     return (RcHelperVariant{ .key = key, .atomicity = .atomic }).encode();
 }
 
-fn boxyCaptureDropKey(capture_layout: layout.Idx, desc_field_offset: u32) u64 {
-    return (@as(u64, 1) << 63) |
-        (@as(u64, @intCast(@backingInt(capture_layout))) << 32) |
-        @as(u64, desc_field_offset);
-}
-
-/// Symbol name of a compiled helper from its helper-cache key. Ordinary
-/// helpers are named by operation, atomicity, and layout content digest so
-/// separately compiled objects share them; a Boxy capture-drop helper is named
-/// by its capture layout's digest and descriptor field offset.
+/// Symbol name of a compiled helper from its helper-cache key. Helpers are
+/// named by operation, atomicity, and layout content digest so separately
+/// compiled objects share them.
 pub fn compiledRcHelperSymbolName(allocator: std.mem.Allocator, layout_store: *const layout.Store, cache_key: u64) std.mem.Allocator.Error![]u8 {
-    if ((cache_key >> 63) != 0) {
-        const capture_layout: layout.Idx = @fromBackingInt(@intCast(@as(u32, @intCast((cache_key >> 32) & 0x7fff_ffff))));
-        const desc_field_offset: u32 = @truncate(cache_key);
-        const hex = layout.digestSymbolHex(try layout_store.contentDigest(capture_layout));
-        return std.fmt.allocPrint(allocator, "roc__rc_boxy_capture_drop_{s}_{d}", .{ &hex, desc_field_offset });
-    }
     const variant = RcHelperVariant{
-        .key = RcHelperKey.decode(cache_key & 0x3_ffff_ffff),
-        .atomicity = @fromBackingInt(@intCast(@as(u1, @intCast((cache_key >> 34) & 1)))),
+        .key = RcHelperKey.decode(cache_key),
+        .atomicity = @fromBackingInt(@intCast(@as(u1, @intCast((cache_key >> RcHelperKey.encoded_bits) & 1)))),
     };
     return layout.rc_helper.symbolName(allocator, layout_store, variant.key, switch (variant.atomicity) {
         .atomic => .atomic,
@@ -281,25 +280,19 @@ pub const GenerationMode = enum {
 };
 
 /// Dependencies actually emitted by a fragment, not merely enabled options.
-/// Static-data immediates are meaningful only in their producer LIR domain. A
-/// runtime entry also depends on who installs the Boxy runtime.
+/// Static-data immediates are meaningful only in their producer LIR domain.
 pub const FragmentContextDependencies = struct {
     static_data: bool = false,
-    boxy_runtime_entry: bool = false,
-    boxy_runtime: bool = false,
 };
 
 /// Non-LIR inputs to fragment emission. Reuse additionally requires producer
 /// domain/revision authority; the owner supplies that, not the code generator.
-/// Dependency flags permit ignoring Boxy-init policy differences only when the
-/// emitted artifact proves it does not depend on that policy.
 pub const FragmentContract = struct {
     /// Platform/codegen identity; the selected instruction floor is separate.
     target: RocTarget,
     cpu_level: CpuLevel,
     hot_reload: bool,
     default_platform_runtime: bool,
-    initialize_boxy_runtime: bool,
     /// Execution roots retain mutable slot identity; object roots own constants.
     static_data_readonly: bool,
 };
@@ -308,7 +301,6 @@ pub const FragmentContract = struct {
 pub const SymbolicRefTarget = union(enum) {
     proc: lir.ProcIdentity,
     rc_helper: []const u8,
-    boxy_thunk: lir.ProcIdentity,
 };
 /// Producer-selected encoding, preserved rather than recovered from machine bytes.
 pub const SymbolicRefForm = enum { call, inline_call, addr };
@@ -334,146 +326,6 @@ pub const HostedSymbolResolver = struct {
 /// native execution calls the wrapper addresses directly.
 pub const BuiltinFn = builtins.builtin_registry.BuiltinFn;
 
-/// Boxy runtime C-ABI wrapper identifiers for the dev backend.
-///
-/// These name exported symbols in `eval.boxy_abi`. Because `builtins.dev_wrappers`
-/// cannot reference `eval`, boxy calls are kept in a separate enum resolved by the
-/// machine-code shim against `eval.boxy_abi`, not through `dev_wrappers`.
-pub const BoxyBuiltinFn = enum {
-    static_desc,
-    static_dict,
-    dict_method_hidden_desc,
-    nested_desc,
-    box_payload_desc,
-    tag_payload_desc,
-    tag_ext_desc,
-    tag_residual_desc,
-    inspect,
-    eq,
-    hash,
-    box,
-    unbox,
-    record_update,
-    adapt,
-    tag,
-    tag_payload,
-    drop,
-    tag_match,
-    desc_copy,
-    dict_copy,
-    dynamic_num_literal,
-    dynamic_num_literal_ref,
-    dynamic_frac_literal_ref,
-    call_dict,
-    materialize_call_result,
-    register_proc,
-    register_erased_proc,
-    call_erased,
-    defer_erased,
-    drive_pending,
-    caller_drives,
-    return_pending,
-    list_concat,
-    list_append_sublist,
-    list_prepend,
-    list_sublist,
-    list_drop_at,
-    list_replace,
-    list_set,
-    list_swap,
-    list_reverse,
-    list_reserve,
-    list_reserve_for_append,
-    list_release_excess_capacity,
-
-    const symbol_prefix = "roc_boxy_";
-
-    const symbol_names = blk: {
-        var result: [@typeInfo(BoxyBuiltinFn).@"enum".field_names.len][]const u8 = undefined;
-        for (std.meta.tags(BoxyBuiltinFn)) |boxy_fn| {
-            result[@backingInt(boxy_fn)] = symbol_prefix ++ @tagName(boxy_fn);
-        }
-        break :blk result;
-    };
-
-    /// The wrapper whose C symbol is `name`, or null.
-    pub fn fromSymbolName(name: []const u8) ?BoxyBuiltinFn {
-        if (!std.mem.startsWith(u8, name, symbol_prefix)) return null;
-        return std.meta.stringToEnum(BoxyBuiltinFn, name[symbol_prefix.len..]);
-    }
-
-    /// The exported symbol name for shim relocation resolution. Each name
-    /// must match a `pub fn` in `src/eval/boxy_abi.zig`.
-    pub fn symbolName(self: BoxyBuiltinFn) []const u8 {
-        return symbol_names[@backingInt(self)];
-    }
-
-    /// The ABI size of each declared parameter of the wrapper, in order, or
-    /// null for the wrappers whose parameters all reach the callee in
-    /// registers on every supported target.
-    ///
-    /// Apple's arm64 ABI packs overflow arguments on the stack at their
-    /// natural size, so placing them needs each parameter's width. Every
-    /// wrapper listed here takes more integer parameters than AAPCS64 has
-    /// argument registers; `boxy_abi_test` checks each row against the real
-    /// declaration in `src/eval/boxy_abi.zig`.
-    pub fn paramAbiSizes(self: BoxyBuiltinFn) ?[]const u8 {
-        const p = 8; // pointer, usize, or u64
-        return switch (self) {
-            .register_erased_proc => &.{ p, 4, 4, 4, 4, 4, 4, 4 },
-            .call_erased => &.{ p, p, p, p, p, p, p, 4, p, 4, 4, 4, 4 },
-            .defer_erased => &.{ p, p, p, p, p, p, 4, 4, 4, 4, p, 4 },
-            .tag_payload => &.{ p, p, p, 4, p, 4, 4, 4, 1 },
-            .call_dict => &.{ p, p, p, 4, 4, p, p, p, p, p, 4 },
-            .record_update => &.{ p, p, p, 4, p, p, 4, p, 4 },
-            .list_concat => &.{ p, p, p, p, p, p, p, 4, p, 4, p, p },
-            .list_append_sublist => &.{ p, p, p, p, p, p, p, p, p, 4, p, 4, p, 1 },
-            .list_prepend, .list_drop_at, .list_reserve, .list_reserve_for_append => &.{ p, p, p, p, 4, p, p, 4, p, 1 },
-            .list_sublist, .list_set, .list_swap => &.{ p, p, p, p, 4, p, p, p, 4, p, 1 },
-            .list_replace => &.{ p, p, p, p, 4, p, p, p, p, 4, p, 1 },
-            .list_reverse, .list_release_excess_capacity => &.{ p, p, p, p, 4, p, 4, p, 1 },
-            .static_desc,
-            .static_dict,
-            .dict_method_hidden_desc,
-            .nested_desc,
-            .box_payload_desc,
-            .tag_payload_desc,
-            .tag_ext_desc,
-            .tag_residual_desc,
-            .inspect,
-            .eq,
-            .hash,
-            .box,
-            .unbox,
-            .adapt,
-            .tag,
-            .drop,
-            .tag_match,
-            .desc_copy,
-            .dict_copy,
-            .dynamic_num_literal,
-            .dynamic_num_literal_ref,
-            .dynamic_frac_literal_ref,
-            .materialize_call_result,
-            .register_proc,
-            .drive_pending,
-            .caller_drives,
-            .return_pending,
-            => null,
-        };
-    }
-};
-
-/// Number of boxy runtime C-ABI wrappers the dev backend can call.
-pub const boxy_builtin_fn_count = @typeInfo(BoxyBuiltinFn).@"enum".field_names.len;
-
-/// Native addresses of the boxy runtime C-ABI wrappers, indexed by
-/// `@backingInt(BoxyBuiltinFn)`. In-process (native execution) callers supply
-/// this so the dev backend can call the wrappers by absolute address; `eval`
-/// populates it because the `backend` module cannot reference `eval.boxy_abi`
-/// directly.
-pub const BoxyNativeFnTable = [boxy_builtin_fn_count]usize;
-
 /// Special layout index for List I64 type (must match dev_evaluator.zig).
 /// Lists are (ptr, len, capacity) = 24 bytes and need special handling when returning results.
 
@@ -485,14 +337,32 @@ const LirProcSpec = lir.LirProcSpec;
 
 const Allocator = std.mem.Allocator;
 
-/// Code generator for statement-only LIR procs
-/// Parameterized by RocTarget for cross-compilation support
-pub fn LirCodeGen(comptime target: RocTarget) type {
-    // Validate target architecture is supported
-    const arch = target.toCpuArch();
-    if (arch != .x86_64 and arch != .aarch64 and arch != .aarch64_be) {
-        @compileError("LirCodeGen requires x86_64 or aarch64 target");
+/// Code bytes and statement counts by LIR statement kind, recorded only when
+/// a caller lends a histogram for detailed timing. A statement's bytes run
+/// from its start to the next statement's start, so the code a control-flow
+/// statement emits after its branches counts toward the branch emitted last.
+pub const StmtHistogram = struct {
+    /// The number of LIR statement kinds.
+    pub const kind_count = @typeInfo(std.meta.Tag(LIR.CFStmt)).@"enum".field_names.len;
+
+    bytes: [kind_count]u64 = @splat(0),
+    count: [kind_count]u64 = @splat(0),
+
+    /// Add `other`'s bytes and counts to this histogram.
+    pub fn add(self: *StmtHistogram, other: *const StmtHistogram) void {
+        for (&self.bytes, other.bytes) |*total, value| total.* +|= value;
+        for (&self.count, other.count) |*total, value| total.* +|= value;
     }
+};
+
+/// Code generator for statement-only LIR procs.
+/// Parameterized by the `Abi` of the code it emits, not by `RocTarget`: every
+/// target with the same ABI shares one instantiation (see `isa.Abi`).
+pub fn LirCodeGen(comptime machine_abi: Abi) type {
+    const isa = machine_abi.isa();
+    // Every dev-backend ABI is little-endian (`isa.isaOfOrNull` admits no
+    // big-endian architecture), so `num_from_le_bytes_unchecked` reads its
+    // bytes with a plain load.
 
     // ── Target-specific representation constants ──
     // RocStr and RocList layouts come from the builtins structs, scaled to the
@@ -501,8 +371,8 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
     // Size of a pointer on the target architecture. RocStr/RocList words are
     // moved with 64-bit loads and stores.
-    const target_ptr_size: u32 = target.ptrBitWidth() / 8;
-    comptime std.debug.assert(target_ptr_size == 8);
+    // Every dev-backend ABI is 64-bit.
+    const target_ptr_size: u32 = 8;
 
     const roc_str_size: u32 = RocStr.word_count * target_ptr_size;
     const small_str_max_len: u32 = roc_str_size - 1;
@@ -528,70 +398,99 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
     const seamless_slice_alloc_ptr_mask: i64 = ~seamless_slice_tag;
 
     // Select architecture-specific types based on target
-    const CodeGen = if (arch == .x86_64)
-        x86_64.CodeGen(target)
-    else
-        aarch64.CodeGen(target);
+    const CodeGen = switch (isa) {
+        .x86_64 => x86_64.CodeGen(machine_abi),
+        .aarch64 => aarch64.CodeGen(machine_abi),
+    };
 
-    const GeneralReg = if (arch == .x86_64)
-        x86_64.GeneralReg
-    else
-        aarch64.GeneralReg;
+    const GeneralReg = switch (isa) {
+        .x86_64 => x86_64.GeneralReg,
+        .aarch64 => aarch64.GeneralReg,
+    };
 
-    const FloatReg = if (arch == .x86_64)
-        x86_64.FloatReg
-    else
-        aarch64.FloatReg;
+    const FloatReg = switch (isa) {
+        .x86_64 => x86_64.FloatReg,
+        .aarch64 => aarch64.FloatReg,
+    };
 
-    const Condition = if (arch == .x86_64)
-        x86_64.Emit(target).Condition
-    else
-        aarch64.Emit(target).Condition;
+    const Condition = switch (isa) {
+        .x86_64 => x86_64.Emit(machine_abi).Condition,
+        .aarch64 => aarch64.Emit(machine_abi).Condition,
+    };
 
     return struct {
         const Self = @This();
-        const call_stack_alignment: u32 = switch (roc_target_mod.classifyCpuArch(arch)) {
-            .aarch64, .aarch64_be => aarch64.Call.STACK_ALIGNMENT,
-            .x86_64 => if (target.isWindows())
+        const call_stack_alignment: u32 = switch (isa) {
+            .aarch64 => aarch64.Call.STACK_ALIGNMENT,
+            .x86_64 => if (machine_abi.isWindows())
                 x86_64.WindowsFastcall.STACK_ALIGNMENT
             else
                 x86_64.SystemV.STACK_ALIGNMENT,
-            .arm, .wasm32, .other => unreachable, // the @compileError at the top of LirCodeGen admits only x86_64 and aarch64
         };
 
-        /// The target this LirCodeGen was instantiated for
-        pub const roc_target = target;
+        /// The ABI this LirCodeGen was instantiated for
+        pub const code_abi = machine_abi;
 
         /// Frame pointer register for the target architecture
-        const frame_ptr: GeneralReg = if (arch == .x86_64) .RBP else .FP;
+        const frame_ptr: GeneralReg = switch (isa) {
+            .x86_64 => .RBP,
+            .aarch64 => .FP,
+        };
 
         /// Stack pointer register for the target architecture
-        const stack_ptr: GeneralReg = if (arch == .x86_64) .RSP else .ZRSP;
+        const stack_ptr: GeneralReg = switch (isa) {
+            .x86_64 => .RSP,
+            .aarch64 => .ZRSP,
+        };
 
         /// Scratch/temporary register (not preserved across calls)
-        const scratch_reg: GeneralReg = if (arch == .x86_64) .R11 else .X9;
+        const scratch_reg: GeneralReg = switch (isa) {
+            .x86_64 => .R11,
+            .aarch64 => .X9,
+        };
 
         /// AArch64 callee-saved register reserved for the caller's stack-argument
         /// base in internal procs that actually receive stack arguments.
-        const caller_stack_arg_base_reg: GeneralReg = if (arch == .x86_64) frame_ptr else .X28;
+        const caller_stack_arg_base_reg: GeneralReg = switch (isa) {
+            .x86_64 => frame_ptr,
+            .aarch64 => .X28,
+        };
 
         /// Registers a frame-replacing call hands to the frame teardown: the
         /// callee's address, and on AArch64 the signed distance from this
         /// procedure's entry stack pointer to the callee's. Neither carries an
         /// argument, is callee-saved, or is used by address materialization.
-        const tail_call_target_reg: GeneralReg = if (arch == .x86_64) .R11 else .IP1;
-        const tail_call_delta_reg: GeneralReg = if (arch == .x86_64) .R10 else .X15;
+        const tail_call_target_reg: GeneralReg = switch (isa) {
+            .x86_64 => .R11,
+            .aarch64 => .IP1,
+        };
+        const tail_call_delta_reg: GeneralReg = switch (isa) {
+            .x86_64 => .R10,
+            .aarch64 => .X15,
+        };
 
         /// Return value registers (first, second, third)
-        const ret_reg_0: GeneralReg = if (arch == .x86_64) .RAX else .X0;
-        const ret_reg_1: GeneralReg = if (arch == .x86_64) .RDX else .X1;
-        const ret_reg_2: GeneralReg = if (arch == .x86_64) .RCX else .X2;
+        const ret_reg_0: GeneralReg = switch (isa) {
+            .x86_64 => .RAX,
+            .aarch64 => .X0,
+        };
+        const ret_reg_1: GeneralReg = switch (isa) {
+            .x86_64 => .RDX,
+            .aarch64 => .X1,
+        };
+        const ret_reg_2: GeneralReg = switch (isa) {
+            .x86_64 => .RCX,
+            .aarch64 => .X2,
+        };
 
         /// Emit/calling-convention types for this architecture.
         const EmitType = @TypeOf(@as(CodeGen, undefined).emit);
         const Builder = CallingConventionMod.CallBuilder(EmitType);
         const abi_shadow_space: i32 = @intCast(EmitType.CC.SHADOW_SPACE);
-        const incoming_stack_arg_base_offset: i32 = if (arch == .x86_64) 16 + abi_shadow_space else 0;
+        const incoming_stack_arg_base_offset: i32 = switch (isa) {
+            .x86_64 => 16 + abi_shadow_space,
+            .aarch64 => 0,
+        };
         const outgoing_stack_arg_base_offset: i32 = abi_shadow_space;
         const max_arg_regs: u8 = @intCast(EmitType.CC.PARAM_REGS.len);
         const pass_by_ptr_arg_regs: u8 = @intCast(EmitType.CC.PARAM_REGS.len + 1);
@@ -624,21 +523,24 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         static_data_symbols: collections.DenseMap(lir.LIR.StaticDataId, StaticDataSymbol),
         literal_symbols: collections.DenseMap(u32, SymbolTable.Id),
         builtin_symbols: collections.DenseMap(BuiltinFn, SymbolTable.Id),
-        boxy_symbols: collections.DenseMap(BoxyBuiltinFn, SymbolTable.Id),
         hosted_symbols: collections.DenseMap(base.StringLiteral.Idx, SymbolTable.Id),
-
-        erased_arg_desc_offsets: []const lir.LIR.ErasedArgDescOffset,
-        erased_arg_desc_params: []const lir.LIR.ErasedArgDescParam,
 
         /// Value location (register or stack slot) of every bound local,
         /// direct-indexed by the local's key.
         local_locations: collections.DenseMap(u32, ValueLocation),
+        /// The permanent frame slot of each `ptr_alloca` target and of each
+        /// frame packing's target (design.md "Frame Callables"), reserved by
+        /// the procedure's prescan: statement scratch slots are reused by
+        /// later statements, and these cells outlive their statement.
         stack_alloca_slots: collections.DenseMap(LocalId, i32),
         /// Indexes `ensureStableLocationsForStmtLocals` plans through: borrowed
         /// from the worker running this generator when it lends them (see
         /// `borrowStackPlanIndexes`), otherwise this generator's own.
         stack_plan_indexes: ?*StackPlan.Indexes = null,
         owns_stack_plan_indexes: bool = false,
+        /// Receives code bytes by statement kind when detailed timing lends
+        /// one; null records nothing.
+        stmt_histogram: ?*StmtHistogram = null,
         local_location_undo: std.ArrayList(LocalLocationUndo),
 
         /// Exact reverse index for locals which currently live in vector registers.
@@ -671,14 +573,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         /// Registry of compiled procedures (proc-spec id -> CompiledProc)
         /// Used to find call targets during second pass
         proc_registry: collections.DenseMap(u32, CompiledProc),
-
-        /// Code offset of the dictionary-dispatch thunk generated for each
-        /// procedure that a boxy dictionary worker slot can dispatch to
-        /// (proc-spec id -> thunk code offset). The thunk adapts the
-        /// `roc_boxy_call_dict` worker ABI to the procedure's native ABI. An
-        /// entrypoint registers every entry through `roc_boxy_register_proc` so
-        /// a runtime dictionary call resolves the worker's thunk by proc id.
-        boxy_dict_thunks: std.AutoHashMap(u32, usize),
 
         /// Registry of compiled RC helpers keyed by canonical RC helper identity.
         compiled_rc_helpers: std.AutoHashMap(u64, usize),
@@ -726,10 +620,11 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         /// Region starts of procedures spliced from object-cache entries, by
         /// identity; a second pack holding the same procedure splices nothing.
         spliced_proc_starts: std.AutoHashMap(lir.ProcIdentity, usize),
-        /// The source location each procedure placed from an artifact set
-        /// carries (`ProcArtifact.Artifact.loc`), in this program's
-        /// source-file domain, by identity.
-        assembled_proc_locs: std.AutoHashMapUnmanaged(lir.ProcIdentity, base.SourceLoc) = .empty,
+        /// The source location and source name each procedure placed from
+        /// an excerpt set carries (`CodeExcerpt.Excerpt.loc` and `.name`),
+        /// by identity. The location is in this program's source-file
+        /// domain and the name is owned here.
+        assembled_proc_sources: std.AutoHashMapUnmanaged(lir.ProcIdentity, AssembledProcSource) = .empty,
 
         /// Each declared join point's pending jumps, chained through
         /// `join_jump_records` in emission order.
@@ -794,6 +689,21 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         /// erased-call runtime invoked it, when its body reads that.
         caller_drives_slot: ?i32 = null,
 
+        /// The `result` dynamic local of the proc being compiled, when its
+        /// result is dynamic (`LirProcSpec.dyn_result`).
+        current_dyn_result: ?LocalId = null,
+
+        /// Whether the proc being compiled reserves a dynamic frame region
+        /// below its fixed frame, which its teardown releases.
+        proc_has_dyn_region: bool = false,
+
+        /// Where the proc being compiled keeps its tail carry, when it has
+        /// one (`LirProcSpec.takesTailCarry`).
+        carry_slot: ?i32 = null,
+        /// The stack slot holding the address of the current procedure's
+        /// pending cell (`LirProcSpec.uses_pending_cell`).
+        pending_cell_slot: ?i32 = null,
+
         /// Stack slot where early return value is stored during deferred-prologue proc compilation.
         early_return_result_slot: ?i32 = null,
 
@@ -807,7 +717,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         /// Content identity and frame inventory of the proc currently being
         /// compiled, which name a failed Debug check in generated code
         /// independently of the program the code is linked into.
-        current_proc_identity: ?LIR.ProcIdentity = null,
         current_proc_frame_locals: LIR.LocalSpan = LIR.LocalSpan.empty(),
 
         /// Statement currently being generated, for debug-time invariant reporting.
@@ -825,14 +734,11 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         /// Set during deferred-prologue proc compilation, used by moveToReturnRegisterWithLayout
         /// and generateEarlyReturn.
         ret_ptr_slot: ?i32 = null,
-
-        /// Stack slot containing the descriptor output pointer for the proc
-        /// currently being compiled.
-        runtime_ret_desc_ptr_slot: ?i32 = null,
-
-        /// Frame local whose descriptor value is written through the current
-        /// proc's internal descriptor output pointer.
-        runtime_ret_desc_local: ?LocalId = null,
+        /// While a `decref_queued` helper's body is generated: the frame slot
+        /// holding the drop queue it received, which it passes to each
+        /// `decref_queued` child and each queued teardown. Null in every
+        /// other body, which passes a null queue.
+        rc_queue_slot: ?i32 = null,
 
         /// The current AArch64 proc reads incoming stack arguments. Its prologue
         /// must initialize `caller_stack_arg_base_reg` to the callee-entry SP.
@@ -877,20 +783,12 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         /// platform runtime contract.
         enable_default_platform_runtime: bool = false,
 
-        /// Set when a boxy runtime C-ABI wrapper is emitted. Object-file
-        /// entrypoints read this to decide whether to install the process-global
-        /// boxy runtime (via `roc_boxy_init_embedded`) before running procs.
-        boxy_runtime_used: bool = false,
+        /// Whether an expect site's id is emitted as a field relative to
+        /// `expect_site_base_symbol` (a test unit's image, whose loader binds
+        /// the symbol to the first program-wide id of its sites), rather
+        /// than as the program-wide id itself.
+        relocatable_expect_sites: bool = false,
 
-        /// Exact dense LIR proc ids reachable through Boxy method slots.
-        boxy_worker_procs: []const lir.LIR.LirProcSpecId,
-
-        /// Native addresses of the boxy runtime wrappers for in-process
-        /// execution. When set, `native_execution` boxy calls dispatch through
-        /// these; otherwise boxy codegen requires the shim or object-file symbol
-        /// ABI. The caller installs the process-global boxy runtime before
-        /// running the generated code.
-        boxy_native_fns: ?*const BoxyNativeFnTable = null,
         /// Native execution's hosted symbol addresses; see `HostedSymbolResolver`.
         hosted_symbol_resolver: ?HostedSymbolResolver = null,
         /// Compiler-internal hooks enabled only for native compile-time
@@ -902,7 +800,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         fragment_context: FragmentContextDependencies = .{},
         borrowed_static_data_symbols: ?*const Self = null,
         assembled_symbolic_refs: std.ArrayList(SymbolicReference) = .empty,
-        assembled_thunks: std.AutoHashMapUnmanaged(lir.ProcIdentity, usize) = .{},
         owned_symbol_names: std.ArrayList([]u8) = .empty,
 
         /// Scratch buffer for argument locations during lambda body inlining
@@ -931,8 +828,9 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         pub const CompiledProc = struct {
             /// The compiled LIR proc-spec id
             id: lir.LIR.LirProcSpecId,
-            /// Offset into the code buffer where this procedure starts
-            code_start: usize,
+            /// Offset into the code buffer where this procedure starts;
+            /// absent while the procedure is registered but not yet emitted.
+            code_start: collections.OptionalU32,
             /// Offset where this procedure ends
             code_end: usize,
             /// The symbol this procedure is bound to
@@ -965,8 +863,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             epilogue_offset: u32,
             uses_frame_pointer: bool,
         };
-
-        const unresolved_proc_code_start = std.math.maxInt(usize);
 
         /// A pending call that needs to be patched after all procedures are compiled.
         pub const PendingCall = struct {
@@ -1006,14 +902,13 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         /// Every call or address literal that targets the buffer itself is
         /// logged with one of these, so a procedure's bytes can be lifted out
         /// of the buffer and placed in another one with its references
-        /// re-resolved (see `ProcArtifact.zig`).
+        /// re-resolved (see `CodeExcerpt.zig`).
         pub const CodeRefTarget = union(enum) {
             proc: lir.LIR.LirProcSpecId,
             /// Encoded RC helper key (`RcHelperVariant.encode`).
             rc_helper: u64,
             /// Offset into `message_pool`.
             message: u32,
-            boxy_thunk: lir.LIR.LirProcSpecId,
             /// A target inside spliced object-cache code, known by its
             /// resolved offset in the buffer.
             offset: usize,
@@ -1035,17 +930,16 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             /// Encoded RC helper key. The region starts with the jump that
             /// skips the helper body; `CodeRegion.entry` locates the body.
             rc_helper: u64,
-            boxy_thunk: lir.LIR.LirProcSpecId,
-            entrypoint,
+            /// A platform entrypoint wrapper, by the symbol it is exported
+            /// under. The name is borrowed from the caller, which keeps it
+            /// for the code generator's lifetime.
+            entrypoint: []const u8,
             /// Message pool bytes; the payload is the pool offset the run starts at.
             message_pool_run: u32,
             branch_island,
             /// A procedure spliced from an object-cache entry that this
             /// program does not declare; only other spliced code reaches it.
             spliced_proc: lir.ProcIdentity,
-            /// A thunk retains its distinct ABI even when its worker is not
-            /// declared by the receiving program.
-            spliced_boxy_thunk: lir.ProcIdentity,
             /// A refcount helper spliced from an object-cache entry,
             /// registered by name in `spliced_helper_offsets`.
             spliced_helper,
@@ -1065,7 +959,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
         /// Frame metadata carried with an assembled region so its unwind
         /// record can be re-recorded where it lands.
-        pub const AssembledFrame = @import("ProcArtifact.zig").Frame;
+        pub const AssembledFrame = @import("CodeExcerpt.zig").Frame;
 
         /// Tracks position of a BL/CALL to a compiled lambda proc.
         /// Used to re-patch relative offsets after deferred-prologue body shifts.
@@ -1089,17 +983,16 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         pub const JumpRecord = struct {
             /// Offset of the jump instruction
             location: usize,
-            /// The next jump to the same join point, or `no_jump`.
-            next: u32,
+            /// The next jump to the same join point, if any.
+            next: collections.OptionalU32,
         };
 
-        /// The first and last of a join point's jumps in `join_jump_records`.
+        /// The first and last of a join point's jumps in `join_jump_records`,
+        /// absent before its first jump.
         pub const JumpChain = struct {
-            first: u32 = no_jump,
-            last: u32 = no_jump,
+            first: collections.OptionalU32 = .none,
+            last: collections.OptionalU32 = .none,
         };
-
-        const no_jump = std.math.maxInt(u32);
 
         /// The tables one procedure's compilation binds. `compileProcSpec`
         /// exchanges the generator's tables with `spare_proc_scope` for the
@@ -1300,23 +1193,18 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         /// Errors that can occur during code generation
         /// Initialize the code generator for a program whose erased callables
         /// reserve no capture prefix.
-        /// Target is determined at compile time via the LirCodeGen(target) parameter
         pub fn init(
             allocator: Allocator,
             store: *const LirStore,
             layout_store_opt: *const LayoutStore,
             static_strings: StaticStringData.View,
-            boxy_worker_procs: []const lir.LIR.LirProcSpecId,
             cpu_level: CpuLevel,
         ) Allocator.Error!Self {
-            return initWithBoxyMetadata(
+            return initWithCapturePrefix(
                 allocator,
                 store,
                 layout_store_opt,
                 static_strings,
-                &.{},
-                &.{},
-                boxy_worker_procs,
                 0,
                 cpu_level,
             );
@@ -1328,14 +1216,13 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             return self.erased_capture_prefix != 0;
         }
 
-        pub fn initWithBoxyMetadata(
+        /// Initialize the code generator for a program whose erased callables
+        /// reserve `erased_capture_prefix` bytes before their captures.
+        pub fn initWithCapturePrefix(
             allocator: Allocator,
             store: *const LirStore,
             layout_store_opt: *const LayoutStore,
             static_strings: StaticStringData.View,
-            erased_arg_desc_offsets: []const lir.LIR.ErasedArgDescOffset,
-            erased_arg_desc_params: []const lir.LIR.ErasedArgDescParam,
-            boxy_worker_procs: []const lir.LIR.LirProcSpecId,
             erased_capture_prefix: u32,
             cpu_level: CpuLevel,
         ) Allocator.Error!Self {
@@ -1364,13 +1251,8 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 .static_data_symbols = .init(allocator),
                 .literal_symbols = .init(allocator),
                 .builtin_symbols = .init(allocator),
-                .boxy_symbols = .init(allocator),
                 .hosted_symbols = .init(allocator),
-                .erased_arg_desc_offsets = erased_arg_desc_offsets,
-                .erased_arg_desc_params = erased_arg_desc_params,
-                .boxy_worker_procs = boxy_worker_procs,
                 .erased_capture_prefix = erased_capture_prefix,
-                .boxy_runtime_used = boxy_worker_procs.len != 0,
                 .local_locations = collections.DenseMap(u32, ValueLocation).init(allocator),
                 .stack_alloca_slots = collections.DenseMap(LocalId, i32).init(allocator),
                 .local_location_undo = .empty,
@@ -1382,7 +1264,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 .failure_sites = .empty,
                 .last_call_return_offset = 0,
                 .proc_registry = collections.DenseMap(u32, CompiledProc).init(allocator),
-                .boxy_dict_thunks = std.AutoHashMap(u32, usize).init(allocator),
                 .compiled_rc_helpers = std.AutoHashMap(u64, usize).init(allocator),
                 .compiled_rc_helper_log = .empty,
                 .shifted_rc_helpers = .empty,
@@ -1446,7 +1327,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             self.static_data_symbols.deinit();
             self.literal_symbols.deinit();
             self.builtin_symbols.deinit();
-            self.boxy_symbols.deinit();
             self.hosted_symbols.deinit();
             self.local_locations.deinit();
             self.stack_alloca_slots.deinit();
@@ -1460,12 +1340,10 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             self.line_entries.deinit(self.allocator);
             self.failure_sites.deinit(self.allocator);
             self.proc_registry.deinit();
-            self.boxy_dict_thunks.deinit();
             self.compiled_rc_helpers.deinit();
             self.compiled_rc_helper_log.deinit(self.allocator);
             self.shifted_rc_helpers.deinit(self.allocator);
             self.assembled_symbolic_refs.deinit(self.allocator);
-            self.assembled_thunks.deinit(self.allocator);
             for (self.owned_symbol_names.items) |name| self.allocator.free(name);
             self.owned_symbol_names.deinit(self.allocator);
             self.unwind_functions.deinit(self.allocator);
@@ -1483,7 +1361,8 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 self.spliced_helper_offsets.deinit();
             }
             self.spliced_proc_starts.deinit();
-            self.assembled_proc_locs.deinit(self.allocator);
+            self.freeAssembledProcNames();
+            self.assembled_proc_sources.deinit(self.allocator);
             self.pending_message_addrs.deinit(self.allocator);
             self.message_pool_runs.deinit(self.allocator);
             self.message_pool_index.deinit(self.allocator);
@@ -1518,7 +1397,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             self.precomputed_overflow_results.clearRetainingCapacity();
             self.pending_overflow_result_target = null;
             self.proc_registry.clearRetainingCapacity();
-            self.boxy_dict_thunks.clearRetainingCapacity();
             self.compiled_rc_helpers.clearRetainingCapacity();
             self.compiled_rc_helper_log.clearRetainingCapacity();
             self.line_entries.clearRetainingCapacity();
@@ -1527,7 +1405,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             self.fragment_source_mode = .native_execution;
             self.fragment_context = .{};
             self.assembled_symbolic_refs.clearRetainingCapacity();
-            self.assembled_thunks.clearRetainingCapacity();
             for (self.owned_symbol_names.items) |name| self.allocator.free(name);
             self.owned_symbol_names.clearRetainingCapacity();
             self.unwind_functions.clearRetainingCapacity();
@@ -1558,12 +1435,107 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             self.interchangeable_layouts.clearRetainingCapacity();
         }
 
+        /// The fields a fragment lane keeps between fragments: the program
+        /// and target it generates for, and the policy and borrowed tables
+        /// its owner set when it built the lane.
+        const fragment_lane_kept_fields = [_][]const u8{
+            "allocator",                "cpu_level",              "store",                        "layout_store",
+            "static_strings",           "native_static_data",     "stack_plan_indexes",           "owns_stack_plan_indexes",
+            "stmt_histogram",           "generation_mode",        "erased_capture_prefix",        "enable_default_platform_runtime",
+            "relocatable_expect_sites", "hosted_symbol_resolver", "borrowed_static_data_symbols",
+        };
+
+        /// The fields `resetFragmentLane` returns to their initial state.
+        const fragment_lane_reset_fields = [_][]const u8{
+            "codegen",                      "static_data_symbols",       "literal_symbols",            "builtin_symbols",
+            "hosted_symbols",               "local_locations",           "stack_alloca_slots",         "local_location_undo",
+            "vector_local_by_reg",          "vector_local_mask",         "current_proc_args",          "stmt_locations",
+            "line_entries",                 "failure_sites",             "last_call_return_offset",    "proc_registry",
+            "compiled_rc_helpers",          "compiled_rc_helper_log",    "shifted_rc_helpers",         "unwind_functions",
+            "rc_helper_worklist",           "rc_helper_scheduled",       "pending_rc_addrs",           "pending_rc_calls",
+            "compiling_rc_helpers",         "pending_calls",             "pending_proc_addrs",         "code_regions",
+            "code_refs",                    "spliced_helper_offsets",    "spliced_proc_starts",        "assembled_proc_sources",
+            "join_point_jumps",             "join_jump_records",         "join_point_params",          "spare_proc_scope",
+            "in_proc_scope",                "internal_call_patches",     "internal_addr_patches",      "early_return_patches",
+            "tail_exit_patches",            "stmt_states",               "cf_patches",                 "interchangeable_layouts",
+            "interchange_seen",             "interchange_pending",       "prologue_scratch",           "abi_arena",
+            "current_proc_arg_pop",         "caller_drives_slot",        "current_dyn_result",         "proc_has_dyn_region",
+            "carry_slot",                   "pending_cell_slot",         "early_return_result_slot",   "early_return_ret_layout",
+            "current_proc_name",            "current_proc_frame_locals", "current_stmt_id",            "pending_overflow_result_target",
+            "precomputed_overflow_results", "ret_ptr_slot",              "uses_caller_stack_arg_base", "message_pool",
+            "rc_queue_slot",                "message_pool_index",        "message_pool_runs",          "pending_message_addrs",
+            "message_pool_placed_len",      "image_finished",            "fragment_mode",              "fragment_source_mode",
+            "fragment_context",             "assembled_symbolic_refs",   "owned_symbol_names",         "scratch_arg_locs",
+            "scratch_arg_infos",            "scratch_pass_by_ptr",       "scratch_param_num_regs",
+        };
+
+        comptime {
+            // Every field is either kept or reset by `resetFragmentLane`, so a
+            // new field must be classified before a reused lane can carry it
+            // from one fragment to the next.
+            @setEvalBranchQuota(200_000);
+            for (@typeInfo(Self).@"struct".field_names) |name| {
+                var listed: usize = 0;
+                for (fragment_lane_kept_fields ++ fragment_lane_reset_fields) |field| {
+                    if (std.mem.eql(u8, field, name)) listed += 1;
+                }
+                if (listed != 1) @compileError("LirCodeGen field " ++ name ++ " must be listed exactly once as kept or reset by a fragment lane");
+            }
+        }
+
+        /// Return a generator that emitted fragments (`emitProcFragment`,
+        /// `emitRcHelperFragment`) to the state `initWithCapturePrefix` and
+        /// its owner's setup gave it, keeping container capacity, so the next
+        /// fragment it emits is the one a fresh generator would emit.
+        pub fn resetFragmentLane(self: *Self) void {
+            std.debug.assert(!self.in_proc_scope);
+            self.reset();
+            self.scratch_arg_locs.items.clearRetainingCapacity();
+            self.scratch_arg_infos.items.clearRetainingCapacity();
+            self.scratch_pass_by_ptr.items.clearRetainingCapacity();
+            self.scratch_param_num_regs.items.clearRetainingCapacity();
+            self.static_data_symbols.clearRetainingCapacity();
+            {
+                var names = self.spliced_helper_offsets.keyIterator();
+                while (names.next()) |name| self.allocator.free(name.*);
+                self.spliced_helper_offsets.clearRetainingCapacity();
+            }
+            self.spliced_proc_starts.clearRetainingCapacity();
+            self.freeAssembledProcNames();
+            self.assembled_proc_sources.clearRetainingCapacity();
+            self.stack_alloca_slots.clearRetainingCapacity();
+            self.vector_local_by_reg = .initFill(null);
+            self.vector_local_mask = 0;
+            self.current_proc_args = null;
+            self.last_call_return_offset = 0;
+            self.shifted_rc_helpers.clearRetainingCapacity();
+            self.spare_proc_scope.clearRetainingCapacity();
+            self.in_proc_scope = false;
+            self.interchange_seen.clearRetainingCapacity();
+            self.interchange_pending.clearRetainingCapacity();
+            self.prologue_scratch.clearRetainingCapacity();
+            _ = self.abi_arena.reset(.retain_capacity);
+            self.current_proc_arg_pop = 0;
+            self.caller_drives_slot = null;
+            self.current_dyn_result = null;
+            self.proc_has_dyn_region = false;
+            self.carry_slot = null;
+            self.pending_cell_slot = null;
+            self.early_return_result_slot = null;
+            self.early_return_ret_layout = null;
+            self.current_proc_name = null;
+            self.current_proc_frame_locals = LIR.LocalSpan.empty();
+            self.current_stmt_id = null;
+            self.ret_ptr_slot = null;
+            self.rc_queue_slot = null;
+            self.uses_caller_stack_arg_base = false;
+        }
+
         fn clearSymbolCaches(self: *Self) void {
             var symbols = self.static_data_symbols.valueIterator();
             while (symbols.next()) |symbol| symbol.symbol = null;
             self.literal_symbols.clearRetainingCapacity();
             self.builtin_symbols.clearRetainingCapacity();
-            self.boxy_symbols.clearRetainingCapacity();
             self.hosted_symbols.clearRetainingCapacity();
         }
 
@@ -1712,12 +1684,15 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
             // Initialize stack_offset to reserve space for callee-saved area
             // (same convention as compileProcSpec—positive offsets, deferred prologue)
-            if (comptime target.toCpuArch() == .x86_64) {
-                self.codegen.stack_offset = -CodeGen.CALLEE_SAVED_AREA_SIZE;
-            } else {
-                // aarch64: FP-relative addressing
-                // Reserve space for: FP/LR (16 bytes) + callee-saved area
-                self.codegen.stack_offset = 16 + CodeGen.CALLEE_SAVED_AREA_SIZE;
+            switch (isa) {
+                .x86_64 => {
+                    self.codegen.stack_offset = -CodeGen.CALLEE_SAVED_AREA_SIZE;
+                },
+                .aarch64 => {
+                    // aarch64: FP-relative addressing
+                    // Reserve space for: FP/LR (16 bytes) + callee-saved area
+                    self.codegen.stack_offset = 16 + CodeGen.CALLEE_SAVED_AREA_SIZE;
+                },
             }
 
             // Track where the body starts (prologue will be prepended before this)
@@ -1730,17 +1705,18 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
             // Save the result pointer to a callee-saved register before
             // generating code that might call procedures (which would clobber it).
-            const result_ptr_save_reg = if (comptime target.toCpuArch() == .aarch64)
-                aarch64.GeneralReg.X19
-            else
-                x86_64.GeneralReg.RBX;
+            const result_ptr_save_reg = switch (isa) {
+                .aarch64 => aarch64.GeneralReg.X19,
+                .x86_64 => x86_64.GeneralReg.RBX,
+            };
 
-            const arg0_reg = if (comptime target.toCpuArch() == .aarch64)
-                aarch64.GeneralReg.X0
-            else if (comptime target.isWindows())
-                x86_64.GeneralReg.RCX
-            else
-                x86_64.GeneralReg.RDI;
+            const arg0_reg = switch (isa) {
+                .aarch64 => aarch64.GeneralReg.X0,
+                .x86_64 => if (comptime machine_abi.isWindows())
+                    x86_64.GeneralReg.RCX
+                else
+                    x86_64.GeneralReg.RDI,
+            };
 
             try self.emitMovRegReg(result_ptr_save_reg, arg0_reg);
 
@@ -1754,16 +1730,19 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
             // Remove roc_ops and result_ptr registers from callee_saved_available
             // so the register allocator never uses them as temporaries.
-            if (comptime target.toCpuArch() == .aarch64) {
-                self.codegen.callee_saved_available &= ~(@as(u32, 1) << @backingInt(aarch64.GeneralReg.X20));
-                self.codegen.callee_saved_available &= ~(@as(u32, 1) << @backingInt(aarch64.GeneralReg.X19));
-            } else {
-                self.codegen.callee_saved_available &= ~(@as(u32, 1) << @backingInt(x86_64.GeneralReg.R12));
-                self.codegen.callee_saved_available &= ~(@as(u32, 1) << @backingInt(x86_64.GeneralReg.RBX));
+            switch (isa) {
+                .aarch64 => {
+                    self.codegen.callee_saved_available &= ~(@as(u32, 1) << @backingInt(aarch64.GeneralReg.X20));
+                    self.codegen.callee_saved_available &= ~(@as(u32, 1) << @backingInt(aarch64.GeneralReg.X19));
+                },
+                .x86_64 => {
+                    self.codegen.callee_saved_available &= ~(@as(u32, 1) << @backingInt(x86_64.GeneralReg.R12));
+                    self.codegen.callee_saved_available &= ~(@as(u32, 1) << @backingInt(x86_64.GeneralReg.RBX));
+                },
             }
 
             const root_proc = try self.compiledProcForId(root_proc_id);
-            const final_result = try self.generateCallToCompiledProc(root_proc, &.{}, &.{}, result_layout, null);
+            const final_result = try self.generateCallToCompiledProc(root_proc, &.{}, &.{}, result_layout);
             const actual_ret_layout = result_layout;
 
             // If the root never returns, the trap path has already been emitted and
@@ -1778,10 +1757,10 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             // Emit epilogue using DeferredFrameBuilder with actual stack usage
             const body_epilogue_offset = self.codegen.currentOffset();
             {
-                const actual_locals: u32 = if (comptime target.toCpuArch() == .aarch64)
-                    @intCast(self.codegen.stack_offset - 16 - CodeGen.CALLEE_SAVED_AREA_SIZE)
-                else
-                    @intCast(-self.codegen.stack_offset - CodeGen.CALLEE_SAVED_AREA_SIZE);
+                const actual_locals: u32 = switch (isa) {
+                    .aarch64 => @intCast(self.codegen.stack_offset - 16 - CodeGen.CALLEE_SAVED_AREA_SIZE),
+                    .x86_64 => @intCast(-self.codegen.stack_offset - CodeGen.CALLEE_SAVED_AREA_SIZE),
+                };
                 var builder = CodeGen.DeferredFrameBuilder.init();
                 builder.setCalleeSavedMask(self.codegen.callee_saved_used);
                 builder.setStackSize(actual_locals);
@@ -1796,19 +1775,22 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             const prologue_at = self.codegen.currentOffset();
             var root_stack_alloc: u32 = 0;
             var root_frame_size: u32 = 0;
-            if (comptime target.toCpuArch() == .x86_64) {
-                const actual_locals_x86: u32 = @intCast(-self.codegen.stack_offset - CodeGen.CALLEE_SAVED_AREA_SIZE);
-                try self.codegen.emitPrologueWithAlloc(actual_locals_x86);
-                root_stack_alloc = actual_locals_x86;
-                root_frame_size = actual_locals_x86;
-            } else {
-                const actual_locals: u32 = @intCast(self.codegen.stack_offset - 16 - CodeGen.CALLEE_SAVED_AREA_SIZE);
-                var frame_builder = CodeGen.DeferredFrameBuilder.init();
-                frame_builder.setCalleeSavedMask(self.codegen.callee_saved_used);
-                frame_builder.setStackSize(actual_locals);
-                _ = try frame_builder.emitPrologue(&self.codegen.emit);
-                root_stack_alloc = actual_locals;
-                root_frame_size = frame_builder.actual_stack_alloc;
+            switch (isa) {
+                .x86_64 => {
+                    const actual_locals_x86: u32 = @intCast(-self.codegen.stack_offset - CodeGen.CALLEE_SAVED_AREA_SIZE);
+                    try self.codegen.emitPrologueWithAlloc(actual_locals_x86);
+                    root_stack_alloc = actual_locals_x86;
+                    root_frame_size = actual_locals_x86;
+                },
+                .aarch64 => {
+                    const actual_locals: u32 = @intCast(self.codegen.stack_offset - 16 - CodeGen.CALLEE_SAVED_AREA_SIZE);
+                    var frame_builder = CodeGen.DeferredFrameBuilder.init();
+                    frame_builder.setCalleeSavedMask(self.codegen.callee_saved_used);
+                    frame_builder.setStackSize(actual_locals);
+                    _ = try frame_builder.emitPrologue(&self.codegen.emit);
+                    root_stack_alloc = actual_locals;
+                    root_frame_size = frame_builder.actual_stack_alloc;
+                },
             }
             const prologue_size = try self.placeDeferredPrologue(body_start, prologue_at);
 
@@ -1818,11 +1800,14 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             }
 
             // Root-body direct calls and nested helper offsets shift with the prepended prologue.
-            try self.shiftNestedCompiledRcHelperOffsets(body_start, body_end, prologue_size, std.math.maxInt(u64));
+            try self.shiftNestedCompiledRcHelperOffsets(body_start, body_end, prologue_size, null);
             self.shiftPendingPatches(body_start, body_end, prologue_size);
             self.shiftPendingMessageAddrs(body_start, body_end, prologue_size);
             self.shiftPendingRcRefs(body_start, body_end, prologue_size);
-            if (comptime target.toCpuArch() == .aarch64) try self.codegen.shiftBranchSites(body_start, body_end, prologue_size);
+            switch (isa) {
+                .aarch64 => try self.codegen.shiftBranchSites(body_start, body_end, prologue_size),
+                .x86_64 => {},
+            }
             self.repatchInternalCalls(body_start, body_end, prologue_size, body_start);
             self.repatchInternalAddrPatches(body_start, body_end, prologue_size, body_start);
 
@@ -1858,41 +1843,44 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
         /// Reserve argument registers so they don't get allocated for temporaries
         fn reserveArgumentRegisters(self: *Self) void {
-            if (comptime target.toCpuArch() == .aarch64) {
-                // Clear X0 and X1 from the free register mask
-                // X0 = bit 0, X1 = bit 1
-                self.codegen.free_general &= ~@as(u32, 0b11);
-                // Reserve X19 (result pointer) and X20 (RocOps pointer) - both callee-saved
-                // Must mark as used so they get saved/restored in prologue/epilogue
-                const x19_bit = @as(u32, 1) << @backingInt(aarch64.GeneralReg.X19);
-                const x20_bit = @as(u32, 1) << @backingInt(aarch64.GeneralReg.X20);
-                self.codegen.callee_saved_available &= ~(x19_bit | x20_bit);
-                self.codegen.callee_saved_used |= @as(u32, 1) << @backingInt(aarch64.GeneralReg.X19);
-                self.codegen.callee_saved_used |= @as(u32, 1) << @backingInt(aarch64.GeneralReg.X20);
-            } else if (comptime target.isWindows()) {
-                // Windows x64: Clear RCX and RDX from the free register mask
-                const rcx_bit = @as(u32, 1) << @backingInt(x86_64.GeneralReg.RCX);
-                const rdx_bit = @as(u32, 1) << @backingInt(x86_64.GeneralReg.RDX);
-                self.codegen.free_general &= ~(rcx_bit | rdx_bit);
-                // Reserve RBX (result pointer) and R12 (RocOps pointer) - both callee-saved
-                // Must mark as used so they get saved/restored in prologue/epilogue
-                const rbx_bit = @as(u32, 1) << @backingInt(x86_64.GeneralReg.RBX);
-                const r12_bit = @as(u32, 1) << @backingInt(x86_64.GeneralReg.R12);
-                self.codegen.callee_saved_available &= ~(rbx_bit | r12_bit);
-                self.codegen.callee_saved_used |= @as(u16, 1) << @backingInt(x86_64.GeneralReg.RBX);
-                self.codegen.callee_saved_used |= @as(u16, 1) << @backingInt(x86_64.GeneralReg.R12);
-            } else {
-                // System V (Linux, macOS): Clear RDI and RSI from the free register mask
-                const rdi_bit = @as(u32, 1) << @backingInt(x86_64.GeneralReg.RDI);
-                const rsi_bit = @as(u32, 1) << @backingInt(x86_64.GeneralReg.RSI);
-                self.codegen.free_general &= ~(rdi_bit | rsi_bit);
-                // Reserve RBX (result pointer) and R12 (RocOps pointer) - both callee-saved
-                // Must mark as used so they get saved/restored in prologue/epilogue
-                const rbx_bit = @as(u32, 1) << @backingInt(x86_64.GeneralReg.RBX);
-                const r12_bit = @as(u32, 1) << @backingInt(x86_64.GeneralReg.R12);
-                self.codegen.callee_saved_available &= ~(rbx_bit | r12_bit);
-                self.codegen.callee_saved_used |= @as(u16, 1) << @backingInt(x86_64.GeneralReg.RBX);
-                self.codegen.callee_saved_used |= @as(u16, 1) << @backingInt(x86_64.GeneralReg.R12);
+            switch (isa) {
+                .aarch64 => {
+                    // Clear X0 and X1 from the free register mask
+                    // X0 = bit 0, X1 = bit 1
+                    self.codegen.free_general &= ~@as(u32, 0b11);
+                    // Reserve X19 (result pointer) and X20 (RocOps pointer) - both callee-saved
+                    // Must mark as used so they get saved/restored in prologue/epilogue
+                    const x19_bit = @as(u32, 1) << @backingInt(aarch64.GeneralReg.X19);
+                    const x20_bit = @as(u32, 1) << @backingInt(aarch64.GeneralReg.X20);
+                    self.codegen.callee_saved_available &= ~(x19_bit | x20_bit);
+                    self.codegen.callee_saved_used |= @as(u32, 1) << @backingInt(aarch64.GeneralReg.X19);
+                    self.codegen.callee_saved_used |= @as(u32, 1) << @backingInt(aarch64.GeneralReg.X20);
+                },
+                .x86_64 => if (comptime machine_abi.isWindows()) {
+                    // Windows x64: Clear RCX and RDX from the free register mask
+                    const rcx_bit = @as(u32, 1) << @backingInt(x86_64.GeneralReg.RCX);
+                    const rdx_bit = @as(u32, 1) << @backingInt(x86_64.GeneralReg.RDX);
+                    self.codegen.free_general &= ~(rcx_bit | rdx_bit);
+                    // Reserve RBX (result pointer) and R12 (RocOps pointer) - both callee-saved
+                    // Must mark as used so they get saved/restored in prologue/epilogue
+                    const rbx_bit = @as(u32, 1) << @backingInt(x86_64.GeneralReg.RBX);
+                    const r12_bit = @as(u32, 1) << @backingInt(x86_64.GeneralReg.R12);
+                    self.codegen.callee_saved_available &= ~(rbx_bit | r12_bit);
+                    self.codegen.callee_saved_used |= @as(u16, 1) << @backingInt(x86_64.GeneralReg.RBX);
+                    self.codegen.callee_saved_used |= @as(u16, 1) << @backingInt(x86_64.GeneralReg.R12);
+                } else {
+                    // System V (Linux, macOS): Clear RDI and RSI from the free register mask
+                    const rdi_bit = @as(u32, 1) << @backingInt(x86_64.GeneralReg.RDI);
+                    const rsi_bit = @as(u32, 1) << @backingInt(x86_64.GeneralReg.RSI);
+                    self.codegen.free_general &= ~(rdi_bit | rsi_bit);
+                    // Reserve RBX (result pointer) and R12 (RocOps pointer) - both callee-saved
+                    // Must mark as used so they get saved/restored in prologue/epilogue
+                    const rbx_bit = @as(u32, 1) << @backingInt(x86_64.GeneralReg.RBX);
+                    const r12_bit = @as(u32, 1) << @backingInt(x86_64.GeneralReg.R12);
+                    self.codegen.callee_saved_available &= ~(rbx_bit | r12_bit);
+                    self.codegen.callee_saved_used |= @as(u16, 1) << @backingInt(x86_64.GeneralReg.RBX);
+                    self.codegen.callee_saved_used |= @as(u16, 1) << @backingInt(x86_64.GeneralReg.R12);
+                },
             }
         }
 
@@ -2090,10 +2078,13 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     try self.codegen.emitLoadImm(tag_reg, seamless_slice_tag);
                     try self.codegen.emitAnd(.w64, tag_reg, tag_reg, cap_reg);
                     try self.emitCmpImm(tag_reg, 0);
-                    if (comptime target.toCpuArch() == .aarch64) {
-                        try self.codegen.emit.csel(.w64, result_reg, len_reg, result_reg, .ne);
-                    } else {
-                        try self.codegen.emit.cmovcc(.not_equal, .w64, result_reg, len_reg);
+                    switch (isa) {
+                        .aarch64 => {
+                            try self.codegen.emit.csel(.w64, result_reg, len_reg, result_reg, .ne);
+                        },
+                        .x86_64 => {
+                            try self.codegen.emit.cmovcc(.not_equal, .w64, result_reg, len_reg);
+                        },
                     }
 
                     return .{ .general_reg = result_reg };
@@ -2110,9 +2101,14 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     const list_abi = builtinInternalListAbi(ls, "dev.list_with_capacity.builtin_list_abi", ll.ret_layout);
 
                     // Zero-width elements need no storage, so a reservation
-                    // allocates nothing and the result stays the empty list.
+                    // allocates nothing and the capacity alone records it.
                     if (list_abi.elem_size_align.size == 0) {
-                        return self.emitZstList(null);
+                        const count_off = try self.ensureOnStack(capacity_loc, 8);
+                        const count_reg = try self.allocTempGeneral();
+                        defer self.codegen.freeGeneral(count_reg);
+                        try self.emitLoad(.w64, count_reg, frame_ptr, count_off);
+                        try self.emitBoundZstCapacity(count_reg);
+                        return self.emitZstListWithCapacity(null, .{ .at_least = count_reg });
                     }
 
                     // Allocate stack space for result (RocList)
@@ -2165,7 +2161,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                             .scalar,
                             .box,
                             .box_of_zst,
-                            .erased_box,
                             .struct_,
                             .closure,
                             .erased_callable,
@@ -2173,6 +2168,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                             .hole,
                             .tag_union,
                             .ptr,
+                            .dynamic,
                             => {
                                 base.invariant(
                                     "LIR/codegen invariant violated: list_append first argument must have list/list_of_zst layout, got {s}",
@@ -2187,7 +2183,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                         .scalar,
                         .box,
                         .box_of_zst,
-                        .erased_box,
                         .struct_,
                         .closure,
                         .erased_callable,
@@ -2195,6 +2190,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                         .hole,
                         .tag_union,
                         .ptr,
+                        .dynamic,
                         => unreachable, // the ret_layout check above rejects every non-list layout
                     };
 
@@ -2227,11 +2223,11 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                         => unexpectedLocation("list_append_unsafe list", list_loc),
                     };
 
-                    // Ensure element is on stack
-                    const elem_offset: i32 = if (is_zst)
-                        self.codegen.allocStackSlot(1)
-                    else
-                        try self.ensureOnStack(elem_loc, elem_size_align.size);
+                    // A zero-width element has no bytes to write, so appending
+                    // one only bumps the length.
+                    if (is_zst) return self.emitZstListOneLonger(list_offset);
+
+                    const elem_offset: i32 = try self.ensureOnStack(elem_loc, elem_size_align.size);
 
                     // Allocate result slot (RocList)
                     const result_offset = self.codegen.allocStackSlot(roc_list_size);
@@ -2242,7 +2238,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     try builder.addLeaArg(frame_ptr, result_offset);
                     try builder.addListBytesLenCapMemArgs(frame_ptr, list_offset);
                     try builder.addLeaArg(frame_ptr, elem_offset);
-                    try builder.addImmArg(if (is_zst) 0 else @as(i64, @intCast(elem_size_align.size)));
+                    try builder.addImmArg(@as(i64, @intCast(elem_size_align.size)));
                     try self.callBuiltin(&builder, LowLevelBuiltins.listOp(.list_append_unsafe));
 
                     // Return as .list_stack so recursive calls properly detect this as a list argument
@@ -2253,12 +2249,8 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     // layout supplies the width, and the Roc wrapper has already
                     // bounds-checked, so this is address arithmetic plus one
                     // sized load.
-                    if (comptime arch.endian() == .big) {
-                        // A plain load would read the bytes in the wrong order, and
-                        // neither emitter has a byte-swap yet. Fail loudly rather
-                        // than silently disagreeing with every other backend.
-                        @compileError("num_from_le_bytes_unchecked needs a byte-swap on big-endian targets");
-                    }
+                    // A plain load reads the bytes in order because every
+                    // target is little-endian (asserted at the top of LirCodeGen).
                     std.debug.assert(args.len >= 2);
                     const list_loc, const index_loc = try self.emitValueLocals(2, args);
 
@@ -2314,6 +2306,16 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     std.debug.assert(args.len >= 2);
                     const list_loc, const index_loc = try self.emitValueLocals(2, args);
 
+                    if (builtin.mode == .debug) {
+                        const index_layout = self.valueLayout(GuardedList.at(args, 1));
+                        if (index_layout != .u64) {
+                            base.invariant(
+                                "LIR/codegen invariant violated: list_get_unsafe index must have U64 layout, got {d}",
+                                .{@backingInt(index_layout)},
+                            );
+                        }
+                    }
+
                     // Get base offset of list struct
                     const list_base: i32 = listStructOffset(list_loc);
 
@@ -2326,7 +2328,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                         .scalar,
                         .box,
                         .box_of_zst,
-                        .erased_box,
                         .struct_,
                         .closure,
                         .erased_callable,
@@ -2334,6 +2335,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                         .hole,
                         .tag_union,
                         .ptr,
+                        .dynamic,
                         => {
                             base.invariant(
                                 "LIR/codegen invariant violated: list_get argument must have list/list_of_zst layout, got {s}",
@@ -2347,8 +2349,8 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                         const elem_layout_val = ls.getLayout(list_elem_layout);
                         const ret_list_like = ret_layout_val.tag == .list or ret_layout_val.tag == .list_of_zst;
                         const elem_list_like = elem_layout_val.tag == .list or elem_layout_val.tag == .list_of_zst;
-                        const ret_box_like = ret_layout_val.tag == .box or ret_layout_val.tag == .box_of_zst or ret_layout_val.tag == .erased_box;
-                        const elem_box_like = elem_layout_val.tag == .box or elem_layout_val.tag == .box_of_zst or elem_layout_val.tag == .erased_box;
+                        const ret_box_like = ret_layout_val.tag == .box or ret_layout_val.tag == .box_of_zst;
+                        const elem_box_like = elem_layout_val.tag == .box or elem_layout_val.tag == .box_of_zst;
 
                         if (!(ret_list_like and elem_list_like) and !(ret_box_like and elem_box_like)) {
                             base.invariant(
@@ -2381,22 +2383,14 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                             const off = s.offset;
                             try self.codegen.emitLoadStack(.w64, index_reg, off);
                         },
-                        .stack_i128 => |off| {
-                            // Dec/i128 index - just load the low 64 bits as U64
-                            try self.codegen.emitLoadStack(.w64, index_reg, off);
-                        },
-                        .immediate_i128 => |imm| {
-                            const val = imm.get();
-                            // i128 immediate - truncate to 64 bits for index
-                            const low: u64 = @truncate(@as(u128, @bitCast(val)));
-                            try self.codegen.emitLoadImm(index_reg, @bitCast(low));
-                        },
                         .float_reg,
                         .vector_reg,
+                        .stack_i128,
                         .stack_str,
                         .list_stack,
                         .immediate_f32,
                         .immediate_f64,
+                        .immediate_i128,
                         .noreturn,
                         => unexpectedLocation("list_get_unsafe index", index_loc),
                     }
@@ -2483,7 +2477,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     self.codegen.freeGeneral(tmp);
                     return .{ .list_stack = .{ .struct_offset = result_offset, .data_offset = 0, .num_elements = 0 } };
                 },
-                .list_map_extract_unsafe => {
+                .list_map_extract_unsafe, .list_move_out_unsafe => {
                     // list_map_extract_unsafe(list, index) -> element of the input
                     // type. The list local already carries the output element type,
                     // so the result layout supplies both the copy size and the
@@ -2592,29 +2586,19 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     const list_b_off = try self.ensureOnStack(list_b_loc, roc_list_size);
 
                     // Zero-sized elements have no bytes to concatenate, so the
-                    // result carries only the summed length and owns no
-                    // allocation: null data pointer and a stored capacity of zero.
+                    // result is the first list grown in place by the length
+                    // of the second.
                     if (list_abi.elem_size_align.size == 0) {
-                        const zst_result_offset = self.codegen.allocStackSlot(roc_list_size);
-                        const zst_len_reg, const zst_rhs_len_reg, const zst_zero_reg = try self.allocTempGenerals(3);
-                        try self.emitLoad(.w64, zst_len_reg, frame_ptr, list_a_off + list_len_offset);
-                        try self.emitLoad(.w64, zst_rhs_len_reg, frame_ptr, list_b_off + list_len_offset);
-                        try self.codegen.emitAdd(.w64, zst_len_reg, zst_len_reg, zst_rhs_len_reg);
-                        try self.codegen.emitLoadImm(zst_zero_reg, 0);
-                        try self.emitStore(.w64, frame_ptr, zst_result_offset + list_bytes_offset, zst_zero_reg);
-                        try self.emitStore(.w64, frame_ptr, zst_result_offset + list_len_offset, zst_len_reg);
-                        try self.emitStore(.w64, frame_ptr, zst_result_offset + list_capacity_offset, zst_zero_reg);
-                        self.freeGenerals(.{ zst_zero_reg, zst_rhs_len_reg, zst_len_reg });
-                        return .{ .list_stack = .{ .struct_offset = zst_result_offset, .data_offset = 0, .num_elements = 0 } };
+                        return self.emitZstListGrownBy(list_a_off, list_b_off + list_len_offset);
                     }
 
                     const result_offset = self.codegen.allocStackSlot(roc_list_size);
                     // Concat passes both lists' update modes.
-                    const rc = try self.listElemRc(list_abi, .incref_and_decref, &.{ GuardedList.at(args, 0), GuardedList.at(args, 1) }, ll.target);
+                    const rc = try self.listElemCallbacks(list_abi, .incref_and_decref);
                     try self.callListBuiltin(list_abi, rc, &.{
                         .{ .lea = result_offset }, .{ .list = list_a_off }, .{ .list = list_b_off },
                         .elem_abi,                 .elem_rc,                .{ .imm = @intCast(ll.unique_args & 0b11) },
-                    }, LowLevelBuiltins.listOp(.list_concat), .list_concat);
+                    }, LowLevelBuiltins.listOp(.list_concat));
                     return listStackAt(result_offset);
                 },
                 .list_append_range_within => {
@@ -2629,11 +2613,16 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     const list_off = try self.ensureOnStack(list_loc, roc_list_size);
                     const start_off = try self.ensureOnStack(start_loc, 8);
                     const count_off = try self.ensureOnStack(count_loc, 8);
+                    // Zero-width elements have no bytes to copy, so the list
+                    // only grows by the count.
+                    if (list_abi.elem_size_align.size == 0) {
+                        return self.emitZstListGrownBy(list_off, count_off);
+                    }
                     const result_offset = self.codegen.allocStackSlot(roc_list_size);
-                    try self.callListBuiltin(list_abi, .{ .callbacks = try self.listElemCallbacks(list_abi, .incref_and_decref) }, &.{
+                    try self.callListBuiltin(list_abi, try self.listElemCallbacks(list_abi, .incref_and_decref), &.{
                         .{ .lea = result_offset }, .{ .list = list_off }, .{ .mem = start_off },                            .{ .mem = count_off },
                         .elem_abi,                 .elem_rc,              .{ .imm = updateModeImmForArg0(ll.unique_args) },
-                    }, LowLevelBuiltins.listOp(.list_append_range_within), null);
+                    }, LowLevelBuiltins.listOp(.list_append_range_within));
                     return listStackAt(result_offset);
                 },
                 .list_copy_range_within => {
@@ -2650,10 +2639,10 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     const src_off = try self.ensureOnStack(src_loc, 8);
                     const count_off = try self.ensureOnStack(count_loc, 8);
                     const result_offset = self.codegen.allocStackSlot(roc_list_size);
-                    try self.callListBuiltin(list_abi, .{ .callbacks = try self.listElemCallbacks(list_abi, .incref_and_decref) }, &.{
+                    try self.callListBuiltin(list_abi, try self.listElemCallbacks(list_abi, .incref_and_decref), &.{
                         .{ .lea = result_offset }, .{ .list = list_off }, .{ .mem = dest_off }, .{ .mem = src_off },
                         .{ .mem = count_off },     .elem_abi,             .elem_rc,
-                    }, LowLevelBuiltins.listOp(.list_copy_range_within), null);
+                    }, LowLevelBuiltins.listOp(.list_copy_range_within));
                     return listStackAt(result_offset);
                 },
                 .list_append_range_within_unsafe => {
@@ -2668,11 +2657,16 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     const list_off = try self.ensureOnStack(list_loc, roc_list_size);
                     const start_off = try self.ensureOnStack(start_loc, 8);
                     const count_off = try self.ensureOnStack(count_loc, 8);
+                    // Zero-width elements have no bytes to copy, so the list
+                    // only grows by the count.
+                    if (list_abi.elem_size_align.size == 0) {
+                        return self.emitZstListGrownBy(list_off, count_off);
+                    }
                     const result_offset = self.codegen.allocStackSlot(roc_list_size);
-                    try self.callListBuiltin(list_abi, .{ .callbacks = try self.listElemCallbacks(list_abi, .incref) }, &.{
+                    try self.callListBuiltin(list_abi, try self.listElemCallbacks(list_abi, .incref), &.{
                         .{ .lea = result_offset },                           .{ .list = list_off }, .{ .mem = start_off }, .{ .mem = count_off },
                         .{ .imm = @intCast(list_abi.elem_size_align.size) }, .elem_rc,
-                    }, LowLevelBuiltins.listOp(.list_append_range_within_unsafe), null);
+                    }, LowLevelBuiltins.listOp(.list_append_range_within_unsafe));
                     return listStackAt(result_offset);
                 },
                 .list_owned_unique => {
@@ -2747,12 +2741,17 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     const src_off = try self.ensureOnStack(src_loc, roc_list_size);
                     const start_off = try self.ensureOnStack(start_loc, 8);
                     const len_off = try self.ensureOnStack(len_loc, 8);
+                    // Zero-width elements have no bytes to copy, so the list
+                    // only grows by the count.
+                    if (list_abi.elem_size_align.size == 0) {
+                        return self.emitZstListGrownBy(list_off, len_off);
+                    }
                     const result_offset = self.codegen.allocStackSlot(roc_list_size);
-                    const rc = try self.listElemRc(list_abi, .incref_and_decref, &.{ GuardedList.at(args, 0), GuardedList.at(args, 1) }, ll.target);
+                    const rc = try self.listElemCallbacks(list_abi, .incref_and_decref);
                     try self.callListBuiltin(list_abi, rc, &.{
                         .{ .lea = result_offset }, .{ .list = list_off }, .{ .list = src_off }, .{ .mem = start_off },
                         .{ .mem = len_off },       .elem_abi,             .elem_rc,             .{ .imm = updateModeImmForArg0(ll.unique_args) },
-                    }, LowLevelBuiltins.listOp(.list_append_sublist), .list_append_sublist);
+                    }, LowLevelBuiltins.listOp(.list_append_sublist));
                     return listStackAt(result_offset);
                 },
                 .list_prepend => {
@@ -2774,28 +2773,12 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
                     const elem_off = try self.ensureOnStack(elem_loc, list_abi.elem_size_align.size);
                     const result_offset = self.codegen.allocStackSlot(roc_list_size);
-                    const rc = try self.listElemRc(list_abi, .incref_and_decref, &.{GuardedList.at(args, 0)}, ll.target);
+                    const rc = try self.listElemCallbacks(list_abi, .incref_and_decref);
                     try self.callListBuiltin(list_abi, rc, &.{
                         .{ .lea = result_offset },                           .{ .list = list_off }, .{ .imm = @intCast(list_abi.alignment_bytes) },   .{ .lea = elem_off },
                         .{ .imm = @intCast(list_abi.elem_size_align.size) }, .elem_rc,              .{ .imm = updateModeImmForArg0(ll.unique_args) },
-                    }, LowLevelBuiltins.listOp(.list_prepend), .list_prepend);
+                    }, LowLevelBuiltins.listOp(.list_prepend));
                     return listStackAt(result_offset);
-                },
-                .list_take_first => {
-                    // list_take_first(list, n) -> List  (sublist from 0 with n elements)
-                    expectArgCount(ll.op, args, 2);
-                    const list_local = GuardedList.at(args, 0);
-                    const list_loc = try self.emitValueLocal(list_local);
-                    const n_loc = try self.emitValueLocal(GuardedList.at(args, 1));
-                    return try self.callListSublist(ll, list_local, list_loc, n_loc, .take_first);
-                },
-                .list_take_last => {
-                    // list_take_last(list, n) -> List  (sublist from len - n to end)
-                    expectArgCount(ll.op, args, 2);
-                    const list_local = GuardedList.at(args, 0);
-                    const list_loc = try self.emitValueLocal(list_local);
-                    const n_loc = try self.emitValueLocal(GuardedList.at(args, 1));
-                    return try self.callListSublist(ll, list_local, list_loc, n_loc, .take_last);
                 },
                 // Safe integer widening (signed source -> larger signed target)
                 .i8_to_i16,
@@ -2924,14 +2907,17 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                         ll.op == .i32_to_f32 or
                         ll.op == .i64_to_f32;
                     const freg = try self.allocTempFloat();
-                    if (comptime target.toCpuArch() == .aarch64) {
-                        try self.codegen.emit.scvtfFloatFromGen(if (is_f32) .single else .double, freg, src_reg, .w64);
-                    } else {
-                        if (is_f32) {
-                            try self.codegen.emit.cvtsi2ssRegReg(.w64, freg, src_reg);
-                        } else {
-                            try self.codegen.emit.cvtsi2sdRegReg(.w64, freg, src_reg);
-                        }
+                    switch (isa) {
+                        .aarch64 => {
+                            try self.codegen.emit.scvtfFloatFromGen(if (is_f32) .single else .double, freg, src_reg, .w64);
+                        },
+                        .x86_64 => {
+                            if (is_f32) {
+                                try self.codegen.emit.cvtsi2ssRegReg(.w64, freg, src_reg);
+                            } else {
+                                try self.codegen.emit.cvtsi2sdRegReg(.w64, freg, src_reg);
+                            }
+                        },
                     }
                     self.codegen.freeGeneral(src_reg);
                     return .{ .float_reg = .{ .reg = freg, .width = if (is_f32) .f32 else .f64 } };
@@ -2961,14 +2947,17 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                         ll.op == .u16_to_f32 or
                         ll.op == .u32_to_f32;
                     const freg = try self.allocTempFloat();
-                    if (comptime target.toCpuArch() == .aarch64) {
-                        try self.codegen.emit.scvtfFloatFromGen(if (is_f32) .single else .double, freg, src_reg, .w64);
-                    } else {
-                        if (is_f32) {
-                            try self.codegen.emit.cvtsi2ssRegReg(.w64, freg, src_reg);
-                        } else {
-                            try self.codegen.emit.cvtsi2sdRegReg(.w64, freg, src_reg);
-                        }
+                    switch (isa) {
+                        .aarch64 => {
+                            try self.codegen.emit.scvtfFloatFromGen(if (is_f32) .single else .double, freg, src_reg, .w64);
+                        },
+                        .x86_64 => {
+                            if (is_f32) {
+                                try self.codegen.emit.cvtsi2ssRegReg(.w64, freg, src_reg);
+                            } else {
+                                try self.codegen.emit.cvtsi2sdRegReg(.w64, freg, src_reg);
+                            }
+                        },
                     }
                     self.codegen.freeGeneral(src_reg);
                     return .{ .float_reg = .{ .reg = freg, .width = if (is_f32) .f32 else .f64 } };
@@ -2985,60 +2974,63 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     const freg = try self.allocTempFloat();
                     const is_f32 = ll.op == .u64_to_f32;
 
-                    if (comptime target.toCpuArch() == .aarch64) {
-                        // UCVTF handles unsigned integers directly
-                        try self.codegen.emit.ucvtfFloatFromGen(if (is_f32) .single else .double, freg, src_reg, .w64);
-                    } else {
-                        // x86_64 has no unsigned int-to-float instruction.
-                        // If the high bit is clear (value < 2^63), CVTSI2SD works directly.
-                        // If set, we halve the value, convert, and double.
-                        //   test src, src
-                        //   js .large
-                        //   cvtsi2sd freg, src
-                        //   jmp .done
-                        // .large:
-                        //   mov tmp, src
-                        //   shr tmp, 1
-                        //   and src, 1
-                        //   or tmp, src
-                        //   cvtsi2sd freg, tmp
-                        //   addsd freg, freg
-                        // .done:
+                    switch (isa) {
+                        .aarch64 => {
+                            // UCVTF handles unsigned integers directly
+                            try self.codegen.emit.ucvtfFloatFromGen(if (is_f32) .single else .double, freg, src_reg, .w64);
+                        },
+                        .x86_64 => {
+                            // x86_64 has no unsigned int-to-float instruction.
+                            // If the high bit is clear (value < 2^63), CVTSI2SD works directly.
+                            // If set, we halve the value, convert, and double.
+                            //   test src, src
+                            //   js .large
+                            //   cvtsi2sd freg, src
+                            //   jmp .done
+                            // .large:
+                            //   mov tmp, src
+                            //   shr tmp, 1
+                            //   and src, 1
+                            //   or tmp, src
+                            //   cvtsi2sd freg, tmp
+                            //   addsd freg, freg
+                            // .done:
 
-                        // test src_reg, src_reg (sets SF if high bit is 1)
-                        try self.codegen.emit.testRegReg(.w64, src_reg, src_reg);
-                        // JS .large
-                        const large_patch = try self.codegen.emitCondJump(.sign);
+                            // test src_reg, src_reg (sets SF if high bit is 1)
+                            try self.codegen.emit.testRegReg(.w64, src_reg, src_reg);
+                            // JS .large
+                            const large_patch = try self.codegen.emitCondJump(.sign);
 
-                        // Small path: value fits in i64
-                        if (is_f32)
-                            try self.codegen.emit.cvtsi2ssRegReg(.w64, freg, src_reg)
-                        else
-                            try self.codegen.emit.cvtsi2sdRegReg(.w64, freg, src_reg);
-                        const done_patch = try self.codegen.emitJump();
+                            // Small path: value fits in i64
+                            if (is_f32)
+                                try self.codegen.emit.cvtsi2ssRegReg(.w64, freg, src_reg)
+                            else
+                                try self.codegen.emit.cvtsi2sdRegReg(.w64, freg, src_reg);
+                            const done_patch = try self.codegen.emitJump();
 
-                        // .large:
-                        try self.codegen.patchJump(large_patch, self.codegen.currentOffset());
-                        const tmp_reg = try self.allocTempGeneral();
-                        try self.codegen.emit.movRegReg(.w64, tmp_reg, src_reg);
-                        // shr tmp, 1
-                        try self.codegen.emit.shrRegImm8(.w64, tmp_reg, 1);
-                        // and src, 1
-                        try self.codegen.emit.andRegImm8(src_reg, 1);
-                        // or tmp, src
-                        try self.codegen.emit.orRegReg(.w64, tmp_reg, src_reg);
-                        // cvtsi2sd freg, tmp
-                        if (is_f32) {
-                            try self.codegen.emit.cvtsi2ssRegReg(.w64, freg, tmp_reg);
-                            try self.codegen.emit.addssRegReg(freg, freg);
-                        } else {
-                            try self.codegen.emit.cvtsi2sdRegReg(.w64, freg, tmp_reg);
-                            try self.codegen.emit.addsdRegReg(freg, freg);
-                        }
-                        self.codegen.freeGeneral(tmp_reg);
+                            // .large:
+                            try self.codegen.patchJump(large_patch, self.codegen.currentOffset());
+                            const tmp_reg = try self.allocTempGeneral();
+                            try self.codegen.emit.movRegReg(.w64, tmp_reg, src_reg);
+                            // shr tmp, 1
+                            try self.codegen.emit.shrRegImm8(.w64, tmp_reg, 1);
+                            // and src, 1
+                            try self.codegen.emit.andRegImm8(src_reg, 1);
+                            // or tmp, src
+                            try self.codegen.emit.orRegReg(.w64, tmp_reg, src_reg);
+                            // cvtsi2sd freg, tmp
+                            if (is_f32) {
+                                try self.codegen.emit.cvtsi2ssRegReg(.w64, freg, tmp_reg);
+                                try self.codegen.emit.addssRegReg(freg, freg);
+                            } else {
+                                try self.codegen.emit.cvtsi2sdRegReg(.w64, freg, tmp_reg);
+                                try self.codegen.emit.addsdRegReg(freg, freg);
+                            }
+                            self.codegen.freeGeneral(tmp_reg);
 
-                        // .done:
-                        try self.codegen.patchJump(done_patch, self.codegen.currentOffset());
+                            // .done:
+                            try self.codegen.patchJump(done_patch, self.codegen.currentOffset());
+                        },
                     }
                     self.codegen.freeGeneral(src_reg);
                     return .{ .float_reg = .{ .reg = freg, .width = if (is_f32) .f32 else .f64 } };
@@ -3054,17 +3046,20 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     const dst_width: FloatWidth = if (ll.op == .f32_to_f64) .f64 else .f32;
                     const src_reg = try self.ensureInFloatReg(src_loc, src_width);
                     const result_reg = try self.allocTempFloat();
-                    if (comptime target.toCpuArch() == .aarch64) {
-                        try self.codegen.emit.fcvtFloatFloat(
-                            if (dst_width == .f32) .single else .double,
-                            result_reg,
-                            if (src_width == .f32) .single else .double,
-                            src_reg,
-                        );
-                    } else if (dst_width == .f32) {
-                        try self.codegen.emit.cvtsd2ssRegReg(result_reg, src_reg);
-                    } else {
-                        try self.codegen.emit.cvtss2sdRegReg(result_reg, src_reg);
+                    switch (isa) {
+                        .aarch64 => {
+                            try self.codegen.emit.fcvtFloatFloat(
+                                if (dst_width == .f32) .single else .double,
+                                result_reg,
+                                if (src_width == .f32) .single else .double,
+                                src_reg,
+                            );
+                        },
+                        .x86_64 => if (dst_width == .f32) {
+                            try self.codegen.emit.cvtsd2ssRegReg(result_reg, src_reg);
+                        } else {
+                            try self.codegen.emit.cvtss2sdRegReg(result_reg, src_reg);
+                        },
                     }
                     self.codegen.freeFloat(src_reg);
                     return .{ .float_reg = .{ .reg = result_reg, .width = dst_width } };
@@ -3450,18 +3445,18 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     const eq_reg = try self.ensureInGeneralReg(eq_loc);
                     return .{ .general_reg = eq_reg };
                 },
-                .str_concat => {
+                .str_concat, .str_append => {
                     expectArgCount(ll.op, args, 2);
                     const a_loc, const b_loc = try self.emitValueLocals(2, args);
                     if (builtin.mode == .debug and (a_loc != .stack_str or b_loc != .stack_str)) {
                         base.invariant(
-                            "LIR/codegen invariant violated: str_concat expects stack_str args, got lhs={s} rhs={s}",
-                            .{ @tagName(a_loc), @tagName(b_loc) },
+                            "LIR/codegen invariant violated: {s} expects stack_str args, got lhs={s} rhs={s}",
+                            .{ @tagName(ll.op), @tagName(a_loc), @tagName(b_loc) },
                         );
                     }
                     const a_off = try self.ensureOnStack(a_loc, roc_str_size);
                     const b_off = try self.ensureOnStack(b_loc, roc_str_size);
-                    return try self.callStr2RocOpsToStr(a_off, b_off, LowLevelBuiltins.strOp(.str_concat), updateModeImmForArg0(ll.unique_args));
+                    return try self.callStr2RocOpsToStr(a_off, b_off, LowLevelBuiltins.strOp(ll.op), updateModeImmForArg0(ll.unique_args));
                 },
                 .str_contains => {
                     expectArgCount(ll.op, args, 2);
@@ -3635,6 +3630,37 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     const a_off = try self.ensureOnStack(a_loc, roc_str_size);
                     const b_off = try self.ensureOnStack(b_loc, roc_str_size);
                     return try self.callStr2RocOpsToResult(a_off, b_off, LowLevelBuiltins.strOp(.str_split_on), .list, null);
+                },
+                .str_from_parts => {
+                    // str_from_parts(parts...) -> Str: the parts copied into
+                    // one stack region, the builtin given its address and
+                    // their count; it writes them once.
+                    const count: u32 = @intCast(args.len);
+                    var offsets: std.ArrayList(i32) = .empty;
+                    defer offsets.deinit(self.allocator);
+                    try offsets.ensureTotalCapacityPrecise(self.allocator, count);
+                    for (0..count) |i| {
+                        const loc = try self.emitValueLocal(GuardedList.at(args, i));
+                        offsets.appendAssumeCapacity(try self.ensureOnStack(loc, roc_str_size));
+                    }
+                    const region = self.codegen.allocStackSlot(count * roc_str_size);
+                    const tmp = try self.allocTempGeneral();
+                    for (offsets.items, 0..) |offset, i| {
+                        inline for (0..3) |word| {
+                            const word_offset: i32 = @intCast(word * 8);
+                            try self.emitLoad(.w64, tmp, frame_ptr, offset + word_offset);
+                            try self.emitStore(.w64, frame_ptr, region + @as(i32, @intCast(i * roc_str_size)) + word_offset, tmp);
+                        }
+                    }
+                    self.codegen.freeGeneral(tmp);
+                    const result_offset = self.codegen.allocStackSlot(roc_str_size);
+                    var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                    defer builder.deinit();
+                    try builder.addLeaArg(frame_ptr, result_offset);
+                    try builder.addLeaArg(frame_ptr, region);
+                    try builder.addImmArg(@intCast(count));
+                    try self.callBuiltin(&builder, LowLevelBuiltins.strOp(.str_from_parts));
+                    return .{ .stack_str = result_offset };
                 },
                 .str_join_with => {
                     // str_join_with(list, separator) -> Str
@@ -3835,12 +3861,12 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                         return .{ .stack = .{ .offset = result_offset } };
                     }
 
-                    const rc = try self.listElemRc(list_abi, .incref_and_decref, &.{list_local}, null);
+                    const rc = try self.listElemCallbacks(list_abi, .incref_and_decref);
                     try self.callListBuiltin(list_abi, rc, &.{
                         .{ .lea = result_offset + list_field_offset },  .{ .list = list_off }, .{ .imm = @intCast(list_abi.alignment_bytes) },
                         .{ .mem = index_off },                          .{ .lea = elem_off },  .{ .imm = @intCast(list_abi.elem_size_align.size) },
                         .{ .lea = result_offset + value_field_offset }, .elem_rc,              .{ .imm = updateModeImmForArg0(ll.unique_args) },
-                    }, LowLevelBuiltins.listOp(.list_replace_unsafe), .list_replace);
+                    }, LowLevelBuiltins.listOp(.list_replace_unsafe));
                     return .{ .stack = .{ .offset = result_offset } };
                 },
                 .list_set, .list_set_in_place_unsafe => {
@@ -3852,7 +3878,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
                     const ls = self.layout_store;
 
-                    const list_local = GuardedList.at(args, 0);
                     const list_abi = builtinInternalListAbi(ls, "dev.list_set.builtin_list_abi", ll.ret_layout);
 
                     const list_off = try self.ensureOnStack(list_loc, roc_list_size);
@@ -3870,19 +3895,16 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
                     const index_off = try self.ensureOnStack(index_loc, 8);
                     const elem_off = try self.ensureOnStack(elem_loc, list_abi.elem_size_align.size);
-                    const rc = try self.listElemRc(list_abi, .incref_and_decref, &.{list_local}, ll.target);
-                    const update_mode = switch (rc) {
-                        .boxy => updateModeImmForArg0(ll.unique_args),
-                        .callbacks => if (ll.op == .list_set_in_place_unsafe)
-                            @backingInt(builtins.utils.UpdateMode.InPlace)
-                        else
-                            updateModeImmForArg0(ll.unique_args),
-                    };
+                    const rc = try self.listElemCallbacks(list_abi, .incref_and_decref);
+                    const update_mode = if (ll.op == .list_set_in_place_unsafe)
+                        @backingInt(builtins.utils.UpdateMode.InPlace)
+                    else
+                        updateModeImmForArg0(ll.unique_args);
                     try self.callListBuiltin(list_abi, rc, &.{
                         .{ .lea = result_offset }, .{ .list = list_off },   .{ .imm = @intCast(list_abi.alignment_bytes) },
                         .{ .mem = index_off },     .{ .lea = elem_off },    .{ .imm = @intCast(list_abi.elem_size_align.size) },
                         .elem_rc,                  .{ .imm = update_mode },
-                    }, LowLevelBuiltins.listOp(.list_set), .list_set);
+                    }, LowLevelBuiltins.listOp(.list_set));
                     return listStackAt(result_offset);
                 },
                 .list_swap => {
@@ -3892,7 +3914,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
                     const ls = self.layout_store;
 
-                    const list_local = GuardedList.at(args, 0);
                     const list_abi = builtinInternalListAbi(ls, "dev.list_swap.builtin_list_abi", ll.ret_layout);
 
                     const list_off = try self.ensureOnStack(list_loc, roc_list_size);
@@ -3900,17 +3921,17 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     // Zero-width elements are indistinguishable, so swapping two
                     // of them leaves the list exactly as it was.
                     if (list_abi.elem_size_align.size == 0) {
-                        return self.emitZstListWithSameLen(list_off);
+                        return self.emitZstListUnchanged(list_off);
                     }
 
                     const index_1_off = try self.ensureOnStack(index_1_loc, 8);
                     const index_2_off = try self.ensureOnStack(index_2_loc, 8);
                     const result_offset = self.codegen.allocStackSlot(roc_list_size);
-                    const rc = try self.listElemRc(list_abi, .incref_and_decref, &.{list_local}, ll.target);
+                    const rc = try self.listElemCallbacks(list_abi, .incref_and_decref);
                     try self.callListBuiltin(list_abi, rc, &.{
                         .{ .lea = result_offset }, .{ .list = list_off }, .elem_abi,                                        .{ .mem = index_1_off },
                         .{ .mem = index_2_off },   .elem_rc,              .{ .imm = updateModeImmForArg0(ll.unique_args) },
-                    }, LowLevelBuiltins.listOp(.list_swap), .list_swap);
+                    }, LowLevelBuiltins.listOp(.list_swap));
                     return listStackAt(result_offset);
                 },
                 .list_reverse => {
@@ -3921,7 +3942,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     expectArgCount(ll.op, args, 1);
                     const list_local = GuardedList.at(args, 0);
                     const list_loc = try self.emitValueLocal(list_local);
-                    return try self.generateListReverse(list_local, list_loc, ll);
+                    return try self.generateListReverse(list_loc, ll);
                 },
                 .list_reserve => {
                     // list_reserve(list, spare) -> List
@@ -3929,7 +3950,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     const list_local = GuardedList.at(args, 0);
                     const list_loc = try self.emitValueLocal(list_local);
                     const spare_loc = try self.emitValueLocal(GuardedList.at(args, 1));
-                    return try self.callListReserveOp(list_local, list_loc, spare_loc, ll, .list_reserve, LowLevelBuiltins.listOp(.list_reserve));
+                    return try self.callListReserveOp(list_loc, spare_loc, ll, LowLevelBuiltins.listOp(.list_reserve));
                 },
                 .list_reserve_for_append => {
                     // list_reserve_for_append(list, spare) -> List
@@ -3937,14 +3958,14 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     const list_local = GuardedList.at(args, 0);
                     const list_loc = try self.emitValueLocal(list_local);
                     const spare_loc = try self.emitValueLocal(GuardedList.at(args, 1));
-                    return try self.callListReserveOp(list_local, list_loc, spare_loc, ll, .list_reserve_for_append, LowLevelBuiltins.listOp(.list_reserve_for_append));
+                    return try self.callListReserveOp(list_loc, spare_loc, ll, LowLevelBuiltins.listOp(.list_reserve_for_append));
                 },
                 .list_release_excess_capacity => {
                     // list_release_excess_capacity(list) -> List
                     expectArgCount(ll.op, args, 1);
                     const list_local = GuardedList.at(args, 0);
                     const list_loc = try self.emitValueLocal(list_local);
-                    return try self.callListReleaseExcessCapOp(list_local, list_loc, ll);
+                    return try self.callListReleaseExcessCapOp(list_loc, ll);
                 },
 
                 // ── Integer-to-integer try conversions ──
@@ -4105,7 +4126,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     const record_layout_idx = self.valueLayout(GuardedList.at(args, 1));
                     const list_loc = try self.emitValueLocal(list_local);
                     const record_loc = try self.emitValueLocal(GuardedList.at(args, 1));
-                    return try self.callListSublistFromRecord(ll, .list_sublist, list_local, list_loc, record_loc, record_layout_idx);
+                    return try self.callListSublistFromRecord(ll, .list_sublist, list_loc, record_loc, record_layout_idx);
                 },
                 .list_sublist_borrowed => {
                     expectArgCount(ll.op, args, 2);
@@ -4113,21 +4134,21 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     const record_layout_idx = self.valueLayout(GuardedList.at(args, 1));
                     const list_loc = try self.emitValueLocal(list_local);
                     const record_loc = try self.emitValueLocal(GuardedList.at(args, 1));
-                    return try self.callListSublistFromRecord(ll, .list_sublist_borrowed, list_local, list_loc, record_loc, record_layout_idx);
+                    return try self.callListSublistFromRecord(ll, .list_sublist_borrowed, list_loc, record_loc, record_layout_idx);
                 },
                 .list_clear => {
                     // list_clear(list) -> List: the zero-length sublist from index zero.
                     expectArgCount(ll.op, args, 1);
                     const list_local = GuardedList.at(args, 0);
                     const list_loc = try self.emitValueLocal(list_local);
-                    return try self.callListClear(ll, list_local, list_loc);
+                    return try self.callListClear(ll, list_loc);
                 },
                 .list_drop_at => {
                     expectArgCount(ll.op, args, 2);
                     const list_local = GuardedList.at(args, 0);
                     const list_loc = try self.emitValueLocal(list_local);
                     const index_loc = try self.emitValueLocal(GuardedList.at(args, 1));
-                    return try self.callListDropAt(ll, list_local, list_loc, index_loc);
+                    return try self.callListDropAt(ll, list_loc, index_loc);
                 },
                 .num_abs,
                 .num_abs_checked,
@@ -4260,14 +4281,17 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                         const parts = try self.getI128Parts(inner_loc, .signed);
                         const result_low, const result_high = try self.allocTempGenerals(2);
 
-                        if (comptime target.toCpuArch() == .aarch64) {
-                            try self.codegen.emit.subsRegRegReg(.w64, result_low, .ZRSP, parts.low);
-                            try self.codegen.emit.sbcRegRegReg(.w64, result_high, .ZRSP, parts.high);
-                        } else {
-                            try self.codegen.emitLoadImm(result_low, 0);
-                            try self.codegen.emit.subRegReg(.w64, result_low, parts.low);
-                            try self.codegen.emitLoadImm(result_high, 0);
-                            try self.codegen.emit.sbbRegReg(.w64, result_high, parts.high);
+                        switch (isa) {
+                            .aarch64 => {
+                                try self.codegen.emit.subsRegRegReg(.w64, result_low, .ZRSP, parts.low);
+                                try self.codegen.emit.sbcRegRegReg(.w64, result_high, .ZRSP, parts.high);
+                            },
+                            .x86_64 => {
+                                try self.codegen.emitLoadImm(result_low, 0);
+                                try self.codegen.emit.subRegReg(.w64, result_low, parts.low);
+                                try self.codegen.emitLoadImm(result_high, 0);
+                                try self.codegen.emit.sbbRegReg(.w64, result_high, parts.high);
+                            },
                         }
 
                         self.freeGenerals(.{ parts.low, parts.high });
@@ -4461,17 +4485,23 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
                     switch (ll.ret_layout) {
                         .f32 => {
-                            if (comptime target.toCpuArch() == .aarch64) {
-                                try self.codegen.emit.fsqrtRegReg(.single, result_reg, src_reg);
-                            } else {
-                                try self.codegen.emit.sqrtssRegReg(result_reg, src_reg);
+                            switch (isa) {
+                                .aarch64 => {
+                                    try self.codegen.emit.fsqrtRegReg(.single, result_reg, src_reg);
+                                },
+                                .x86_64 => {
+                                    try self.codegen.emit.sqrtssRegReg(result_reg, src_reg);
+                                },
                             }
                         },
                         .f64 => {
-                            if (comptime target.toCpuArch() == .aarch64) {
-                                try self.codegen.emit.fsqrtRegReg(.double, result_reg, src_reg);
-                            } else {
-                                try self.codegen.emit.sqrtsdRegReg(result_reg, src_reg);
+                            switch (isa) {
+                                .aarch64 => {
+                                    try self.codegen.emit.fsqrtRegReg(.double, result_reg, src_reg);
+                                },
+                                .x86_64 => {
+                                    try self.codegen.emit.sqrtsdRegReg(result_reg, src_reg);
+                                },
                             }
                         },
                         .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => base.invariant(
@@ -4501,6 +4531,17 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                         rhs_loc,
                         ll.ret_layout,
                         LowLevelBuiltins.floatPow(ll.ret_layout == .f32),
+                    );
+                },
+                .dec_mul_saturated => {
+                    expectArgCount(ll.op, args, 2);
+                    const lhs_loc, const rhs_loc = try self.emitValueLocals(2, args);
+                    const adj_lhs = if (lhs_loc == .stack) ValueLocation{ .stack_i128 = lhs_loc.stack.offset } else lhs_loc;
+                    const adj_rhs = if (rhs_loc == .stack) ValueLocation{ .stack_i128 = rhs_loc.stack.offset } else rhs_loc;
+                    return self.callDecBinaryMathBuiltin(
+                        adj_lhs,
+                        adj_rhs,
+                        LowLevelBuiltins.decBinaryArith(.dec_mul_saturated),
                     );
                 },
                 .num_atan2 => {
@@ -4815,7 +4856,8 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 .simd_clmul_lo,
                 .simd_clmul_hi,
                 => return self.generateSimdClmul(ll, args),
-                .erased_capture_load => {
+                .erased_capture_load => unreachable, // ARC normalizes a consuming capture load into the borrowed load plus explicit RC statements
+                .erased_capture_load_borrowed, .erased_capture_take => {
                     const elem_layout_idx = ll.ret_layout;
                     const elem_layout_data = self.layout_store.getLayout(elem_layout_idx);
                     const elem_size: u32 = self.layout_store.layoutSize(elem_layout_data);
@@ -4826,7 +4868,20 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     }
 
                     const capture_ptr_loc = try self.emitValueLocal(GuardedList.at(args, 0));
-                    const capture_ptr_reg = try self.ensureInGeneralReg(capture_ptr_loc);
+                    const capture_ptr_reg = if (ll.op == .erased_capture_take) take: {
+                        const ptr = try self.ensureInGeneralReg(capture_ptr_loc);
+                        const owner = try self.ensureInGeneralReg(try self.emitValueLocal(GuardedList.at(args, 1)));
+                        const retain = try self.emitBuiltinInternalRcHelperAddress(.incref, elem_layout_idx);
+                        var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                        defer builder.deinit();
+                        try builder.addRegArg(ptr);
+                        try builder.addRegArg(owner);
+                        try builder.addRegArg(retain);
+                        try builder.addImmArg(@intFromBool(self.hotReloadEnabled()));
+                        try self.callBuiltin(&builder, .erased_capture_take);
+                        self.freeGenerals(.{ ptr, owner, retain });
+                        break :take try self.ensureInGeneralReg(try self.scalarRetReg());
+                    } else try self.ensureInGeneralReg(capture_ptr_loc);
 
                     const result_offset = self.codegen.allocStackSlot(elem_size);
                     const temp_reg = try self.allocTempGeneral();
@@ -4999,7 +5054,10 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         /// leave garbage above it, so mask to bit 0 for 64-bit comparisons.
         fn boolRetReg(self: *Self) Allocator.Error!ValueLocation {
             const loc = try self.scalarRetReg();
-            if (comptime target.toCpuArch() != .aarch64) try self.codegen.emit.andRegImm8(loc.general_reg, 1);
+            switch (isa) {
+                .x86_64 => try self.codegen.emit.andRegImm8(loc.general_reg, 1),
+                .aarch64 => {},
+            }
             return loc;
         }
 
@@ -5131,21 +5189,24 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             const high: u64 = @truncate(bits >> 64);
             try self.codegen.emitLoadImm(low_reg, @bitCast(low));
             try self.codegen.emitLoadImm(high_reg, @bitCast(high));
-            if (comptime target.toCpuArch() == .x86_64) {
-                if (self.cpu_level == .v1) {
-                    // PINSRQ is SSE4.1. Assembling the constant in a stack slot
-                    // and loading it back uses only baseline instructions.
-                    const slot = self.codegen.allocStackSlot(16);
-                    try self.codegen.emitStoreStack(.w64, slot, low_reg);
-                    try self.codegen.emitStoreStack(.w64, slot + 8, high_reg);
-                    try self.codegen.emitLoadStackV128(result, slot);
-                    return .{ .reg = result, .temporary = true };
-                }
-                try self.codegen.emit.movVectorFromGeneral(result, low_reg, true);
-                try self.codegen.emit.insertQword(result, high_reg, 1);
-            } else {
-                try self.codegen.emit.duplicateGeneralToVector(result, low_reg, 64);
-                try self.codegen.emit.insertGeneralVectorLane(result, high_reg, 64, 1);
+            switch (isa) {
+                .x86_64 => {
+                    if (self.cpu_level == .v1) {
+                        // PINSRQ is SSE4.1. Assembling the constant in a stack slot
+                        // and loading it back uses only baseline instructions.
+                        const slot = self.codegen.allocStackSlot(16);
+                        try self.codegen.emitStoreStack(.w64, slot, low_reg);
+                        try self.codegen.emitStoreStack(.w64, slot + 8, high_reg);
+                        try self.codegen.emitLoadStackV128(result, slot);
+                        return .{ .reg = result, .temporary = true };
+                    }
+                    try self.codegen.emit.movVectorFromGeneral(result, low_reg, true);
+                    try self.codegen.emit.insertQword(result, high_reg, 1);
+                },
+                .aarch64 => {
+                    try self.codegen.emit.duplicateGeneralToVector(result, low_reg, 64);
+                    try self.codegen.emit.insertGeneralVectorLane(result, high_reg, 64, 1);
+                },
             }
             return .{ .reg = result, .temporary = true };
         }
@@ -5235,42 +5296,45 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             src: GeneralReg,
             kind: builtins.simd.Kind,
         ) Allocator.Error!void {
-            if (comptime target.toCpuArch() == .x86_64) {
-                try self.codegen.emit.movVectorFromGeneral(dst, src, kind.laneBits() == 64);
-                if (self.cpu_level == .v1) {
-                    // VPBROADCAST is AVX2. SSE2 widens the scalar to the full
-                    // register by repeatedly interleaving it with itself, then
-                    // copying the resulting dword across all four lanes.
-                    switch (kind.laneBits()) {
-                        // punpcklbw, punpcklwd, pshufd
-                        8 => {
-                            try self.codegen.emit.sseRegReg(.map_0f, .p66, 0x60, dst, dst);
-                            try self.codegen.emit.sseRegReg(.map_0f, .p66, 0x61, dst, dst);
-                            try self.codegen.emit.sseRegRegImm8(.map_0f, .p66, 0x70, dst, dst, 0x00);
-                        },
-                        // punpcklwd, pshufd
-                        16 => {
-                            try self.codegen.emit.sseRegReg(.map_0f, .p66, 0x61, dst, dst);
-                            try self.codegen.emit.sseRegRegImm8(.map_0f, .p66, 0x70, dst, dst, 0x00);
-                        },
-                        // pshufd
-                        32 => try self.codegen.emit.sseRegRegImm8(.map_0f, .p66, 0x70, dst, dst, 0x00),
-                        // punpcklqdq
-                        64 => try self.codegen.emit.sseRegReg(.map_0f, .p66, 0x6C, dst, dst),
-                        else => unreachable, // Kind.laneBits returns only 8, 16, 32 or 64
+            switch (isa) {
+                .x86_64 => {
+                    try self.codegen.emit.movVectorFromGeneral(dst, src, kind.laneBits() == 64);
+                    if (self.cpu_level == .v1) {
+                        // VPBROADCAST is AVX2. SSE2 widens the scalar to the full
+                        // register by repeatedly interleaving it with itself, then
+                        // copying the resulting dword across all four lanes.
+                        switch (kind.laneBits()) {
+                            // punpcklbw, punpcklwd, pshufd
+                            8 => {
+                                try self.codegen.emit.sseRegReg(.map_0f, .p66, 0x60, dst, dst);
+                                try self.codegen.emit.sseRegReg(.map_0f, .p66, 0x61, dst, dst);
+                                try self.codegen.emit.sseRegRegImm8(.map_0f, .p66, 0x70, dst, dst, 0x00);
+                            },
+                            // punpcklwd, pshufd
+                            16 => {
+                                try self.codegen.emit.sseRegReg(.map_0f, .p66, 0x61, dst, dst);
+                                try self.codegen.emit.sseRegRegImm8(.map_0f, .p66, 0x70, dst, dst, 0x00);
+                            },
+                            // pshufd
+                            32 => try self.codegen.emit.sseRegRegImm8(.map_0f, .p66, 0x70, dst, dst, 0x00),
+                            // punpcklqdq
+                            64 => try self.codegen.emit.sseRegReg(.map_0f, .p66, 0x6C, dst, dst),
+                            else => unreachable, // Kind.laneBits returns only 8, 16, 32 or 64
+                        }
+                        return;
                     }
-                    return;
-                }
-                try self.codegen.emit.vexRegReg(
-                    .map_0f38,
-                    .p66,
-                    false,
-                    x86PackedOpcode(kind, 0x78, 0x79, 0x58, 0x59),
-                    dst,
-                    dst,
-                );
-            } else {
-                try self.codegen.emit.duplicateGeneralToVector(dst, src, kind.laneBits());
+                    try self.codegen.emit.vexRegReg(
+                        .map_0f38,
+                        .p66,
+                        false,
+                        x86PackedOpcode(kind, 0x78, 0x79, 0x58, 0x59),
+                        dst,
+                        dst,
+                    );
+                },
+                .aarch64 => {
+                    try self.codegen.emit.duplicateGeneralToVector(dst, src, kind.laneBits());
+                },
             }
         }
 
@@ -5336,23 +5400,26 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             const lane_bytes: u8 = @intCast(kind.laneBits() / 8);
             if (lane_bytes > 1) try self.emitShiftImm(.shl, .w64, index, index, @ctz(lane_bytes));
 
-            if (comptime target.toCpuArch() == .x86_64) {
-                if (self.cpu_level == .v1) {
-                    // Selecting a runtime lane inside a register takes PSHUFB,
-                    // which is SSSE3, so read the lane from a spill slot.
-                    const slot = self.codegen.allocStackSlot(16);
-                    try self.codegen.emitStoreStackV128(slot, vector.reg);
-                    try self.codegen.emitAdd(.w64, index, index, frame_ptr);
-                    const result = try self.allocTempGeneral();
-                    switch (kind.laneBits()) {
-                        8 => try self.emitLoadW8(result, index, slot),
-                        16 => try self.emitLoadW16(result, index, slot),
-                        32 => try self.emitLoad(.w32, result, index, slot),
-                        64 => try self.emitLoad(.w64, result, index, slot),
-                        else => unreachable, // SIMD lanes are 8, 16, 32, or 64 bits wide
+            switch (isa) {
+                .x86_64 => {
+                    if (self.cpu_level == .v1) {
+                        // Selecting a runtime lane inside a register takes PSHUFB,
+                        // which is SSSE3, so read the lane from a spill slot.
+                        const slot = self.codegen.allocStackSlot(16);
+                        try self.codegen.emitStoreStackV128(slot, vector.reg);
+                        try self.codegen.emitAdd(.w64, index, index, frame_ptr);
+                        const result = try self.allocTempGeneral();
+                        switch (kind.laneBits()) {
+                            8 => try self.emitLoadW8(result, index, slot),
+                            16 => try self.emitLoadW16(result, index, slot),
+                            32 => try self.emitLoad(.w32, result, index, slot),
+                            64 => try self.emitLoad(.w64, result, index, slot),
+                            else => unreachable, // SIMD lanes are 8, 16, 32, or 64 bits wide
+                        }
+                        return .{ .general_reg = result };
                     }
-                    return .{ .general_reg = result };
-                }
+                },
+                .aarch64 => {},
             }
 
             const indices = try self.allocTempVector(protected);
@@ -5362,23 +5429,32 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             const ramp = try self.materializeVectorConstant(simdByteRamp(), protected);
             defer self.releaseAcquiredVector(ramp);
             protected |= floatRegMask(ramp.reg);
-            if (comptime target.toCpuArch() == .x86_64) {
-                try self.emitX86PackedBinary(.map_0f, 0xFC, indices, indices, ramp.reg);
-            } else {
-                try self.codegen.emit.simdThreeReg(0x4E208400, indices, indices, ramp.reg);
+            switch (isa) {
+                .x86_64 => {
+                    try self.emitX86PackedBinary(.map_0f, 0xFC, indices, indices, ramp.reg);
+                },
+                .aarch64 => {
+                    try self.codegen.emit.simdThreeReg(0x4E208400, indices, indices, ramp.reg);
+                },
             }
             const shuffled = try self.allocTempVector(protected);
             defer self.codegen.freeFloat(shuffled);
-            if (comptime target.toCpuArch() == .x86_64) {
-                try self.codegen.emit.vexRegRegReg(.map_0f38, .p66, false, 0x00, shuffled, vector.reg, indices);
-            } else {
-                try self.codegen.emit.simdThreeReg(0x4E000000, shuffled, vector.reg, indices);
+            switch (isa) {
+                .x86_64 => {
+                    try self.codegen.emit.vexRegRegReg(.map_0f38, .p66, false, 0x00, shuffled, vector.reg, indices);
+                },
+                .aarch64 => {
+                    try self.codegen.emit.simdThreeReg(0x4E000000, shuffled, vector.reg, indices);
+                },
             }
             const result = try self.allocTempGeneral();
-            if (comptime target.toCpuArch() == .x86_64) {
-                try self.codegen.emit.movGeneralFromVector(result, shuffled, kind.laneBits() == 64);
-            } else {
-                try self.codegen.emit.extractVectorLaneUnsigned(result, shuffled, kind.laneBits(), 0);
+            switch (isa) {
+                .x86_64 => {
+                    try self.codegen.emit.movGeneralFromVector(result, shuffled, kind.laneBits() == 64);
+                },
+                .aarch64 => {
+                    try self.codegen.emit.extractVectorLaneUnsigned(result, shuffled, kind.laneBits(), 0);
+                },
             }
             return .{ .general_reg = result };
         }
@@ -5455,91 +5531,94 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             const result = try self.allocTempVector(protected);
             protected |= floatRegMask(result);
 
-            if (comptime target.toCpuArch() == .aarch64) {
-                switch (op) {
-                    .simd_even_lanes => try self.codegen.emit.simdThreeReg(0x4E001800 | neonSizeBits(kind), result, lhs.reg, rhs.?.reg),
-                    .simd_odd_lanes => try self.codegen.emit.simdThreeReg(0x4E005800 | neonSizeBits(kind), result, lhs.reg, rhs.?.reg),
-                    .simd_reverse_lanes => {
-                        if (kind.laneBits() == 64) {
-                            try self.codegen.emit.simdThreeReg(0x6E004000, result, lhs.reg, lhs.reg);
-                        } else {
-                            try self.codegen.emit.simdTwoReg(0x4E200800 | neonSizeBits(kind), result, lhs.reg);
-                            try self.codegen.emit.simdThreeReg(0x6E004000, result, result, result);
-                        }
-                    },
-                }
-            } else if (self.cpu_level == .v1) switch (op) {
-                // PSHUFB is SSSE3, so permute with fixed dword and word
-                // shuffles, shifts, and packs instead.
-                .simd_reverse_lanes => switch (kind.laneBits()) {
-                    64 => try self.emitX86Shuffle(.dwords, result, lhs.reg, 0x4E),
-                    32 => try self.emitX86Shuffle(.dwords, result, lhs.reg, 0x1B),
-                    16, 8 => {
-                        try self.emitX86Shuffle(.low_words, result, lhs.reg, 0x1B);
-                        try self.emitX86Shuffle(.high_words, result, result, 0x1B);
-                        try self.emitX86Shuffle(.dwords, result, result, 0x4E);
-                        if (kind.laneBits() == 8) {
-                            // The words are reversed; swap the bytes in each.
-                            const high_bytes = try self.allocTempVector(protected);
-                            defer self.codegen.freeFloat(high_bytes);
-                            try self.emitX86ShiftImm(.shl, 16, high_bytes, result, 8);
-                            try self.emitX86ShiftImm(.shr, 16, result, result, 8);
-                            try self.emitX86PackedBinary(.map_0f, 0xEB, result, result, high_bytes);
-                        }
-                    },
-                    else => unreachable, // SIMD lanes are 8, 16, 32, or 64 bits wide
-                },
-                .simd_even_lanes, .simd_odd_lanes => {
-                    const odd = op == .simd_odd_lanes;
-                    switch (kind.laneBits()) {
-                        64 => try self.emitX86PackedBinary(.map_0f, if (odd) 0x6D else 0x6C, result, lhs.reg, rhs.?.reg),
-                        32 => {
-                            const rhs_lanes = try self.allocTempVector(protected);
-                            defer self.codegen.freeFloat(rhs_lanes);
-                            const selector: u8 = if (odd) 0x0D else 0x08;
-                            try self.emitX86Shuffle(.dwords, result, lhs.reg, selector);
-                            try self.emitX86Shuffle(.dwords, rhs_lanes, rhs.?.reg, selector);
-                            try self.emitX86PackedBinary(.map_0f, 0x6C, result, result, rhs_lanes);
-                        },
-                        // Sign-extend each selected lane across its
-                        // double-width container, so the signed saturating
-                        // pack keeps it exactly.
-                        16, 8 => {
-                            const rhs_lanes = try self.allocTempVector(protected);
-                            defer self.codegen.freeFloat(rhs_lanes);
-                            const lane_bits = kind.laneBits();
-                            const container_bits = lane_bits * 2;
-                            if (odd) {
-                                try self.emitX86ShiftImm(.sar, container_bits, result, lhs.reg, lane_bits);
-                                try self.emitX86ShiftImm(.sar, container_bits, rhs_lanes, rhs.?.reg, lane_bits);
+            switch (isa) {
+                .aarch64 => {
+                    switch (op) {
+                        .simd_even_lanes => try self.codegen.emit.simdThreeReg(0x4E001800 | neonSizeBits(kind), result, lhs.reg, rhs.?.reg),
+                        .simd_odd_lanes => try self.codegen.emit.simdThreeReg(0x4E005800 | neonSizeBits(kind), result, lhs.reg, rhs.?.reg),
+                        .simd_reverse_lanes => {
+                            if (kind.laneBits() == 64) {
+                                try self.codegen.emit.simdThreeReg(0x6E004000, result, lhs.reg, lhs.reg);
                             } else {
-                                try self.emitX86ShiftImm(.shl, container_bits, result, lhs.reg, lane_bits);
-                                try self.emitX86ShiftImm(.sar, container_bits, result, result, lane_bits);
-                                try self.emitX86ShiftImm(.shl, container_bits, rhs_lanes, rhs.?.reg, lane_bits);
-                                try self.emitX86ShiftImm(.sar, container_bits, rhs_lanes, rhs_lanes, lane_bits);
+                                try self.codegen.emit.simdTwoReg(0x4E200800 | neonSizeBits(kind), result, lhs.reg);
+                                try self.codegen.emit.simdThreeReg(0x6E004000, result, result, result);
                             }
-                            try self.emitX86PackedBinary(.map_0f, if (lane_bits == 8) 0x63 else 0x6B, result, result, rhs_lanes);
                         },
-                        else => unreachable, // SIMD lanes are 8, 16, 32, or 64 bits wide
                     }
                 },
-            } else switch (op) {
-                .simd_reverse_lanes => {
-                    const control = try self.materializeVectorConstant(simdReverseByteIndices(kind), protected);
-                    defer self.releaseAcquiredVector(control);
-                    try self.codegen.emit.vexRegRegReg(.map_0f38, .p66, false, 0x00, result, lhs.reg, control.reg);
-                },
-                .simd_even_lanes, .simd_odd_lanes => {
-                    const odd = op == .simd_odd_lanes;
-                    const low_control = try self.materializeVectorConstant(simdParityByteIndices(kind, odd, false), protected);
-                    try self.codegen.emit.vexRegRegReg(.map_0f38, .p66, false, 0x00, result, lhs.reg, low_control.reg);
-                    self.releaseAcquiredVector(low_control);
-                    const high_control = try self.materializeVectorConstant(simdParityByteIndices(kind, odd, true), protected);
-                    defer self.releaseAcquiredVector(high_control);
-                    const tmp = try self.allocTempVector(protected | floatRegMask(high_control.reg));
-                    defer self.codegen.freeFloat(tmp);
-                    try self.codegen.emit.vexRegRegReg(.map_0f38, .p66, false, 0x00, tmp, rhs.?.reg, high_control.reg);
-                    try self.emitX86PackedBinary(.map_0f, 0xEB, result, result, tmp);
+                .x86_64 => if (self.cpu_level == .v1) switch (op) {
+                    // PSHUFB is SSSE3, so permute with fixed dword and word
+                    // shuffles, shifts, and packs instead.
+                    .simd_reverse_lanes => switch (kind.laneBits()) {
+                        64 => try self.emitX86Shuffle(.dwords, result, lhs.reg, 0x4E),
+                        32 => try self.emitX86Shuffle(.dwords, result, lhs.reg, 0x1B),
+                        16, 8 => {
+                            try self.emitX86Shuffle(.low_words, result, lhs.reg, 0x1B);
+                            try self.emitX86Shuffle(.high_words, result, result, 0x1B);
+                            try self.emitX86Shuffle(.dwords, result, result, 0x4E);
+                            if (kind.laneBits() == 8) {
+                                // The words are reversed; swap the bytes in each.
+                                const high_bytes = try self.allocTempVector(protected);
+                                defer self.codegen.freeFloat(high_bytes);
+                                try self.emitX86ShiftImm(.shl, 16, high_bytes, result, 8);
+                                try self.emitX86ShiftImm(.shr, 16, result, result, 8);
+                                try self.emitX86PackedBinary(.map_0f, 0xEB, result, result, high_bytes);
+                            }
+                        },
+                        else => unreachable, // SIMD lanes are 8, 16, 32, or 64 bits wide
+                    },
+                    .simd_even_lanes, .simd_odd_lanes => {
+                        const odd = op == .simd_odd_lanes;
+                        switch (kind.laneBits()) {
+                            64 => try self.emitX86PackedBinary(.map_0f, if (odd) 0x6D else 0x6C, result, lhs.reg, rhs.?.reg),
+                            32 => {
+                                const rhs_lanes = try self.allocTempVector(protected);
+                                defer self.codegen.freeFloat(rhs_lanes);
+                                const selector: u8 = if (odd) 0x0D else 0x08;
+                                try self.emitX86Shuffle(.dwords, result, lhs.reg, selector);
+                                try self.emitX86Shuffle(.dwords, rhs_lanes, rhs.?.reg, selector);
+                                try self.emitX86PackedBinary(.map_0f, 0x6C, result, result, rhs_lanes);
+                            },
+                            // Sign-extend each selected lane across its
+                            // double-width container, so the signed saturating
+                            // pack keeps it exactly.
+                            16, 8 => {
+                                const rhs_lanes = try self.allocTempVector(protected);
+                                defer self.codegen.freeFloat(rhs_lanes);
+                                const lane_bits = kind.laneBits();
+                                const container_bits = lane_bits * 2;
+                                if (odd) {
+                                    try self.emitX86ShiftImm(.sar, container_bits, result, lhs.reg, lane_bits);
+                                    try self.emitX86ShiftImm(.sar, container_bits, rhs_lanes, rhs.?.reg, lane_bits);
+                                } else {
+                                    try self.emitX86ShiftImm(.shl, container_bits, result, lhs.reg, lane_bits);
+                                    try self.emitX86ShiftImm(.sar, container_bits, result, result, lane_bits);
+                                    try self.emitX86ShiftImm(.shl, container_bits, rhs_lanes, rhs.?.reg, lane_bits);
+                                    try self.emitX86ShiftImm(.sar, container_bits, rhs_lanes, rhs_lanes, lane_bits);
+                                }
+                                try self.emitX86PackedBinary(.map_0f, if (lane_bits == 8) 0x63 else 0x6B, result, result, rhs_lanes);
+                            },
+                            else => unreachable, // SIMD lanes are 8, 16, 32, or 64 bits wide
+                        }
+                    },
+                } else switch (op) {
+                    .simd_reverse_lanes => {
+                        const control = try self.materializeVectorConstant(simdReverseByteIndices(kind), protected);
+                        defer self.releaseAcquiredVector(control);
+                        try self.codegen.emit.vexRegRegReg(.map_0f38, .p66, false, 0x00, result, lhs.reg, control.reg);
+                    },
+                    .simd_even_lanes, .simd_odd_lanes => {
+                        const odd = op == .simd_odd_lanes;
+                        const low_control = try self.materializeVectorConstant(simdParityByteIndices(kind, odd, false), protected);
+                        try self.codegen.emit.vexRegRegReg(.map_0f38, .p66, false, 0x00, result, lhs.reg, low_control.reg);
+                        self.releaseAcquiredVector(low_control);
+                        const high_control = try self.materializeVectorConstant(simdParityByteIndices(kind, odd, true), protected);
+                        defer self.releaseAcquiredVector(high_control);
+                        const tmp = try self.allocTempVector(protected | floatRegMask(high_control.reg));
+                        defer self.codegen.freeFloat(tmp);
+                        try self.codegen.emit.vexRegRegReg(.map_0f38, .p66, false, 0x00, tmp, rhs.?.reg, high_control.reg);
+                        try self.emitX86PackedBinary(.map_0f, 0xEB, result, result, tmp);
+                    },
                 },
             }
             return .{ .vector_reg = .{ .reg = result, .kind = kind } };
@@ -5556,40 +5635,43 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             protected |= floatRegMask(indices.reg);
             const result = try self.allocTempVector(protected);
             protected |= floatRegMask(result);
-            if (comptime target.toCpuArch() == .aarch64) {
-                try self.codegen.emit.simdThreeReg(0x4E000000, result, table.reg, indices.reg);
-            } else if (self.cpu_level == .v1) {
-                // PSHUFB is SSSE3, so gather the bytes through memory.
-                // Clamping every index to 16 lets the one zero byte after the
-                // table answer all of the out-of-range indices.
-                const table_slot = self.codegen.allocStackSlot(32);
-                const index_slot = self.codegen.allocStackSlot(16);
-                try self.codegen.emitStoreStackV128(table_slot, table.reg);
-                const byte = try self.allocTempGeneral();
-                defer self.codegen.freeGeneral(byte);
-                try self.codegen.emitLoadImm(byte, 0);
-                try self.codegen.emitStoreStack(.w64, table_slot + 16, byte);
-                const limit = try self.materializeVectorConstant(simdSplatBits(.u8x16, 16), protected);
-                defer self.releaseAcquiredVector(limit);
-                try self.emitX86PackedBinary(.map_0f, 0xDA, result, indices.reg, limit.reg);
-                try self.codegen.emitStoreStackV128(index_slot, result);
-                for (0..16) |lane| {
-                    const lane_offset = index_slot + @as(i32, @intCast(lane));
-                    try self.emitLoadStackW8(byte, lane_offset);
-                    try self.codegen.emitAdd(.w64, byte, byte, frame_ptr);
-                    try self.emitLoadW8(byte, byte, table_slot);
-                    try self.emitStoreW8(frame_ptr, lane_offset, byte);
-                }
-                try self.codegen.emitLoadStackV128(result, index_slot);
-            } else {
-                const fixup = try self.allocTempVector(protected);
-                defer self.codegen.freeFloat(fixup);
-                const seventy = try self.allocTempGeneral();
-                defer self.codegen.freeGeneral(seventy);
-                try self.codegen.emitLoadImm(seventy, 0x70);
-                try self.emitSimdSplatFromGeneral(fixup, seventy, .u8x16);
-                try self.emitX86PackedBinary(.map_0f, 0xDC, fixup, indices.reg, fixup);
-                try self.codegen.emit.vexRegRegReg(.map_0f38, .p66, false, 0x00, result, table.reg, fixup);
+            switch (isa) {
+                .aarch64 => {
+                    try self.codegen.emit.simdThreeReg(0x4E000000, result, table.reg, indices.reg);
+                },
+                .x86_64 => if (self.cpu_level == .v1) {
+                    // PSHUFB is SSSE3, so gather the bytes through memory.
+                    // Clamping every index to 16 lets the one zero byte after the
+                    // table answer all of the out-of-range indices.
+                    const table_slot = self.codegen.allocStackSlot(32);
+                    const index_slot = self.codegen.allocStackSlot(16);
+                    try self.codegen.emitStoreStackV128(table_slot, table.reg);
+                    const byte = try self.allocTempGeneral();
+                    defer self.codegen.freeGeneral(byte);
+                    try self.codegen.emitLoadImm(byte, 0);
+                    try self.codegen.emitStoreStack(.w64, table_slot + 16, byte);
+                    const limit = try self.materializeVectorConstant(simdSplatBits(.u8x16, 16), protected);
+                    defer self.releaseAcquiredVector(limit);
+                    try self.emitX86PackedBinary(.map_0f, 0xDA, result, indices.reg, limit.reg);
+                    try self.codegen.emitStoreStackV128(index_slot, result);
+                    for (0..16) |lane| {
+                        const lane_offset = index_slot + @as(i32, @intCast(lane));
+                        try self.emitLoadStackW8(byte, lane_offset);
+                        try self.codegen.emitAdd(.w64, byte, byte, frame_ptr);
+                        try self.emitLoadW8(byte, byte, table_slot);
+                        try self.emitStoreW8(frame_ptr, lane_offset, byte);
+                    }
+                    try self.codegen.emitLoadStackV128(result, index_slot);
+                } else {
+                    const fixup = try self.allocTempVector(protected);
+                    defer self.codegen.freeFloat(fixup);
+                    const seventy = try self.allocTempGeneral();
+                    defer self.codegen.freeGeneral(seventy);
+                    try self.codegen.emitLoadImm(seventy, 0x70);
+                    try self.emitSimdSplatFromGeneral(fixup, seventy, .u8x16);
+                    try self.emitX86PackedBinary(.map_0f, 0xDC, fixup, indices.reg, fixup);
+                    try self.codegen.emit.vexRegRegReg(.map_0f38, .p66, false, 0x00, result, table.reg, fixup);
+                },
             }
             return .{ .vector_reg = .{ .reg = result, .kind = .u8x16 } };
         }
@@ -5609,10 +5691,10 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             const result = try self.allocTempVector(protected);
             // PALIGNR is SSSE3, so a baseline target combines two whole-register
             // byte shifts instead.
-            const shifted_rhs: ?FloatReg = if (comptime target.toCpuArch() == .x86_64)
-                (if (self.cpu_level == .v1) try self.allocTempVector(protected | floatRegMask(result)) else null)
-            else
-                null;
+            const shifted_rhs: ?FloatReg = switch (isa) {
+                .x86_64 => (if (self.cpu_level == .v1) try self.allocTempVector(protected | floatRegMask(result)) else null),
+                .aarch64 => null,
+            };
             defer if (shifted_rhs) |reg| self.codegen.freeFloat(reg);
 
             var case_patches: [16]usize = undefined;
@@ -5627,16 +5709,19 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 try self.codegen.patchJump(case_patches[shift], self.codegen.currentOffset());
                 if (shift == 0) {
                     try self.codegen.emitMoveV128(result, lhs.reg);
-                } else if (comptime target.toCpuArch() == .x86_64) {
-                    if (shifted_rhs) |high| {
-                        try self.emitX86ShiftImm(.shr_bytes, 0, result, lhs.reg, @intCast(shift));
-                        try self.emitX86ShiftImm(.shl_bytes, 0, high, rhs.reg, @intCast(16 - shift));
-                        try self.emitX86PackedBinary(.map_0f, 0xEB, result, result, high);
-                    } else {
-                        try self.codegen.emit.vexRegRegRegImm8(.map_0f3a, .p66, false, 0x0F, result, rhs.reg, lhs.reg, @intCast(shift));
-                    }
-                } else {
-                    try self.codegen.emit.simdThreeReg(0x6E000000 | (@as(u32, @intCast(shift)) << 11), result, lhs.reg, rhs.reg);
+                } else switch (isa) {
+                    .x86_64 => {
+                        if (shifted_rhs) |high| {
+                            try self.emitX86ShiftImm(.shr_bytes, 0, result, lhs.reg, @intCast(shift));
+                            try self.emitX86ShiftImm(.shl_bytes, 0, high, rhs.reg, @intCast(16 - shift));
+                            try self.emitX86PackedBinary(.map_0f, 0xEB, result, result, high);
+                        } else {
+                            try self.codegen.emit.vexRegRegRegImm8(.map_0f3a, .p66, false, 0x0F, result, rhs.reg, lhs.reg, @intCast(shift));
+                        }
+                    },
+                    .aarch64 => {
+                        try self.codegen.emit.simdThreeReg(0x6E000000 | (@as(u32, @intCast(shift)) << 11), result, lhs.reg, rhs.reg);
+                    },
                 }
                 done_patches[shift] = try self.codegen.emitJump();
             }
@@ -5654,47 +5739,50 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             high: bool,
             protected_mask: u32,
         ) Allocator.Error!void {
-            if (comptime target.toCpuArch() == .aarch64) {
-                const size_opcode: u32 = switch (source_kind.laneBits()) {
-                    8 => 0x00080000,
-                    16 => 0x00100000,
-                    32 => 0x00200000,
-                    else => unreachable, // Builtin widen ops produce at most 64-bit lanes, so sources have at most 32-bit lanes
-                };
-                const signed_base: u32 = if (source_kind.isSigned()) 0x0F00A400 else 0x2F00A400;
-                try self.codegen.emit.simdTwoReg(signed_base | size_opcode | (if (high) @as(u32, 0x40000000) else 0), dst, src);
-            } else if (self.cpu_level == .v1) {
-                // PMOVSX and PMOVZX are SSE4.1. Interleaving each lane with
-                // its extension (zero, or its sign mask) widens it in place.
-                const extension = try self.allocTempVector(protected_mask | floatRegMask(dst) | floatRegMask(src));
-                defer self.codegen.freeFloat(extension);
-                if (source_kind.isSigned()) {
-                    try self.emitX86SignMask(extension, src, source_kind.laneBits());
+            switch (isa) {
+                .aarch64 => {
+                    const size_opcode: u32 = switch (source_kind.laneBits()) {
+                        8 => 0x00080000,
+                        16 => 0x00100000,
+                        32 => 0x00200000,
+                        else => unreachable, // Builtin widen ops produce at most 64-bit lanes, so sources have at most 32-bit lanes
+                    };
+                    const signed_base: u32 = if (source_kind.isSigned()) 0x0F00A400 else 0x2F00A400;
+                    try self.codegen.emit.simdTwoReg(signed_base | size_opcode | (if (high) @as(u32, 0x40000000) else 0), dst, src);
+                },
+                .x86_64 => if (self.cpu_level == .v1) {
+                    // PMOVSX and PMOVZX are SSE4.1. Interleaving each lane with
+                    // its extension (zero, or its sign mask) widens it in place.
+                    const extension = try self.allocTempVector(protected_mask | floatRegMask(dst) | floatRegMask(src));
+                    defer self.codegen.freeFloat(extension);
+                    if (source_kind.isSigned()) {
+                        try self.emitX86SignMask(extension, src, source_kind.laneBits());
+                    } else {
+                        try self.emitX86PackedBinary(.map_0f, 0xEF, extension, extension, extension);
+                    }
+                    const opcode: u8 = if (high)
+                        x86PackedOpcode(source_kind, 0x68, 0x69, 0x6A, 0)
+                    else
+                        x86PackedOpcode(source_kind, 0x60, 0x61, 0x62, 0);
+                    try self.emitX86PackedBinary(.map_0f, opcode, dst, src, extension);
                 } else {
-                    try self.emitX86PackedBinary(.map_0f, 0xEF, extension, extension, extension);
-                }
-                const opcode: u8 = if (high)
-                    x86PackedOpcode(source_kind, 0x68, 0x69, 0x6A, 0)
-                else
-                    x86PackedOpcode(source_kind, 0x60, 0x61, 0x62, 0);
-                try self.emitX86PackedBinary(.map_0f, opcode, dst, src, extension);
-            } else {
-                const widened_source = if (high) blk: {
-                    const shifted = try self.allocTempVector(protected_mask);
-                    try self.codegen.emit.vexPackedShiftImm8(0x73, 3, shifted, src, 8);
-                    break :blk shifted;
-                } else src;
-                defer if (high) self.codegen.freeFloat(widened_source);
-                const opcode: u8 = switch (source_kind) {
-                    .u8x16 => 0x30,
-                    .i8x16 => 0x20,
-                    .u16x8 => 0x33,
-                    .i16x8 => 0x23,
-                    .u32x4 => 0x35,
-                    .i32x4 => 0x25,
-                    .u64x2, .i64x2 => unreachable, // Builtin widen ops produce at most 64-bit lanes, so sources have at most 32-bit lanes
-                };
-                try self.codegen.emit.vexRegReg(.map_0f38, .p66, false, opcode, dst, widened_source);
+                    const widened_source = if (high) blk: {
+                        const shifted = try self.allocTempVector(protected_mask);
+                        try self.codegen.emit.vexPackedShiftImm8(0x73, 3, shifted, src, 8);
+                        break :blk shifted;
+                    } else src;
+                    defer if (high) self.codegen.freeFloat(widened_source);
+                    const opcode: u8 = switch (source_kind) {
+                        .u8x16 => 0x30,
+                        .i8x16 => 0x20,
+                        .u16x8 => 0x33,
+                        .i16x8 => 0x23,
+                        .u32x4 => 0x35,
+                        .i32x4 => 0x25,
+                        .u64x2, .i64x2 => unreachable, // Builtin widen ops produce at most 64-bit lanes, so sources have at most 32-bit lanes
+                    };
+                    try self.codegen.emit.vexRegReg(.map_0f38, .p66, false, opcode, dst, widened_source);
+                },
             }
         }
 
@@ -5786,126 +5874,129 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             const result = try self.allocTempVector(protected);
             protected |= floatRegMask(result);
 
-            if (comptime target.toCpuArch() == .aarch64) {
-                switch (op) {
-                    .simd_mul_wrap => try self.codegen.emit.simdThreeReg(0x4E209C00 | neonSizeBits(source_kind), result, lhs.reg, rhs.reg),
-                    .simd_mul_q15_sat => try self.codegen.emit.simdThreeReg(0x6E20B400 | neonSizeBits(source_kind), result, lhs.reg, rhs.reg),
-                    .simd_mul_wide_lo, .simd_mul_wide_hi => {
-                        const multiply_base: u32 = if (source_kind.isSigned()) 0x0E20C000 else 0x2E20C000;
-                        try self.codegen.emit.simdThreeReg(
-                            multiply_base | neonSizeBits(source_kind) | (if (op == .simd_mul_wide_hi) @as(u32, 0x40000000) else 0),
+            switch (isa) {
+                .aarch64 => {
+                    switch (op) {
+                        .simd_mul_wrap => try self.codegen.emit.simdThreeReg(0x4E209C00 | neonSizeBits(source_kind), result, lhs.reg, rhs.reg),
+                        .simd_mul_q15_sat => try self.codegen.emit.simdThreeReg(0x6E20B400 | neonSizeBits(source_kind), result, lhs.reg, rhs.reg),
+                        .simd_mul_wide_lo, .simd_mul_wide_hi => {
+                            const multiply_base: u32 = if (source_kind.isSigned()) 0x0E20C000 else 0x2E20C000;
+                            try self.codegen.emit.simdThreeReg(
+                                multiply_base | neonSizeBits(source_kind) | (if (op == .simd_mul_wide_hi) @as(u32, 0x40000000) else 0),
+                                result,
+                                lhs.reg,
+                                rhs.reg,
+                            );
+                        },
+                        .simd_mul_high => {
+                            const low_product = try self.allocTempVector(protected);
+                            defer self.codegen.freeFloat(low_product);
+                            const multiply_base: u32 = if (source_kind.isSigned()) 0x0E20C000 else 0x2E20C000;
+                            try self.codegen.emit.simdThreeReg(multiply_base | neonSizeBits(source_kind), low_product, lhs.reg, rhs.reg);
+                            try self.codegen.emit.simdThreeReg(multiply_base | neonSizeBits(source_kind) | 0x40000000, result, lhs.reg, rhs.reg);
+                            try self.codegen.emit.simdThreeReg(0x4E005800 | neonSizeBits(source_kind), result, low_product, result);
+                        },
+                    }
+                },
+                .x86_64 => switch (op) {
+                    .simd_mul_wrap => if (self.cpu_level == .v1 and source_kind.laneBits() == 32) {
+                        // PMULLD is SSE4.1. PMULUDQ multiplies the even dwords into
+                        // whole qwords, and each product's low dword is the
+                        // wrapped lane; the odd dwords take a shift first.
+                        const odd_lhs = try self.allocTempVector(protected);
+                        defer self.codegen.freeFloat(odd_lhs);
+                        const odd_rhs = try self.allocTempVector(protected | floatRegMask(odd_lhs));
+                        defer self.codegen.freeFloat(odd_rhs);
+                        try self.emitX86PackedBinary(.map_0f, 0xF4, result, lhs.reg, rhs.reg);
+                        try self.emitX86ShiftImm(.shr, 64, odd_lhs, lhs.reg, 32);
+                        try self.emitX86ShiftImm(.shr, 64, odd_rhs, rhs.reg, 32);
+                        try self.emitX86PackedBinary(.map_0f, 0xF4, odd_lhs, odd_lhs, odd_rhs);
+                        try self.emitX86Shuffle(.dwords, result, result, 0x08);
+                        try self.emitX86Shuffle(.dwords, odd_lhs, odd_lhs, 0x08);
+                        try self.emitX86PackedBinary(.map_0f, 0x62, result, result, odd_lhs);
+                    } else {
+                        const multiply_map: @TypeOf(self.codegen.emit).VexMap = if (source_kind.laneBits() == 32) .map_0f38 else .map_0f;
+                        try self.emitX86PackedBinary(
+                            multiply_map,
+                            x86PackedOpcode(source_kind, 0, 0xD5, 0x40, 0),
                             result,
                             lhs.reg,
                             rhs.reg,
                         );
                     },
-                    .simd_mul_high => {
-                        const low_product = try self.allocTempVector(protected);
-                        defer self.codegen.freeFloat(low_product);
-                        const multiply_base: u32 = if (source_kind.isSigned()) 0x0E20C000 else 0x2E20C000;
-                        try self.codegen.emit.simdThreeReg(multiply_base | neonSizeBits(source_kind), low_product, lhs.reg, rhs.reg);
-                        try self.codegen.emit.simdThreeReg(multiply_base | neonSizeBits(source_kind) | 0x40000000, result, lhs.reg, rhs.reg);
-                        try self.codegen.emit.simdThreeReg(0x4E005800 | neonSizeBits(source_kind), result, low_product, result);
-                    },
-                }
-            } else switch (op) {
-                .simd_mul_wrap => if (self.cpu_level == .v1 and source_kind.laneBits() == 32) {
-                    // PMULLD is SSE4.1. PMULUDQ multiplies the even dwords into
-                    // whole qwords, and each product's low dword is the
-                    // wrapped lane; the odd dwords take a shift first.
-                    const odd_lhs = try self.allocTempVector(protected);
-                    defer self.codegen.freeFloat(odd_lhs);
-                    const odd_rhs = try self.allocTempVector(protected | floatRegMask(odd_lhs));
-                    defer self.codegen.freeFloat(odd_rhs);
-                    try self.emitX86PackedBinary(.map_0f, 0xF4, result, lhs.reg, rhs.reg);
-                    try self.emitX86ShiftImm(.shr, 64, odd_lhs, lhs.reg, 32);
-                    try self.emitX86ShiftImm(.shr, 64, odd_rhs, rhs.reg, 32);
-                    try self.emitX86PackedBinary(.map_0f, 0xF4, odd_lhs, odd_lhs, odd_rhs);
-                    try self.emitX86Shuffle(.dwords, result, result, 0x08);
-                    try self.emitX86Shuffle(.dwords, odd_lhs, odd_lhs, 0x08);
-                    try self.emitX86PackedBinary(.map_0f, 0x62, result, result, odd_lhs);
-                } else {
-                    const multiply_map: @TypeOf(self.codegen.emit).VexMap = if (source_kind.laneBits() == 32) .map_0f38 else .map_0f;
-                    try self.emitX86PackedBinary(
-                        multiply_map,
-                        x86PackedOpcode(source_kind, 0, 0xD5, 0x40, 0),
+                    .simd_mul_high => try self.emitX86PackedBinary(
+                        .map_0f,
+                        if (source_kind.isSigned()) 0xE5 else 0xE4,
                         result,
                         lhs.reg,
                         rhs.reg,
-                    );
-                },
-                .simd_mul_high => try self.emitX86PackedBinary(
-                    .map_0f,
-                    if (source_kind.isSigned()) 0xE5 else 0xE4,
-                    result,
-                    lhs.reg,
-                    rhs.reg,
-                ),
-                .simd_mul_q15_sat => if (self.cpu_level == .v1) {
-                    // PMULHRSW is SSSE3. Interleaving the low and high product
-                    // halves rebuilds each whole 32-bit product, which is then
-                    // rounded and shifted at that width; PACKSSDW supplies the
-                    // saturation, including the `-32768 * -32768` corner.
-                    const upper = try self.allocTempVector(protected);
-                    defer self.codegen.freeFloat(upper);
-                    {
-                        const high_halves = try self.allocTempVector(protected | floatRegMask(upper));
-                        defer self.codegen.freeFloat(high_halves);
-                        try self.emitX86PackedBinary(.map_0f, 0xE5, high_halves, lhs.reg, rhs.reg);
-                        try self.emitX86PackedBinary(.map_0f, 0xD5, result, lhs.reg, rhs.reg);
-                        try self.emitX86PackedBinary(.map_0f, 0x69, upper, result, high_halves);
-                        try self.emitX86PackedBinary(.map_0f, 0x61, result, result, high_halves);
-                    }
-                    const rounding = try self.materializeVectorConstant(simdSplatBits(.i32x4, 0x4000), protected | floatRegMask(upper));
-                    defer self.releaseAcquiredVector(rounding);
-                    try self.emitX86PackedBinary(.map_0f, 0xFE, result, result, rounding.reg);
-                    try self.emitX86PackedBinary(.map_0f, 0xFE, upper, upper, rounding.reg);
-                    try self.emitX86ShiftImm(.sar, 32, result, result, 15);
-                    try self.emitX86ShiftImm(.sar, 32, upper, upper, 15);
-                    try self.emitX86PackedBinary(.map_0f, 0x6B, result, result, upper);
-                } else {
-                    try self.codegen.emit.vexRegRegReg(.map_0f38, .p66, false, 0x0B, result, lhs.reg, rhs.reg);
-                    const minimum = try self.allocTempVector(protected);
-                    defer self.codegen.freeFloat(minimum);
-                    const corner = try self.allocTempVector(protected | floatRegMask(minimum));
-                    defer self.codegen.freeFloat(corner);
-                    try self.emitX86PackedBinary(.map_0f, 0x75, minimum, lhs.reg, lhs.reg);
-                    try self.emitX86ShiftImm(.shl, 16, minimum, minimum, 15);
-                    try self.emitX86PackedBinary(.map_0f, 0x75, corner, lhs.reg, minimum);
-                    try self.emitX86PackedBinary(.map_0f, 0x75, minimum, rhs.reg, minimum);
-                    try self.emitX86PackedBinary(.map_0f, 0xDB, corner, corner, minimum);
-                    try self.emitX86PackedBinary(.map_0f, 0xFD, result, result, corner);
-                },
-                .simd_mul_wide_lo, .simd_mul_wide_hi => {
-                    const high = op == .simd_mul_wide_hi;
-                    if (source_kind.laneBits() == 32) {
-                        if (self.cpu_level == .v1) {
-                            try self.emitX86MulWide32To64Baseline(result, lhs.reg, rhs.reg, source_kind.isSigned(), high, protected);
-                        } else {
-                            try self.emitX86MulWide32To64(result, lhs.reg, rhs.reg, source_kind.isSigned(), high, protected);
+                    ),
+                    .simd_mul_q15_sat => if (self.cpu_level == .v1) {
+                        // PMULHRSW is SSSE3. Interleaving the low and high product
+                        // halves rebuilds each whole 32-bit product, which is then
+                        // rounded and shifted at that width; PACKSSDW supplies the
+                        // saturation, including the `-32768 * -32768` corner.
+                        const upper = try self.allocTempVector(protected);
+                        defer self.codegen.freeFloat(upper);
+                        {
+                            const high_halves = try self.allocTempVector(protected | floatRegMask(upper));
+                            defer self.codegen.freeFloat(high_halves);
+                            try self.emitX86PackedBinary(.map_0f, 0xE5, high_halves, lhs.reg, rhs.reg);
+                            try self.emitX86PackedBinary(.map_0f, 0xD5, result, lhs.reg, rhs.reg);
+                            try self.emitX86PackedBinary(.map_0f, 0x69, upper, result, high_halves);
+                            try self.emitX86PackedBinary(.map_0f, 0x61, result, result, high_halves);
                         }
-                    } else if (self.cpu_level == .v1 and source_kind.laneBits() == 16) {
-                        // PMULLD is SSE4.1. Interleaving the low and high
-                        // halves of the 16-bit products forms the whole ones.
-                        const high_halves = try self.allocTempVector(protected);
-                        defer self.codegen.freeFloat(high_halves);
-                        try self.emitX86PackedBinary(.map_0f, if (source_kind.isSigned()) 0xE5 else 0xE4, high_halves, lhs.reg, rhs.reg);
-                        try self.emitX86PackedBinary(.map_0f, 0xD5, result, lhs.reg, rhs.reg);
-                        try self.emitX86PackedBinary(.map_0f, if (high) 0x69 else 0x61, result, result, high_halves);
+                        const rounding = try self.materializeVectorConstant(simdSplatBits(.i32x4, 0x4000), protected | floatRegMask(upper));
+                        defer self.releaseAcquiredVector(rounding);
+                        try self.emitX86PackedBinary(.map_0f, 0xFE, result, result, rounding.reg);
+                        try self.emitX86PackedBinary(.map_0f, 0xFE, upper, upper, rounding.reg);
+                        try self.emitX86ShiftImm(.sar, 32, result, result, 15);
+                        try self.emitX86ShiftImm(.sar, 32, upper, upper, 15);
+                        try self.emitX86PackedBinary(.map_0f, 0x6B, result, result, upper);
                     } else {
-                        try self.emitSimdWiden(result, lhs.reg, source_kind, high, protected);
-                        const wide_rhs = try self.allocTempVector(protected);
-                        defer self.codegen.freeFloat(wide_rhs);
-                        try self.emitSimdWiden(wide_rhs, rhs.reg, source_kind, high, protected | floatRegMask(wide_rhs));
-                        const multiply_map: @TypeOf(self.codegen.emit).VexMap = if (destination_kind.laneBits() == 32) .map_0f38 else .map_0f;
-                        try self.emitX86PackedBinary(
-                            multiply_map,
-                            x86PackedOpcode(destination_kind, 0, 0xD5, 0x40, 0),
-                            result,
-                            result,
-                            wide_rhs,
-                        );
-                    }
+                        try self.codegen.emit.vexRegRegReg(.map_0f38, .p66, false, 0x0B, result, lhs.reg, rhs.reg);
+                        const minimum = try self.allocTempVector(protected);
+                        defer self.codegen.freeFloat(minimum);
+                        const corner = try self.allocTempVector(protected | floatRegMask(minimum));
+                        defer self.codegen.freeFloat(corner);
+                        try self.emitX86PackedBinary(.map_0f, 0x75, minimum, lhs.reg, lhs.reg);
+                        try self.emitX86ShiftImm(.shl, 16, minimum, minimum, 15);
+                        try self.emitX86PackedBinary(.map_0f, 0x75, corner, lhs.reg, minimum);
+                        try self.emitX86PackedBinary(.map_0f, 0x75, minimum, rhs.reg, minimum);
+                        try self.emitX86PackedBinary(.map_0f, 0xDB, corner, corner, minimum);
+                        try self.emitX86PackedBinary(.map_0f, 0xFD, result, result, corner);
+                    },
+                    .simd_mul_wide_lo, .simd_mul_wide_hi => {
+                        const high = op == .simd_mul_wide_hi;
+                        if (source_kind.laneBits() == 32) {
+                            if (self.cpu_level == .v1) {
+                                try self.emitX86MulWide32To64Baseline(result, lhs.reg, rhs.reg, source_kind.isSigned(), high, protected);
+                            } else {
+                                try self.emitX86MulWide32To64(result, lhs.reg, rhs.reg, source_kind.isSigned(), high, protected);
+                            }
+                        } else if (self.cpu_level == .v1 and source_kind.laneBits() == 16) {
+                            // PMULLD is SSE4.1. Interleaving the low and high
+                            // halves of the 16-bit products forms the whole ones.
+                            const high_halves = try self.allocTempVector(protected);
+                            defer self.codegen.freeFloat(high_halves);
+                            try self.emitX86PackedBinary(.map_0f, if (source_kind.isSigned()) 0xE5 else 0xE4, high_halves, lhs.reg, rhs.reg);
+                            try self.emitX86PackedBinary(.map_0f, 0xD5, result, lhs.reg, rhs.reg);
+                            try self.emitX86PackedBinary(.map_0f, if (high) 0x69 else 0x61, result, result, high_halves);
+                        } else {
+                            try self.emitSimdWiden(result, lhs.reg, source_kind, high, protected);
+                            const wide_rhs = try self.allocTempVector(protected);
+                            defer self.codegen.freeFloat(wide_rhs);
+                            try self.emitSimdWiden(wide_rhs, rhs.reg, source_kind, high, protected | floatRegMask(wide_rhs));
+                            const multiply_map: @TypeOf(self.codegen.emit).VexMap = if (destination_kind.laneBits() == 32) .map_0f38 else .map_0f;
+                            try self.emitX86PackedBinary(
+                                multiply_map,
+                                x86PackedOpcode(destination_kind, 0, 0xD5, 0x40, 0),
+                                result,
+                                result,
+                                wide_rhs,
+                            );
+                        }
+                    },
                 },
             }
             return .{ .vector_reg = .{ .reg = result, .kind = destination_kind } };
@@ -5989,131 +6080,140 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     op == .simd_widen_hi,
                     protected,
                 ),
-                .simd_pairwise_add_widen => if (comptime target.toCpuArch() == .aarch64) {
-                    try self.codegen.emit.simdTwoReg(
-                        (if (source_kind.isSigned()) @as(u32, 0x4E202800) else 0x6E202800) | neonSizeBits(source_kind),
-                        result,
-                        lhs.reg,
-                    );
-                } else if (self.cpu_level == .v1) {
-                    // PHADDW and PHADDD are SSSE3. Extend the even and odd
-                    // lanes within their double-width containers and add them.
-                    const lane_bits = source_kind.laneBits();
-                    const container_bits = lane_bits * 2;
-                    const odd = try self.allocTempVector(protected);
-                    defer self.codegen.freeFloat(odd);
-                    try self.emitX86ShiftImm(.shl, container_bits, result, lhs.reg, lane_bits);
-                    if (source_kind.isSigned()) {
-                        try self.emitX86ShiftImm(.sar, container_bits, result, result, lane_bits);
-                        try self.emitX86ShiftImm(.sar, container_bits, odd, lhs.reg, lane_bits);
-                    } else {
-                        try self.emitX86ShiftImm(.shr, container_bits, result, result, lane_bits);
-                        try self.emitX86ShiftImm(.shr, container_bits, odd, lhs.reg, lane_bits);
-                    }
-                    try self.emitX86PackedBinary(.map_0f, x86PackedOpcode(destination_kind, 0, 0xFD, 0xFE, 0), result, result, odd);
-                } else {
-                    try self.emitSimdWiden(result, lhs.reg, source_kind, false, protected);
-                    const high = try self.allocTempVector(protected);
-                    defer self.codegen.freeFloat(high);
-                    try self.emitSimdWiden(high, lhs.reg, source_kind, true, protected | floatRegMask(high));
-                    try self.codegen.emit.vexRegRegReg(
-                        .map_0f38,
-                        .p66,
-                        false,
-                        if (destination_kind.laneBits() == 16) 0x01 else 0x02,
-                        result,
-                        result,
-                        high,
-                    );
-                },
-                .simd_narrow_wrap => if (comptime target.toCpuArch() == .aarch64) {
-                    const size = neonSizeBits(destination_kind);
-                    try self.codegen.emit.simdTwoReg(0x0E212800 | size, result, lhs.reg);
-                    try self.codegen.emit.simdTwoReg(0x4E212800 | size, result, rhs.?.reg);
-                } else if (self.cpu_level == .v1) {
-                    try self.emitX86NarrowWrapBaseline(result, lhs.reg, rhs.?.reg, source_kind, protected);
-                } else {
-                    const low_control = try self.materializeVectorConstant(simdNarrowByteIndices(source_kind, destination_kind, false), protected);
-                    try self.codegen.emit.vexRegRegReg(.map_0f38, .p66, false, 0x00, result, lhs.reg, low_control.reg);
-                    self.releaseAcquiredVector(low_control);
-                    const high_control = try self.materializeVectorConstant(simdNarrowByteIndices(source_kind, destination_kind, true), protected);
-                    defer self.releaseAcquiredVector(high_control);
-                    const high = try self.allocTempVector(protected | floatRegMask(high_control.reg));
-                    defer self.codegen.freeFloat(high);
-                    try self.codegen.emit.vexRegRegReg(.map_0f38, .p66, false, 0x00, high, rhs.?.reg, high_control.reg);
-                    try self.emitX86PackedBinary(.map_0f, 0xEB, result, result, high);
-                },
-                .simd_narrow_sat => if (comptime target.toCpuArch() == .aarch64) {
-                    const size = neonSizeBits(destination_kind);
-                    const low_base: u32 = if (destination_kind.isSigned())
-                        0x0E214800
-                    else if (source_kind.isSigned())
-                        0x2E212800
-                    else
-                        0x2E214800;
-                    try self.codegen.emit.simdTwoReg(low_base | size, result, lhs.reg);
-                    try self.codegen.emit.simdTwoReg((low_base | 0x40000000) | size, result, rhs.?.reg);
-                } else if (self.cpu_level == .v1 and !(source_kind.isSigned() and (destination_kind.isSigned() or destination_kind.laneBits() == 8))) {
-                    // The signed-to-signed and I16x8-to-U8x16 packs are SSE2
-                    // and take the general path below. The rest need SSE4.1
-                    // clamps or PACKUSDW, so clamp with SSE2 and truncate.
-                    const clamped_rhs = try self.allocTempVector(protected);
-                    defer self.codegen.freeFloat(clamped_rhs);
-                    {
-                        const zero = try self.allocTempVector(protected | floatRegMask(clamped_rhs));
-                        defer self.codegen.freeFloat(zero);
-                        try self.emitX86PackedBinary(.map_0f, 0xEF, zero, zero, zero);
-                        const clamp_protect = protected | floatRegMask(zero) | floatRegMask(clamped_rhs);
-                        try self.emitX86ClampForNarrow(result, lhs.reg, zero, source_kind, destination_kind, clamp_protect);
-                        try self.emitX86ClampForNarrow(clamped_rhs, rhs.?.reg, zero, source_kind, destination_kind, clamp_protect);
-                    }
-                    try self.emitX86NarrowWrapBaseline(result, result, clamped_rhs, source_kind, protected | floatRegMask(clamped_rhs));
-                } else {
-                    var pack_lhs = lhs.reg;
-                    var pack_rhs = rhs.?.reg;
-                    var clamped_lhs: ?FloatReg = null;
-                    var clamped_rhs: ?FloatReg = null;
-                    defer if (clamped_lhs) |reg| self.codegen.freeFloat(reg);
-                    defer if (clamped_rhs) |reg| self.codegen.freeFloat(reg);
-                    if (!source_kind.isSigned()) {
-                        const maximum = try self.allocTempVector(protected);
-                        defer self.codegen.freeFloat(maximum);
-                        const scalar = try self.allocTempGeneral();
-                        defer self.codegen.freeGeneral(scalar);
-                        const max_value: i64 = switch (destination_kind.laneBits()) {
-                            8 => 0xFF,
-                            16 => 0xFFFF,
-                            else => unreachable, // Builtin saturating narrows produce only 8- or 16-bit lanes
-                        };
-                        try self.codegen.emitLoadImm(scalar, max_value);
-                        try self.emitSimdSplatFromGeneral(maximum, scalar, source_kind);
-                        clamped_lhs = try self.allocTempVector(protected | floatRegMask(maximum));
-                        clamped_rhs = try self.allocTempVector(protected | floatRegMask(maximum) | floatRegMask(clamped_lhs.?));
-                        try self.emitX86PackedBinary(
-                            .map_0f38,
-                            if (source_kind.laneBits() == 16) 0x3A else 0x3B,
-                            clamped_lhs.?,
+                .simd_pairwise_add_widen => switch (isa) {
+                    .aarch64 => {
+                        try self.codegen.emit.simdTwoReg(
+                            (if (source_kind.isSigned()) @as(u32, 0x4E202800) else 0x6E202800) | neonSizeBits(source_kind),
+                            result,
                             lhs.reg,
-                            maximum,
                         );
-                        try self.emitX86PackedBinary(
+                    },
+                    .x86_64 => if (self.cpu_level == .v1) {
+                        // PHADDW and PHADDD are SSSE3. Extend the even and odd
+                        // lanes within their double-width containers and add them.
+                        const lane_bits = source_kind.laneBits();
+                        const container_bits = lane_bits * 2;
+                        const odd = try self.allocTempVector(protected);
+                        defer self.codegen.freeFloat(odd);
+                        try self.emitX86ShiftImm(.shl, container_bits, result, lhs.reg, lane_bits);
+                        if (source_kind.isSigned()) {
+                            try self.emitX86ShiftImm(.sar, container_bits, result, result, lane_bits);
+                            try self.emitX86ShiftImm(.sar, container_bits, odd, lhs.reg, lane_bits);
+                        } else {
+                            try self.emitX86ShiftImm(.shr, container_bits, result, result, lane_bits);
+                            try self.emitX86ShiftImm(.shr, container_bits, odd, lhs.reg, lane_bits);
+                        }
+                        try self.emitX86PackedBinary(.map_0f, x86PackedOpcode(destination_kind, 0, 0xFD, 0xFE, 0), result, result, odd);
+                    } else {
+                        try self.emitSimdWiden(result, lhs.reg, source_kind, false, protected);
+                        const high = try self.allocTempVector(protected);
+                        defer self.codegen.freeFloat(high);
+                        try self.emitSimdWiden(high, lhs.reg, source_kind, true, protected | floatRegMask(high));
+                        try self.codegen.emit.vexRegRegReg(
                             .map_0f38,
-                            if (source_kind.laneBits() == 16) 0x3A else 0x3B,
-                            clamped_rhs.?,
-                            rhs.?.reg,
-                            maximum,
+                            .p66,
+                            false,
+                            if (destination_kind.laneBits() == 16) 0x01 else 0x02,
+                            result,
+                            result,
+                            high,
                         );
-                        pack_lhs = clamped_lhs.?;
-                        pack_rhs = clamped_rhs.?;
-                    }
-                    const map: @TypeOf(self.codegen.emit).VexMap = if (source_kind.laneBits() == 32 and !destination_kind.isSigned()) .map_0f38 else .map_0f;
-                    const opcode: u8 = if (destination_kind.isSigned())
-                        (if (destination_kind.laneBits() == 8) 0x63 else 0x6B)
-                    else if (destination_kind.laneBits() == 8)
-                        0x67
-                    else
-                        0x2B;
-                    try self.emitX86PackedBinary(map, opcode, result, pack_lhs, pack_rhs);
+                    },
+                },
+                .simd_narrow_wrap => switch (isa) {
+                    .aarch64 => {
+                        const size = neonSizeBits(destination_kind);
+                        try self.codegen.emit.simdTwoReg(0x0E212800 | size, result, lhs.reg);
+                        try self.codegen.emit.simdTwoReg(0x4E212800 | size, result, rhs.?.reg);
+                    },
+                    .x86_64 => if (self.cpu_level == .v1) {
+                        try self.emitX86NarrowWrapBaseline(result, lhs.reg, rhs.?.reg, source_kind, protected);
+                    } else {
+                        const low_control = try self.materializeVectorConstant(simdNarrowByteIndices(source_kind, destination_kind, false), protected);
+                        try self.codegen.emit.vexRegRegReg(.map_0f38, .p66, false, 0x00, result, lhs.reg, low_control.reg);
+                        self.releaseAcquiredVector(low_control);
+                        const high_control = try self.materializeVectorConstant(simdNarrowByteIndices(source_kind, destination_kind, true), protected);
+                        defer self.releaseAcquiredVector(high_control);
+                        const high = try self.allocTempVector(protected | floatRegMask(high_control.reg));
+                        defer self.codegen.freeFloat(high);
+                        try self.codegen.emit.vexRegRegReg(.map_0f38, .p66, false, 0x00, high, rhs.?.reg, high_control.reg);
+                        try self.emitX86PackedBinary(.map_0f, 0xEB, result, result, high);
+                    },
+                },
+                .simd_narrow_sat => switch (isa) {
+                    .aarch64 => {
+                        const size = neonSizeBits(destination_kind);
+                        const low_base: u32 = if (destination_kind.isSigned())
+                            0x0E214800
+                        else if (source_kind.isSigned())
+                            0x2E212800
+                        else
+                            0x2E214800;
+                        try self.codegen.emit.simdTwoReg(low_base | size, result, lhs.reg);
+                        try self.codegen.emit.simdTwoReg((low_base | 0x40000000) | size, result, rhs.?.reg);
+                    },
+                    .x86_64 => if (self.cpu_level == .v1 and !(source_kind.isSigned() and (destination_kind.isSigned() or destination_kind.laneBits() == 8))) {
+                        // The signed-to-signed and I16x8-to-U8x16 packs are SSE2
+                        // and take the general path below. The rest need SSE4.1
+                        // clamps or PACKUSDW, so clamp with SSE2 and truncate.
+                        const clamped_rhs = try self.allocTempVector(protected);
+                        defer self.codegen.freeFloat(clamped_rhs);
+                        {
+                            const zero = try self.allocTempVector(protected | floatRegMask(clamped_rhs));
+                            defer self.codegen.freeFloat(zero);
+                            try self.emitX86PackedBinary(.map_0f, 0xEF, zero, zero, zero);
+                            const clamp_protect = protected | floatRegMask(zero) | floatRegMask(clamped_rhs);
+                            try self.emitX86ClampForNarrow(result, lhs.reg, zero, source_kind, destination_kind, clamp_protect);
+                            try self.emitX86ClampForNarrow(clamped_rhs, rhs.?.reg, zero, source_kind, destination_kind, clamp_protect);
+                        }
+                        try self.emitX86NarrowWrapBaseline(result, result, clamped_rhs, source_kind, protected | floatRegMask(clamped_rhs));
+                    } else {
+                        var pack_lhs = lhs.reg;
+                        var pack_rhs = rhs.?.reg;
+                        var clamped_lhs: ?FloatReg = null;
+                        var clamped_rhs: ?FloatReg = null;
+                        defer if (clamped_lhs) |reg| self.codegen.freeFloat(reg);
+                        defer if (clamped_rhs) |reg| self.codegen.freeFloat(reg);
+                        if (!source_kind.isSigned()) {
+                            const maximum = try self.allocTempVector(protected);
+                            defer self.codegen.freeFloat(maximum);
+                            const scalar = try self.allocTempGeneral();
+                            defer self.codegen.freeGeneral(scalar);
+                            const max_value: i64 = switch (destination_kind.laneBits()) {
+                                8 => 0xFF,
+                                16 => 0xFFFF,
+                                else => unreachable, // Builtin saturating narrows produce only 8- or 16-bit lanes
+                            };
+                            try self.codegen.emitLoadImm(scalar, max_value);
+                            try self.emitSimdSplatFromGeneral(maximum, scalar, source_kind);
+                            clamped_lhs = try self.allocTempVector(protected | floatRegMask(maximum));
+                            clamped_rhs = try self.allocTempVector(protected | floatRegMask(maximum) | floatRegMask(clamped_lhs.?));
+                            try self.emitX86PackedBinary(
+                                .map_0f38,
+                                if (source_kind.laneBits() == 16) 0x3A else 0x3B,
+                                clamped_lhs.?,
+                                lhs.reg,
+                                maximum,
+                            );
+                            try self.emitX86PackedBinary(
+                                .map_0f38,
+                                if (source_kind.laneBits() == 16) 0x3A else 0x3B,
+                                clamped_rhs.?,
+                                rhs.?.reg,
+                                maximum,
+                            );
+                            pack_lhs = clamped_lhs.?;
+                            pack_rhs = clamped_rhs.?;
+                        }
+                        const map: @TypeOf(self.codegen.emit).VexMap = if (source_kind.laneBits() == 32 and !destination_kind.isSigned()) .map_0f38 else .map_0f;
+                        const opcode: u8 = if (destination_kind.isSigned())
+                            (if (destination_kind.laneBits() == 8) 0x63 else 0x6B)
+                        else if (destination_kind.laneBits() == 8)
+                            0x67
+                        else
+                            0x2B;
+                        try self.emitX86PackedBinary(map, opcode, result, pack_lhs, pack_rhs);
+                    },
                 },
             }
             return .{ .vector_reg = .{ .reg = result, .kind = destination_kind } };
@@ -6140,78 +6240,81 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             const result = try self.allocTempVector(protected);
             protected |= floatRegMask(result);
 
-            if (comptime target.toCpuArch() == .x86_64) {
-                switch (op) {
-                    .simd_dot_pairs => try self.emitX86PackedBinary(.map_0f, 0xF5, result, lhs.reg, rhs.reg),
-                    .simd_dot_pairs_sat => if (self.cpu_level == .v1) {
-                        // PMADDUBSW is SSSE3. Every unsigned-by-signed byte
-                        // product fits in 16 bits, so multiply the even and odd
-                        // bytes separately, each extended within its word, and
-                        // add the two products with signed saturation.
-                        const odd_lhs = try self.allocTempVector(protected);
-                        defer self.codegen.freeFloat(odd_lhs);
-                        const rhs_bytes = try self.allocTempVector(protected | floatRegMask(odd_lhs));
-                        defer self.codegen.freeFloat(rhs_bytes);
-                        {
-                            const low_bytes = try self.materializeVectorConstant(
-                                simdSplatBits(.u16x8, 0xFF),
-                                protected | floatRegMask(odd_lhs) | floatRegMask(rhs_bytes),
-                            );
-                            defer self.releaseAcquiredVector(low_bytes);
-                            try self.emitX86PackedBinary(.map_0f, 0xDB, result, lhs.reg, low_bytes.reg);
-                        }
-                        try self.emitX86ShiftImm(.shr, 16, odd_lhs, lhs.reg, 8);
-                        try self.emitX86ShiftImm(.shl, 16, rhs_bytes, rhs.reg, 8);
-                        try self.emitX86ShiftImm(.sar, 16, rhs_bytes, rhs_bytes, 8);
-                        try self.emitX86PackedBinary(.map_0f, 0xD5, result, result, rhs_bytes);
-                        try self.emitX86ShiftImm(.sar, 16, rhs_bytes, rhs.reg, 8);
-                        try self.emitX86PackedBinary(.map_0f, 0xD5, odd_lhs, odd_lhs, rhs_bytes);
-                        try self.emitX86PackedBinary(.map_0f, 0xED, result, result, odd_lhs);
-                    } else {
-                        try self.emitX86PackedBinary(.map_0f38, 0x04, result, lhs.reg, rhs.reg);
+            switch (isa) {
+                .x86_64 => {
+                    switch (op) {
+                        .simd_dot_pairs => try self.emitX86PackedBinary(.map_0f, 0xF5, result, lhs.reg, rhs.reg),
+                        .simd_dot_pairs_sat => if (self.cpu_level == .v1) {
+                            // PMADDUBSW is SSSE3. Every unsigned-by-signed byte
+                            // product fits in 16 bits, so multiply the even and odd
+                            // bytes separately, each extended within its word, and
+                            // add the two products with signed saturation.
+                            const odd_lhs = try self.allocTempVector(protected);
+                            defer self.codegen.freeFloat(odd_lhs);
+                            const rhs_bytes = try self.allocTempVector(protected | floatRegMask(odd_lhs));
+                            defer self.codegen.freeFloat(rhs_bytes);
+                            {
+                                const low_bytes = try self.materializeVectorConstant(
+                                    simdSplatBits(.u16x8, 0xFF),
+                                    protected | floatRegMask(odd_lhs) | floatRegMask(rhs_bytes),
+                                );
+                                defer self.releaseAcquiredVector(low_bytes);
+                                try self.emitX86PackedBinary(.map_0f, 0xDB, result, lhs.reg, low_bytes.reg);
+                            }
+                            try self.emitX86ShiftImm(.shr, 16, odd_lhs, lhs.reg, 8);
+                            try self.emitX86ShiftImm(.shl, 16, rhs_bytes, rhs.reg, 8);
+                            try self.emitX86ShiftImm(.sar, 16, rhs_bytes, rhs_bytes, 8);
+                            try self.emitX86PackedBinary(.map_0f, 0xD5, result, result, rhs_bytes);
+                            try self.emitX86ShiftImm(.sar, 16, rhs_bytes, rhs.reg, 8);
+                            try self.emitX86PackedBinary(.map_0f, 0xD5, odd_lhs, odd_lhs, rhs_bytes);
+                            try self.emitX86PackedBinary(.map_0f, 0xED, result, result, odd_lhs);
+                        } else {
+                            try self.emitX86PackedBinary(.map_0f38, 0x04, result, lhs.reg, rhs.reg);
+                        },
+                        .simd_sad => try self.emitX86PackedBinary(.map_0f, 0xF6, result, lhs.reg, rhs.reg),
+                    }
+                },
+                .aarch64 => switch (op) {
+                    .simd_dot_pairs => {
+                        const low = try self.allocTempVector(protected);
+                        defer self.codegen.freeFloat(low);
+                        try self.codegen.emit.simdThreeReg(0x0E60C000, low, lhs.reg, rhs.reg);
+                        try self.codegen.emit.simdThreeReg(0x4E60C000, result, lhs.reg, rhs.reg);
+                        try self.codegen.emit.simdThreeReg(0x4E20BC00 | neonSizeBits(.i32x4), result, low, result);
                     },
-                    .simd_sad => try self.emitX86PackedBinary(.map_0f, 0xF6, result, lhs.reg, rhs.reg),
-                }
-            } else switch (op) {
-                .simd_dot_pairs => {
-                    const low = try self.allocTempVector(protected);
-                    defer self.codegen.freeFloat(low);
-                    try self.codegen.emit.simdThreeReg(0x0E60C000, low, lhs.reg, rhs.reg);
-                    try self.codegen.emit.simdThreeReg(0x4E60C000, result, lhs.reg, rhs.reg);
-                    try self.codegen.emit.simdThreeReg(0x4E20BC00 | neonSizeBits(.i32x4), result, low, result);
-                },
-                .simd_dot_pairs_sat => {
-                    const a = try self.allocTempVector(protected);
-                    defer self.codegen.freeFloat(a);
-                    const b = try self.allocTempVector(protected | floatRegMask(a));
-                    defer self.codegen.freeFloat(b);
-                    try self.emitSimdWiden(a, lhs.reg, .u8x16, false, protected | floatRegMask(a) | floatRegMask(b));
-                    try self.emitSimdWiden(b, rhs.reg, .i8x16, false, protected | floatRegMask(a) | floatRegMask(b));
-                    try self.codegen.emit.simdThreeReg(0x4E209C00 | neonSizeBits(.i16x8), a, a, b);
-                    try self.codegen.emit.simdTwoReg(0x4E202800 | neonSizeBits(.i16x8), result, a);
+                    .simd_dot_pairs_sat => {
+                        const a = try self.allocTempVector(protected);
+                        defer self.codegen.freeFloat(a);
+                        const b = try self.allocTempVector(protected | floatRegMask(a));
+                        defer self.codegen.freeFloat(b);
+                        try self.emitSimdWiden(a, lhs.reg, .u8x16, false, protected | floatRegMask(a) | floatRegMask(b));
+                        try self.emitSimdWiden(b, rhs.reg, .i8x16, false, protected | floatRegMask(a) | floatRegMask(b));
+                        try self.codegen.emit.simdThreeReg(0x4E209C00 | neonSizeBits(.i16x8), a, a, b);
+                        try self.codegen.emit.simdTwoReg(0x4E202800 | neonSizeBits(.i16x8), result, a);
 
-                    try self.emitSimdWiden(a, lhs.reg, .u8x16, true, protected | floatRegMask(a) | floatRegMask(b));
-                    try self.emitSimdWiden(b, rhs.reg, .i8x16, true, protected | floatRegMask(a) | floatRegMask(b));
-                    try self.codegen.emit.simdThreeReg(0x4E209C00 | neonSizeBits(.i16x8), a, a, b);
-                    try self.codegen.emit.simdTwoReg(0x4E202800 | neonSizeBits(.i16x8), a, a);
-                    try self.codegen.emit.simdTwoReg(0x0E214800 | neonSizeBits(.i16x8), result, result);
-                    try self.codegen.emit.simdTwoReg(0x4E214800 | neonSizeBits(.i16x8), result, a);
-                },
-                .simd_sad => {
-                    const low = try self.allocTempVector(protected);
-                    defer self.codegen.freeFloat(low);
-                    try self.codegen.emit.simdThreeReg(0x2E207000, low, lhs.reg, rhs.reg);
-                    try self.codegen.emit.simdThreeReg(0x6E207000, result, lhs.reg, rhs.reg);
-                    try self.codegen.emit.simdTwoReg(0x6E303800 | neonSizeBits(.u16x8), low, low);
-                    try self.codegen.emit.simdTwoReg(0x6E303800 | neonSizeBits(.u16x8), result, result);
-                    const low_sum = try self.allocTempGeneral();
-                    defer self.codegen.freeGeneral(low_sum);
-                    const high_sum = try self.allocTempGeneral();
-                    defer self.codegen.freeGeneral(high_sum);
-                    try self.codegen.emit.extractVectorLaneUnsigned(low_sum, low, 32, 0);
-                    try self.codegen.emit.extractVectorLaneUnsigned(high_sum, result, 32, 0);
-                    try self.codegen.emit.duplicateGeneralToVector(result, low_sum, 64);
-                    try self.codegen.emit.insertGeneralVectorLane(result, high_sum, 64, 1);
+                        try self.emitSimdWiden(a, lhs.reg, .u8x16, true, protected | floatRegMask(a) | floatRegMask(b));
+                        try self.emitSimdWiden(b, rhs.reg, .i8x16, true, protected | floatRegMask(a) | floatRegMask(b));
+                        try self.codegen.emit.simdThreeReg(0x4E209C00 | neonSizeBits(.i16x8), a, a, b);
+                        try self.codegen.emit.simdTwoReg(0x4E202800 | neonSizeBits(.i16x8), a, a);
+                        try self.codegen.emit.simdTwoReg(0x0E214800 | neonSizeBits(.i16x8), result, result);
+                        try self.codegen.emit.simdTwoReg(0x4E214800 | neonSizeBits(.i16x8), result, a);
+                    },
+                    .simd_sad => {
+                        const low = try self.allocTempVector(protected);
+                        defer self.codegen.freeFloat(low);
+                        try self.codegen.emit.simdThreeReg(0x2E207000, low, lhs.reg, rhs.reg);
+                        try self.codegen.emit.simdThreeReg(0x6E207000, result, lhs.reg, rhs.reg);
+                        try self.codegen.emit.simdTwoReg(0x6E303800 | neonSizeBits(.u16x8), low, low);
+                        try self.codegen.emit.simdTwoReg(0x6E303800 | neonSizeBits(.u16x8), result, result);
+                        const low_sum = try self.allocTempGeneral();
+                        defer self.codegen.freeGeneral(low_sum);
+                        const high_sum = try self.allocTempGeneral();
+                        defer self.codegen.freeGeneral(high_sum);
+                        try self.codegen.emit.extractVectorLaneUnsigned(low_sum, low, 32, 0);
+                        try self.codegen.emit.extractVectorLaneUnsigned(high_sum, result, 32, 0);
+                        try self.codegen.emit.duplicateGeneralToVector(result, low_sum, 64);
+                        try self.codegen.emit.insertGeneralVectorLane(result, high_sum, 64, 1);
+                    },
                 },
             }
             return .{ .vector_reg = .{ .reg = result, .kind = result_kind } };
@@ -6236,25 +6339,28 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             defer self.releaseAcquiredVector(vector);
             const result = try self.allocTempGeneral();
 
-            if (comptime target.toCpuArch() == .x86_64) {
-                if (kind.laneBits() == 16 and self.cpu_level == .v1) {
-                    // PEXT is BMI2. Packing the words into bytes with signed
-                    // saturation keeps each word's sign bit for PMOVMSKB.
-                    const packed_words = try self.allocTempVector(floatRegMask(vector.reg));
-                    defer self.codegen.freeFloat(packed_words);
-                    try self.emitX86PackedBinary(.map_0f, 0x63, packed_words, vector.reg, vector.reg);
-                    try self.codegen.emit.packedMoveMask(result, packed_words, 8);
-                    try self.codegen.emit.andRegImm32(result, 0xFF);
+            switch (isa) {
+                .x86_64 => {
+                    if (kind.laneBits() == 16 and self.cpu_level == .v1) {
+                        // PEXT is BMI2. Packing the words into bytes with signed
+                        // saturation keeps each word's sign bit for PMOVMSKB.
+                        const packed_words = try self.allocTempVector(floatRegMask(vector.reg));
+                        defer self.codegen.freeFloat(packed_words);
+                        try self.emitX86PackedBinary(.map_0f, 0x63, packed_words, vector.reg, vector.reg);
+                        try self.codegen.emit.packedMoveMask(result, packed_words, 8);
+                        try self.codegen.emit.andRegImm32(result, 0xFF);
+                        return .{ .general_reg = result };
+                    }
+                    try self.codegen.emit.packedMoveMask(result, vector.reg, kind.laneBits());
+                    if (kind.laneBits() == 16) {
+                        const mask = try self.allocTempGeneral();
+                        defer self.codegen.freeGeneral(mask);
+                        try self.codegen.emitLoadImm(mask, 0xAAAA);
+                        try self.codegen.emit.pext(result, result, mask);
+                    }
                     return .{ .general_reg = result };
-                }
-                try self.codegen.emit.packedMoveMask(result, vector.reg, kind.laneBits());
-                if (kind.laneBits() == 16) {
-                    const mask = try self.allocTempGeneral();
-                    defer self.codegen.freeGeneral(mask);
-                    try self.codegen.emitLoadImm(mask, 0xAAAA);
-                    try self.codegen.emit.pext(result, result, mask);
-                }
-                return .{ .general_reg = result };
+                },
+                .aarch64 => {},
             }
 
             if (kind.laneBits() == 64) {
@@ -6331,23 +6437,26 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
             const result = try self.allocTempVector(protected);
             protected |= floatRegMask(result);
-            if (comptime target.toCpuArch() == .aarch64) {
-                if (ll.op != .simd_shl_wrap) {
-                    const zero = try self.allocTempGeneral();
-                    defer self.codegen.freeGeneral(zero);
-                    try self.codegen.emitLoadImm(zero, 0);
-                    try self.codegen.emitSub(.w64, count, zero, count);
-                }
-                const counts = try self.allocTempVector(protected);
-                defer self.codegen.freeFloat(counts);
-                try self.emitSimdSplatFromGeneral(counts, count, kind);
-                try self.codegen.emit.simdThreeReg(
-                    (if (ll.op == .simd_shr_wrap and kind.isSigned()) @as(u32, 0x4E204400) else 0x6E204400) | neonSizeBits(kind),
-                    result,
-                    vector.reg,
-                    counts,
-                );
-                return .{ .vector_reg = .{ .reg = result, .kind = kind } };
+            switch (isa) {
+                .aarch64 => {
+                    if (ll.op != .simd_shl_wrap) {
+                        const zero = try self.allocTempGeneral();
+                        defer self.codegen.freeGeneral(zero);
+                        try self.codegen.emitLoadImm(zero, 0);
+                        try self.codegen.emitSub(.w64, count, zero, count);
+                    }
+                    const counts = try self.allocTempVector(protected);
+                    defer self.codegen.freeFloat(counts);
+                    try self.emitSimdSplatFromGeneral(counts, count, kind);
+                    try self.codegen.emit.simdThreeReg(
+                        (if (ll.op == .simd_shr_wrap and kind.isSigned()) @as(u32, 0x4E204400) else 0x6E204400) | neonSizeBits(kind),
+                        result,
+                        vector.reg,
+                        counts,
+                    );
+                    return .{ .vector_reg = .{ .reg = result, .kind = kind } };
+                },
+                .x86_64 => {},
             }
 
             const counts = try self.allocTempVector(protected);
@@ -6485,52 +6594,64 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             try self.emitShiftReg(.shl, .w64, bias_scalar, bias_scalar, bias_shift);
             const bias = try self.allocTempVector(protected);
             try self.emitSimdSplatFromGeneral(bias, bias_scalar, wide_kind);
-            if (comptime target.toCpuArch() == .x86_64) {
-                try self.emitX86PackedBinary(.map_0f, x86PackedOpcode(wide_kind, 0, 0, 0xFE, 0xD4), result, result, bias);
-                try self.emitX86PackedBinary(.map_0f, x86PackedOpcode(wide_kind, 0, 0, 0xFE, 0xD4), high, high, bias);
-            } else {
-                try self.codegen.emit.simdThreeReg(0x4E208400 | neonSizeBits(wide_kind), result, result, bias);
-                try self.codegen.emit.simdThreeReg(0x4E208400 | neonSizeBits(wide_kind), high, high, bias);
+            switch (isa) {
+                .x86_64 => {
+                    try self.emitX86PackedBinary(.map_0f, x86PackedOpcode(wide_kind, 0, 0, 0xFE, 0xD4), result, result, bias);
+                    try self.emitX86PackedBinary(.map_0f, x86PackedOpcode(wide_kind, 0, 0, 0xFE, 0xD4), high, high, bias);
+                },
+                .aarch64 => {
+                    try self.codegen.emit.simdThreeReg(0x4E208400 | neonSizeBits(wide_kind), result, result, bias);
+                    try self.codegen.emit.simdThreeReg(0x4E208400 | neonSizeBits(wide_kind), high, high, bias);
+                },
             }
             self.codegen.freeFloat(bias);
 
             const counts = try self.allocTempVector(protected);
-            if (comptime target.toCpuArch() == .x86_64) {
-                try self.codegen.emit.movVectorFromGeneral(counts, count, true);
-                if (wide_kind.laneBits() == 32) {
-                    try self.emitX86PackedBinary(.map_0f, 0xE2, result, result, counts);
-                    try self.emitX86PackedBinary(.map_0f, 0xE2, high, high, counts);
-                } else {
-                    try self.emitX86ArithmeticShiftQwords(result, result, counts, count, protected | floatRegMask(high) | floatRegMask(counts));
-                    try self.emitX86ArithmeticShiftQwords(high, high, counts, count, protected | floatRegMask(high) | floatRegMask(counts));
-                }
-            } else {
-                const negative_count = try self.allocTempGeneral();
-                defer self.codegen.freeGeneral(negative_count);
-                const zero = try self.allocTempGeneral();
-                defer self.codegen.freeGeneral(zero);
-                try self.codegen.emitLoadImm(zero, 0);
-                try self.codegen.emitSub(.w64, negative_count, zero, count);
-                try self.emitSimdSplatFromGeneral(counts, negative_count, wide_kind);
-                try self.codegen.emit.simdThreeReg(0x4E204400 | neonSizeBits(wide_kind), result, result, counts);
-                try self.codegen.emit.simdThreeReg(0x4E204400 | neonSizeBits(wide_kind), high, high, counts);
+            switch (isa) {
+                .x86_64 => {
+                    try self.codegen.emit.movVectorFromGeneral(counts, count, true);
+                    if (wide_kind.laneBits() == 32) {
+                        try self.emitX86PackedBinary(.map_0f, 0xE2, result, result, counts);
+                        try self.emitX86PackedBinary(.map_0f, 0xE2, high, high, counts);
+                    } else {
+                        try self.emitX86ArithmeticShiftQwords(result, result, counts, count, protected | floatRegMask(high) | floatRegMask(counts));
+                        try self.emitX86ArithmeticShiftQwords(high, high, counts, count, protected | floatRegMask(high) | floatRegMask(counts));
+                    }
+                },
+                .aarch64 => {
+                    const negative_count = try self.allocTempGeneral();
+                    defer self.codegen.freeGeneral(negative_count);
+                    const zero = try self.allocTempGeneral();
+                    defer self.codegen.freeGeneral(zero);
+                    try self.codegen.emitLoadImm(zero, 0);
+                    try self.codegen.emitSub(.w64, negative_count, zero, count);
+                    try self.emitSimdSplatFromGeneral(counts, negative_count, wide_kind);
+                    try self.codegen.emit.simdThreeReg(0x4E204400 | neonSizeBits(wide_kind), result, result, counts);
+                    try self.codegen.emit.simdThreeReg(0x4E204400 | neonSizeBits(wide_kind), high, high, counts);
+                },
             }
             self.codegen.freeFloat(counts);
 
-            if (comptime target.toCpuArch() == .x86_64) {
-                try self.emitX86NarrowWrapRegisters(result, result, high, wide_kind, kind, protected | floatRegMask(high));
-            } else {
-                try self.codegen.emit.simdTwoReg(0x0E212800 | neonSizeBits(kind), result, result);
-                try self.codegen.emit.simdTwoReg(0x4E212800 | neonSizeBits(kind), result, high);
+            switch (isa) {
+                .x86_64 => {
+                    try self.emitX86NarrowWrapRegisters(result, result, high, wide_kind, kind, protected | floatRegMask(high));
+                },
+                .aarch64 => {
+                    try self.codegen.emit.simdTwoReg(0x0E212800 | neonSizeBits(kind), result, result);
+                    try self.codegen.emit.simdTwoReg(0x4E212800 | neonSizeBits(kind), result, high);
+                },
             }
             self.codegen.freeFloat(high);
             const normal_done = try self.codegen.emitJump();
 
             try self.codegen.patchJump(out_of_range_patch, self.codegen.currentOffset());
-            if (comptime target.toCpuArch() == .x86_64) {
-                try self.emitX86PackedBinary(.map_0f, 0xEF, result, result, result);
-            } else {
-                try self.codegen.emit.simdThreeReg(0x6E201C00, result, result, result);
+            switch (isa) {
+                .x86_64 => {
+                    try self.emitX86PackedBinary(.map_0f, 0xEF, result, result, result);
+                },
+                .aarch64 => {
+                    try self.codegen.emit.simdThreeReg(0x6E201C00, result, result, result);
+                },
             }
             const range_done = try self.codegen.emitJump();
 
@@ -6600,26 +6721,29 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             defer self.releaseAcquiredVector(vector);
             const result = try self.allocTempGeneral();
 
-            if (comptime target.toCpuArch() == .aarch64) {
-                if (kind.laneBits() == 64) {
-                    const high = try self.allocTempGeneral();
-                    defer self.codegen.freeGeneral(high);
-                    try self.codegen.emit.extractVectorLaneUnsigned(result, vector.reg, 64, 0);
-                    try self.codegen.emit.extractVectorLaneUnsigned(high, vector.reg, 64, 1);
-                    try self.codegen.emitAdd(.w64, result, result, high);
-                } else {
-                    const reduced = try self.allocTempVector(floatRegMask(vector.reg));
-                    defer self.codegen.freeFloat(reduced);
-                    try self.codegen.emit.simdTwoReg(
-                        (if (kind.isSigned()) @as(u32, 0x4E303800) else 0x6E303800) | neonSizeBits(kind),
-                        reduced,
-                        vector.reg,
-                    );
-                    const result_bits: u7 = kind.laneBits() * 2;
-                    try self.codegen.emit.extractVectorLaneUnsigned(result, reduced, result_bits, 0);
-                    if (kind.isSigned() and result_bits < 32) try self.signExtendGeneral(result, result_bits);
-                }
-                return .{ .general_reg = result };
+            switch (isa) {
+                .aarch64 => {
+                    if (kind.laneBits() == 64) {
+                        const high = try self.allocTempGeneral();
+                        defer self.codegen.freeGeneral(high);
+                        try self.codegen.emit.extractVectorLaneUnsigned(result, vector.reg, 64, 0);
+                        try self.codegen.emit.extractVectorLaneUnsigned(high, vector.reg, 64, 1);
+                        try self.codegen.emitAdd(.w64, result, result, high);
+                    } else {
+                        const reduced = try self.allocTempVector(floatRegMask(vector.reg));
+                        defer self.codegen.freeFloat(reduced);
+                        try self.codegen.emit.simdTwoReg(
+                            (if (kind.isSigned()) @as(u32, 0x4E303800) else 0x6E303800) | neonSizeBits(kind),
+                            reduced,
+                            vector.reg,
+                        );
+                        const result_bits: u7 = kind.laneBits() * 2;
+                        try self.codegen.emit.extractVectorLaneUnsigned(result, reduced, result_bits, 0);
+                        if (kind.isSigned() and result_bits < 32) try self.signExtendGeneral(result, result_bits);
+                    }
+                    return .{ .general_reg = result };
+                },
+                .x86_64 => {},
             }
 
             if (kind.laneBits() <= 16 and self.cpu_level == .v1) {
@@ -6735,24 +6859,27 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             const result = try self.allocTempVector(protected);
             if (self.cpu_level == .v1) {
                 try self.emitSimdClmulBaseline(result, lhs.reg, rhs.reg, ll.op == .simd_clmul_hi);
-            } else if (comptime target.toCpuArch() == .x86_64) {
-                try self.codegen.emit.vexRegRegRegImm8(
-                    .map_0f3a,
-                    .p66,
-                    false,
-                    0x44,
-                    result,
-                    lhs.reg,
-                    rhs.reg,
-                    if (ll.op == .simd_clmul_hi) 0x11 else 0,
-                );
-            } else {
-                try self.codegen.emit.simdThreeReg(
-                    if (ll.op == .simd_clmul_hi) 0x4EE0E000 else 0x0EE0E000,
-                    result,
-                    lhs.reg,
-                    rhs.reg,
-                );
+            } else switch (isa) {
+                .x86_64 => {
+                    try self.codegen.emit.vexRegRegRegImm8(
+                        .map_0f3a,
+                        .p66,
+                        false,
+                        0x44,
+                        result,
+                        lhs.reg,
+                        rhs.reg,
+                        if (ll.op == .simd_clmul_hi) 0x11 else 0,
+                    );
+                },
+                .aarch64 => {
+                    try self.codegen.emit.simdThreeReg(
+                        if (ll.op == .simd_clmul_hi) 0x4EE0E000 else 0x0EE0E000,
+                        result,
+                        lhs.reg,
+                        rhs.reg,
+                    );
+                },
             }
             return .{ .vector_reg = .{ .reg = result, .kind = .u64x2 } };
         }
@@ -7097,157 +7224,160 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 simd_interleave_hi = @backingInt(lir.LowLevel.simd_interleave_hi),
             };
             const basic_op = narrowEnum(BasicSimdOp, op);
-            if (comptime target.toCpuArch() == .x86_64) {
-                const r = rhs;
-                const compare_map: @TypeOf(self.codegen.emit).VexMap = if (kind.laneBits() == 64) .map_0f38 else .map_0f;
-                switch (basic_op) {
-                    .simd_add_wrap => try self.emitX86PackedBinary(.map_0f, x86PackedOpcode(kind, 0xFC, 0xFD, 0xFE, 0xD4), dst, lhs, r.?),
-                    .simd_sub_wrap => try self.emitX86PackedBinary(.map_0f, x86PackedOpcode(kind, 0xF8, 0xF9, 0xFA, 0xFB), dst, lhs, r.?),
-                    .simd_add_sat => try self.emitX86PackedBinary(
-                        .map_0f,
-                        if (kind.isSigned()) x86PackedOpcode(kind, 0xEC, 0xED, 0, 0) else x86PackedOpcode(kind, 0xDC, 0xDD, 0, 0),
-                        dst,
-                        lhs,
-                        r.?,
-                    ),
-                    .simd_sub_sat => try self.emitX86PackedBinary(
-                        .map_0f,
-                        if (kind.isSigned()) x86PackedOpcode(kind, 0xE8, 0xE9, 0, 0) else x86PackedOpcode(kind, 0xD8, 0xD9, 0, 0),
-                        dst,
-                        lhs,
-                        r.?,
-                    ),
-                    .simd_neg_wrap => {
-                        std.debug.assert(dst != lhs);
-                        try self.emitX86PackedBinary(.map_0f, 0xEF, dst, lhs, lhs);
-                        try self.emitX86PackedBinary(.map_0f, x86PackedOpcode(kind, 0xF8, 0xF9, 0xFA, 0xFB), dst, dst, lhs);
-                    },
-                    .simd_abs_wrap => if (self.cpu_level == .v1) {
-                        // PABSB/W/D are SSSE3. Complementing each negative lane
-                        // and subtracting its all-ones sign mask adds the one.
-                        const sign = try self.allocTempVector(protected_mask);
-                        defer self.codegen.freeFloat(sign);
-                        try self.emitX86SignMask(sign, lhs, kind.laneBits());
-                        try self.emitX86PackedBinary(.map_0f, 0xEF, dst, lhs, sign);
-                        try self.emitX86PackedBinary(.map_0f, x86PackedOpcode(kind, 0xF8, 0xF9, 0xFA, 0xFB), dst, dst, sign);
-                    } else {
-                        try self.codegen.emit.vexRegReg(.map_0f38, .p66, false, x86PackedOpcode(kind, 0x1C, 0x1D, 0x1E, 0), dst, lhs);
-                    },
-                    .simd_min, .simd_max => if (self.cpu_level == .v1 and kind != .u8x16 and kind != .i16x8) {
-                        try self.emitX86MinMaxBaseline(op == .simd_max, kind, dst, lhs, r.?, protected_mask);
-                    } else {
-                        const is_max = op == .simd_max;
-                        const map: @TypeOf(self.codegen.emit).VexMap = switch (kind) {
-                            .u8x16, .i16x8 => .map_0f,
-                            .i8x16, .u16x8, .u32x4, .i32x4, .u64x2, .i64x2 => .map_0f38,
-                        };
-                        const opcode: u8 = switch (kind) {
-                            .u8x16 => if (is_max) 0xDE else 0xDA,
-                            .i8x16 => if (is_max) 0x3C else 0x38,
-                            .u16x8 => if (is_max) 0x3E else 0x3A,
-                            .i16x8 => if (is_max) 0xEE else 0xEA,
-                            .u32x4 => if (is_max) 0x3F else 0x3B,
-                            .i32x4 => if (is_max) 0x3D else 0x39,
-                            .u64x2, .i64x2 => base.invariant("LIR/codegen invariant violated: x86 packed min/max has no 64-bit lane form", .{}),
-                        };
-                        try self.emitX86PackedBinary(map, opcode, dst, lhs, r.?);
-                    },
-                    .simd_abs_diff => {
-                        const tmp = try self.allocTempVector(protected_mask);
-                        defer self.codegen.freeFloat(tmp);
-                        const opcode = x86PackedOpcode(kind, 0xD8, 0xD9, 0, 0);
-                        try self.emitX86PackedBinary(.map_0f, opcode, dst, lhs, r.?);
-                        try self.emitX86PackedBinary(.map_0f, opcode, tmp, r.?, lhs);
-                        try self.emitX86PackedBinary(.map_0f, 0xEB, dst, dst, tmp);
-                    },
-                    .simd_avg_rounded => try self.emitX86PackedBinary(.map_0f, x86PackedOpcode(kind, 0xE0, 0xE3, 0, 0), dst, lhs, r.?),
-                    .simd_and => try self.emitX86PackedBinary(.map_0f, 0xDB, dst, lhs, r.?),
-                    .simd_or => try self.emitX86PackedBinary(.map_0f, 0xEB, dst, lhs, r.?),
-                    .simd_xor => try self.emitX86PackedBinary(.map_0f, 0xEF, dst, lhs, r.?),
-                    .simd_not => {
-                        if (dst == lhs) {
+            switch (isa) {
+                .x86_64 => {
+                    const r = rhs;
+                    const compare_map: @TypeOf(self.codegen.emit).VexMap = if (kind.laneBits() == 64) .map_0f38 else .map_0f;
+                    switch (basic_op) {
+                        .simd_add_wrap => try self.emitX86PackedBinary(.map_0f, x86PackedOpcode(kind, 0xFC, 0xFD, 0xFE, 0xD4), dst, lhs, r.?),
+                        .simd_sub_wrap => try self.emitX86PackedBinary(.map_0f, x86PackedOpcode(kind, 0xF8, 0xF9, 0xFA, 0xFB), dst, lhs, r.?),
+                        .simd_add_sat => try self.emitX86PackedBinary(
+                            .map_0f,
+                            if (kind.isSigned()) x86PackedOpcode(kind, 0xEC, 0xED, 0, 0) else x86PackedOpcode(kind, 0xDC, 0xDD, 0, 0),
+                            dst,
+                            lhs,
+                            r.?,
+                        ),
+                        .simd_sub_sat => try self.emitX86PackedBinary(
+                            .map_0f,
+                            if (kind.isSigned()) x86PackedOpcode(kind, 0xE8, 0xE9, 0, 0) else x86PackedOpcode(kind, 0xD8, 0xD9, 0, 0),
+                            dst,
+                            lhs,
+                            r.?,
+                        ),
+                        .simd_neg_wrap => {
+                            std.debug.assert(dst != lhs);
+                            try self.emitX86PackedBinary(.map_0f, 0xEF, dst, lhs, lhs);
+                            try self.emitX86PackedBinary(.map_0f, x86PackedOpcode(kind, 0xF8, 0xF9, 0xFA, 0xFB), dst, dst, lhs);
+                        },
+                        .simd_abs_wrap => if (self.cpu_level == .v1) {
+                            // PABSB/W/D are SSSE3. Complementing each negative lane
+                            // and subtracting its all-ones sign mask adds the one.
+                            const sign = try self.allocTempVector(protected_mask);
+                            defer self.codegen.freeFloat(sign);
+                            try self.emitX86SignMask(sign, lhs, kind.laneBits());
+                            try self.emitX86PackedBinary(.map_0f, 0xEF, dst, lhs, sign);
+                            try self.emitX86PackedBinary(.map_0f, x86PackedOpcode(kind, 0xF8, 0xF9, 0xFA, 0xFB), dst, dst, sign);
+                        } else {
+                            try self.codegen.emit.vexRegReg(.map_0f38, .p66, false, x86PackedOpcode(kind, 0x1C, 0x1D, 0x1E, 0), dst, lhs);
+                        },
+                        .simd_min, .simd_max => if (self.cpu_level == .v1 and kind != .u8x16 and kind != .i16x8) {
+                            try self.emitX86MinMaxBaseline(op == .simd_max, kind, dst, lhs, r.?, protected_mask);
+                        } else {
+                            const is_max = op == .simd_max;
+                            const map: @TypeOf(self.codegen.emit).VexMap = switch (kind) {
+                                .u8x16, .i16x8 => .map_0f,
+                                .i8x16, .u16x8, .u32x4, .i32x4, .u64x2, .i64x2 => .map_0f38,
+                            };
+                            const opcode: u8 = switch (kind) {
+                                .u8x16 => if (is_max) 0xDE else 0xDA,
+                                .i8x16 => if (is_max) 0x3C else 0x38,
+                                .u16x8 => if (is_max) 0x3E else 0x3A,
+                                .i16x8 => if (is_max) 0xEE else 0xEA,
+                                .u32x4 => if (is_max) 0x3F else 0x3B,
+                                .i32x4 => if (is_max) 0x3D else 0x39,
+                                .u64x2, .i64x2 => base.invariant("LIR/codegen invariant violated: x86 packed min/max has no 64-bit lane form", .{}),
+                            };
+                            try self.emitX86PackedBinary(map, opcode, dst, lhs, r.?);
+                        },
+                        .simd_abs_diff => {
                             const tmp = try self.allocTempVector(protected_mask);
                             defer self.codegen.freeFloat(tmp);
-                            try self.emitX86PackedBinary(.map_0f, 0x76, tmp, lhs, lhs);
-                            try self.emitX86PackedBinary(.map_0f, 0xEF, dst, tmp, lhs);
-                        } else {
-                            try self.emitX86PackedBinary(.map_0f, 0x76, dst, lhs, lhs);
-                            try self.emitX86PackedBinary(.map_0f, 0xEF, dst, dst, lhs);
-                        }
-                    },
-                    .simd_bit_select => {
-                        const tmp = try self.allocTempVector(protected_mask);
-                        defer self.codegen.freeFloat(tmp);
-                        try self.emitX86PackedBinary(.map_0f, 0xDB, dst, lhs, r.?);
-                        try self.emitX86PackedBinary(.map_0f, 0xDF, tmp, lhs, third.?);
-                        try self.emitX86PackedBinary(.map_0f, 0xEB, dst, dst, tmp);
-                    },
-                    .simd_eq_lanes => if (self.cpu_level == .v1 and kind.laneBits() == 64) {
-                        // PCMPEQQ is SSE4.1. A qword is equal exactly when both
-                        // of its dwords are.
-                        const swapped = try self.allocTempVector(protected_mask);
-                        defer self.codegen.freeFloat(swapped);
-                        try self.emitX86PackedBinary(.map_0f, 0x76, dst, lhs, r.?);
-                        try self.emitX86Shuffle(.dwords, swapped, dst, 0xB1);
-                        try self.emitX86PackedBinary(.map_0f, 0xDB, dst, dst, swapped);
-                    } else {
-                        try self.emitX86PackedBinary(
-                            compare_map,
-                            x86PackedOpcode(kind, 0x74, 0x75, 0x76, 0x29),
-                            dst,
-                            lhs,
-                            r.?,
-                        );
-                    },
-                    .simd_gt_lanes => if (self.cpu_level == .v1 and kind.laneBits() == 64) {
-                        try self.emitX86GreaterQwordsBaseline(kind.isSigned(), dst, lhs, r.?, protected_mask);
-                    } else if (kind.isSigned()) {
-                        try self.emitX86PackedBinary(
-                            compare_map,
-                            x86PackedOpcode(kind, 0x64, 0x65, 0x66, 0x37),
-                            dst,
-                            lhs,
-                            r.?,
-                        );
-                    } else {
-                        const sign = try self.allocTempVector(protected_mask);
-                        defer self.codegen.freeFloat(sign);
-                        const biased_rhs = try self.allocTempVector(protected_mask | floatRegMask(sign));
-                        defer self.codegen.freeFloat(biased_rhs);
-                        try self.emitX86PackedBinary(.map_0f, 0x76, sign, lhs, lhs);
-                        if (kind.laneBits() == 8) {
-                            inline for (0..7) |_| {
-                                try self.emitX86PackedBinary(.map_0f, 0xFC, sign, sign, sign);
+                            const opcode = x86PackedOpcode(kind, 0xD8, 0xD9, 0, 0);
+                            try self.emitX86PackedBinary(.map_0f, opcode, dst, lhs, r.?);
+                            try self.emitX86PackedBinary(.map_0f, opcode, tmp, r.?, lhs);
+                            try self.emitX86PackedBinary(.map_0f, 0xEB, dst, dst, tmp);
+                        },
+                        .simd_avg_rounded => try self.emitX86PackedBinary(.map_0f, x86PackedOpcode(kind, 0xE0, 0xE3, 0, 0), dst, lhs, r.?),
+                        .simd_and => try self.emitX86PackedBinary(.map_0f, 0xDB, dst, lhs, r.?),
+                        .simd_or => try self.emitX86PackedBinary(.map_0f, 0xEB, dst, lhs, r.?),
+                        .simd_xor => try self.emitX86PackedBinary(.map_0f, 0xEF, dst, lhs, r.?),
+                        .simd_not => {
+                            if (dst == lhs) {
+                                const tmp = try self.allocTempVector(protected_mask);
+                                defer self.codegen.freeFloat(tmp);
+                                try self.emitX86PackedBinary(.map_0f, 0x76, tmp, lhs, lhs);
+                                try self.emitX86PackedBinary(.map_0f, 0xEF, dst, tmp, lhs);
+                            } else {
+                                try self.emitX86PackedBinary(.map_0f, 0x76, dst, lhs, lhs);
+                                try self.emitX86PackedBinary(.map_0f, 0xEF, dst, dst, lhs);
                             }
+                        },
+                        .simd_bit_select => {
+                            const tmp = try self.allocTempVector(protected_mask);
+                            defer self.codegen.freeFloat(tmp);
+                            try self.emitX86PackedBinary(.map_0f, 0xDB, dst, lhs, r.?);
+                            try self.emitX86PackedBinary(.map_0f, 0xDF, tmp, lhs, third.?);
+                            try self.emitX86PackedBinary(.map_0f, 0xEB, dst, dst, tmp);
+                        },
+                        .simd_eq_lanes => if (self.cpu_level == .v1 and kind.laneBits() == 64) {
+                            // PCMPEQQ is SSE4.1. A qword is equal exactly when both
+                            // of its dwords are.
+                            const swapped = try self.allocTempVector(protected_mask);
+                            defer self.codegen.freeFloat(swapped);
+                            try self.emitX86PackedBinary(.map_0f, 0x76, dst, lhs, r.?);
+                            try self.emitX86Shuffle(.dwords, swapped, dst, 0xB1);
+                            try self.emitX86PackedBinary(.map_0f, 0xDB, dst, dst, swapped);
                         } else {
-                            try self.emitX86ShiftImm(.shl, kind.laneBits(), sign, sign, @intCast(kind.laneBits() - 1));
-                        }
-                        try self.emitX86PackedBinary(.map_0f, 0xEF, dst, lhs, sign);
-                        try self.emitX86PackedBinary(.map_0f, 0xEF, biased_rhs, r.?, sign);
-                        try self.emitX86PackedBinary(
-                            compare_map,
-                            x86PackedOpcode(kind, 0x64, 0x65, 0x66, 0x37),
-                            dst,
-                            dst,
-                            biased_rhs,
-                        );
-                    },
-                    .simd_gte_lanes => {
-                        try self.emitBasicSimdVector(
-                            .simd_gt_lanes,
-                            kind,
-                            dst,
-                            r.?,
-                            lhs,
-                            null,
-                            protected_mask,
-                        );
-                        try self.emitBasicSimdVector(.simd_not, kind, dst, dst, null, null, protected_mask);
-                    },
-                    .simd_interleave_lo => try self.emitX86PackedBinary(.map_0f, x86PackedOpcode(kind, 0x60, 0x61, 0x62, 0x6C), dst, lhs, r.?),
-                    .simd_interleave_hi => try self.emitX86PackedBinary(.map_0f, x86PackedOpcode(kind, 0x68, 0x69, 0x6A, 0x6D), dst, lhs, r.?),
-                }
-                return;
+                            try self.emitX86PackedBinary(
+                                compare_map,
+                                x86PackedOpcode(kind, 0x74, 0x75, 0x76, 0x29),
+                                dst,
+                                lhs,
+                                r.?,
+                            );
+                        },
+                        .simd_gt_lanes => if (self.cpu_level == .v1 and kind.laneBits() == 64) {
+                            try self.emitX86GreaterQwordsBaseline(kind.isSigned(), dst, lhs, r.?, protected_mask);
+                        } else if (kind.isSigned()) {
+                            try self.emitX86PackedBinary(
+                                compare_map,
+                                x86PackedOpcode(kind, 0x64, 0x65, 0x66, 0x37),
+                                dst,
+                                lhs,
+                                r.?,
+                            );
+                        } else {
+                            const sign = try self.allocTempVector(protected_mask);
+                            defer self.codegen.freeFloat(sign);
+                            const biased_rhs = try self.allocTempVector(protected_mask | floatRegMask(sign));
+                            defer self.codegen.freeFloat(biased_rhs);
+                            try self.emitX86PackedBinary(.map_0f, 0x76, sign, lhs, lhs);
+                            if (kind.laneBits() == 8) {
+                                inline for (0..7) |_| {
+                                    try self.emitX86PackedBinary(.map_0f, 0xFC, sign, sign, sign);
+                                }
+                            } else {
+                                try self.emitX86ShiftImm(.shl, kind.laneBits(), sign, sign, @intCast(kind.laneBits() - 1));
+                            }
+                            try self.emitX86PackedBinary(.map_0f, 0xEF, dst, lhs, sign);
+                            try self.emitX86PackedBinary(.map_0f, 0xEF, biased_rhs, r.?, sign);
+                            try self.emitX86PackedBinary(
+                                compare_map,
+                                x86PackedOpcode(kind, 0x64, 0x65, 0x66, 0x37),
+                                dst,
+                                dst,
+                                biased_rhs,
+                            );
+                        },
+                        .simd_gte_lanes => {
+                            try self.emitBasicSimdVector(
+                                .simd_gt_lanes,
+                                kind,
+                                dst,
+                                r.?,
+                                lhs,
+                                null,
+                                protected_mask,
+                            );
+                            try self.emitBasicSimdVector(.simd_not, kind, dst, dst, null, null, protected_mask);
+                        },
+                        .simd_interleave_lo => try self.emitX86PackedBinary(.map_0f, x86PackedOpcode(kind, 0x60, 0x61, 0x62, 0x6C), dst, lhs, r.?),
+                        .simd_interleave_hi => try self.emitX86PackedBinary(.map_0f, x86PackedOpcode(kind, 0x68, 0x69, 0x6A, 0x6D), dst, lhs, r.?),
+                    }
+                    return;
+                },
+                .aarch64 => {},
             }
 
             const size = neonSizeBits(kind);
@@ -7679,13 +7809,19 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             try self.callBuiltin(&builder, builtin_fn);
 
             const result_reg = try self.allocTempGeneral();
-            if (comptime target.toCpuArch() == .aarch64) {
-                try self.codegen.emit.movRegReg(.w64, result_reg, .X0);
-            } else {
-                try self.codegen.emit.movRegReg(.w64, result_reg, .RAX);
+            switch (isa) {
+                .aarch64 => {
+                    try self.codegen.emit.movRegReg(.w64, result_reg, .X0);
+                },
+                .x86_64 => {
+                    try self.codegen.emit.movRegReg(.w64, result_reg, .RAX);
+                },
             }
-            if (comptime target.toCpuArch() == .x86_64) {
-                try self.codegen.emit.andRegImm32(result_reg, 0xff);
+            switch (isa) {
+                .x86_64 => {
+                    try self.codegen.emit.andRegImm32(result_reg, 0xff);
+                },
+                .aarch64 => {},
             }
             return .{ .general_reg = result_reg };
         }
@@ -7878,74 +8014,26 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             return .{ .stack_str = result_offset };
         }
 
-        /// Helper for list_take_first and list_take_last
-        /// These all map to listSublist with different start/len calculations
-        fn callListSublist(self: *Self, ll: anytype, list_local: LocalId, list_loc: ValueLocation, n_loc: ValueLocation, mode: enum { take_first, take_last }) Allocator.Error!ValueLocation {
-            const ls = self.layout_store;
-            const list_abi = builtinInternalListAbi(ls, "dev.callListSublist.builtin_list_abi", ll.ret_layout);
-
-            const list_off = try self.ensureOnStack(list_loc, roc_list_size);
-            const n_reg = try self.ensureInGeneralReg(n_loc);
-
-            // Load list length from the struct
-            const len_reg = try self.allocTempGeneral();
-            try self.emitLoad(.w64, len_reg, frame_ptr, list_off + list_len_offset);
-
-            // Compute start and len based on mode
-            const start_slot = self.codegen.allocStackSlot(8);
-            const len_slot = self.codegen.allocStackSlot(8);
-
-            switch (mode) {
-                .take_first => {
-                    // start = 0, len = min(n, list_len)
-                    // listSublist handles this correctly even if n > list_len
-                    const zero_reg = try self.allocTempGeneral();
-                    try self.codegen.emitLoadImm(zero_reg, 0);
-                    try self.emitStore(.w64, frame_ptr, start_slot, zero_reg);
-                    try self.emitStore(.w64, frame_ptr, len_slot, n_reg);
-                    self.codegen.freeGeneral(zero_reg);
-                },
-                .take_last => {
-                    // start = max(list_len - n, 0), len = n
-                    const diff_reg = try self.allocTempGeneral();
-                    try self.emitSaturatingSub(diff_reg, len_reg, n_reg);
-                    try self.emitStore(.w64, frame_ptr, start_slot, diff_reg);
-                    try self.emitStore(.w64, frame_ptr, len_slot, n_reg);
-                    self.codegen.freeGeneral(diff_reg);
-                },
-            }
-            self.freeGenerals(.{ n_reg, len_reg });
-
-            // Zero-width elements have no bytes to slice, so the result is a
-            // length computed from the window alone.
-            if (list_abi.elem_size_align.size == 0) {
-                return self.emitZstSublist(list_off, start_slot, len_slot);
-            }
-
-            return try self.callListSublistWindow(ll, list_abi, list_local, list_off, .{ .mem = start_slot }, .{ .mem = len_slot });
-        }
-
         /// Call the sublist builtin over the window `start`, `len` of the list
         /// at `list_off`.
         fn callListSublistWindow(
             self: *Self,
             ll: anytype,
             list_abi: BuiltinListAbi,
-            list_local: LocalId,
             list_off: i32,
             start: ListCallArg,
             len: ListCallArg,
         ) Allocator.Error!ValueLocation {
             const result_offset = self.codegen.allocStackSlot(roc_list_size);
-            const rc = try self.listElemRc(list_abi, .decref, &.{list_local}, ll.target);
+            const rc = try self.listElemCallbacks(list_abi, .decref);
             try self.callListBuiltin(list_abi, rc, &.{
                 .{ .lea = result_offset }, .{ .list = list_off }, .elem_abi, start, len, .elem_rc, .{ .imm = updateModeImmForArg0(ll.unique_args) },
-            }, LowLevelBuiltins.listOp(.list_sublist), .list_sublist);
+            }, LowLevelBuiltins.listOp(.list_sublist));
             return listStackAt(result_offset);
         }
 
         /// list_sublist(list, {start, len}) -> List
-        fn callListSublistFromRecord(self: *Self, ll: anytype, op: lir.LowLevel, list_local: LocalId, list_loc: ValueLocation, record_loc: ValueLocation, record_layout_idx: layout.Idx) Allocator.Error!ValueLocation {
+        fn callListSublistFromRecord(self: *Self, ll: anytype, op: lir.LowLevel, list_loc: ValueLocation, record_loc: ValueLocation, record_layout_idx: layout.Idx) Allocator.Error!ValueLocation {
             const ls = self.layout_store;
             const list_abi = builtinInternalListAbi(ls, "dev.callListSublistFromRecord.builtin_list_abi", ll.ret_layout);
 
@@ -8003,21 +8091,25 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 try self.callBuiltin(&builder, LowLevelBuiltins.listOp(.list_sublist_borrowed));
                 return listStackAt(result_offset);
             }
-            return try self.callListSublistWindow(ll, list_abi, list_local, list_off, .{ .mem = record_off + start_field_off }, .{ .mem = record_off + len_field_off });
+            return try self.callListSublistWindow(ll, list_abi, list_off, .{ .mem = record_off + start_field_off }, .{ .mem = record_off + len_field_off });
         }
 
-        /// Call the sublist builtin with the zero-length window from index
-        /// zero: `List.clear`.
-        fn callListClear(self: *Self, ll: anytype, list_local: LocalId, list_loc: ValueLocation) Allocator.Error!ValueLocation {
+        /// Call the clear builtin: `List.clear`.
+        fn callListClear(self: *Self, ll: anytype, list_loc: ValueLocation) Allocator.Error!ValueLocation {
             const ls = self.layout_store;
             const list_abi = builtinInternalListAbi(ls, "dev.callListClear.builtin_list_abi", ll.ret_layout);
             const list_off = try self.ensureOnStack(list_loc, roc_list_size);
-            if (list_abi.elem_size_align.size == 0) return self.emitZstList(null);
+            if (list_abi.elem_size_align.size == 0) return self.emitZstListKeeping(list_off, null);
 
-            return try self.callListSublistWindow(ll, list_abi, list_local, list_off, .{ .imm = 0 }, .{ .imm = 0 });
+            const result_offset = self.codegen.allocStackSlot(roc_list_size);
+            const rc = try self.listElemCallbacks(list_abi, .decref);
+            try self.callListBuiltin(list_abi, rc, &.{
+                .{ .lea = result_offset }, .{ .list = list_off }, .elem_abi, .elem_rc, .{ .imm = updateModeImmForArg0(ll.unique_args) },
+            }, LowLevelBuiltins.listOp(.list_clear));
+            return listStackAt(result_offset);
         }
 
-        fn callListDropAt(self: *Self, ll: anytype, list_local: LocalId, list_loc: ValueLocation, index_loc: ValueLocation) Allocator.Error!ValueLocation {
+        fn callListDropAt(self: *Self, ll: anytype, list_loc: ValueLocation, index_loc: ValueLocation) Allocator.Error!ValueLocation {
             const ls = self.layout_store;
             const list_abi = builtinInternalListAbi(ls, "dev.callListDropAt.builtin_list_abi", ll.ret_layout);
 
@@ -8031,11 +8123,11 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             }
 
             const result_offset = self.codegen.allocStackSlot(roc_list_size);
-            const rc = try self.listElemRc(list_abi, .incref_and_decref, &.{list_local}, ll.target);
+            const rc = try self.listElemCallbacks(list_abi, .incref_and_decref);
             try self.callListBuiltin(list_abi, rc, &.{
                 .{ .lea = result_offset }, .{ .list = list_off }, .elem_abi,
                 .{ .mem = index_off },     .elem_rc,              .{ .imm = updateModeImmForArg0(ll.unique_args) },
-            }, LowLevelBuiltins.listOp(.list_drop_at), .list_drop_at);
+            }, LowLevelBuiltins.listOp(.list_drop_at));
             return listStackAt(result_offset);
         }
 
@@ -8073,7 +8165,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
         /// Generate list_reverse via the listReverse builtin: in place when the
         /// list is unique (or statically proven unique), copy-on-write otherwise.
-        fn generateListReverse(self: *Self, list_local: LocalId, list_loc: ValueLocation, ll: anytype) Allocator.Error!ValueLocation {
+        fn generateListReverse(self: *Self, list_loc: ValueLocation, ll: anytype) Allocator.Error!ValueLocation {
             const ls = self.layout_store;
             const list_abi = builtinInternalListAbi(ls, "dev.generateListReverse.builtin_list_abi", ll.ret_layout);
 
@@ -8093,39 +8185,39 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 return .{ .list_stack = .{ .struct_offset = result_offset, .data_offset = 0, .num_elements = 0 } };
             }
 
-            const rc = try self.listElemRc(list_abi, .incref_and_decref, &.{list_local}, ll.target);
+            const rc = try self.listElemCallbacks(list_abi, .incref_and_decref);
             try self.callListBuiltin(list_abi, rc, &.{
                 .{ .lea = result_offset }, .{ .list = list_off }, .elem_abi, .elem_rc, .{ .imm = updateModeImmForArg0(ll.unique_args) },
-            }, LowLevelBuiltins.listOp(.list_reverse), .list_reverse);
+            }, LowLevelBuiltins.listOp(.list_reverse));
             return listStackAt(result_offset);
         }
 
-        /// Call a list reserve wrapper: `boxy_fn` for descriptor-governed
-        /// elements, `builtin_fn` otherwise.
-        fn callListReserveOp(self: *Self, list_local: LocalId, list_loc: ValueLocation, spare_loc: ValueLocation, ll: anytype, boxy_fn: BoxyBuiltinFn, builtin_fn: BuiltinFn) Allocator.Error!ValueLocation {
+        /// Call a list reserve wrapper.
+        fn callListReserveOp(self: *Self, list_loc: ValueLocation, spare_loc: ValueLocation, ll: anytype, builtin_fn: BuiltinFn) Allocator.Error!ValueLocation {
             const ls = self.layout_store;
             const list_abi = builtinInternalListAbi(ls, "dev.callListReserveOp.builtin_list_abi", ll.ret_layout);
 
             const list_off = try self.ensureOnStack(list_loc, roc_list_size);
 
-            // Zero-width elements need no storage, so there is nothing to
-            // reserve and the list passes through unchanged.
+            const spare_off = try self.ensureOnStack(spare_loc, 8);
+
+            // Zero-width elements need no storage, so a reservation allocates
+            // nothing and the capacity alone records it.
             if (list_abi.elem_size_align.size == 0) {
-                return self.emitZstListWithSameLen(list_off);
+                return self.emitZstListReserving(list_off, spare_off);
             }
 
-            const spare_off = try self.ensureOnStack(spare_loc, 8);
             const result_offset = self.codegen.allocStackSlot(roc_list_size);
-            const rc = try self.listElemRc(list_abi, .incref_and_decref, &.{list_local}, ll.target);
+            const rc = try self.listElemCallbacks(list_abi, .incref_and_decref);
             try self.callListBuiltin(list_abi, rc, &.{
                 .{ .lea = result_offset },                           .{ .list = list_off }, .{ .imm = @intCast(list_abi.alignment_bytes) },   .{ .mem = spare_off },
                 .{ .imm = @intCast(list_abi.elem_size_align.size) }, .elem_rc,              .{ .imm = updateModeImmForArg0(ll.unique_args) },
-            }, builtin_fn, boxy_fn);
+            }, builtin_fn);
             return listStackAt(result_offset);
         }
 
         /// Call list_release_excess_capacity wrapper
-        fn callListReleaseExcessCapOp(self: *Self, list_local: LocalId, list_loc: ValueLocation, ll: anytype) Allocator.Error!ValueLocation {
+        fn callListReleaseExcessCapOp(self: *Self, list_loc: ValueLocation, ll: anytype) Allocator.Error!ValueLocation {
             const ls = self.layout_store;
             const list_abi = builtinInternalListAbi(ls, "dev.callListReleaseExcessCapOp.builtin_list_abi", ll.ret_layout);
 
@@ -8138,10 +8230,10 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             }
 
             const result_offset = self.codegen.allocStackSlot(roc_list_size);
-            const rc = try self.listElemRc(list_abi, .incref_and_decref, &.{list_local}, ll.target);
+            const rc = try self.listElemCallbacks(list_abi, .incref_and_decref);
             try self.callListBuiltin(list_abi, rc, &.{
                 .{ .lea = result_offset }, .{ .list = list_off }, .elem_abi, .elem_rc, .{ .imm = updateModeImmForArg0(ll.unique_args) },
-            }, LowLevelBuiltins.listOp(.list_release_excess_capacity), .list_release_excess_capacity);
+            }, LowLevelBuiltins.listOp(.list_release_excess_capacity));
             return listStackAt(result_offset);
         }
 
@@ -8192,12 +8284,12 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             }
 
             base.invariant(
-                "generateLookup: missing local location for local={d} layout={d} current_proc={d} current_stmt={d} current_stmt_tag={s}",
+                "generateLookup: missing local location for local={d} layout={d} current_proc={?d} current_stmt={?d} current_stmt_tag={s}",
                 .{
                     @backingInt(local),
                     @backingInt(layout_idx),
-                    if (self.current_proc_name) |sym| sym.raw() else std.math.maxInt(u64),
-                    if (self.current_stmt_id) |stmt_id| @backingInt(stmt_id) else std.math.maxInt(u32),
+                    if (self.current_proc_name) |sym| @as(?u64, sym.raw()) else null,
+                    if (self.current_stmt_id) |stmt_id| @as(?u32, @backingInt(stmt_id)) else null,
                     if (self.current_stmt_id) |stmt_id|
                         @tagName(self.store.getCFStmt(stmt_id))
                     else
@@ -8207,24 +8299,14 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         }
 
         fn bindAssignedLocal(self: *Self, local: LocalId, value_loc: ValueLocation) Allocator.Error!void {
-            try self.bindLocal(local, value_loc, true);
+            try self.bindLocal(local, value_loc);
         }
 
-        /// Bind a call's target. While the call can leave another pending,
-        /// the target may hold no value, so nothing is asserted about it.
-        fn bindCallResult(self: *Self, local: LocalId, value_loc: ValueLocation, drive: lir.LIR.PendingDrive) Allocator.Error!void {
-            try self.bindLocal(local, value_loc, !drive.canLeavePending());
-        }
-
-        fn bindLocal(self: *Self, local: LocalId, value_loc: ValueLocation, holds_value: bool) Allocator.Error!void {
+        fn bindLocal(self: *Self, local: LocalId, value_loc: ValueLocation) Allocator.Error!void {
             const key = localKey(local);
             const local_layout = self.localLayout(local);
             if (self.local_locations.get(key)) |stable_loc| {
                 try self.storeValueIntoStableLocation(stable_loc, value_loc, local_layout);
-                if (holds_value) {
-                    try self.emitDebugAssertValidBoxLocal(local, stable_loc);
-                    try self.emitDebugAssertValidStrLocal(local, stable_loc);
-                }
                 return;
             }
 
@@ -8246,10 +8328,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
             const stable_loc = try self.materializeValueToStackForLayout(value_loc, local_layout);
             try self.setLocalLocation(key, stable_loc);
-            if (holds_value) {
-                try self.emitDebugAssertValidBoxLocal(local, stable_loc);
-                try self.emitDebugAssertValidStrLocal(local, stable_loc);
-            }
         }
 
         /// Canonicalize a NaN observed through `to_bits`: Roc code never sees
@@ -8283,199 +8361,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             const not_nan_patch = try self.codegen.emitCondJump(condCode(.below_or_equal));
             try self.codegen.emitLoadImm(bits_reg, @bitCast(normalized_nan_bits));
             try self.codegen.patchJump(not_nan_patch, self.codegen.currentOffset());
-        }
-
-        fn emitDebugAssertValidBoxLocal(
-            self: *Self,
-            local: LocalId,
-            stable_loc: ValueLocation,
-        ) Allocator.Error!void {
-            if (comptime builtin.mode != .debug) return;
-
-            const local_layout = self.localLayout(local);
-            const layout_val = self.layout_store.getLayout(local_layout);
-            if (layout_val.tag != .box) return;
-
-            const slot_offset: i32 = switch (stable_loc) {
-                .stack => |s| s.offset,
-                .general_reg,
-                .float_reg,
-                .vector_reg,
-                .stack_i128,
-                .stack_str,
-                .list_stack,
-                .immediate_i64,
-                .immediate_f32,
-                .immediate_f64,
-                .immediate_i128,
-                .noreturn,
-                => base.invariant(
-                    "LIR/codegen invariant violated: box local {d} did not lower to a stack stable location",
-                    .{@backingInt(local)},
-                ),
-            };
-
-            const ptr_reg, const masked_reg = try self.allocTempGenerals(2);
-            defer self.codegen.freeGeneral(masked_reg);
-            defer self.codegen.freeGeneral(ptr_reg);
-
-            try self.emitLoad(.w64, ptr_reg, frame_ptr, slot_offset);
-            try self.emitCmpImm(ptr_reg, 0);
-            const null_patch = try self.emitJumpIfEqual();
-
-            try self.codegen.emitLoadImm(masked_reg, 7);
-            try self.codegen.emitAnd(.w64, masked_reg, masked_reg, ptr_reg);
-            try self.emitCmpImm(masked_reg, 0);
-            const aligned_patch = try self.emitJumpIfEqual();
-
-            try self.emitDebugCrashInvalidLocal(.box, .non_aligned_pointer, local);
-
-            const done = self.codegen.currentOffset();
-            try self.codegen.patchJump(aligned_patch, done);
-            try self.codegen.patchJump(null_patch, done);
-        }
-
-        fn emitDebugAssertValidStrLocal(
-            self: *Self,
-            local: LocalId,
-            stable_loc: ValueLocation,
-        ) Allocator.Error!void {
-            if (comptime builtin.mode != .debug) return;
-
-            const runtime_layout = self.runtimeRepresentationLayoutIdx(self.localLayout(local));
-            if (runtime_layout != .str) return;
-
-            const slot_offset: i32 = switch (stable_loc) {
-                .stack_str => |offset| offset,
-                .general_reg,
-                .float_reg,
-                .vector_reg,
-                .stack,
-                .stack_i128,
-                .list_stack,
-                .immediate_i64,
-                .immediate_f32,
-                .immediate_f64,
-                .immediate_i128,
-                .noreturn,
-                => base.invariant(
-                    "LIR/codegen invariant violated: str local {d} did not lower to a stack_str stable location",
-                    .{@backingInt(local)},
-                ),
-            };
-
-            const ptr_reg, const len_reg, const cap_reg, const tmp_reg = try self.allocTempGenerals(4);
-            defer self.codegen.freeGeneral(tmp_reg);
-            defer self.codegen.freeGeneral(cap_reg);
-            defer self.codegen.freeGeneral(len_reg);
-            defer self.codegen.freeGeneral(ptr_reg);
-
-            try self.emitLoad(.w64, ptr_reg, frame_ptr, slot_offset + str_bytes_offset);
-            try self.emitLoad(.w64, cap_reg, frame_ptr, slot_offset + str_capacity_offset);
-            try self.emitLoad(.w64, len_reg, frame_ptr, slot_offset + str_len_offset);
-
-            // Small RocStrs are stored inline and identified by the small-string flag in length.
-            try self.codegen.emitLoadImm(tmp_reg, str_small_bit);
-            try self.codegen.emitAnd(.w64, tmp_reg, tmp_reg, len_reg);
-            try self.emitCmpImm(tmp_reg, 0);
-            const small_patch = try self.emitJumpIfNotEqual();
-
-            // Non-small RocStrs must have a non-null bytes pointer.
-            try self.emitCmpImm(ptr_reg, 0);
-            const ptr_non_null_patch = try self.emitJumpIfNotEqual();
-            try self.emitDebugCrashInvalidLocal(.str, .null_bytes_pointer, local);
-            const after_null = self.codegen.currentOffset();
-            try self.codegen.patchJump(ptr_non_null_patch, after_null);
-
-            // Seamless slices store an interior bytes pointer plus the original
-            // allocation pointer in capacity_or_alloc_ptr. Their bytes pointer
-            // may be arbitrarily offset, so validate the stored allocation
-            // pointer instead of requiring bytes alignment.
-            try self.codegen.emitLoadImm(tmp_reg, seamless_slice_tag);
-            try self.codegen.emitAnd(.w64, tmp_reg, tmp_reg, cap_reg);
-            try self.emitCmpImm(tmp_reg, 0);
-            const non_seamless_patch = try self.emitJumpIfEqual();
-
-            try self.codegen.emitLoadImm(tmp_reg, seamless_slice_alloc_ptr_mask);
-            try self.codegen.emitAnd(.w64, tmp_reg, tmp_reg, cap_reg);
-            try self.emitCmpImm(tmp_reg, 0);
-            const alloc_non_null_patch = try self.emitJumpIfNotEqual();
-            try self.emitDebugCrashInvalidLocal(.str, .null_allocation_pointer, local);
-            const after_alloc_null = self.codegen.currentOffset();
-            try self.codegen.patchJump(alloc_non_null_patch, after_alloc_null);
-
-            try self.codegen.emitLoadImm(ptr_reg, @alignOf(usize) - 1);
-            try self.codegen.emitAnd(.w64, ptr_reg, ptr_reg, tmp_reg);
-            try self.emitCmpImm(ptr_reg, 0);
-            const alloc_aligned_patch = try self.emitJumpIfEqual();
-            try self.emitDebugCrashInvalidLocal(.str, .misaligned_allocation_pointer, local);
-            const after_alloc_align = self.codegen.currentOffset();
-            try self.codegen.patchJump(alloc_aligned_patch, after_alloc_align);
-
-            const seamless_done_patch = try self.codegen.emitJump();
-            const after_seamless = self.codegen.currentOffset();
-            try self.codegen.patchJump(non_seamless_patch, after_seamless);
-
-            // Non-slice RocStrs must satisfy len <= decoded capacity.
-            try self.codegen.emitLoadImm(tmp_reg, @alignOf(usize) - 1);
-            try self.codegen.emitAnd(.w64, tmp_reg, tmp_reg, ptr_reg);
-            try self.emitCmpImm(tmp_reg, 0);
-            const ptr_aligned_patch = try self.emitJumpIfEqual();
-            try self.emitDebugCrashInvalidLocal(.str, .misaligned_bytes_pointer, local);
-            const after_ptr_align = self.codegen.currentOffset();
-            try self.codegen.patchJump(ptr_aligned_patch, after_ptr_align);
-
-            try self.emitShiftImm(.shr, .w64, tmp_reg, cap_reg, RocStr.capacity_shift);
-            try self.emitCmpReg(len_reg, tmp_reg);
-            const len_ok_patch = try self.codegen.emitCondJump(condCode(.below_or_equal));
-            try self.emitDebugCrashInvalidLocal(.str, .length_exceeds_capacity, local);
-            const done = self.codegen.currentOffset();
-            try self.codegen.patchJump(len_ok_patch, done);
-            try self.codegen.patchJump(seamless_done_patch, done);
-            try self.codegen.patchJump(small_patch, done);
-        }
-
-        /// Report a failed Debug invariant check on `local` through the
-        /// `debug_invalid_local` builtin, which formats the message from the
-        /// check's identity, so the site carries five immediates rather than
-        /// message bytes. The proc is named by its content identity and the
-        /// local by its position in the proc's frame inventory: program-wide
-        /// symbol and local numbers would make a proc's code depend on the
-        /// program compiling it, and an object-cache entry's message wrong in
-        /// every program that links it.
-        fn emitDebugCrashInvalidLocal(
-            self: *Self,
-            kind: builtins.dev_wrappers.InvalidLocalKind,
-            reason: builtins.dev_wrappers.InvalidLocalReason,
-            local: LocalId,
-        ) Allocator.Error!void {
-            const identity = self.current_proc_identity orelse
-                base.invariant("LIR/codegen invariant violated: Debug check on local {d} outside a proc", .{@backingInt(local)});
-            const frame = self.store.getLocalSpan(self.current_proc_frame_locals);
-            var frame_index: u32 = std.math.maxInt(u32);
-            var low: usize = 0;
-            var high: usize = GuardedList.borrowLen(frame);
-            while (low < high) {
-                const middle = low + (high - low) / 2;
-                const candidate = @backingInt(GuardedList.at(frame, middle));
-                if (candidate < @backingInt(local)) {
-                    low = middle + 1;
-                } else if (candidate > @backingInt(local)) {
-                    high = middle;
-                } else {
-                    frame_index = @intCast(middle);
-                    break;
-                }
-            }
-            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-            defer builder.deinit();
-            try builder.addImmArg(@backingInt(kind));
-            try builder.addImmArg(@backingInt(reason));
-            try builder.addImmArg(frame_index);
-            try builder.addImmArg(@bitCast(std.mem.readInt(u64, identity.bytes[0..8], .big)));
-            try builder.addImmArg(@bitCast(std.mem.readInt(u64, identity.bytes[8..16], .big)));
-            try self.callBuiltin(&builder, .debug_invalid_local);
-            try self.emitTrap();
         }
 
         fn storeValueIntoStableLocation(
@@ -8589,11 +8474,14 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     try self.codegen.emitStoreStack(.w64, dest_offset, reg);
                     switch (signedness) {
                         .signed => {
-                            if (comptime target.toCpuArch() == .aarch64) {
-                                try self.codegen.emit.asrRegRegImm(.w64, high_reg, reg, 63);
-                            } else {
-                                try self.emitMovRegReg(high_reg, reg);
-                                try self.codegen.emit.sarRegImm8(.w64, high_reg, 63);
+                            switch (isa) {
+                                .aarch64 => {
+                                    try self.codegen.emit.asrRegRegImm(.w64, high_reg, reg, 63);
+                                },
+                                .x86_64 => {
+                                    try self.emitMovRegReg(high_reg, reg);
+                                    try self.codegen.emit.sarRegImm8(.w64, high_reg, 63);
+                                },
                             }
                         },
                         .unsigned => try self.codegen.emitLoadImm(high_reg, 0),
@@ -8673,50 +8561,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             try self.poisonStackArea(stableLocationStackOffset(stable_loc), size);
         }
 
-        const StackAccessContext = struct {
-            owner: *Self,
-            plan: *StackPlan,
-            at: u32,
-            failure: ?Allocator.Error = null,
-
-            fn read(ctx: *@This(), local: LocalId) void {
-                if (ctx.failure != null) return;
-                ctx.plan.access(ctx.at, local, true, false) catch |err| {
-                    ctx.failure = err;
-                };
-            }
-            fn write(ctx: *@This(), local: LocalId) void {
-                if (ctx.failure != null) return;
-                ctx.plan.access(ctx.at, local, false, true) catch |err| {
-                    ctx.failure = err;
-                };
-            }
-            fn descriptor(ctx: *@This(), desc: ?LIR.BoxyDescRef) void {
-                if (desc) |d| if (d.localOrNull()) |local| read(ctx, local);
-            }
-            fn outputDescriptor(ctx: *@This(), local: LocalId) void {
-                if (ctx.owner.store.getLocal(local).boxy_desc) |desc| if (desc.localOrNull()) |out| write(ctx, out);
-            }
-        };
-
-        fn lowLevelListDescRef(self: *Self, s: anytype) ?LIR.BoxyDescRef {
-            const op = s.op;
-            if (op != .list_concat and op != .list_append_sublist and op != .list_prepend and op != .list_set and op != .list_set_in_place_unsafe and
-                op != .list_swap and
-                op != .list_take_first and op != .list_take_last and op != .list_sublist and
-                op != .list_drop_at and op != .list_reverse and
-                op != .list_reserve and op != .list_reserve_for_append and op != .list_release_excess_capacity and op != .list_clear) return null;
-            const abi = builtinInternalListAbi(self.layout_store, "dev.stack_plan.list_abi", self.localLayout(s.target));
-            if (abi.elem_size_align.size == 0) return null;
-            const args = self.store.getLocalSpan(s.args);
-            const first = GuardedList.at(args, 0);
-            const ref = if (op == .list_concat or op == .list_append_sublist)
-                self.boxyListElementDescRef(abi, &.{ first, GuardedList.at(args, 1) }, s.target)
-            else
-                self.boxyListElementDescRef(abi, &.{first}, s.target);
-            return if (ref) |r| r.desc else null;
-        }
-
         /// Plan stack storage through `indexes`, which a worker keeps for
         /// every procedure it generates, instead of this generator's own.
         pub fn borrowStackPlanIndexes(self: *Self, indexes: *StackPlan.Indexes) void {
@@ -8742,57 +8586,41 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 return true;
             }
 
-            pub fn statement(extra: StackPlanExtra, plan: *StackPlan, at: u32, stmt: LIR.CFStmt) Allocator.Error!void {
+            pub fn statement(extra: StackPlanExtra, plan: *StackPlan, _: u32, stmt: LIR.CFStmt) Allocator.Error!void {
                 const self = extra.owner;
-                var ctx = StackAccessContext{ .owner = self, .plan = plan, .at = at };
-                // Native descriptor accesses supplement the shared LIR operand
-                // inventory; they never infer ownership or add ARC operations.
                 switch (stmt) {
-                    .assign_literal => |s| switch (s.value) {
-                        inline .boxy_dynamic_num_literal, .boxy_dynamic_frac_literal => |lit| {
-                            ctx.descriptor(self.store.stmtRow(lit).desc);
-                            ctx.outputDescriptor(s.target);
-                        },
-                        .i64_literal, .i128_literal, .f32_literal, .f64_literal, .dec_literal, .str_literal, .bytes_literal, .static_data, .proc_ref => {},
+                    .set_local => |s| {
+                        if (s.mode != .initialize_join_param) plan.values.items[try plan.local(s.target)].mutable = true;
                     },
-                    inline .assign_boxy_box, .assign_boxy_record_update, .assign_boxy_unbox, .assign_boxy_adapt => |s| ctx.outputDescriptor(s.target),
-                    .assign_call_dict => |s| ctx.outputDescriptor(s.target),
-                    inline .incref, .decref, .free => |s| if (s.rc == .boxy) {
-                        ctx.descriptor(self.store.stmtRow(s.rc.boxy));
-                    },
-                    .decref_if_initialized => |s| {
-                        const rc = self.store.stmtRow(s.data).rc;
-                        if (rc == .boxy) ctx.descriptor(rc.boxy);
-                    },
-                    .ret => |s| if (self.runtime_ret_desc_ptr_slot != null) {
-                        if (self.runtime_ret_desc_local) |local| ctx.read(local) else ctx.descriptor(self.store.getLocal(s.value).boxy_desc);
-                    },
-                    inline .set_local, .init_uninitialized => |s| {
+                    .init_uninitialized => |s| {
                         plan.values.items[try plan.local(s.target)].mutable = true;
                     },
                     .assign_low_level => |s| {
-                        ctx.descriptor(self.lowLevelListDescRef(s));
                         if (s.op == .ptr_alloca) {
                             const ptr_layout = self.layout_store.getLayout(self.localLayout(s.target));
                             const size = self.layout_store.layoutSize(self.layout_store.getLayout(ptr_layout.getIdx()));
                             try self.stack_alloca_slots.put(s.target, self.codegen.allocStackSlot(@max(size, 1)));
                         }
                     },
+                    .assign_packed_erased_fn => |s| {
+                        const assign = self.store.stmtRow(s.data);
+                        if (assign.frame) {
+                            // The 16-byte prefix ending in the refcount word,
+                            // then the payload with any hot-reload header.
+                            const capture_size: u32 = if (assign.capture_layout.get()) |layout_idx| self.getLayoutSize(layout_idx) else 0;
+                            const payload_size = builtins.erased_callable.payloadSize(self.erased_capture_prefix + capture_size);
+                            const size: u32 = @intCast(builtins.erased_callable.payload_alignment + payload_size);
+                            try self.stack_alloca_slots.put(s.target, self.codegen.allocStackSlot(size));
+                        }
+                    },
                     .assign_ref,
+                    .assign_literal,
                     .assign_call,
                     .assign_call_erased,
-                    .assign_packed_erased_fn,
-                    .assign_boxy_desc_ref,
-                    .assign_boxy_dict_ref,
-                    .assign_boxy_inspect,
-                    .assign_boxy_eq,
-                    .assign_boxy_hash,
-                    .assign_boxy_tag,
-                    .assign_boxy_tag_payload,
-                    .boxy_tag_match,
                     .assign_list,
                     .assign_struct,
                     .assign_tag,
+                    .dyn,
                     .store_struct,
                     .store_tag,
                     .debug,
@@ -8800,6 +8628,11 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     .expect_err,
                     .runtime_error,
                     .comptime_exhaustiveness_failed,
+                    .incref,
+                    .decref,
+                    .decref_if_initialized,
+                    .free,
+                    .ret,
                     .switch_stmt,
                     .switch_initialized_payload,
                     .str_match,
@@ -8809,7 +8642,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     .crash,
                     => {},
                 }
-                if (ctx.failure) |err| return err;
             }
         };
 
@@ -8827,14 +8659,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             for (work.items) |id| {
                 const stmt = self.store.getCFStmt(id);
                 const at = indexes.nodeOf(id).?;
-                if (stmt == .join) {
-                    // A declaration alone needs no storage. Mark only locals
-                    // present in the completed read/write inventory as mutable.
-                    const params = self.store.getLocalSpan(stmt.join.params);
-                    for (0..params.len) |i| {
-                        if (plan.localIndex(GuardedList.at(params, i))) |index| plan.values.items[index].mutable = true;
-                    }
-                }
                 if (stmt == .assign_low_level) {
                     if (OverflowFusion.findResultConsumer(self.store, id)) |fusion| {
                         // The producer emits the consumer's result early. Keep
@@ -8844,6 +8668,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     }
                 }
             }
+            try self.pinDynamicLocalSlots(&plan);
             // Preserve immutable aliases as one storage identity. All other
             // values retain independent bindings, even if their dead lifetimes
             // subsequently permit the same physical slot.
@@ -8856,19 +8681,28 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 const t = plan.values.items[target_index];
                 const s = plan.values.items[source];
                 if (t.definitions != 1 or s.definitions > 1 or t.mutable or s.mutable) continue;
+                // Prologue storage is already defined, and cannot become an
+                // alias. An unwritten source must be such a parameter.
+                if (self.local_locations.contains(localKey(t.local))) continue;
+                if (s.definitions == 0 and !self.local_locations.contains(localKey(s.local))) continue;
                 const rep = self.runtimeRepresentationLayoutIdx(self.localLayout(assign.target));
                 if (rep != self.runtimeRepresentationLayoutIdx(self.localLayout(assign.op.source))) continue;
                 if (rep == .f32 or rep == .f64 or self.simdKindForLayout(rep) != null) continue;
                 plan.values.items[target_index].representative = source;
             }
+            try plan.solveAliasLifetimes(indexes.nodeOf(root).?);
+            for (plan.values.items) |*value| value.size = 0;
             for (plan.values.items, 0..) |v, i| {
                 const root_index = plan.representative(@intCast(i));
                 if (root_index != i or self.local_locations.contains(localKey(v.local))) continue;
                 const size = self.getLayoutSize(self.localLayout(v.local));
-                const alignment: u32 = if (comptime target.toCpuArch() == .aarch64) 16 else if (size > 8) 16 else 8;
+                const alignment: u32 = switch (isa) {
+                    .aarch64 => 16,
+                    .x86_64 => if (size > 8) 16 else 8,
+                };
                 plan.values.items[i].size = std.mem.alignForward(u32, size, alignment);
             }
-            try plan.solve();
+            try plan.assignSlots();
             const offsets = try self.allocator.alloc(i32, plan.slots.items.len);
             defer self.allocator.free(offsets);
             for (plan.slots.items, offsets) |slot, *offset| offset.* = self.codegen.allocStackSlot(slot.size);
@@ -9051,10 +8885,13 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
             switch (int_op) {
                 .num_plus => {
-                    if (comptime target.toCpuArch() == .aarch64) {
-                        try self.codegen.emit.addsRegRegReg(.w64, result_reg, lhs_reg, rhs_reg);
-                    } else {
-                        try self.codegen.emitAdd(.w64, result_reg, lhs_reg, rhs_reg);
+                    switch (isa) {
+                        .aarch64 => {
+                            try self.codegen.emit.addsRegRegReg(.w64, result_reg, lhs_reg, rhs_reg);
+                        },
+                        .x86_64 => {
+                            try self.codegen.emitAdd(.w64, result_reg, lhs_reg, rhs_reg);
+                        },
                     }
                     if (family_entry) |entry| {
                         if (entry.mode == .crash_on_overflow or entry.mode == .overflows) {
@@ -9072,10 +8909,13 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     } else if (checked_op) |tag| try self.emitCheckedIntAddSubOverflow(tag, result_reg, operand_layout, is_unsigned);
                 },
                 .num_minus => {
-                    if (comptime target.toCpuArch() == .aarch64) {
-                        try self.codegen.emit.subsRegRegReg(.w64, result_reg, lhs_reg, rhs_reg);
-                    } else {
-                        try self.codegen.emitSub(.w64, result_reg, lhs_reg, rhs_reg);
+                    switch (isa) {
+                        .aarch64 => {
+                            try self.codegen.emit.subsRegRegReg(.w64, result_reg, lhs_reg, rhs_reg);
+                        },
+                        .x86_64 => {
+                            try self.codegen.emitSub(.w64, result_reg, lhs_reg, rhs_reg);
+                        },
                     }
                     if (family_entry) |entry| {
                         if (entry.mode == .crash_on_overflow or entry.mode == .overflows) {
@@ -9156,11 +8996,14 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                         try self.emitCmpImm(result_reg, 0);
                         const zero_patch = try self.emitJumpIfEqual();
 
-                        if (comptime target.toCpuArch() == .aarch64) {
-                            try self.codegen.emit.eorRegRegReg(.w64, sign_check_reg, result_reg, divisor_reg);
-                        } else {
-                            try self.emitMovRegReg(sign_check_reg, result_reg);
-                            try self.codegen.emit.xorRegReg(.w64, sign_check_reg, divisor_reg);
+                        switch (isa) {
+                            .aarch64 => {
+                                try self.codegen.emit.eorRegRegReg(.w64, sign_check_reg, result_reg, divisor_reg);
+                            },
+                            .x86_64 => {
+                                try self.emitMovRegReg(sign_check_reg, result_reg);
+                                try self.codegen.emit.xorRegReg(.w64, sign_check_reg, divisor_reg);
+                            },
                         }
 
                         try self.emitCmpImm(sign_check_reg, 0);
@@ -9270,39 +9113,45 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     try self.codegen.emitMul(.w64, result_reg, lhs_reg, rhs_reg);
                     try self.emitNarrowIntRangeFlag(flag_reg, result_reg, operand_layout);
                 },
-                .i64 => if (comptime target.toCpuArch() == .aarch64) {
-                    const high_reg, const sign_reg = try self.allocTempGenerals(2);
-                    try self.codegen.emit.mulRegRegReg(.w64, result_reg, lhs_reg, rhs_reg);
-                    try self.codegen.emit.smulhRegRegReg(high_reg, lhs_reg, rhs_reg);
-                    try self.emitShiftImm(.sar, .w64, sign_reg, result_reg, 63);
-                    try self.codegen.emitCmp(.w64, flag_reg, high_reg, sign_reg, condCode(.not_equal));
-                    self.freeGenerals(.{ sign_reg, high_reg });
-                } else {
-                    try self.codegen.emitMul(.w64, result_reg, lhs_reg, rhs_reg);
-                    try self.emitSetCond(flag_reg, condCode(.overflow));
+                .i64 => switch (isa) {
+                    .aarch64 => {
+                        const high_reg, const sign_reg = try self.allocTempGenerals(2);
+                        try self.codegen.emit.mulRegRegReg(.w64, result_reg, lhs_reg, rhs_reg);
+                        try self.codegen.emit.smulhRegRegReg(high_reg, lhs_reg, rhs_reg);
+                        try self.emitShiftImm(.sar, .w64, sign_reg, result_reg, 63);
+                        try self.codegen.emitCmp(.w64, flag_reg, high_reg, sign_reg, condCode(.not_equal));
+                        self.freeGenerals(.{ sign_reg, high_reg });
+                    },
+                    .x86_64 => {
+                        try self.codegen.emitMul(.w64, result_reg, lhs_reg, rhs_reg);
+                        try self.emitSetCond(flag_reg, condCode(.overflow));
+                    },
                 },
-                .u64 => if (comptime target.toCpuArch() == .aarch64) {
-                    const high_reg, const zero_reg = try self.allocTempGenerals(2);
-                    try self.codegen.emit.mulRegRegReg(.w64, result_reg, lhs_reg, rhs_reg);
-                    try self.codegen.emit.umulhRegRegReg(high_reg, lhs_reg, rhs_reg);
-                    try self.codegen.emitLoadImm(zero_reg, 0);
-                    try self.codegen.emitCmp(.w64, flag_reg, high_reg, zero_reg, condCode(.not_equal));
-                    self.freeGenerals(.{ zero_reg, high_reg });
-                } else {
-                    var rhs_temp: ?GeneralReg = null;
-                    const rhs_src = if (rhs_reg == .RAX and lhs_reg != .RAX) blk: {
-                        const temp = try self.allocTempGeneral();
-                        try self.codegen.emit.movRegReg(.w64, temp, rhs_reg);
-                        rhs_temp = temp;
-                        break :blk temp;
-                    } else rhs_reg;
-                    if (lhs_reg != .RAX) try self.codegen.emit.movRegReg(.w64, .RAX, lhs_reg);
-                    try self.codegen.emit.mulReg(.w64, rhs_src);
-                    try self.emitMovRegReg(result_reg, .RAX);
-                    // MUL sets OF exactly when the high half is nonzero. Read
-                    // it after preserving RAX so result_reg may safely be RDX.
-                    try self.emitSetCond(flag_reg, condCode(.overflow));
-                    if (rhs_temp) |temp| self.codegen.freeGeneral(temp);
+                .u64 => switch (isa) {
+                    .aarch64 => {
+                        const high_reg, const zero_reg = try self.allocTempGenerals(2);
+                        try self.codegen.emit.mulRegRegReg(.w64, result_reg, lhs_reg, rhs_reg);
+                        try self.codegen.emit.umulhRegRegReg(high_reg, lhs_reg, rhs_reg);
+                        try self.codegen.emitLoadImm(zero_reg, 0);
+                        try self.codegen.emitCmp(.w64, flag_reg, high_reg, zero_reg, condCode(.not_equal));
+                        self.freeGenerals(.{ zero_reg, high_reg });
+                    },
+                    .x86_64 => {
+                        var rhs_temp: ?GeneralReg = null;
+                        const rhs_src = if (rhs_reg == .RAX and lhs_reg != .RAX) blk: {
+                            const temp = try self.allocTempGeneral();
+                            try self.codegen.emit.movRegReg(.w64, temp, rhs_reg);
+                            rhs_temp = temp;
+                            break :blk temp;
+                        } else rhs_reg;
+                        if (lhs_reg != .RAX) try self.codegen.emit.movRegReg(.w64, .RAX, lhs_reg);
+                        try self.codegen.emit.mulReg(.w64, rhs_src);
+                        try self.emitMovRegReg(result_reg, .RAX);
+                        // MUL sets OF exactly when the high half is nonzero. Read
+                        // it after preserving RAX so result_reg may safely be RDX.
+                        try self.emitSetCond(flag_reg, condCode(.overflow));
+                        if (rhs_temp) |temp| self.codegen.freeGeneral(temp);
+                    },
                 },
                 .bool, .str, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => {
                     base.invariant("LIR/codegen invariant violated: multiply overflow flag requested for layout {d}", .{@backingInt(operand_layout)});
@@ -9440,46 +9289,52 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         }
 
         fn emitCheckedI64Mul(self: *Self, result_reg: GeneralReg, lhs_reg: GeneralReg, rhs_reg: GeneralReg, message: []const u8) Allocator.Error!void {
-            if (comptime target.toCpuArch() == .aarch64) {
-                const high_reg, const sign_reg = try self.allocTempGenerals(2);
-                try self.codegen.emit.mulRegRegReg(.w64, result_reg, lhs_reg, rhs_reg);
-                try self.codegen.emit.smulhRegRegReg(high_reg, lhs_reg, rhs_reg);
-                try self.emitShiftImm(.sar, .w64, sign_reg, result_reg, 63);
-                try self.emitCmpReg(high_reg, sign_reg);
-                try self.emitCrashOnCond(condCode(.not_equal), message);
-                self.freeGenerals(.{ sign_reg, high_reg });
-            } else {
-                try self.codegen.emitMul(.w64, result_reg, lhs_reg, rhs_reg);
-                try self.emitCrashOnCond(condCode(.overflow), message);
+            switch (isa) {
+                .aarch64 => {
+                    const high_reg, const sign_reg = try self.allocTempGenerals(2);
+                    try self.codegen.emit.mulRegRegReg(.w64, result_reg, lhs_reg, rhs_reg);
+                    try self.codegen.emit.smulhRegRegReg(high_reg, lhs_reg, rhs_reg);
+                    try self.emitShiftImm(.sar, .w64, sign_reg, result_reg, 63);
+                    try self.emitCmpReg(high_reg, sign_reg);
+                    try self.emitCrashOnCond(condCode(.not_equal), message);
+                    self.freeGenerals(.{ sign_reg, high_reg });
+                },
+                .x86_64 => {
+                    try self.codegen.emitMul(.w64, result_reg, lhs_reg, rhs_reg);
+                    try self.emitCrashOnCond(condCode(.overflow), message);
+                },
             }
         }
 
         fn emitCheckedU64Mul(self: *Self, result_reg: GeneralReg, lhs_reg: GeneralReg, rhs_reg: GeneralReg, message: []const u8) Allocator.Error!void {
-            if (comptime target.toCpuArch() == .aarch64) {
-                const high_reg = try self.allocTempGeneral();
-                try self.codegen.emit.mulRegRegReg(.w64, result_reg, lhs_reg, rhs_reg);
-                try self.codegen.emit.umulhRegRegReg(high_reg, lhs_reg, rhs_reg);
-                try self.emitCmpImm(high_reg, 0);
-                try self.emitCrashOnCond(condCode(.not_equal), message);
-                self.codegen.freeGeneral(high_reg);
-            } else {
-                var rhs_temp: ?GeneralReg = null;
-                const rhs_src = if (rhs_reg == .RAX and lhs_reg != .RAX) blk: {
-                    const temp = try self.allocTempGeneral();
-                    try self.codegen.emit.movRegReg(.w64, temp, rhs_reg);
-                    rhs_temp = temp;
-                    break :blk temp;
-                } else rhs_reg;
-                if (lhs_reg != .RAX) {
-                    try self.codegen.emit.movRegReg(.w64, .RAX, lhs_reg);
-                }
-                try self.codegen.emit.mulReg(.w64, rhs_src);
-                try self.emitCmpImm(.RDX, 0);
-                try self.emitCrashOnCond(condCode(.not_equal), message);
-                if (result_reg != .RAX) {
-                    try self.codegen.emit.movRegReg(.w64, result_reg, .RAX);
-                }
-                if (rhs_temp) |temp| self.codegen.freeGeneral(temp);
+            switch (isa) {
+                .aarch64 => {
+                    const high_reg = try self.allocTempGeneral();
+                    try self.codegen.emit.mulRegRegReg(.w64, result_reg, lhs_reg, rhs_reg);
+                    try self.codegen.emit.umulhRegRegReg(high_reg, lhs_reg, rhs_reg);
+                    try self.emitCmpImm(high_reg, 0);
+                    try self.emitCrashOnCond(condCode(.not_equal), message);
+                    self.codegen.freeGeneral(high_reg);
+                },
+                .x86_64 => {
+                    var rhs_temp: ?GeneralReg = null;
+                    const rhs_src = if (rhs_reg == .RAX and lhs_reg != .RAX) blk: {
+                        const temp = try self.allocTempGeneral();
+                        try self.codegen.emit.movRegReg(.w64, temp, rhs_reg);
+                        rhs_temp = temp;
+                        break :blk temp;
+                    } else rhs_reg;
+                    if (lhs_reg != .RAX) {
+                        try self.codegen.emit.movRegReg(.w64, .RAX, lhs_reg);
+                    }
+                    try self.codegen.emit.mulReg(.w64, rhs_src);
+                    try self.emitCmpImm(.RDX, 0);
+                    try self.emitCrashOnCond(condCode(.not_equal), message);
+                    if (result_reg != .RAX) {
+                        try self.codegen.emit.movRegReg(.w64, result_reg, .RAX);
+                    }
+                    if (rhs_temp) |temp| self.codegen.freeGeneral(temp);
+                },
             }
         }
 
@@ -9515,34 +9370,37 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             unsigned_add_overflow,
             unsigned_sub_overflow,
         }) Condition {
-            return if (comptime target.toCpuArch() == .aarch64) switch (which) {
-                .equal => .eq,
-                .not_equal => .ne,
-                .less => .lt,
-                .less_or_equal => .le,
-                .greater => .gt,
-                .greater_or_equal => .ge,
-                .below => .cc,
-                .below_or_equal => .ls,
-                .above => .hi,
-                .above_or_equal => .cs,
-                .overflow => .vs,
-                .unsigned_add_overflow => .cs,
-                .unsigned_sub_overflow => .cc,
-            } else switch (which) {
-                .unsigned_add_overflow, .unsigned_sub_overflow => .below,
-                .equal,
-                .not_equal,
-                .less,
-                .less_or_equal,
-                .greater,
-                .greater_or_equal,
-                .below,
-                .below_or_equal,
-                .above,
-                .above_or_equal,
-                .overflow,
-                => @field(Condition, @tagName(which)),
+            return switch (isa) {
+                .aarch64 => switch (which) {
+                    .equal => .eq,
+                    .not_equal => .ne,
+                    .less => .lt,
+                    .less_or_equal => .le,
+                    .greater => .gt,
+                    .greater_or_equal => .ge,
+                    .below => .cc,
+                    .below_or_equal => .ls,
+                    .above => .hi,
+                    .above_or_equal => .cs,
+                    .overflow => .vs,
+                    .unsigned_add_overflow => .cs,
+                    .unsigned_sub_overflow => .cc,
+                },
+                .x86_64 => switch (which) {
+                    .unsigned_add_overflow, .unsigned_sub_overflow => .below,
+                    .equal,
+                    .not_equal,
+                    .less,
+                    .less_or_equal,
+                    .greater,
+                    .greater_or_equal,
+                    .below,
+                    .below_or_equal,
+                    .above,
+                    .above_or_equal,
+                    .overflow,
+                    => @field(Condition, @tagName(which)),
+                },
             };
         }
 
@@ -9611,14 +9469,17 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     // borrow) flag and the high words consume it.
                     const is_add = comptime add_sub == .num_plus;
                     const emit = &self.codegen.emit;
-                    if (comptime target.toCpuArch() == .aarch64) {
-                        if (is_add) try emit.addsRegRegReg(.w64, result_low, lhs_parts.low, rhs_parts.low) else try emit.subsRegRegReg(.w64, result_low, lhs_parts.low, rhs_parts.low);
-                        if (is_add) try emit.adcsRegRegReg(.w64, result_high, lhs_parts.high, rhs_parts.high) else try emit.sbcsRegRegReg(.w64, result_high, lhs_parts.high, rhs_parts.high);
-                    } else {
-                        try emit.movRegReg(.w64, result_low, lhs_parts.low);
-                        if (is_add) try emit.addRegReg(.w64, result_low, rhs_parts.low) else try emit.subRegReg(.w64, result_low, rhs_parts.low);
-                        try emit.movRegReg(.w64, result_high, lhs_parts.high);
-                        if (is_add) try emit.adcRegReg(.w64, result_high, rhs_parts.high) else try emit.sbbRegReg(.w64, result_high, rhs_parts.high);
+                    switch (isa) {
+                        .aarch64 => {
+                            if (is_add) try emit.addsRegRegReg(.w64, result_low, lhs_parts.low, rhs_parts.low) else try emit.subsRegRegReg(.w64, result_low, lhs_parts.low, rhs_parts.low);
+                            if (is_add) try emit.adcsRegRegReg(.w64, result_high, lhs_parts.high, rhs_parts.high) else try emit.sbcsRegRegReg(.w64, result_high, lhs_parts.high, rhs_parts.high);
+                        },
+                        .x86_64 => {
+                            try emit.movRegReg(.w64, result_low, lhs_parts.low);
+                            if (is_add) try emit.addRegReg(.w64, result_low, rhs_parts.low) else try emit.subRegReg(.w64, result_low, rhs_parts.low);
+                            try emit.movRegReg(.w64, result_high, lhs_parts.high);
+                            if (is_add) try emit.adcRegReg(.w64, result_high, rhs_parts.high) else try emit.sbbRegReg(.w64, result_high, rhs_parts.high);
+                        },
                     }
                     if (family_entry) |entry| {
                         if (entry.mode == .crash_on_overflow or entry.mode == .overflows) {
@@ -9657,86 +9518,89 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                         // result_lo = low64(a_lo * b_lo)
                         // result_hi = high64(a_lo * b_lo) + low64(a_lo * b_hi) + low64(a_hi * b_lo)
 
-                        if (comptime target.toCpuArch() == .aarch64) {
-                            // aarch64: Use MUL for low and UMULH for high
-                            // 1. a_lo * b_lo -> result_low (low), temp (high via UMULH)
-                            try self.codegen.emit.mulRegRegReg(.w64, result_low, lhs_parts.low, rhs_parts.low);
-                            try self.codegen.emit.umulhRegRegReg(result_high, lhs_parts.low, rhs_parts.low);
+                        switch (isa) {
+                            .aarch64 => {
+                                // aarch64: Use MUL for low and UMULH for high
+                                // 1. a_lo * b_lo -> result_low (low), temp (high via UMULH)
+                                try self.codegen.emit.mulRegRegReg(.w64, result_low, lhs_parts.low, rhs_parts.low);
+                                try self.codegen.emit.umulhRegRegReg(result_high, lhs_parts.low, rhs_parts.low);
 
-                            // 2. a_lo * b_hi -> temp1 (low part only, add to result_high)
-                            const temp1 = try self.allocTempGeneral();
-                            try self.codegen.emit.mulRegRegReg(.w64, temp1, lhs_parts.low, rhs_parts.high);
-                            try self.codegen.emit.addRegRegReg(.w64, result_high, result_high, temp1);
-                            self.codegen.freeGeneral(temp1);
+                                // 2. a_lo * b_hi -> temp1 (low part only, add to result_high)
+                                const temp1 = try self.allocTempGeneral();
+                                try self.codegen.emit.mulRegRegReg(.w64, temp1, lhs_parts.low, rhs_parts.high);
+                                try self.codegen.emit.addRegRegReg(.w64, result_high, result_high, temp1);
+                                self.codegen.freeGeneral(temp1);
 
-                            // 3. a_hi * b_lo -> temp2 (low part only, add to result_high)
-                            const temp2 = try self.allocTempGeneral();
-                            try self.codegen.emit.mulRegRegReg(.w64, temp2, rhs_parts.low, lhs_parts.high);
-                            try self.codegen.emit.addRegRegReg(.w64, result_high, result_high, temp2);
-                            self.codegen.freeGeneral(temp2);
-                        } else {
-                            // x86_64: Use MUL which gives RDX:RAX = RAX * src
-                            // MUL clobbers RAX and RDX in each of 3 steps.
-                            // We write results directly to result_low/result_high
-                            // (no separate temp accumulators) to reduce register pressure.
-                            //
-                            // result_low/result_high are guaranteed not RAX/RDX because
-                            // getI128Parts allocates RAX, RCX, RDX first for the inputs,
-                            // so the result registers are always allocated beyond RDX.
-                            std.debug.assert(result_low != .RAX and result_low != .RDX);
-                            std.debug.assert(result_high != .RAX and result_high != .RDX);
+                                // 3. a_hi * b_lo -> temp2 (low part only, add to result_high)
+                                const temp2 = try self.allocTempGeneral();
+                                try self.codegen.emit.mulRegRegReg(.w64, temp2, rhs_parts.low, lhs_parts.high);
+                                try self.codegen.emit.addRegRegReg(.w64, result_high, result_high, temp2);
+                                self.codegen.freeGeneral(temp2);
+                            },
+                            .x86_64 => {
+                                // x86_64: Use MUL which gives RDX:RAX = RAX * src
+                                // MUL clobbers RAX and RDX in each of 3 steps.
+                                // We write results directly to result_low/result_high
+                                // (no separate temp accumulators) to reduce register pressure.
+                                //
+                                // result_low/result_high are guaranteed not RAX/RDX because
+                                // getI128Parts allocates RAX, RCX, RDX first for the inputs,
+                                // so the result registers are always allocated beyond RDX.
+                                std.debug.assert(result_low != .RAX and result_low != .RDX);
+                                std.debug.assert(result_high != .RAX and result_high != .RDX);
 
-                            // Mark RAX and RDX as in-use so temporary allocation won't return them.
-                            self.codegen.markRegisterInUse(.RAX);
-                            self.codegen.markRegisterInUse(.RDX);
+                                // Mark RAX and RDX as in-use so temporary allocation won't return them.
+                                self.codegen.markRegisterInUse(.RAX);
+                                self.codegen.markRegisterInUse(.RDX);
 
-                            // Helper to save a register if it's RAX or RDX
-                            const SavedReg = struct {
-                                reg: GeneralReg,
-                                needs_free: bool,
-                            };
+                                // Helper to save a register if it's RAX or RDX
+                                const SavedReg = struct {
+                                    reg: GeneralReg,
+                                    needs_free: bool,
+                                };
 
-                            const saveIfClobbered = struct {
-                                fn f(s: *Self, reg: GeneralReg) Allocator.Error!SavedReg {
-                                    if (reg == .RAX or reg == .RDX) {
-                                        const saved = try s.allocTempGeneral();
-                                        try s.codegen.emit.movRegReg(.w64, saved, reg);
-                                        return .{ .reg = saved, .needs_free = true };
+                                const saveIfClobbered = struct {
+                                    fn f(s: *Self, reg: GeneralReg) Allocator.Error!SavedReg {
+                                        if (reg == .RAX or reg == .RDX) {
+                                            const saved = try s.allocTempGeneral();
+                                            try s.codegen.emit.movRegReg(.w64, saved, reg);
+                                            return .{ .reg = saved, .needs_free = true };
+                                        }
+                                        return .{ .reg = reg, .needs_free = false };
                                     }
-                                    return .{ .reg = reg, .needs_free = false };
-                                }
-                            }.f;
+                                }.f;
 
-                            // Save inputs in RAX/RDX (at most 2 of 4 can be)
-                            const lhs_low = try saveIfClobbered(self, lhs_parts.low);
-                            const lhs_high = try saveIfClobbered(self, lhs_parts.high);
-                            const rhs_low = try saveIfClobbered(self, rhs_parts.low);
-                            const rhs_high = try saveIfClobbered(self, rhs_parts.high);
+                                // Save inputs in RAX/RDX (at most 2 of 4 can be)
+                                const lhs_low = try saveIfClobbered(self, lhs_parts.low);
+                                const lhs_high = try saveIfClobbered(self, lhs_parts.high);
+                                const rhs_low = try saveIfClobbered(self, rhs_parts.low);
+                                const rhs_high = try saveIfClobbered(self, rhs_parts.high);
 
-                            // Restore RAX/RDX to free pool (MUL will use them)
-                            self.freeGenerals(.{ .RAX, .RDX });
+                                // Restore RAX/RDX to free pool (MUL will use them)
+                                self.freeGenerals(.{ .RAX, .RDX });
 
-                            // 1. a_lo * b_lo -> result_low, result_high
-                            try self.codegen.emit.movRegReg(.w64, .RAX, lhs_low.reg);
-                            try self.codegen.emit.mulReg(.w64, rhs_low.reg);
-                            try self.codegen.emit.movRegReg(.w64, result_low, .RAX);
-                            try self.codegen.emit.movRegReg(.w64, result_high, .RDX);
+                                // 1. a_lo * b_lo -> result_low, result_high
+                                try self.codegen.emit.movRegReg(.w64, .RAX, lhs_low.reg);
+                                try self.codegen.emit.mulReg(.w64, rhs_low.reg);
+                                try self.codegen.emit.movRegReg(.w64, result_low, .RAX);
+                                try self.codegen.emit.movRegReg(.w64, result_high, .RDX);
 
-                            // 2. a_lo * b_hi -> add low part to result_high
-                            try self.codegen.emit.movRegReg(.w64, .RAX, lhs_low.reg);
-                            try self.codegen.emit.mulReg(.w64, rhs_high.reg);
-                            try self.codegen.emit.addRegReg(.w64, result_high, .RAX);
+                                // 2. a_lo * b_hi -> add low part to result_high
+                                try self.codegen.emit.movRegReg(.w64, .RAX, lhs_low.reg);
+                                try self.codegen.emit.mulReg(.w64, rhs_high.reg);
+                                try self.codegen.emit.addRegReg(.w64, result_high, .RAX);
 
-                            // 3. a_hi * b_lo -> add low part to result_high
-                            try self.codegen.emit.movRegReg(.w64, .RAX, lhs_high.reg);
-                            try self.codegen.emit.mulReg(.w64, rhs_low.reg);
-                            try self.codegen.emit.addRegReg(.w64, result_high, .RAX);
+                                // 3. a_hi * b_lo -> add low part to result_high
+                                try self.codegen.emit.movRegReg(.w64, .RAX, lhs_high.reg);
+                                try self.codegen.emit.mulReg(.w64, rhs_low.reg);
+                                try self.codegen.emit.addRegReg(.w64, result_high, .RAX);
 
-                            // Cleanup saved registers
-                            if (lhs_low.needs_free) self.codegen.freeGeneral(lhs_low.reg);
-                            if (lhs_high.needs_free) self.codegen.freeGeneral(lhs_high.reg);
-                            if (rhs_low.needs_free) self.codegen.freeGeneral(rhs_low.reg);
-                            if (rhs_high.needs_free) self.codegen.freeGeneral(rhs_high.reg);
+                                // Cleanup saved registers
+                                if (lhs_low.needs_free) self.codegen.freeGeneral(lhs_low.reg);
+                                if (lhs_high.needs_free) self.codegen.freeGeneral(lhs_high.reg);
+                                if (rhs_low.needs_free) self.codegen.freeGeneral(rhs_low.reg);
+                                if (rhs_high.needs_free) self.codegen.freeGeneral(rhs_high.reg);
+                            },
                         }
                     }
                 },
@@ -9877,16 +9741,19 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             self.freeGenerals(.{ parts.low, parts.high });
 
             const freg = try self.allocTempFloat();
-            if (comptime target.toCpuArch() == .aarch64) {
-                try self.codegen.emit.fmovRegReg(if (width == .f32) .single else .double, freg, .V0);
-            } else {
-                if (freg != .XMM0) {
-                    if (width == .f32) {
-                        try self.codegen.emit.movssRegReg(freg, .XMM0);
-                    } else {
-                        try self.codegen.emit.movsdRegReg(freg, .XMM0);
+            switch (isa) {
+                .aarch64 => {
+                    try self.codegen.emit.fmovRegReg(if (width == .f32) .single else .double, freg, .V0);
+                },
+                .x86_64 => {
+                    if (freg != .XMM0) {
+                        if (width == .f32) {
+                            try self.codegen.emit.movssRegReg(freg, .XMM0);
+                        } else {
+                            try self.codegen.emit.movsdRegReg(freg, .XMM0);
+                        }
                     }
-                }
+                },
             }
             return .{ .float_reg = .{ .reg = freg, .width = width } };
         }
@@ -9931,17 +9798,20 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             self.codegen.freeFloat(freg);
 
             const result_reg = try self.allocTempFloat();
-            if (comptime target.toCpuArch() == .aarch64) {
-                if (result_reg != .V0) {
-                    try self.codegen.emit.fmovRegReg(if (width == .f32) .single else .double, result_reg, .V0);
-                }
-            } else {
-                if (result_reg != .XMM0) {
-                    if (width == .f32)
-                        try self.codegen.emit.movssRegReg(result_reg, .XMM0)
-                    else
-                        try self.codegen.emit.movsdRegReg(result_reg, .XMM0);
-                }
+            switch (isa) {
+                .aarch64 => {
+                    if (result_reg != .V0) {
+                        try self.codegen.emit.fmovRegReg(if (width == .f32) .single else .double, result_reg, .V0);
+                    }
+                },
+                .x86_64 => {
+                    if (result_reg != .XMM0) {
+                        if (width == .f32)
+                            try self.codegen.emit.movssRegReg(result_reg, .XMM0)
+                        else
+                            try self.codegen.emit.movsdRegReg(result_reg, .XMM0);
+                    }
+                },
             }
             return .{ .float_reg = .{ .reg = result_reg, .width = width } };
         }
@@ -9977,17 +9847,20 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             try self.callBuiltin(&builder, builtin_fn);
 
             const result_reg = try self.allocTempFloat();
-            if (comptime target.toCpuArch() == .aarch64) {
-                if (result_reg != .V0) {
-                    try self.codegen.emit.fmovRegReg(if (width == .f32) .single else .double, result_reg, .V0);
-                }
-            } else {
-                if (result_reg != .XMM0) {
-                    if (width == .f32)
-                        try self.codegen.emit.movssRegReg(result_reg, .XMM0)
-                    else
-                        try self.codegen.emit.movsdRegReg(result_reg, .XMM0);
-                }
+            switch (isa) {
+                .aarch64 => {
+                    if (result_reg != .V0) {
+                        try self.codegen.emit.fmovRegReg(if (width == .f32) .single else .double, result_reg, .V0);
+                    }
+                },
+                .x86_64 => {
+                    if (result_reg != .XMM0) {
+                        if (width == .f32)
+                            try self.codegen.emit.movssRegReg(result_reg, .XMM0)
+                        else
+                            try self.codegen.emit.movsdRegReg(result_reg, .XMM0);
+                    }
+                },
             }
             return .{ .float_reg = .{ .reg = result_reg, .width = width } };
         }
@@ -10293,18 +10166,24 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                         const src_width: FloatWidth = if (spec.src == .f32) .f32 else .f64;
                         const freg = try self.ensureInFloatReg(src_loc, src_width);
 
-                        if (comptime target.toCpuArch() == .aarch64) {
-                            if (freg != .V0) try self.codegen.emit.fmovRegReg(if (src_width == .f32) .single else .double, .V0, freg);
+                        switch (isa) {
+                            .aarch64 => {
+                                if (freg != .V0) try self.codegen.emit.fmovRegReg(if (src_width == .f32) .single else .double, .V0, freg);
+                            },
+                            .x86_64 => {},
                         }
 
                         var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
                         defer builder.deinit();
                         try builder.addLeaArg(frame_ptr, result_offset);
-                        if (comptime target.toCpuArch() != .aarch64) {
-                            if (src_width == .f32)
-                                try builder.addF32RegArg(freg)
-                            else
-                                try builder.addF64RegArg(freg);
+                        switch (isa) {
+                            .x86_64 => {
+                                if (src_width == .f32)
+                                    try builder.addF32RegArg(freg)
+                                else
+                                    try builder.addF64RegArg(freg);
+                            },
+                            .aarch64 => {},
                         }
                         try builder.addImmArg(@intCast(target_bits));
                         try builder.addImmArg(@intCast(target_is_signed));
@@ -10339,15 +10218,21 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                         // (see the int branch above for details).
                         const freg = try self.ensureInFloatReg(src_loc, .f64);
 
-                        if (comptime target.toCpuArch() == .aarch64) {
-                            if (freg != .V0) try self.codegen.emit.fmovRegReg(.double, .V0, freg);
+                        switch (isa) {
+                            .aarch64 => {
+                                if (freg != .V0) try self.codegen.emit.fmovRegReg(.double, .V0, freg);
+                            },
+                            .x86_64 => {},
                         }
 
                         var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
                         defer builder.deinit();
                         try builder.addLeaArg(frame_ptr, result_offset);
-                        if (comptime target.toCpuArch() != .aarch64) {
-                            try builder.addF64RegArg(freg);
+                        switch (isa) {
+                            .x86_64 => {
+                                try builder.addF64RegArg(freg);
+                            },
+                            .aarch64 => {},
                         }
                         try builder.addImmArg(@intCast(offsets.success));
                         try builder.addImmArg(@intCast(offsets.value));
@@ -10637,8 +10522,12 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         fn emitPopcount64(self: *Self, dst: GeneralReg, src: GeneralReg) Allocator.Error!void {
             // POPCNT is an SSE4.2-era instruction, so an x86 target at the
             // baseline CPU level counts bits the same way aarch64 does.
-            const use_swar = comptime target.toCpuArch() == .aarch64;
-            if (use_swar or self.cpu_level == .v1) {
+            // Not a cached isa test: every arm names that backend's answer.
+            const use_swar = switch (isa) {
+                .aarch64 => true,
+                .x86_64 => self.cpu_level == .v1,
+            };
+            if (use_swar) {
                 // aarch64 has no scalar population-count instruction; use the
                 // classic SWAR sequence on general registers.
                 const t, const m = try self.allocTempGenerals(2);
@@ -10673,9 +10562,12 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         /// dst = number of leading zero bits of the full 64-bit value `src`
         /// (64 when `src` is zero).
         fn emitClz64(self: *Self, dst: GeneralReg, src: GeneralReg) Allocator.Error!void {
-            if (comptime target.toCpuArch() == .aarch64) {
-                try self.codegen.emit.clzRegReg(.w64, dst, src);
-                return;
+            switch (isa) {
+                .aarch64 => {
+                    try self.codegen.emit.clzRegReg(.w64, dst, src);
+                    return;
+                },
+                .x86_64 => {},
             }
             if (self.cpu_level == .v1) {
                 // BSR reports the index of the highest set bit, so the leading
@@ -10699,11 +10591,14 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         /// dst = number of trailing zero bits of the full 64-bit value `src`
         /// (64 when `src` is zero).
         fn emitCtz64(self: *Self, dst: GeneralReg, src: GeneralReg) Allocator.Error!void {
-            if (comptime target.toCpuArch() == .aarch64) {
-                // No native ctz: reverse the bits, then count leading zeros.
-                try self.codegen.emit.rbitRegReg(.w64, dst, src);
-                try self.codegen.emit.clzRegReg(.w64, dst, dst);
-                return;
+            switch (isa) {
+                .aarch64 => {
+                    // No native ctz: reverse the bits, then count leading zeros.
+                    try self.codegen.emit.rbitRegReg(.w64, dst, src);
+                    try self.codegen.emit.clzRegReg(.w64, dst, dst);
+                    return;
+                },
+                .x86_64 => {},
             }
             if (self.cpu_level == .v1) {
                 // BSF already reports the index of the lowest set bit, which is
@@ -10902,46 +10797,49 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             result_reg: GeneralReg,
             is_eq: bool,
         ) Allocator.Error!void {
-            if (comptime target.toCpuArch() == .aarch64) {
-                // Compare low parts
-                try self.codegen.emit.cmpRegReg(.w64, lhs_parts.low, rhs_parts.low);
-                // Use CSET to get 1 if equal, 0 if not
-                try self.codegen.emit.cset(.w64, result_reg, .eq);
+            switch (isa) {
+                .aarch64 => {
+                    // Compare low parts
+                    try self.codegen.emit.cmpRegReg(.w64, lhs_parts.low, rhs_parts.low);
+                    // Use CSET to get 1 if equal, 0 if not
+                    try self.codegen.emit.cset(.w64, result_reg, .eq);
 
-                // Compare high parts
-                const temp = try self.allocTempGeneral();
-                try self.codegen.emit.cmpRegReg(.w64, lhs_parts.high, rhs_parts.high);
-                try self.codegen.emit.cset(.w64, temp, .eq);
+                    // Compare high parts
+                    const temp = try self.allocTempGeneral();
+                    try self.codegen.emit.cmpRegReg(.w64, lhs_parts.high, rhs_parts.high);
+                    try self.codegen.emit.cset(.w64, temp, .eq);
 
-                // AND the results: both must be equal
-                try self.codegen.emit.andRegRegReg(.w64, result_reg, result_reg, temp);
-                self.codegen.freeGeneral(temp);
+                    // AND the results: both must be equal
+                    try self.codegen.emit.andRegRegReg(.w64, result_reg, result_reg, temp);
+                    self.codegen.freeGeneral(temp);
 
-                // For neq, invert the result
-                if (!is_eq) {
-                    try self.codegen.emit.eorRegRegImm(.w64, result_reg, result_reg, 1);
-                }
-            } else {
-                // x86_64: compare both parts and combine
-                // Compare low parts
-                try self.codegen.emit.cmpRegReg(.w64, lhs_parts.low, rhs_parts.low);
-                // Set result to 1 if equal
-                try self.codegen.emitLoadImm(result_reg, 1);
-                const zero = try self.allocTempGeneral();
-                try self.codegen.emitLoadImm(zero, 0);
-                try self.codegen.emit.cmovcc(.not_equal, .w64, result_reg, zero);
+                    // For neq, invert the result
+                    if (!is_eq) {
+                        try self.codegen.emit.eorRegRegImm(.w64, result_reg, result_reg, 1);
+                    }
+                },
+                .x86_64 => {
+                    // x86_64: compare both parts and combine
+                    // Compare low parts
+                    try self.codegen.emit.cmpRegReg(.w64, lhs_parts.low, rhs_parts.low);
+                    // Set result to 1 if equal
+                    try self.codegen.emitLoadImm(result_reg, 1);
+                    const zero = try self.allocTempGeneral();
+                    try self.codegen.emitLoadImm(zero, 0);
+                    try self.codegen.emit.cmovcc(.not_equal, .w64, result_reg, zero);
 
-                // Compare high parts
-                try self.codegen.emit.cmpRegReg(.w64, lhs_parts.high, rhs_parts.high);
-                // If high parts not equal, set to 0
-                try self.codegen.emit.cmovcc(.not_equal, .w64, result_reg, zero);
+                    // Compare high parts
+                    try self.codegen.emit.cmpRegReg(.w64, lhs_parts.high, rhs_parts.high);
+                    // If high parts not equal, set to 0
+                    try self.codegen.emit.cmovcc(.not_equal, .w64, result_reg, zero);
 
-                self.codegen.freeGeneral(zero);
+                    self.codegen.freeGeneral(zero);
 
-                // For neq, invert the result
-                if (!is_eq) {
-                    try self.codegen.emit.xorRegImm8(.w64, result_reg, 1);
-                }
+                    // For neq, invert the result
+                    if (!is_eq) {
+                        try self.codegen.emit.xorRegImm8(.w64, result_reg, 1);
+                    }
+                },
             }
         }
 
@@ -10959,113 +10857,116 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             // If high parts are not equal, use that result
             // If high parts are equal, compare low parts (always unsigned since they're magnitudes)
 
-            if (comptime target.toCpuArch() == .aarch64) {
-                // Compare high parts
-                try self.codegen.emit.cmpRegReg(.w64, lhs_parts.high, rhs_parts.high);
+            switch (isa) {
+                .aarch64 => {
+                    // Compare high parts
+                    try self.codegen.emit.cmpRegReg(.w64, lhs_parts.high, rhs_parts.high);
 
-                // Get signed/unsigned condition for high part
-                // aarch64: cc = unsigned <, cs = unsigned >=, hi = unsigned >, ls = unsigned <=
-                const high_cond: Condition = if (op == .num_is_lt)
-                    if (is_unsigned) .cc else .lt
-                else if (op == .num_is_lte)
-                    if (is_unsigned) .ls else .le
-                else if (op == .num_is_gt)
-                    if (is_unsigned) .hi else .gt
-                else if (op == .num_is_gte)
-                    if (is_unsigned) .cs else .ge
-                else
-                    unreachable; // the sole caller passes only num_is_lt, num_is_lte, num_is_gt or num_is_gte
+                    // Get signed/unsigned condition for high part
+                    // aarch64: cc = unsigned <, cs = unsigned >=, hi = unsigned >, ls = unsigned <=
+                    const high_cond: Condition = if (op == .num_is_lt)
+                        if (is_unsigned) .cc else .lt
+                    else if (op == .num_is_lte)
+                        if (is_unsigned) .ls else .le
+                    else if (op == .num_is_gt)
+                        if (is_unsigned) .hi else .gt
+                    else if (op == .num_is_gte)
+                        if (is_unsigned) .cs else .ge
+                    else
+                        unreachable; // the sole caller passes only num_is_lt, num_is_lte, num_is_gt or num_is_gte
 
-                // Get unsigned condition for low part (low parts are always unsigned)
-                const low_cond: Condition = if (op == .num_is_lt)
-                    .cc
-                else if (op == .num_is_lte)
-                    .ls
-                else if (op == .num_is_gt)
-                    .hi
-                else if (op == .num_is_gte)
-                    .cs
-                else
-                    unreachable; // the sole caller passes only num_is_lt, num_is_lte, num_is_gt or num_is_gte
+                    // Get unsigned condition for low part (low parts are always unsigned)
+                    const low_cond: Condition = if (op == .num_is_lt)
+                        .cc
+                    else if (op == .num_is_lte)
+                        .ls
+                    else if (op == .num_is_gt)
+                        .hi
+                    else if (op == .num_is_gte)
+                        .cs
+                    else
+                        unreachable; // the sole caller passes only num_is_lt, num_is_lte, num_is_gt or num_is_gte
 
-                // Result of comparing high parts (for strict inequality case)
-                try self.codegen.emit.cset(.w64, result_reg, high_cond);
+                    // Result of comparing high parts (for strict inequality case)
+                    try self.codegen.emit.cset(.w64, result_reg, high_cond);
 
-                // If high parts are equal, we need to check low parts
-                const temp = try self.allocTempGeneral();
+                    // If high parts are equal, we need to check low parts
+                    const temp = try self.allocTempGeneral();
 
-                // Compare low parts
-                try self.codegen.emit.cmpRegReg(.w64, lhs_parts.low, rhs_parts.low);
-                try self.codegen.emit.cset(.w64, temp, low_cond);
+                    // Compare low parts
+                    try self.codegen.emit.cmpRegReg(.w64, lhs_parts.low, rhs_parts.low);
+                    try self.codegen.emit.cset(.w64, temp, low_cond);
 
-                // Check if high parts were equal
-                try self.codegen.emit.cmpRegReg(.w64, lhs_parts.high, rhs_parts.high);
-                // If high parts equal, use low comparison result
-                try self.codegen.emit.csel(.w64, result_reg, temp, result_reg, .eq);
+                    // Check if high parts were equal
+                    try self.codegen.emit.cmpRegReg(.w64, lhs_parts.high, rhs_parts.high);
+                    // If high parts equal, use low comparison result
+                    try self.codegen.emit.csel(.w64, result_reg, temp, result_reg, .eq);
 
-                self.codegen.freeGeneral(temp);
-            } else {
-                // x86_64 implementation
-                // Compare high parts first
-                try self.codegen.emit.cmpRegReg(.w64, lhs_parts.high, rhs_parts.high);
+                    self.codegen.freeGeneral(temp);
+                },
+                .x86_64 => {
+                    // x86_64 implementation
+                    // Compare high parts first
+                    try self.codegen.emit.cmpRegReg(.w64, lhs_parts.high, rhs_parts.high);
 
-                // Prepare constant for cmovcc
-                const one_reg = try self.allocTempGeneral();
-                try self.codegen.emitLoadImm(one_reg, 1);
+                    // Prepare constant for cmovcc
+                    const one_reg = try self.allocTempGeneral();
+                    try self.codegen.emitLoadImm(one_reg, 1);
 
-                // Get signed/unsigned condition for high part
-                const high_true_cond: Condition = if (op == .num_is_lt)
-                    if (is_unsigned) .below else .less
-                else if (op == .num_is_lte)
-                    if (is_unsigned) .below_or_equal else .less_or_equal
-                else if (op == .num_is_gt)
-                    if (is_unsigned) .above else .greater
-                else if (op == .num_is_gte)
-                    if (is_unsigned) .above_or_equal else .greater_or_equal
-                else
-                    unreachable; // the sole caller passes only num_is_lt, num_is_lte, num_is_gt or num_is_gte
+                    // Get signed/unsigned condition for high part
+                    const high_true_cond: Condition = if (op == .num_is_lt)
+                        if (is_unsigned) .below else .less
+                    else if (op == .num_is_lte)
+                        if (is_unsigned) .below_or_equal else .less_or_equal
+                    else if (op == .num_is_gt)
+                        if (is_unsigned) .above else .greater
+                    else if (op == .num_is_gte)
+                        if (is_unsigned) .above_or_equal else .greater_or_equal
+                    else
+                        unreachable; // the sole caller passes only num_is_lt, num_is_lte, num_is_gt or num_is_gte
 
-                // Start with high comparison result
-                try self.codegen.emitLoadImm(result_reg, 0);
-                try self.codegen.emit.cmovcc(high_true_cond, .w64, result_reg, one_reg);
+                    // Start with high comparison result
+                    try self.codegen.emitLoadImm(result_reg, 0);
+                    try self.codegen.emit.cmovcc(high_true_cond, .w64, result_reg, one_reg);
 
-                // If high parts not equal, we're done - result is set
-                // If high parts are equal, need to use low comparison
-                // Save high-equal status first
+                    // If high parts not equal, we're done - result is set
+                    // If high parts are equal, need to use low comparison
+                    // Save high-equal status first
 
-                const temp = try self.allocTempGeneral();
+                    const temp = try self.allocTempGeneral();
 
-                // Compare high parts again for equality check
-                try self.codegen.emit.cmpRegReg(.w64, lhs_parts.high, rhs_parts.high);
-                // temp = 1 if high parts equal
-                try self.codegen.emitLoadImm(temp, 0);
-                try self.codegen.emit.cmovcc(.equal, .w64, temp, one_reg);
+                    // Compare high parts again for equality check
+                    try self.codegen.emit.cmpRegReg(.w64, lhs_parts.high, rhs_parts.high);
+                    // temp = 1 if high parts equal
+                    try self.codegen.emitLoadImm(temp, 0);
+                    try self.codegen.emit.cmovcc(.equal, .w64, temp, one_reg);
 
-                // Now compare low parts (unsigned since they're magnitudes)
-                try self.codegen.emit.cmpRegReg(.w64, lhs_parts.low, rhs_parts.low);
+                    // Now compare low parts (unsigned since they're magnitudes)
+                    try self.codegen.emit.cmpRegReg(.w64, lhs_parts.low, rhs_parts.low);
 
-                const low_true_cond: Condition = if (op == .num_is_lt)
-                    .below
-                else if (op == .num_is_lte)
-                    .below_or_equal
-                else if (op == .num_is_gt)
-                    .above
-                else if (op == .num_is_gte)
-                    .above_or_equal
-                else
-                    unreachable; // the sole caller passes only num_is_lt, num_is_lte, num_is_gt or num_is_gte
+                    const low_true_cond: Condition = if (op == .num_is_lt)
+                        .below
+                    else if (op == .num_is_lte)
+                        .below_or_equal
+                    else if (op == .num_is_gt)
+                        .above
+                    else if (op == .num_is_gte)
+                        .above_or_equal
+                    else
+                        unreachable; // the sole caller passes only num_is_lt, num_is_lte, num_is_gt or num_is_gte
 
-                // Get low comparison result
-                const low_result = try self.allocTempGeneral();
-                try self.codegen.emitLoadImm(low_result, 0);
-                try self.codegen.emit.cmovcc(low_true_cond, .w64, low_result, one_reg);
+                    // Get low comparison result
+                    const low_result = try self.allocTempGeneral();
+                    try self.codegen.emitLoadImm(low_result, 0);
+                    try self.codegen.emit.cmovcc(low_true_cond, .w64, low_result, one_reg);
 
-                // If high parts were equal, use low result instead
-                // test temp, temp; if temp != 0 (high parts equal), use low_result
-                try self.codegen.emit.testRegReg(.w64, temp, temp);
-                try self.codegen.emit.cmovcc(.not_equal, .w64, result_reg, low_result);
+                    // If high parts were equal, use low result instead
+                    // test temp, temp; if temp != 0 (high parts equal), use low_result
+                    try self.codegen.emit.testRegReg(.w64, temp, temp);
+                    try self.codegen.emit.cmovcc(.not_equal, .w64, result_reg, low_result);
 
-                self.freeGenerals(.{ temp, low_result, one_reg });
+                    self.freeGenerals(.{ temp, low_result, one_reg });
+                },
             }
         }
 
@@ -11088,86 +10989,89 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             // Comparisons produce integer results (0 or 1), not floats.
             // On x86_64, UCOMISD sets PF=1 for NaN (unordered), so eq/neq/lt/lte
             // need special handling to produce correct results when either operand is NaN.
-            if (comptime target.toCpuArch() == .x86_64) {
-                switch (float_op) {
-                    .num_is_eq => {
-                        // NaN-safe eq: (ZF=1) AND (PF=0) → sete + setnp + and
-                        const result_reg, const tmp_reg = try self.allocTempGenerals(2);
-                        if (width == .f32) {
-                            try self.codegen.emit.ucomissRegReg(lhs_reg, rhs_reg);
-                        } else {
-                            try self.codegen.emit.ucomisdRegReg(lhs_reg, rhs_reg);
-                        }
-                        try self.codegen.emit.setcc(.equal, result_reg);
-                        try self.codegen.emit.setcc(.parity_odd, tmp_reg);
-                        try self.codegen.emit.andRegReg(.w64, result_reg, tmp_reg);
-                        try self.codegen.emit.andRegImm8(result_reg, 1);
-                        self.codegen.freeGeneral(tmp_reg);
-                        self.codegen.freeFloat(lhs_reg);
-                        self.codegen.freeFloat(rhs_reg);
-                        return .{ .general_reg = result_reg };
-                    },
-                    .num_is_lt => {
-                        // NaN-safe lt: swap operands, use "above" (CF=0 AND ZF=0)
+            switch (isa) {
+                .x86_64 => {
+                    switch (float_op) {
+                        .num_is_eq => {
+                            // NaN-safe eq: (ZF=1) AND (PF=0) → sete + setnp + and
+                            const result_reg, const tmp_reg = try self.allocTempGenerals(2);
+                            if (width == .f32) {
+                                try self.codegen.emit.ucomissRegReg(lhs_reg, rhs_reg);
+                            } else {
+                                try self.codegen.emit.ucomisdRegReg(lhs_reg, rhs_reg);
+                            }
+                            try self.codegen.emit.setcc(.equal, result_reg);
+                            try self.codegen.emit.setcc(.parity_odd, tmp_reg);
+                            try self.codegen.emit.andRegReg(.w64, result_reg, tmp_reg);
+                            try self.codegen.emit.andRegImm8(result_reg, 1);
+                            self.codegen.freeGeneral(tmp_reg);
+                            self.codegen.freeFloat(lhs_reg);
+                            self.codegen.freeFloat(rhs_reg);
+                            return .{ .general_reg = result_reg };
+                        },
+                        .num_is_lt => {
+                            // NaN-safe lt: swap operands, use "above" (CF=0 AND ZF=0)
+                            const result_reg = try self.allocTempGeneral();
+                            if (width == .f32)
+                                try self.codegen.emitCmpF32(result_reg, rhs_reg, lhs_reg, .above)
+                            else
+                                try self.codegen.emitCmpF64(result_reg, rhs_reg, lhs_reg, .above);
+                            self.codegen.freeFloat(lhs_reg);
+                            self.codegen.freeFloat(rhs_reg);
+                            return .{ .general_reg = result_reg };
+                        },
+                        .num_is_lte => {
+                            // NaN-safe lte: swap operands, use "above_or_equal" (CF=0)
+                            const result_reg = try self.allocTempGeneral();
+                            if (width == .f32)
+                                try self.codegen.emitCmpF32(result_reg, rhs_reg, lhs_reg, .above_or_equal)
+                            else
+                                try self.codegen.emitCmpF64(result_reg, rhs_reg, lhs_reg, .above_or_equal);
+                            self.codegen.freeFloat(lhs_reg);
+                            self.codegen.freeFloat(rhs_reg);
+                            return .{ .general_reg = result_reg };
+                        },
+                        .num_is_gt, .num_is_gte => {
+                            // gt/gte are already NaN-safe on x86_64 (above/above_or_equal return false for NaN)
+                            const float_cond = floatCondition(op).?;
+                            const result_reg = try self.allocTempGeneral();
+                            if (width == .f32)
+                                try self.codegen.emitCmpF32(result_reg, lhs_reg, rhs_reg, float_cond)
+                            else
+                                try self.codegen.emitCmpF64(result_reg, lhs_reg, rhs_reg, float_cond);
+                            self.codegen.freeFloat(lhs_reg);
+                            self.codegen.freeFloat(rhs_reg);
+                            return .{ .general_reg = result_reg };
+                        },
+                        .num_plus,
+                        .num_minus,
+                        .num_times,
+                        .num_div_by,
+                        .num_div_trunc_by,
+                        .num_rem_by,
+                        .num_mod_by,
+                        .num_shift_left_by,
+                        .num_shift_right_by,
+                        .num_shift_right_zf_by,
+                        .num_bitwise_and,
+                        .num_bitwise_or,
+                        .num_bitwise_xor,
+                        => {},
+                    }
+                },
+                .aarch64 => {
+                    const float_cond = floatCondition(op);
+                    if (float_cond) |cond| {
                         const result_reg = try self.allocTempGeneral();
                         if (width == .f32)
-                            try self.codegen.emitCmpF32(result_reg, rhs_reg, lhs_reg, .above)
+                            try self.codegen.emitCmpF32(result_reg, lhs_reg, rhs_reg, cond)
                         else
-                            try self.codegen.emitCmpF64(result_reg, rhs_reg, lhs_reg, .above);
+                            try self.codegen.emitCmpF64(result_reg, lhs_reg, rhs_reg, cond);
                         self.codegen.freeFloat(lhs_reg);
                         self.codegen.freeFloat(rhs_reg);
                         return .{ .general_reg = result_reg };
-                    },
-                    .num_is_lte => {
-                        // NaN-safe lte: swap operands, use "above_or_equal" (CF=0)
-                        const result_reg = try self.allocTempGeneral();
-                        if (width == .f32)
-                            try self.codegen.emitCmpF32(result_reg, rhs_reg, lhs_reg, .above_or_equal)
-                        else
-                            try self.codegen.emitCmpF64(result_reg, rhs_reg, lhs_reg, .above_or_equal);
-                        self.codegen.freeFloat(lhs_reg);
-                        self.codegen.freeFloat(rhs_reg);
-                        return .{ .general_reg = result_reg };
-                    },
-                    .num_is_gt, .num_is_gte => {
-                        // gt/gte are already NaN-safe on x86_64 (above/above_or_equal return false for NaN)
-                        const float_cond = floatCondition(op).?;
-                        const result_reg = try self.allocTempGeneral();
-                        if (width == .f32)
-                            try self.codegen.emitCmpF32(result_reg, lhs_reg, rhs_reg, float_cond)
-                        else
-                            try self.codegen.emitCmpF64(result_reg, lhs_reg, rhs_reg, float_cond);
-                        self.codegen.freeFloat(lhs_reg);
-                        self.codegen.freeFloat(rhs_reg);
-                        return .{ .general_reg = result_reg };
-                    },
-                    .num_plus,
-                    .num_minus,
-                    .num_times,
-                    .num_div_by,
-                    .num_div_trunc_by,
-                    .num_rem_by,
-                    .num_mod_by,
-                    .num_shift_left_by,
-                    .num_shift_right_by,
-                    .num_shift_right_zf_by,
-                    .num_bitwise_and,
-                    .num_bitwise_or,
-                    .num_bitwise_xor,
-                    => {},
-                }
-            } else {
-                const float_cond = floatCondition(op);
-                if (float_cond) |cond| {
-                    const result_reg = try self.allocTempGeneral();
-                    if (width == .f32)
-                        try self.codegen.emitCmpF32(result_reg, lhs_reg, rhs_reg, cond)
-                    else
-                        try self.codegen.emitCmpF64(result_reg, lhs_reg, rhs_reg, cond);
-                    self.codegen.freeFloat(lhs_reg);
-                    self.codegen.freeFloat(rhs_reg);
-                    return .{ .general_reg = result_reg };
-                }
+                    }
+                },
             }
 
             // Arithmetic operations produce float results
@@ -11233,22 +11137,22 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         fn floatCondition(op: lir.LowLevel) ?Condition {
             return switch (narrowEnum(IntBinOp, op)) {
                 .num_is_eq => condCode(.equal),
-                .num_is_lt => if (comptime target.toCpuArch() == .aarch64)
-                    @as(Condition, .mi)
-                else
-                    @as(Condition, .below),
-                .num_is_lte => if (comptime target.toCpuArch() == .aarch64)
-                    @as(Condition, .ls)
-                else
-                    @as(Condition, .below_or_equal),
-                .num_is_gt => if (comptime target.toCpuArch() == .aarch64)
-                    @as(Condition, .gt)
-                else
-                    @as(Condition, .above),
-                .num_is_gte => if (comptime target.toCpuArch() == .aarch64)
-                    @as(Condition, .ge)
-                else
-                    @as(Condition, .above_or_equal),
+                .num_is_lt => switch (isa) {
+                    .aarch64 => @as(Condition, .mi),
+                    .x86_64 => @as(Condition, .below),
+                },
+                .num_is_lte => switch (isa) {
+                    .aarch64 => @as(Condition, .ls),
+                    .x86_64 => @as(Condition, .below_or_equal),
+                },
+                .num_is_gt => switch (isa) {
+                    .aarch64 => @as(Condition, .gt),
+                    .x86_64 => @as(Condition, .above),
+                },
+                .num_is_gte => switch (isa) {
+                    .aarch64 => @as(Condition, .ge),
+                    .x86_64 => @as(Condition, .above_or_equal),
+                },
                 .num_plus,
                 .num_minus,
                 .num_times,
@@ -11312,23 +11216,26 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 const parts = try self.getI128Parts(val_loc, .signed);
                 const neg_low, const neg_high = try self.allocTempGenerals(2);
 
-                if (comptime target.toCpuArch() == .aarch64) {
-                    try self.codegen.emit.subsRegRegReg(.w64, neg_low, .ZRSP, parts.low);
-                    try self.codegen.emit.sbcRegRegReg(.w64, neg_high, .ZRSP, parts.high);
-                    // If original was negative (signed < 0), use negated
-                    try self.codegen.emit.cmpRegImm12(.w64, parts.high, 0);
-                    // CSEL: if lt (negative), pick negated; else pick original
-                    try self.codegen.emit.csel(.w64, neg_low, neg_low, parts.low, .lt);
-                    try self.codegen.emit.csel(.w64, neg_high, neg_high, parts.high, .lt);
-                } else {
-                    try self.codegen.emitLoadImm(neg_low, 0);
-                    try self.codegen.emit.subRegReg(.w64, neg_low, parts.low);
-                    try self.codegen.emitLoadImm(neg_high, 0);
-                    try self.codegen.emit.sbbRegReg(.w64, neg_high, parts.high);
-                    // If original was non-negative, overwrite negated with original
-                    try self.codegen.emit.testRegReg(.w64, parts.high, parts.high);
-                    try self.codegen.emit.cmovcc(.not_sign, .w64, neg_low, parts.low);
-                    try self.codegen.emit.cmovcc(.not_sign, .w64, neg_high, parts.high);
+                switch (isa) {
+                    .aarch64 => {
+                        try self.codegen.emit.subsRegRegReg(.w64, neg_low, .ZRSP, parts.low);
+                        try self.codegen.emit.sbcRegRegReg(.w64, neg_high, .ZRSP, parts.high);
+                        // If original was negative (signed < 0), use negated
+                        try self.codegen.emit.cmpRegImm12(.w64, parts.high, 0);
+                        // CSEL: if lt (negative), pick negated; else pick original
+                        try self.codegen.emit.csel(.w64, neg_low, neg_low, parts.low, .lt);
+                        try self.codegen.emit.csel(.w64, neg_high, neg_high, parts.high, .lt);
+                    },
+                    .x86_64 => {
+                        try self.codegen.emitLoadImm(neg_low, 0);
+                        try self.codegen.emit.subRegReg(.w64, neg_low, parts.low);
+                        try self.codegen.emitLoadImm(neg_high, 0);
+                        try self.codegen.emit.sbbRegReg(.w64, neg_high, parts.high);
+                        // If original was non-negative, overwrite negated with original
+                        try self.codegen.emit.testRegReg(.w64, parts.high, parts.high);
+                        try self.codegen.emit.cmovcc(.not_sign, .w64, neg_low, parts.low);
+                        try self.codegen.emit.cmovcc(.not_sign, .w64, neg_high, parts.high);
+                    },
                 }
 
                 self.freeGenerals(.{ parts.low, parts.high });
@@ -11345,14 +11252,17 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             const neg_reg = try self.allocTempGeneral();
             try self.codegen.emitNeg(.w64, neg_reg, reg);
 
-            if (comptime target.toCpuArch() == .aarch64) {
-                // CMP reg, #0; CSEL result, neg_reg, reg, Before
-                try self.codegen.emit.cmpRegImm12(.w64, reg, 0);
-                try self.codegen.emit.csel(.w64, neg_reg, neg_reg, reg, .lt);
-            } else {
-                // TEST reg, reg; CMOVNS neg_reg, reg (if non-negative, use original)
-                try self.codegen.emit.testRegReg(.w64, reg, reg);
-                try self.codegen.emit.cmovcc(.not_sign, .w64, neg_reg, reg);
+            switch (isa) {
+                .aarch64 => {
+                    // CMP reg, #0; CSEL result, neg_reg, reg, Before
+                    try self.codegen.emit.cmpRegImm12(.w64, reg, 0);
+                    try self.codegen.emit.csel(.w64, neg_reg, neg_reg, reg, .lt);
+                },
+                .x86_64 => {
+                    // TEST reg, reg; CMOVNS neg_reg, reg (if non-negative, use original)
+                    try self.codegen.emit.testRegReg(.w64, reg, reg);
+                    try self.codegen.emit.cmovcc(.not_sign, .w64, neg_reg, reg);
+                },
             }
 
             self.codegen.freeGeneral(reg);
@@ -11438,26 +11348,29 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
             const diff_reg, const neg_reg = try self.allocTempGenerals(2);
 
-            if (comptime target.toCpuArch() == .aarch64) {
-                // CMP a, b
-                try self.codegen.emit.cmpRegReg(.w64, a_reg, b_reg);
-                // diff = a - b
-                try self.codegen.emit.subRegRegReg(.w64, diff_reg, a_reg, b_reg);
-                // neg = b - a
-                try self.codegen.emit.subRegRegReg(.w64, neg_reg, b_reg, a_reg);
-                // CSEL: if a >= b, use diff; else use neg
-                try self.codegen.emit.csel(.w64, diff_reg, diff_reg, neg_reg, if (is_signed) .ge else .cs);
-            } else {
-                // diff = a - b
-                try self.emitMovRegReg(diff_reg, a_reg);
-                try self.codegen.emit.subRegReg(.w64, diff_reg, b_reg);
-                // neg = b - a
-                try self.emitMovRegReg(neg_reg, b_reg);
-                try self.codegen.emit.subRegReg(.w64, neg_reg, a_reg);
-                // CMP a, b
-                try self.codegen.emit.cmpRegReg(.w64, a_reg, b_reg);
-                // CMOV: if a < b, use neg
-                try self.codegen.emit.cmovcc(if (is_signed) .less else .below, .w64, diff_reg, neg_reg);
+            switch (isa) {
+                .aarch64 => {
+                    // CMP a, b
+                    try self.codegen.emit.cmpRegReg(.w64, a_reg, b_reg);
+                    // diff = a - b
+                    try self.codegen.emit.subRegRegReg(.w64, diff_reg, a_reg, b_reg);
+                    // neg = b - a
+                    try self.codegen.emit.subRegRegReg(.w64, neg_reg, b_reg, a_reg);
+                    // CSEL: if a >= b, use diff; else use neg
+                    try self.codegen.emit.csel(.w64, diff_reg, diff_reg, neg_reg, if (is_signed) .ge else .cs);
+                },
+                .x86_64 => {
+                    // diff = a - b
+                    try self.emitMovRegReg(diff_reg, a_reg);
+                    try self.codegen.emit.subRegReg(.w64, diff_reg, b_reg);
+                    // neg = b - a
+                    try self.emitMovRegReg(neg_reg, b_reg);
+                    try self.codegen.emit.subRegReg(.w64, neg_reg, a_reg);
+                    // CMP a, b
+                    try self.codegen.emit.cmpRegReg(.w64, a_reg, b_reg);
+                    // CMOV: if a < b, use neg
+                    try self.codegen.emit.cmovcc(if (is_signed) .less else .below, .w64, diff_reg, neg_reg);
+                },
             }
 
             self.freeGenerals(.{ a_reg, b_reg, neg_reg });
@@ -11474,44 +11387,47 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             // Allocate registers for both a-b and b-a results
             const diff_lo, const diff_hi, const bma_lo, const bma_hi, const flag_reg = try self.allocTempGenerals(5);
 
-            if (comptime target.toCpuArch() == .aarch64) {
-                // Compute a - b with flags (SUBS + SBCS gives correct 128-bit comparison)
-                try self.codegen.emit.subsRegRegReg(.w64, diff_lo, a_parts.low, b_parts.low);
-                try self.codegen.emit.sbcsRegRegReg(.w64, diff_hi, a_parts.high, b_parts.high);
+            switch (isa) {
+                .aarch64 => {
+                    // Compute a - b with flags (SUBS + SBCS gives correct 128-bit comparison)
+                    try self.codegen.emit.subsRegRegReg(.w64, diff_lo, a_parts.low, b_parts.low);
+                    try self.codegen.emit.sbcsRegRegReg(.w64, diff_hi, a_parts.high, b_parts.high);
 
-                // Save comparison result: flag = 1 if a >= b
-                try self.codegen.emit.cset(.w64, flag_reg, if (is_signed) .ge else .cs);
+                    // Save comparison result: flag = 1 if a >= b
+                    try self.codegen.emit.cset(.w64, flag_reg, if (is_signed) .ge else .cs);
 
-                // Compute b - a
-                try self.codegen.emit.subsRegRegReg(.w64, bma_lo, b_parts.low, a_parts.low);
-                try self.codegen.emit.sbcRegRegReg(.w64, bma_hi, b_parts.high, a_parts.high);
+                    // Compute b - a
+                    try self.codegen.emit.subsRegRegReg(.w64, bma_lo, b_parts.low, a_parts.low);
+                    try self.codegen.emit.sbcRegRegReg(.w64, bma_hi, b_parts.high, a_parts.high);
 
-                // Select based on saved flag
-                try self.codegen.emit.cmpRegImm12(.w64, flag_reg, 1);
-                try self.codegen.emit.csel(.w64, diff_lo, diff_lo, bma_lo, .eq);
-                try self.codegen.emit.csel(.w64, diff_hi, diff_hi, bma_hi, .eq);
-            } else {
-                // Compute a - b (128-bit)—SBB sets flags for 128-bit comparison
-                try self.emitMovRegReg(diff_lo, a_parts.low);
-                try self.codegen.emit.subRegReg(.w64, diff_lo, b_parts.low);
-                try self.emitMovRegReg(diff_hi, a_parts.high);
-                try self.codegen.emit.sbbRegReg(.w64, diff_hi, b_parts.high);
+                    // Select based on saved flag
+                    try self.codegen.emit.cmpRegImm12(.w64, flag_reg, 1);
+                    try self.codegen.emit.csel(.w64, diff_lo, diff_lo, bma_lo, .eq);
+                    try self.codegen.emit.csel(.w64, diff_hi, diff_hi, bma_hi, .eq);
+                },
+                .x86_64 => {
+                    // Compute a - b (128-bit)—SBB sets flags for 128-bit comparison
+                    try self.emitMovRegReg(diff_lo, a_parts.low);
+                    try self.codegen.emit.subRegReg(.w64, diff_lo, b_parts.low);
+                    try self.emitMovRegReg(diff_hi, a_parts.high);
+                    try self.codegen.emit.sbbRegReg(.w64, diff_hi, b_parts.high);
 
-                // Save comparison result before clobbering flags
-                // Zero the flag register first so SETCC only needs to set the low byte
-                try self.codegen.emitLoadImm(flag_reg, 0);
-                try self.codegen.emit.setcc(if (is_signed) .greater_or_equal else .above_or_equal, flag_reg);
+                    // Save comparison result before clobbering flags
+                    // Zero the flag register first so SETCC only needs to set the low byte
+                    try self.codegen.emitLoadImm(flag_reg, 0);
+                    try self.codegen.emit.setcc(if (is_signed) .greater_or_equal else .above_or_equal, flag_reg);
 
-                // Compute b - a
-                try self.emitMovRegReg(bma_lo, b_parts.low);
-                try self.codegen.emit.subRegReg(.w64, bma_lo, a_parts.low);
-                try self.emitMovRegReg(bma_hi, b_parts.high);
-                try self.codegen.emit.sbbRegReg(.w64, bma_hi, a_parts.high);
+                    // Compute b - a
+                    try self.emitMovRegReg(bma_lo, b_parts.low);
+                    try self.codegen.emit.subRegReg(.w64, bma_lo, a_parts.low);
+                    try self.emitMovRegReg(bma_hi, b_parts.high);
+                    try self.codegen.emit.sbbRegReg(.w64, bma_hi, a_parts.high);
 
-                // Select based on saved flag: if a < b (flag == 0), use bma
-                try self.codegen.emit.testRegReg(.w64, flag_reg, flag_reg);
-                try self.codegen.emit.cmovcc(.equal, .w64, diff_lo, bma_lo);
-                try self.codegen.emit.cmovcc(.equal, .w64, diff_hi, bma_hi);
+                    // Select based on saved flag: if a < b (flag == 0), use bma
+                    try self.codegen.emit.testRegReg(.w64, flag_reg, flag_reg);
+                    try self.codegen.emit.cmovcc(.equal, .w64, diff_lo, bma_lo);
+                    try self.codegen.emit.cmovcc(.equal, .w64, diff_hi, bma_hi);
+                },
             }
 
             // Free temporaries
@@ -11546,31 +11462,40 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             }
             switch (value_loc) {
                 .stack_str, .stack_i128 => |base_offset| {
-                    if (comptime target.toCpuArch() == .aarch64) {
-                        const w = if (disc_use_w32) aarch64.RegisterWidth.w32 else aarch64.RegisterWidth.w64;
-                        try self.codegen.emit.ldrRegMemSoff(w, disc_reg, .FP, base_offset + tu_disc_offset);
-                    } else {
-                        const w = if (disc_use_w32) x86_64.RegisterWidth.w32 else x86_64.RegisterWidth.w64;
-                        try self.codegen.emit.movRegMem(w, disc_reg, .RBP, base_offset + tu_disc_offset);
+                    switch (isa) {
+                        .aarch64 => {
+                            const w = if (disc_use_w32) aarch64.RegisterWidth.w32 else aarch64.RegisterWidth.w64;
+                            try self.codegen.emit.ldrRegMemSoff(w, disc_reg, .FP, base_offset + tu_disc_offset);
+                        },
+                        .x86_64 => {
+                            const w = if (disc_use_w32) x86_64.RegisterWidth.w32 else x86_64.RegisterWidth.w64;
+                            try self.codegen.emit.movRegMem(w, disc_reg, .RBP, base_offset + tu_disc_offset);
+                        },
                     }
                 },
                 .stack => |s| {
                     const base_offset = s.offset;
-                    if (comptime target.toCpuArch() == .aarch64) {
-                        const w = if (disc_use_w32) aarch64.RegisterWidth.w32 else aarch64.RegisterWidth.w64;
-                        try self.codegen.emit.ldrRegMemSoff(w, disc_reg, .FP, base_offset + tu_disc_offset);
-                    } else {
-                        const w = if (disc_use_w32) x86_64.RegisterWidth.w32 else x86_64.RegisterWidth.w64;
-                        try self.codegen.emit.movRegMem(w, disc_reg, .RBP, base_offset + tu_disc_offset);
+                    switch (isa) {
+                        .aarch64 => {
+                            const w = if (disc_use_w32) aarch64.RegisterWidth.w32 else aarch64.RegisterWidth.w64;
+                            try self.codegen.emit.ldrRegMemSoff(w, disc_reg, .FP, base_offset + tu_disc_offset);
+                        },
+                        .x86_64 => {
+                            const w = if (disc_use_w32) x86_64.RegisterWidth.w32 else x86_64.RegisterWidth.w64;
+                            try self.codegen.emit.movRegMem(w, disc_reg, .RBP, base_offset + tu_disc_offset);
+                        },
                     }
                 },
                 .list_stack => |ls_info| {
-                    if (comptime target.toCpuArch() == .aarch64) {
-                        const w = if (disc_use_w32) aarch64.RegisterWidth.w32 else aarch64.RegisterWidth.w64;
-                        try self.codegen.emit.ldrRegMemSoff(w, disc_reg, .FP, ls_info.struct_offset + tu_disc_offset);
-                    } else {
-                        const w = if (disc_use_w32) x86_64.RegisterWidth.w32 else x86_64.RegisterWidth.w64;
-                        try self.codegen.emit.movRegMem(w, disc_reg, .RBP, ls_info.struct_offset + tu_disc_offset);
+                    switch (isa) {
+                        .aarch64 => {
+                            const w = if (disc_use_w32) aarch64.RegisterWidth.w32 else aarch64.RegisterWidth.w64;
+                            try self.codegen.emit.ldrRegMemSoff(w, disc_reg, .FP, ls_info.struct_offset + tu_disc_offset);
+                        },
+                        .x86_64 => {
+                            const w = if (disc_use_w32) x86_64.RegisterWidth.w32 else x86_64.RegisterWidth.w64;
+                            try self.codegen.emit.movRegMem(w, disc_reg, .RBP, ls_info.struct_offset + tu_disc_offset);
+                        },
                     }
                 },
                 .general_reg => |reg| {
@@ -11594,13 +11519,16 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             // Mask to actual discriminant size—memory loads may include padding bytes
             if (tu_disc_size != 0 and tu_disc_size < 4) {
                 const mask: i32 = (@as(i32, 1) << @as(u5, @intCast(tu_disc_size * 8))) - 1;
-                if (comptime target.toCpuArch() == .aarch64) {
-                    const mask_reg = try self.allocTempGeneral();
-                    try self.codegen.emitLoadImm(mask_reg, mask);
-                    try self.codegen.emit.andRegRegReg(.w32, disc_reg, disc_reg, mask_reg);
-                    self.codegen.freeGeneral(mask_reg);
-                } else {
-                    try self.codegen.emit.andRegImm32(disc_reg, mask);
+                switch (isa) {
+                    .aarch64 => {
+                        const mask_reg = try self.allocTempGeneral();
+                        try self.codegen.emitLoadImm(mask_reg, mask);
+                        try self.codegen.emit.andRegRegReg(.w32, disc_reg, disc_reg, mask_reg);
+                        self.codegen.freeGeneral(mask_reg);
+                    },
+                    .x86_64 => {
+                        try self.codegen.emit.andRegImm32(disc_reg, mask);
+                    },
                 }
             }
 
@@ -11623,23 +11551,26 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             try self.codegen.emitLoadImm(reg, value);
 
             // Store appropriate size - architecture specific
-            if (comptime target.toCpuArch() == .aarch64) {
-                // aarch64 only has .w32 and .w64 for emitStoreStack, use direct emit for smaller sizes.
-                switch (disc_size) {
-                    1 => try self.codegen.emit.strbRegMemSoff(reg, .FP, offset),
-                    2 => try self.codegen.emit.strhRegMemSoff(reg, .FP, offset),
-                    4 => try self.codegen.emitStoreStack(.w32, offset, reg),
-                    else => try self.codegen.emitStoreStack(.w64, offset, reg),
-                }
-            } else {
-                // x86_64 supports all widths
-                const width: x86_64.RegisterWidth = switch (disc_size) {
-                    1 => .w8,
-                    2 => .w16,
-                    4 => .w32,
-                    else => .w64,
-                };
-                try self.codegen.emitStoreStack(width, offset, reg);
+            switch (isa) {
+                .aarch64 => {
+                    // aarch64 only has .w32 and .w64 for emitStoreStack, use direct emit for smaller sizes.
+                    switch (disc_size) {
+                        1 => try self.codegen.emit.strbRegMemSoff(reg, .FP, offset),
+                        2 => try self.codegen.emit.strhRegMemSoff(reg, .FP, offset),
+                        4 => try self.codegen.emitStoreStack(.w32, offset, reg),
+                        else => try self.codegen.emitStoreStack(.w64, offset, reg),
+                    }
+                },
+                .x86_64 => {
+                    // x86_64 supports all widths
+                    const width: x86_64.RegisterWidth = switch (disc_size) {
+                        1 => .w8,
+                        2 => .w16,
+                        4 => .w32,
+                        else => .w64,
+                    };
+                    try self.codegen.emitStoreStack(width, offset, reg);
+                },
             }
 
             self.codegen.freeGeneral(reg);
@@ -11654,17 +11585,23 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
             switch (disc_size) {
                 1 => {
-                    if (comptime target.toCpuArch() == .aarch64) {
-                        try self.codegen.emit.strbRegMemSoff(reg, ptr_reg, @intCast(offset));
-                    } else {
-                        try self.codegen.emit.movMemReg(.w8, ptr_reg, @intCast(offset), reg);
+                    switch (isa) {
+                        .aarch64 => {
+                            try self.codegen.emit.strbRegMemSoff(reg, ptr_reg, @intCast(offset));
+                        },
+                        .x86_64 => {
+                            try self.codegen.emit.movMemReg(.w8, ptr_reg, @intCast(offset), reg);
+                        },
                     }
                 },
                 2 => {
-                    if (comptime target.toCpuArch() == .aarch64) {
-                        try self.codegen.emit.strhRegMemSoff(reg, ptr_reg, @intCast(offset));
-                    } else {
-                        try self.codegen.emit.movMemReg(.w16, ptr_reg, @intCast(offset), reg);
+                    switch (isa) {
+                        .aarch64 => {
+                            try self.codegen.emit.strhRegMemSoff(reg, ptr_reg, @intCast(offset));
+                        },
+                        .x86_64 => {
+                            try self.codegen.emit.movMemReg(.w16, ptr_reg, @intCast(offset), reg);
+                        },
                     }
                 },
                 4 => try self.emitStoreToPtr(.w32, reg, ptr_reg, @intCast(offset)),
@@ -11724,7 +11661,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     if (expected_layout == .zst) return .{ .immediate_i64 = 0 };
                 },
                 .hole => base.invariant("LIR/codegen invariant violated: a demand hole reached a value location", .{}),
-                .erased_box,
                 .scalar,
                 .list,
                 .list_of_zst,
@@ -11734,6 +11670,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 .zst,
                 .tag_union,
                 .ptr,
+                .dynamic,
                 => {},
             }
 
@@ -11765,10 +11702,10 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             if (builtin.mode == .debug and actual_layout != expected_layout) {
                 const actual_layout_val = self.layout_store.getLayout(actual_layout);
                 const expected_layout_val = self.layout_store.getLayout(expected_layout);
-                const stmt_id: u32 = if (self.current_stmt_id) |current| @backingInt(current) else std.math.maxInt(u32);
+                const stmt_id: ?u32 = if (self.current_stmt_id) |current| @backingInt(current) else null;
                 const stmt = if (self.current_stmt_id) |current| self.store.getCFStmt(current) else null;
                 base.invariant(
-                    "Dev/codegen invariant violated at {s} stmt {}: actual layout {} ({s}) did not match expected layout {} ({s}); stmt={any}",
+                    "Dev/codegen invariant violated at {s} stmt {?d}: actual layout {} ({s}) did not match expected layout {} ({s}); stmt={any}",
                     .{
                         site,
                         stmt_id,
@@ -11785,8 +11722,8 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         }
 
         /// Coerce a local read by an `assign_ref` `.local` reinterpret to the
-        /// target layout. A boxed value (an erased boxy allocation) reinterpreted
-        /// as its concrete non-box counterpart is unboxed out of its allocation,
+        /// target layout. A boxed value reinterpreted as its concrete non-box
+        /// counterpart is unboxed out of its allocation,
         /// mirroring how the interpreter reads such references. Every other
         /// mismatch keeps the strict `requireExactValueLocationToLayout` check.
         fn coerceRefLocalValueToLayout(
@@ -11800,8 +11737,8 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 const ls = self.layout_store;
                 const actual_val = ls.getLayout(actual_layout);
                 const expected_val = ls.getLayout(expected_layout);
-                const actual_is_box = actual_val.tag == .box or actual_val.tag == .box_of_zst or actual_val.tag == .erased_box;
-                const expected_is_box = expected_val.tag == .box or expected_val.tag == .box_of_zst or expected_val.tag == .erased_box;
+                const actual_is_box = actual_val.tag == .box or actual_val.tag == .box_of_zst;
+                const expected_is_box = expected_val.tag == .box or expected_val.tag == .box_of_zst;
                 const actual_is_list = actual_val.tag == .list or actual_val.tag == .list_of_zst;
                 const expected_is_list = expected_val.tag == .list or expected_val.tag == .list_of_zst;
                 const expected_is_erased_ptr = expected_val.tag == .scalar and expected_val.getScalar().tag == .opaque_ptr;
@@ -11855,9 +11792,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 _ = self.requireExactValueLocationToLayout(loc, actual_layout, .zst, site);
                 return .{ .immediate_i64 = 0 };
             }
-            if (expected_val.tag == .erased_box) {
-                return self.requireExactValueLocationToLayout(loc, actual_layout, expected_layout, site);
-            }
             if (expected_val.tag != .box) {
                 return self.requireExactValueLocationToLayout(loc, actual_layout, expected_layout, site);
             }
@@ -11910,8 +11844,8 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 const ls = self.layout_store;
                 const actual_val = ls.getLayout(actual_layout);
                 const expected_val = ls.getLayout(expected_layout);
-                const actual_is_box = actual_val.tag == .box or actual_val.tag == .box_of_zst or actual_val.tag == .erased_box;
-                const expected_is_box = expected_val.tag == .box or expected_val.tag == .box_of_zst or expected_val.tag == .erased_box;
+                const actual_is_box = actual_val.tag == .box or actual_val.tag == .box_of_zst;
+                const expected_is_box = expected_val.tag == .box or expected_val.tag == .box_of_zst;
                 if (actual_is_box and expected_is_box and
                     self.getLayoutSize(actual_layout) == self.getLayoutSize(expected_layout))
                 {
@@ -11935,8 +11869,8 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             if (builtin.mode == .debug) {
                 const actual_layout_val = self.layout_store.getLayout(actual_layout);
                 const expected_layout_val = self.layout_store.getLayout(expected_layout);
-                const actual_is_box = actual_layout_val.tag == .box or actual_layout_val.tag == .box_of_zst or actual_layout_val.tag == .erased_box;
-                const expected_is_box = expected_layout_val.tag == .box or expected_layout_val.tag == .box_of_zst or expected_layout_val.tag == .erased_box;
+                const actual_is_box = actual_layout_val.tag == .box or actual_layout_val.tag == .box_of_zst;
+                const expected_is_box = expected_layout_val.tag == .box or expected_layout_val.tag == .box_of_zst;
                 const actual_is_erased_ptr = actual_layout_val.tag == .scalar and actual_layout_val.getScalar().tag == .opaque_ptr;
                 const expected_is_erased_ptr = expected_layout_val.tag == .scalar and expected_layout_val.getScalar().tag == .opaque_ptr;
                 const actual_is_list = actual_layout_val.tag == .list or actual_layout_val.tag == .list_of_zst;
@@ -12043,17 +11977,23 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         fn emitSizedLoadMem(self: *Self, dst: GeneralReg, base_reg: GeneralReg, offset: i32, size: ValueSize) Allocator.Error!void {
             switch (size) {
                 .byte => {
-                    if (comptime arch == .aarch64 or arch == .aarch64_be) {
-                        try self.codegen.emit.ldrbRegMemSoff(dst, base_reg, offset);
-                    } else {
-                        try self.codegen.emit.movzxBRegMem(dst, base_reg, offset);
+                    switch (isa) {
+                        .aarch64 => {
+                            try self.codegen.emit.ldrbRegMemSoff(dst, base_reg, offset);
+                        },
+                        .x86_64 => {
+                            try self.codegen.emit.movzxBRegMem(dst, base_reg, offset);
+                        },
                     }
                 },
                 .word => {
-                    if (comptime arch == .aarch64 or arch == .aarch64_be) {
-                        try self.codegen.emit.ldrhRegMemSoff(dst, base_reg, offset);
-                    } else {
-                        try self.codegen.emit.movzxWRegMem(dst, base_reg, offset);
+                    switch (isa) {
+                        .aarch64 => {
+                            try self.codegen.emit.ldrhRegMemSoff(dst, base_reg, offset);
+                        },
+                        .x86_64 => {
+                            try self.codegen.emit.movzxWRegMem(dst, base_reg, offset);
+                        },
                     }
                 },
                 .dword => try self.emitLoad(.w32, dst, base_reg, offset),
@@ -12065,17 +12005,23 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         fn emitSizedStoreMem(self: *Self, base_reg: GeneralReg, offset: i32, src: GeneralReg, size: ValueSize) Allocator.Error!void {
             switch (size) {
                 .byte => {
-                    if (comptime arch == .aarch64 or arch == .aarch64_be) {
-                        try self.codegen.emit.strbRegMemSoff(src, base_reg, offset);
-                    } else {
-                        try self.codegen.emit.movMemReg(.w8, base_reg, offset, src);
+                    switch (isa) {
+                        .aarch64 => {
+                            try self.codegen.emit.strbRegMemSoff(src, base_reg, offset);
+                        },
+                        .x86_64 => {
+                            try self.codegen.emit.movMemReg(.w8, base_reg, offset, src);
+                        },
                     }
                 },
                 .word => {
-                    if (comptime arch == .aarch64 or arch == .aarch64_be) {
-                        try self.codegen.emit.strhRegMemSoff(src, base_reg, offset);
-                    } else {
-                        try self.codegen.emit.movMemReg(.w16, base_reg, offset, src);
+                    switch (isa) {
+                        .aarch64 => {
+                            try self.codegen.emit.strhRegMemSoff(src, base_reg, offset);
+                        },
+                        .x86_64 => {
+                            try self.codegen.emit.movMemReg(.w16, base_reg, offset, src);
+                        },
                     }
                 },
                 .dword => try self.emitStore(.w32, base_reg, offset, src),
@@ -12096,10 +12042,13 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
         /// Get the register used for return values
         fn getReturnRegister(_: *Self) GeneralReg {
-            if (comptime target.toCpuArch() == .aarch64) {
-                return .X0;
-            } else {
-                return .RAX;
+            switch (isa) {
+                .aarch64 => {
+                    return .X0;
+                },
+                .x86_64 => {
+                    return .RAX;
+                },
             }
         }
 
@@ -12114,18 +12063,19 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 .call_offset = current,
                 .target_offset = target_offset,
             });
-            const form: CodeRefForm = if (comptime target.toCpuArch() == .aarch64)
-                switch (try self.codegen.emitDirectCall(target_offset)) {
+            const form: CodeRefForm = switch (isa) {
+                .aarch64 => switch (try self.codegen.emitDirectCall(target_offset)) {
                     .call => .call,
                     .inline_call => .inline_call,
-                }
-            else block: {
-                // x86_64: CALL rel32
-                // Offset is relative to instruction after the call (current + 5)
-                const rel_offset: i32 = @intCast(@as(i64, @intCast(target_offset)) - @as(i64, @intCast(current)));
-                const call_rel = rel_offset - 5;
-                try self.codegen.emit.call(@bitCast(call_rel));
-                break :block .call;
+                },
+                .x86_64 => block: {
+                    // x86_64: CALL rel32
+                    // Offset is relative to instruction after the call (current + 5)
+                    const rel_offset: i32 = @intCast(@as(i64, @intCast(target_offset)) - @as(i64, @intCast(current)));
+                    const call_rel = rel_offset - 5;
+                    try self.codegen.emit.call(@bitCast(call_rel));
+                    break :block .call;
+                },
             };
             try self.code_refs.append(self.allocator, .{ .site = current, .form = form, .target = ref_target });
         }
@@ -12173,15 +12123,18 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
                     // For targets outside the shifted body, or the current body's entry point,
                     // re-patch because only the call site moved.
-                    if (comptime target.toCpuArch() == .aarch64) {
-                        self.codegen.patchDirectCall(patch.call_offset, patch.target_offset);
-                    } else {
-                        // Patch CALL rel32 instruction (5 bytes: 0xE8 + 4-byte offset)
-                        // The offset is relative to the instruction AFTER the call (call_offset + 5)
-                        const new_rel: i32 = @intCast(@as(i64, @intCast(patch.target_offset)) - @as(i64, @intCast(patch.call_offset)));
-                        const call_rel: i32 = new_rel - 5;
-                        const bytes: [4]u8 = @bitCast(call_rel);
-                        @memcpy(buf[patch.call_offset + 1 ..][0..4], &bytes);
+                    switch (isa) {
+                        .aarch64 => {
+                            self.codegen.patchDirectCall(patch.call_offset, patch.target_offset);
+                        },
+                        .x86_64 => {
+                            // Patch CALL rel32 instruction (5 bytes: 0xE8 + 4-byte offset)
+                            // The offset is relative to the instruction AFTER the call (call_offset + 5)
+                            const new_rel: i32 = @intCast(@as(i64, @intCast(patch.target_offset)) - @as(i64, @intCast(patch.call_offset)));
+                            const call_rel: i32 = new_rel - 5;
+                            const bytes: [4]u8 = @bitCast(call_rel);
+                            @memcpy(buf[patch.call_offset + 1 ..][0..4], &bytes);
+                        },
                     }
                 }
             }
@@ -12263,7 +12216,8 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             body_start: usize,
             body_end: usize,
             prologue_size: usize,
-            current_key: u64,
+            /// The helper whose own body this is, which keeps its offset.
+            current_key: ?u64,
         ) Allocator.Error!void {
             if (prologue_size == 0) return;
 
@@ -12299,20 +12253,23 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         }
 
         fn emitInternalCodeAddress(self: *Self, ref_target: CodeRefTarget, target_offset: usize, dst_reg: GeneralReg) Allocator.Error!void {
-            if (comptime target.toCpuArch() == .aarch64) {
-                // The scratch register must be allocated before the anchor offset
-                // is read: allocation may emit spill code, and the anchor must be
-                // the ADR instruction itself.
-                const scratch = try self.allocTempGeneral();
-                defer self.codegen.freeGeneral(scratch);
-                const current = self.codegen.currentOffset();
-                try self.emitAarch64PcRelAddress(dst_reg, scratch, current, target_offset);
-                try self.internal_addr_patches.append(self.allocator, .{
-                    .instr_offset = current,
-                    .target_offset = target_offset,
-                });
-                try self.code_refs.append(self.allocator, .{ .site = current, .form = .addr, .target = ref_target });
-                return;
+            switch (isa) {
+                .aarch64 => {
+                    // The scratch register must be allocated before the anchor offset
+                    // is read: allocation may emit spill code, and the anchor must be
+                    // the ADR instruction itself.
+                    const scratch = try self.allocTempGeneral();
+                    defer self.codegen.freeGeneral(scratch);
+                    const current = self.codegen.currentOffset();
+                    try self.emitAarch64PcRelAddress(dst_reg, scratch, current, target_offset);
+                    try self.internal_addr_patches.append(self.allocator, .{
+                        .instr_offset = current,
+                        .target_offset = target_offset,
+                    });
+                    try self.code_refs.append(self.allocator, .{ .site = current, .form = .addr, .target = ref_target });
+                    return;
+                },
+                .x86_64 => {},
             }
             const current = self.codegen.currentOffset();
             {
@@ -12340,20 +12297,25 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         }
 
         fn emitPendingProcAddress(self: *Self, target_proc: lir.LIR.LirProcSpecId, dst_reg: GeneralReg) Allocator.Error!void {
-            if (comptime target.toCpuArch() == .aarch64) {
-                // Reserve the 4-instruction PC-relative address sequence so the
-                // patcher can rewrite it once the target proc's code offset is
-                // known. The scratch register is allocated before the anchor
-                // offset is read because allocation may emit spill code.
-                const scratch = try self.allocTempGeneral();
-                defer self.codegen.freeGeneral(scratch);
-                const current = self.codegen.currentOffset();
-                try self.codegen.emit.pcRelAddrSequence(dst_reg, scratch, 0, 0, false);
-                try self.pending_proc_addrs.append(self.allocator, .{
-                    .instr_offset = current,
-                    .target_proc = target_proc,
-                });
-                return;
+            const spec = self.store.getProcSpec(target_proc);
+            if (spec.linked) return try self.emitLinkedProcAddress(spec.identity, dst_reg);
+            switch (isa) {
+                .aarch64 => {
+                    // Reserve the 4-instruction PC-relative address sequence so the
+                    // patcher can rewrite it once the target proc's code offset is
+                    // known. The scratch register is allocated before the anchor
+                    // offset is read because allocation may emit spill code.
+                    const scratch = try self.allocTempGeneral();
+                    defer self.codegen.freeGeneral(scratch);
+                    const current = self.codegen.currentOffset();
+                    try self.codegen.emit.pcRelAddrSequence(dst_reg, scratch, 0, 0, false);
+                    try self.pending_proc_addrs.append(self.allocator, .{
+                        .instr_offset = current,
+                        .target_proc = target_proc,
+                    });
+                    return;
+                },
+                .x86_64 => {},
             }
             const current = self.codegen.currentOffset();
             try self.codegen.emit.leaRegRipRel(dst_reg, 0);
@@ -12379,10 +12341,13 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         fn emitPendingRcCall(self: *Self, helper: RcHelperVariant) Allocator.Error!void {
             const call_site = self.codegen.currentOffset();
             try self.pending_rc_calls.append(self.allocator, .{ .instr_offset = call_site, .target_key = helper.encode() });
-            if (comptime target.toCpuArch() == .aarch64) {
-                _ = try self.codegen.emitCallPlaceholder();
-            } else {
-                try self.codegen.emit.call(@bitCast(@as(i32, 0)));
+            switch (isa) {
+                .aarch64 => {
+                    _ = try self.codegen.emitCallPlaceholder();
+                },
+                .x86_64 => {
+                    try self.codegen.emit.call(@bitCast(@as(i32, 0)));
+                },
             }
         }
 
@@ -12392,16 +12357,19 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         }
 
         fn emitPendingRcAddrKey(self: *Self, key: u64, dst_reg: GeneralReg) Allocator.Error!void {
-            if (comptime target.toCpuArch() == .aarch64) {
-                // Same 4-instruction sequence the patcher rewrites; the scratch
-                // register is allocated before the anchor offset is read because
-                // allocation may emit spill code.
-                const scratch = try self.allocTempGeneral();
-                defer self.codegen.freeGeneral(scratch);
-                const current = self.codegen.currentOffset();
-                try self.codegen.emit.pcRelAddrSequence(dst_reg, scratch, 0, 0, false);
-                try self.pending_rc_addrs.append(self.allocator, .{ .instr_offset = current, .target_key = key });
-                return;
+            switch (isa) {
+                .aarch64 => {
+                    // Same 4-instruction sequence the patcher rewrites; the scratch
+                    // register is allocated before the anchor offset is read because
+                    // allocation may emit spill code.
+                    const scratch = try self.allocTempGeneral();
+                    defer self.codegen.freeGeneral(scratch);
+                    const current = self.codegen.currentOffset();
+                    try self.codegen.emit.pcRelAddrSequence(dst_reg, scratch, 0, 0, false);
+                    try self.pending_rc_addrs.append(self.allocator, .{ .instr_offset = current, .target_key = key });
+                    return;
+                },
+                .x86_64 => {},
             }
             const current = self.codegen.currentOffset();
             try self.codegen.emit.leaRegRipRel(dst_reg, 0);
@@ -12429,7 +12397,10 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             defer self.compiling_rc_helpers = false;
 
             while (self.rc_helper_worklist.pop()) |helper| {
-                if (comptime target.toCpuArch() == .aarch64) try self.emitBranchIslandIfNeeded();
+                switch (isa) {
+                    .aarch64 => try self.emitBranchIslandIfNeeded(),
+                    .x86_64 => {},
+                }
                 _ = try self.compileSingleRcHelper(helper);
             }
 
@@ -12450,58 +12421,24 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             self.rc_helper_scheduled.clearRetainingCapacity();
         }
 
-        fn emitCallRcHelperFromStackSlots(
-            self: *Self,
-            helper: RcHelperVariant,
-            ptr_slot: i32,
-            count_slot: ?i32,
-        ) Allocator.Error!void {
-            const arg0 = self.getArgumentRegister(0);
-            try self.emitLoad(.w64, arg0, frame_ptr, ptr_slot);
-
-            switch (helper.key.op) {
-                .incref => {
-                    const arg1 = self.getArgumentRegister(1);
-                    try self.emitLoad(.w64, arg1, frame_ptr, count_slot.?);
-                },
-                .decref, .free => {},
-                .host_drop => hostDropInRcStatement(),
-            }
-
-            try self.emitPendingRcCall(helper);
-            try self.scheduleRcHelper(helper);
-        }
-
+        /// Call `helper` on the value at `[frame + base_offset]`: its address
+        /// goes straight into the first argument register and, for an incref,
+        /// `count` into the second.
         fn emitRcHelperCallAtStackOffset(
             self: *Self,
             helper: RcHelperVariant,
             base_offset: i32,
             count: u32,
         ) Allocator.Error!void {
-            const ptr_slot = self.codegen.allocStackSlot(8);
-            const ptr_reg = try self.allocTempGeneral();
-
-            try self.emitMovRegReg(ptr_reg, frame_ptr);
-            if (base_offset != 0) {
-                try self.emitAddPtrImmAny(ptr_reg, ptr_reg, base_offset);
-            }
-            try self.emitStore(.w64, frame_ptr, ptr_slot, ptr_reg);
-            self.codegen.freeGeneral(ptr_reg);
-
+            try self.emitLeaStack(self.getArgumentRegister(0), base_offset);
             switch (helper.key.op) {
-                .incref => {
-                    const count_slot = self.codegen.allocStackSlot(8);
-                    const count_reg = try self.allocTempGeneral();
-                    try self.codegen.emitLoadImm(count_reg, count);
-                    try self.emitStore(.w64, frame_ptr, count_slot, count_reg);
-                    self.codegen.freeGeneral(count_reg);
-                    try self.emitCallRcHelperFromStackSlots(helper, ptr_slot, count_slot);
-                },
-                .decref, .free => {
-                    try self.emitCallRcHelperFromStackSlots(helper, ptr_slot, null);
-                },
+                .incref => try self.codegen.emitLoadImm(self.getArgumentRegister(1), count),
+                .decref, .free => {},
+                .decref_queued => queuedDropInRcStatement(),
                 .host_drop => hostDropInRcStatement(),
             }
+            try self.emitPendingRcCall(helper);
+            try self.scheduleRcHelper(helper);
         }
 
         fn emitExplicitRcHelperCallForValue(
@@ -12528,19 +12465,14 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         fn emitExplicitRcStmtHelperCallForValue(
             self: *Self,
             helper: LIR.RcHelper,
-            op: RcOp,
             atomicity: RcAtomicity,
             value_loc: ValueLocation,
-            value_layout: layout.Idx,
             count: u32,
         ) Allocator.Error!void {
-            switch (helper) {
-                .concrete => |concrete| try self.emitExplicitRcHelperCallForValue(.{
-                    .key = concrete,
-                    .atomicity = atomicity,
-                }, value_loc, count),
-                .boxy => |desc_ref| try self.emitBoxyRcDrop(desc_ref, op, atomicity, value_loc, value_layout, count),
-            }
+            try self.emitExplicitRcHelperCallForValue(.{
+                .key = helper.concrete,
+                .atomicity = atomicity,
+            }, value_loc, count);
         }
 
         fn emitRawRcHelperCallFromPtrReg(
@@ -12549,21 +12481,24 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             ptr_reg: GeneralReg,
             count_slot: ?i32,
         ) Allocator.Error!void {
-            const ptr_slot = self.codegen.allocStackSlot(8);
-            try self.emitStore(.w64, frame_ptr, ptr_slot, ptr_reg);
-            try self.emitCallRcHelperFromStackSlots(helper, ptr_slot, count_slot);
+            const arg0 = self.getArgumentRegister(0);
+            if (ptr_reg != arg0) try self.emitMovRegReg(arg0, ptr_reg);
+            switch (helper.key.op) {
+                .incref => try self.emitLoad(.w64, self.getArgumentRegister(1), frame_ptr, count_slot.?),
+                .decref, .free => {},
+                .decref_queued => {
+                    const arg1 = self.getArgumentRegister(1);
+                    if (self.rc_queue_slot) |queue_slot| {
+                        try self.emitLoad(.w64, arg1, frame_ptr, queue_slot);
+                    } else {
+                        try self.codegen.emitLoadImm(arg1, 0);
+                    }
+                },
+                .host_drop => hostDropInRcStatement(),
+            }
+            try self.emitPendingRcCall(helper);
+            try self.scheduleRcHelper(helper);
         }
-
-        /// How a list builtin call handles element refcounts.
-        const ListElemRc = union(enum) {
-            /// Descriptor-governed elements: the Boxy runtime wrapper receives
-            /// the element layout and the resolved list descriptor, because
-            /// erased storage does not encode their payload shape.
-            boxy: BoxyListElementDesc,
-            /// The builtin receives the elements-refcounted flag and the
-            /// layout-keyed element callbacks it takes, held in registers.
-            callbacks: ListElemCallbacks,
-        };
 
         /// Layout-keyed element callback addresses for a list builtin.
         const ListElemCallbacks = struct {
@@ -12590,20 +12525,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             return callbacks;
         }
 
-        /// Choose a list builtin's element refcount handling: the Boxy element
-        /// descriptor when one governs `list_locals` or `target_local`, the
-        /// element callbacks of `kind` otherwise.
-        fn listElemRc(
-            self: *Self,
-            list_abi: BuiltinListAbi,
-            kind: @FieldType(ListElemCallbacks, "kind"),
-            list_locals: []const LocalId,
-            target_local: ?LocalId,
-        ) Allocator.Error!ListElemRc {
-            if (try self.boxyListElementDescForLocals(list_abi, list_locals, target_local)) |boxy_elem| return .{ .boxy = boxy_elem };
-            return .{ .callbacks = try self.listElemCallbacks(list_abi, kind) };
-        }
-
         /// One argument of a call marshalled by `callListBuiltin`.
         const ListCallArg = union(enum) {
             /// The address of a frame offset.
@@ -12616,25 +12537,22 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             imm: i64,
             /// The element alignment and the element width.
             elem_abi,
-            /// The element refcount arguments `ListElemRc` selects.
+            /// The element refcount arguments: the elements-refcounted flag and
+            /// the callbacks `ListElemCallbacks` holds.
             elem_rc,
         };
 
-        /// Call a list builtin with `args` in C parameter order: `boxy_fn` for
-        /// descriptor-governed elements, `builtin_fn` otherwise (or `boxy_fn`
-        /// when the Boxy wrapper also serves callback-governed elements).
-        /// Frees the element callback registers after the call.
+        /// Call a list builtin with `args` in C parameter order. Frees the
+        /// element callback registers after the call.
         fn callListBuiltin(
             self: *Self,
             list_abi: BuiltinListAbi,
-            rc: ListElemRc,
+            callbacks: ListElemCallbacks,
             args: []const ListCallArg,
-            builtin_fn: ?BuiltinFn,
-            boxy_fn: ?BoxyBuiltinFn,
+            builtin_fn: BuiltinFn,
         ) Allocator.Error!void {
             var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
             defer builder.deinit();
-            var runtime_regs: RuntimeRefRegs = .{};
             for (args) |arg| switch (arg) {
                 .lea => |offset| try builder.addLeaArg(frame_ptr, offset),
                 .list => |offset| try builder.addListBytesLenCapMemArgs(frame_ptr, offset),
@@ -12644,38 +12562,24 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     try builder.addImmArg(@intCast(list_abi.alignment_bytes));
                     try builder.addImmArg(@intCast(list_abi.elem_size_align.size));
                 },
-                .elem_rc => switch (rc) {
-                    .boxy => |boxy_elem| {
-                        try self.addRuntimeLayoutArg(&builder, &runtime_regs, boxy_elem.elem_layout);
-                        try builder.addMemArg(frame_ptr, boxy_elem.desc_slot);
-                    },
-                    .callbacks => |callbacks| {
-                        try builder.addImmArg(if (list_abi.elements_refcounted) 1 else 0);
-                        const incref_arg, const decref_arg = switch (callbacks.kind) {
-                            .incref_and_decref => .{ true, true },
-                            .incref => .{ true, false },
-                            .decref => .{ false, true },
-                        };
-                        if (incref_arg) {
-                            if (callbacks.incref) |reg| try builder.addRegArg(reg) else try builder.addImmArg(0);
-                        }
-                        if (decref_arg) {
-                            if (callbacks.decref) |reg| try builder.addRegArg(reg) else try builder.addImmArg(0);
-                        }
-                    },
+                .elem_rc => {
+                    try builder.addImmArg(if (list_abi.elements_refcounted) 1 else 0);
+                    const incref_arg, const decref_arg = switch (callbacks.kind) {
+                        .incref_and_decref => .{ true, true },
+                        .incref => .{ true, false },
+                        .decref => .{ false, true },
+                    };
+                    if (incref_arg) {
+                        if (callbacks.incref) |reg| try builder.addRegArg(reg) else try builder.addImmArg(0);
+                    }
+                    if (decref_arg) {
+                        if (callbacks.decref) |reg| try builder.addRegArg(reg) else try builder.addImmArg(0);
+                    }
                 },
             };
-            switch (rc) {
-                .boxy => {
-                    try self.callBoxyBuiltin(&builder, boxy_fn orelse base.invariant("LIR/codegen invariant violated: list builtin call needs a Boxy wrapper but has none", .{}));
-                    runtime_regs.release(self);
-                },
-                .callbacks => |callbacks| {
-                    if (builtin_fn) |f| try self.callBuiltin(&builder, f) else try self.callBoxyBuiltin(&builder, boxy_fn orelse base.invariant("LIR/codegen invariant violated: list builtin call needs a Boxy wrapper but has none", .{}));
-                    if (callbacks.decref) |reg| self.codegen.freeGeneral(reg);
-                    if (callbacks.incref) |reg| self.codegen.freeGeneral(reg);
-                },
-            }
+            try self.callBuiltin(&builder, builtin_fn);
+            if (callbacks.decref) |reg| self.codegen.freeGeneral(reg);
+            if (callbacks.incref) |reg| self.codegen.freeGeneral(reg);
         }
 
         /// The location of a `RocList` result stored at a frame offset.
@@ -12744,12 +12648,15 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             try self.emitLoad(.w64, len_reg, value_ptr_reg, str_len_offset);
 
             const skip_patch = blk: {
-                if (comptime target.toCpuArch() == .aarch64) {
-                    try self.codegen.emit.cmpRegImm12(.w64, len_reg, 0);
-                    break :blk try self.codegen.emitCondJump(.mi);
-                } else {
-                    try self.codegen.emit.testRegReg(.w64, len_reg, len_reg);
-                    break :blk try self.codegen.emitCondJump(.sign);
+                switch (isa) {
+                    .aarch64 => {
+                        try self.codegen.emit.cmpRegImm12(.w64, len_reg, 0);
+                        break :blk try self.codegen.emitCondJump(.mi);
+                    },
+                    .x86_64 => {
+                        try self.codegen.emit.testRegReg(.w64, len_reg, len_reg);
+                        break :blk try self.codegen.emitCondJump(.sign);
+                    },
                 }
             };
 
@@ -12890,6 +12797,81 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             try self.callBuiltin(&builder, builtin_fn);
         }
 
+        fn queuedDropMode(atomicity: RcAtomicity) builtins.utils.DropMode {
+            return switch (atomicity) {
+                .atomic => .decref_atomic,
+                .single_thread => .decref_single_thread,
+            };
+        }
+
+        /// The queue argument of a queued teardown: the queue this helper
+        /// received, or null in a helper that received none.
+        fn addRcQueueArg(self: *Self, builder: *Builder) Allocator.Error!void {
+            if (self.rc_queue_slot) |queue_slot| {
+                try builder.addMemArg(frame_ptr, queue_slot);
+            } else {
+                try builder.addImmArg(0);
+            }
+        }
+
+        /// Drop a list on a cycle of its type through the queued teardown
+        /// builtin (`builtins.utils.DropQueue`).
+        fn emitBuiltinInternalRcHelperQueuedListDrop(
+            self: *Self,
+            list_plan: layout.RcQueuedListPlan,
+            atomicity: RcAtomicity,
+            mode: builtins.utils.DropMode,
+            ptr_slot: i32,
+        ) Allocator.Error!void {
+            const callback_reg = try self.allocTempGeneral();
+            defer self.codegen.freeGeneral(callback_reg);
+            const child = RcHelperVariant{ .key = list_plan.child, .atomicity = atomicity };
+            try self.emitPendingRcAddr(child, callback_reg);
+            try self.scheduleRcHelper(child);
+
+            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+            defer builder.deinit();
+            // The builtin takes the list by address, which is the helper's
+            // value pointer.
+            try builder.addMemArg(frame_ptr, ptr_slot);
+            try builder.addImmArg(list_plan.elem_alignment);
+            try builder.addImmArg(@intCast(list_plan.elem_width));
+            try builder.addRegArg(callback_reg);
+            try self.addRcQueueArg(&builder);
+            try builder.addImmArg(@backingInt(mode));
+            try self.callBuiltin(&builder, .list_drop_queued);
+        }
+
+        /// Drop a box on a cycle of its type through the queued teardown
+        /// builtin (`builtins.utils.DropQueue`).
+        fn emitBuiltinInternalRcHelperQueuedBoxDrop(
+            self: *Self,
+            box_plan: layout.RcQueuedBoxPlan,
+            atomicity: RcAtomicity,
+            mode: builtins.utils.DropMode,
+            ptr_slot: i32,
+        ) Allocator.Error!void {
+            const value_ptr_reg, const payload_reg, const callback_reg = try self.allocTempGenerals(3);
+            defer self.codegen.freeGeneral(callback_reg);
+            defer self.codegen.freeGeneral(payload_reg);
+            defer self.codegen.freeGeneral(value_ptr_reg);
+
+            try self.emitLoad(.w64, value_ptr_reg, frame_ptr, ptr_slot);
+            try self.emitLoad(.w64, payload_reg, value_ptr_reg, 0);
+            const child = RcHelperVariant{ .key = box_plan.child, .atomicity = atomicity };
+            try self.emitPendingRcAddr(child, callback_reg);
+            try self.scheduleRcHelper(child);
+
+            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+            defer builder.deinit();
+            try builder.addRegArg(payload_reg);
+            try builder.addImmArg(box_plan.elem_alignment);
+            try builder.addRegArg(callback_reg);
+            try self.addRcQueueArg(&builder);
+            try builder.addImmArg(@backingInt(mode));
+            try self.callBuiltin(&builder, .box_drop_queued);
+        }
+
         fn emitBuiltinInternalRcHelperErasedCallableDrop(
             self: *Self,
             builtin_fn: BuiltinFn,
@@ -12964,13 +12946,13 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     helper.atomicity,
                     ptr_slot,
                 ),
-                // An erased callable's single-thread incref is exactly a data-pointer
-                // incref of its single allocation, so its native entry point is the
-                // data-ptr adapter; the object symbol still names the registry member.
+                .list_decref_queued => |list_plan| try self.emitBuiltinInternalRcHelperQueuedListDrop(list_plan, helper.atomicity, queuedDropMode(helper.atomicity), ptr_slot),
+                .list_free_queued => |list_plan| try self.emitBuiltinInternalRcHelperQueuedListDrop(list_plan, helper.atomicity, .free, ptr_slot),
+                .box_decref_queued => |box_plan| try self.emitBuiltinInternalRcHelperQueuedBoxDrop(box_plan, helper.atomicity, queuedDropMode(helper.atomicity), ptr_slot),
+                .box_free_queued => |box_plan| try self.emitBuiltinInternalRcHelperQueuedBoxDrop(box_plan, helper.atomicity, .free, ptr_slot),
                 .erased_callable_incref => {
                     const rc_fn = LowLevelBuiltins.rcHelper(.erased_callable_incref, rc_atomicity);
-                    const native_addr = if (single_thread) BuiltinFn.incref_data_ptr_single_thread.wrapperAddress() else rc_fn.wrapperAddress();
-                    try self.emitBuiltinInternalRcHelperBoxIncref(rc_fn, native_addr, ptr_slot, count_slot.?);
+                    try self.emitBuiltinInternalRcHelperBoxIncref(rc_fn, rc_fn.wrapperAddress(), ptr_slot, count_slot.?);
                 },
                 .erased_callable_decref => try self.emitBuiltinInternalRcHelperErasedCallableDrop(
                     LowLevelBuiltins.rcHelper(.erased_callable_decref, rc_atomicity),
@@ -13078,60 +13060,16 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             }
         }
 
-        fn generateBoxyCaptureDropBody(
-            self: *Self,
-            capture_layout: layout.Idx,
-            desc_field_offset: u32,
-            ptr_slot: i32,
-        ) Allocator.Error!void {
-            const capture_reg = try self.allocTempGeneral();
-            try self.emitLoad(.w64, capture_reg, frame_ptr, ptr_slot);
-
-            const desc_reg = try self.allocTempGeneral();
-            try self.emitLoad(.w64, desc_reg, capture_reg, @intCast(desc_field_offset));
-
-            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-            defer builder.deinit();
-            var runtime_regs: RuntimeRefRegs = .{};
-            try builder.addRegArg(capture_reg);
-            try self.addRuntimeLayoutArg(&builder, &runtime_regs, capture_layout);
-            try builder.addRegArg(desc_reg);
-            try builder.addImmArg(@backingInt(RcOp.decref));
-            try builder.addImmArg(1);
-            try builder.addImmArg(@backingInt(RcAtomicity.atomic));
-            try self.callBoxyBuiltin(&builder, .drop);
-            runtime_regs.release(self);
-
-            self.freeGenerals(.{ desc_reg, capture_reg });
-        }
-
-        fn compileSingleBoxyCaptureDropHelper(
-            self: *Self,
-            capture_layout: layout.Idx,
-            desc_field_offset: u32,
-        ) Allocator.Error!usize {
-            return self.compileRcHelperCallable(
-                boxyCaptureDropKey(capture_layout, desc_field_offset),
-                .boxy_capture_drop,
-                .{ .capture_layout = capture_layout, .desc_field_offset = desc_field_offset },
-            );
-        }
-
         fn compileSingleRcHelper(self: *Self, helper: RcHelperVariant) Allocator.Error!usize {
-            return self.compileRcHelperCallable(helper.encode(), .builtin, helper);
+            return self.compileRcHelperCallable(helper);
         }
 
-        const RcHelperCallableKind = enum { builtin, boxy_capture_drop };
-
-        /// Compile one out-of-line reference-counting callable: a builtin RC
-        /// helper (`payload` is its `RcHelperVariant`) or a Boxy capture drop
-        /// (`payload` names the capture layout and descriptor field offset).
+        /// Compile one out-of-line builtin RC helper.
         fn compileRcHelperCallable(
             self: *Self,
-            cache_key: u64,
-            comptime kind: RcHelperCallableKind,
-            payload: anytype,
+            payload: RcHelperVariant,
         ) Allocator.Error!usize {
+            const cache_key = payload.encode();
             if (self.compiled_rc_helpers.get(cache_key)) |code_offset| {
                 return code_offset;
             }
@@ -13139,11 +13077,9 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 return code_offset;
             }
 
-            if (comptime kind == .builtin) {
-                const helper_plan = self.layout_store.rcHelperPlan(payload.key);
-                if (helper_plan == .noop) {
-                    base.invariant("Dev/codegen invariant violated: attempted to compile noop RC helper for layout {d}", .{@backingInt(payload.key.layout_idx)});
-                }
+            const helper_plan = self.layout_store.rcHelperPlan(payload.key);
+            if (helper_plan == .noop) {
+                base.invariant("Dev/codegen invariant violated: attempted to compile noop RC helper for layout {d}", .{@backingInt(payload.key.layout_idx)});
             }
 
             const helper_region_start = self.codegen.currentOffset();
@@ -13155,8 +13091,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             const saved_free_general = self.codegen.free_general;
             const saved_free_float = self.codegen.free_float;
             const saved_ret_ptr_slot = self.ret_ptr_slot;
-            const saved_runtime_ret_desc_ptr_slot = self.runtime_ret_desc_ptr_slot;
-            const saved_runtime_ret_desc_local = self.runtime_ret_desc_local;
             const saved_uses_caller_stack_arg_base = self.uses_caller_stack_arg_base;
             // Reset register state for new function scope—each RC helper is a
             // separate callable with its own prologue/epilogue, so it starts with
@@ -13166,14 +13100,15 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             self.codegen.free_general = CodeGen.INITIAL_FREE_GENERAL;
             self.codegen.free_float = CodeGen.INITIAL_FREE_FLOAT;
             self.ret_ptr_slot = null;
-            self.runtime_ret_desc_ptr_slot = null;
-            self.runtime_ret_desc_local = null;
             self.uses_caller_stack_arg_base = false;
 
-            if (comptime target.toCpuArch() == .x86_64) {
-                self.codegen.stack_offset = -CodeGen.CALLEE_SAVED_AREA_SIZE;
-            } else {
-                self.codegen.stack_offset = 16 + CodeGen.CALLEE_SAVED_AREA_SIZE;
+            switch (isa) {
+                .x86_64 => {
+                    self.codegen.stack_offset = -CodeGen.CALLEE_SAVED_AREA_SIZE;
+                },
+                .aarch64 => {
+                    self.codegen.stack_offset = 16 + CodeGen.CALLEE_SAVED_AREA_SIZE;
+                },
             }
 
             const body_start = self.codegen.currentOffset();
@@ -13188,8 +13123,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 self.codegen.free_general = saved_free_general;
                 self.codegen.free_float = saved_free_float;
                 self.ret_ptr_slot = saved_ret_ptr_slot;
-                self.runtime_ret_desc_ptr_slot = saved_runtime_ret_desc_ptr_slot;
-                self.runtime_ret_desc_local = saved_runtime_ret_desc_local;
                 self.uses_caller_stack_arg_base = saved_uses_caller_stack_arg_base;
             }
 
@@ -13197,7 +13130,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             const ptr_arg_reg = self.getArgumentRegister(0);
             try self.codegen.emitStoreStack(.w64, ptr_slot, ptr_arg_reg);
 
-            const count_slot: ?i32 = if (comptime kind == .builtin) switch (payload.key.op) {
+            const count_slot: ?i32 = switch (payload.key.op) {
                 .incref => blk: {
                     const count_arg_reg = self.getArgumentRegister(1);
                     const slot = self.codegen.allocStackSlot(8);
@@ -13206,8 +13139,18 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 },
                 // A `host_drop` adapter's second argument is the published
                 // on-drop ABI's ops slot, which the generated body ignores.
-                .decref, .free, .host_drop => null,
-            } else null;
+                .decref, .free, .host_drop, .decref_queued => null,
+            };
+            const saved_rc_queue_slot = self.rc_queue_slot;
+            defer self.rc_queue_slot = saved_rc_queue_slot;
+            self.rc_queue_slot = switch (payload.key.op) {
+                .decref_queued => blk: {
+                    const slot = self.codegen.allocStackSlot(8);
+                    try self.codegen.emitStoreStack(.w64, slot, self.getArgumentRegister(1));
+                    break :blk slot;
+                },
+                .incref, .decref, .free, .host_drop => null,
+            };
 
             const ptr_reg = try self.allocTempGeneral();
             try self.emitLoad(.w64, ptr_reg, frame_ptr, ptr_slot);
@@ -13215,17 +13158,14 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             self.codegen.freeGeneral(ptr_reg);
             const early_return_patch = try self.emitJumpIfEqual();
 
-            switch (comptime kind) {
-                .builtin => try self.generateBuiltinInternalRcHelperBody(payload, ptr_slot, count_slot),
-                .boxy_capture_drop => try self.generateBoxyCaptureDropBody(payload.capture_layout, payload.desc_field_offset, ptr_slot),
-            }
+            try self.generateBuiltinInternalRcHelperBody(payload, ptr_slot, count_slot);
 
             const body_epilogue_offset = self.codegen.currentOffset();
             {
-                const actual_locals: u32 = if (comptime target.toCpuArch() == .aarch64)
-                    @intCast(self.codegen.stack_offset - 16 - CodeGen.CALLEE_SAVED_AREA_SIZE)
-                else
-                    @intCast(-self.codegen.stack_offset - CodeGen.CALLEE_SAVED_AREA_SIZE);
+                const actual_locals: u32 = switch (isa) {
+                    .aarch64 => @intCast(self.codegen.stack_offset - 16 - CodeGen.CALLEE_SAVED_AREA_SIZE),
+                    .x86_64 => @intCast(-self.codegen.stack_offset - CodeGen.CALLEE_SAVED_AREA_SIZE),
+                };
                 var builder = CodeGen.DeferredFrameBuilder.init();
                 builder.setCalleeSavedMask(self.codegen.callee_saved_used);
                 builder.setStackSize(actual_locals);
@@ -13239,19 +13179,22 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             // move it in front.
             const final_offset = body_start;
             const prologue_at = self.codegen.currentOffset();
-            const helper_stack_alloc: u32 = if (comptime target.toCpuArch() == .x86_64)
-                @intCast(-self.codegen.stack_offset - CodeGen.CALLEE_SAVED_AREA_SIZE)
-            else
-                @intCast(self.codegen.stack_offset - 16 - CodeGen.CALLEE_SAVED_AREA_SIZE);
-            const helper_frame_size: u32 = if (comptime target.toCpuArch() == .x86_64) blk: {
-                try self.codegen.emitPrologueWithAlloc(helper_stack_alloc);
-                break :blk helper_stack_alloc;
-            } else blk: {
-                var frame_builder = CodeGen.DeferredFrameBuilder.init();
-                frame_builder.setCalleeSavedMask(self.codegen.callee_saved_used);
-                frame_builder.setStackSize(helper_stack_alloc);
-                _ = try frame_builder.emitPrologue(&self.codegen.emit);
-                break :blk frame_builder.actual_stack_alloc;
+            const helper_stack_alloc: u32 = switch (isa) {
+                .x86_64 => @intCast(-self.codegen.stack_offset - CodeGen.CALLEE_SAVED_AREA_SIZE),
+                .aarch64 => @intCast(self.codegen.stack_offset - 16 - CodeGen.CALLEE_SAVED_AREA_SIZE),
+            };
+            const helper_frame_size: u32 = switch (isa) {
+                .x86_64 => blk: {
+                    try self.codegen.emitPrologueWithAlloc(helper_stack_alloc);
+                    break :blk helper_stack_alloc;
+                },
+                .aarch64 => blk: {
+                    var frame_builder = CodeGen.DeferredFrameBuilder.init();
+                    frame_builder.setCalleeSavedMask(self.codegen.callee_saved_used);
+                    frame_builder.setStackSize(helper_stack_alloc);
+                    _ = try frame_builder.emitPrologue(&self.codegen.emit);
+                    break :blk frame_builder.actual_stack_alloc;
+                },
             };
             const prologue_size = try self.placeDeferredPrologue(body_start, prologue_at);
             const helper_prologue_size: u32 = @intCast(prologue_size);
@@ -13264,7 +13207,10 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
             try self.shiftNestedCompiledRcHelperOffsets(body_start, body_end, prologue_size, cache_key);
             self.shiftPendingRcRefs(body_start, body_end, prologue_size);
-            if (comptime target.toCpuArch() == .aarch64) try self.codegen.shiftBranchSites(body_start, body_end, prologue_size);
+            switch (isa) {
+                .aarch64 => try self.codegen.shiftBranchSites(body_start, body_end, prologue_size),
+                .x86_64 => {},
+            }
             self.repatchInternalCalls(body_start, body_end, prologue_size, body_start);
             self.repatchInternalAddrPatches(body_start, body_end, prologue_size, body_start);
 
@@ -13288,8 +13234,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             self.codegen.free_general = saved_free_general;
             self.codegen.free_float = saved_free_float;
             self.ret_ptr_slot = saved_ret_ptr_slot;
-            self.runtime_ret_desc_ptr_slot = saved_runtime_ret_desc_ptr_slot;
-            self.runtime_ret_desc_local = saved_runtime_ret_desc_local;
             self.uses_caller_stack_arg_base = saved_uses_caller_stack_arg_base;
 
             try self.codegen.patchJump(skip_jump, self.codegen.currentOffset());
@@ -13320,7 +13264,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 .box => source_layout.getIdx(),
                 .scalar,
                 .box_of_zst,
-                .erased_box,
                 .list,
                 .list_of_zst,
                 .struct_,
@@ -13330,6 +13273,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 .hole,
                 .tag_union,
                 .ptr,
+                .dynamic,
                 => source_layout_idx,
             };
             const struct_loc = try self.normalizeValueLocationToLayout(raw_struct_loc, source_layout_idx, base_layout_idx);
@@ -13409,7 +13353,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 },
                 .scalar,
                 .box_of_zst,
-                .erased_box,
                 .list,
                 .list_of_zst,
                 .struct_,
@@ -13418,6 +13361,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 .zst,
                 .hole,
                 .ptr,
+                .dynamic,
                 => tpa.target_layout,
             };
             const payload_layout = ls.getLayout(payload_layout_idx);
@@ -13433,7 +13377,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 .scalar,
                 .box,
                 .box_of_zst,
-                .erased_box,
                 .list,
                 .list_of_zst,
                 .closure,
@@ -13442,6 +13385,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 .hole,
                 .tag_union,
                 .ptr,
+                .dynamic,
                 => blk: {
                     if (builtin.mode == .debug and tpa.payload_idx != 0) {
                         base.invariant(
@@ -13527,7 +13471,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 },
                 .scalar,
                 .box_of_zst,
-                .erased_box,
                 .list,
                 .list_of_zst,
                 .struct_,
@@ -13536,6 +13479,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 .zst,
                 .hole,
                 .ptr,
+                .dynamic,
                 => tps.target_layout,
             };
             const payload_size = ls.layoutSizeAlign(ls.getLayout(payload_layout_idx)).size;
@@ -13614,13 +13558,16 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
                     if (tu_data.discriminant_size != 0 and tu_data.discriminant_size < 4) {
                         const mask: i32 = (@as(i32, 1) << @as(u5, @intCast(tu_data.discriminant_size * 8))) - 1;
-                        if (comptime target.toCpuArch() == .aarch64) {
-                            const mask_reg = try self.allocTempGeneral();
-                            try self.codegen.emitLoadImm(mask_reg, mask);
-                            try self.codegen.emit.andRegRegReg(.w32, disc_reg, disc_reg, mask_reg);
-                            self.codegen.freeGeneral(mask_reg);
-                        } else {
-                            try self.codegen.emit.andRegImm32(disc_reg, mask);
+                        switch (isa) {
+                            .aarch64 => {
+                                const mask_reg = try self.allocTempGeneral();
+                                try self.codegen.emitLoadImm(mask_reg, mask);
+                                try self.codegen.emit.andRegRegReg(.w32, disc_reg, disc_reg, mask_reg);
+                                self.codegen.freeGeneral(mask_reg);
+                            },
+                            .x86_64 => {
+                                try self.codegen.emit.andRegImm32(disc_reg, mask);
+                            },
                         }
                     }
 
@@ -13700,9 +13647,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             const list_struct_offset: i32 = self.codegen.allocStackSlot(roc_list_size);
             const ptr_reg, const len_reg, const cap_reg = try self.allocTempGenerals(3);
 
-            // A list of zero-sized elements holds no allocation, so its stored
-            // capacity is zero however many elements it carries.
-            const encoded_capacity: u64 = if (elem_size == 0) 0 else @as(u64, num_elems) << RocList.capacity_shift;
+            const encoded_capacity: u64 = @as(u64, num_elems) << RocList.capacity_shift;
 
             try self.emitLoad(.w64, ptr_reg, frame_ptr, heap_ptr_slot);
             try self.codegen.emitLoadImm(len_reg, @intCast(num_elems));
@@ -13807,22 +13752,22 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     return self.stackLocationForLayout(s.target_layout, base_offset);
                 },
                 .scalar,
-                .erased_box,
                 .list,
                 .list_of_zst,
                 .closure,
                 .erased_callable,
                 .tag_union,
                 .ptr,
+                .dynamic,
                 => {
                     base.invariant(
-                        "LIR/codegen invariant violated: assign_struct target local {d} layout {d} ({s}) is not runtime struct or zst layout; proc={d} stmt={d}",
+                        "LIR/codegen invariant violated: assign_struct target local {d} layout {d} ({s}) is not runtime struct or zst layout; proc={?d} stmt={?d}",
                         .{
                             @backingInt(s.target),
                             @backingInt(s.target_layout),
                             @tagName(target_layout.tag),
-                            if (self.current_proc_name) |name| name.raw() else std.math.maxInt(u64),
-                            if (self.current_stmt_id) |stmt| @backingInt(stmt) else std.math.maxInt(u32),
+                            if (self.current_proc_name) |name| @as(?u64, name.raw()) else null,
+                            if (self.current_stmt_id) |stmt| @as(?u32, @backingInt(stmt)) else null,
                         },
                     );
                 },
@@ -13968,7 +13913,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             if (self.proc_registry.get(@backingInt(proc_id))) |compiled| return compiled;
             if (self.fragment_mode) return .{
                 .id = proc_id,
-                .code_start = unresolved_proc_code_start,
+                .code_start = .none,
                 .code_end = 0,
                 .name = proc.name,
                 .args = proc.args,
@@ -14018,31 +13963,125 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 );
             }
 
-            if (builtin.mode == .debug and (proc_spec.runtime_ret_desc != null) != (call.out_desc != null)) {
-                var caller_proc: ?usize = null;
-                if (self.current_proc_name) |current_name| {
-                    for (self.store.getProcSpecs(), 0..) |candidate, candidate_index| {
-                        if (candidate.name.raw() == current_name.raw()) {
-                            caller_proc = candidate_index;
-                            break;
-                        }
-                    }
-                }
-                base.invariant(
-                    "Dev/codegen invariant violated: direct call from proc {?d} to proc {d} descriptor output ({}) did not match callee ABI ({})",
-                    .{ caller_proc, @backingInt(call.proc), call.out_desc != null, proc_spec.runtime_ret_desc != null },
-                );
-            }
-
-            if (proc_spec.hosted) |hosted| {
+            if (proc_spec.hosted.get()) |hosted| {
                 return try self.generateCAbiCall(.{ .hosted = hosted }, arg_locs, arg_layouts, call.ret_layout);
             }
-            if (proc_spec.c_abi_entry) {
-                return try self.generateCAbiCall(.{ .entry = proc_spec.identity }, arg_locs, arg_layouts, call.ret_layout);
+            if (proc_spec.linked) {
+                return try self.generateRocCall(.{ .linked = proc_spec.identity }, arg_locs, arg_layouts, call.ret_layout);
             }
 
             const proc = try self.compiledProcForId(call.proc);
-            return try self.generateCallToCompiledProc(proc, arg_locs, arg_layouts, call.ret_layout, call.out_desc);
+            return try self.generateCallToCompiledProc(proc, arg_locs, arg_layouts, call.ret_layout);
+        }
+
+        /// Whether a direct call passes or returns dynamic values: the callee
+        /// has a dynamic parameter or result, or the target is dynamic.
+        fn callIsDynamic(self: *Self, proc_id: lir.LIR.LirProcSpecId, target_local: LocalId) bool {
+            const callee = self.store.getProcSpec(proc_id);
+            if (callee.dyn_result != .none or callee.takesPendingCell() or self.localDyn(target_local) != null) return true;
+            const params = self.store.getLocalSpan(callee.args);
+            for (0..params.len) |i| {
+                if (self.localDyn(GuardedList.at(params, i)) != null) return true;
+            }
+            return false;
+        }
+
+        /// A direct call with dynamic operands or hidden parameters. A dynamic
+        /// parameter receives the address of its argument's bytes (a dynamic
+        /// argument's storage, or a closed argument's slot); a dynamic result
+        /// is written to the target's storage, whose address follows the
+        /// explicit arguments.
+        fn generateDynCall(self: *Self, proc_id: lir.LIR.LirProcSpecId, args: LocalSpan, target_local: LocalId, drive: lir.LIR.PendingDrive) Allocator.Error!void {
+            try self.spillAllVectorLocals();
+            const callee = self.store.getProcSpec(proc_id);
+            if (callee.hosted.get() != null) base.invariant("LIR/codegen invariant violated: a call with dynamic operands targets a C-ABI procedure", .{});
+            const arg_refs = self.store.getLocalSpan(args);
+            const param_refs = self.store.getLocalSpan(callee.args);
+            if (arg_refs.len != param_refs.len) base.invariant(
+                "Dev/codegen invariant violated: call to proc {d} passed {d} args but callee expects {d}",
+                .{ @backingInt(proc_id), arg_refs.len, param_refs.len },
+            );
+            const carries = callee.takesTailCarry();
+            const takes_pending = callee.takesPendingCell();
+            const count = arg_refs.len + @intFromBool(callee.dyn_result != .none) + @intFromBool(carries) + @intFromBool(takes_pending);
+            const arg_locs = try self.allocator.alloc(ValueLocation, count);
+            defer self.allocator.free(arg_locs);
+            const arg_layouts = try self.allocator.alloc(layout.Idx, count);
+            defer self.allocator.free(arg_layouts);
+
+            for (0..arg_refs.len) |i| {
+                const arg_ref = GuardedList.at(arg_refs, i);
+                const param_ref = GuardedList.at(param_refs, i);
+                const expected_layout = self.localLayout(param_ref);
+                arg_layouts[i] = expected_layout;
+                if (self.localDyn(param_ref) != null) {
+                    if (self.localDyn(arg_ref) != null) {
+                        arg_locs[i] = self.local_locations.get(localKey(arg_ref)).?;
+                    } else {
+                        const slot = self.codegen.allocStackSlot(8);
+                        const reg = try self.allocTempGeneral();
+                        try self.emitBytesAddress(arg_ref, reg);
+                        try self.emitStore(.w64, frame_ptr, slot, reg);
+                        self.codegen.freeGeneral(reg);
+                        arg_locs[i] = self.stackLocationForLayout(expected_layout, slot);
+                    }
+                    continue;
+                }
+                if (self.localDyn(arg_ref) != null) base.invariant(
+                    "LIR/codegen invariant violated: dynamic local {d} passed to a closed parameter of proc {d}",
+                    .{ @backingInt(arg_ref), @backingInt(proc_id) },
+                );
+                const raw_arg_loc = try self.emitValueLocal(arg_ref);
+                arg_locs[i] = try self.requireArgumentLocationToLayout(raw_arg_loc, self.localLayout(arg_ref), expected_layout, "direct_call.arg");
+            }
+
+            var result_target: ?DynTarget = null;
+            if (callee.dyn_result.get()) |callee_result| {
+                const dst = try self.dynTarget(target_local);
+                result_target = dst;
+                const slot = self.codegen.allocStackSlot(8);
+                const reg = try self.allocTempGeneral();
+                try self.emitTargetAddress(dst, reg);
+                try self.emitStore(.w64, frame_ptr, slot, reg);
+                self.codegen.freeGeneral(reg);
+                arg_layouts[arg_refs.len] = self.localLayout(callee_result);
+                arg_locs[arg_refs.len] = self.stackLocationForLayout(arg_layouts[arg_refs.len], slot);
+            }
+            if (carries) {
+                // An ordinary call's arguments stay in this frame: no carry.
+                const index = count - 1 - @intFromBool(takes_pending);
+                arg_layouts[index] = .opaque_ptr;
+                arg_locs[index] = .{ .immediate_i64 = 0 };
+            }
+            if (takes_pending) {
+                arg_layouts[count - 1] = .opaque_ptr;
+                arg_locs[count - 1] = self.stackLocationForLayout(.opaque_ptr, self.pendingCellSlot());
+            }
+
+            const value_loc = if (callee.linked)
+                try self.generateRocCall(.{ .linked = callee.identity }, arg_locs, arg_layouts, callee.ret_layout)
+            else
+                try self.generateCallToCompiledProc(try self.compiledProcForId(proc_id), arg_locs, arg_layouts, callee.ret_layout);
+            if (result_target) |dst| {
+                try self.emitDriveInto(drive, dst);
+                return self.finishTarget(target_local, dst);
+            }
+            if (self.localDyn(target_local) == null) {
+                const driven_loc = try self.emitDrivePending(drive, value_loc, self.localLayout(target_local));
+                return self.bindLocal(target_local, driven_loc);
+            }
+
+            // A closed result written to a dynamic target's storage, where
+            // pending calls then write theirs.
+            const size = self.getLayoutSize(callee.ret_layout);
+            if (size != 0) {
+                const offset = try self.ensureOnStack(value_loc, size);
+                const to, const temp = try self.allocTempGenerals(2);
+                try self.emitLoad(.w64, to, frame_ptr, self.localSlot(target_local));
+                try self.copyChunked(temp, frame_ptr, offset, to, 0, size);
+                self.freeGenerals(.{ temp, to });
+            }
+            try self.emitDriveInto(drive, .{ .dynamic = self.localSlot(target_local) });
         }
 
         /// Replace this procedure's frame with a call to `call.proc`, whose
@@ -14055,10 +14094,10 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             const proc_spec = self.store.getProcSpec(call.proc);
             const arg_refs = self.store.getLocalSpan(call.args);
             const param_refs = self.store.getLocalSpan(proc_spec.args);
+            if (proc_spec.linked) base.invariant("LIR/codegen invariant violated: a frame-replacing call targets a procedure another object defines", .{});
             if (param_refs.len != arg_refs.len or
-                proc_spec.hosted != null or
+                proc_spec.hosted.get() != null or
                 proc_spec.abi != .roc or
-                (proc_spec.runtime_ret_desc != null) != (self.runtime_ret_desc_ptr_slot != null) or
                 proc_spec.ret_layout != call.ret_layout or
                 self.early_return_ret_layout != call.ret_layout)
             {
@@ -14068,11 +14107,26 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 );
             }
 
+            const moved = try self.allocator.alloc(i32, if (call.frame_call == .relocate) arg_refs.len else 0);
+            defer self.allocator.free(moved);
+            const carry_arg: ?i32 = switch (call.frame_call) {
+                .ordinary => base.invariant("LIR/codegen invariant violated: an ordinary call reached frame replacement", .{}),
+                .forward => null,
+                .transfer => self.carry_slot.?,
+                .relocate => try self.emitTailCarry(arg_refs, param_refs, moved),
+            };
+
             const arg_infos_start = self.scratch_arg_infos.top();
             defer self.scratch_arg_infos.clearFrom(arg_infos_start);
             for (0..arg_refs.len) |i| {
                 const arg_ref = GuardedList.at(arg_refs, i);
-                const expected_layout = self.localLayout(GuardedList.at(param_refs, i));
+                const param_ref = GuardedList.at(param_refs, i);
+                const expected_layout = self.localLayout(param_ref);
+                if (self.localDyn(param_ref) != null) {
+                    const address = if (call.frame_call == .relocate) moved[i] else self.localSlot(arg_ref);
+                    try self.scratch_arg_infos.append(.{ .loc = self.stackLocationForLayout(expected_layout, address), .layout_idx = expected_layout, .num_regs = 1 });
+                    continue;
+                }
                 const raw_arg_loc = try self.emitValueLocal(arg_ref);
                 const exact = try self.requireArgumentLocationToLayout(raw_arg_loc, self.localLayout(arg_ref), expected_layout, "tail_call.arg");
                 const arg_loc = self.coerceImmediateToLayout(exact, expected_layout);
@@ -14082,14 +14136,23 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     .num_regs = self.calcArgRegCount(arg_loc, expected_layout),
                 });
             }
-            // The callee writes its result descriptor where this procedure's
-            // caller asked for this procedure's.
-            if (self.runtime_ret_desc_ptr_slot) |pointer_slot| {
+            if (proc_spec.dyn_result.get()) |callee_result| {
+                // The callee writes its result where this procedure's caller
+                // asked for this procedure's.
+                const own_result = self.current_dyn_result orelse base.invariant("LIR/codegen invariant violated: frame-replacing call with a dynamic result from a procedure without one", .{});
                 try self.scratch_arg_infos.append(.{
-                    .loc = self.stackLocationForLayout(.opaque_ptr, pointer_slot),
-                    .layout_idx = .opaque_ptr,
+                    .loc = self.local_locations.get(localKey(own_result)).?,
+                    .layout_idx = self.localLayout(callee_result),
                     .num_regs = 1,
                 });
+            }
+            if (carry_arg) |slot| {
+                try self.scratch_arg_infos.append(.{ .loc = self.stackLocationForLayout(.opaque_ptr, slot), .layout_idx = .opaque_ptr, .num_regs = 1 });
+            }
+            if (proc_spec.takesPendingCell()) {
+                // The callee leaves its pending call where this procedure's
+                // caller waits for this procedure's.
+                try self.scratch_arg_infos.append(.{ .loc = self.stackLocationForLayout(.opaque_ptr, self.pendingCellSlot()), .layout_idx = .opaque_ptr, .num_regs = 1 });
             }
             const arg_infos = self.scratch_arg_infos.sliceFromStart(arg_infos_start);
 
@@ -14115,6 +14178,8 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     try self.freezeCallArg(info, pbp_plan.slice[i]);
             }
 
+            if (call.frame_call != .transfer) try self.emitFreeCarry();
+
             // The callee's block is staged in this frame and moved into place
             // only once nothing else in the frame is needed: the two can
             // overlap when the callee's block is larger than this procedure's.
@@ -14139,8 +14204,11 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                         pointee_offset += @intCast(self.pointeeBlockBytes(info.layout_idx.?));
                         continue;
                     }
-                    if (comptime target.toCpuArch() == .aarch64) {
-                        if (self.argNeedsI128Abi(info.loc, info.layout_idx) and reg_idx < max_arg_regs and reg_idx % 2 != 0) reg_idx += 1;
+                    switch (isa) {
+                        .aarch64 => {
+                            if (self.argNeedsI128Abi(info.loc, info.layout_idx) and reg_idx < max_arg_regs and reg_idx % 2 != 0) reg_idx += 1;
+                        },
+                        .x86_64 => {},
                     }
                     if (reg_idx + info.num_regs <= max_arg_regs) {
                         reg_idx += info.num_regs;
@@ -14174,8 +14242,11 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                         pointee_offset += @intCast(self.pointeeBlockBytes(info.layout_idx.?));
                         continue;
                     }
-                    if (comptime target.toCpuArch() == .aarch64) {
-                        if (self.argNeedsI128Abi(info.loc, info.layout_idx) and reg_idx < max_arg_regs and reg_idx % 2 != 0) reg_idx += 1;
+                    switch (isa) {
+                        .aarch64 => {
+                            if (self.argNeedsI128Abi(info.loc, info.layout_idx) and reg_idx < max_arg_regs and reg_idx % 2 != 0) reg_idx += 1;
+                        },
+                        .x86_64 => {},
                     }
                     if (reg_idx + info.num_regs > max_arg_regs) {
                         reg_idx = max_arg_regs;
@@ -14194,72 +14265,134 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             }
 
             const proc = try self.compiledProcForId(call.proc);
-            if (comptime target.toCpuArch() == .aarch64) {
-                // The save area sits at the bottom of the frame, below the
-                // staging slot, so the block can move before the registers it
-                // holds are restored. Copying from the top down is correct
-                // when the destination overlaps the staging slot from above.
-                var remaining = callee_pop;
-                while (remaining > 0) {
-                    remaining -= 8;
-                    try self.emitLoad(.w64, scratch_reg, frame_ptr, staging + remaining);
-                    try self.emitStore(.w64, self.callerStackArgBaseReg(), delta + remaining, scratch_reg);
-                }
-                try self.codegen.emitLoadImm(tail_call_delta_reg, delta);
-                const anchor = self.codegen.currentOffset();
-                if (proc.code_start == unresolved_proc_code_start) {
-                    try self.codegen.emit.pcRelAddrSequence(tail_call_target_reg, .IP0, 0, 0, false);
-                    try self.pending_proc_addrs.append(self.allocator, .{ .instr_offset = anchor, .target_proc = call.proc });
-                } else {
-                    try self.emitAarch64PcRelAddress(tail_call_target_reg, .IP0, anchor, proc.code_start);
-                    try self.internal_addr_patches.append(self.allocator, .{ .instr_offset = anchor, .target_offset = proc.code_start });
-                    try self.code_refs.append(self.allocator, .{ .site = anchor, .form = .addr, .target = .{ .proc = proc.id } });
-                }
-                try self.tail_exit_patches.append(self.allocator, try self.codegen.emitJump());
-            } else {
-                // Restore the callee-saved registers through the shared
-                // sequence emitted after the body, which returns here.
-                try self.tail_exit_patches.append(self.allocator, self.codegen.currentOffset());
-                try self.codegen.emit.call(@bitCast(@as(i32, 0)));
-                if (own_pop == 0 and callee_pop == 0) {
-                    try self.codegen.emit.movRegReg(.w64, .RSP, .RBP);
-                    try self.codegen.emit.popReg(.RBP);
-                } else {
-                    // The callee's block ends where this procedure's does, so
-                    // its return address sits `delta` bytes above this one's.
-                    // The saved frame pointer and return address are read
-                    // before the block moves over them.
-                    try self.codegen.emit.movRegMem(.w64, .R10, .RBP, 8);
-                    try self.codegen.emit.movRegMem(.w64, .RAX, .RBP, 0);
+            switch (isa) {
+                .aarch64 => {
+                    // The save area sits at the bottom of the frame, below the
+                    // staging slot, so the block can move before the registers it
+                    // holds are restored. Copying from the top down is correct
+                    // when the destination overlaps the staging slot from above.
                     var remaining = callee_pop;
                     while (remaining > 0) {
                         remaining -= 8;
-                        try self.codegen.emit.movRegMem(.w64, .R11, .RBP, staging + remaining);
-                        try self.codegen.emit.movMemReg(.w64, .RBP, incoming_stack_arg_base_offset + delta + remaining, .R11);
+                        try self.emitLoad(.w64, scratch_reg, frame_ptr, staging + remaining);
+                        try self.emitStore(.w64, self.callerStackArgBaseReg(), delta + remaining, scratch_reg);
                     }
-                    try self.codegen.emit.leaRegMem(.RSP, .RBP, 8 + delta);
-                    try self.codegen.emit.movMemReg(.w64, .RSP, 0, .R10);
-                    try self.codegen.emit.movRegReg(.w64, .RBP, .RAX);
-                }
-                if (proc.code_start == unresolved_proc_code_start) {
-                    try self.emitPendingProcAddress(call.proc, tail_call_target_reg);
-                } else {
-                    try self.emitInternalCodeAddress(.{ .proc = proc.id }, proc.code_start, tail_call_target_reg);
-                }
-                try self.codegen.emit.jmpReg(tail_call_target_reg);
+                    try self.codegen.emitLoadImm(tail_call_delta_reg, delta);
+                    const anchor = self.codegen.currentOffset();
+                    if (proc.code_start.get()) |code_start| {
+                        try self.emitAarch64PcRelAddress(tail_call_target_reg, .IP0, anchor, code_start);
+                        try self.internal_addr_patches.append(self.allocator, .{ .instr_offset = anchor, .target_offset = code_start });
+                        try self.code_refs.append(self.allocator, .{ .site = anchor, .form = .addr, .target = .{ .proc = proc.id } });
+                    } else {
+                        try self.codegen.emit.pcRelAddrSequence(tail_call_target_reg, .IP0, 0, 0, false);
+                        try self.pending_proc_addrs.append(self.allocator, .{ .instr_offset = anchor, .target_proc = call.proc });
+                    }
+                    try self.tail_exit_patches.append(self.allocator, try self.codegen.emitJump());
+                },
+                .x86_64 => {
+                    // Restore the callee-saved registers through the shared
+                    // sequence emitted after the body, which returns here.
+                    try self.tail_exit_patches.append(self.allocator, self.codegen.currentOffset());
+                    try self.codegen.emit.call(@bitCast(@as(i32, 0)));
+                    if (own_pop == 0 and callee_pop == 0) {
+                        try self.codegen.emit.movRegReg(.w64, .RSP, .RBP);
+                        try self.codegen.emit.popReg(.RBP);
+                    } else {
+                        // The callee's block ends where this procedure's does, so
+                        // its return address sits `delta` bytes above this one's.
+                        // The saved frame pointer and return address are read
+                        // before the block moves over them.
+                        try self.codegen.emit.movRegMem(.w64, .R10, .RBP, 8);
+                        try self.codegen.emit.movRegMem(.w64, .RAX, .RBP, 0);
+                        var remaining = callee_pop;
+                        while (remaining > 0) {
+                            remaining -= 8;
+                            try self.codegen.emit.movRegMem(.w64, .R11, .RBP, staging + remaining);
+                            try self.codegen.emit.movMemReg(.w64, .RBP, incoming_stack_arg_base_offset + delta + remaining, .R11);
+                        }
+                        try self.codegen.emit.leaRegMem(.RSP, .RBP, 8 + delta);
+                        try self.codegen.emit.movMemReg(.w64, .RSP, 0, .R10);
+                        try self.codegen.emit.movRegReg(.w64, .RBP, .RAX);
+                    }
+                    if (proc.code_start.get()) |code_start| {
+                        try self.emitInternalCodeAddress(.{ .proc = proc.id }, code_start, tail_call_target_reg);
+                    } else {
+                        try self.emitPendingProcAddress(call.proc, tail_call_target_reg);
+                    }
+                    try self.codegen.emit.jmpReg(tail_call_target_reg);
+                },
             }
+        }
+
+        /// Copy the bytes of every argument a frame-replacing call passes to
+        /// a dynamic parameter into one fresh carry, each at a 16-byte
+        /// aligned offset, and record each copy's address in a frame slot
+        /// (`moved[i]` for argument `i`). Returns the slot holding the carry.
+        fn emitTailCarry(self: *Self, arg_refs: anytype, param_refs: anytype, moved: []i32) Allocator.Error!i32 {
+            const cursor, const desc_reg, const size = try self.allocTempGenerals(3);
+            try self.codegen.emitLoadImm(cursor, 0);
+            for (0..arg_refs.len) |i| {
+                if (self.localDyn(GuardedList.at(param_refs, i)) == null) continue;
+                const arg_ref = GuardedList.at(arg_refs, i);
+                if (self.localDyn(arg_ref)) |dyn| {
+                    try self.emitLoad(.w64, desc_reg, frame_ptr, self.localSlot(dyn.desc));
+                    try self.emitLoad(.w32, size, desc_reg, desc_size_offset);
+                } else {
+                    try self.codegen.emitLoadImm(size, self.getLayoutSize(self.localLayout(arg_ref)));
+                }
+                moved[i] = self.codegen.allocStackSlot(8);
+                try self.emitStore(.w64, frame_ptr, moved[i], cursor);
+                try self.emitAddImm(size, size, 15);
+                try self.codegen.emitLoadImm(desc_reg, -16);
+                try self.codegen.emitAnd(.w64, size, size, desc_reg);
+                try self.codegen.emitAdd(.w64, cursor, cursor, size);
+            }
+            const total = self.codegen.allocStackSlot(8);
+            try self.emitStore(.w64, frame_ptr, total, cursor);
+            self.freeGenerals(.{ size, desc_reg, cursor });
+
+            const carry = self.codegen.allocStackSlot(8);
+            {
+                var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                defer builder.deinit();
+                try builder.addMemArg(frame_ptr, total);
+                try self.callBoxyRuntime(&builder, "roc_desc_carry_alloc");
+                try self.emitStore(.w64, frame_ptr, carry, ret_reg_0);
+            }
+
+            for (0..arg_refs.len) |i| {
+                if (self.localDyn(GuardedList.at(param_refs, i)) == null) continue;
+                const arg_ref = GuardedList.at(arg_refs, i);
+                const address, const offset = try self.allocTempGenerals(2);
+                try self.emitLoad(.w64, address, frame_ptr, carry);
+                try self.emitLoad(.w64, offset, frame_ptr, moved[i]);
+                try self.codegen.emitAdd(.w64, address, address, offset);
+                try self.emitStore(.w64, frame_ptr, moved[i], address);
+                if (self.localDyn(arg_ref)) |dyn| {
+                    self.freeGenerals(.{ offset, address });
+                    try self.emitDescCopy(dyn.desc, .{ .dynamic = moved[i] }, arg_ref);
+                } else {
+                    const arg_size = self.getLayoutSize(self.localLayout(arg_ref));
+                    if (arg_size != 0) try self.copyChunked(offset, frame_ptr, self.localSlot(arg_ref), address, 0, arg_size);
+                    self.freeGenerals(.{ offset, address });
+                }
+            }
+            return carry;
         }
 
         /// Address of byte `offset` in the block this procedure's own argument
         /// block begins. A frame-replacing call's block begins `delta` bytes
         /// into it, which is negative when the callee's block is the larger.
         fn emitTailBlockAddress(self: *Self, dst: GeneralReg, offset: i32) Allocator.Error!void {
-            if (comptime target.toCpuArch() == .aarch64) {
-                const block_base = self.callerStackArgBaseReg();
-                try self.codegen.emitLoadImm(dst, offset);
-                try self.codegen.emit.addRegRegReg(.w64, dst, block_base, dst);
-            } else {
-                try self.codegen.emit.leaRegMem(dst, frame_ptr, incoming_stack_arg_base_offset + offset);
+            switch (isa) {
+                .aarch64 => {
+                    const block_base = self.callerStackArgBaseReg();
+                    try self.codegen.emitLoadImm(dst, offset);
+                    try self.codegen.emit.addRegRegReg(.w64, dst, block_base, dst);
+                },
+                .x86_64 => {
+                    try self.codegen.emit.leaRegMem(dst, frame_ptr, incoming_stack_arg_base_offset + offset);
+                },
             }
         }
 
@@ -14267,43 +14400,12 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             self: *Self,
             closure_local: LocalId,
             call_args: LocalSpan,
-            arg_layouts_span: lir.LIR.BoxySpan,
-            arg_descs: LocalSpan,
-            arg_desc_keys: lir.LIR.BoxySpan,
             arg_plan: lir.LIR.ErasedCallArgsPlanId,
             ret_layout: layout.Idx,
-            result_desc: ?lir.LIR.BoxyDescRef,
-            out_desc: ?LocalId,
             reuse_closure: bool,
             deferred: bool,
         ) Allocator.Error!ValueLocation {
             try self.spillAllVectorLocals();
-            // Resolve the result descriptor first: descriptor resolution can
-            // itself emit calls, which must not happen while temporary
-            // registers hold the closure, arguments, or capture pointer.
-            const result_desc_slot: ?i32 = if (result_desc) |ref| try self.boxyDescRefToSlot(ref) else null;
-            const arg_desc_refs = self.store.getLocalSpan(arg_descs);
-            if (builtin.mode == .debug and arg_desc_refs.len != arg_desc_keys.len) {
-                base.invariant(
-                    "Dev/codegen invariant violated: erased call passed {d} descriptors but {d} descriptor keys",
-                    .{ arg_desc_refs.len, arg_desc_keys.len },
-                );
-            }
-            const arg_descs_slot = if (arg_desc_refs.len == 0)
-                0
-            else
-                self.codegen.allocStackSlot(@intCast(arg_desc_refs.len * @sizeOf(usize)));
-            for (0..arg_desc_refs.len) |desc_index| {
-                const desc_local = GuardedList.at(arg_desc_refs, desc_index);
-                const desc_reg = try self.ensureInGeneralReg(try self.emitValueLocal(desc_local));
-                try self.emitStore(
-                    .w64,
-                    frame_ptr,
-                    arg_descs_slot + @as(i32, @intCast(desc_index * @sizeOf(usize))),
-                    desc_reg,
-                );
-                self.codegen.freeGeneral(desc_reg);
-            }
             const closure_layout = self.localLayout(closure_local);
             const runtime_closure_layout = self.runtimeRepresentationLayoutIdx(closure_layout);
             const closure_layout_val = self.layout_store.getLayout(runtime_closure_layout);
@@ -14365,105 +14467,67 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             const runtime_ret_layout = self.runtimeRepresentationLayoutIdx(ret_layout);
             const ret_size = self.layout_store.layoutSizeAlign(self.layout_store.getLayout(runtime_ret_layout)).size;
             const ret_buffer_offset = if (ret_size == 0) 0 else self.codegen.allocStackSlot(ret_size);
-            const out_desc_slot = self.codegen.allocStackSlot(8);
-
-            // Load the closure's function pointer into a stack slot so the
-            // wrapper call's argument shuffling cannot clobber it.
-            const fn_ptr_slot = self.codegen.allocStackSlot(8);
-            {
-                const closure_reg = try self.allocTempGeneral();
-                try self.emitLoad(.w64, closure_reg, frame_ptr, closure_ptr_slot);
-                const fn_reg = try self.allocTempGeneral();
-                try self.emitLoad(.w64, fn_reg, closure_reg, 0);
-                try self.emitStore(.w64, frame_ptr, fn_ptr_slot, fn_reg);
-                self.freeGenerals(.{ closure_reg, fn_reg });
-            }
-
-            if (deferred) {
-                // The runtime records the call; whoever awaits this
-                // procedure's result makes it. The statement's target holds
-                // no value until then, so its storage is left as allocated.
-                var defer_builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-                defer defer_builder.deinit();
-                var defer_runtime_regs: RuntimeRefRegs = .{};
-                try defer_builder.addMemArg(frame_ptr, fn_ptr_slot);
-                try defer_builder.addMemArg(frame_ptr, closure_ptr_slot);
-                try defer_builder.addMemArg(frame_ptr, capture_stack_offset);
-                if (arg_refs.len == 0) {
-                    try defer_builder.addImmArg(0);
-                    try defer_builder.addImmArg(0);
-                } else {
-                    try defer_builder.addLeaArg(frame_ptr, args_slot);
-                    try defer_builder.addImmArg(@intCast(plan.size));
-                }
-                if (arg_desc_refs.len == 0)
-                    try defer_builder.addImmArg(0)
-                else
-                    try defer_builder.addLeaArg(frame_ptr, arg_descs_slot);
-                try defer_builder.addImmArg(arg_desc_keys.start);
-                try defer_builder.addImmArg(arg_desc_keys.len);
-                try self.addErasedArgLayoutsArgs(&defer_builder, &defer_runtime_regs, arg_layouts_span);
-                if (result_desc_slot) |s| try defer_builder.addMemArg(frame_ptr, s) else try defer_builder.addImmArg(0);
-                try self.addRuntimeLayoutArg(&defer_builder, &defer_runtime_regs, runtime_ret_layout);
-                try self.callBoxyBuiltin(&defer_builder, .defer_erased);
-                defer_runtime_regs.release(self);
-                if (out_desc) |local| try self.bindAssignedLocal(local, .{ .immediate_i64 = 0 });
-                return if (ret_size == 0)
-                    .{ .immediate_i64 = 0 }
-                else
-                    self.stackLocationForLayout(runtime_ret_layout, ret_buffer_offset);
-            }
-
-            // The shared erased-call runtime reconciles the producer-owned
-            // call-site argument layouts with the registered worker layouts,
-            // then materializes the worker result into the expected layout.
-            // Host-provided callables are unregistered and already implement
-            // the call site's public ABI.
             var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
             defer builder.deinit();
-            var runtime_regs: RuntimeRefRegs = .{};
-            try builder.addMemArg(frame_ptr, fn_ptr_slot);
-            if (ret_size == 0) {
-                try builder.addImmArg(0);
-            } else {
-                try builder.addLeaArg(frame_ptr, ret_buffer_offset);
-            }
-            if (arg_refs.len == 0) {
-                try builder.addImmArg(0);
-            } else {
-                try builder.addLeaArg(frame_ptr, args_slot);
-            }
-            try builder.addMemArg(frame_ptr, capture_stack_offset);
-            if (reuse_closure) {
+            const fn_slot = self.codegen.allocStackSlot(8);
+            const reg = try self.allocTempGeneral();
+            try self.emitLoad(.w64, reg, frame_ptr, closure_ptr_slot);
+            try self.emitLoad(.w64, reg, reg, 0);
+            try self.emitStore(.w64, frame_ptr, fn_slot, reg);
+            self.codegen.freeGeneral(reg);
+            if (deferred) try builder.addMemArg(frame_ptr, self.pendingCellSlot());
+            try builder.addMemArg(frame_ptr, fn_slot);
+            if (deferred) {
                 try builder.addMemArg(frame_ptr, closure_ptr_slot);
+                if (arg_refs.len == 0) try builder.addImmArg(0) else try builder.addLeaArg(frame_ptr, args_slot);
+                try builder.addImmArg(plan.size);
+                try builder.addImmArg(@intFromBool(reuse_closure));
+                try self.callBuiltin(&builder, .native_callable_defer);
             } else {
-                try builder.addImmArg(0);
+                if (ret_size == 0) try builder.addImmArg(0) else try builder.addLeaArg(frame_ptr, ret_buffer_offset);
+                if (arg_refs.len == 0) try builder.addImmArg(0) else try builder.addLeaArg(frame_ptr, args_slot);
+                try builder.addMemArg(frame_ptr, capture_stack_offset);
+                if (reuse_closure) try builder.addMemArg(frame_ptr, closure_ptr_slot) else try builder.addImmArg(0);
+                try self.callBuiltin(&builder, .native_callable_call);
             }
-            try builder.addLeaArg(frame_ptr, out_desc_slot);
-            if (result_desc_slot) |s| try builder.addMemArg(frame_ptr, s) else try builder.addImmArg(0);
-            try self.addRuntimeLayoutArg(&builder, &runtime_regs, runtime_ret_layout);
-            if (arg_desc_refs.len == 0)
-                try builder.addImmArg(0)
-            else
-                try builder.addLeaArg(frame_ptr, arg_descs_slot);
-            try builder.addImmArg(arg_desc_keys.start);
-            try builder.addImmArg(arg_desc_keys.len);
-            try self.addErasedArgLayoutsArgs(&builder, &runtime_regs, arg_layouts_span);
-            try self.callBoxyBuiltin(&builder, .call_erased);
-            runtime_regs.release(self);
+            return if (ret_size == 0) .{ .immediate_i64 = 0 } else self.stackLocationForLayout(runtime_ret_layout, ret_buffer_offset);
+        }
 
-            if (out_desc) |local| {
-                try self.bindAssignedLocal(
-                    local,
-                    self.stackLocationForLayout(self.localLayout(local), out_desc_slot),
-                );
+        /// The slot holding the address of this procedure's pending cell.
+        fn pendingCellSlot(self: *const Self) i32 {
+            return self.pending_cell_slot orelse base.invariant("LIR/codegen invariant violated: a statement that can leave an erased call pending in a procedure without a pending cell", .{});
+        }
+
+        /// Give this procedure an empty pending cell in its frame. When
+        /// `invocation` holds the erased ABI's last argument and that names
+        /// the cell of the runtime that invoked this procedure, the runtime's
+        /// cell is used instead, and `caller_drives_slot` records that the
+        /// runtime makes the calls left in it.
+        fn emitOwnPendingCell(self: *Self, invocation: ?i32) Allocator.Error!void {
+            const word = @sizeOf(u64);
+            const cell = self.codegen.allocStackSlot(builtins.native_callable.pendingByteSize(word));
+            const slot = self.codegen.allocStackSlot(word);
+            const reg = try self.allocTempGeneral();
+            try self.codegen.emitLoadImm(reg, 0);
+            for (0..builtins.native_callable.zeroed_words) |i| {
+                try self.emitStore(.w64, frame_ptr, cell + @as(i32, @intCast(i * word)), reg);
             }
-
-            const result: ValueLocation = if (ret_size == 0)
-                .{ .immediate_i64 = 0 }
-            else
-                self.stackLocationForLayout(runtime_ret_layout, ret_buffer_offset);
-            return result;
+            try self.emitLeaStack(reg, cell);
+            try self.emitStore(.w64, frame_ptr, slot, reg);
+            self.codegen.freeGeneral(reg);
+            self.pending_cell_slot = slot;
+            const out_slot = invocation orelse return;
+            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+            defer builder.deinit();
+            try builder.addMemArg(frame_ptr, out_slot);
+            try self.callBuiltin(&builder, .native_callable_caller_cell);
+            const flag_slot = self.codegen.allocStackSlot(word);
+            try self.emitStore(.w64, frame_ptr, flag_slot, ret_reg_0);
+            self.caller_drives_slot = flag_slot;
+            try self.emitCmpImm(ret_reg_0, 0);
+            const own = try self.emitJumpIfEqual();
+            try self.emitStore(.w64, frame_ptr, slot, ret_reg_0);
+            try self.codegen.patchJump(own, self.codegen.currentOffset());
         }
 
         /// Run the erased calls a callee left pending, as the tail-drive pass
@@ -14474,51 +14538,14 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             drive: lir.LIR.PendingDrive,
             value_loc: ValueLocation,
             value_layout: layout.Idx,
-            result_desc: ?lir.LIR.BoxyDescRef,
-            out_desc: ?LocalId,
         ) Allocator.Error!ValueLocation {
             if (!drive.canDriveHere()) return value_loc;
             try self.spillAllVectorLocals();
-            const result_desc_slot: ?i32 = if (result_desc) |ref| try self.boxyDescRefToSlot(ref) else null;
             const runtime_layout = self.runtimeRepresentationLayoutIdx(value_layout);
             const size = self.layout_store.layoutSizeAlign(self.layout_store.getLayout(runtime_layout)).size;
             const result_slot = if (size == 0) 0 else self.codegen.allocStackSlot(size);
             if (size > 0) try self.copyBytesToStackOffset(result_slot, value_loc, size);
-            // The descriptor a pending call returns replaces the statement's
-            // own, which stays in place when nothing is pending.
-            const out_desc_slot = self.codegen.allocStackSlot(8);
-            if (out_desc) |local| {
-                try self.copyBytesToStackOffset(out_desc_slot, try self.emitValueLocal(local), 8);
-            }
-
-            var skip_patch: ?usize = null;
-            if (drive == .unless_caller_drives) {
-                const flag_slot = self.caller_drives_slot orelse
-                    std.debug.panic("Dev/codegen invariant violated: procedure reads a caller-drives flag it never recorded", .{});
-                const flag_reg = try self.allocTempGeneral();
-                // The runtime returns one byte; the rest of the slot is unspecified.
-                try self.emitLoadW8(flag_reg, frame_ptr, flag_slot);
-                try self.emitCmpImm(flag_reg, 0);
-                self.codegen.freeGeneral(flag_reg);
-                skip_patch = try self.emitJumpIfNotEqual();
-            }
-            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-            defer builder.deinit();
-            var runtime_regs: RuntimeRefRegs = .{};
-            if (size == 0) {
-                try builder.addImmArg(0);
-            } else {
-                try builder.addLeaArg(frame_ptr, result_slot);
-            }
-            try builder.addLeaArg(frame_ptr, out_desc_slot);
-            if (result_desc_slot) |slot| try builder.addMemArg(frame_ptr, slot) else try builder.addImmArg(0);
-            try self.addRuntimeLayoutArg(&builder, &runtime_regs, runtime_layout);
-            try self.callBoxyBuiltin(&builder, .drive_pending);
-            runtime_regs.release(self);
-            if (skip_patch) |patch| try self.codegen.patchJump(patch, self.codegen.currentOffset());
-            if (out_desc) |local| {
-                try self.bindAssignedLocal(local, self.stackLocationForLayout(self.localLayout(local), out_desc_slot));
-            }
+            try self.emitDriveInto(drive, if (size == 0) .zero_sized else .{ .closed = result_slot });
 
             return if (size == 0)
                 .{ .immediate_i64 = 0 }
@@ -14526,33 +14553,28 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 self.stackLocationForLayout(runtime_layout, result_slot);
         }
 
-        /// Return from the procedure without a value while an erased call is
-        /// pending, as the tail-drive pass marked the statement just emitted.
-        /// The caller makes the pending call and never reads this return.
-        fn emitReturnIfCallPending(self: *Self, pending: lir.LIR.PendingReturn) Allocator.Error!void {
+        /// Run the erased calls pending after a statement marked `drive`,
+        /// writing the last one's result to `ret`. Nothing is emitted for a
+        /// statement that never makes pending calls itself.
+        fn emitDriveInto(self: *Self, drive: lir.LIR.PendingDrive, ret: DynTarget) Allocator.Error!void {
+            if (!drive.canDriveHere()) return;
             try self.spillAllVectorLocals();
-            const result_desc_slot: ?i32 = if (pending.result_desc) |ref| try self.boxyDescRefToSlot(ref) else null;
-            const slot = self.codegen.allocStackSlot(8);
+            var skip_patch: ?usize = null;
+            if (drive == .unless_caller_drives) {
+                const flag_slot = self.caller_drives_slot orelse
+                    base.invariant("Dev/codegen invariant violated: procedure reads a caller-drives flag it never recorded", .{});
+                const flag_reg = try self.allocTempGeneral();
+                try self.emitLoad(.w64, flag_reg, frame_ptr, flag_slot);
+                try self.emitCmpImm(flag_reg, 0);
+                self.codegen.freeGeneral(flag_reg);
+                skip_patch = try self.emitJumpIfNotEqual();
+            }
             var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
             defer builder.deinit();
-            var runtime_regs: RuntimeRefRegs = .{};
-            if (result_desc_slot) |s| try builder.addMemArg(frame_ptr, s) else try builder.addImmArg(0);
-            const returned_layout = self.early_return_ret_layout orelse
-                std.debug.panic("Dev/codegen invariant violated: a procedure returning a pending call has no return layout", .{});
-            try self.addRuntimeLayoutArg(&builder, &runtime_regs, self.runtimeRepresentationLayoutIdx(returned_layout));
-            try builder.addImmArg(@intFromBool(pending.keeps_own_desc));
-            try self.callBoxyBuiltin(&builder, .return_pending);
-            runtime_regs.release(self);
-            try self.emitStore(.w64, frame_ptr, slot, ret_reg_0);
-            const flag_reg = try self.allocTempGeneral();
-            // The runtime returns one byte; the rest of the slot is unspecified.
-            try self.emitLoadW8(flag_reg, frame_ptr, slot);
-            try self.emitCmpImm(flag_reg, 1);
-            self.codegen.freeGeneral(flag_reg);
-            const continue_patch = try self.emitJumpIfNotEqual();
-            const return_patch = try self.codegen.emitJump();
-            try self.early_return_patches.append(self.allocator, return_patch);
-            try self.codegen.patchJump(continue_patch, self.codegen.currentOffset());
+            try builder.addMemArg(frame_ptr, self.pendingCellSlot());
+            if (ret == .zero_sized) try builder.addImmArg(0) else try addTargetArg(&builder, ret);
+            try self.callBuiltin(&builder, .native_callable_drive);
+            if (skip_patch) |patch| try self.codegen.patchJump(patch, self.codegen.currentOffset());
         }
 
         fn generatePackedErasedFn(
@@ -14562,10 +14584,13 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             target_layout: layout.Idx,
             capture_layout: ?layout.Idx,
             on_drop: lir.LIR.ErasedCallableOnDrop,
-            result_desc: ?lir.LIR.BoxyDescRef,
+            on_copy: lir.LIR.ErasedCallableOnDrop,
             reuse: ?LocalId,
             reuse_unique: bool,
+            /// The permanent slot of a frame packing (`stack_alloca_slots`).
+            frame_slot: ?i32,
         ) Allocator.Error!ValueLocation {
+            const frame = frame_slot != null;
             const target_layout_val = self.layout_store.getLayout(target_layout);
             if (builtin.mode == .debug and target_layout_val.tag != .erased_callable) {
                 base.invariant(
@@ -14591,8 +14616,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             }
             const capture_prefix_size: u32 = self.erased_capture_prefix;
             const base_capture_size: u32 = capture_prefix_size + capture_size;
-            const metadata_offset: u32 = @intCast(builtins.erased_callable.compilerMetadataOffset(base_capture_size));
-            const result_desc_slot: ?i32 = if (result_desc) |desc| try self.boxyDescRefToSlot(desc) else null;
 
             if (reuse) |reuse_local| {
                 // The statement consumes `reuse_local` (an existing boxed erased
@@ -14605,8 +14628,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 // allocation in place when uniqueness permits (running the old
                 // capture's drop callback first) and otherwise allocates a fresh
                 // payload and decrefs the shared old one.
-                const total_capture_size: u32 = metadata_offset + @sizeOf(builtins.erased_callable.CompilerMetadata);
-                const capture_src_slot = self.codegen.allocStackSlot(total_capture_size);
+                const capture_src_slot = self.codegen.allocStackSlot(base_capture_size);
 
                 if (self.hotReloadEnabled()) {
                     var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
@@ -14627,6 +14649,9 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                         original_on_drop_reg,
                     );
                     self.codegen.freeGeneral(original_on_drop_reg);
+                    const original_on_copy_reg = try self.materializeErasedCallableOnDrop(on_copy);
+                    try self.emitStore(.w64, frame_ptr, capture_src_slot + @as(i32, @intCast(@offsetOf(builtins.erased_callable.HotReloadCaptureHeader, "original_on_copy"))), original_on_copy_reg);
+                    self.codegen.freeGeneral(original_on_copy_reg);
                 }
 
                 if (capture) |capture_local| {
@@ -14652,27 +14677,14 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     }
                 }
 
-                const metadata_result_desc = try self.allocTempGeneral();
-                if (result_desc_slot) |slot|
-                    try self.emitLoad(.w64, metadata_result_desc, frame_ptr, slot)
-                else
-                    try self.codegen.emitLoadImm(metadata_result_desc, 0);
-                try self.emitStore(
-                    .w64,
-                    frame_ptr,
-                    capture_src_slot + @as(i32, @intCast(metadata_offset)),
-                    metadata_result_desc,
-                );
-                self.codegen.freeGeneral(metadata_result_desc);
-
                 const proc_addr_slot = self.codegen.allocStackSlot(8);
                 {
                     const proc_addr = try self.allocTempGeneral();
                     const proc = try self.compiledProcForId(proc_id);
-                    if (proc.code_start == unresolved_proc_code_start)
-                        try self.emitPendingProcAddress(proc_id, proc_addr)
+                    if (proc.code_start.get()) |code_start|
+                        try self.emitInternalCodeAddress(.{ .proc = proc.id }, code_start, proc_addr)
                     else
-                        try self.emitInternalCodeAddress(.{ .proc = proc.id }, proc.code_start, proc_addr);
+                        try self.emitPendingProcAddress(proc_id, proc_addr);
                     try self.emitStore(.w64, frame_ptr, proc_addr_slot, proc_addr);
                     self.codegen.freeGeneral(proc_addr);
                 }
@@ -14711,27 +14723,42 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     try builder.addMemArg(frame_ptr, proc_addr_slot);
                     try builder.addMemArg(frame_ptr, on_drop_slot);
                     try builder.addLeaArg(frame_ptr, capture_src_slot);
-                    try builder.addImmArg(@intCast(total_capture_size));
+                    try builder.addImmArg(@intCast(base_capture_size));
                     try builder.addImmArg(@backingInt(update_mode));
                     try self.callBuiltin(&builder, .erased_callable_repack);
                 }
-                return try self.scalarRetReg();
+                const result = try self.scalarRetReg();
+                try self.writeErasedCaptureMetadata(try self.ensureInGeneralReg(result), base_capture_size, on_copy);
+                return result;
             }
 
-            const payload_size = builtins.erased_callable.compilerPayloadSize(base_capture_size);
+            const payload_size = builtins.erased_callable.payloadSize(base_capture_size);
             const heap_ptr_slot: i32 = self.codegen.allocStackSlot(8);
 
-            {
+            if (frame_slot) |storage_slot| {
+                // The callable lives in the statement's permanent slot,
+                // 16-byte aligned, whose refcount word is the frame marker.
+                const prefix: i32 = builtins.erased_callable.payload_alignment;
+                const reg = try self.allocTempGeneral();
+                try self.codegen.emitLoadImm(reg, builtins.utils.REFCOUNT_FRAME);
+                try self.emitStore(.w64, frame_ptr, storage_slot + prefix - 8, reg);
+                try self.emitAddPtrImmAny(reg, frame_ptr, storage_slot + prefix);
+                try self.emitStore(.w64, frame_ptr, heap_ptr_slot, reg);
+                self.codegen.freeGeneral(reg);
+            } else {
                 var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
                 defer builder.deinit();
                 try builder.addImmArg(@intCast(payload_size));
                 try builder.addImmArg(builtins.erased_callable.payload_alignment);
                 try builder.addImmArg(if (builtins.erased_callable.allocation_has_refcounted_children) 1 else 0);
                 try self.callBuiltin(&builder, .allocate_with_refcount);
+                try self.emitStore(.w64, frame_ptr, heap_ptr_slot, ret_reg_0);
             }
-            try self.emitStore(.w64, frame_ptr, heap_ptr_slot, ret_reg_0);
 
-            const hot_reload_code_ref_slot: ?i32 = if (self.hotReloadEnabled()) blk: {
+            // A frame callable holds no code reference of its own: it never
+            // outlives the frame that built it, whose code image the
+            // hot-reload entry holds, so its header's code reference is null.
+            const hot_reload_code_ref_slot: ?i32 = if (self.hotReloadEnabled() and !frame) blk: {
                 var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
                 defer builder.deinit();
                 try self.callBuiltin(&builder, .hot_reload_retain_current);
@@ -14746,10 +14773,10 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
             const proc_addr = try self.allocTempGeneral();
             const proc = try self.compiledProcForId(proc_id);
-            if (proc.code_start == unresolved_proc_code_start)
-                try self.emitPendingProcAddress(proc_id, proc_addr)
+            if (proc.code_start.get()) |code_start|
+                try self.emitInternalCodeAddress(.{ .proc = proc.id }, code_start, proc_addr)
             else
-                try self.emitInternalCodeAddress(.{ .proc = proc.id }, proc.code_start, proc_addr);
+                try self.emitPendingProcAddress(proc_id, proc_addr);
             try self.emitStore(.w64, heap_ptr, 0, proc_addr);
             self.codegen.freeGeneral(proc_addr);
 
@@ -14759,9 +14786,12 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 try self.emitStore(.w64, heap_ptr, @intCast(@sizeOf(usize)), hot_drop_reg);
                 self.codegen.freeGeneral(hot_drop_reg);
 
-                if (hot_reload_code_ref_slot) |slot| {
+                {
                     const code_ref_reg = try self.allocTempGeneral();
-                    try self.emitLoad(.w64, code_ref_reg, frame_ptr, slot);
+                    if (hot_reload_code_ref_slot) |slot|
+                        try self.emitLoad(.w64, code_ref_reg, frame_ptr, slot)
+                    else
+                        try self.codegen.emitLoadImm(code_ref_reg, 0);
                     try self.emitStore(
                         .w64,
                         heap_ptr,
@@ -14779,12 +14809,16 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     original_on_drop_reg,
                 );
                 self.codegen.freeGeneral(original_on_drop_reg);
+                const original_on_copy_reg = try self.materializeErasedCallableOnDrop(on_copy);
+                try self.emitStore(.w64, heap_ptr, @intCast(builtins.erased_callable.capture_offset + @offsetOf(builtins.erased_callable.HotReloadCaptureHeader, "original_on_copy")), original_on_copy_reg);
+                self.codegen.freeGeneral(original_on_copy_reg);
             } else {
                 const on_drop_reg = try self.materializeErasedCallableOnDrop(on_drop);
                 try self.emitStore(.w64, heap_ptr, @intCast(@sizeOf(usize)), on_drop_reg);
                 self.codegen.freeGeneral(on_drop_reg);
             }
 
+            try self.writeErasedCaptureMetadata(heap_ptr, base_capture_size, on_copy);
             if (capture) |capture_local| {
                 const layout_idx = capture_layout orelse unreachable; // the presence check at the top of generatePackedErasedFn pairs capture with capture_layout
                 const capture_loc = self.requireExactValueLocationToLayout(
@@ -14808,29 +14842,23 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 }
             }
 
-            const metadata_result_desc = try self.allocTempGeneral();
-            if (result_desc_slot) |slot|
-                try self.emitLoad(.w64, metadata_result_desc, frame_ptr, slot)
-            else
-                try self.codegen.emitLoadImm(metadata_result_desc, 0);
-            try self.emitStore(
-                .w64,
-                heap_ptr,
-                @intCast(builtins.erased_callable.capture_offset + metadata_offset + @offsetOf(builtins.erased_callable.CompilerMetadata, "result_desc")),
-                metadata_result_desc,
-            );
-            self.codegen.freeGeneral(metadata_result_desc);
-
-            // Record this worker's actual return layout under its runtime code
-            // address so an erased call whose site expects a different layout
-            // materializes the worker's result into that layout. The address is
-            // the same value stored at the closure's function-pointer field.
             self.codegen.freeGeneral(heap_ptr);
-            try self.emitErasedProcRegistration(proc_id, metadata_offset, capture_prefix_size);
 
             const result_reg = try self.allocTempGeneral();
             try self.emitLoad(.w64, result_reg, frame_ptr, heap_ptr_slot);
             return .{ .general_reg = result_reg };
+        }
+
+        fn writeErasedCaptureMetadata(self: *Self, ptr: GeneralReg, size: u32, on_copy: lir.LIR.ErasedCallableOnDrop) Allocator.Error!void {
+            const reg = if (self.hotReloadEnabled()) blk: {
+                const result = try self.allocTempGeneral();
+                try self.emitBuiltinAddress(result, .hot_reload_erased_callable_copy);
+                break :blk result;
+            } else try self.materializeErasedCallableOnDrop(on_copy);
+            try self.emitStore(.w64, ptr, @intCast(@offsetOf(builtins.erased_callable.Payload, "on_copy")), reg);
+            try self.codegen.emitLoadImm(reg, size);
+            try self.emitStore(.w64, ptr, @intCast(@offsetOf(builtins.erased_callable.Payload, "capture_size")), reg);
+            self.codegen.freeGeneral(reg);
         }
 
         fn materializeErasedCallableOnDrop(
@@ -14853,26 +14881,13 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                         try self.scheduleRcHelper(helper);
                     }
                 },
-                .boxy_capture => |drop| {
-                    const key = boxyCaptureDropKey(drop.capture_layout, drop.desc_field_offset);
-                    if (self.fragment_mode) {
-                        try self.rc_helper_scheduled.put(key, {});
-                        try self.emitPendingRcAddrKey(key, on_drop_reg);
-                    } else {
-                        const helper_offset = try self.compileSingleBoxyCaptureDropHelper(drop.capture_layout, drop.desc_field_offset);
-                        try self.emitInternalCodeAddress(.{ .rc_helper = key }, helper_offset, on_drop_reg);
-                    }
-                },
             }
             return on_drop_reg;
         }
 
-        /// The callee of a call made through the platform C ABI: a hosted
-        /// function, or the C-ABI entry of a procedure a linked object-cache
-        /// object provides.
+        /// A hosted callee reached through the platform C ABI.
         const CAbiCallee = union(enum) {
             hosted: lir.LIR.HostedProc,
-            entry: lir.ProcIdentity,
         };
 
         fn generateCAbiCall(
@@ -14913,16 +14928,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 }
             }
 
-            // A linked object-cache entry exists only in a linked object: an
-            // object output links it, a `roc run` image's shim resolves it by
-            // name in the host executable that links it, and a fragment
-            // compiled for either emits relocatable calls too.
-            const linked_output = self.generation_mode == .object_file or self.generation_mode == .shim_execution or
-                (self.fragment_mode and (self.fragment_source_mode == .object_file or self.fragment_source_mode == .shim_execution));
-            if (callee == .entry and !linked_output) {
-                base.invariant("{s}", .{"a C-ABI object-cache entry reached code that is not linked as an object"});
-            }
-
             // Native execution resolves the hosted symbol through the host
             // that will run the code; a host without it (compile-time
             // evaluation) makes every hosted call a crash.
@@ -14944,12 +14949,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
             // Lower the call to the platform C ABI (shared classifier, same as the LLVM
             // backend and interpreter trampoline).
-            const abi_target: layout.abi.Target = if (comptime target.toCpuArch() == .aarch64)
-                layout.abi.aarch64Target(target.toOsTag())
-            else if (comptime roc_target.isWindows())
-                .x86_64_windows
-            else
-                .x86_64_sysv;
+            const abi_target: layout.abi.Target = comptime machine_abi.cAbi();
             const lowered = layout.abi.lower(abi_alloc, self.layout_store, abi_target, arg_layouts, ret_layout, false) catch return error.OutOfMemory;
             const physical = layout.abi.assignPhysicalArgs(abi_alloc, self.layout_store, abi_target, lowered, arg_layouts) catch return error.OutOfMemory;
 
@@ -14958,9 +14958,14 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
             // sret: on x86 the indirect-result pointer is the first integer argument; on
             // aarch64 it is the dedicated x8 register, set just before the call.
-            const aarch64_sret = lowered.ret == .indirect and comptime target.toCpuArch() == .aarch64;
-            if (lowered.ret == .indirect and comptime target.toCpuArch() != .aarch64) {
-                try builder.setReturnByPointer(ret_slot);
+            // Not a cached isa test: every arm names that backend's answer.
+            const aarch64_sret = switch (isa) {
+                .aarch64 => lowered.ret == .indirect,
+                .x86_64 => false,
+            };
+            switch (isa) {
+                .x86_64 => if (lowered.ret == .indirect) try builder.setReturnByPointer(ret_slot),
+                .aarch64 => {},
             }
 
             for (physical.args, arg_offsets) |placement, arg_offset| {
@@ -15008,17 +15013,19 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             } else {
                 const symbol = switch (callee) {
                     .hosted => |hosted| try self.hostedSymbol(hosted.symbol),
-                    .entry => |identity| symbol: {
-                        var name: [lir.ProcIdentity.symbol_name_len]u8 = undefined;
-                        break :symbol try self.internSymbolName(identity.writeCAbiEntryName(&name), .shared);
-                    },
                 };
                 try builder.callRelocatable(symbol, &self.codegen);
             }
 
             // Register-class return: store each result register into the return slot.
-            const hosted_ret_reg_0: GeneralReg = if (arch == .x86_64) .RAX else .X0;
-            const hosted_ret_reg_1: GeneralReg = if (arch == .x86_64) .RDX else .X1;
+            const hosted_ret_reg_0: GeneralReg = switch (isa) {
+                .x86_64 => .RAX,
+                .aarch64 => .X0,
+            };
+            const hosted_ret_reg_1: GeneralReg = switch (isa) {
+                .x86_64 => .RDX,
+                .aarch64 => .X1,
+            };
             switch (lowered.ret) {
                 .none, .indirect => {},
                 .registers => |registers| {
@@ -15058,57 +15065,66 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         /// register-class returns use xmm0..xmm1.
         fn emitHostedFloatResultStore(self: *Self, dst_off: i32, index: usize, size: u8) Allocator.Error!void {
             const freg = hostedFloatResultReg(index);
-            if (comptime target.toCpuArch() == .aarch64) {
-                switch (size) {
-                    4 => try self.codegen.emitStoreStackF32(dst_off, freg),
-                    8 => try self.codegen.emitStoreStackF64(dst_off, freg),
-                    16 => try self.codegen.emitStoreStackV128(dst_off, freg),
-                    else => base.invariant("LIR/codegen invariant violated: hosted float result piece has size {d}", .{size}),
-                }
-            } else {
-                switch (size) {
-                    4 => try self.codegen.emit.movssMemReg(frame_ptr, dst_off, freg),
-                    8 => try self.codegen.emit.movsdMemReg(frame_ptr, dst_off, freg),
-                    16 => try self.codegen.emit.movdquMemReg(frame_ptr, dst_off, freg),
-                    else => base.invariant("LIR/codegen invariant violated: hosted float result piece has size {d}", .{size}),
-                }
+            switch (isa) {
+                .aarch64 => {
+                    switch (size) {
+                        4 => try self.codegen.emitStoreStackF32(dst_off, freg),
+                        8 => try self.codegen.emitStoreStackF64(dst_off, freg),
+                        16 => try self.codegen.emitStoreStackV128(dst_off, freg),
+                        else => base.invariant("LIR/codegen invariant violated: hosted float result piece has size {d}", .{size}),
+                    }
+                },
+                .x86_64 => {
+                    switch (size) {
+                        4 => try self.codegen.emit.movssMemReg(frame_ptr, dst_off, freg),
+                        8 => try self.codegen.emit.movsdMemReg(frame_ptr, dst_off, freg),
+                        16 => try self.codegen.emit.movdquMemReg(frame_ptr, dst_off, freg),
+                        else => base.invariant("LIR/codegen invariant violated: hosted float result piece has size {d}", .{size}),
+                    }
+                },
             }
         }
 
         fn hostedFloatResultReg(index: usize) FloatReg {
-            return if (comptime target.toCpuArch() == .aarch64) switch (index) {
-                0 => .V0,
-                1 => .V1,
-                2 => .V2,
-                3 => .V3,
-                else => base.invariant("LIR/codegen invariant violated: hosted float result index {d} exceeds the return registers", .{index}),
-            } else switch (index) {
-                0 => .XMM0,
-                1 => .XMM1,
-                else => base.invariant("LIR/codegen invariant violated: hosted float result index {d} exceeds the return registers", .{index}),
+            return switch (isa) {
+                .aarch64 => switch (index) {
+                    0 => .V0,
+                    1 => .V1,
+                    2 => .V2,
+                    3 => .V3,
+                    else => base.invariant("LIR/codegen invariant violated: hosted float result index {d} exceeds the return registers", .{index}),
+                },
+                .x86_64 => switch (index) {
+                    0 => .XMM0,
+                    1 => .XMM1,
+                    else => base.invariant("LIR/codegen invariant violated: hosted float result index {d} exceeds the return registers", .{index}),
+                },
             };
         }
 
         /// Compare a general register against an immediate bit pattern.
         fn emitCmpImm(self: *Self, reg: GeneralReg, value: i64) Allocator.Error!void {
-            if (comptime target.toCpuArch() == .aarch64) {
-                if (value >= 0 and value <= std.math.maxInt(u12)) {
-                    try self.codegen.emit.cmpRegImm12(.w64, reg, @intCast(value));
-                } else {
-                    const temp = try self.allocTempGeneral();
-                    try self.codegen.emitLoadImm(temp, value);
-                    try self.codegen.emit.cmpRegReg(.w64, reg, temp);
-                    self.codegen.freeGeneral(temp);
-                }
-            } else {
-                if (value >= std.math.minInt(i32) and value <= std.math.maxInt(i32)) {
-                    try self.codegen.emit.cmpRegImm32(.w64, reg, @intCast(value));
-                } else {
-                    const temp = try self.allocTempGeneral();
-                    try self.codegen.emitLoadImm(temp, value);
-                    try self.codegen.emit.cmpRegReg(.w64, reg, temp);
-                    self.codegen.freeGeneral(temp);
-                }
+            switch (isa) {
+                .aarch64 => {
+                    if (std.math.cast(u12, value)) |imm12| {
+                        try self.codegen.emit.cmpRegImm12(.w64, reg, imm12);
+                    } else {
+                        const temp = try self.allocTempGeneral();
+                        try self.codegen.emitLoadImm(temp, value);
+                        try self.codegen.emit.cmpRegReg(.w64, reg, temp);
+                        self.codegen.freeGeneral(temp);
+                    }
+                },
+                .x86_64 => {
+                    if (std.math.cast(i32, value)) |imm32| {
+                        try self.codegen.emit.cmpRegImm32(.w64, reg, imm32);
+                    } else {
+                        const temp = try self.allocTempGeneral();
+                        try self.codegen.emitLoadImm(temp, value);
+                        try self.codegen.emit.cmpRegReg(.w64, reg, temp);
+                        self.codegen.freeGeneral(temp);
+                    }
+                },
             }
         }
 
@@ -15130,27 +15146,33 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         ///
         /// RETURNS: The patch location (where the displacement bytes are) for later patching.
         fn emitJumpIfNotEqual(self: *Self) Allocator.Error!usize {
-            if (comptime target.toCpuArch() == .aarch64) {
-                return self.codegen.emitCondJump(.ne);
-            } else {
-                // JNE (jump if not equal) with placeholder offset
-                // x86_64: JNE rel32 is 0F 85 xx xx xx xx (6 bytes)
-                // The displacement starts at offset +2, so patch_loc = currentOffset + 2
-                const patch_loc = self.codegen.currentOffset() + 2;
-                try self.codegen.emit.jne(@bitCast(@as(i32, 0)));
-                return patch_loc;
+            switch (isa) {
+                .aarch64 => {
+                    return self.codegen.emitCondJump(.ne);
+                },
+                .x86_64 => {
+                    // JNE (jump if not equal) with placeholder offset
+                    // x86_64: JNE rel32 is 0F 85 xx xx xx xx (6 bytes)
+                    // The displacement starts at offset +2, so patch_loc = currentOffset + 2
+                    const patch_loc = self.codegen.currentOffset() + 2;
+                    try self.codegen.emit.jne(@bitCast(@as(i32, 0)));
+                    return patch_loc;
+                },
             }
         }
 
         /// Emit a conditional jump for unsigned less than (for list length comparisons)
         fn emitJumpIfEqual(self: *Self) Allocator.Error!usize {
-            if (comptime target.toCpuArch() == .aarch64) {
-                return self.codegen.emitCondJump(.eq);
-            } else {
-                // JE (jump if equal) with placeholder offset
-                const patch_loc = self.codegen.currentOffset() + 2;
-                try self.codegen.emit.jccRel32(.equal, @bitCast(@as(i32, 0)));
-                return patch_loc;
+            switch (isa) {
+                .aarch64 => {
+                    return self.codegen.emitCondJump(.eq);
+                },
+                .x86_64 => {
+                    // JE (jump if equal) with placeholder offset
+                    const patch_loc = self.codegen.currentOffset() + 2;
+                    try self.codegen.emit.jccRel32(.equal, @bitCast(@as(i32, 0)));
+                    return patch_loc;
+                },
             }
         }
 
@@ -15174,10 +15196,13 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             var reg_count: u8 = initial_reg_idx;
             for (param_num_regs, 0..) |nr, i| {
                 const is_i128_arg = self.argNeedsI128Abi(arg_infos[i].loc, arg_infos[i].layout_idx);
-                if (comptime target.toCpuArch() == .aarch64) {
-                    if (!pass_by_ptr[i] and is_i128_arg and reg_count < max_arg_regs and reg_count % 2 != 0) {
-                        reg_count += 1;
-                    }
+                switch (isa) {
+                    .aarch64 => {
+                        if (!pass_by_ptr[i] and is_i128_arg and reg_count < max_arg_regs and reg_count % 2 != 0) {
+                            reg_count += 1;
+                        }
+                    },
+                    .x86_64 => {},
                 }
                 if (reg_count + nr <= max_arg_regs) {
                     reg_count += nr;
@@ -15196,22 +15221,32 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             return .{ .start = pbp_start, .slice = pass_by_ptr };
         }
 
+        /// The callee of a call in the backend's own Roc convention: a
+        /// procedure compiled in this image, or one another object of the
+        /// link defines (`LIR.LirProcSpec.linked`), reached by its symbol.
+        const RocCallTarget = union(enum) {
+            compiled: CompiledProc,
+            linked: lir.ProcIdentity,
+        };
+
         fn generateCallToCompiledProc(
             self: *Self,
             proc: CompiledProc,
             args: []const ValueLocation,
             arg_layouts: []const layout.Idx,
             ret_layout: layout.Idx,
-            out_desc: ?LocalId,
+        ) Allocator.Error!ValueLocation {
+            return try self.generateRocCall(.{ .compiled = proc }, args, arg_layouts, ret_layout);
+        }
+
+        fn generateRocCall(
+            self: *Self,
+            callee: RocCallTarget,
+            args: []const ValueLocation,
+            arg_layouts: []const layout.Idx,
+            ret_layout: layout.Idx,
         ) Allocator.Error!ValueLocation {
             std.debug.assert(args.len == arg_layouts.len);
-            const has_runtime_ret_desc = self.store.getProcSpecImmediate(proc.id).runtime_ret_desc != null;
-            if (builtin.mode == .debug and out_desc != null and !has_runtime_ret_desc) {
-                base.invariant(
-                    "Dev/codegen invariant violated: proc {d} call requested an unsupported runtime descriptor output",
-                    .{@backingInt(proc.id)},
-                );
-            }
             const needs_ret_ptr = self.needsInternalReturnByPointer(ret_layout);
             const ret_buffer_offset = if (needs_ret_ptr) blk: {
                 const runtime_ret_layout = self.runtimeRepresentationLayoutIdx(ret_layout);
@@ -15229,20 +15264,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 try self.scratch_arg_infos.append(.{ .loc = arg_loc, .layout_idx = arg_layout, .num_regs = num_regs });
             }
 
-            const runtime_desc_result_slot: ?i32 = if (has_runtime_ret_desc) blk: {
-                const result_slot = self.codegen.allocStackSlot(8);
-                const pointer_slot = self.codegen.allocStackSlot(8);
-                const pointer_reg = try self.allocTempGeneral();
-                try self.emitLeaStack(pointer_reg, result_slot);
-                try self.emitStore(.w64, frame_ptr, pointer_slot, pointer_reg);
-                self.codegen.freeGeneral(pointer_reg);
-                try self.scratch_arg_infos.append(.{
-                    .loc = self.stackLocationForLayout(.opaque_ptr, pointer_slot),
-                    .layout_idx = .opaque_ptr,
-                    .num_regs = 1,
-                });
-                break :blk result_slot;
-            } else null;
             const arg_infos = self.scratch_arg_infos.sliceFromStart(arg_infos_start);
             // Pass 2: Place arguments and emit call
             const initial_arg_reg_idx: u8 = if (needs_ret_ptr) 1 else 0;
@@ -15254,37 +15275,69 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 .pass_by_ptr = pbp_plan.slice,
                 .callee_owns_block = true,
             });
-            if (proc.code_start == unresolved_proc_code_start) {
-                try self.emitPendingCallToProc(proc.id);
-            } else {
-                try self.emitCallToOffset(.{ .proc = proc.id }, proc.code_start);
+            switch (callee) {
+                .compiled => |proc| if (proc.code_start.get()) |code_start| {
+                    try self.emitCallToOffset(.{ .proc = proc.id }, code_start);
+                } else {
+                    try self.emitPendingCallToProc(proc.id);
+                },
+                .linked => |identity| try self.emitCallToLinkedProc(identity),
             }
 
             if (placed_call.stack_spill_size > 0) {
                 try self.emitAddStackPtr(placed_call.stack_spill_size);
             }
 
-            const result = try self.saveCallReturnValue(ret_layout, needs_ret_ptr, ret_buffer_offset);
-            if (out_desc) |desc_local| {
-                try self.bindAssignedLocal(
-                    desc_local,
-                    self.stackLocationForLayout(.opaque_ptr, runtime_desc_result_slot.?),
-                );
+            return try self.saveCallReturnValue(ret_layout, needs_ret_ptr, ret_buffer_offset);
+        }
+
+        /// The symbol of a procedure another object of the link defines.
+        fn linkedProcSymbol(self: *Self, identity: lir.ProcIdentity) Allocator.Error!SymbolTable.Id {
+            var name: [lir.ProcIdentity.symbol_name_len]u8 = undefined;
+            return try self.internSymbolName(identity.writeSymbolName(&name), .shared);
+        }
+
+        /// Call a procedure another object of the link defines: a call
+        /// instruction whose target the linker fills in by the procedure's
+        /// symbol (`LIR.LirProcSpec.linked`).
+        fn emitCallToLinkedProc(self: *Self, identity: lir.ProcIdentity) Allocator.Error!void {
+            const symbol = try self.linkedProcSymbol(identity);
+            switch (isa) {
+                .aarch64 => try self.codegen.emitExternCall(symbol),
+                .x86_64 => {
+                    const code_offset = self.codegen.currentOffset();
+                    try self.codegen.emit.call(@bitCast(@as(i32, 0)));
+                    try self.codegen.relocations.append(self.allocator, .{ .linked_function = .{
+                        .offset = @intCast(code_offset + 1),
+                        .symbol = symbol,
+                        .kind = .x86_call_rel32,
+                    } });
+                },
             }
-            return result;
+        }
+
+        /// Load the address of a procedure another object of the link
+        /// defines, through its symbol.
+        fn emitLinkedProcAddress(self: *Self, identity: lir.ProcIdentity, dst_reg: GeneralReg) Allocator.Error!void {
+            try self.codegen.emitLoadDataAddress(dst_reg, try self.linkedProcSymbol(identity));
         }
 
         fn emitPendingCallToProc(self: *Self, target_proc: lir.LIR.LirProcSpecId) Allocator.Error!void {
+            const spec = self.store.getProcSpec(target_proc);
+            if (spec.linked) return try self.emitCallToLinkedProc(spec.identity);
             const call_site = self.codegen.currentOffset();
             try self.pending_calls.append(self.allocator, .{
                 .call_site = call_site,
                 .target_proc = target_proc,
             });
 
-            if (comptime target.toCpuArch() == .aarch64) {
-                _ = try self.codegen.emitCallPlaceholder();
-            } else {
-                try self.codegen.emit.call(@bitCast(@as(i32, 0)));
+            switch (isa) {
+                .aarch64 => {
+                    _ = try self.codegen.emitCallPlaceholder();
+                },
+                .x86_64 => {
+                    try self.codegen.emit.call(@bitCast(@as(i32, 0)));
+                },
             }
         }
 
@@ -15538,7 +15591,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     .scalar,
                     .box,
                     .box_of_zst,
-                    .erased_box,
                     .list,
                     .list_of_zst,
                     .struct_,
@@ -15547,6 +15599,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     .hole,
                     .tag_union,
                     .ptr,
+                    .dynamic,
                     => return current,
                 }
             }
@@ -15605,7 +15658,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
                 switch (a_layout.tag) {
                     .scalar => if (!std.meta.eql(a_layout.getScalar(), b_layout.getScalar())) return false,
-                    .zst, .hole, .erased_box => {},
+                    .zst, .hole => {},
                     .box, .box_of_zst => try pending.append(self.allocator, .{
                         .a = ls.getBoxInfo(a_layout).elem_layout_idx,
                         .b = ls.getBoxInfo(b_layout).elem_layout_idx,
@@ -15639,545 +15692,127 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                             });
                         }
                     },
-                    .closure, .erased_callable, .ptr => return false,
+                    .closure, .erased_callable, .ptr, .dynamic => return false,
                 }
             }
             return true;
         }
 
-        /// Call a boxy runtime C-ABI wrapper. Boxy wrappers live in `eval`,
-        /// which the native evaluator cannot reference by pointer, so they are
-        /// only reachable through the machine-code shim's symbol resolution.
-        fn callBoxyBuiltin(self: *Self, builder: *Builder, boxy_fn: BoxyBuiltinFn) Allocator.Error!void {
-            self.boxy_runtime_used = true;
-            if (boxy_fn.paramAbiSizes()) |sizes| {
-                builder.packStackArgsForCAbi(sizes);
-            } else if (builtin.mode == .debug and Builder.packs_stack_args and builder.stackArgs().len > 0) {
-                base.invariant(
-                    "Dev/codegen invariant violated: {s} overflowed {d} arguments onto the stack without declared parameter ABI sizes",
-                    .{ boxy_fn.symbolName(), builder.stackArgs().len },
-                );
-            }
-            switch (self.generation_mode) {
-                .shim_execution, .object_file => {
-                    try builder.callRelocatable(try self.boxySymbol(boxy_fn), &self.codegen);
-                },
-                .native_execution => {
-                    const table = self.boxy_native_fns orelse base.invariant(
-                        "Dev/codegen invariant violated: boxy dev codegen requires shim execution",
-                        .{},
-                    );
-                    try builder.call(table[@backingInt(boxy_fn)]);
-                },
-            }
-        }
-
-        /// One argument of `callBoxyToSlot`: an immediate, or the word at a
-        /// frame offset.
-        const BoxyScalarArg = union(enum) { imm: i64, mem: i32, runtime_layout: layout.Idx };
-
-        /// The registers a call's runtime table numbers were loaded into,
-        /// released once the call is emitted.
-        const RuntimeRefRegs = struct {
-            regs: [boxy_call_plan.max_operands]GeneralReg = undefined,
-            len: u8 = 0,
-
-            fn release(self: *RuntimeRefRegs, owner: *Self) void {
-                for (self.regs[0..self.len]) |reg| owner.codegen.freeGeneral(reg);
-                self.len = 0;
-            }
+        /// The capacity a list of zero-width items is built with.
+        const ZstCapacity = union(enum) {
+            /// No more than its length.
+            exact,
+            /// The count in this register, or its length when that is larger.
+            /// The count never exceeds `RocList.max_zero_sized_capacity`.
+            at_least: GeneralReg,
         };
 
-        /// Load a number the Boxy runtime reads its sidecar tables by into a
-        /// temporary register. An object file's canonical image renumbers
-        /// what its code uses (design.md "Canonical Dev Images"), so the load
-        /// is patchable and recorded as a runtime reference, which every
-        /// other image leaves holding the program's own number.
-        fn loadRuntimeRef(self: *Self, ref: RuntimeRef) Allocator.Error!GeneralReg {
-            const reg = try self.allocTempGeneral();
-            try self.emitRuntimeRefInto(reg, ref);
-            return reg;
-        }
-
-        /// `loadRuntimeRef` into a register the caller holds.
-        fn emitRuntimeRefInto(self: *Self, reg: GeneralReg, ref: RuntimeRef) Allocator.Error!void {
-            const value = switch (ref) {
-                .layout => |idx| idx,
-                .erased_arg_layouts => |span| span.start,
-            };
-            const site = try self.codegen.emitPatchableImm32(reg, value);
-            try self.codegen.relocations.append(self.allocator, .{ .runtime_ref = .{ .offset = site, .ref = ref } });
-        }
-
-        /// Give every runtime table number the placed code loads its
-        /// canonical number, in placement order, and patch each load to it
-        /// (design.md "Canonical Dev Images"). The recorded references then
-        /// name canonical numbers.
-        pub fn renumberRuntimeRefs(self: *Self, numbering: *lir.RuntimeTables.Numbering) Allocator.Error!void {
-            const code = self.codegen.emit.buf.items;
-            for (self.codegen.relocations.items) |*relocation| switch (relocation.*) {
-                .runtime_ref => |*runtime_ref| {
-                    const canonical: RuntimeRef = switch (runtime_ref.ref) {
-                        .layout => |idx| .{ .layout = try numbering.layoutId(self.allocator, @fromBackingInt(@intCast(idx))) },
-                        .erased_arg_layouts => |span| .{ .erased_arg_layouts = .{
-                            .start = try numbering.erasedArgLayoutsStart(self.allocator, .{ .start = span.start, .len = span.len }),
-                            .len = span.len,
-                        } },
-                    };
-                    @TypeOf(self.codegen).patchImm32(code, @intCast(runtime_ref.offset), switch (canonical) {
-                        .layout => |idx| idx,
-                        .erased_arg_layouts => |span| span.start,
-                    });
-                    runtime_ref.ref = canonical;
-                },
-                .linked_function, .linked_data, .local_data, .retired => {},
-            };
-        }
-
-        /// Pass a runtime table number as the call's next argument.
-        fn addRuntimeRefArg(self: *Self, builder: *Builder, regs: *RuntimeRefRegs, ref: RuntimeRef) Allocator.Error!void {
-            const reg = try self.loadRuntimeRef(ref);
-            regs.regs[regs.len] = reg;
-            regs.len += 1;
-            try builder.addRegArg(reg);
-        }
-
-        /// Pass a layout index the Boxy runtime reads as the call's next
-        /// argument.
-        fn addRuntimeLayoutArg(self: *Self, builder: *Builder, regs: *RuntimeRefRegs, layout_idx: layout.Idx) Allocator.Error!void {
-            try self.addRuntimeRefArg(builder, regs, .{ .layout = @backingInt(layout_idx) });
-        }
-
-        /// Pass a run of erased argument layouts as the call's next two
-        /// arguments: its start and its length.
-        fn addErasedArgLayoutsArgs(self: *Self, builder: *Builder, regs: *RuntimeRefRegs, span: lir.LIR.BoxySpan) Allocator.Error!void {
-            try self.addRuntimeRefArg(builder, regs, .{ .erased_arg_layouts = .{ .start = span.start, .len = span.len } });
-            try builder.addImmArg(span.len);
-        }
-
-        /// Call a pointer-returning Boxy wrapper and store its result into a
-        /// fresh 8-byte frame slot, returning the slot's offset.
-        fn callBoxyToSlot(self: *Self, boxy_fn: BoxyBuiltinFn, args: []const BoxyScalarArg) Allocator.Error!i32 {
-            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-            defer builder.deinit();
-            var runtime_regs: RuntimeRefRegs = .{};
-            for (args) |arg| switch (arg) {
-                .imm => |value| try builder.addImmArg(value),
-                .mem => |offset| try builder.addMemArg(frame_ptr, offset),
-                .runtime_layout => |layout_idx| try self.addRuntimeLayoutArg(&builder, &runtime_regs, layout_idx),
-            };
-            try self.callBoxyBuiltin(&builder, boxy_fn);
-            runtime_regs.release(self);
-            const slot = self.codegen.allocStackSlot(8);
-            try self.emitStore(.w64, frame_ptr, slot, ret_reg_0);
-            return slot;
-        }
-
-        /// Install the process-global Boxy runtime from the embedded sidecar
-        /// before any Roc code executes. The runtime reaches the host through
-        /// its runtime symbols, so the table argument is null.
-        /// Object-file entrypoints emit this before running any proc; the linked
-        /// `roc_boxy_runtime` object provides the symbol.
-        fn emitBoxyRuntimeInit(self: *Self) Allocator.Error!void {
-            self.boxy_runtime_used = true;
-            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-            defer builder.deinit();
-            try builder.addImmArg(0);
-            try builder.callRelocatable(try self.codegen.symbols.intern(self.allocator, "roc_boxy_init_embedded", .program), &self.codegen);
-        }
-
-        /// Resolve a boxy descriptor reference to an 8-byte stack slot holding
-        /// the resolved `*const BoxyTypeDesc` pointer. Returns the slot's frame
-        /// offset so later calls can pass the pointer with `addMemArg`.
-        fn boxyDescRefToSlot(self: *Self, desc_ref: LIR.BoxyDescRef) Allocator.Error!i32 {
-            switch (desc_ref) {
-                .static => |desc_id| {
-                    const slot = try self.callBoxyToSlot(.static_desc, &.{.{ .imm = @backingInt(desc_id) }});
-                    return slot;
-                },
-                .local => |local| {
-                    const loc = try self.emitValueLocal(local);
-                    return try self.ensureOnStack(loc, 8);
-                },
-                .dict_method_hidden => |projection| {
-                    const dict_slot = try self.boxyDictRefToSlot(.{ .local = projection.dict });
-                    const slot = try self.callBoxyToSlot(.dict_method_hidden_desc, &.{ .{ .mem = dict_slot }, .{ .imm = projection.method_slot }, .{ .imm = @backingInt(projection.method) }, .{ .imm = projection.hidden_index }, .{ .imm = @backingInt(projection.shape) } });
-                    return slot;
-                },
-                .runtime => base.invariant(
-                    "Dev/codegen invariant violated: runtime boxy desc ref in dev codegen not implemented",
-                    .{},
-                ),
-            }
-        }
-
-        fn bindBoxyOutDescriptor(self: *Self, target_local: LocalId, out_desc_slot: i32) Allocator.Error!void {
-            const desc_ref = self.store.getLocal(target_local).boxy_desc orelse return;
-            const desc_local = desc_ref.localOrNull() orelse return;
-            try self.bindAssignedLocal(
-                desc_local,
-                self.stackLocationForLayout(self.localLayout(desc_local), out_desc_slot),
-            );
-        }
-
-        const BoxyListElementDesc = struct {
-            elem_layout: layout.Idx,
-            desc_slot: i32,
-        };
-
-        fn boxyListElementDescForLocals(
-            self: *Self,
-            list_abi: BuiltinListAbi,
-            list_locals: []const LocalId,
-            target_local: ?LocalId,
-        ) Allocator.Error!?BoxyListElementDesc {
-            const ref = self.boxyListElementDescRef(list_abi, list_locals, target_local) orelse return null;
-            return .{ .elem_layout = ref.elem_layout, .desc_slot = try self.boxyDescRefToSlot(ref.desc) };
-        }
-
-        fn boxyListElementDescRef(
-            self: *Self,
-            list_abi: BuiltinListAbi,
-            list_locals: []const LocalId,
-            target_local: ?LocalId,
-        ) ?struct { elem_layout: layout.Idx, desc: LIR.BoxyDescRef } {
-            const elem_layout = list_abi.elem_layout_idx orelse return null;
-            const elem_layout_value = self.layout_store.getLayout(elem_layout);
-            const elem_is_erased_box = elem_layout_value.tag == .erased_box;
-            if (!self.layout_store.layoutTakesBoxyStructuralDesc(elem_layout)) return null;
-
-            for (list_locals) |local| {
-                if (self.store.getLocal(local).boxy_desc) |desc| {
-                    return .{
-                        .elem_layout = elem_layout,
-                        .desc = desc,
-                    };
-                }
-            }
-
-            if (target_local) |local| {
-                if (self.store.getLocal(local).boxy_desc) |desc| {
-                    return .{
-                        .elem_layout = elem_layout,
-                        .desc = desc,
-                    };
-                }
-            }
-
-            if (elem_is_erased_box) {
-                base.invariant(
-                    "Dev/codegen invariant violated: erased-box list element layout {d} reached a refcounted list builtin without a Boxy list descriptor",
-                    .{@backingInt(elem_layout)},
-                );
-            }
-
-            return null;
-        }
-
-        /// Resolve a boxy dictionary reference to an 8-byte stack slot holding
-        /// the resolved `*const BoxyDict` pointer. Returns the slot's frame
-        /// offset.
-        fn boxyDictRefToSlot(self: *Self, dict_ref: LIR.BoxyDictRef) Allocator.Error!i32 {
-            switch (dict_ref) {
-                .static => |dict_id| {
-                    const slot = try self.callBoxyToSlot(.static_dict, &.{.{ .imm = @backingInt(dict_id) }});
-                    return slot;
-                },
-                .local => |local| {
-                    const loc = try self.emitValueLocal(local);
-                    return try self.ensureOnStack(loc, 8);
-                },
-                .runtime => base.invariant("Dev/codegen invariant violated: a runtime dictionary reference reached dev codegen", .{}),
-            }
-        }
-
-        /// Materialize a local's value bytes onto the stack and return the
-        /// address argument to pass for it: the frame offset of its bytes, or
-        /// null when the local's layout is zero-sized (the wrapper receives a
-        /// null pointer, matching the interpreter's zero-sized value handling).
-        fn boxyLocalBytesOffset(self: *Self, local: LocalId) Allocator.Error!?i32 {
-            const size = self.getLayoutSize(self.localLayout(local));
-            if (size == 0) return null;
-            const loc = try self.emitValueLocal(local);
-            return try self.ensureOnStack(loc, size);
-        }
-
-        /// Allocate a zeroed stack slot to receive a boxy wrapper's result
-        /// written through an out-pointer. The slot is at least eight bytes so
-        /// pointer-sized dynamic values always have room.
-        fn allocBoxyOutSlot(self: *Self, target_layout: layout.Idx) Allocator.Error!i32 {
-            const size = @max(@as(u32, 8), self.getLayoutSize(target_layout));
-            const slot = self.codegen.allocStackSlot(size);
-            try self.zeroStackArea(slot, size);
-            return slot;
-        }
-
-        /// Store a 128-bit literal into a 16-byte stack slot and return its
-        /// frame offset so the value can be passed by address.
-        fn boxyI128LiteralSlot(self: *Self, value: i128) Allocator.Error!i32 {
-            const slot = self.codegen.allocStackSlot(16);
-            const tmp = try self.allocTempGeneral();
-            defer self.codegen.freeGeneral(tmp);
-            const bits: u128 = @bitCast(value);
-            try self.codegen.emitLoadImm(tmp, @bitCast(@as(u64, @truncate(bits))));
-            try self.emitStore(.w64, frame_ptr, slot, tmp);
-            try self.codegen.emitLoadImm(tmp, @bitCast(@as(u64, @truncate(bits >> 64))));
-            try self.emitStore(.w64, frame_ptr, slot + 8, tmp);
-            return slot;
-        }
-
-        fn generateBoxyDescRef(self: *Self, target_local: LocalId, assign: anytype) Allocator.Error!ValueLocation {
-            const target_layout = self.localLayout(target_local);
-            const captures = self.store.getLocalSpan(assign.captures);
-            if (assign.tag_residual_for) |target_desc| {
-                if (assign.nested_index != null or assign.box_payload_layout != null or assign.tag_payload != null or assign.tag_ext or captures.len != 0) {
-                    base.invariant("Dev/codegen invariant violated: residual tag descriptor materialization had another projection or captures", .{});
-                }
-                const source_slot = try self.boxyDescRefToSlot(assign.desc);
-                const target_slot = try self.boxyDescRefToSlot(target_desc);
-                const slot = try self.callBoxyToSlot(.tag_residual_desc, &.{ .{ .mem = source_slot }, .{ .mem = target_slot } });
-                return self.stackLocationForLayout(target_layout, slot);
-            }
-            if (assign.nested_index == null and assign.box_payload_layout == null and assign.tag_payload == null and !assign.tag_ext and captures.len == 0) {
-                switch (assign.desc) {
-                    .static => |desc_id| {
-                        const slot = try self.callBoxyToSlot(.static_desc, &.{.{ .imm = @backingInt(desc_id) }});
-                        return self.stackLocationForLayout(target_layout, slot);
-                    },
-                    .local => |local| return try self.emitValueLocal(local),
-                    .dict_method_hidden => {
-                        const slot = try self.boxyDescRefToSlot(assign.desc);
-                        return self.stackLocationForLayout(target_layout, slot);
-                    },
-                    .runtime => base.invariant(
-                        "Dev/codegen invariant violated: runtime boxy desc ref in dev codegen not implemented",
-                        .{},
-                    ),
-                }
-            }
-
-            const desc_id = switch (assign.desc) {
-                .static => |id| id,
-                .local => |local| {
-                    // A local descriptor base resolves to the pointer already
-                    // stored in the local; capture bindings do not apply. When a
-                    // A projection resolves from the pointer already stored in
-                    // the local descriptor base.
-                    if (assign.box_payload_layout) |box_layout| {
-                        const base_slot = try self.boxyDescRefToSlot(.{ .local = local });
-                        const slot = try self.callBoxyToSlot(.box_payload_desc, &.{ .{ .mem = base_slot }, .{ .runtime_layout = box_layout } });
-                        return self.stackLocationForLayout(target_layout, slot);
-                    } else if (assign.tag_ext) {
-                        const base_slot = try self.boxyDescRefToSlot(.{ .local = local });
-                        const slot = try self.callBoxyToSlot(.tag_ext_desc, &.{.{ .mem = base_slot }});
-                        return self.stackLocationForLayout(target_layout, slot);
-                    } else if (assign.tag_payload) |payload| {
-                        const base_slot = try self.boxyDescRefToSlot(.{ .local = local });
-                        const slot = try self.callBoxyToSlot(.tag_payload_desc, &.{ .{ .mem = base_slot }, .{ .imm = @backingInt(payload.tag_name) }, .{ .imm = payload.payload_index } });
-                        return self.stackLocationForLayout(target_layout, slot);
-                    } else if (assign.nested_index) |idx| {
-                        const base_slot = try self.boxyDescRefToSlot(.{ .local = local });
-                        const slot = try self.callBoxyToSlot(.nested_desc, &.{ .{ .mem = base_slot }, .{ .imm = @intCast(idx) } });
-                        return self.stackLocationForLayout(target_layout, slot);
-                    }
-                    return try self.emitValueLocal(local);
-                },
-                .runtime, .dict_method_hidden => base.invariant(
-                    "Dev/codegen invariant violated: runtime boxy desc ref in dev codegen not implemented",
-                    .{},
-                ),
-            };
-            const count = captures.len;
-            const ids_slot = if (count == 0) @as(i32, 0) else self.codegen.allocStackSlot(@intCast(count * 4));
-            const descs_slot = if (count == 0) @as(i32, 0) else self.codegen.allocStackSlot(@intCast(count * 8));
-            for (0..GuardedList.borrowLen(captures)) |i| {
-                const capture_local = GuardedList.at(captures, i);
-                const id_reg = try self.allocTempGeneral();
-                try self.codegen.emitLoadImm(id_reg, @backingInt(capture_local));
-                try self.emitStore(.w32, frame_ptr, ids_slot + @as(i32, @intCast(i * 4)), id_reg);
-                self.codegen.freeGeneral(id_reg);
-
-                const desc_off = try self.boxyDescRefToSlot(.{ .local = capture_local });
-                const ptr_reg = try self.allocTempGeneral();
-                try self.emitLoad(.w64, ptr_reg, frame_ptr, desc_off);
-                try self.emitStore(.w64, frame_ptr, descs_slot + @as(i32, @intCast(i * 8)), ptr_reg);
-                self.codegen.freeGeneral(ptr_reg);
-            }
-
-            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-            defer builder.deinit();
-            try builder.addImmArg(@backingInt(desc_id));
-            if (count == 0) try builder.addImmArg(0) else try builder.addLeaArg(frame_ptr, ids_slot);
-            if (count == 0) try builder.addImmArg(0) else try builder.addLeaArg(frame_ptr, descs_slot);
-            try builder.addImmArg(@intCast(count));
-            try self.callBoxyBuiltin(&builder, .desc_copy);
-
-            const projection_count = @intFromBool(assign.tag_ext) + @intFromBool(assign.tag_payload != null) +
-                @intFromBool(assign.nested_index != null) + @intFromBool(assign.box_payload_layout != null);
-            if (projection_count > 1) {
-                base.invariant("Dev/codegen invariant violated: descriptor projection selected multiple paths", .{});
-            }
-            if (projection_count != 0) {
-                const base_slot = self.codegen.allocStackSlot(8);
-                try self.emitStore(.w64, frame_ptr, base_slot, ret_reg_0);
-                var projection_builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-                defer projection_builder.deinit();
-                try projection_builder.addMemArg(frame_ptr, base_slot);
-                if (assign.box_payload_layout) |box_layout| {
-                    var runtime_regs: RuntimeRefRegs = .{};
-                    try self.addRuntimeLayoutArg(&projection_builder, &runtime_regs, box_layout);
-                    try self.callBoxyBuiltin(&projection_builder, .box_payload_desc);
-                    runtime_regs.release(self);
-                } else if (assign.nested_index) |nested_index| {
-                    try projection_builder.addImmArg(@intCast(nested_index));
-                    try self.callBoxyBuiltin(&projection_builder, .nested_desc);
-                } else if (assign.tag_payload) |payload| {
-                    try projection_builder.addImmArg(@backingInt(payload.tag_name));
-                    try projection_builder.addImmArg(payload.payload_index);
-                    try self.callBoxyBuiltin(&projection_builder, .tag_payload_desc);
-                } else {
-                    try self.callBoxyBuiltin(&projection_builder, .tag_ext_desc);
-                }
-            }
-            const slot = self.codegen.allocStackSlot(8);
-            try self.emitStore(.w64, frame_ptr, slot, ret_reg_0);
-            return self.stackLocationForLayout(target_layout, slot);
-        }
-
-        fn generateBoxyDictRef(self: *Self, assign: anytype) Allocator.Error!ValueLocation {
-            const target_layout = self.localLayout(assign.target);
-            const captures = self.store.getLocalSpan(assign.captures);
-            switch (assign.dict) {
-                .static => |dict_id| {
-                    if (captures.len == 0) {
-                        const slot = try self.callBoxyToSlot(.static_dict, &.{.{ .imm = @backingInt(dict_id) }});
-                        return self.stackLocationForLayout(target_layout, slot);
-                    }
-                    // A template dictionary is materialized with the values of
-                    // the frame locals its method slots name.
-                    const count = captures.len;
-                    const ids_slot = self.codegen.allocStackSlot(@intCast(count * 4));
-                    const values_slot = self.codegen.allocStackSlot(@intCast(count * 8));
-                    for (0..GuardedList.borrowLen(captures)) |i| {
-                        const capture_local = GuardedList.at(captures, i);
-                        const id_reg = try self.allocTempGeneral();
-                        try self.codegen.emitLoadImm(id_reg, @backingInt(capture_local));
-                        try self.emitStore(.w32, frame_ptr, ids_slot + @as(i32, @intCast(i * 4)), id_reg);
-                        self.codegen.freeGeneral(id_reg);
-
-                        const value_off = try self.ensureOnStack(try self.emitValueLocal(capture_local), 8);
-                        const ptr_reg = try self.allocTempGeneral();
-                        try self.emitLoad(.w64, ptr_reg, frame_ptr, value_off);
-                        try self.emitStore(.w64, frame_ptr, values_slot + @as(i32, @intCast(i * 8)), ptr_reg);
-                        self.codegen.freeGeneral(ptr_reg);
-                    }
-                    var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-                    defer builder.deinit();
-                    try builder.addImmArg(@backingInt(dict_id));
-                    try builder.addLeaArg(frame_ptr, ids_slot);
-                    try builder.addLeaArg(frame_ptr, values_slot);
-                    try builder.addImmArg(@intCast(count));
-                    try self.callBoxyBuiltin(&builder, .dict_copy);
-                    const slot = self.codegen.allocStackSlot(8);
-                    try self.emitStore(.w64, frame_ptr, slot, ret_reg_0);
-                    return self.stackLocationForLayout(target_layout, slot);
-                },
-                .local => |local| return try self.emitValueLocal(local),
-                .runtime => base.invariant("Dev/codegen invariant violated: a runtime dictionary reference reached dev codegen", .{}),
-            }
-        }
-
-        /// Frame slots a Boxy call plan's wrapper writes its results into.
-        const BoxyPlanSlots = struct {
-            out: i32 = undefined,
-            out_desc: i32 = undefined,
-        };
-
-        /// Marshal a Boxy runtime call plan: materialize each operand onto the
-        /// frame in C parameter order, allocate the result slots the plan
-        /// names, and call the wrapper with every argument passed by address
-        /// or immediate.
-        fn callBoxyPlan(self: *Self, plan: *const boxy_call_plan.Plan, result_layout: layout.Idx) Allocator.Error!BoxyPlanSlots {
-            var operand_slots: [boxy_call_plan.max_operands]?i32 = undefined;
-            var writes_out = false;
-            for (plan.operands(), 0..) |operand, i| operand_slots[i] = switch (operand) {
-                .out => blk: {
-                    writes_out = true;
-                    break :blk null;
-                },
-                .out_desc, .local_layout, .layout, .imm32, .imm8 => null,
-                .value => |local| try self.boxyLocalBytesOffset(local),
-                .opt_value => |local| if (local) |l| try self.boxyLocalBytesOffset(l) else null,
-                .desc => |ref| try self.boxyDescRefToSlot(ref),
-                .opt_desc => |ref| if (ref) |r| try self.boxyDescRefToSlot(r) else null,
-            };
-            var slots: BoxyPlanSlots = .{};
-            if (writes_out) slots.out = try self.allocBoxyOutSlot(result_layout);
-            switch (plan.out_desc) {
-                .none => {},
-                .target_boxy_desc, .local => slots.out_desc = self.codegen.allocStackSlot(8),
-            }
-
-            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-            defer builder.deinit();
-            var runtime_regs: RuntimeRefRegs = .{};
-            for (plan.operands(), operand_slots[0..plan.len]) |operand, slot| switch (operand) {
-                .out => try builder.addLeaArg(frame_ptr, slots.out),
-                .out_desc => try builder.addLeaArg(frame_ptr, slots.out_desc),
-                .value, .opt_value => if (slot) |off| try builder.addLeaArg(frame_ptr, off) else try builder.addImmArg(0),
-                .desc, .opt_desc => if (slot) |off| try builder.addMemArg(frame_ptr, off) else try builder.addImmArg(0),
-                .local_layout => |local| try self.addRuntimeLayoutArg(&builder, &runtime_regs, self.localLayout(local)),
-                .layout => |layout_idx| try self.addRuntimeLayoutArg(&builder, &runtime_regs, layout_idx),
-                .imm32 => |value| try builder.addImmArg(value),
-                .imm8 => |value| try builder.addImmArg(value),
-            };
-            try self.callBoxyBuiltin(&builder, plan.func);
-            runtime_regs.release(self);
-            return slots;
-        }
-
-        /// Emit a Boxy value statement from its call plan and return the
-        /// location of the value the wrapper wrote, binding the descriptor it
-        /// wrote where the plan says.
-        fn generateBoxyValueOp(self: *Self, plan: boxy_call_plan.Plan) Allocator.Error!ValueLocation {
-            const target_layout = plan.result_layout orelse self.localLayout(plan.target);
-            const slots = try self.callBoxyPlan(&plan, target_layout);
-            switch (plan.out_desc) {
-                .none => {},
-                .target_boxy_desc => try self.bindBoxyOutDescriptor(plan.target, slots.out_desc),
-                .local => |local| if (local) |desc_local| try self.bindAssignedLocal(
-                    desc_local,
-                    self.stackLocationForLayout(self.localLayout(desc_local), slots.out_desc),
-                ),
-            }
-            return self.stackLocationForLayout(target_layout, slots.out);
-        }
-
-        /// Allocate a short-lived general register used only during instruction selection.
-        /// Semantic values are materialized to `local_locations`; exhausting this pool
-        /// therefore indicates an internal lifetime bug rather than source-level pressure.
-        /// Emit the canonical value for a list of zero-width elements: such a
-        /// list owns no allocation, so its data pointer is null and its stored
-        /// capacity is zero, and it carries nothing but a length. `len_reg` is
-        /// null for a length of zero.
-        fn emitZstList(self: *Self, len_reg: ?GeneralReg) Allocator.Error!ValueLocation {
+        /// Emit a list of zero-width items: a null data pointer, the length in
+        /// `len_reg` (zero when null) and `capacity`. Such a list holds no
+        /// allocation, so its capacity is a count alone.
+        fn emitZstListWithCapacity(self: *Self, len_reg: ?GeneralReg, capacity: ZstCapacity) Allocator.Error!ValueLocation {
             const slot = self.codegen.allocStackSlot(roc_list_size);
-            const zero_reg = try self.allocTempGeneral();
+            const zero_reg, const cap_reg = try self.allocTempGenerals(2);
             try self.codegen.emitLoadImm(zero_reg, 0);
             try self.emitStore(.w64, frame_ptr, slot + list_bytes_offset, zero_reg);
             try self.emitStore(.w64, frame_ptr, slot + list_len_offset, len_reg orelse zero_reg);
-            try self.emitStore(.w64, frame_ptr, slot + list_capacity_offset, zero_reg);
-            self.codegen.freeGeneral(zero_reg);
+            switch (capacity) {
+                .exact => try self.emitShiftImm(.shl, .w64, cap_reg, len_reg orelse zero_reg, RocList.capacity_shift),
+                .at_least => |count_reg| {
+                    if (len_reg) |len| {
+                        // max(count, len) is len + (count -| len).
+                        try self.emitSaturatingSub(cap_reg, count_reg, len);
+                        try self.codegen.emitAdd(.w64, cap_reg, cap_reg, len);
+                        try self.emitShiftImm(.shl, .w64, cap_reg, cap_reg, RocList.capacity_shift);
+                    } else {
+                        try self.emitShiftImm(.shl, .w64, cap_reg, count_reg, RocList.capacity_shift);
+                    }
+                },
+            }
+            try self.emitStore(.w64, frame_ptr, slot + list_capacity_offset, cap_reg);
+            self.freeGenerals(.{ cap_reg, zero_reg });
             return .{ .list_stack = .{ .struct_offset = slot, .data_offset = 0, .num_elements = 0 } };
         }
 
-        /// Emit the canonical zero-width list one element longer than the list
-        /// value at `list_off`.
+        /// Emit a list of zero-width items with the length in `len_reg` (zero
+        /// when null) and no spare capacity.
+        fn emitZstList(self: *Self, len_reg: ?GeneralReg) Allocator.Error!ValueLocation {
+            return self.emitZstListWithCapacity(len_reg, .exact);
+        }
+
+        /// Emit the list of zero-width items an operation makes in place of
+        /// the list value at `list_off`: the length in `len_reg` (zero when
+        /// null) and the capacity that list has.
+        fn emitZstListKeeping(self: *Self, list_off: i32, len_reg: ?GeneralReg) Allocator.Error!ValueLocation {
+            const count_reg = try self.allocTempGeneral();
+            defer self.codegen.freeGeneral(count_reg);
+            try self.emitLoad(.w64, count_reg, frame_ptr, list_off + list_capacity_offset);
+            try self.emitShiftImm(.shr, .w64, count_reg, count_reg, RocList.capacity_shift);
+            return self.emitZstListWithCapacity(len_reg, .{ .at_least = count_reg });
+        }
+
+        /// Bound the capacity count in `count_reg` by
+        /// `RocList.max_zero_sized_capacity`, the most a capacity word encodes.
+        fn emitBoundZstCapacity(self: *Self, count_reg: GeneralReg) Allocator.Error!void {
+            const max_reg, const over_reg = try self.allocTempGenerals(2);
+            try self.codegen.emitLoadImm(max_reg, @intCast(RocList.max_zero_sized_capacity));
+            // min(count, max) is max -| (max -| count).
+            try self.emitSaturatingSub(over_reg, max_reg, count_reg);
+            try self.emitSaturatingSub(count_reg, max_reg, over_reg);
+            self.freeGenerals(.{ over_reg, max_reg });
+        }
+
+        /// Emit the list of zero-width items at `list_off` with room for the
+        /// `spare` more items counted at `spare_at`.
+        fn emitZstListReserving(self: *Self, list_off: i32, spare_at: i32) Allocator.Error!ValueLocation {
+            const len_reg, const wanted_reg = try self.allocTempGenerals(2);
+            try self.emitLoad(.w64, len_reg, frame_ptr, list_off + list_len_offset);
+            try self.emitLoad(.w64, wanted_reg, frame_ptr, spare_at);
+            {
+                // len +| spare: spare is first cut down to the room left above len.
+                const room_reg, const over_reg = try self.allocTempGenerals(2);
+                try self.codegen.emitLoadImm(over_reg, -1);
+                try self.emitSaturatingSub(room_reg, over_reg, len_reg);
+                try self.emitSaturatingSub(over_reg, room_reg, wanted_reg);
+                try self.emitSaturatingSub(wanted_reg, room_reg, over_reg);
+                try self.codegen.emitAdd(.w64, wanted_reg, wanted_reg, len_reg);
+                self.freeGenerals(.{ over_reg, room_reg });
+            }
+            try self.emitBoundZstCapacity(wanted_reg);
+            {
+                // The capacity the list already has, when that is larger.
+                const held_reg = try self.allocTempGeneral();
+                try self.emitLoad(.w64, held_reg, frame_ptr, list_off + list_capacity_offset);
+                try self.emitShiftImm(.shr, .w64, held_reg, held_reg, RocList.capacity_shift);
+                try self.emitSaturatingSub(held_reg, held_reg, wanted_reg);
+                try self.codegen.emitAdd(.w64, wanted_reg, wanted_reg, held_reg);
+                self.codegen.freeGeneral(held_reg);
+            }
+            const result = try self.emitZstListWithCapacity(len_reg, .{ .at_least = wanted_reg });
+            self.freeGenerals(.{ wanted_reg, len_reg });
+            return result;
+        }
+
+        /// Emit the list of zero-width items at `list_off` grown in place by
+        /// the count at `count_at`.
+        fn emitZstListGrownBy(self: *Self, list_off: i32, count_at: i32) Allocator.Error!ValueLocation {
+            const len_reg, const count_reg = try self.allocTempGenerals(2);
+            try self.emitLoad(.w64, len_reg, frame_ptr, list_off + list_len_offset);
+            try self.emitLoad(.w64, count_reg, frame_ptr, count_at);
+            try self.codegen.emitAdd(.w64, len_reg, len_reg, count_reg);
+            self.codegen.freeGeneral(count_reg);
+            const result = try self.emitZstListKeeping(list_off, len_reg);
+            self.codegen.freeGeneral(len_reg);
+            return result;
+        }
+
+        /// Emit the list of zero-width items one longer than the list value
+        /// at `list_off`, grown in place.
         fn emitZstListOneLonger(self: *Self, list_off: i32) Allocator.Error!ValueLocation {
             const len_reg = try self.allocTempGeneral();
             try self.emitLoad(.w64, len_reg, frame_ptr, list_off + list_len_offset);
             try self.emitAddImm(len_reg, len_reg, 1);
-            const result = try self.emitZstList(len_reg);
+            const result = try self.emitZstListKeeping(list_off, len_reg);
             self.codegen.freeGeneral(len_reg);
             return result;
         }
@@ -16214,18 +15849,28 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             try self.emitSaturatingSub(flag_reg, one_reg, index_reg);
             try self.emitSaturatingSub(size_reg, size_reg, flag_reg);
             self.freeGenerals(.{ flag_reg, one_reg, index_reg });
-            const result = try self.emitZstList(size_reg);
+            const result = try self.emitZstListKeeping(list_off, size_reg);
             self.codegen.freeGeneral(size_reg);
             return result;
         }
 
-        /// Emit the canonical zero-width list carrying the length held in the
-        /// list value at `list_off`, unchanged.
+        /// Emit the list of zero-width items at `list_off` with its length
+        /// and no spare capacity.
         fn emitZstListWithSameLen(self: *Self, list_off: i32) Allocator.Error!ValueLocation {
             const len_reg = try self.allocTempGeneral();
             defer self.codegen.freeGeneral(len_reg);
             try self.emitLoad(.w64, len_reg, frame_ptr, list_off + list_len_offset);
             return self.emitZstList(len_reg);
+        }
+
+        /// Emit the list of zero-width items at `list_off` unchanged: an
+        /// operation that rearranges or overwrites items in place leaves a
+        /// list of zero-width items exactly as it was.
+        fn emitZstListUnchanged(self: *Self, list_off: i32) Allocator.Error!ValueLocation {
+            const len_reg = try self.allocTempGeneral();
+            defer self.codegen.freeGeneral(len_reg);
+            try self.emitLoad(.w64, len_reg, frame_ptr, list_off + list_len_offset);
+            return self.emitZstListKeeping(list_off, len_reg);
         }
 
         /// Allocate `n` temporary general registers, in order.
@@ -16240,6 +15885,9 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             inline for (regs) |reg| self.codegen.freeGeneral(reg);
         }
 
+        /// Allocate a short-lived general register used only during instruction selection.
+        /// Semantic values are materialized to `local_locations`; exhausting this pool
+        /// therefore indicates an internal lifetime bug rather than source-level pressure.
         fn allocTempGeneral(self: *Self) Allocator.Error!GeneralReg {
             return self.codegen.allocGeneral() orelse base.invariant(
                 "LirCodeGen invariant violated: bounded instruction selection exhausted the general-register pool",
@@ -16398,170 +16046,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             }
         }
 
-        fn generateCallDict(self: *Self, target_local: LocalId, assign: anytype) Allocator.Error!ValueLocation {
-            const target_layout = self.localLayout(target_local);
-            const arg_locals = self.store.getLocalSpan(assign.args);
-            const arg_desc_locals = self.store.getLocalSpan(assign.arg_descs);
-            const hidden_locals = self.store.getLocalSpan(assign.hidden_args);
-            if (arg_desc_locals.len != arg_locals.len) base.invariant("LIR/codegen invariant violated: dict call has {d} arg descriptors for {d} args", .{ arg_desc_locals.len, arg_locals.len });
-
-            const call_arg_stride: i32 = 24;
-            const call_arg_value_off: i32 = 0;
-            const call_arg_layout_off: i32 = 8;
-            const call_arg_desc_off: i32 = 16;
-
-            const dict_slot = try self.boxyDictRefToSlot(assign.dict);
-            const result_desc_slot: ?i32 = if (assign.result_desc) |ref| try self.boxyDescRefToSlot(ref) else null;
-
-            const ArgPlan = struct { value_off: ?i32, layout: layout.Idx, desc_slot: ?i32 };
-            var plans_sfa_buffer: [8 * (@sizeOf(ArgPlan) + @sizeOf(?i32))]u8 align(@alignOf(ArgPlan)) = undefined;
-            var plans_sfa = std.heap.BufferFirstAllocator.init(&plans_sfa_buffer, self.allocator);
-            const plans_alloc = plans_sfa.allocator();
-            const arg_plans = try plans_alloc.alloc(ArgPlan, arg_locals.len);
-            defer plans_alloc.free(arg_plans);
-            for (0..GuardedList.borrowLen(arg_locals)) |i| {
-                const arg_local = GuardedList.at(arg_locals, i);
-                const desc_local = GuardedList.at(arg_desc_locals, i);
-                arg_plans[i] = .{
-                    .value_off = try self.boxyLocalBytesOffset(arg_local),
-                    .layout = self.localLayout(arg_local),
-                    .desc_slot = try self.boxyLocalBytesOffset(desc_local),
-                };
-            }
-            const hidden_offs = try plans_alloc.alloc(?i32, hidden_locals.len);
-            defer plans_alloc.free(hidden_offs);
-            for (0..GuardedList.borrowLen(hidden_locals)) |i| {
-                hidden_offs[i] = try self.boxyLocalBytesOffset(GuardedList.at(hidden_locals, i));
-            }
-
-            // Phase 2: build the argument arrays with temp registers (no calls).
-            const args_slot: i32 = if (arg_locals.len == 0)
-                0
-            else
-                self.codegen.allocStackSlot(@intCast(@as(i32, @intCast(arg_locals.len)) * call_arg_stride));
-            for (arg_plans, 0..) |plan, i| {
-                const entry_base = args_slot + @as(i32, @intCast(i)) * call_arg_stride;
-                const reg = try self.allocTempGeneral();
-                if (plan.value_off) |off| try self.emitLeaStack(reg, off) else try self.codegen.emitLoadImm(reg, 0);
-                try self.emitStore(.w64, frame_ptr, entry_base + call_arg_value_off, reg);
-                try self.emitRuntimeRefInto(reg, .{ .layout = @backingInt(plan.layout) });
-                try self.emitStore(.w32, frame_ptr, entry_base + call_arg_layout_off, reg);
-                if (plan.desc_slot) |s| try self.emitLoad(.w64, reg, frame_ptr, s) else try self.codegen.emitLoadImm(reg, 0);
-                try self.emitStore(.w64, frame_ptr, entry_base + call_arg_desc_off, reg);
-                self.codegen.freeGeneral(reg);
-            }
-
-            const hidden_slot: i32 = if (hidden_locals.len == 0)
-                0
-            else
-                self.codegen.allocStackSlot(@intCast(@as(i32, @intCast(hidden_locals.len)) * 8));
-            for (hidden_offs, 0..) |off_opt, i| {
-                const hoff = hidden_slot + @as(i32, @intCast(i)) * 8;
-                const reg = try self.allocTempGeneral();
-                if (off_opt) |off| try self.emitLoad(.w64, reg, frame_ptr, off) else try self.codegen.emitLoadImm(reg, 0);
-                try self.emitStore(.w64, frame_ptr, hoff, reg);
-                self.codegen.freeGeneral(reg);
-            }
-
-            const out_slot = try self.allocBoxyOutSlot(target_layout);
-            const out_desc_slot = self.codegen.allocStackSlot(8);
-
-            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-            defer builder.deinit();
-            var runtime_regs: RuntimeRefRegs = .{};
-            try builder.addLeaArg(frame_ptr, out_slot);
-            try builder.addLeaArg(frame_ptr, out_desc_slot);
-            try builder.addMemArg(frame_ptr, dict_slot);
-            try builder.addImmArg(@intCast(assign.method_slot));
-            try builder.addImmArg(@backingInt(assign.method));
-            if (arg_locals.len == 0) try builder.addImmArg(0) else try builder.addLeaArg(frame_ptr, args_slot);
-            try builder.addImmArg(@intCast(arg_locals.len));
-            if (hidden_locals.len == 0) try builder.addImmArg(0) else try builder.addLeaArg(frame_ptr, hidden_slot);
-            try builder.addImmArg(@intCast(hidden_locals.len));
-            if (result_desc_slot) |s| try builder.addMemArg(frame_ptr, s) else try builder.addImmArg(0);
-            try self.addRuntimeLayoutArg(&builder, &runtime_regs, target_layout);
-            try self.callBoxyBuiltin(&builder, .call_dict);
-            runtime_regs.release(self);
-            try self.bindBoxyOutDescriptor(target_local, out_desc_slot);
-            return self.stackLocationForLayout(target_layout, out_slot);
-        }
-
-        /// Materialize a Boxy dynamic number literal (`value` is the integer,
-        /// or the Dec bits of a fractional literal) through `boxy_fn`.
-        fn generateBoxyDynamicLiteral(
-            self: *Self,
-            target_local: LocalId,
-            desc: LIR.BoxyDescRef,
-            value: i128,
-            default_layout: layout.Idx,
-            boxy_fn: BoxyBuiltinFn,
-        ) Allocator.Error!ValueLocation {
-            const target_layout = self.localLayout(target_local);
-            const desc_slot = try self.boxyDescRefToSlot(desc);
-            const value_slot = try self.boxyI128LiteralSlot(value);
-            const out_slot = try self.allocBoxyOutSlot(target_layout);
-            const out_desc_slot = self.codegen.allocStackSlot(8);
-
-            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-            defer builder.deinit();
-            try builder.addLeaArg(frame_ptr, out_slot);
-            try builder.addLeaArg(frame_ptr, out_desc_slot);
-            try builder.addLeaArg(frame_ptr, value_slot);
-            try builder.addMemArg(frame_ptr, desc_slot);
-            var runtime_regs: RuntimeRefRegs = .{};
-            try self.addRuntimeLayoutArg(&builder, &runtime_regs, default_layout);
-            try self.addRuntimeLayoutArg(&builder, &runtime_regs, target_layout);
-            try self.callBoxyBuiltin(&builder, boxy_fn);
-            runtime_regs.release(self);
-            try self.bindBoxyOutDescriptor(target_local, out_desc_slot);
-            return self.stackLocationForLayout(target_layout, out_slot);
-        }
-
-        /// Emit a descriptor-guided tag test and the conditional branch to its
-        /// miss target. Returns the jump patch taken when the tag does not
-        /// match (the wrapper returned zero).
-        fn generateBoxyTagMatch(self: *Self, tag_match: anytype) Allocator.Error!usize {
-            _ = try self.callBoxyPlan(&boxy_call_plan.tagMatch(tag_match, self.store.stmtRow(tag_match.source_desc)), undefined);
-            // The wrapper returns a C `bool` in the low byte of the return
-            // register; the upper bits are undefined, so mask before testing.
-            const result_reg = try self.allocTempGeneral();
-            defer self.codegen.freeGeneral(result_reg);
-            try self.emitMovRegReg(result_reg, ret_reg_0);
-            const mask_reg = try self.allocTempGeneral();
-            try self.codegen.emitLoadImm(mask_reg, 0xFF);
-            try self.codegen.emitAnd(.w64, result_reg, result_reg, mask_reg);
-            self.codegen.freeGeneral(mask_reg);
-            try self.emitCmpImm(result_reg, 0);
-            return try self.emitJumpIfEqual();
-        }
-
-        /// Emit a descriptor-guided refcount operation over a boxy value.
-        fn emitBoxyRcDrop(
-            self: *Self,
-            desc_ref: LIR.BoxyDescRef,
-            op: RcOp,
-            atomicity: RcAtomicity,
-            value_loc: ValueLocation,
-            value_layout: layout.Idx,
-            count: u32,
-        ) Allocator.Error!void {
-            const value_size = self.getLayoutSize(value_layout);
-            const value_off = try self.ensureValueOnStackForRc(value_loc, value_size);
-            const desc_slot = try self.boxyDescRefToSlot(desc_ref);
-
-            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-            defer builder.deinit();
-            var runtime_regs: RuntimeRefRegs = .{};
-            try builder.addLeaArg(frame_ptr, value_off);
-            try self.addRuntimeLayoutArg(&builder, &runtime_regs, value_layout);
-            try builder.addMemArg(frame_ptr, desc_slot);
-            try builder.addImmArg(@backingInt(op));
-            try builder.addImmArg(count);
-            try builder.addImmArg(@backingInt(atomicity));
-            try self.callBoxyBuiltin(&builder, .drop);
-            runtime_regs.release(self);
-        }
-
         fn emitBuiltinAddress(self: *Self, dst_reg: GeneralReg, builtin_fn: BuiltinFn) Allocator.Error!void {
             switch (self.generation_mode) {
                 .native_execution => {
@@ -16592,13 +16076,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             if (self.builtin_symbols.get(function)) |symbol| return symbol;
             const symbol = try self.codegen.symbols.intern(self.allocator, function.symbolName(), .shared);
             try self.builtin_symbols.put(function, symbol);
-            return symbol;
-        }
-
-        fn boxySymbol(self: *Self, function: BoxyBuiltinFn) Allocator.Error!SymbolTable.Id {
-            if (self.boxy_symbols.get(function)) |symbol| return symbol;
-            const symbol = try self.codegen.symbols.intern(self.allocator, function.symbolName(), .program);
-            try self.boxy_symbols.put(function, symbol);
             return symbol;
         }
 
@@ -16779,12 +16256,15 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                         base.invariant("LIR/codegen invariant violated: materializing F32 bits from F64 register", .{});
                     }
                     const reg = try self.allocTempGeneral();
-                    if (comptime target.toCpuArch() == .aarch64) {
-                        try self.codegen.emit.fmovGenFromFloat(.single, reg, float.reg);
-                    } else {
-                        const slot = self.codegen.allocStackSlot(4);
-                        try self.codegen.emit.movssMemReg(.RBP, slot, float.reg);
-                        try self.codegen.emitLoadStack(.w32, reg, slot);
+                    switch (isa) {
+                        .aarch64 => {
+                            try self.codegen.emit.fmovGenFromFloat(.single, reg, float.reg);
+                        },
+                        .x86_64 => {
+                            const slot = self.codegen.allocStackSlot(4);
+                            try self.codegen.emit.movssMemReg(.RBP, slot, float.reg);
+                            try self.codegen.emitLoadStack(.w32, reg, slot);
+                        },
                     }
                     return reg;
                 },
@@ -16939,14 +16419,17 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                         base.invariant("LIR/codegen invariant violated: requested F64 register from F32 immediate", .{});
                     }
                     const bits: u32 = @bitCast(val);
-                    if (comptime target.toCpuArch() == .aarch64) {
-                        try self.codegen.emit.movRegImm64(.IP0, bits);
-                        try self.codegen.emit.fmovFloatFromGen(.single, reg, .IP0);
-                    } else {
-                        const stack_offset = self.codegen.allocStackSlot(4);
-                        try self.codegen.emit.movRegImm64(.R11, bits);
-                        try self.codegen.emit.movMemReg(.w32, .RBP, stack_offset, .R11);
-                        try self.codegen.emit.movssRegMem(reg, .RBP, stack_offset);
+                    switch (isa) {
+                        .aarch64 => {
+                            try self.codegen.emit.movRegImm64(.IP0, bits);
+                            try self.codegen.emit.fmovFloatFromGen(.single, reg, .IP0);
+                        },
+                        .x86_64 => {
+                            const stack_offset = self.codegen.allocStackSlot(4);
+                            try self.codegen.emit.movRegImm(.R11, bits);
+                            try self.codegen.emit.movMemReg(.w32, .RBP, stack_offset, .R11);
+                            try self.codegen.emit.movssRegMem(reg, .RBP, stack_offset);
+                        },
                     }
                     return reg;
                 },
@@ -16957,20 +16440,26 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     }
                     const bits: u64 = @bitCast(val);
                     if (bits == 0) {
-                        if (comptime target.toCpuArch() == .aarch64) {
-                            try self.codegen.emit.fmovFloatFromGen(.double, reg, .ZRSP);
-                        } else {
-                            try self.codegen.emit.xorpdRegReg(reg, reg);
+                        switch (isa) {
+                            .aarch64 => {
+                                try self.codegen.emit.fmovFloatFromGen(.double, reg, .ZRSP);
+                            },
+                            .x86_64 => {
+                                try self.codegen.emit.xorpdRegReg(reg, reg);
+                            },
                         }
                     } else {
-                        if (comptime target.toCpuArch() == .aarch64) {
-                            try self.codegen.emit.movRegImm64(.IP0, @bitCast(bits));
-                            try self.codegen.emit.fmovFloatFromGen(.double, reg, .IP0);
-                        } else {
-                            const stack_offset = self.codegen.allocStackSlot(8);
-                            try self.codegen.emit.movRegImm64(.R11, @bitCast(bits));
-                            try self.codegen.emit.movMemReg(.w64, .RBP, stack_offset, .R11);
-                            try self.codegen.emit.movsdRegMem(reg, .RBP, stack_offset);
+                        switch (isa) {
+                            .aarch64 => {
+                                try self.codegen.emit.movRegImm64(.IP0, @bitCast(bits));
+                                try self.codegen.emit.fmovFloatFromGen(.double, reg, .IP0);
+                            },
+                            .x86_64 => {
+                                const stack_offset = self.codegen.allocStackSlot(8);
+                                try self.codegen.emit.movRegImm(.R11, @bitCast(bits));
+                                try self.codegen.emit.movMemReg(.w64, .RBP, stack_offset, .R11);
+                                try self.codegen.emit.movsdRegMem(reg, .RBP, stack_offset);
+                            },
                         }
                     }
                     return reg;
@@ -16984,10 +16473,13 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                                 .{@tagName(s.size)},
                             );
                         }
-                        if (comptime target.toCpuArch() == .aarch64) {
-                            try self.codegen.emitLoadStackF32(reg, s.offset);
-                        } else {
-                            try self.codegen.emit.movssRegMem(reg, .RBP, s.offset);
+                        switch (isa) {
+                            .aarch64 => {
+                                try self.codegen.emitLoadStackF32(reg, s.offset);
+                            },
+                            .x86_64 => {
+                                try self.codegen.emit.movssRegMem(reg, .RBP, s.offset);
+                            },
                         }
                     } else {
                         if (s.size != .qword) {
@@ -17030,22 +16522,8 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     const reg = try self.ensureInGeneralReg(loc);
                     try self.emitStoreScalarToPtr(saved_ptr_reg, reg, 2);
                 },
-                .u8 => {
-                    // Zero-extend to 64 bits before storing, since the register
-                    // may have garbage in the upper bits from mutable variable loads.
-                    // Shift left 56, then logical shift right 56 to clear upper bits.
+                .i8, .u8 => {
                     const reg = try self.ensureInGeneralReg(loc);
-                    try self.emitShiftImm(.shl, .w64, reg, reg, 56);
-                    try self.emitShiftImm(.shr, .w64, reg, reg, 56);
-                    try self.emitStoreScalarToPtr(saved_ptr_reg, reg, 1);
-                },
-                .i8 => {
-                    // Sign-extend to 64 bits before storing, since the register
-                    // may have garbage in the upper bits from mutable variable loads.
-                    // Shift left 56, then arithmetic shift right 56 to sign-extend.
-                    const reg = try self.ensureInGeneralReg(loc);
-                    try self.emitShiftImm(.shl, .w64, reg, reg, 56);
-                    try self.emitShiftImm(.sar, .w64, reg, reg, 56);
                     try self.emitStoreScalarToPtr(saved_ptr_reg, reg, 1);
                 },
                 .f64 => {
@@ -17081,10 +16559,13 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     switch (loc) {
                         .float_reg => |float| {
                             if (float.width != .f32) base.invariant("LIR/codegen invariant violated: storing F64 register as F32", .{});
-                            if (comptime target.toCpuArch() == .aarch64) {
-                                try self.codegen.emit.fstrRegMemUoff(.single, float.reg, saved_ptr_reg, 0);
-                            } else {
-                                try self.codegen.emit.movssMemReg(saved_ptr_reg, 0, float.reg);
+                            switch (isa) {
+                                .aarch64 => {
+                                    try self.codegen.emit.fstrRegMemUoff(.single, float.reg, saved_ptr_reg, 0);
+                                },
+                                .x86_64 => {
+                                    try self.codegen.emit.movssMemReg(saved_ptr_reg, 0, float.reg);
+                                },
                             }
                         },
                         .immediate_f32 => |val| {
@@ -17204,7 +16685,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                             // Zero-sized type—nothing to store.
                             return;
                         },
-                        .box, .box_of_zst, .erased_box, .erased_callable, .ptr => {
+                        .box, .box_of_zst, .erased_callable, .ptr, .dynamic => {
                             // Box is a heap pointer (machine word)
                             const reg = try self.ensureInGeneralReg(loc);
                             try self.emitStoreToMem(saved_ptr_reg, reg);
@@ -17322,15 +16803,18 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     // Only have low 64 bits in register—sign-extend to i128
                     // by arithmetic-shifting right by 63 to fill high word.
                     const sign_reg = try self.allocTempGeneral();
-                    if (comptime target.toCpuArch() == .aarch64) {
-                        try self.emitStoreToPtr(.w64, reg, ptr_reg, 0);
-                        try self.codegen.emit.asrRegRegImm(.w64, sign_reg, reg, 63);
-                        try self.emitStoreToPtr(.w64, sign_reg, ptr_reg, 8);
-                    } else {
-                        try self.codegen.emit.movMemReg(.w64, ptr_reg, 0, reg);
-                        try self.emitMovRegReg(sign_reg, reg);
-                        try self.codegen.emit.sarRegImm8(.w64, sign_reg, 63);
-                        try self.codegen.emit.movMemReg(.w64, ptr_reg, 8, sign_reg);
+                    switch (isa) {
+                        .aarch64 => {
+                            try self.emitStoreToPtr(.w64, reg, ptr_reg, 0);
+                            try self.codegen.emit.asrRegRegImm(.w64, sign_reg, reg, 63);
+                            try self.emitStoreToPtr(.w64, sign_reg, ptr_reg, 8);
+                        },
+                        .x86_64 => {
+                            try self.codegen.emit.movMemReg(.w64, ptr_reg, 0, reg);
+                            try self.emitMovRegReg(sign_reg, reg);
+                            try self.codegen.emit.sarRegImm8(.w64, sign_reg, 63);
+                            try self.codegen.emit.movMemReg(.w64, ptr_reg, 8, sign_reg);
+                        },
                     }
                     self.codegen.freeGeneral(sign_reg);
                 },
@@ -17455,10 +16939,13 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                         },
                         8 => {
                             if (float.width != .f64) base.invariant("LIR/codegen invariant violated: copying F32 register into F64 slot", .{});
-                            if (comptime target.toCpuArch() == .aarch64) {
-                                try self.codegen.emitStoreStackF64(dest_offset, float.reg);
-                            } else {
-                                try self.codegen.emit.movsdMemReg(frame_ptr, dest_offset, float.reg);
+                            switch (isa) {
+                                .aarch64 => {
+                                    try self.codegen.emitStoreStackF64(dest_offset, float.reg);
+                                },
+                                .x86_64 => {
+                                    try self.codegen.emit.movsdMemReg(frame_ptr, dest_offset, float.reg);
+                                },
                             }
                             self.codegen.freeFloat(float.reg);
                         },
@@ -17489,101 +16976,131 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         }
 
         fn emitLoad(self: *Self, comptime width: anytype, dst: GeneralReg, base_reg: GeneralReg, offset: i32) Allocator.Error!void {
-            if (comptime arch == .aarch64 or arch == .aarch64_be) {
-                try self.codegen.emit.ldrRegMemSoff(width, dst, base_reg, offset);
-            } else {
-                try self.codegen.emit.movRegMem(width, dst, base_reg, offset);
+            switch (isa) {
+                .aarch64 => {
+                    try self.codegen.emit.ldrRegMemSoff(width, dst, base_reg, offset);
+                },
+                .x86_64 => {
+                    try self.codegen.emit.movRegMem(width, dst, base_reg, offset);
+                },
             }
         }
 
         fn emitStore(self: *Self, comptime width: anytype, base_reg: GeneralReg, offset: i32, src: GeneralReg) Allocator.Error!void {
-            if (comptime arch == .aarch64 or arch == .aarch64_be) {
-                try self.codegen.emit.strRegMemSoff(width, src, base_reg, offset);
-            } else {
-                try self.codegen.emit.movMemReg(width, base_reg, offset, src);
+            switch (isa) {
+                .aarch64 => {
+                    try self.codegen.emit.strRegMemSoff(width, src, base_reg, offset);
+                },
+                .x86_64 => {
+                    try self.codegen.emit.movMemReg(width, base_reg, offset, src);
+                },
             }
         }
 
         fn emitLoadW8(self: *Self, dst: GeneralReg, base_reg: GeneralReg, offset: i32) Allocator.Error!void {
-            if (comptime arch == .aarch64 or arch == .aarch64_be) {
-                try self.codegen.emit.ldrbRegMemSoff(dst, base_reg, offset);
-            } else {
-                try self.codegen.emit.movzxBRegMem(dst, base_reg, offset);
+            switch (isa) {
+                .aarch64 => {
+                    try self.codegen.emit.ldrbRegMemSoff(dst, base_reg, offset);
+                },
+                .x86_64 => {
+                    try self.codegen.emit.movzxBRegMem(dst, base_reg, offset);
+                },
             }
         }
 
         fn emitLoadW16(self: *Self, dst: GeneralReg, base_reg: GeneralReg, offset: i32) Allocator.Error!void {
-            if (comptime arch == .aarch64 or arch == .aarch64_be) {
-                try self.codegen.emit.ldrhRegMemSoff(dst, base_reg, offset);
-            } else {
-                try self.codegen.emit.movzxWRegMem(dst, base_reg, offset);
+            switch (isa) {
+                .aarch64 => {
+                    try self.codegen.emit.ldrhRegMemSoff(dst, base_reg, offset);
+                },
+                .x86_64 => {
+                    try self.codegen.emit.movzxWRegMem(dst, base_reg, offset);
+                },
             }
         }
 
         fn emitStoreW8(self: *Self, base_reg: GeneralReg, offset: i32, src: GeneralReg) Allocator.Error!void {
-            if (comptime arch == .aarch64 or arch == .aarch64_be) {
-                try self.codegen.emit.strbRegMemSoff(src, base_reg, offset);
-            } else {
-                try self.codegen.emit.movMemReg(.w8, base_reg, offset, src);
+            switch (isa) {
+                .aarch64 => {
+                    try self.codegen.emit.strbRegMemSoff(src, base_reg, offset);
+                },
+                .x86_64 => {
+                    try self.codegen.emit.movMemReg(.w8, base_reg, offset, src);
+                },
             }
         }
 
         fn emitStoreW16(self: *Self, base_reg: GeneralReg, offset: i32, src: GeneralReg) Allocator.Error!void {
-            if (comptime arch == .aarch64 or arch == .aarch64_be) {
-                try self.codegen.emit.strhRegMemSoff(src, base_reg, offset);
-            } else {
-                try self.codegen.emit.movMemReg(.w16, base_reg, offset, src);
+            switch (isa) {
+                .aarch64 => {
+                    try self.codegen.emit.strhRegMemSoff(src, base_reg, offset);
+                },
+                .x86_64 => {
+                    try self.codegen.emit.movMemReg(.w16, base_reg, offset, src);
+                },
             }
         }
 
         fn emitLoadStackW8(self: *Self, dst: GeneralReg, offset: i32) Allocator.Error!void {
-            if (comptime arch == .aarch64 or arch == .aarch64_be) {
-                try self.codegen.emitLoadStackByte(dst, offset);
-            } else {
-                try self.codegen.emit.movzxBRegMem(dst, frame_ptr, offset);
+            switch (isa) {
+                .aarch64 => {
+                    try self.codegen.emitLoadStackByte(dst, offset);
+                },
+                .x86_64 => {
+                    try self.codegen.emit.movzxBRegMem(dst, frame_ptr, offset);
+                },
             }
         }
 
         fn emitLoadStackW16(self: *Self, dst: GeneralReg, offset: i32) Allocator.Error!void {
-            if (comptime arch == .aarch64 or arch == .aarch64_be) {
-                try self.codegen.emitLoadStackHalfword(dst, offset);
-            } else {
-                try self.codegen.emit.movzxWRegMem(dst, frame_ptr, offset);
+            switch (isa) {
+                .aarch64 => {
+                    try self.codegen.emitLoadStackHalfword(dst, offset);
+                },
+                .x86_64 => {
+                    try self.codegen.emit.movzxWRegMem(dst, frame_ptr, offset);
+                },
             }
         }
 
         /// Shift `src` by the immediate `amount` into `dst`: left, logical
         /// right, or arithmetic right.
         fn emitShiftImm(self: *Self, comptime op: ShiftOp, comptime width: anytype, dst: GeneralReg, src: GeneralReg, amount: u8) Allocator.Error!void {
-            if (comptime arch == .aarch64 or arch == .aarch64_be) {
-                const emit_fn = switch (op) {
-                    .shl => @TypeOf(self.codegen.emit).lslRegRegImm,
-                    .shr => @TypeOf(self.codegen.emit).lsrRegRegImm,
-                    .sar => @TypeOf(self.codegen.emit).asrRegRegImm,
-                };
-                try emit_fn(&self.codegen.emit, width, dst, src, @intCast(amount));
-            } else {
-                if (dst != src) try self.codegen.emit.movRegReg(width, dst, src);
-                const emit_fn = switch (op) {
-                    .shl => @TypeOf(self.codegen.emit).shlRegImm8,
-                    .shr => @TypeOf(self.codegen.emit).shrRegImm8,
-                    .sar => @TypeOf(self.codegen.emit).sarRegImm8,
-                };
-                try emit_fn(&self.codegen.emit, width, dst, amount);
+            switch (isa) {
+                .aarch64 => {
+                    const emit_fn = switch (op) {
+                        .shl => @TypeOf(self.codegen.emit).lslRegRegImm,
+                        .shr => @TypeOf(self.codegen.emit).lsrRegRegImm,
+                        .sar => @TypeOf(self.codegen.emit).asrRegRegImm,
+                    };
+                    try emit_fn(&self.codegen.emit, width, dst, src, @intCast(amount));
+                },
+                .x86_64 => {
+                    if (dst != src) try self.codegen.emit.movRegReg(width, dst, src);
+                    const emit_fn = switch (op) {
+                        .shl => @TypeOf(self.codegen.emit).shlRegImm8,
+                        .shr => @TypeOf(self.codegen.emit).shrRegImm8,
+                        .sar => @TypeOf(self.codegen.emit).sarRegImm8,
+                    };
+                    try emit_fn(&self.codegen.emit, width, dst, amount);
+                },
             }
         }
 
         /// Shift `src` by the register `amount` into `dst`.
         fn emitShiftReg(self: *Self, comptime op: ShiftOp, comptime width: anytype, dst: GeneralReg, src: GeneralReg, amount: GeneralReg) Allocator.Error!void {
-            if (comptime arch == .aarch64 or arch == .aarch64_be) {
-                const emit_fn = switch (op) {
-                    .shl => @TypeOf(self.codegen.emit).lslRegReg,
-                    .shr => @TypeOf(self.codegen.emit).lsrRegReg,
-                    .sar => @TypeOf(self.codegen.emit).asrRegReg,
-                };
-                try emit_fn(&self.codegen.emit, width, dst, src, amount);
-            } else {
-                try self.emitShiftRegX86(width, dst, src, amount, op);
+            switch (isa) {
+                .aarch64 => {
+                    const emit_fn = switch (op) {
+                        .shl => @TypeOf(self.codegen.emit).lslRegReg,
+                        .shr => @TypeOf(self.codegen.emit).lsrRegReg,
+                        .sar => @TypeOf(self.codegen.emit).asrRegReg,
+                    };
+                    try emit_fn(&self.codegen.emit, width, dst, src, amount);
+                },
+                .x86_64 => {
+                    try self.emitShiftRegX86(width, dst, src, amount, op);
+                },
             }
         }
 
@@ -17618,25 +17135,31 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         }
 
         fn emitSaturatingSub(self: *Self, dst: GeneralReg, a: GeneralReg, b: GeneralReg) Allocator.Error!void {
-            if (comptime arch == .aarch64 or arch == .aarch64_be) {
-                try self.codegen.emit.cmpRegReg(.w64, a, b);
-                try self.codegen.emit.subRegRegReg(.w64, dst, a, b);
-                try self.codegen.emit.csel(.w64, dst, dst, .ZRSP, .cs);
-            } else {
-                if (dst != a) try self.codegen.emit.movRegReg(.w64, dst, a);
-                try self.codegen.emit.subRegReg(.w64, dst, b);
-                const patch_loc = try self.codegen.emitCondJump(.above_or_equal);
-                try self.codegen.emit.xorRegReg(.w64, dst, dst);
-                try self.codegen.patchJump(patch_loc, self.codegen.currentOffset());
+            switch (isa) {
+                .aarch64 => {
+                    try self.codegen.emit.cmpRegReg(.w64, a, b);
+                    try self.codegen.emit.subRegRegReg(.w64, dst, a, b);
+                    try self.codegen.emit.csel(.w64, dst, dst, .ZRSP, .cs);
+                },
+                .x86_64 => {
+                    if (dst != a) try self.codegen.emit.movRegReg(.w64, dst, a);
+                    try self.codegen.emit.subRegReg(.w64, dst, b);
+                    const patch_loc = try self.codegen.emitCondJump(.above_or_equal);
+                    try self.codegen.emit.xorRegReg(.w64, dst, dst);
+                    try self.codegen.patchJump(patch_loc, self.codegen.currentOffset());
+                },
             }
         }
 
         fn emitAddImm(self: *Self, dst: GeneralReg, src: GeneralReg, imm: i32) Allocator.Error!void {
-            if (comptime arch == .aarch64 or arch == .aarch64_be) {
-                try self.codegen.emit.addRegRegImm12(.w64, dst, src, @intCast(imm));
-            } else {
-                if (dst != src) try self.codegen.emit.movRegReg(.w64, dst, src);
-                try self.codegen.emit.addImm(dst, imm);
+            switch (isa) {
+                .aarch64 => {
+                    try self.codegen.emit.addRegRegImm12(.w64, dst, src, @intCast(imm));
+                },
+                .x86_64 => {
+                    if (dst != src) try self.codegen.emit.movRegReg(.w64, dst, src);
+                    try self.codegen.emit.addImm(dst, imm);
+                },
             }
         }
 
@@ -17646,58 +17169,73 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 return;
             }
 
-            if (comptime arch == .aarch64 or arch == .aarch64_be) {
-                if (imm > 0 and imm <= 4095) {
-                    try self.codegen.emit.addRegRegImm12(.w64, dst, src, @intCast(imm));
-                    return;
-                }
+            switch (isa) {
+                .aarch64 => {
+                    if (imm > 0 and imm <= 4095) {
+                        try self.codegen.emit.addRegRegImm12(.w64, dst, src, @intCast(imm));
+                        return;
+                    }
 
-                const scratch = try self.allocTempGeneral();
-                defer self.codegen.freeGeneral(scratch);
-                try self.codegen.emit.movRegImm64(scratch, @bitCast(@as(i64, imm)));
-                try self.codegen.emit.addRegRegReg(.w64, dst, src, scratch);
-                return;
+                    const scratch = try self.allocTempGeneral();
+                    defer self.codegen.freeGeneral(scratch);
+                    try self.codegen.emit.movRegImm64(scratch, @bitCast(@as(i64, imm)));
+                    try self.codegen.emit.addRegRegReg(.w64, dst, src, scratch);
+                    return;
+                },
+                .x86_64 => {},
             }
 
             try self.emitAddImm(dst, src, imm);
         }
 
         fn emitSubImm(self: *Self, comptime width: anytype, dst: GeneralReg, src: GeneralReg, imm: i32) Allocator.Error!void {
-            if (comptime arch == .aarch64 or arch == .aarch64_be) {
-                try self.codegen.emit.subRegRegImm12(width, dst, src, @intCast(imm));
-            } else {
-                if (dst != src) try self.codegen.emit.movRegReg(width, dst, src);
-                try self.codegen.emit.subRegImm32(width, dst, imm);
+            switch (isa) {
+                .aarch64 => {
+                    try self.codegen.emit.subRegRegImm12(width, dst, src, @intCast(imm));
+                },
+                .x86_64 => {
+                    if (dst != src) try self.codegen.emit.movRegReg(width, dst, src);
+                    try self.codegen.emit.subRegImm32(width, dst, imm);
+                },
             }
         }
 
         fn emitSetCond(self: *Self, dst: GeneralReg, cond: Condition) Allocator.Error!void {
-            if (comptime arch == .aarch64 or arch == .aarch64_be) {
-                try self.codegen.emit.cset(.w64, dst, cond);
-            } else {
-                try self.codegen.emit.setcc(cond, dst);
-                try self.codegen.emit.andRegImm32(dst, 0xFF);
+            switch (isa) {
+                .aarch64 => {
+                    try self.codegen.emit.cset(.w64, dst, cond);
+                },
+                .x86_64 => {
+                    try self.codegen.emit.setcc(cond, dst);
+                    try self.codegen.emit.andRegImm32(dst, 0xFF);
+                },
             }
         }
 
         fn emitLeaStack(self: *Self, dst: GeneralReg, offset: i32) Allocator.Error!void {
-            if (comptime arch == .aarch64 or arch == .aarch64_be) {
-                if (offset >= 0 and offset <= 4095) {
-                    try self.codegen.emit.addRegRegImm12(.w64, dst, frame_ptr, @intCast(offset));
-                } else {
-                    try self.codegen.emitLoadImm(dst, @intCast(offset));
-                    try self.codegen.emit.addRegRegReg(.w64, dst, frame_ptr, dst);
-                }
-            } else {
-                try self.codegen.emit.leaRegMem(dst, frame_ptr, offset);
+            switch (isa) {
+                .aarch64 => {
+                    if (offset >= 0 and offset <= 4095) {
+                        try self.codegen.emit.addRegRegImm12(.w64, dst, frame_ptr, @intCast(offset));
+                    } else {
+                        try self.codegen.emitLoadImm(dst, @intCast(offset));
+                        try self.codegen.emit.addRegRegReg(.w64, dst, frame_ptr, dst);
+                    }
+                },
+                .x86_64 => {
+                    try self.codegen.emit.leaRegMem(dst, frame_ptr, offset);
+                },
             }
         }
 
         fn emitAddStackPtr(self: *Self, imm: i32) Allocator.Error!void {
-            if (comptime arch == .aarch64 or arch == .aarch64_be) {
-                try self.codegen.emit.addRegRegImm12(.w64, stack_ptr, stack_ptr, @intCast(imm));
-            } else {
-                try self.codegen.emit.addRegImm32(.w64, stack_ptr, imm);
+            switch (isa) {
+                .aarch64 => {
+                    try self.codegen.emit.addRegRegImm12(.w64, stack_ptr, stack_ptr, @intCast(imm));
+                },
+                .x86_64 => {
+                    try self.codegen.emit.addRegImm32(.w64, stack_ptr, imm);
+                },
             }
         }
 
@@ -17864,32 +17402,41 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         const StoreWidth = enum { w32, w64 };
 
         fn emitStoreToPtr(self: *Self, comptime width: StoreWidth, src: GeneralReg, ptr_reg: GeneralReg, byte_offset: i32) Allocator.Error!void {
-            if (comptime arch == .aarch64 or arch == .aarch64_be) {
-                switch (width) {
-                    .w64 => try self.codegen.emit.strRegMemSoff(.w64, src, ptr_reg, byte_offset),
-                    .w32 => try self.codegen.emit.strRegMemSoff(.w32, src, ptr_reg, byte_offset),
-                }
-            } else {
-                switch (width) {
-                    .w64 => try self.codegen.emit.movMemReg(.w64, ptr_reg, byte_offset, src),
-                    .w32 => try self.codegen.emit.movMemReg(.w32, ptr_reg, byte_offset, src),
-                }
+            switch (isa) {
+                .aarch64 => {
+                    switch (width) {
+                        .w64 => try self.codegen.emit.strRegMemSoff(.w64, src, ptr_reg, byte_offset),
+                        .w32 => try self.codegen.emit.strRegMemSoff(.w32, src, ptr_reg, byte_offset),
+                    }
+                },
+                .x86_64 => {
+                    switch (width) {
+                        .w64 => try self.codegen.emit.movMemReg(.w64, ptr_reg, byte_offset, src),
+                        .w32 => try self.codegen.emit.movMemReg(.w32, ptr_reg, byte_offset, src),
+                    }
+                },
             }
         }
 
         fn emitStoreStackW8(self: *Self, offset: i32, src: GeneralReg) Allocator.Error!void {
-            if (comptime arch == .aarch64 or arch == .aarch64_be) {
-                try self.codegen.emitStoreStackByte(offset, src);
-            } else {
-                try self.codegen.emitStoreStack(.w8, offset, src);
+            switch (isa) {
+                .aarch64 => {
+                    try self.codegen.emitStoreStackByte(offset, src);
+                },
+                .x86_64 => {
+                    try self.codegen.emitStoreStack(.w8, offset, src);
+                },
             }
         }
 
         fn emitStoreStackW16(self: *Self, offset: i32, src: GeneralReg) Allocator.Error!void {
-            if (comptime arch == .aarch64 or arch == .aarch64_be) {
-                try self.codegen.emitStoreStackHalfword(offset, src);
-            } else {
-                try self.codegen.emitStoreStack(.w16, offset, src);
+            switch (isa) {
+                .aarch64 => {
+                    try self.codegen.emitStoreStackHalfword(offset, src);
+                },
+                .x86_64 => {
+                    try self.codegen.emitStoreStack(.w16, offset, src);
+                },
             }
         }
 
@@ -17902,17 +17449,23 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             switch (size) {
                 0 => {},
                 1 => {
-                    if (comptime arch == .aarch64 or arch == .aarch64_be) {
-                        try self.codegen.emit.strbRegMem(src_reg, ptr_reg, 0);
-                    } else {
-                        try self.codegen.emit.movMemReg(.w8, ptr_reg, 0, src_reg);
+                    switch (isa) {
+                        .aarch64 => {
+                            try self.codegen.emit.strbRegMem(src_reg, ptr_reg, 0);
+                        },
+                        .x86_64 => {
+                            try self.codegen.emit.movMemReg(.w8, ptr_reg, 0, src_reg);
+                        },
                     }
                 },
                 2 => {
-                    if (comptime arch == .aarch64 or arch == .aarch64_be) {
-                        try self.codegen.emit.strhRegMem(src_reg, ptr_reg, 0);
-                    } else {
-                        try self.codegen.emit.movMemReg(.w16, ptr_reg, 0, src_reg);
+                    switch (isa) {
+                        .aarch64 => {
+                            try self.codegen.emit.strhRegMem(src_reg, ptr_reg, 0);
+                        },
+                        .x86_64 => {
+                            try self.codegen.emit.movMemReg(.w16, ptr_reg, 0, src_reg);
+                        },
                     }
                 },
                 4 => try self.emitStoreToPtr(.w32, src_reg, ptr_reg, 0),
@@ -17923,11 +17476,1320 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
         /// Store float register to memory at [ptr_reg] (architecture-specific)
         fn emitStoreFloatToMem(self: *Self, ptr_reg: anytype, src_reg: FloatReg) Allocator.Error!void {
-            if (comptime target.toCpuArch() == .aarch64) {
-                try self.codegen.emit.fstrRegMemUoff(.double, src_reg, ptr_reg, 0);
-            } else {
-                try self.codegen.emit.movsdMemReg(ptr_reg, 0, src_reg);
+            switch (isa) {
+                .aarch64 => {
+                    try self.codegen.emit.fstrRegMemUoff(.double, src_reg, ptr_reg, 0);
+                },
+                .x86_64 => {
+                    try self.codegen.emit.movsdMemReg(ptr_reg, 0, src_reg);
+                },
             }
+        }
+
+        // ── `.boxy` dynamic values (design.md "Dynamic Values In LIR") ──
+        //
+        // A dynamic local's slot holds the address of its bytes, which its
+        // descriptor describes. Descriptor, name, and dictionary locals hold
+        // one pointer-sized word. Copies, list item and record field
+        // addresses, discriminant reads, unsafe list reads and writes, and
+        // the test for a descriptor without refcounted content read the
+        // descriptor inline (design.md "Dynamic Values In LIR"); every other
+        // operation the descriptor decides is a call to the Boxy runtime's
+        // `roc_desc_*` entry points.
+
+        const desc_size_offset: i32 = @offsetOf(boxy_runtime.TypeDesc, "size");
+        const desc_alignment_offset: i32 = @offsetOf(boxy_runtime.TypeDesc, "alignment");
+        const desc_flags_offset: i32 = @offsetOf(boxy_runtime.TypeDesc, "flags");
+        const desc_contains_refcounted_mask: i64 = 1 << @bitOffsetOf(boxy_runtime.Flags, "contains_refcounted");
+        /// The descriptor format at this backend's 64-bit targets.
+        const target_desc_layout = boxy_runtime.TypeDesc.layout(.u64);
+        const target_field_layout = boxy_runtime.Field.layout(.u64);
+        const desc_kind_offset: i32 = @intCast(target_desc_layout.of(.kind));
+        const desc_child_offset: i32 = @intCast(target_desc_layout.of(.child));
+        const desc_entries_offset: i32 = @intCast(target_desc_layout.of(.entries));
+        const desc_discriminant_offset_offset: i32 = @intCast(target_desc_layout.of(.discriminant_offset));
+        const desc_discriminant_size_offset: i32 = @intCast(target_desc_layout.of(.discriminant_size));
+        const field_offset_offset: i32 = @intCast(target_field_layout.of(.offset));
+        const field_slot_offset: i32 = @intCast(target_field_layout.of(.field_slot));
+        const field_desc_offset: i32 = @intCast(target_field_layout.of(.desc));
+        const field_entry_size: u32 = target_field_layout.size;
+        comptime {
+            std.debug.assert(field_entry_size == 24);
+            std.debug.assert(desc_size_offset == target_desc_layout.of(.size));
+            std.debug.assert(desc_flags_offset == target_desc_layout.of(.flags));
+        }
+
+        fn localDyn(self: *Self, local: LocalId) ?LIR.DynLocal {
+            return self.store.getLocal(local).dyn;
+        }
+
+        /// The frame offset of a stack-resident local's stable slot.
+        fn localSlot(self: *Self, local: LocalId) i32 {
+            const loc = self.local_locations.get(localKey(local)) orelse base.invariant(
+                "LIR/codegen invariant violated: local {d} has no location",
+                .{@backingInt(local)},
+            );
+            return stableLocationStackOffset(loc);
+        }
+
+        /// Whether a closed local occupies no bytes.
+        fn closedIsZeroSized(self: *Self, local: LocalId) bool {
+            return self.getLayoutSize(self.localLayout(local)) == 0;
+        }
+
+        /// Call the Boxy runtime entry point `name`: by its in-process address
+        /// under native execution, by relocation everywhere else.
+        fn callBoxyRuntime(self: *Self, builder: *Builder, comptime name: []const u8) Allocator.Error!void {
+            try self.spillAllVectorLocals();
+            switch (self.generation_mode) {
+                .native_execution => try builder.call(@intFromPtr(&@field(boxy_runtime.exports, name))),
+                .shim_execution, .object_file => try builder.callRelocatable(try self.codegen.symbols.intern(self.allocator, name, .shared), &self.codegen),
+            }
+            self.last_call_return_offset = builder.return_offset.?;
+        }
+
+        /// Pass the word an `opaque_ptr` local holds.
+        fn addWordArg(self: *Self, builder: *Builder, local: LocalId) Allocator.Error!void {
+            try builder.addMemArg(frame_ptr, self.localSlot(local));
+        }
+
+        /// Pass an index operand: its value, or the `u32` local holding it,
+        /// whose slot's low 32 bits the callee reads.
+        fn addIndexArg(self: *Self, builder: *Builder, index: LIR.DynIndex) Allocator.Error!void {
+            switch (index) {
+                .immediate => |value| try builder.addImmArg(value),
+                .local => |local| try self.addWordArg(builder, local),
+            }
+        }
+
+        /// Pass the address of a local's bytes: a dynamic local's address, or
+        /// a closed local's slot.
+        fn addBytesArg(self: *Self, builder: *Builder, local: LocalId) Allocator.Error!void {
+            if (self.localDyn(local) != null) return builder.addMemArg(frame_ptr, self.localSlot(local));
+            if (self.closedIsZeroSized(local)) return builder.addLeaArg(frame_ptr, 0);
+            try builder.addLeaArg(frame_ptr, self.localSlot(local));
+        }
+
+        /// Load the address of a local's bytes into `dst`.
+        fn emitBytesAddress(self: *Self, local: LocalId, dst: GeneralReg) Allocator.Error!void {
+            if (self.localDyn(local) != null) return self.emitLoad(.w64, dst, frame_ptr, self.localSlot(local));
+            if (self.closedIsZeroSized(local)) return self.emitLeaStack(dst, 0);
+            try self.emitLeaStack(dst, self.localSlot(local));
+        }
+
+        const LocalArrayKind = enum {
+            /// Each element is the word the local holds.
+            words,
+            /// Each element is the address of the local's bytes.
+            bytes,
+        };
+
+        /// Lay out one word per local of `span` in a frame array and return
+        /// the array's offset.
+        fn emitLocalArray(self: *Self, span: LocalSpan, kind: LocalArrayKind) Allocator.Error!i32 {
+            const locals = self.store.getLocalSpan(span);
+            const array = self.codegen.allocStackSlot(@intCast(@max(locals.len, 1) * 8));
+            const reg = try self.allocTempGeneral();
+            defer self.codegen.freeGeneral(reg);
+            for (0..locals.len) |i| {
+                const local = GuardedList.at(locals, i);
+                switch (kind) {
+                    .words => try self.emitLoad(.w64, reg, frame_ptr, self.localSlot(local)),
+                    .bytes => try self.emitBytesAddress(local, reg),
+                }
+                try self.emitStore(.w64, frame_ptr, array + @as(i32, @intCast(i * 8)), reg);
+            }
+            return array;
+        }
+
+        /// Where a statement writes a target's bytes: a dynamic local's own
+        /// storage, or a fresh frame slot whose bytes then become the closed
+        /// local's value.
+        const DynTarget = union(enum) {
+            dynamic: i32,
+            closed: i32,
+            zero_sized,
+        };
+
+        fn dynTarget(self: *Self, dst_local: LocalId) Allocator.Error!DynTarget {
+            if (self.localDyn(dst_local)) |dyn| {
+                if (dyn.storage == .view) base.invariant("LIR/codegen invariant violated: a statement wrote the bytes of view local {d}", .{@backingInt(dst_local)});
+                return .{ .dynamic = self.localSlot(dst_local) };
+            }
+            const size = self.getLayoutSize(self.localLayout(dst_local));
+            if (size == 0) return .zero_sized;
+            return .{ .closed = self.codegen.allocStackSlot(@max(size, 8)) };
+        }
+
+        fn addTargetArg(builder: *Builder, t: DynTarget) Allocator.Error!void {
+            switch (t) {
+                .dynamic => |slot| try builder.addMemArg(frame_ptr, slot),
+                .closed => |offset| try builder.addLeaArg(frame_ptr, offset),
+                .zero_sized => try builder.addLeaArg(frame_ptr, 0),
+            }
+        }
+
+        fn emitTargetAddress(self: *Self, t: DynTarget, dst: GeneralReg) Allocator.Error!void {
+            switch (t) {
+                .dynamic => |slot| try self.emitLoad(.w64, dst, frame_ptr, slot),
+                .closed => |offset| try self.emitLeaStack(dst, offset),
+                .zero_sized => try self.emitLeaStack(dst, 0),
+            }
+        }
+
+        fn finishTarget(self: *Self, dst_local: LocalId, t: DynTarget) Allocator.Error!void {
+            switch (t) {
+                .dynamic => {},
+                .closed => |offset| try self.bindAssignedLocal(dst_local, self.stackLocationForLayout(self.localLayout(dst_local), offset)),
+                .zero_sized => try self.bindAssignedLocal(dst_local, .{ .immediate_i64 = 0 }),
+            }
+        }
+
+        /// Bind a closed target to the `size`-byte result in the return
+        /// register.
+        fn bindReturnedScalar(self: *Self, dst_local: LocalId, size: u32) Allocator.Error!void {
+            return self.bindScalarIn(dst_local, size, ret_reg_0);
+        }
+
+        /// Bind a closed target to the `size`-byte result in `reg`.
+        fn bindScalarIn(self: *Self, dst_local: LocalId, size: u32, reg: GeneralReg) Allocator.Error!void {
+            if (self.localDyn(dst_local) != null) base.invariant("LIR/codegen invariant violated: dynamic local {d} received a scalar result", .{@backingInt(dst_local)});
+            const slot = self.codegen.allocStackSlot(8);
+            switch (size) {
+                1 => try self.emitStoreW8(frame_ptr, slot, reg),
+                4 => try self.emitStore(.w32, frame_ptr, slot, reg),
+                8 => try self.emitStore(.w64, frame_ptr, slot, reg),
+                else => unreachable, // callers pass the width of the runtime entry point's result
+            }
+            try self.bindAssignedLocal(dst_local, self.stackLocationForLayout(self.localLayout(dst_local), slot));
+        }
+
+        /// A component address in the return register: a `view` target takes
+        /// it, a closed target loads the component's bytes.
+        fn bindComponentAddress(self: *Self, dst_local: LocalId) Allocator.Error!void {
+            const address = try self.allocTempGeneral();
+            defer self.codegen.freeGeneral(address);
+            try self.emitMovRegReg(address, ret_reg_0);
+            try self.bindComponentAddressIn(dst_local, address);
+        }
+
+        /// A component address in `address`, a register the caller holds: a
+        /// `view` target takes it, a closed target loads the component's bytes.
+        fn bindComponentAddressIn(self: *Self, dst_local: LocalId, address: GeneralReg) Allocator.Error!void {
+            if (self.localDyn(dst_local)) |dyn| {
+                if (dyn.storage == .view) {
+                    try self.emitStore(.w64, frame_ptr, self.localSlot(dst_local), address);
+                    return;
+                }
+                // Save the component address before setting up the
+                // descriptor copy's arguments, which can clobber registers.
+                const address_slot = self.codegen.allocStackSlot(8);
+                try self.emitStore(.w64, frame_ptr, address_slot, address);
+                const dst = try self.dynTarget(dst_local);
+                var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                defer builder.deinit();
+                try self.addWordArg(&builder, dyn.desc);
+                try addTargetArg(&builder, dst);
+                try builder.addMemArg(frame_ptr, address_slot);
+                try self.callBoxyRuntime(&builder, "roc_desc_copy");
+                return self.finishTarget(dst_local, dst);
+            }
+            const size = self.getLayoutSize(self.localLayout(dst_local));
+            if (size == 0) return self.bindAssignedLocal(dst_local, .{ .immediate_i64 = 0 });
+            const slot = self.codegen.allocStackSlot(@max(size, 8));
+            const temp = try self.allocTempGeneral();
+            try self.copyChunked(temp, address, 0, frame_ptr, slot, size);
+            self.codegen.freeGeneral(temp);
+            try self.bindAssignedLocal(dst_local, self.stackLocationForLayout(self.localLayout(dst_local), slot));
+        }
+
+        /// Patch every jump in `jumps` to the current offset.
+        fn patchJumpsHere(self: *Self, jumps: []const usize) Allocator.Error!void {
+            for (jumps) |jump| try self.codegen.patchJump(jump, self.codegen.currentOffset());
+        }
+
+        /// Replace the descriptor in `desc` by its backing while it is a
+        /// nominal, which shares its backing's layout (`compiled.backing`).
+        /// `kind` is scratch.
+        fn emitDescBacking(self: *Self, desc: GeneralReg, kind: GeneralReg) Allocator.Error!void {
+            const loop = self.codegen.currentOffset();
+            try self.emitLoadW8(kind, desc, desc_kind_offset);
+            try self.emitCmpImm(kind, @backingInt(boxy_runtime.Kind.nominal));
+            const exit = try self.codegen.emitCondJump(condCode(.not_equal));
+            try self.emitLoad(.w64, desc, desc, desc_child_offset);
+            try self.codegen.patchJump(try self.codegen.emitJump(), loop);
+            try self.codegen.patchJump(exit, self.codegen.currentOffset());
+        }
+
+        /// Copy `size` bytes from the address in `src` to the address in
+        /// `dst` with loads and then stores when `size` is 1, 2, 4, 8, 16, or
+        /// 24, and nothing when it is 0, loading every byte before storing
+        /// any, as the runtime's `walk.copyBytes` does. A copy of another size
+        /// jumps to a location appended to `other`, every finished copy to one
+        /// appended to `done`. `size` is clobbered, and so is `src` by a
+        /// 24-byte copy; `scratch` is a further register.
+        fn emitSizedCopy(self: *Self, size: GeneralReg, src: GeneralReg, dst: GeneralReg, scratch: GeneralReg, other: *std.ArrayList(usize), done: *std.ArrayList(usize)) Allocator.Error!void {
+            const value = size;
+            try self.emitCmpImm(size, 8);
+            const to_8 = try self.codegen.emitCondJump(condCode(.equal));
+            const to_16 = try self.codegen.emitCondJump(condCode(.above));
+            try self.emitCmpImm(size, 4);
+            const to_4 = try self.codegen.emitCondJump(condCode(.equal));
+            try other.append(self.allocator, try self.codegen.emitCondJump(condCode(.above)));
+            try self.emitCmpImm(size, 2);
+            const to_2 = try self.codegen.emitCondJump(condCode(.equal));
+            try other.append(self.allocator, try self.codegen.emitCondJump(condCode(.above)));
+            try self.emitCmpImm(size, 0);
+            try done.append(self.allocator, try self.codegen.emitCondJump(condCode(.equal)));
+            try self.emitLoadW8(value, src, 0);
+            try self.emitStoreW8(dst, 0, value);
+            try done.append(self.allocator, try self.codegen.emitJump());
+            try self.codegen.patchJump(to_2, self.codegen.currentOffset());
+            try self.emitLoadW16(value, src, 0);
+            try self.emitStoreW16(dst, 0, value);
+            try done.append(self.allocator, try self.codegen.emitJump());
+            try self.codegen.patchJump(to_4, self.codegen.currentOffset());
+            try self.emitLoad(.w32, value, src, 0);
+            try self.emitStore(.w32, dst, 0, value);
+            try done.append(self.allocator, try self.codegen.emitJump());
+            try self.codegen.patchJump(to_8, self.codegen.currentOffset());
+            try self.emitLoad(.w64, value, src, 0);
+            try self.emitStore(.w64, dst, 0, value);
+            try done.append(self.allocator, try self.codegen.emitJump());
+            try self.codegen.patchJump(to_16, self.codegen.currentOffset());
+            try self.emitCmpImm(size, 16);
+            const to_24 = try self.codegen.emitCondJump(condCode(.not_equal));
+            try self.emitLoad(.w64, value, src, 0);
+            try self.emitLoad(.w64, scratch, src, 8);
+            try self.emitStore(.w64, dst, 0, value);
+            try self.emitStore(.w64, dst, 8, scratch);
+            try done.append(self.allocator, try self.codegen.emitJump());
+            try self.codegen.patchJump(to_24, self.codegen.currentOffset());
+            try self.emitCmpImm(size, 24);
+            try other.append(self.allocator, try self.codegen.emitCondJump(condCode(.not_equal)));
+            try self.emitLoad(.w64, value, src, 0);
+            try self.emitLoad(.w64, scratch, src, 8);
+            try self.emitLoad(.w64, src, src, 16);
+            try self.emitStore(.w64, dst, 0, value);
+            try self.emitStore(.w64, dst, 8, scratch);
+            try self.emitStore(.w64, dst, 16, src);
+            try done.append(self.allocator, try self.codegen.emitJump());
+        }
+
+        /// Copy a value's bytes from `src` into `dst` through `desc`
+        /// (`walk.copy`). Reference counts are untouched. The sizes
+        /// `emitSizedCopy` handles copy inline; others call the runtime.
+        fn emitDescCopy(self: *Self, desc: LocalId, dst: DynTarget, src: LocalId) Allocator.Error!void {
+            try self.spillAllVectorLocals();
+            var other: std.ArrayList(usize) = .empty;
+            defer other.deinit(self.allocator);
+            var done: std.ArrayList(usize) = .empty;
+            defer done.deinit(self.allocator);
+            {
+                const size, const from, const to, const scratch = try self.allocTempGenerals(4);
+                defer self.freeGenerals(.{ scratch, to, from, size });
+                try self.emitLoad(.w64, size, frame_ptr, self.localSlot(desc));
+                try self.emitLoad(.w32, size, size, desc_size_offset);
+                try self.emitBytesAddress(src, from);
+                try self.emitTargetAddress(dst, to);
+                try self.emitSizedCopy(size, from, to, scratch, &other, &done);
+            }
+            try self.patchJumpsHere(other.items);
+            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+            defer builder.deinit();
+            try self.addWordArg(&builder, desc);
+            try addTargetArg(&builder, dst);
+            try self.addBytesArg(&builder, src);
+            try self.callBoxyRuntime(&builder, "roc_desc_copy");
+            try self.patchJumpsHere(done.items);
+        }
+
+        /// `dyn_list_item_addr` (`compiled.listElemAddr`): the list's bytes
+        /// plus `index` times the item size. A zero-sized item's address is
+        /// the runtime's.
+        fn emitDynListItemAddr(self: *Self, dst_local: LocalId, item: anytype) Allocator.Error!void {
+            try self.spillAllVectorLocals();
+            const address = try self.allocTempGeneral();
+            defer self.codegen.freeGeneral(address);
+            var zero_sized: usize = undefined;
+            {
+                const size, const index = try self.allocTempGenerals(2);
+                defer self.freeGenerals(.{ index, size });
+                try self.emitLoad(.w64, size, frame_ptr, self.localSlot(item.elem_desc));
+                try self.emitLoad(.w32, size, size, desc_size_offset);
+                try self.emitCmpImm(size, 0);
+                zero_sized = try self.codegen.emitCondJump(condCode(.equal));
+                try self.emitBytesAddress(item.list, address);
+                try self.emitLoad(.w64, address, address, list_bytes_offset);
+                try self.emitLoad(.w64, index, frame_ptr, self.localSlot(item.index));
+                try self.codegen.emitMul(.w64, index, index, size);
+                try self.codegen.emitAdd(.w64, address, address, index);
+            }
+            const done = try self.codegen.emitJump();
+            try self.codegen.patchJump(zero_sized, self.codegen.currentOffset());
+            {
+                var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                defer builder.deinit();
+                try self.addWordArg(&builder, item.elem_desc);
+                try self.addBytesArg(&builder, item.list);
+                try self.addWordArg(&builder, item.index);
+                try self.callBoxyRuntime(&builder, "roc_desc_list_item_addr");
+                try self.emitMovRegReg(address, ret_reg_0);
+            }
+            try self.codegen.patchJump(done, self.codegen.currentOffset());
+            try self.bindComponentAddressIn(dst_local, address);
+        }
+
+        /// `list_get_unsafe` and `list_map_extract_unsafe` with an element
+        /// descriptor (`compiled.listOp`): copy the item at `index` to the
+        /// target. A zero-sized item, or a list without bytes, writes
+        /// nothing. The sizes `emitSizedCopy` handles copy inline; others
+        /// copy through the runtime's `roc_desc_copy`.
+        fn emitDynListGetUnsafe(self: *Self, dst_local: LocalId, elem_desc: LocalId, list: LocalId, index: LocalId) Allocator.Error!void {
+            try self.spillAllVectorLocals();
+            const dst = try self.dynTarget(dst_local);
+            const item_slot = self.codegen.allocStackSlot(8);
+            var other: std.ArrayList(usize) = .empty;
+            defer other.deinit(self.allocator);
+            var done: std.ArrayList(usize) = .empty;
+            defer done.deinit(self.allocator);
+            {
+                const size, const from, const to, const scratch = try self.allocTempGenerals(4);
+                defer self.freeGenerals(.{ scratch, to, from, size });
+                try self.emitLoad(.w64, size, frame_ptr, self.localSlot(elem_desc));
+                try self.emitLoad(.w32, size, size, desc_size_offset);
+                try self.emitCmpImm(size, 0);
+                try done.append(self.allocator, try self.codegen.emitCondJump(condCode(.equal)));
+                try self.emitBytesAddress(list, from);
+                try self.emitLoad(.w64, from, from, list_bytes_offset);
+                try self.emitCmpImm(from, 0);
+                try done.append(self.allocator, try self.codegen.emitCondJump(condCode(.equal)));
+                try self.emitBytesAddress(index, to);
+                try self.emitLoad(.w64, to, to, 0);
+                try self.codegen.emitMul(.w64, to, to, size);
+                try self.codegen.emitAdd(.w64, from, from, to);
+                try self.emitStore(.w64, frame_ptr, item_slot, from);
+                try self.emitTargetAddress(dst, to);
+                try self.emitSizedCopy(size, from, to, scratch, &other, &done);
+            }
+            try self.patchJumpsHere(other.items);
+            {
+                var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                defer builder.deinit();
+                try self.addWordArg(&builder, elem_desc);
+                try addTargetArg(&builder, dst);
+                try builder.addMemArg(frame_ptr, item_slot);
+                try self.callBoxyRuntime(&builder, "roc_desc_copy");
+            }
+            try self.patchJumpsHere(done.items);
+            try self.finishTarget(dst_local, dst);
+        }
+
+        /// `list_append_unsafe` and `list_map_write_unsafe` with an element
+        /// descriptor (`compiled.listOp`): copy `element` into the list's
+        /// bytes at `index`, or at the list's length when `index` is null,
+        /// then write the list to the target, one item longer when `index` is
+        /// null. A zero-sized item copies nothing, and appending one writes
+        /// the list of zero-sized items of that length, which keeps the
+        /// capacity the list has. The sizes
+        /// `emitSizedCopy` handles copy inline; others copy through the
+        /// runtime's `roc_desc_copy`.
+        fn emitDynListWriteUnsafe(self: *Self, dst_local: LocalId, elem_desc: LocalId, list: LocalId, element: LocalId, index: ?LocalId) Allocator.Error!void {
+            try self.spillAllVectorLocals();
+            const dst = try self.dynTarget(dst_local);
+            const item_slot = self.codegen.allocStackSlot(8);
+            var other: std.ArrayList(usize) = .empty;
+            defer other.deinit(self.allocator);
+            var copied: std.ArrayList(usize) = .empty;
+            defer copied.deinit(self.allocator);
+            var zero_sized: usize = undefined;
+            {
+                const size, const from, const to, const scratch = try self.allocTempGenerals(4);
+                defer self.freeGenerals(.{ scratch, to, from, size });
+                try self.emitLoad(.w64, size, frame_ptr, self.localSlot(elem_desc));
+                try self.emitLoad(.w32, size, size, desc_size_offset);
+                try self.emitCmpImm(size, 0);
+                zero_sized = try self.codegen.emitCondJump(condCode(.equal));
+                try self.emitBytesAddress(list, to);
+                if (index) |index_local| {
+                    try self.emitBytesAddress(index_local, from);
+                    try self.emitLoad(.w64, from, from, 0);
+                } else {
+                    try self.emitLoad(.w64, from, to, list_len_offset);
+                }
+                try self.emitLoad(.w64, to, to, list_bytes_offset);
+                try self.codegen.emitMul(.w64, from, from, size);
+                try self.codegen.emitAdd(.w64, to, to, from);
+                try self.emitStore(.w64, frame_ptr, item_slot, to);
+                try self.emitBytesAddress(element, from);
+                try self.emitSizedCopy(size, from, to, scratch, &other, &copied);
+            }
+            try self.patchJumpsHere(other.items);
+            {
+                var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                defer builder.deinit();
+                try self.addWordArg(&builder, elem_desc);
+                try builder.addMemArg(frame_ptr, item_slot);
+                try self.addBytesArg(&builder, element);
+                try self.callBoxyRuntime(&builder, "roc_desc_copy");
+            }
+            try self.patchJumpsHere(copied.items);
+            const from, const to, const bytes, const len = try self.allocTempGenerals(4);
+            defer self.freeGenerals(.{ len, bytes, to, from });
+            try self.emitBytesAddress(list, from);
+            try self.emitLoad(.w64, bytes, from, list_bytes_offset);
+            try self.emitLoad(.w64, len, from, list_len_offset);
+            try self.emitLoad(.w64, from, from, list_capacity_offset);
+            const written = try self.codegen.emitJump();
+            try self.codegen.patchJump(zero_sized, self.codegen.currentOffset());
+            try self.emitBytesAddress(list, from);
+            try self.emitLoad(.w64, bytes, from, list_bytes_offset);
+            try self.emitLoad(.w64, len, from, list_len_offset);
+            try self.emitLoad(.w64, from, from, list_capacity_offset);
+            if (index == null) {
+                // `RocList.zeroSizedKeeping`: no bytes, and the capacity the
+                // list has, or its new length when that is larger.
+                try self.codegen.emitLoadImm(bytes, 0);
+                try self.emitShiftImm(.shr, .w64, from, from, RocList.capacity_shift);
+                try self.emitAddImm(to, len, 1);
+                try self.emitSaturatingSub(from, from, to);
+                try self.codegen.emitAdd(.w64, from, from, to);
+                try self.emitShiftImm(.shl, .w64, from, from, RocList.capacity_shift);
+            }
+            try self.codegen.patchJump(written, self.codegen.currentOffset());
+            if (index == null) try self.emitAddImm(len, len, 1);
+            try self.emitTargetAddress(dst, to);
+            try self.emitStore(.w64, to, list_bytes_offset, bytes);
+            try self.emitStore(.w64, to, list_len_offset, len);
+            try self.emitStore(.w64, to, list_capacity_offset, from);
+            try self.finishTarget(dst_local, dst);
+        }
+
+        /// `dyn_field_addr` (`compiled.fieldAddr`): the record's address plus
+        /// the field's offset, read from the descriptor's field table. A field
+        /// whose slot is a recursion box is addressed by the runtime.
+        fn emitDynFieldAddr(self: *Self, dst_local: LocalId, desc: LocalId, base_local: LocalId, field_index: u32) Allocator.Error!void {
+            try self.spillAllVectorLocals();
+            const address = try self.allocTempGeneral();
+            defer self.codegen.freeGeneral(address);
+            var boxed: usize = undefined;
+            {
+                const entry, const temp, const scale = try self.allocTempGenerals(3);
+                defer self.freeGenerals(.{ scale, temp, entry });
+                try self.emitLoad(.w64, entry, frame_ptr, self.localSlot(desc));
+                try self.emitDescBacking(entry, temp);
+                try self.emitLoad(.w64, entry, entry, desc_entries_offset);
+                // The semantic index's entry names the field's memory slot.
+                const index_entry: i32 = @intCast(@as(u64, field_index) * field_entry_size);
+                try self.emitLoad(.w32, temp, entry, index_entry + field_slot_offset);
+                // A field entry is 24 bytes: the slot times three, then times eight.
+                try self.emitMovRegReg(scale, temp);
+                try self.emitShiftImm(.shl, .w64, temp, temp, 1);
+                try self.codegen.emitAdd(.w64, temp, temp, scale);
+                try self.emitShiftImm(.shl, .w64, temp, temp, 3);
+                try self.codegen.emitAdd(.w64, entry, entry, temp);
+                try self.emitLoad(.w64, temp, entry, field_desc_offset);
+                try self.emitLoadW8(temp, temp, desc_kind_offset);
+                try self.emitCmpImm(temp, @backingInt(boxy_runtime.Kind.recursive_box));
+                boxed = try self.codegen.emitCondJump(condCode(.equal));
+                try self.emitLoad(.w32, temp, entry, field_offset_offset);
+                try self.emitBytesAddress(base_local, address);
+                try self.codegen.emitAdd(.w64, address, address, temp);
+            }
+            const done = try self.codegen.emitJump();
+            try self.codegen.patchJump(boxed, self.codegen.currentOffset());
+            {
+                var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                defer builder.deinit();
+                try self.addWordArg(&builder, desc);
+                try self.addBytesArg(&builder, base_local);
+                try builder.addImmArg(field_index);
+                try self.callBoxyRuntime(&builder, "roc_desc_field_addr");
+                try self.emitMovRegReg(address, ret_reg_0);
+            }
+            try self.codegen.patchJump(done, self.codegen.currentOffset());
+            try self.bindComponentAddressIn(dst_local, address);
+        }
+
+        /// `dyn_tag_discriminant` (`compiled.tagDiscriminant`): the
+        /// `discriminant_size` bytes at `discriminant_offset` of the union
+        /// behind any nominals. An 8-byte discriminant is below 2^32, so its
+        /// low four bytes are its value.
+        fn emitDynTagDiscriminant(self: *Self, dst_local: LocalId, tag: anytype) Allocator.Error!void {
+            const value = try self.allocTempGeneral();
+            defer self.codegen.freeGeneral(value);
+            var done: std.ArrayList(usize) = .empty;
+            defer done.deinit(self.allocator);
+            {
+                const desc, const at = try self.allocTempGenerals(2);
+                defer self.freeGenerals(.{ at, desc });
+                try self.emitLoad(.w64, desc, frame_ptr, self.localSlot(tag.desc));
+                try self.emitDescBacking(desc, at);
+                try self.emitBytesAddress(tag.base, at);
+                try self.emitLoad(.w32, value, desc, desc_discriminant_offset_offset);
+                try self.codegen.emitAdd(.w64, at, at, value);
+                try self.emitLoad(.w32, desc, desc, desc_discriminant_size_offset);
+                try self.emitCmpImm(desc, 2);
+                const wide = try self.codegen.emitCondJump(condCode(.above));
+                const two = try self.codegen.emitCondJump(condCode(.equal));
+                try self.emitCmpImm(desc, 1);
+                const one = try self.codegen.emitCondJump(condCode(.equal));
+                try self.codegen.emitLoadImm(value, 0);
+                try done.append(self.allocator, try self.codegen.emitJump());
+                try self.codegen.patchJump(one, self.codegen.currentOffset());
+                try self.emitLoadW8(value, at, 0);
+                try done.append(self.allocator, try self.codegen.emitJump());
+                try self.codegen.patchJump(two, self.codegen.currentOffset());
+                try self.emitLoadW16(value, at, 0);
+                try done.append(self.allocator, try self.codegen.emitJump());
+                try self.codegen.patchJump(wide, self.codegen.currentOffset());
+                try self.emitLoad(.w32, value, at, 0);
+            }
+            try self.patchJumpsHere(done.items);
+            try self.bindScalarIn(dst_local, 4, value);
+        }
+
+        /// `set_local`, or a join parameter's initialization, where either side
+        /// is dynamic: the value's bytes are copied.
+        fn generateDynSetLocal(self: *Self, dst_local: LocalId, value: LocalId) Allocator.Error!void {
+            const desc = if (self.localDyn(dst_local)) |dyn| dyn.desc else self.localDyn(value).?.desc;
+            const dst = try self.dynTarget(dst_local);
+            try self.emitDescCopy(desc, dst, value);
+            try self.finishTarget(dst_local, dst);
+        }
+
+        /// Emit a jump taken when `desc` reports no refcounted content: the
+        /// case in which `roc_desc_incref` and `roc_desc_decref` return
+        /// without touching the value (`walk.incref`, `walk.decref`). This is
+        /// the one reference-counting fact a backend reads for itself
+        /// (design.md "Ownership" under "Dynamic Values In LIR").
+        fn emitJumpIfDescHoldsNoRefcounted(self: *Self, desc: LocalId) Allocator.Error!usize {
+            try self.spillAllVectorLocals();
+            const flags, const mask = try self.allocTempGenerals(2);
+            defer self.freeGenerals(.{ mask, flags });
+            try self.emitLoad(.w64, flags, frame_ptr, self.localSlot(desc));
+            try self.emitLoadW8(flags, flags, desc_flags_offset);
+            try self.codegen.emitLoadImm(mask, desc_contains_refcounted_mask);
+            try self.codegen.emitAnd(.w64, flags, flags, mask);
+            try self.emitCmpImm(flags, 0);
+            return self.codegen.emitCondJump(condCode(.equal));
+        }
+
+        fn generateDynIncref(self: *Self, local: LocalId, count: u32) Allocator.Error!void {
+            const desc = self.localDyn(local).?.desc;
+            const skip = try self.emitJumpIfDescHoldsNoRefcounted(desc);
+            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+            defer builder.deinit();
+            try self.addWordArg(&builder, desc);
+            try self.addBytesArg(&builder, local);
+            try builder.addImmArg(count);
+            try self.callBoxyRuntime(&builder, "roc_desc_incref");
+            try self.codegen.patchJump(skip, self.codegen.currentOffset());
+        }
+
+        fn generateDynDecref(self: *Self, local: LocalId) Allocator.Error!void {
+            const desc = self.localDyn(local).?.desc;
+            const skip = try self.emitJumpIfDescHoldsNoRefcounted(desc);
+            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+            defer builder.deinit();
+            try self.addWordArg(&builder, desc);
+            try self.addBytesArg(&builder, local);
+            try self.callBoxyRuntime(&builder, "roc_desc_decref");
+            try self.codegen.patchJump(skip, self.codegen.currentOffset());
+        }
+
+        /// Release the slot a stamped field take left
+        /// (`LIR.RefExtra.releases_recursion_box`).
+        fn generateDynFieldReleaseBox(self: *Self, record: LocalId, field_index: u32) Allocator.Error!void {
+            try self.spillAllVectorLocals();
+            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+            defer builder.deinit();
+            try self.addWordArg(&builder, self.localDyn(record).?.desc);
+            try self.addBytesArg(&builder, record);
+            try builder.addImmArg(field_index);
+            try self.callBoxyRuntime(&builder, "roc_desc_field_release_box");
+        }
+
+        /// `generateDynFieldReleaseBox` for a tag union's only payload.
+        fn generateDynTagPayloadReleaseBox(self: *Self, tag_union: LocalId) Allocator.Error!void {
+            try self.spillAllVectorLocals();
+            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+            defer builder.deinit();
+            try self.addWordArg(&builder, self.localDyn(tag_union).?.desc);
+            try self.addBytesArg(&builder, tag_union);
+            try self.callBoxyRuntime(&builder, "roc_desc_tag_payload_release_box");
+        }
+
+        /// The return of a procedure whose result is dynamic: the value's
+        /// bytes are written to the caller's result storage, unless the
+        /// procedure built them there.
+        fn generateDynResultReturn(self: *Self, result: LocalId, value: LocalId) Allocator.Error!void {
+            if (result == value) return;
+            try self.emitDescCopy(self.localDyn(result).?.desc, .{ .dynamic = self.localSlot(result) }, value);
+        }
+
+        /// Give every dynamic local and every descriptor of one its own slot
+        /// for the whole procedure. A dynamic local's address is set once (by
+        /// `frame_alloc`, on entry, or by the statement defining a view) and
+        /// read by every later statement that writes, copies, or releases its
+        /// bytes; those statements also read its descriptor, which no local
+        /// operand inventory lists.
+        fn pinDynamicLocalSlots(self: *Self, plan: *StackPlan) Allocator.Error!void {
+            const locals = self.store.getLocalSpan(self.current_proc_frame_locals);
+            for (0..locals.len) |i| {
+                const local = GuardedList.at(locals, i);
+                const dyn = self.localDyn(local) orelse continue;
+                inline for (.{ local, dyn.desc }) |pinned| {
+                    if (plan.localIndex(pinned)) |index| plan.values.items[index].mutable = true;
+                    try self.ensureStableLocationForLocal(pinned);
+                }
+            }
+        }
+
+        /// Reserve the procedure's dynamic frame region below the fixed frame
+        /// and set the address of every `frame` dynamic local. The region's
+        /// size is the sum of the locals' aligned descriptor sizes; it is
+        /// released with the frame, whose teardown restores the stack pointer
+        /// from the frame pointer.
+        fn generateDynFrameAlloc(self: *Self) Allocator.Error!void {
+            const locals = self.store.getLocalSpan(self.current_proc_frame_locals);
+            const total, const desc_reg, const field = try self.allocTempGenerals(3);
+            try self.codegen.emitLoadImm(total, 0);
+            for (0..locals.len) |i| {
+                const local = GuardedList.at(locals, i);
+                const dyn = self.localDyn(local) orelse continue;
+                if (dyn.storage == .frame_callable) {
+                    // A frame callable's storage: 16-byte aligned, its data
+                    // pointer after the 16-byte prefix ending in its refcount
+                    // word, then the header, any hot-reload header, and the
+                    // capture record.
+                    const prefix = builtins.erased_callable.payload_alignment;
+                    try self.emitLoad(.w64, desc_reg, frame_ptr, self.localSlot(dyn.desc));
+                    try self.emitAddImm(total, total, prefix - 1);
+                    try self.codegen.emitLoadImm(field, -@as(i64, prefix));
+                    try self.codegen.emitAnd(.w64, total, total, field);
+                    try self.emitAddImm(total, total, prefix);
+                    try self.emitStore(.w64, frame_ptr, self.localSlot(local), total);
+                    try self.emitAddImm(total, total, @intCast(builtins.erased_callable.capture_offset + self.erased_capture_prefix));
+                    try self.emitLoad(.w32, field, desc_reg, desc_size_offset);
+                    try self.codegen.emitAdd(.w64, total, total, field);
+                    continue;
+                }
+                if (dyn.storage != .frame) continue;
+                try self.emitLoad(.w64, desc_reg, frame_ptr, self.localSlot(dyn.desc));
+                // total = alignForward(total, alignment); the local's offset.
+                try self.emitLoad(.w32, field, desc_reg, desc_alignment_offset);
+                try self.codegen.emitAdd(.w64, total, total, field);
+                try self.emitSubImm(.w64, total, total, 1);
+                try self.codegen.emitNeg(.w64, field, field);
+                try self.codegen.emitAnd(.w64, total, total, field);
+                try self.emitStore(.w64, frame_ptr, self.localSlot(local), total);
+                try self.emitLoad(.w32, field, desc_reg, desc_size_offset);
+                try self.codegen.emitAdd(.w64, total, total, field);
+            }
+            try self.emitAddImm(total, total, @intCast(call_stack_alignment - 1));
+            try self.codegen.emitLoadImm(field, -@as(i64, call_stack_alignment));
+            try self.codegen.emitAnd(.w64, total, total, field);
+
+            // Lower the stack pointer by `total`, touching each page it crosses.
+            const page: i32 = @intCast(lir.LIR.stack_probe_page_size);
+            const loop = self.codegen.currentOffset();
+            try self.emitCmpImm(total, page);
+            const tail = try self.codegen.emitCondJump(condCode(.below));
+            try self.emitSubStackPtr(@intCast(page));
+            try self.emitLoad(.w64, field, stack_ptr, 0);
+            try self.codegen.emitLoadImm(field, page);
+            try self.codegen.emitSub(.w64, total, total, field);
+            const back = try self.codegen.emitJump();
+            try self.codegen.patchJump(back, loop);
+            try self.codegen.patchJump(tail, self.codegen.currentOffset());
+            switch (isa) {
+                .aarch64 => try self.codegen.emit.subRegRegReg(.w64, stack_ptr, stack_ptr, total),
+                .x86_64 => try self.codegen.emit.subRegReg(.w64, stack_ptr, total),
+            }
+            try self.emitLoad(.w64, field, stack_ptr, 0);
+            try self.codegen.emit.movRegReg(.w64, total, stack_ptr);
+
+            // Each local's offset becomes its address in the region.
+            for (0..locals.len) |i| {
+                const local = GuardedList.at(locals, i);
+                const dyn = self.localDyn(local) orelse continue;
+                if (dyn.storage != .frame and dyn.storage != .frame_callable) continue;
+                try self.emitLoad(.w64, field, frame_ptr, self.localSlot(local));
+                try self.codegen.emitAdd(.w64, field, field, total);
+                try self.emitStore(.w64, frame_ptr, self.localSlot(local), field);
+            }
+            self.freeGenerals(.{ field, desc_reg, total });
+            self.proc_has_dyn_region = true;
+        }
+
+        /// Store the address of a procedure's code in `slot`.
+        fn emitProcAddressToSlot(self: *Self, proc_id: lir.LIR.LirProcSpecId, slot: i32) Allocator.Error!void {
+            const reg = try self.allocTempGeneral();
+            const spec = self.store.getProcSpec(proc_id);
+            if (spec.linked) {
+                try self.emitLinkedProcAddress(spec.identity, reg);
+            } else {
+                const proc = try self.compiledProcForId(proc_id);
+                if (proc.code_start.get()) |code_start|
+                    try self.emitInternalCodeAddress(.{ .proc = proc.id }, code_start, reg)
+                else
+                    try self.emitPendingProcAddress(proc_id, reg);
+            }
+            try self.emitStore(.w64, frame_ptr, slot, reg);
+            self.codegen.freeGeneral(reg);
+        }
+
+        fn generateDyn(self: *Self, target_or_null: ?LocalId, op: LIR.DynOp) Allocator.Error!void {
+            try self.spillAllVectorLocals();
+            if (op == .frame_alloc) return self.generateDynFrameAlloc();
+            const dst_local = target_or_null orelse base.invariant("LIR/codegen invariant violated: dyn {s} has no dst_local", .{@tagName(op)});
+            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+            defer builder.deinit();
+            switch (op) {
+                .frame_alloc => unreachable, // handled above
+                .table_entry => |entry| {
+                    const reg = try self.allocTempGeneral();
+                    try self.emitLoad(.w64, reg, frame_ptr, self.localSlot(entry.table));
+                    try self.emitLoad(.w64, reg, reg, @intCast(LIR.tableEntryOffset(entry.index, 8)));
+                    const slot = self.codegen.allocStackSlot(8);
+                    try self.emitStore(.w64, frame_ptr, slot, reg);
+                    self.codegen.freeGeneral(reg);
+                    try self.bindAssignedLocal(dst_local, self.stackLocationForLayout(self.localLayout(dst_local), slot));
+                },
+                .copy => |c| {
+                    const dst = try self.dynTarget(dst_local);
+                    try self.emitDescCopy(c.desc, dst, c.src);
+                    try self.finishTarget(dst_local, dst);
+                },
+                .field_addr => |f| switch (f.field_index) {
+                    .immediate => |index| try self.emitDynFieldAddr(dst_local, f.desc, f.base, index),
+                    .local => {
+                        try self.addWordArg(&builder, f.desc);
+                        try self.addBytesArg(&builder, f.base);
+                        try self.addIndexArg(&builder, f.field_index);
+                        try self.callBoxyRuntime(&builder, "roc_desc_field_addr");
+                        try self.bindComponentAddress(dst_local);
+                    },
+                },
+                .list_item_addr => |e| try self.emitDynListItemAddr(dst_local, e),
+                .box_payload_addr => |b| {
+                    try self.addWordArg(&builder, b.desc);
+                    try self.addBytesArg(&builder, b.box);
+                    try self.callBoxyRuntime(&builder, "roc_desc_box_payload_addr");
+                    try self.bindComponentAddress(dst_local);
+                },
+                .tag_discriminant => |t| try self.emitDynTagDiscriminant(dst_local, t),
+                .tag_payload_addr => |t| {
+                    try self.addWordArg(&builder, t.desc);
+                    try self.addBytesArg(&builder, t.base);
+                    try builder.addImmArg(t.payload_index);
+                    try self.callBoxyRuntime(&builder, "roc_desc_tag_payload_addr");
+                    try self.bindComponentAddress(dst_local);
+                },
+                .record => |r| {
+                    const fields = try self.emitLocalArray(r.fields, .bytes);
+                    const dst = try self.dynTarget(dst_local);
+                    try self.addWordArg(&builder, r.desc);
+                    try addTargetArg(&builder, dst);
+                    try builder.addImmArg(@intCast(self.store.getLocalSpan(r.fields).len));
+                    try builder.addLeaArg(frame_ptr, fields);
+                    try self.callBoxyRuntime(&builder, "roc_desc_build_record");
+                    try self.finishTarget(dst_local, dst);
+                },
+                .record_update => |u| {
+                    const values = try self.emitLocalArray(u.values, .bytes);
+                    const dst = try self.dynTarget(dst_local);
+                    try self.addWordArg(&builder, u.base_desc);
+                    try self.addBytesArg(&builder, u.base);
+                    try self.addWordArg(&builder, u.desc);
+                    try addTargetArg(&builder, dst);
+                    try self.addWordArg(&builder, u.plan);
+                    try builder.addImmArg(@intCast(self.store.getLocalSpan(u.values).len));
+                    try builder.addLeaArg(frame_ptr, values);
+                    try self.callBoxyRuntime(&builder, "roc_desc_update_record");
+                    try self.finishTarget(dst_local, dst);
+                },
+                .tag => |t| {
+                    const payloads = try self.emitLocalArray(t.payloads, .bytes);
+                    const dst = try self.dynTarget(dst_local);
+                    try self.addWordArg(&builder, t.desc);
+                    try self.addIndexArg(&builder, t.discriminant);
+                    try addTargetArg(&builder, dst);
+                    try builder.addImmArg(@intCast(self.store.getLocalSpan(t.payloads).len));
+                    try builder.addLeaArg(frame_ptr, payloads);
+                    try self.callBoxyRuntime(&builder, "roc_desc_build_tag");
+                    try self.finishTarget(dst_local, dst);
+                },
+                .list => |l| {
+                    const elems = try self.emitLocalArray(l.elems, .bytes);
+                    const dst = try self.dynTarget(dst_local);
+                    try self.addWordArg(&builder, l.elem_desc);
+                    try addTargetArg(&builder, dst);
+                    try builder.addImmArg(@intCast(self.store.getLocalSpan(l.elems).len));
+                    try builder.addLeaArg(frame_ptr, elems);
+                    try self.callBoxyRuntime(&builder, "roc_desc_build_list");
+                    try self.finishTarget(dst_local, dst);
+                },
+                .slot_alloc => |s| {
+                    const dst = try self.dynTarget(dst_local);
+                    try self.addWordArg(&builder, s.desc);
+                    try addTargetArg(&builder, dst);
+                    try self.callBoxyRuntime(&builder, "roc_desc_slot_alloc");
+                    try self.finishTarget(dst_local, dst);
+                },
+                .slot_store => |s| {
+                    const dst = try self.dynTarget(dst_local);
+                    try self.addWordArg(&builder, s.desc);
+                    try self.addBytesArg(&builder, s.slot);
+                    try self.addBytesArg(&builder, s.value);
+                    try addTargetArg(&builder, dst);
+                    try self.callBoxyRuntime(&builder, "roc_desc_slot_store");
+                    try self.finishTarget(dst_local, dst);
+                },
+                .box => |b| {
+                    const dst = try self.dynTarget(dst_local);
+                    try self.addWordArg(&builder, b.desc);
+                    try addTargetArg(&builder, dst);
+                    try self.addBytesArg(&builder, b.payload);
+                    try self.callBoxyRuntime(&builder, "roc_desc_build_box");
+                    try self.finishTarget(dst_local, dst);
+                },
+                .eq => |e| {
+                    try self.addWordArg(&builder, e.desc);
+                    try self.addBytesArg(&builder, e.lhs);
+                    try self.addBytesArg(&builder, e.rhs);
+                    try self.callBoxyRuntime(&builder, "roc_desc_eq");
+                    try self.bindReturnedScalar(dst_local, 1);
+                },
+                .hash => |h| {
+                    const seed = self.codegen.allocStackSlot(8);
+                    const reg = try self.allocTempGeneral();
+                    try self.emitBytesAddress(h.hasher, reg);
+                    try self.emitLoad(.w64, reg, reg, 0);
+                    try self.emitStore(.w64, frame_ptr, seed, reg);
+                    self.codegen.freeGeneral(reg);
+                    try self.addWordArg(&builder, h.desc);
+                    try builder.addMemArg(frame_ptr, seed);
+                    try self.addBytesArg(&builder, h.value);
+                    try self.callBoxyRuntime(&builder, "roc_desc_hash");
+                    try self.bindReturnedScalar(dst_local, 8);
+                },
+                .inspect => |i| {
+                    const dst = try self.dynTarget(dst_local);
+                    try addTargetArg(&builder, dst);
+                    try self.addWordArg(&builder, i.desc);
+                    try self.addWordArg(&builder, i.names);
+                    try self.addBytesArg(&builder, i.value);
+                    try self.callBoxyRuntime(&builder, "roc_desc_inspect");
+                    try self.finishTarget(dst_local, dst);
+                },
+                .adapt => |a| {
+                    const dst = try self.dynTarget(dst_local);
+                    try self.addWordArg(&builder, a.plan);
+                    try addTargetArg(&builder, dst);
+                    try self.addBytesArg(&builder, a.src);
+                    try self.callBoxyRuntime(&builder, "roc_desc_adapt");
+                    try self.finishTarget(dst_local, dst);
+                },
+                .view => |v| {
+                    // The address word becomes the view's address, or a
+                    // closed target loads the bytes there.
+                    const reg = try self.allocTempGeneral();
+                    try self.emitLoad(.w64, reg, frame_ptr, self.localSlot(v.address));
+                    try self.emitMovRegReg(ret_reg_0, reg);
+                    self.codegen.freeGeneral(reg);
+                    try self.bindComponentAddress(dst_local);
+                },
+                .closure => |c| if (c.frame) |frame| {
+                    // Built in its frame storage. Under hot reloading it
+                    // carries the hot-reload header with no code reference
+                    // (see `generatePackedErasedFn`).
+                    const fn_slot = self.codegen.allocStackSlot(8);
+                    try self.emitProcAddressToSlot(c.proc, fn_slot);
+                    try builder.addMemArg(frame_ptr, fn_slot);
+                    try self.addBytesArg(&builder, c.capture);
+                    try builder.addMemArg(frame_ptr, self.localSlot(frame));
+                    if (self.hotReloadEnabled()) {
+                        const drop_slot = self.codegen.allocStackSlot(8);
+                        const copy_slot = self.codegen.allocStackSlot(8);
+                        const reg = try self.allocTempGeneral();
+                        try self.emitBuiltinAddress(reg, .hot_reload_erased_callable_drop);
+                        try self.emitStore(.w64, frame_ptr, drop_slot, reg);
+                        try self.emitBuiltinAddress(reg, .hot_reload_erased_callable_copy);
+                        try self.emitStore(.w64, frame_ptr, copy_slot, reg);
+                        self.codegen.freeGeneral(reg);
+                        try builder.addMemArg(frame_ptr, drop_slot);
+                        try builder.addMemArg(frame_ptr, copy_slot);
+                    } else {
+                        try builder.addImmArg(0);
+                        try builder.addImmArg(0);
+                    }
+                    try self.callBoxyRuntime(&builder, "roc_desc_closure_frame");
+                    try self.bindReturnedScalar(dst_local, 8);
+                } else {
+                    const fn_slot = self.codegen.allocStackSlot(8);
+                    try self.emitProcAddressToSlot(c.proc, fn_slot);
+                    var code_ref_slot: ?i32 = null;
+                    if (self.hotReloadEnabled()) {
+                        var retain = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                        defer retain.deinit();
+                        try self.callBuiltin(&retain, .hot_reload_retain_current);
+                        code_ref_slot = self.codegen.allocStackSlot(8);
+                        try self.emitStore(.w64, frame_ptr, code_ref_slot.?, ret_reg_0);
+                    }
+                    try builder.addMemArg(frame_ptr, fn_slot);
+                    try self.addBytesArg(&builder, c.capture);
+                    if (c.reuse) |reuse| {
+                        try self.addWordArg(&builder, reuse);
+                        try builder.addImmArg(@intFromBool(c.reuse_unique));
+                    }
+                    if (code_ref_slot) |slot| {
+                        const drop_slot = self.codegen.allocStackSlot(8);
+                        const reg = try self.allocTempGeneral();
+                        try self.emitBuiltinAddress(reg, .hot_reload_erased_callable_drop);
+                        try self.emitStore(.w64, frame_ptr, drop_slot, reg);
+                        self.codegen.freeGeneral(reg);
+                        try builder.addMemArg(frame_ptr, slot);
+                        try builder.addMemArg(frame_ptr, drop_slot);
+                        const copy_slot = self.codegen.allocStackSlot(8);
+                        const copy_reg = try self.allocTempGeneral();
+                        try self.emitBuiltinAddress(copy_reg, .hot_reload_erased_callable_copy);
+                        try self.emitStore(.w64, frame_ptr, copy_slot, copy_reg);
+                        self.codegen.freeGeneral(copy_reg);
+                        try builder.addMemArg(frame_ptr, copy_slot);
+                    } else {
+                        try builder.addImmArg(0);
+                        try builder.addImmArg(0);
+                        try builder.addImmArg(0);
+                    }
+                    if (c.reuse != null)
+                        try self.callBoxyRuntime(&builder, "roc_desc_closure_reuse")
+                    else
+                        try self.callBoxyRuntime(&builder, "roc_desc_closure");
+                    try self.bindReturnedScalar(dst_local, 8);
+                },
+                .call_erased => |c| {
+                    const closure_slot = self.codegen.allocStackSlot(8);
+                    const capture_slot = self.codegen.allocStackSlot(8);
+                    const fn_slot = self.codegen.allocStackSlot(8);
+                    const reg = try self.allocTempGeneral();
+                    try self.emitBytesAddress(c.closure, reg);
+                    try self.emitLoad(.w64, reg, reg, 0);
+                    try self.emitStore(.w64, frame_ptr, closure_slot, reg);
+                    try self.emitAddPtrImmAny(reg, reg, builtins.erased_callable.capture_offset);
+                    try self.emitStore(.w64, frame_ptr, capture_slot, reg);
+                    try self.emitLoad(.w64, reg, frame_ptr, closure_slot);
+                    try self.emitLoad(.w64, reg, reg, 0);
+                    try self.emitStore(.w64, frame_ptr, fn_slot, reg);
+                    self.codegen.freeGeneral(reg);
+                    const dst = try self.dynTarget(dst_local);
+                    if (c.deferred) {
+                        // The pending call copies the argument record, whose
+                        // size a dynamic record's descriptor holds.
+                        const args_size_slot = self.codegen.allocStackSlot(8);
+                        if (c.args) |args| {
+                            const size_reg = try self.allocTempGeneral();
+                            if (self.localDyn(args)) |dyn| {
+                                try self.emitLoad(.w64, size_reg, frame_ptr, self.localSlot(dyn.desc));
+                                try self.emitLoad(.w32, size_reg, size_reg, desc_size_offset);
+                            } else {
+                                try self.codegen.emitLoadImm(size_reg, self.getLayoutSize(self.localLayout(args)));
+                            }
+                            try self.emitStore(.w64, frame_ptr, args_size_slot, size_reg);
+                            self.codegen.freeGeneral(size_reg);
+                        }
+                        try builder.addMemArg(frame_ptr, self.pendingCellSlot());
+                        try builder.addMemArg(frame_ptr, fn_slot);
+                        try builder.addMemArg(frame_ptr, closure_slot);
+                        if (c.args) |args| {
+                            try self.addBytesArg(&builder, args);
+                            try builder.addMemArg(frame_ptr, args_size_slot);
+                        } else {
+                            try builder.addImmArg(0);
+                            try builder.addImmArg(0);
+                        }
+                        // An owned call's reference is passed on to the
+                        // callee as its reuse input when the call is driven.
+                        try builder.addImmArg(@intFromBool(c.reuse_closure));
+                        try self.callBuiltin(&builder, .native_callable_defer);
+                        try self.emitDriveInto(c.drive, dst);
+                        try self.finishTarget(dst_local, dst);
+                    } else {
+                        if (c.drive != .none) base.invariant("LIR/codegen invariant violated: an erased call that is made carries a pending-call drive", .{});
+                        try builder.addMemArg(frame_ptr, fn_slot);
+                        if (dst == .zero_sized) try builder.addImmArg(0) else try addTargetArg(&builder, dst);
+                        if (c.args) |args| try self.addBytesArg(&builder, args) else try builder.addImmArg(0);
+                        try builder.addMemArg(frame_ptr, capture_slot);
+                        // An owned call transfers the closure allocation as
+                        // the callee's reuse input.
+                        if (c.reuse_closure) try builder.addMemArg(frame_ptr, closure_slot) else try builder.addImmArg(0);
+                        try self.callBuiltin(&builder, .native_callable_call);
+                        try self.finishTarget(dst_local, dst);
+                    }
+                },
+            }
+        }
+
+        /// Map a list low-level a `.boxy` generic body emits to the runtime's
+        /// list operation.
+        fn boxyListOp(op: lir.LowLevel) ?BoxyListOp {
+            return switch (op) {
+                .dec_mul_saturated => null,
+                .list_capacity => .capacity,
+                .list_slack_unique => .slack_unique,
+                .list_owned_unique => .owned_unique,
+                .list_get_unsafe => .get_unsafe,
+                .list_append_unsafe => .append_unsafe,
+                .list_concat => .concat,
+                .list_append_range_within => .append_range_within,
+                .list_copy_range_within => .copy_range_within,
+                .list_append_range_within_unsafe => .append_range_within_unsafe,
+                .list_append_sublist => .append_sublist,
+                .list_prepend => .prepend,
+                .list_swap => .swap,
+                .list_map_can_reuse => .map_can_reuse,
+                .list_item_size_at_most => .item_size_at_most,
+                .list_map_cast_unsafe => .map_cast_unsafe,
+                .list_map_extract_unsafe, .list_move_out_unsafe => .map_extract_unsafe,
+                .list_map_write_unsafe => .map_write_unsafe,
+                .list_sublist => .sublist,
+                .list_sublist_borrowed => .sublist_borrowed,
+                .list_drop_at => .drop_at,
+                .list_replace_unsafe => .replace_unsafe,
+                .list_set => .set,
+                .list_set_in_place_unsafe => .set_in_place_unsafe,
+                .list_with_capacity => .with_capacity,
+                .list_reserve => .reserve,
+                .list_reserve_for_append => .reserve_for_append,
+                .list_clear => .clear,
+                .list_release_excess_capacity => .release_excess_capacity,
+                .list_reverse => .reverse,
+                .str_is_eq, .str_is_eq_static_small, .str_static_small_word_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_len, .list_prefetched, .list_prefetch, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_map_prepare_reuse, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => null,
+            };
+        }
+
+        /// A list operation a `.boxy` generic body emits: its last argument is
+        /// the element descriptor, and its list, element, and result operands
+        /// may be dynamic locals, read and written through their addresses.
+        fn generateDynElemLowLevel(self: *Self, assign: anytype) Allocator.Error!void {
+            try self.spillAllVectorLocals();
+            const all_args = self.store.getLocalSpan(assign.args);
+            if (all_args.len == 0) base.invariant("LIR/codegen invariant violated: {s} with an element descriptor has no arguments", .{@tagName(assign.op)});
+            const arg_count = all_args.len - 1;
+            const elem_desc = GuardedList.at(all_args, arg_count);
+            const dst_local = assign.target;
+            const extra = self.store.stmtRowOrDefault(assign.extra);
+
+            switch (assign.op) {
+                .dec_mul_saturated => {},
+                .list_prefetch => return,
+                .list_len => {
+                    const reg = try self.allocTempGeneral();
+                    try self.emitBytesAddress(GuardedList.at(all_args, 0), reg);
+                    try self.emitLoad(.w64, reg, reg, list_len_offset);
+                    const slot = self.codegen.allocStackSlot(8);
+                    try self.emitStore(.w64, frame_ptr, slot, reg);
+                    self.codegen.freeGeneral(reg);
+                    return self.bindAssignedLocal(dst_local, self.stackLocationForLayout(self.localLayout(dst_local), slot));
+                },
+                .list_map_prepare_reuse => {
+                    const src = GuardedList.at(all_args, 0);
+                    const dst = try self.dynTarget(dst_local);
+                    const from, const to, const temp = try self.allocTempGenerals(3);
+                    try self.emitBytesAddress(src, from);
+                    try self.emitTargetAddress(dst, to);
+                    try self.copyChunked(temp, from, 0, to, 0, roc_list_size);
+                    self.freeGenerals(.{ temp, to, from });
+                    return self.finishTarget(dst_local, dst);
+                },
+                .str_is_eq, .str_is_eq_static_small, .str_static_small_word_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_capacity, .list_get_unsafe, .list_prefetched, .list_append_unsafe, .list_concat, .list_append_range_within, .list_copy_range_within, .list_append_range_within_unsafe, .list_append_sublist, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_slack_unique, .list_owned_unique, .list_set_in_place_unsafe, .list_with_capacity, .list_drop_at, .list_sublist, .list_sublist_borrowed, .list_set, .list_replace_unsafe, .list_swap, .list_prepend, .list_reverse, .list_reserve, .list_reserve_for_append, .list_release_excess_capacity, .list_clear, .list_map_can_reuse, .list_map_cast_unsafe, .list_map_extract_unsafe, .list_move_out_unsafe, .list_map_write_unsafe, .list_item_size_at_most, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => {},
+            }
+            const list_op = boxyListOp(assign.op) orelse base.invariant(
+                "LIR/codegen invariant violated: low-level {s} has no element-descriptor form",
+                .{@tagName(assign.op)},
+            );
+            if (list_op == .map_can_reuse and !extra.interchangeable.get(self.layout_store.targetUsize())) {
+                // The in-place branch is statically dead on this width.
+                const slot = self.codegen.allocStackSlot(8);
+                const reg = try self.allocTempGeneral();
+                try self.codegen.emitLoadImm(reg, 0);
+                try self.emitStore(.w64, frame_ptr, slot, reg);
+                self.codegen.freeGeneral(reg);
+                return self.bindAssignedLocal(dst_local, self.stackLocationForLayout(self.localLayout(dst_local), slot));
+            }
+            if (list_op == .get_unsafe or list_op == .map_extract_unsafe) {
+                return self.emitDynListGetUnsafe(dst_local, elem_desc, GuardedList.at(all_args, 0), GuardedList.at(all_args, 1));
+            }
+            if (list_op == .append_unsafe) {
+                return self.emitDynListWriteUnsafe(dst_local, elem_desc, GuardedList.at(all_args, 0), GuardedList.at(all_args, 1), null);
+            }
+            if (list_op == .map_write_unsafe) {
+                return self.emitDynListWriteUnsafe(dst_local, elem_desc, GuardedList.at(all_args, 0), GuardedList.at(all_args, 2), GuardedList.at(all_args, 1));
+            }
+
+            const Request = BoxyListOpRequest;
+            const req = self.codegen.allocStackSlot(@sizeOf(Request));
+            const reg = try self.allocTempGeneral();
+            defer self.codegen.freeGeneral(reg);
+            try self.codegen.emitLoadImm(reg, @backingInt(list_op));
+            try self.emitStore(.w32, frame_ptr, req + @offsetOf(Request, "op"), reg);
+            try self.codegen.emitLoadImm(reg, @intCast(extra.unique_args & 3));
+            try self.emitStore(.w32, frame_ptr, req + @offsetOf(Request, "unique_args"), reg);
+            try self.emitLoad(.w64, reg, frame_ptr, self.localSlot(elem_desc));
+            try self.emitStore(.w64, frame_ptr, req + @offsetOf(Request, "elem"), reg);
+            try self.codegen.emitLoadImm(reg, 0);
+            inline for (.{ "out_value", "ret_desc", "list", "list2", "element" }) |field| {
+                try self.emitStore(.w64, frame_ptr, req + @offsetOf(Request, field), reg);
+            }
+
+            const Operands = struct { list: ?u32 = 0, list2: ?u32 = null, element: ?u32 = null, n: [3]?u32 = .{ null, null, null } };
+            const operands: Operands = switch (list_op) {
+                .capacity, .slack_unique, .owned_unique, .map_can_reuse, .map_cast_unsafe, .clear, .release_excess_capacity, .reverse => .{},
+                .get_unsafe, .map_extract_unsafe, .item_size_at_most, .drop_at, .reserve, .reserve_for_append => .{ .n = .{ 1, null, null } },
+                .append_unsafe, .prepend => .{ .element = 1 },
+                .concat => .{ .list2 = 1 },
+                .append_range_within, .append_range_within_unsafe, .swap => .{ .n = .{ 1, 2, null } },
+                .copy_range_within => .{ .n = .{ 1, 2, 3 } },
+                .append_sublist => .{ .list2 = 1, .n = .{ 2, 3, null } },
+                .map_write_unsafe, .replace_unsafe, .set, .set_in_place_unsafe => .{ .element = 2, .n = .{ 1, null, null } },
+                .with_capacity => .{ .list = null, .n = .{ 0, null, null } },
+                // The `{ len, start }` record argument is read below.
+                .sublist, .sublist_borrowed => .{},
+            };
+            inline for (.{ "list", "list2", "element" }) |field| {
+                if (@field(operands, field)) |index| {
+                    try self.emitBytesAddress(GuardedList.at(all_args, index), reg);
+                    try self.emitStore(.w64, frame_ptr, req + @offsetOf(Request, field), reg);
+                }
+            }
+            for (operands.n, 0..) |maybe_index, n| {
+                const index = maybe_index orelse continue;
+                try self.emitBytesAddress(GuardedList.at(all_args, index), reg);
+                try self.emitLoad(.w64, reg, reg, 0);
+                try self.emitStore(.w64, frame_ptr, req + @offsetOf(Request, "n") + @as(i32, @intCast(n * 8)), reg);
+            }
+            if (list_op == .sublist or list_op == .sublist_borrowed) {
+                const record = GuardedList.at(all_args, 1);
+                const record_layout = self.layout_store.getLayout(self.localLayout(record));
+                if (record_layout.tag != .struct_) base.invariant("LIR/codegen invariant violated: list_sublist's second argument is not a {{ len, start }} record", .{});
+                const record_idx = record_layout.getStruct().idx;
+                const len_offset: i32 = @intCast(self.layout_store.getStructFieldOffsetByOriginalIndex(record_idx, 0));
+                const start_offset: i32 = @intCast(self.layout_store.getStructFieldOffsetByOriginalIndex(record_idx, 1));
+                const base_slot = self.localSlot(record);
+                try self.emitLoad(.w64, reg, frame_ptr, base_slot + start_offset);
+                try self.emitStore(.w64, frame_ptr, req + @offsetOf(Request, "n"), reg);
+                try self.emitLoad(.w64, reg, frame_ptr, base_slot + len_offset);
+                try self.emitStore(.w64, frame_ptr, req + @offsetOf(Request, "n") + 8, reg);
+            }
+
+            // An element, or a dynamic record, is written straight to its
+            // target; every other result to a frame slot first.
+            const dynamic_target = self.localDyn(dst_local) != null;
+            const direct = list_op == .get_unsafe or list_op == .map_extract_unsafe or (list_op == .replace_unsafe and dynamic_target);
+            const dst: DynTarget = if (direct) try self.dynTarget(dst_local) else blk: {
+                const size: u32 = if (dynamic_target) roc_list_size else self.getLayoutSize(self.localLayout(dst_local));
+                break :blk .{ .closed = self.codegen.allocStackSlot(@max(size, 8)) };
+            };
+            try self.emitTargetAddress(dst, reg);
+            try self.emitStore(.w64, frame_ptr, req + @offsetOf(Request, "out"), reg);
+            if (list_op == .replace_unsafe) {
+                if (dynamic_target) {
+                    try self.emitLoad(.w64, reg, frame_ptr, self.localSlot(self.localDyn(dst_local).?.desc));
+                    try self.emitStore(.w64, frame_ptr, req + @offsetOf(Request, "ret_desc"), reg);
+                } else {
+                    const record_layout = self.layout_store.getLayout(self.localLayout(dst_local));
+                    if (record_layout.tag != .struct_) base.invariant("LIR/codegen invariant violated: list_replace_unsafe result is not a record", .{});
+                    const record_idx = record_layout.getStruct().idx;
+                    const first = self.layout_store.getLayout(self.layout_store.getStructFieldLayoutByOriginalIndex(record_idx, 0));
+                    const first_is_list = first.tag == .list or first.tag == .list_of_zst;
+                    const first_offset: i32 = @intCast(self.layout_store.getStructFieldOffsetByOriginalIndex(record_idx, 0));
+                    const second_offset: i32 = @intCast(self.layout_store.getStructFieldOffsetByOriginalIndex(record_idx, 1));
+                    try self.emitLeaStack(reg, dst.closed + if (first_is_list) first_offset else second_offset);
+                    try self.emitStore(.w64, frame_ptr, req + @offsetOf(Request, "out"), reg);
+                    try self.emitLeaStack(reg, dst.closed + if (first_is_list) second_offset else first_offset);
+                    try self.emitStore(.w64, frame_ptr, req + @offsetOf(Request, "out_value"), reg);
+                }
+            }
+
+            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+            defer builder.deinit();
+            try builder.addLeaArg(frame_ptr, req);
+            try self.callBoxyRuntime(&builder, "roc_desc_list_op");
+
+            if (!direct and dynamic_target) {
+                // A list result of a dynamic target: move the list's words into
+                // its storage.
+                const to, const temp = try self.allocTempGenerals(2);
+                try self.emitLoad(.w64, to, frame_ptr, self.localSlot(dst_local));
+                try self.copyChunked(temp, frame_ptr, dst.closed, to, 0, roc_list_size);
+                self.freeGenerals(.{ temp, to });
+                return;
+            }
+            try self.finishTarget(dst_local, dst);
+        }
+
+        /// Bind the hidden parameters of a procedure entered through the
+        /// uniform erased-callable ABI as a `.boxy` worker receives it
+        /// (`ProcAbi.erased_record`): the result pointer, the argument record
+        /// pointer, the capture pointer, and the reuse pointer. `out_desc` is
+        /// left untouched.
+        fn bindErasedRecordParams(self: *Self, proc: LirProcSpec) Allocator.Error!void {
+            const ret_slot = self.codegen.allocStackSlot(8);
+            const args_slot = self.codegen.allocStackSlot(8);
+            const capture_slot = self.codegen.allocStackSlot(8);
+            const reuse_slot = self.codegen.allocStackSlot(8);
+            try self.saveIncomingPointerArg(ret_slot, 1);
+            try self.saveIncomingPointerArg(args_slot, 2);
+            try self.saveIncomingPointerArg(capture_slot, 3);
+            try self.saveIncomingPointerArg(reuse_slot, 4);
+
+            if (proc.dyn_result.get()) |result| {
+                try self.setLocalLocation(localKey(result), self.stackLocationForLayout(self.localLayout(result), ret_slot));
+                self.ret_ptr_slot = null;
+            } else {
+                self.ret_ptr_slot = ret_slot;
+            }
+
+            const capture_param = proc.erased_capture_arg.get() orelse base.invariant("LIR/codegen invariant violated: erased_record proc has no capture parameter", .{});
+            const params = self.store.getLocalSpan(proc.args);
+            var explicit_count: usize = 0;
+            for (0..params.len) |i| {
+                const param = GuardedList.at(params, i);
+                if (param == capture_param) {
+                    if (self.erased_capture_prefix != 0) {
+                        const reg = try self.allocTempGeneral();
+                        try self.emitLoad(.w64, reg, frame_ptr, capture_slot);
+                        try self.emitAddPtrImmAny(reg, reg, @intCast(self.erased_capture_prefix));
+                        try self.emitStore(.w64, frame_ptr, capture_slot, reg);
+                        self.codegen.freeGeneral(reg);
+                    }
+                    try self.setLocalLocation(localKey(param), self.stackLocationForLayout(.opaque_ptr, capture_slot));
+                    continue;
+                }
+                if (proc.erased_reuse_arg != .none and param == proc.erased_reuse_arg.get().?) {
+                    try self.setLocalLocation(localKey(param), self.stackLocationForLayout(self.localLayout(param), reuse_slot));
+                    continue;
+                }
+                explicit_count += 1;
+                if (self.localDyn(param) != null) {
+                    try self.setLocalLocation(localKey(param), self.stackLocationForLayout(self.localLayout(param), args_slot));
+                    continue;
+                }
+                const param_layout = self.localLayout(param);
+                const size = self.getLayoutSize(param_layout);
+                if (size == 0) {
+                    try self.setLocalLocation(localKey(param), .{ .immediate_i64 = 0 });
+                    continue;
+                }
+                const local_offset = self.codegen.allocStackSlot(size);
+                const args_reg, const temp = try self.allocTempGenerals(2);
+                try self.emitLoad(.w64, args_reg, frame_ptr, args_slot);
+                try self.copyChunked(temp, args_reg, 0, frame_ptr, local_offset, size);
+                self.freeGenerals(.{ temp, args_reg });
+                try self.setLocalLocation(localKey(param), self.stackLocationForLayout(param_layout, local_offset));
+            }
+            if (explicit_count > 1) base.invariant("LIR/codegen invariant violated: erased_record proc has {d} explicit parameters", .{explicit_count});
         }
 
         fn generateRcOperandValue(self: *Self, local: LocalId) Allocator.Error!ValueLocation {
@@ -17936,15 +18798,23 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
         /// Generate code for incref operation.
         fn generateIncref(self: *Self, rc_op: anytype) Allocator.Error!ValueLocation {
+            if (self.localDyn(rc_op.value) != null) {
+                try self.generateDynIncref(rc_op.value, rc_op.count);
+                return .{ .immediate_i64 = 0 };
+            }
             const value_loc = try self.generateRcOperandValue(rc_op.value);
-            try self.emitExplicitRcStmtHelperCallForValue(rc_op.rc, .incref, rc_op.atomicity, value_loc, self.localLayout(rc_op.value), rc_op.count);
+            try self.emitExplicitRcStmtHelperCallForValue(rc_op.rc, rc_op.atomicity, value_loc, rc_op.count);
             return value_loc;
         }
 
         /// Generate code for decref operation.
         fn generateDecref(self: *Self, rc_op: anytype) Allocator.Error!ValueLocation {
+            if (self.localDyn(rc_op.value) != null) {
+                try self.generateDynDecref(rc_op.value);
+                return .{ .immediate_i64 = 0 };
+            }
             const value_loc = try self.generateRcOperandValue(rc_op.value);
-            try self.emitExplicitRcStmtHelperCallForValue(rc_op.rc, .decref, rc_op.atomicity, value_loc, self.localLayout(rc_op.value), 1);
+            try self.emitExplicitRcStmtHelperCallForValue(rc_op.rc, rc_op.atomicity, value_loc, 1);
             return value_loc;
         }
 
@@ -17974,15 +18844,16 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
         /// Generate code for free operation.
         fn generateFree(self: *Self, rc_op: anytype) Allocator.Error!ValueLocation {
+            if (self.localDyn(rc_op.value) != null) base.invariant("LIR/codegen invariant violated: free of dynamic local {d}", .{@backingInt(rc_op.value)});
             const value_loc = try self.generateRcOperandValue(rc_op.value);
-            try self.emitExplicitRcStmtHelperCallForValue(self.store.rcHelper(rc_op.rc), .free, rc_op.atomicity, value_loc, self.localLayout(rc_op.value), 1);
+            try self.emitExplicitRcStmtHelperCallForValue(self.store.rcHelper(rc_op.rc), rc_op.atomicity, value_loc, 1);
             return value_loc;
         }
 
         pub fn patchPendingCalls(self: *Self) Allocator.Error!void {
             for (self.pending_calls.items) |pending| {
                 const proc = self.proc_registry.get(@backingInt(pending.target_proc)) orelse base.invariant("LIR/codegen invariant violated: pending call targets uncompiled proc {d}", .{@backingInt(pending.target_proc)});
-                try self.patchCallTarget(pending.call_site, proc.code_start);
+                try self.patchCallTarget(pending.call_site, proc.code_start.get() orelse base.invariant("LIR/codegen invariant violated: pending call target proc {d} was never emitted", .{@backingInt(pending.target_proc)}));
                 try self.code_refs.append(self.allocator, .{ .site = pending.call_site, .form = .call, .target = .{ .proc = pending.target_proc } });
             }
             self.pending_calls.clearRetainingCapacity();
@@ -17991,53 +18862,59 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         pub fn patchPendingProcAddrs(self: *Self) Allocator.Error!void {
             for (self.pending_proc_addrs.items) |pending| {
                 const proc = self.proc_registry.get(@backingInt(pending.target_proc)) orelse base.invariant("LIR/codegen invariant violated: pending proc address targets uncompiled proc {d}", .{@backingInt(pending.target_proc)});
-                self.patchInternalCodeAddress(pending.instr_offset, proc.code_start);
+                self.patchInternalCodeAddress(pending.instr_offset, proc.code_start.get() orelse base.invariant("LIR/codegen invariant violated: pending proc address target {d} was never emitted", .{@backingInt(pending.target_proc)}));
                 try self.code_refs.append(self.allocator, .{ .site = pending.instr_offset, .form = .addr, .target = .{ .proc = pending.target_proc } });
             }
             self.pending_proc_addrs.clearRetainingCapacity();
         }
 
         fn patchCallTarget(self: *Self, call_site: usize, target_offset: usize) Allocator.Error!void {
-            if (comptime target.toCpuArch() == .aarch64) {
-                // A far target gets a veneer appended at the emission point.
-                const island_start = self.codegen.currentOffset();
-                try self.codegen.patchCall(call_site, target_offset);
-                try self.logBranchIsland(island_start);
-            } else {
-                const rel_offset: i32 = @intCast(@as(i64, @intCast(target_offset)) - @as(i64, @intCast(call_site)));
-                const call_rel = rel_offset - 5;
-                self.codegen.patchCall(call_site, call_rel);
+            switch (isa) {
+                .aarch64 => {
+                    // A far target gets a veneer appended at the emission point.
+                    const island_start = self.codegen.currentOffset();
+                    try self.codegen.patchCall(call_site, target_offset);
+                    try self.logBranchIsland(island_start);
+                },
+                .x86_64 => {
+                    const rel_offset: i32 = @intCast(@as(i64, @intCast(target_offset)) - @as(i64, @intCast(call_site)));
+                    const call_rel = rel_offset - 5;
+                    self.codegen.patchCall(call_site, call_rel);
+                },
             }
         }
 
         fn patchInternalCodeAddress(self: *Self, instr_offset: usize, target_offset: usize) void {
             const buf = self.codegen.emit.buf.items;
-            if (comptime target.toCpuArch() == .aarch64) {
-                // The emit reserves the 4-instruction PC-relative sequence (see
-                // Emit.pcRelAddrSequence) starting at instr_offset. The registers
-                // the emitter chose are read back out of the existing ADR and MOVZ
-                // words so the rewritten sequence targets the same ones.
-                const EmitT = aarch64.Emit(target);
-                const adr_existing: u32 = @bitCast(buf[instr_offset..][0..4].*);
-                const movz_existing: u32 = @bitCast(buf[instr_offset + 4 ..][0..4].*);
-                const dst: GeneralReg = @fromBackingInt(@intCast(@as(u5, @truncate(adr_existing & 0x1F))));
-                const scratch: GeneralReg = @fromBackingInt(@intCast(@as(u5, @truncate(movz_existing & 0x1F))));
-                const parts = CodeGen.pcRelParts(instr_offset, target_offset);
-                const words = [4]u32{
-                    EmitT.encodeAdrZero(dst),
-                    EmitT.encodeMovz64(scratch, parts.lo16, 0),
-                    EmitT.encodeMovk64(scratch, parts.hi16, 1),
-                    EmitT.encodeAddSubRegRegReg64(dst, dst, scratch, parts.subtract),
-                };
-                for (words, 0..) |word, i| {
-                    @memcpy(buf[instr_offset + i * 4 ..][0..4], &@as([4]u8, @bitCast(word)));
-                }
-            } else {
-                const new_rel: i64 = @as(i64, @intCast(target_offset)) - @as(i64, @intCast(instr_offset));
-                const lea_size: i64 = 7;
-                const disp: i32 = @intCast(new_rel - lea_size);
-                const bytes: [4]u8 = @bitCast(disp);
-                @memcpy(buf[instr_offset + 3 ..][0..4], &bytes);
+            switch (isa) {
+                .aarch64 => {
+                    // The emit reserves the 4-instruction PC-relative sequence (see
+                    // Emit.pcRelAddrSequence) starting at instr_offset. The registers
+                    // the emitter chose are read back out of the existing ADR and MOVZ
+                    // words so the rewritten sequence targets the same ones.
+                    const EmitT = aarch64.Emit(machine_abi);
+                    const adr_existing: u32 = @bitCast(buf[instr_offset..][0..4].*);
+                    const movz_existing: u32 = @bitCast(buf[instr_offset + 4 ..][0..4].*);
+                    const dst: GeneralReg = @fromBackingInt(@intCast(@as(u5, @truncate(adr_existing & 0x1F))));
+                    const scratch: GeneralReg = @fromBackingInt(@intCast(@as(u5, @truncate(movz_existing & 0x1F))));
+                    const parts = CodeGen.pcRelParts(instr_offset, target_offset);
+                    const words = [4]u32{
+                        EmitT.encodeAdrZero(dst),
+                        EmitT.encodeMovz64(scratch, parts.lo16, 0),
+                        EmitT.encodeMovk64(scratch, parts.hi16, 1),
+                        EmitT.encodeAddSubRegRegReg64(dst, dst, scratch, parts.subtract),
+                    };
+                    for (words, 0..) |word, i| {
+                        @memcpy(buf[instr_offset + i * 4 ..][0..4], &@as([4]u8, @bitCast(word)));
+                    }
+                },
+                .x86_64 => {
+                    const new_rel: i64 = @as(i64, @intCast(target_offset)) - @as(i64, @intCast(instr_offset));
+                    const lea_size: i64 = 7;
+                    const disp: i32 = @intCast(new_rel - lea_size);
+                    const bytes: [4]u8 = @bitCast(disp);
+                    @memcpy(buf[instr_offset + 3 ..][0..4], &bytes);
+                },
             }
         }
 
@@ -18049,12 +18926,11 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             std.debug.assert(self.codegen.currentOffset() == 0);
             const mode = self.generation_mode;
             self.fragment_mode = true;
-            self.boxy_runtime_used = false;
             self.fragment_source_mode = mode;
             self.generation_mode = .shim_execution;
             defer self.generation_mode = mode;
             const proc = self.store.getProcSpec(proc_id);
-            std.debug.assert(!(proc.external and !proc.c_abi_entry) and !proc.is_static_initializer);
+            std.debug.assert(!(proc.external) and !proc.is_static_initializer);
             try self.compileProcSpec(proc_id, proc);
             try self.finishFragment();
         }
@@ -18066,21 +18942,13 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             std.debug.assert(self.codegen.currentOffset() == 0);
             const mode = self.generation_mode;
             self.fragment_mode = true;
-            self.boxy_runtime_used = false;
             self.fragment_source_mode = mode;
             self.generation_mode = .shim_execution;
             defer self.generation_mode = mode;
-            if ((key >> 63) != 0) {
-                _ = try self.compileSingleBoxyCaptureDropHelper(
-                    @fromBackingInt(@intCast(@as(u32, @intCast((key >> 32) & 0x7fff_ffff)))),
-                    @truncate(key),
-                );
-            } else {
-                _ = try self.compileSingleRcHelper(.{
-                    .key = RcHelperKey.decode(key & 0x3_ffff_ffff),
-                    .atomicity = @fromBackingInt(@intCast(@as(u1, @intCast((key >> 34) & 1)))),
-                });
-            }
+            _ = try self.compileSingleRcHelper(.{
+                .key = RcHelperKey.decode(key),
+                .atomicity = @fromBackingInt(@intCast(@as(u1, @intCast((key >> RcHelperKey.encoded_bits) & 1)))),
+            });
             try self.finishFragment();
         }
 
@@ -18112,19 +18980,19 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         }
 
         pub fn getFragmentContextDependencies(self: *const Self) FragmentContextDependencies {
-            var context = self.fragment_context;
-            context.boxy_runtime = self.boxy_runtime_used;
-            return context;
+            return self.fragment_context;
         }
 
-        pub fn getFragmentContract(self: *const Self) FragmentContract {
+        /// The contract of the fragments this generator emits for `target`,
+        /// whose ABI must be this generator's.
+        pub fn getFragmentContract(self: *const Self, target: RocTarget) FragmentContract {
+            std.debug.assert(abiOfOrNull(target) == machine_abi);
             const mode = if (self.fragment_mode) self.fragment_source_mode else self.generation_mode;
             return .{
                 .target = target.defaultCpuTarget(),
                 .cpu_level = self.cpu_level,
                 .hot_reload = self.hotReloadEnabled(),
                 .default_platform_runtime = self.enable_default_platform_runtime,
-                .initialize_boxy_runtime = mode == .object_file,
                 .static_data_readonly = mode == .object_file,
             };
         }
@@ -18151,7 +19019,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 if (self.proc_registry.contains(@backingInt(proc_id))) continue;
                 try self.proc_registry.put(@backingInt(proc_id), .{
                     .id = proc_id,
-                    .code_start = unresolved_proc_code_start,
+                    .code_start = .none,
                     .code_end = 0,
                     .name = proc.name,
                     .args = proc.args,
@@ -18161,46 +19029,26 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             for (proc_specs, 0..) |proc, i| {
                 if (proc.is_static_initializer) continue;
                 if (self.proc_registry.get(@intCast(i))) |registered| {
-                    if (registered.code_start != unresolved_proc_code_start) continue;
+                    if (registered.code_start != .none) continue;
                 }
-                if (proc.external and !proc.c_abi_entry) {
+                if (proc.linked) {
+                    base.invariant("Dev/codegen invariant violated: an image compiles procedure {d}, which another object of a link defines", .{i});
+                }
+                if (proc.external) {
                     base.invariant("Dev/codegen invariant violated: external proc {d} had no object-cache entry spliced before compilation", .{i});
                 }
-                if (comptime target.toCpuArch() == .aarch64) {
-                    try self.emitBranchIslandIfNeeded();
-                    try self.codegen.compactBranchSites();
+                switch (isa) {
+                    .aarch64 => {
+                        try self.emitBranchIslandIfNeeded();
+                        try self.codegen.compactBranchSites();
+                    },
+                    .x86_64 => {},
                 }
                 try self.compileProcSpec(@fromBackingInt(@intCast(i)), proc);
             }
 
             try self.patchPendingCalls();
             try self.patchPendingProcAddrs();
-
-            // Emit a dictionary-dispatch thunk for each exact worker named by
-            // the producer-owned Boxy worker list, once every procedure has a
-            // resolved code address.
-            try self.generateBoxyDictProcThunks();
-        }
-
-        /// Generate the exact dictionary/inspect worker thunks named by LIR.
-        pub fn generateBoxyDictProcThunks(self: *Self) Allocator.Error!void {
-            for (self.boxy_worker_procs) |proc_id| {
-                const proc = self.store.getProcSpec(proc_id);
-                if (proc.is_static_initializer or proc.abi == .erased_callable or proc.hosted != null or proc.body == null) {
-                    base.invariant("Dev/codegen invariant violated: Boxy worker proc {d} had a non-worker procedure shape", .{@backingInt(proc_id)});
-                }
-                const compiled = self.proc_registry.get(@backingInt(proc_id)) orelse {
-                    base.invariant("Dev/codegen invariant violated: Boxy worker proc {d} was not compiled", .{@backingInt(proc_id)});
-                };
-                if (compiled.code_start == unresolved_proc_code_start) {
-                    base.invariant("Dev/codegen invariant violated: Boxy worker proc {d} had no code address", .{@backingInt(proc_id)});
-                }
-                // A native pack may already supply this exact thunk ABI.
-                if (self.boxy_dict_thunks.contains(@backingInt(proc_id))) continue;
-                const thunk_offset = try self.generateBoxyDictProcThunk(proc_id);
-                try self.boxy_dict_thunks.put(@backingInt(proc_id), thunk_offset);
-                try self.registerAssembledThunk(proc.identity, thunk_offset);
-            }
         }
 
         /// Compile the exact atomic RC helpers named by static-data
@@ -18273,10 +19121,10 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         /// already have been compiled by `compileAllProcSpecs`.
         pub fn compiledProcSymbol(self: *const Self, proc_id: lir.LIR.LirProcSpecId) ?CompiledProcSymbol {
             const proc = self.proc_registry.get(@backingInt(proc_id)) orelse return null;
-            if (proc.code_start == unresolved_proc_code_start) return null;
+            const code_start = proc.code_start.get() orelse return null;
             return .{
                 .name = proc.name,
-                .code_start = proc.code_start,
+                .code_start = code_start,
                 .code_end = proc.code_end,
                 .prologue_size = proc.prologue_size,
                 .stack_alloc = proc.stack_alloc,
@@ -18302,14 +19150,15 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             const saved_free_general = self.codegen.free_general;
             const saved_free_float = self.codegen.free_float;
             const saved_ret_ptr_slot = self.ret_ptr_slot;
-            const saved_runtime_ret_desc_ptr_slot = self.runtime_ret_desc_ptr_slot;
-            const saved_runtime_ret_desc_local = self.runtime_ret_desc_local;
             const saved_uses_caller_stack_arg_base = self.uses_caller_stack_arg_base;
             const saved_current_proc_arg_pop = self.current_proc_arg_pop;
             const saved_caller_drives_slot = self.caller_drives_slot;
+            const saved_current_dyn_result = self.current_dyn_result;
+            const saved_proc_has_dyn_region = self.proc_has_dyn_region;
+            const saved_carry_slot = self.carry_slot;
+            const saved_pending_cell_slot = self.pending_cell_slot;
             const saved_tail_exit_patches_len = self.tail_exit_patches.items.len;
             const saved_current_proc_name = self.current_proc_name;
-            const saved_current_proc_identity = self.current_proc_identity;
             const saved_current_proc_frame_locals = self.current_proc_frame_locals;
             const saved_current_proc_args = self.current_proc_args;
             const saved_current_stmt_id = self.current_stmt_id;
@@ -18326,37 +19175,45 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             self.codegen.callee_saved_available = CodeGen.CALLEE_SAVED_GENERAL_MASK;
             self.codegen.free_general = CodeGen.INITIAL_FREE_GENERAL;
             self.codegen.free_float = CodeGen.INITIAL_FREE_FLOAT;
-            self.runtime_ret_desc_local = proc.runtime_ret_desc;
             self.uses_caller_stack_arg_base = false;
             self.current_proc_arg_pop = 0;
             self.caller_drives_slot = null;
+            self.current_dyn_result = proc.dyn_result.get();
+            self.proc_has_dyn_region = false;
+            self.carry_slot = null;
+            self.pending_cell_slot = null;
             self.current_proc_name = proc.name;
-            self.current_proc_identity = proc.identity;
             self.current_proc_frame_locals = proc.frame_locals;
             self.current_proc_args = proc.args;
             self.current_stmt_id = null;
 
             // Reserve R12/X20 for roc_ops exactly like standalone lambda compilation.
-            if (comptime target.toCpuArch() == .x86_64) {
-                const r12_bit = @as(u16, 1) << @backingInt(x86_64.GeneralReg.R12);
-                self.codegen.callee_saved_used |= r12_bit;
-                self.codegen.callee_saved_available &= ~(@as(u32, 1) << @backingInt(x86_64.GeneralReg.R12));
-            } else {
-                const x20_bit = @as(u32, 1) << @backingInt(aarch64.GeneralReg.X20);
-                self.codegen.callee_saved_used |= x20_bit;
-                self.codegen.callee_saved_available &= ~(@as(u32, 1) << @backingInt(aarch64.GeneralReg.X20));
+            switch (isa) {
+                .x86_64 => {
+                    const r12_bit = @as(u16, 1) << @backingInt(x86_64.GeneralReg.R12);
+                    self.codegen.callee_saved_used |= r12_bit;
+                    self.codegen.callee_saved_available &= ~(@as(u32, 1) << @backingInt(x86_64.GeneralReg.R12));
+                },
+                .aarch64 => {
+                    const x20_bit = @as(u32, 1) << @backingInt(aarch64.GeneralReg.X20);
+                    self.codegen.callee_saved_used |= x20_bit;
+                    self.codegen.callee_saved_available &= ~(@as(u32, 1) << @backingInt(aarch64.GeneralReg.X20));
+                },
             }
 
             // PHASE 1: Generate body first (to determine callee_saved_used)
             // Initialize stack_offset to reserve space for callee-saved area
-            if (comptime target.toCpuArch() == .x86_64) {
-                // Reserve 40 bytes for 5 callee-saved registers at fixed offsets
-                self.codegen.stack_offset = -CodeGen.CALLEE_SAVED_AREA_SIZE;
-            } else {
-                // aarch64: FP-relative addressing
-                // Reserve space for: FP/LR (16 bytes) + callee-saved area (80 bytes)
-                // First slot at FP + 16 + 80 = FP + 96
-                self.codegen.stack_offset = 16 + CodeGen.CALLEE_SAVED_AREA_SIZE;
+            switch (isa) {
+                .x86_64 => {
+                    // Reserve 40 bytes for 5 callee-saved registers at fixed offsets
+                    self.codegen.stack_offset = -CodeGen.CALLEE_SAVED_AREA_SIZE;
+                },
+                .aarch64 => {
+                    // aarch64: FP-relative addressing
+                    // Reserve space for: FP/LR (16 bytes) + callee-saved area (80 bytes)
+                    // First slot at FP + 16 + 80 = FP + 96
+                    self.codegen.stack_offset = 16 + CodeGen.CALLEE_SAVED_AREA_SIZE;
+                },
             }
 
             const body_start = self.codegen.currentOffset();
@@ -18368,7 +19225,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             if (self.proc_registry.getPtr(key)) |entry| {
                 entry.* = .{
                     .id = proc_id,
-                    .code_start = unresolved_proc_code_start,
+                    .code_start = .none,
                     .code_end = 0,
                     .name = proc.name,
                     .args = proc.args,
@@ -18376,7 +19233,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             } else {
                 try self.proc_registry.put(key, .{
                     .id = proc_id,
-                    .code_start = unresolved_proc_code_start,
+                    .code_start = .none,
                     .code_end = 0,
                     .name = proc.name,
                     .args = proc.args,
@@ -18396,14 +19253,16 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 self.codegen.free_general = saved_free_general;
                 self.codegen.free_float = saved_free_float;
                 self.ret_ptr_slot = saved_ret_ptr_slot;
-                self.runtime_ret_desc_ptr_slot = saved_runtime_ret_desc_ptr_slot;
-                self.runtime_ret_desc_local = saved_runtime_ret_desc_local;
                 self.uses_caller_stack_arg_base = saved_uses_caller_stack_arg_base;
                 self.current_proc_arg_pop = saved_current_proc_arg_pop;
                 self.caller_drives_slot = saved_caller_drives_slot;
+                self.current_dyn_result = saved_current_dyn_result;
+                self.proc_has_dyn_region = saved_proc_has_dyn_region;
+                self.carry_slot = saved_carry_slot;
+                self.pending_cell_slot = saved_pending_cell_slot;
+                self.pending_cell_slot = saved_pending_cell_slot;
                 self.tail_exit_patches.shrinkRetainingCapacity(saved_tail_exit_patches_len);
                 self.current_proc_name = saved_current_proc_name;
-                self.current_proc_identity = saved_current_proc_identity;
                 self.current_proc_frame_locals = saved_current_proc_frame_locals;
                 self.current_proc_args = saved_current_proc_args;
                 self.current_stmt_id = saved_current_stmt_id;
@@ -18419,40 +19278,22 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
             const needs_ret_ptr = self.needsInternalReturnByPointer(proc.ret_layout);
             var hot_reload_code_ref_slot: ?i32 = null;
+            // The erased ABI's last argument, saved before anything else
+            // reuses its register.
+            const invocation_slot: ?i32 = if (proc.abi != .roc and proc.reads_caller_drives) blk: {
+                const slot = self.codegen.allocStackSlot(8);
+                try self.saveIncomingPointerArg(slot, 5);
+                break :blk slot;
+            } else null;
             if (proc.abi == .erased_callable) {
                 self.ret_ptr_slot = self.codegen.allocStackSlot(8);
                 const ret_ptr_reg = self.getArgumentRegister(1);
                 try self.codegen.emitStoreStack(.w64, self.ret_ptr_slot.?, ret_ptr_reg);
-                self.runtime_ret_desc_ptr_slot = self.codegen.allocStackSlot(8);
-                try self.saveIncomingPointerArg(self.runtime_ret_desc_ptr_slot.?, 5);
-                try self.bindErasedCallableAdapterParams(proc, proc.erased_call_args orelse base.invariant("LIR/codegen invariant violated: erased-callable proc has no erased call args", .{}));
-                if (proc.boxy_runtime_entry) {
-                    self.fragment_context.boxy_runtime_entry = true;
-                    if (self.generation_mode == .object_file or (self.fragment_mode and self.fragment_source_mode == .object_file)) try self.emitBoxyRuntimeInit();
-                }
+                try self.bindErasedCallableAdapterParams(proc, proc.erased_call_args.get() orelse base.invariant("LIR/codegen invariant violated: erased-callable proc has no erased call args", .{}));
                 hot_reload_code_ref_slot = try self.emitHotReloadEnterForHostCallable();
-                if (proc.reads_caller_drives) {
-                    // Read before anything else can make an erased call: the
-                    // runtime's answer describes only this invocation.
-                    // The runtime names the callable it invokes by the
-                    // function pointer callable values hold, which is this
-                    // procedure's address.
-                    const slot = self.codegen.allocStackSlot(8);
-                    const own_addr = try self.allocTempGeneral();
-                    const own = try self.compiledProcForId(proc_id);
-                    if (own.code_start == unresolved_proc_code_start)
-                        try self.emitPendingProcAddress(proc_id, own_addr)
-                    else
-                        try self.emitInternalCodeAddress(.{ .proc = own.id }, own.code_start, own_addr);
-                    try self.emitStore(.w64, frame_ptr, slot, own_addr);
-                    self.codegen.freeGeneral(own_addr);
-                    var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-                    defer builder.deinit();
-                    try builder.addMemArg(frame_ptr, slot);
-                    try self.callBoxyBuiltin(&builder, .caller_drives);
-                    try self.emitStore(.w64, frame_ptr, slot, ret_reg_0);
-                    self.caller_drives_slot = slot;
-                }
+            } else if (proc.abi == .erased_record) {
+                try self.bindErasedRecordParams(proc);
+                hot_reload_code_ref_slot = try self.emitHotReloadEnterForHostCallable();
             } else {
                 if (needs_ret_ptr) {
                     self.ret_ptr_slot = self.codegen.allocStackSlot(8);
@@ -18465,16 +19306,12 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 // Bind parameters to argument registers. Large returns use a hidden
                 // first argument register for the return buffer.
                 const initial_param_reg_idx: u8 = if (needs_ret_ptr) 1 else 0;
-                try self.bindProcParams(proc.args, initial_param_reg_idx, proc.runtime_ret_desc != null);
+                try self.bindProcParams(proc.args, initial_param_reg_idx, proc.dyn_result.get(), proc.takesTailCarry(), proc.takesPendingCell());
             }
+            if (proc.uses_pending_cell and !proc.takesPendingCell()) try self.emitOwnPendingCell(invocation_slot);
 
-            if (proc.hosted) |hosted| {
+            if (proc.hosted.get()) |hosted| {
                 try self.generateCAbiProcWrapper(.{ .hosted = hosted }, proc);
-            } else if (proc.c_abi_entry) {
-                // The procedure's code is a linked object-cache entry; this
-                // body forwards to its C-ABI entry, for callers that reach
-                // the procedure other than by a direct call.
-                try self.generateCAbiProcWrapper(.{ .entry = proc.identity }, proc);
             } else {
                 const body = requireProcBody(proc_id, proc);
                 try self.ensureStableLocationsForStmtLocals(body);
@@ -18490,15 +19327,16 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 try self.emitHotReloadLeaveForHostCallable(slot);
             }
             {
-                const actual_locals: u32 = if (comptime target.toCpuArch() == .aarch64)
-                    @intCast(self.codegen.stack_offset - 16 - CodeGen.CALLEE_SAVED_AREA_SIZE)
-                else
-                    @intCast(-self.codegen.stack_offset - CodeGen.CALLEE_SAVED_AREA_SIZE);
+                const actual_locals: u32 = switch (isa) {
+                    .aarch64 => @intCast(self.codegen.stack_offset - 16 - CodeGen.CALLEE_SAVED_AREA_SIZE),
+                    .x86_64 => @intCast(-self.codegen.stack_offset - CodeGen.CALLEE_SAVED_AREA_SIZE),
+                };
                 var builder = CodeGen.DeferredFrameBuilder.init();
                 builder.setCalleeSavedMask(self.codegen.callee_saved_used);
                 builder.setStackSize(actual_locals);
                 builder.setStackProbeRequired(stack_probe_required);
                 builder.setCalleePop(self.current_proc_arg_pop);
+                try self.emitReleaseDynRegion();
                 try builder.emitEpilogue(&self.codegen.emit);
             }
 
@@ -18506,18 +19344,22 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             // depends on the final callee-saved set and frame size.
             const body_tail_exit_offset = self.codegen.currentOffset();
             if (self.tail_exit_patches.items.len > saved_tail_exit_patches_len) {
-                const actual_locals: u32 = if (comptime target.toCpuArch() == .aarch64)
-                    @intCast(self.codegen.stack_offset - 16 - CodeGen.CALLEE_SAVED_AREA_SIZE)
-                else
-                    @intCast(-self.codegen.stack_offset - CodeGen.CALLEE_SAVED_AREA_SIZE);
+                const actual_locals: u32 = switch (isa) {
+                    .aarch64 => @intCast(self.codegen.stack_offset - 16 - CodeGen.CALLEE_SAVED_AREA_SIZE),
+                    .x86_64 => @intCast(-self.codegen.stack_offset - CodeGen.CALLEE_SAVED_AREA_SIZE),
+                };
                 var builder = CodeGen.DeferredFrameBuilder.init();
                 builder.setCalleeSavedMask(self.codegen.callee_saved_used);
                 builder.setStackSize(actual_locals);
-                if (comptime target.toCpuArch() == .aarch64) {
-                    try builder.emitTailCallExitAarch64(&self.codegen.emit, tail_call_delta_reg, tail_call_target_reg);
-                } else {
-                    try builder.emitRestoreCalleeSaved(&self.codegen.emit);
-                    try self.codegen.emit.ret();
+                switch (isa) {
+                    .aarch64 => {
+                        try self.emitReleaseDynRegion();
+                        try builder.emitTailCallExitAarch64(&self.codegen.emit, tail_call_delta_reg, tail_call_target_reg);
+                    },
+                    .x86_64 => {
+                        try builder.emitRestoreCalleeSaved(&self.codegen.emit);
+                        try self.codegen.emit.ret();
+                    },
                 }
             }
 
@@ -18529,23 +19371,26 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 // move it in front.
                 const prologue_start = body_start;
                 const prologue_at = self.codegen.currentOffset();
-                const actual_locals: u32 = if (comptime target.toCpuArch() == .x86_64)
-                    @intCast(-self.codegen.stack_offset - CodeGen.CALLEE_SAVED_AREA_SIZE)
-                else
-                    @intCast(self.codegen.stack_offset - 16 - CodeGen.CALLEE_SAVED_AREA_SIZE);
-                const frame_size: u32 = if (comptime target.toCpuArch() == .x86_64) blk: {
-                    try self.codegen.emitPrologueWithAllocAndStackProbe(actual_locals, stack_probe_required);
-                    break :blk actual_locals;
-                } else blk: {
-                    var frame_builder = CodeGen.DeferredFrameBuilder.init();
-                    frame_builder.setCalleeSavedMask(self.codegen.callee_saved_used);
-                    frame_builder.setStackSize(actual_locals);
-                    frame_builder.setStackProbeRequired(stack_probe_required);
-                    if (self.uses_caller_stack_arg_base) {
-                        frame_builder.setCallerStackArgBaseReg(caller_stack_arg_base_reg);
-                    }
-                    _ = try frame_builder.emitPrologue(&self.codegen.emit);
-                    break :blk frame_builder.actual_stack_alloc;
+                const actual_locals: u32 = switch (isa) {
+                    .x86_64 => @intCast(-self.codegen.stack_offset - CodeGen.CALLEE_SAVED_AREA_SIZE),
+                    .aarch64 => @intCast(self.codegen.stack_offset - 16 - CodeGen.CALLEE_SAVED_AREA_SIZE),
+                };
+                const frame_size: u32 = switch (isa) {
+                    .x86_64 => blk: {
+                        try self.codegen.emitPrologueWithAllocAndStackProbe(actual_locals, stack_probe_required);
+                        break :blk actual_locals;
+                    },
+                    .aarch64 => blk: {
+                        var frame_builder = CodeGen.DeferredFrameBuilder.init();
+                        frame_builder.setCalleeSavedMask(self.codegen.callee_saved_used);
+                        frame_builder.setStackSize(actual_locals);
+                        frame_builder.setStackProbeRequired(stack_probe_required);
+                        if (self.uses_caller_stack_arg_base) {
+                            frame_builder.setCallerStackArgBaseReg(caller_stack_arg_base_reg);
+                        }
+                        _ = try frame_builder.emitPrologue(&self.codegen.emit);
+                        break :blk frame_builder.actual_stack_alloc;
+                    },
                 };
                 const prologue_size = try self.placeDeferredPrologue(body_start, prologue_at);
 
@@ -18556,11 +19401,14 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
                 // Nested lambdas compiled while generating this proc body move along with it.
                 // Keep the lambda caches in final coordinates so later call sites resolve correctly.
-                try self.shiftNestedCompiledRcHelperOffsets(body_start, body_end, prologue_size, std.math.maxInt(u64));
+                try self.shiftNestedCompiledRcHelperOffsets(body_start, body_end, prologue_size, null);
                 self.shiftPendingPatches(body_start, body_end, prologue_size);
                 self.shiftPendingMessageAddrs(body_start, body_end, prologue_size);
                 self.shiftPendingRcRefs(body_start, body_end, prologue_size);
-                if (comptime target.toCpuArch() == .aarch64) try self.codegen.shiftBranchSites(body_start, body_end, prologue_size);
+                switch (isa) {
+                    .aarch64 => try self.codegen.shiftBranchSites(body_start, body_end, prologue_size),
+                    .x86_64 => {},
+                }
 
                 // Re-patch internal calls/addr whose targets are outside the shifted body
                 self.repatchInternalCalls(body_start, body_end, prologue_size, body_start);
@@ -18582,19 +19430,22 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 // callee-saved restore, which returns to the call site.
                 const final_tail_exit = body_tail_exit_offset - body_start + prologue_size + prologue_start;
                 for (self.tail_exit_patches.items[saved_tail_exit_patches_len..]) |site| {
-                    if (comptime target.toCpuArch() == .aarch64) {
-                        try self.codegen.patchJump(site + prologue_size, final_tail_exit);
-                    } else {
-                        const call_site = site + prologue_size;
-                        const rel: i32 = @intCast(@as(i64, @intCast(final_tail_exit)) - @as(i64, @intCast(call_site + 5)));
-                        self.codegen.patchCall(call_site, rel);
+                    switch (isa) {
+                        .aarch64 => {
+                            try self.codegen.patchJump(site + prologue_size, final_tail_exit);
+                        },
+                        .x86_64 => {
+                            const call_site = site + prologue_size;
+                            const rel: i32 = @intCast(@as(i64, @intCast(final_tail_exit)) - @as(i64, @intCast(call_site + 5)));
+                            self.codegen.patchCall(call_site, rel);
+                        },
                     }
                 }
                 self.tail_exit_patches.shrinkRetainingCapacity(saved_tail_exit_patches_len);
 
                 // Update procedure registry with correct code_start (prologue_start)
                 if (self.proc_registry.getPtr(key)) |entry| {
-                    entry.code_start = prologue_start;
+                    entry.code_start = .some(std.math.cast(u32, prologue_start) orelse return error.OutOfMemory);
                     entry.code_end = self.codegen.currentOffset();
                     entry.prologue_size = @intCast(prologue_size);
                     entry.stack_alloc = actual_locals;
@@ -18603,7 +19454,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     entry.epilogue_offset = @intCast(final_epilogue - prologue_start);
                     entry.uses_frame_pointer = true;
                     try self.code_regions.append(self.allocator, .{
-                        .start = entry.code_start,
+                        .start = prologue_start,
                         .end = entry.code_end,
                         .entry = 0,
                         .kind = .{ .proc = proc_id },
@@ -18630,11 +19481,12 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             self.uses_caller_stack_arg_base = saved_uses_caller_stack_arg_base;
             self.current_proc_arg_pop = saved_current_proc_arg_pop;
             self.caller_drives_slot = saved_caller_drives_slot;
+            self.current_dyn_result = saved_current_dyn_result;
+            self.proc_has_dyn_region = saved_proc_has_dyn_region;
+            self.carry_slot = saved_carry_slot;
+            self.pending_cell_slot = saved_pending_cell_slot;
             self.ret_ptr_slot = saved_ret_ptr_slot;
-            self.runtime_ret_desc_ptr_slot = saved_runtime_ret_desc_ptr_slot;
-            self.runtime_ret_desc_local = saved_runtime_ret_desc_local;
             self.current_proc_name = saved_current_proc_name;
-            self.current_proc_identity = saved_current_proc_identity;
             self.current_proc_frame_locals = saved_current_proc_frame_locals;
             self.current_proc_args = saved_current_proc_args;
             self.current_stmt_id = saved_current_stmt_id;
@@ -18642,12 +19494,33 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             self.vector_local_by_reg = saved_vector_local_by_reg;
             self.vector_local_mask = saved_vector_local_mask;
 
-            try self.registerAssembledProc(proc.identity, self.proc_registry.get(key).?.code_start);
+            try self.registerAssembledProc(proc.identity, self.proc_registry.get(key).?.code_start.get().?);
             try self.maybeDrainRcHelpers();
         }
 
+        /// Release this procedure's tail carry, if it has one.
+        fn emitFreeCarry(self: *Self) Allocator.Error!void {
+            const slot = self.carry_slot orelse return;
+            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+            defer builder.deinit();
+            try builder.addMemArg(frame_ptr, slot);
+            try self.callBoxyRuntime(&builder, "roc_desc_carry_free");
+        }
+
+        /// Release the dynamic frame region before the frame teardown. The
+        /// AArch64 teardown pops the frame from the stack pointer, which the
+        /// region lowered; x86_64's restores the stack pointer from the frame
+        /// pointer itself.
+        fn emitReleaseDynRegion(self: *Self) Allocator.Error!void {
+            if (!self.proc_has_dyn_region) return;
+            switch (isa) {
+                .aarch64 => try self.codegen.emit.addRegRegImm12(.w64, stack_ptr, frame_ptr, 0),
+                .x86_64 => {},
+            }
+        }
+
         fn requireProcBody(proc_id: lir.LIR.LirProcSpecId, proc: LirProcSpec) lir.LIR.CFStmtId {
-            return proc.body orelse base.invariant(
+            return proc.body.get() orelse base.invariant(
                 "Dev/codegen invariant violated: non-hosted proc {d} (symbol {d}) missing statement body",
                 .{ @backingInt(proc_id), proc.name.raw() },
             );
@@ -18658,7 +19531,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             callee: CAbiCallee,
             proc: LirProcSpec,
         ) Allocator.Error!void {
-            if (builtin.mode == .debug and proc.body != null) {
+            if (builtin.mode == .debug and proc.body != .none) {
                 base.invariant(
                     "Dev/codegen invariant violated: C-ABI proc {d} unexpectedly carried a statement body",
                     .{proc.name.raw()},
@@ -18719,20 +19592,26 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             // not in the integer return register (X0/RAX).
             if (runtime_ret_layout == .f32) {
                 const stack_offset = self.codegen.allocStackSlot(4);
-                if (comptime target.toCpuArch() == .aarch64) {
-                    try self.codegen.emitStoreStackF32(stack_offset, .V0);
-                } else {
-                    try self.codegen.emit.movssMemReg(.RBP, stack_offset, .XMM0);
+                switch (isa) {
+                    .aarch64 => {
+                        try self.codegen.emitStoreStackF32(stack_offset, .V0);
+                    },
+                    .x86_64 => {
+                        try self.codegen.emit.movssMemReg(.RBP, stack_offset, .XMM0);
+                    },
                 }
                 return .{ .stack = .{ .offset = stack_offset, .size = .dword } };
             }
 
             if (runtime_ret_layout == .f64) {
                 const stack_offset = self.codegen.allocStackSlot(8);
-                if (comptime target.toCpuArch() == .aarch64) {
-                    try self.codegen.emitStoreStackF64(stack_offset, .V0);
-                } else {
-                    try self.codegen.emitStoreStackF64(stack_offset, .XMM0);
+                switch (isa) {
+                    .aarch64 => {
+                        try self.codegen.emitStoreStackF64(stack_offset, .V0);
+                    },
+                    .x86_64 => {
+                        try self.codegen.emitStoreStackF64(stack_offset, .XMM0);
+                    },
                 }
                 return .{ .stack = .{ .offset = stack_offset } };
             }
@@ -18795,16 +19674,19 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     if (size_align.size > 8) {
                         const stack_offset = self.codegen.allocStackSlot(size_align.size);
                         const num_regs = (size_align.size + 7) / 8;
-                        if (comptime target.toCpuArch() == .aarch64) {
-                            const regs = [_]@TypeOf(GeneralReg.X0){ .X0, .X1, .X2, .X3, .X4, .X5, .X6, .X7, .XR, .X9, .X10, .X11, .X12, .X13, .X14, .X15 };
-                            for (0..@min(num_regs, regs.len)) |i| {
-                                try self.codegen.emit.strRegMemSoff(.w64, regs[i], .FP, stack_offset + @as(i32, @intCast(i * 8)));
-                            }
-                        } else {
-                            const regs = [_]@TypeOf(GeneralReg.RAX){ .RAX, .RDX, .RCX, .R8, .R9, .R10, .R11, .RDI, .RSI };
-                            for (0..@min(num_regs, regs.len)) |i| {
-                                try self.codegen.emit.movMemReg(.w64, .RBP, stack_offset + @as(i32, @intCast(i * 8)), regs[i]);
-                            }
+                        switch (isa) {
+                            .aarch64 => {
+                                const regs = [_]@TypeOf(GeneralReg.X0){ .X0, .X1, .X2, .X3, .X4, .X5, .X6, .X7, .XR, .X9, .X10, .X11, .X12, .X13, .X14, .X15 };
+                                for (0..@min(num_regs, regs.len)) |i| {
+                                    try self.codegen.emit.strRegMemSoff(.w64, regs[i], .FP, stack_offset + @as(i32, @intCast(i * 8)));
+                                }
+                            },
+                            .x86_64 => {
+                                const regs = [_]@TypeOf(GeneralReg.RAX){ .RAX, .RDX, .RCX, .R8, .R9, .R10, .R11, .RDI, .RSI };
+                                for (0..@min(num_regs, regs.len)) |i| {
+                                    try self.codegen.emit.movMemReg(.w64, .RBP, stack_offset + @as(i32, @intCast(i * 8)), regs[i]);
+                                }
+                            },
                         }
                         return .{ .stack = .{ .offset = stack_offset } };
                     }
@@ -18860,10 +19742,13 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 if (ai.num_regs == 0) continue;
                 const pbp = pass_by_ptr[i];
                 if (pbp) block.pointees += self.pointeeBlockBytes(ai.layout_idx.?);
-                if (comptime target.toCpuArch() == .aarch64) {
-                    if (!pbp and self.argNeedsI128Abi(ai.loc, ai.layout_idx) and reg_count < max_arg_regs and reg_count % 2 != 0) {
-                        reg_count += 1;
-                    }
+                switch (isa) {
+                    .aarch64 => {
+                        if (!pbp and self.argNeedsI128Abi(ai.loc, ai.layout_idx) and reg_count < max_arg_regs and reg_count % 2 != 0) {
+                            reg_count += 1;
+                        }
+                    },
+                    .x86_64 => {},
                 }
                 const nr: u8 = if (pbp) 1 else ai.num_regs;
                 if (reg_count + nr <= max_arg_regs) {
@@ -18892,14 +19777,17 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         }
 
         fn emitSubStackPtr(self: *Self, size: u32) Allocator.Error!void {
-            if (comptime arch == .aarch64 or arch == .aarch64_be) {
-                if (size == lir.LIR.stack_probe_page_size) {
-                    try self.codegen.emit.subRegRegImm12Shifted(.w64, stack_ptr, stack_ptr, 1, true);
-                } else {
-                    try self.codegen.emit.subRegRegImm12(.w64, stack_ptr, stack_ptr, @intCast(size));
-                }
-            } else {
-                try self.codegen.emit.subRegImm32(.w64, stack_ptr, @intCast(size));
+            switch (isa) {
+                .aarch64 => {
+                    if (size == lir.LIR.stack_probe_page_size) {
+                        try self.codegen.emit.subRegRegImm12Shifted(.w64, stack_ptr, stack_ptr, 1, true);
+                    } else {
+                        try self.codegen.emit.subRegRegImm12(.w64, stack_ptr, stack_ptr, @intCast(size));
+                    }
+                },
+                .x86_64 => {
+                    try self.codegen.emit.subRegImm32(.w64, stack_ptr, @intCast(size));
+                },
             }
         }
 
@@ -19129,10 +20017,13 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 for (arg_infos, 0..) |ai, i| {
                     const pbp = if (config.pass_by_ptr) |p| p[i] else false;
                     const is_i128_arg = self.argNeedsI128Abi(ai.loc, ai.layout_idx);
-                    if (comptime target.toCpuArch() == .aarch64) {
-                        if (!pbp and is_i128_arg and reg_count < max_arg_regs and reg_count % 2 != 0) {
-                            reg_count += 1;
-                        }
+                    switch (isa) {
+                        .aarch64 => {
+                            if (!pbp and is_i128_arg and reg_count < max_arg_regs and reg_count % 2 != 0) {
+                                reg_count += 1;
+                            }
+                        },
+                        .x86_64 => {},
                     }
                     const nr: u8 = if (pbp) 1 else ai.num_regs;
                     if (reg_count + nr <= max_arg_regs) {
@@ -19225,10 +20116,13 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     // Handle i128/Dec arguments (need two registers, even-aligned on aarch64)
                     const is_i128_arg = self.argNeedsI128Abi(info.loc, arg_layout);
                     if (is_i128_arg) {
-                        if (comptime target.toCpuArch() == .aarch64) {
-                            if (reg_idx % 2 != 0) {
-                                reg_idx += 1;
-                            }
+                        switch (isa) {
+                            .aarch64 => {
+                                if (reg_idx % 2 != 0) {
+                                    reg_idx += 1;
+                                }
+                            },
+                            .x86_64 => {},
                         }
                         const low_reg = self.getArgumentRegister(reg_idx);
                         const high_reg = self.getArgumentRegister(reg_idx + 1);
@@ -19309,20 +20203,26 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         }
 
         fn markCallerStackArgBaseUsed(self: *Self) void {
-            if (comptime arch == .aarch64 or arch == .aarch64_be) {
-                const bit = @as(u32, 1) << @backingInt(caller_stack_arg_base_reg);
-                self.uses_caller_stack_arg_base = true;
-                self.codegen.callee_saved_used |= bit;
-                self.codegen.callee_saved_available &= ~bit;
+            switch (isa) {
+                .aarch64 => {
+                    const bit = @as(u32, 1) << @backingInt(caller_stack_arg_base_reg);
+                    self.uses_caller_stack_arg_base = true;
+                    self.codegen.callee_saved_used |= bit;
+                    self.codegen.callee_saved_available &= ~bit;
+                },
+                .x86_64 => {},
             }
         }
 
         fn callerStackArgBaseReg(self: *Self) GeneralReg {
-            if (comptime arch == .aarch64 or arch == .aarch64_be) {
-                self.markCallerStackArgBaseUsed();
-                return caller_stack_arg_base_reg;
-            } else {
-                return frame_ptr;
+            switch (isa) {
+                .aarch64 => {
+                    self.markCallerStackArgBaseUsed();
+                    return caller_stack_arg_base_reg;
+                },
+                .x86_64 => {
+                    return frame_ptr;
+                },
             }
         }
 
@@ -19338,30 +20238,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 try self.emitLoad(.w64, temp_reg, caller_base, caller_offset + off);
                 try self.emitStore(.w64, frame_ptr, local_offset + off, temp_reg);
             }
-        }
-
-        fn erasedArgDescOffsetForKey(
-            self: *const Self,
-            offsets_span: lir.LIR.BoxySpan,
-            key: lir.LIR.ErasedArgDescKey,
-        ) ?u32 {
-            const start: usize = offsets_span.start;
-            const end = start + offsets_span.len;
-            if (builtin.mode == .debug and end > self.erased_arg_desc_offsets.len) {
-                base.invariant(
-                    "Dev/codegen invariant violated: erased descriptor-offset span [{d}, {d}) exceeded table length {d}",
-                    .{ start, end, self.erased_arg_desc_offsets.len },
-                );
-            }
-            var result: ?u32 = null;
-            for (self.erased_arg_desc_offsets[start..end]) |offset| {
-                if (!std.meta.eql(offset.key, key)) continue;
-                if (builtin.mode == .debug and result != null) {
-                    base.invariant("Dev/codegen invariant violated: erased descriptor key had multiple capture offsets", .{});
-                }
-                result = offset.offset;
-            }
-            return result;
         }
 
         /// Save one pointer from the internal ABI into a stable local stack slot.
@@ -19393,7 +20269,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             try self.saveIncomingPointerArg(capture_ptr_slot, 3);
             try self.saveIncomingPointerArg(reuse_ptr_slot, 4);
 
-            const capture_arg = proc.erased_capture_arg orelse base.invariant("Dev/codegen invariant violated: erased callable proc had no capture argument", .{});
+            const capture_arg = proc.erased_capture_arg.get() orelse base.invariant("Dev/codegen invariant violated: erased callable proc had no capture argument", .{});
             const explicit_count = locals.len - 2;
             if (builtin.mode == .debug and GuardedList.at(locals, explicit_count) != capture_arg) {
                 base.invariant("Dev/codegen invariant violated: erased callable capture argument was not the first hidden parameter", .{});
@@ -19436,65 +20312,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             self.codegen.freeGeneral(capture_arg_reg);
             try self.setLocalLocation(localKey(capture_local), self.stackLocationForLayout(.opaque_ptr, capture_stack));
 
-            const params_start: usize = proc.erased_arg_desc_params.start;
-            const params_end = params_start + proc.erased_arg_desc_params.len;
-            if (builtin.mode == .debug and params_end > self.erased_arg_desc_params.len) {
-                base.invariant(
-                    "Dev/codegen invariant violated: erased descriptor-param span [{d}, {d}) exceeded table length {d}",
-                    .{ params_start, params_end, self.erased_arg_desc_params.len },
-                );
-            }
-            const desc_params = self.erased_arg_desc_params[params_start..params_end];
-            for (desc_params) |param| {
-                const desc_slot = self.codegen.allocStackSlot(8);
-                if (self.erasedArgDescOffsetForKey(proc.erased_arg_desc_offsets, param.key)) |offset| {
-                    const capture_reg = try self.allocTempGeneral();
-                    try self.emitLoad(.w64, capture_reg, frame_ptr, capture_stack);
-                    const desc_reg = try self.allocTempGeneral();
-                    try self.emitLoad(.w64, desc_reg, capture_reg, @intCast(offset));
-                    try self.emitStore(.w64, frame_ptr, desc_slot, desc_reg);
-                    self.freeGenerals(.{ desc_reg, capture_reg });
-                } else {
-                    if (builtin.mode == .debug and param.read == .call_key) {
-                        base.invariant(
-                            "Dev/codegen invariant violated: exact erased descriptor parameter had no capture offset",
-                            .{},
-                        );
-                    }
-                    var source_local: ?LocalId = null;
-                    for (desc_params) |candidate| {
-                        if (candidate.key.arg_index == param.key.arg_index and
-                            candidate.key.descriptor_index == param.source_descriptor_index)
-                        {
-                            source_local = candidate.local;
-                            break;
-                        }
-                    }
-                    const source = source_local orelse base.invariant("Dev/codegen invariant violated: projected erased descriptor had no parent parameter", .{});
-                    const source_slot = try self.boxyDescRefToSlot(.{ .local = source });
-                    var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-                    defer builder.deinit();
-                    try builder.addMemArg(frame_ptr, source_slot);
-                    switch (param.read) {
-                        .call_key, .nested => {
-                            try builder.addImmArg(param.source_nested_index);
-                            try self.callBoxyBuiltin(&builder, .nested_desc);
-                        },
-                        .tag_payload => {
-                            try builder.addImmArg(@backingInt(param.source_tag_name));
-                            try builder.addImmArg(param.source_nested_index);
-                            try self.callBoxyBuiltin(&builder, .tag_payload_desc);
-                        },
-                        .tag_ext => try self.callBoxyBuiltin(&builder, .tag_ext_desc),
-                    }
-                    try self.emitStore(.w64, frame_ptr, desc_slot, ret_reg_0);
-                }
-                try self.setLocalLocation(
-                    localKey(param.local),
-                    self.stackLocationForLayout(.opaque_ptr, desc_slot),
-                );
-            }
-
             const reuse_local = GuardedList.at(locals, explicit_count + 1);
             try self.setLocalLocation(localKey(reuse_local), self.stackLocationForLayout(self.localLayout(reuse_local), reuse_ptr_slot));
         }
@@ -19503,7 +20320,16 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             self: *Self,
             params: LocalSpan,
             initial_reg_idx: u8,
-            has_runtime_ret_desc: bool,
+            /// A parameter after `params`: the result storage address of a
+            /// procedure whose result is dynamic.
+            trailing: ?LocalId,
+            /// Whether a hidden parameter follows: the tail carry of a
+            /// procedure that receives frame-replacing calls with dynamic
+            /// arguments (`LirProcSpec.takesTailCarry`).
+            carry: bool,
+            /// Whether a last hidden parameter follows: the caller's pending
+            /// cell (`LirProcSpec.takesPendingCell`).
+            pending: bool,
         ) Allocator.Error!void {
             // Incoming arguments remain live until every parameter has been
             // captured. Copy-loop temporaries must not overwrite later args.
@@ -19512,8 +20338,18 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             for (0..max_arg_regs) |index| self.codegen.markRegisterInUse(self.getArgumentRegister(@intCast(index)));
 
             const locals = self.store.getLocalSpan(params);
-            const param_count = locals.len + @intFromBool(has_runtime_ret_desc);
-            self.runtime_ret_desc_ptr_slot = null;
+            const param_count = locals.len + @intFromBool(trailing != null) + @intFromBool(carry) + @intFromBool(pending);
+            // Null names a hidden parameter no local holds.
+            const ParamAt = struct {
+                locals: @TypeOf(locals),
+                trailing: ?LocalId,
+                fn at(self_: @This(), index: usize) ?LocalId {
+                    if (index < self_.locals.len) return GuardedList.at(self_.locals, index);
+                    if (index == self_.locals.len) if (self_.trailing) |local| return local;
+                    return null;
+                }
+            };
+            const param_at: ParamAt = .{ .locals = locals, .trailing = trailing };
 
             const pbp_start = self.scratch_pass_by_ptr.top();
             defer self.scratch_pass_by_ptr.clearFrom(pbp_start);
@@ -19523,10 +20359,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             const pnr_start = self.scratch_param_num_regs.top();
             defer self.scratch_param_num_regs.clearFrom(pnr_start);
             for (0..param_count) |param_index| {
-                const num_regs: u8 = if (param_index == locals.len)
-                    1
-                else
-                    self.calcParamRegCount(self.localLayout(GuardedList.at(locals, param_index)));
+                const num_regs: u8 = self.calcParamRegCount(self.paramLayout(param_at.at(param_index)));
                 try self.scratch_param_num_regs.append(num_regs);
             }
             const param_num_regs = self.scratch_param_num_regs.sliceFromStart(pnr_start);
@@ -19536,15 +20369,18 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 const nr = param_num_regs[pi];
                 if (nr == 0) continue;
 
-                const is_i128_param = if (pi == locals.len) false else blk: {
-                    const local = GuardedList.at(locals, pi);
-                    const runtime_layout_idx = self.runtimeRepresentationLayoutIdx(self.localLayout(local));
+                const is_i128_param = blk: {
+                    const local = param_at.at(pi);
+                    const runtime_layout_idx = self.runtimeRepresentationLayoutIdx(self.paramLayout(local));
                     break :blk runtime_layout_idx == .i128 or runtime_layout_idx == .u128 or runtime_layout_idx == .dec;
                 };
-                if (comptime target.toCpuArch() == .aarch64) {
-                    if (is_i128_param and pre_reg_count < max_arg_regs and pre_reg_count % 2 != 0) {
-                        pre_reg_count += 1;
-                    }
+                switch (isa) {
+                    .aarch64 => {
+                        if (is_i128_param and pre_reg_count < max_arg_regs and pre_reg_count % 2 != 0) {
+                            pre_reg_count += 1;
+                        }
+                    },
+                    .x86_64 => {},
                 }
 
                 if (pre_reg_count + nr <= max_arg_regs) {
@@ -19581,15 +20417,18 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 for (0..param_count) |pi| {
                     const pnr = param_num_regs[pi];
                     const pbp = param_pass_by_ptr[pi];
-                    const is_i128_param = if (pi == locals.len) false else blk: {
-                        const local = GuardedList.at(locals, pi);
-                        const runtime_layout_idx = self.runtimeRepresentationLayoutIdx(self.localLayout(local));
+                    const is_i128_param = blk: {
+                        const local = param_at.at(pi);
+                        const runtime_layout_idx = self.runtimeRepresentationLayoutIdx(self.paramLayout(local));
                         break :blk runtime_layout_idx == .i128 or runtime_layout_idx == .u128 or runtime_layout_idx == .dec;
                     };
-                    if (comptime target.toCpuArch() == .aarch64) {
-                        if (!pbp and is_i128_param and pre_reg_count < max_arg_regs and pre_reg_count % 2 != 0) {
-                            pre_reg_count += 1;
-                        }
+                    switch (isa) {
+                        .aarch64 => {
+                            if (!pbp and is_i128_param and pre_reg_count < max_arg_regs and pre_reg_count % 2 != 0) {
+                                pre_reg_count += 1;
+                            }
+                        },
+                        .x86_64 => {},
                     }
 
                     const eff_regs: u8 = if (pbp) 1 else pnr;
@@ -19612,34 +20451,15 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             for (0..param_count) |param_idx| {
                 const num_regs = param_num_regs[param_idx];
 
-                if (param_idx == locals.len) {
-                    if (builtin.mode == .debug and (num_regs != 1 or param_pass_by_ptr[param_idx])) {
-                        base.invariant("Dev/codegen invariant violated: runtime return descriptor pointer had an invalid ABI plan", .{});
-                    }
-                    const desc_ptr_slot = self.codegen.allocStackSlot(8);
-                    if (reg_idx < max_arg_regs) {
-                        try self.codegen.emitStoreStack(.w64, desc_ptr_slot, self.getArgumentRegister(reg_idx));
-                        reg_idx += 1;
-                    } else {
-                        const caller_base = self.callerStackArgBaseReg();
-                        try self.emitLoad(.w64, scratch_reg, caller_base, stack_arg_offset);
-                        try self.emitStore(.w64, frame_ptr, desc_ptr_slot, scratch_reg);
-                        stack_arg_offset += 8;
-                        reg_idx = max_arg_regs;
-                    }
-                    self.runtime_ret_desc_ptr_slot = desc_ptr_slot;
-                    continue;
-                }
-
-                const local = GuardedList.at(locals, param_idx);
+                const local = param_at.at(param_idx);
 
                 if (num_regs == 0) {
-                    try self.setLocalLocation(localKey(local), .{ .immediate_i64 = 0 });
+                    try self.setLocalLocation(localKey(local.?), .{ .immediate_i64 = 0 });
                     continue;
                 }
 
                 if (param_pass_by_ptr[param_idx]) {
-                    pointee_bytes += self.pointeeBlockBytes(self.localLayout(local));
+                    pointee_bytes += self.pointeeBlockBytes(self.paramLayout(local));
                     var ptr_reg: GeneralReg = undefined;
                     if (reg_idx < max_arg_regs) {
                         ptr_reg = self.getArgumentRegister(reg_idx);
@@ -19654,19 +20474,22 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
                     const temp_reg = try self.allocTempGeneral();
                     defer self.codegen.freeGeneral(temp_reg);
-                    const size = self.getLayoutSize(self.localLayout(local));
+                    const size = self.getLayoutSize(self.paramLayout(local));
                     const stack_offset = self.codegen.allocStackSlot(@intCast(size));
                     try self.copyChunked(temp_reg, ptr_reg, 0, frame_ptr, stack_offset, size);
-                    const stable_loc = self.stackLocationForLayout(self.localLayout(local), stack_offset);
-                    try self.setLocalLocation(localKey(local), stable_loc);
+                    const stable_loc = self.stackLocationForLayout(self.paramLayout(local), stack_offset);
+                    try self.bindParamLocation(local, stable_loc, pending and param_idx == param_count - 1);
                     continue;
                 }
 
-                if (comptime target.toCpuArch() == .aarch64) {
-                    const runtime_layout_idx = self.runtimeRepresentationLayoutIdx(self.localLayout(local));
-                    if (num_regs == 2 and (runtime_layout_idx == .i128 or runtime_layout_idx == .u128 or runtime_layout_idx == .dec) and reg_idx % 2 != 0) {
-                        reg_idx += 1;
-                    }
+                switch (isa) {
+                    .aarch64 => {
+                        const runtime_layout_idx = self.runtimeRepresentationLayoutIdx(self.paramLayout(local));
+                        if (num_regs == 2 and (runtime_layout_idx == .i128 or runtime_layout_idx == .u128 or runtime_layout_idx == .dec) and reg_idx % 2 != 0) {
+                            reg_idx += 1;
+                        }
+                    },
+                    .x86_64 => {},
                 }
 
                 if (reg_idx + num_regs <= max_arg_regs) {
@@ -19677,19 +20500,32 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                         const arg_reg = self.getArgumentRegister(reg_idx + ri);
                         try self.codegen.emitStoreStack(.w64, stack_offset + @as(i32, ri) * 8, arg_reg);
                     }
-                    const stable_loc = self.stackLocationForLayout(self.localLayout(local), stack_offset);
-                    try self.setLocalLocation(localKey(local), stable_loc);
+                    const stable_loc = self.stackLocationForLayout(self.paramLayout(local), stack_offset);
+                    try self.bindParamLocation(local, stable_loc, pending and param_idx == param_count - 1);
                     reg_idx += num_regs;
                 } else {
                     const caller_base = self.callerStackArgBaseReg();
                     const size: u32 = @as(u32, num_regs) * 8;
                     const stack_offset = self.codegen.allocStackSlot(@intCast(size));
                     try self.copyFromCallerStack(caller_base, stack_arg_offset, stack_offset, num_regs);
-                    const stable_loc = self.stackLocationForLayout(self.localLayout(local), stack_offset);
-                    try self.setLocalLocation(localKey(local), stable_loc);
+                    const stable_loc = self.stackLocationForLayout(self.paramLayout(local), stack_offset);
+                    try self.bindParamLocation(local, stable_loc, pending and param_idx == param_count - 1);
                     stack_arg_offset += @as(i32, num_regs) * 8;
                     reg_idx = max_arg_regs;
                 }
+            }
+        }
+
+        fn paramLayout(self: *Self, local: ?LocalId) layout.Idx {
+            return if (local) |l| self.localLayout(l) else .opaque_ptr;
+        }
+
+        fn bindParamLocation(self: *Self, local: ?LocalId, loc: ValueLocation, is_pending_cell: bool) Allocator.Error!void {
+            if (local) |l| return self.setLocalLocation(localKey(l), loc);
+            if (is_pending_cell) {
+                self.pending_cell_slot = stableLocationStackOffset(loc);
+            } else {
+                self.carry_slot = stableLocationStackOffset(loc);
             }
         }
 
@@ -19798,15 +20634,18 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                                 switch (loc) {
                                     .float_reg => |float| {
                                         if (float.width != width) base.invariant("LIR/codegen invariant violated: float return width mismatch", .{});
-                                        if (comptime target.toCpuArch() == .aarch64) {
-                                            if (float.reg != .V0) try self.codegen.emit.fmovRegReg(if (width == .f32) .single else .double, .V0, float.reg);
-                                        } else {
-                                            if (float.reg != .XMM0) {
-                                                if (width == .f32)
-                                                    try self.codegen.emit.movssRegReg(.XMM0, float.reg)
-                                                else
-                                                    try self.codegen.emit.movsdRegReg(.XMM0, float.reg);
-                                            }
+                                        switch (isa) {
+                                            .aarch64 => {
+                                                if (float.reg != .V0) try self.codegen.emit.fmovRegReg(if (width == .f32) .single else .double, .V0, float.reg);
+                                            },
+                                            .x86_64 => {
+                                                if (float.reg != .XMM0) {
+                                                    if (width == .f32)
+                                                        try self.codegen.emit.movssRegReg(.XMM0, float.reg)
+                                                    else
+                                                        try self.codegen.emit.movsdRegReg(.XMM0, float.reg);
+                                                }
+                                            },
                                         }
                                     },
                                     .stack => |s| {
@@ -19814,19 +20653,28 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                                             base.invariant("LIR/codegen invariant violated: float return stack width mismatch", .{});
                                         }
                                         if (width == .f32) {
-                                            try self.codegen.emitLoadStackF32(if (comptime target.toCpuArch() == .aarch64) .V0 else .XMM0, s.offset);
+                                            try self.codegen.emitLoadStackF32(switch (isa) {
+                                                .aarch64 => .V0,
+                                                .x86_64 => .XMM0,
+                                            }, s.offset);
                                         } else {
-                                            try self.codegen.emitLoadStackF64(if (comptime target.toCpuArch() == .aarch64) .V0 else .XMM0, s.offset);
+                                            try self.codegen.emitLoadStackF64(switch (isa) {
+                                                .aarch64 => .V0,
+                                                .x86_64 => .XMM0,
+                                            }, s.offset);
                                         }
                                     },
                                     .immediate_f32 => |val| {
                                         if (width != .f32) base.invariant("LIR/codegen invariant violated: returning F32 immediate as F64", .{});
                                         const immediate_loc: ValueLocation = .{ .immediate_f32 = val };
                                         const reg = try self.ensureInFloatReg(immediate_loc, width);
-                                        if (comptime target.toCpuArch() == .aarch64) {
-                                            if (reg != .V0) try self.codegen.emit.fmovRegReg(.single, .V0, reg);
-                                        } else if (reg != .XMM0) {
-                                            try self.codegen.emit.movssRegReg(.XMM0, reg);
+                                        switch (isa) {
+                                            .aarch64 => {
+                                                if (reg != .V0) try self.codegen.emit.fmovRegReg(.single, .V0, reg);
+                                            },
+                                            .x86_64 => if (reg != .XMM0) {
+                                                try self.codegen.emit.movssRegReg(.XMM0, reg);
+                                            },
                                         }
                                         self.codegen.freeFloat(reg);
                                     },
@@ -19834,10 +20682,13 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                                         if (width != .f64) base.invariant("LIR/codegen invariant violated: returning F64 immediate as F32", .{});
                                         const immediate_loc: ValueLocation = .{ .immediate_f64 = val };
                                         const reg = try self.ensureInFloatReg(immediate_loc, width);
-                                        if (comptime target.toCpuArch() == .aarch64) {
-                                            if (reg != .V0) try self.codegen.emit.fmovRegReg(.double, .V0, reg);
-                                        } else if (reg != .XMM0) {
-                                            try self.codegen.emit.movsdRegReg(.XMM0, reg);
+                                        switch (isa) {
+                                            .aarch64 => {
+                                                if (reg != .V0) try self.codegen.emit.fmovRegReg(.double, .V0, reg);
+                                            },
+                                            .x86_64 => if (reg != .XMM0) {
+                                                try self.codegen.emit.movsdRegReg(.XMM0, reg);
+                                            },
                                         }
                                         self.codegen.freeFloat(reg);
                                     },
@@ -19948,16 +20799,19 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                             => unexpectedLocation("multi-register return", loc),
                         };
                         const num_regs = (size_align.size + 7) / 8;
-                        if (comptime target.toCpuArch() == .aarch64) {
-                            const regs = [_]@TypeOf(GeneralReg.X0){ .X0, .X1, .X2, .X3, .X4, .X5, .X6, .X7, .XR, .X9, .X10, .X11, .X12, .X13, .X14, .X15 };
-                            for (0..@min(num_regs, regs.len)) |i| {
-                                try self.codegen.emitLoadStack(.w64, regs[i], stack_offset + @as(i32, @intCast(i * 8)));
-                            }
-                        } else {
-                            const regs = [_]@TypeOf(GeneralReg.RAX){ .RAX, .RDX, .RCX, .R8, .R9, .R10, .R11, .RDI, .RSI };
-                            for (0..@min(num_regs, regs.len)) |i| {
-                                try self.codegen.emitLoadStack(.w64, regs[i], stack_offset + @as(i32, @intCast(i * 8)));
-                            }
+                        switch (isa) {
+                            .aarch64 => {
+                                const regs = [_]@TypeOf(GeneralReg.X0){ .X0, .X1, .X2, .X3, .X4, .X5, .X6, .X7, .XR, .X9, .X10, .X11, .X12, .X13, .X14, .X15 };
+                                for (0..@min(num_regs, regs.len)) |i| {
+                                    try self.codegen.emitLoadStack(.w64, regs[i], stack_offset + @as(i32, @intCast(i * 8)));
+                                }
+                            },
+                            .x86_64 => {
+                                const regs = [_]@TypeOf(GeneralReg.RAX){ .RAX, .RDX, .RCX, .R8, .R9, .R10, .R11, .RDI, .RSI };
+                                for (0..@min(num_regs, regs.len)) |i| {
+                                    try self.codegen.emitLoadStack(.w64, regs[i], stack_offset + @as(i32, @intCast(i * 8)));
+                                }
+                            },
                         }
                     }
                 },
@@ -19965,7 +20819,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 .hole => base.invariant("LIR/codegen invariant violated: a demand hole reached a value location", .{}),
                 .zst => {},
                 // Box: single pointer (1 register)
-                .box, .box_of_zst, .erased_box, .erased_callable, .ptr => try self.moveOneRegToReturn(loc),
+                .box, .box_of_zst, .erased_callable, .ptr, .dynamic => try self.moveOneRegToReturn(loc),
                 .closure => {
                     base.invariant(
                         "LIR/codegen invariant violated: runtimeRepresentationLayoutIdx returned closure for return layout {}",
@@ -20024,7 +20878,10 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             // so writing even one byte past ret_size corrupts the caller's
             // frame.
             const ptr_reg: GeneralReg = scratch_reg;
-            const temp_reg: GeneralReg = if (comptime target.toCpuArch() == .aarch64) .X10 else .RAX;
+            const temp_reg: GeneralReg = switch (isa) {
+                .aarch64 => .X10,
+                .x86_64 => .RAX,
+            };
 
             // Register and immediate scalars store their exact width straight
             // through the return pointer instead of bouncing through a spill
@@ -20201,10 +21058,10 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             end: i32,
 
             fn finish(scratch: *@This(), owner: *Self) void {
-                scratch.end = if (comptime target.toCpuArch() == .aarch64)
-                    @max(scratch.end, owner.codegen.stack_offset)
-                else
-                    @min(scratch.end, owner.codegen.stack_offset);
+                scratch.end = switch (isa) {
+                    .aarch64 => @max(scratch.end, owner.codegen.stack_offset),
+                    .x86_64 => @min(scratch.end, owner.codegen.stack_offset),
+                };
                 owner.codegen.stack_offset = scratch.end;
             }
 
@@ -20239,9 +21096,25 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
             var scratch = StmtScratch{ .base = self.codegen.stack_offset, .end = self.codegen.stack_offset };
             defer scratch.finish(self);
+            var histogram_kind: ?usize = null;
+            var histogram_offset: usize = 0;
+            defer if (self.stmt_histogram) |histogram| if (histogram_kind) |kind| {
+                histogram.bytes[kind] +|= self.codegen.currentOffset() -| histogram_offset;
+            };
             while (work.pop()) |item| switch (scratch.begin(self, item)) {
                 .node => |stmt_id| {
-                    if (comptime target.toCpuArch() == .aarch64) try self.emitBranchIslandIfNeeded();
+                    if (self.stmt_histogram) |histogram| {
+                        const offset = self.codegen.currentOffset();
+                        if (histogram_kind) |kind| histogram.bytes[kind] +|= offset -| histogram_offset;
+                        const kind = @backingInt(std.meta.activeTag(self.store.getCFStmt(stmt_id)));
+                        histogram.count[kind] += 1;
+                        histogram_kind = kind;
+                        histogram_offset = offset;
+                    }
+                    switch (isa) {
+                        .aarch64 => try self.emitBranchIslandIfNeeded(),
+                        .x86_64 => {},
+                    }
                     const stmt_key = @backingInt(stmt_id);
                     if (self.stmt_locations.get(stmt_key)) |stmt_location| {
                         const patch = try self.codegen.emitJump();
@@ -20265,9 +21138,23 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
                     const stmt = self.store.getCFStmt(stmt_id);
                     switch (stmt) {
+                        .dyn => |dyn_stmt| {
+                            try self.generateDyn(dyn_stmt.target, self.store.stmtRow(dyn_stmt.data));
+                            try work.append(wa, .{ .node = dyn_stmt.next });
+                        },
                         .assign_ref => |assign| {
-                            const value_loc = try self.generateRefOp(assign.op, self.localLayout(assign.target));
-                            try self.bindAssignedLocal(assign.target, value_loc);
+                            if (assign.op.kind == .field and self.localDyn(assign.op.source) != null) {
+                                try self.generateDyn(assign.target, .{ .field_addr = .{ .base = assign.op.source, .desc = self.localDyn(assign.op.source).?.desc, .field_index = .{ .immediate = assign.op.index } } });
+                                if (self.store.stmtRowOrDefault(assign.extra).releases_recursion_box) try self.generateDynFieldReleaseBox(assign.op.source, assign.op.index);
+                            } else if (assign.op.kind == .tag_payload_struct and self.localDyn(assign.op.source) != null) {
+                                try self.generateDyn(assign.target, .{ .tag_payload_addr = .{ .base = assign.op.source, .desc = self.localDyn(assign.op.source).?.desc, .payload_index = 0 } });
+                                if (self.store.stmtRowOrDefault(assign.extra).releases_recursion_box) try self.generateDynTagPayloadReleaseBox(assign.op.source);
+                            } else if (assign.op.kind == .local and self.localDyn(assign.target) != null) {
+                                try self.generateDyn(assign.target, .{ .copy = .{ .src = assign.op.source, .desc = self.localDyn(assign.target).?.desc } });
+                            } else {
+                                const value_loc = try self.generateRefOp(assign.op, self.localLayout(assign.target));
+                                try self.bindAssignedLocal(assign.target, value_loc);
+                            }
                             try work.append(wa, .{ .node = assign.next });
                         },
 
@@ -20282,14 +21169,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                                 .f32_literal => |lit| .{ .immediate_f32 = lit },
                                 .dec_literal => |lit| try self.generateI128Literal(lit),
                                 .str_literal => |str_idx| try self.generateStrLiteral(str_idx),
-                                .boxy_dynamic_num_literal => |id| blk: {
-                                    const lit = self.store.stmtRow(id);
-                                    break :blk try self.generateBoxyDynamicLiteral(assign.target, lit.desc, lit.value, lit.default_layout, .dynamic_num_literal_ref);
-                                },
-                                .boxy_dynamic_frac_literal => |id| blk: {
-                                    const lit = self.store.stmtRow(id);
-                                    break :blk try self.generateBoxyDynamicLiteral(assign.target, lit.desc, lit.dec_bits, lit.default_layout, .dynamic_frac_literal_ref);
-                                },
                                 .bytes_literal => |bytes_idx| try self.generateBytesLiteral(bytes_idx),
                                 .static_data => |read| blk: {
                                     const id = read.id;
@@ -20297,12 +21176,17 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                                     break :blk try self.generateStaticDataLiteral(id, self.localLayout(assign.target));
                                 },
                                 .proc_ref => |proc_id| blk: {
-                                    const proc = try self.compiledProcForId(proc_id);
                                     const reg = try self.allocTempGeneral();
-                                    if (proc.code_start == unresolved_proc_code_start)
-                                        try self.emitPendingProcAddress(proc_id, reg)
+                                    const spec = self.store.getProcSpec(proc_id);
+                                    if (spec.linked) {
+                                        try self.emitLinkedProcAddress(spec.identity, reg);
+                                        break :blk .{ .general_reg = reg };
+                                    }
+                                    const proc = try self.compiledProcForId(proc_id);
+                                    if (proc.code_start.get()) |code_start|
+                                        try self.emitInternalCodeAddress(.{ .proc = proc.id }, code_start, reg)
                                     else
-                                        try self.emitInternalCodeAddress(.{ .proc = proc.id }, proc.code_start, reg);
+                                        try self.emitPendingProcAddress(proc_id, reg);
                                     break :blk .{ .general_reg = reg };
                                 },
                             };
@@ -20311,27 +21195,32 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                         },
 
                         .init_uninitialized => |uninit| {
-                            try self.poisonUninitializedLocal(uninit.target);
+                            // A dynamic local's bytes are undefined until written;
+                            // its slot holds their address.
+                            if (self.localDyn(uninit.target) == null) try self.poisonUninitializedLocal(uninit.target);
                             try work.append(wa, .{ .node = uninit.next });
                         },
 
-                        .assign_call => |assign| if (self.store.stmtRowOrDefault(assign.extra).replaces_frame) {
+                        .assign_call => |assign| if (self.store.stmtRowOrDefault(assign.extra).frame_call != .ordinary) {
                             try self.generateTailCall(.{
+                                .frame_call = self.store.stmtRowOrDefault(assign.extra).frame_call,
                                 .proc = assign.proc,
                                 .args = assign.args,
                                 .ret_layout = self.localLayout(assign.target),
                             });
+                        } else if (self.callIsDynamic(assign.proc, assign.target)) {
+                            const extra = self.store.stmtRowOrDefault(assign.extra);
+                            try self.generateDynCall(assign.proc, assign.args, assign.target, extra.drive);
+                            try work.append(wa, .{ .node = assign.next });
                         } else {
                             const extra = self.store.stmtRowOrDefault(assign.extra);
                             const value_loc = try self.generateCall(.{
                                 .proc = assign.proc,
                                 .args = assign.args,
                                 .ret_layout = self.localLayout(assign.target),
-                                .out_desc = extra.out_desc,
                             });
-                            const driven_loc = try self.emitDrivePending(extra.drive, value_loc, self.localLayout(assign.target), extra.result_desc, extra.out_desc);
-                            try self.bindCallResult(assign.target, driven_loc, extra.drive);
-                            if (extra.returns_pending) |pending| try self.emitReturnIfCallPending(pending);
+                            const driven_loc = try self.emitDrivePending(extra.drive, value_loc, self.localLayout(assign.target));
+                            try self.bindLocal(assign.target, driven_loc);
                             try work.append(wa, .{ .node = assign.next });
                         },
 
@@ -20340,87 +21229,38 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                             const value_loc = try self.generateErasedCall(
                                 assign.closure,
                                 assign.args,
-                                assign.arg_layouts,
-                                assign.arg_descs,
-                                assign.arg_desc_keys,
                                 assign.arg_plan,
                                 self.localLayout(assign_stmt.target),
-                                assign.result_desc,
-                                assign.out_desc,
                                 assign.reuse_closure,
                                 assign.deferred,
                             );
-                            const driven_loc = try self.emitDrivePending(assign.drive, value_loc, self.localLayout(assign_stmt.target), assign.result_desc, assign.out_desc);
-                            try self.bindCallResult(assign_stmt.target, driven_loc, assign.drive);
-                            if (assign.returns_pending) |pending| try self.emitReturnIfCallPending(pending);
+                            const driven_loc = try self.emitDrivePending(assign.drive, value_loc, self.localLayout(assign_stmt.target));
+                            try self.bindLocal(assign_stmt.target, driven_loc);
                             try work.append(wa, .{ .node = assign_stmt.next });
-                        },
-
-                        .assign_boxy_desc_ref => |assign| {
-                            const value_loc = try self.generateBoxyDescRef(assign.target, self.store.stmtRow(assign.data));
-                            try self.bindAssignedLocal(assign.target, value_loc);
-                            try work.append(wa, .{ .node = assign.next });
-                        },
-
-                        .assign_boxy_dict_ref => |assign| {
-                            const value_loc = try self.generateBoxyDictRef(assign);
-                            try self.bindAssignedLocal(assign.target, value_loc);
-                            try work.append(wa, .{ .node = assign.next });
-                        },
-
-                        inline .assign_boxy_box, .assign_boxy_record_update, .assign_boxy_unbox, .assign_boxy_adapt, .assign_boxy_inspect, .assign_boxy_hash, .assign_boxy_tag, .assign_boxy_tag_payload => |assign, tag| {
-                            const value_loc = try self.generateBoxyValueOp(boxy_call_plan.forStatement(tag, assign.target, self.store.stmtRow(assign.data)));
-                            try self.bindAssignedLocal(assign.target, value_loc);
-                            try work.append(wa, .{ .node = assign.next });
-                        },
-
-                        .assign_boxy_eq => |assign| {
-                            const data = self.store.stmtRow(assign.data);
-                            if (builtin.mode == .debug and self.localLayout(data.rhs) != self.localLayout(data.lhs)) {
-                                base.invariant("LIR/codegen invariant violated: boxy equality operands had different layouts", .{});
-                            }
-                            const value_loc = try self.generateBoxyValueOp(boxy_call_plan.forStatement(.assign_boxy_eq, assign.target, data));
-                            try self.bindAssignedLocal(assign.target, value_loc);
-                            try work.append(wa, .{ .node = assign.next });
-                        },
-
-                        .boxy_tag_match => |tag_match| {
-                            const miss_patch = try self.generateBoxyTagMatch(tag_match);
-                            const branch_env = try self.captureStmtEnv();
-                            const state = try self.pushStmtState(.{ .switch1 = .{
-                                .owner = stmt_id,
-                                .switch_env = branch_env,
-                                .else_patch = miss_patch,
-                                .default_branch = tag_match.on_miss,
-                                .end_patch = 0,
-                            } });
-                            try work.append(wa, .{ .switch1_after_branch = state });
-                            try work.append(wa, .{ .node = tag_match.on_match });
-                        },
-
-                        .assign_call_dict => |assign| {
-                            const value_loc = try self.generateCallDict(assign.target, self.store.stmtRow(assign.data));
-                            try self.bindAssignedLocal(assign.target, value_loc);
-                            try work.append(wa, .{ .node = assign.next });
                         },
 
                         .assign_packed_erased_fn => |assign_stmt| {
                             const assign = self.store.stmtRow(assign_stmt.data);
                             const value_loc = try self.generatePackedErasedFn(
                                 assign.proc,
-                                assign.capture,
+                                assign.capture.get(),
                                 self.localLayout(assign_stmt.target),
-                                assign.capture_layout,
+                                assign.capture_layout.get(),
                                 assign.on_drop,
-                                assign.result_desc,
-                                assign.reuse,
+                                assign.on_copy,
+                                assign.reuse.get(),
                                 assign.reuse_unique,
+                                if (assign.frame) self.stack_alloca_slots.get(assign_stmt.target) orelse unreachable // the proc prescan reserves a slot for every frame packing's target
+                                else null,
                             );
                             try self.bindAssignedLocal(assign_stmt.target, value_loc);
                             try work.append(wa, .{ .node = assign_stmt.next });
                         },
 
-                        .assign_low_level => |assign| {
+                        .assign_low_level => |assign| if (self.store.stmtRowOrDefault(assign.extra).dyn_elem_desc) {
+                            try self.generateDynElemLowLevel(assign);
+                            try work.append(wa, .{ .node = assign.next });
+                        } else {
                             if (!self.precomputed_overflow_results.contains(stmt_key)) {
                                 const fusion = OverflowFusion.findResultConsumer(self.store, stmt_id);
                                 if (fusion) |matched| {
@@ -20498,8 +21338,12 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                         },
 
                         .set_local => |assign| {
-                            const value_loc = try self.emitValueLocal(assign.value);
-                            try self.bindAssignedLocal(assign.target, value_loc);
+                            if (self.localDyn(assign.target) != null or self.localDyn(assign.value) != null) {
+                                try self.generateDynSetLocal(assign.target, assign.value);
+                            } else {
+                                const value_loc = try self.emitValueLocal(assign.value);
+                                try self.bindAssignedLocal(assign.target, value_loc);
+                            }
                             try work.append(wa, .{ .node = assign.next });
                         },
 
@@ -20531,11 +21375,17 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                             const cond_loc = try self.emitValueLocal(expect_stmt.condition);
                             const cond_reg = try self.ensureInGeneralReg(cond_loc);
                             if (expect_stmt.site) |site| {
+                                const site_reg: ?GeneralReg = if (self.relocatable_expect_sites) reg: {
+                                    const reg = try self.allocTempGeneral();
+                                    try self.emitRelocatableExpectSite(reg, @backingInt(site));
+                                    break :reg reg;
+                                } else null;
                                 var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
                                 defer builder.deinit();
-                                try builder.addImmArg(@backingInt(site));
+                                if (site_reg) |reg| try builder.addRegArg(reg) else try builder.addImmArg(@backingInt(site));
                                 try builder.addRegArg(cond_reg);
                                 try self.callRuntimeSymbol(&builder, .roc_expect_observed);
+                                if (site_reg) |reg| self.codegen.freeGeneral(reg);
                                 self.codegen.freeGeneral(cond_reg);
                             } else {
                                 try self.emitCmpImm(cond_reg, 0);
@@ -20600,55 +21450,53 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
                             const jp_key = @backingInt(jmp.target);
                             if (self.join_point_jumps.getPtr(jp_key)) |jumps| {
-                                const record: u32 = std.math.cast(u32, self.join_jump_records.items.len) orelse return error.OutOfMemory;
-                                try self.join_jump_records.append(self.allocator, .{ .location = jump_location, .next = no_jump });
-                                if (jumps.last == no_jump) {
-                                    jumps.first = record;
+                                const record_index = self.join_jump_records.items.len;
+                                // `OptionalU32` stores the index plus one.
+                                if (std.math.cast(u32, record_index + 1) == null) return error.OutOfMemory;
+                                const record: collections.OptionalU32 = .some(@intCast(record_index));
+                                try self.join_jump_records.append(self.allocator, .{ .location = jump_location, .next = .none });
+                                if (jumps.last.get()) |last| {
+                                    self.join_jump_records.items[last].next = record;
                                 } else {
-                                    self.join_jump_records.items[jumps.last].next = record;
+                                    jumps.first = record;
                                 }
                                 jumps.last = record;
                             }
                         },
 
                         .ret => |r| {
+                            if (self.current_dyn_result) |result| {
+                                try self.spillAllVectorLocals();
+                                try self.generateDynResultReturn(result, r.value);
+                                try self.emitFreeCarry();
+                                const patch = try self.codegen.emitJump();
+                                try self.early_return_patches.append(self.allocator, patch);
+                                continue;
+                            }
                             const value_loc = try self.emitValueLocal(r.value);
                             if (value_loc == .noreturn) return;
                             const value_layout = self.valueLayout(r.value);
                             const ret_layout = self.early_return_ret_layout orelse value_layout;
                             if (builtin.mode == .debug and ret_layout != value_layout) {
                                 base.invariant(
-                                    "Dev/codegen invariant violated: proc return local layout {} did not match proc ret_layout {} at stmt {d}",
+                                    "Dev/codegen invariant violated: proc return local layout {} did not match proc ret_layout {} at stmt {?d}",
                                     .{
                                         @backingInt(value_layout),
                                         @backingInt(ret_layout),
-                                        if (self.current_stmt_id) |current_stmt_id| @backingInt(current_stmt_id) else std.math.maxInt(u32),
+                                        if (self.current_stmt_id) |current_stmt_id| @as(?u32, @backingInt(current_stmt_id)) else null,
                                     },
                                 );
                             }
                             const preserved_return_loc = self.requireExactValueLocationToLayout(value_loc, value_layout, ret_layout, "ret");
 
-                            if (self.runtime_ret_desc_ptr_slot) |desc_ptr_slot| {
-                                const runtime_desc_ref: ?lir.LIR.BoxyDescRef = if (self.runtime_ret_desc_local) |local|
-                                    .{ .local = local }
-                                else
-                                    self.store.getLocal(r.value).boxy_desc;
-                                if (runtime_desc_ref) |desc_ref| {
-                                    const desc_value_slot = try self.boxyDescRefToSlot(desc_ref);
-                                    const desc_ptr_reg = try self.allocTempGeneral();
-                                    try self.emitLoad(.w64, desc_ptr_reg, frame_ptr, desc_ptr_slot);
-                                    const desc_value_reg = try self.allocTempGeneral();
-                                    try self.emitLoad(.w64, desc_value_reg, frame_ptr, desc_value_slot);
-                                    try self.emitStore(.w64, desc_ptr_reg, 0, desc_value_reg);
-                                    self.freeGenerals(.{ desc_value_reg, desc_ptr_reg });
-                                }
-                            }
-                            // Descriptor publication uses ordinary scratch registers, including
-                            // return registers. Load the returned value only after that work is
-                            // complete so register-return values cannot be clobbered.
                             if (self.ret_ptr_slot) |ret_slot| {
                                 try self.copyResultToReturnPointer(preserved_return_loc, ret_layout, ret_slot);
+                                try self.emitFreeCarry();
                             } else {
+                                // The returned value is in the frame, so the
+                                // carry is released before the return registers
+                                // are loaded.
+                                try self.emitFreeCarry();
                                 try self.moveToReturnRegisterWithLayout(preserved_return_loc, ret_layout);
                             }
                             const patch = try self.codegen.emitJump();
@@ -20865,8 +21713,8 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     self.current_stmt_id = c.owner;
                     try self.codegen.patchJump(c.skip_patch, self.codegen.currentOffset());
                     if (self.join_point_jumps.get(c.jp_key)) |jumps| {
-                        var record = jumps.first;
-                        while (record != no_jump) : (record = self.join_jump_records.items[record].next) {
+                        var next_record = jumps.first;
+                        while (next_record.get()) |record| : (next_record = self.join_jump_records.items[record].next) {
                             try self.codegen.patchJump(self.join_jump_records.items[record].location, c.join_location);
                         }
                     }
@@ -21089,13 +21937,16 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             const capture_alloc = capture_sfa.allocator();
             const capture_offsets = try capture_alloc.alloc(?i32, steps.len);
             defer capture_alloc.free(capture_offsets);
+            var calls_search = false;
             for (0..steps.len) |step_index| {
                 const step = GuardedList.at(steps, step_index);
+                calls_search = calls_search or step.delimiter.len > builtins.delimiter.max_inline_len;
                 capture_offsets[step_index] = switch (step.capture) {
                     .discard => null,
                     .view => self.codegen.allocStackSlot(roc_str_size),
                 };
             }
+            if (calls_search) try self.spillAllVectorLocals();
 
             const cursor_reg = try self.allocTempGeneral();
             defer self.codegen.freeGeneral(cursor_reg);
@@ -21125,7 +21976,37 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     continue;
                 }
 
-                try self.emitFindDelimiter(source.bytes, source.len, cursor_reg, delimiter, miss_patches);
+                if (delimiter.len > builtins.delimiter.max_inline_len) {
+                    // The search is an ordinary C call. Preserve the source
+                    // shape and original capture cursor across its clobbers.
+                    const live = [_]GeneralReg{ source.bytes, source.len, source.is_small, source.allocation, capture_start_reg };
+                    const spill = self.codegen.allocStackSlot(live.len * target_ptr_size);
+                    for (live, 0..) |reg, i| try self.emitStore(.w64, frame_ptr, spill + @as(i32, @intCast(i * target_ptr_size)), reg);
+                    const needle = try self.allocTempGeneral();
+                    defer self.codegen.freeGeneral(needle);
+                    switch (self.generation_mode) {
+                        .native_execution => try self.codegen.emitLoadImm(needle, @bitCast(@as(u64, @intFromPtr(self.staticStringEntry(step.delimiter.backing).bytes.ptr + step.delimiter.offset)))),
+                        .shim_execution, .object_file => {
+                            try self.codegen.emitLoadDataAddress(needle, try self.staticStringSymbol(step.delimiter.backing));
+                            try self.emitAddUsizeImm(needle, needle, step.delimiter.offset);
+                        },
+                    }
+                    const plan = builtins.delimiter.Plan.init(delimiter);
+                    var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                    defer builder.deinit();
+                    try builder.addRegArg(source.bytes);
+                    try builder.addRegArg(source.len);
+                    try builder.addRegArg(cursor_reg);
+                    try builder.addRegArg(needle);
+                    try builder.addImmArg(@intCast(delimiter.len));
+                    try builder.addImmArg(@intCast(plan.cut));
+                    try builder.addImmArg(@intCast(plan.period));
+                    try self.callBuiltin(&builder, .str_find_delimiter);
+                    try self.emitMovRegReg(cursor_reg, ret_reg_0);
+                    for (live, 0..) |reg, i| try self.emitLoad(.w64, reg, frame_ptr, spill + @as(i32, @intCast(i * target_ptr_size)));
+                    try self.emitCmpReg(cursor_reg, source.len);
+                    try miss_patches.append(self.allocator, try self.codegen.emitCondJump(condCode(.equal)));
+                } else try self.emitFindDelimiter(source.bytes, source.len, cursor_reg, delimiter, miss_patches);
 
                 if (capture_offsets[step_i]) |capture_offset| {
                     try self.emitStoreStrCapture(capture_offset, source.bytes, source.allocation, source.is_small, capture_start_reg, cursor_reg);
@@ -21265,14 +22146,15 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 break :blk try self.codegen.emitCondJump(condCode(.not_equal));
             };
 
-            if (delimiter.len > 1) {
-                try self.emitCompareLiteralAtPtr(candidate_reg, delimiter, miss_patches);
-            }
+            var partial_mismatches: std.ArrayList(usize) = .empty;
+            defer partial_mismatches.deinit(self.allocator);
+            if (delimiter.len > 1) try self.emitCompareLiteralAtPtr(candidate_reg, delimiter, &partial_mismatches);
 
             const found_patch = try self.codegen.emitJump();
 
             const retry_offset = self.codegen.currentOffset();
             try self.codegen.patchJump(retry_patch, retry_offset);
+            for (partial_mismatches.items) |patch| try self.codegen.patchJump(patch, retry_offset);
             try self.emitAddUsizeImm(cursor_reg, cursor_reg, 1);
             const back_patch = try self.codegen.emitJump();
             try self.codegen.patchJump(back_patch, loop_start);
@@ -21559,8 +22441,8 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 if (dst != src) try self.codegen.emit.movRegReg(.w64, dst, src);
                 return;
             }
-            if (imm <= @as(usize, @intCast(std.math.maxInt(i32)))) {
-                try self.emitAddPtrImmAny(dst, src, @intCast(imm));
+            if (std.math.cast(i32, imm)) |imm32| {
+                try self.emitAddPtrImmAny(dst, src, imm32);
                 return;
             }
 
@@ -21617,6 +22499,38 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
         /// Call one of the host's fixed runtime symbols: by its in-process
         /// address under native execution, by relocation everywhere else.
+        /// Load `site`, a unit-local expect site id, into `dst` as a field
+        /// against `expect_site_base_symbol` whose bytes hold the id: an
+        /// `abs32_field` immediate that the instruction zero-extends on
+        /// x86_64, an `abs64_field` literal in the instruction stream on
+        /// arm64.
+        fn emitRelocatableExpectSite(self: *Self, dst: GeneralReg, site: u32) Allocator.Error!void {
+            switch (isa) {
+                .x86_64 => {
+                    // [REX.B] B8+rd imm32: the field is the instruction's
+                    // last four bytes.
+                    try self.codegen.emit.movRegImm32ZeroExtend(dst, site);
+                    try self.codegen.relocations.append(self.allocator, .{ .linked_data = .{
+                        .offset = @intCast(self.codegen.currentOffset() - 4),
+                        .symbol = try self.codegen.symbols.intern(self.allocator, relocation_mod.expect_site_base_symbol, .shared),
+                        .kind = .abs32_field,
+                    } });
+                },
+                .aarch64 => {
+                    const start = self.codegen.currentOffset();
+                    // ldr dst, #8; b #12; .quad site
+                    try self.codegen.emit.ldrLiteral64(dst, 8);
+                    try self.codegen.emit.b(12);
+                    try self.codegen.emit.literal64(site);
+                    try self.codegen.relocations.append(self.allocator, .{ .linked_data = .{
+                        .offset = @intCast(start + 8),
+                        .symbol = try self.codegen.symbols.intern(self.allocator, relocation_mod.expect_site_base_symbol, .shared),
+                        .kind = .abs64_field,
+                    } });
+                },
+            }
+        }
+
         fn callRuntimeSymbol(self: *Self, builder: *Builder, symbol: builtins.in_process_host.Symbol) Allocator.Error!void {
             switch (self.generation_mode) {
                 .native_execution => try builder.call(symbol.address()),
@@ -21652,19 +22566,22 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         fn emitPendingMessageAddress(self: *Self, msg: []const u8, dst_reg: GeneralReg) Allocator.Error!void {
             self.assertImageOpen();
             const message_offset = try self.internMessage(msg);
-            if (comptime target.toCpuArch() == .aarch64) {
-                // Reserve the 4-instruction PC-relative address sequence. The
-                // scratch register is allocated before the anchor offset is
-                // read because allocation may emit spill code.
-                const scratch = try self.allocTempGeneral();
-                defer self.codegen.freeGeneral(scratch);
-                const current = self.codegen.currentOffset();
-                try self.codegen.emit.pcRelAddrSequence(dst_reg, scratch, 0, 0, false);
-                try self.pending_message_addrs.append(self.allocator, .{ .instr_offset = current, .message_offset = message_offset });
-            } else {
-                const current = self.codegen.currentOffset();
-                try self.codegen.emit.leaRegRipRel(dst_reg, 0);
-                try self.pending_message_addrs.append(self.allocator, .{ .instr_offset = current, .message_offset = message_offset });
+            switch (isa) {
+                .aarch64 => {
+                    // Reserve the 4-instruction PC-relative address sequence. The
+                    // scratch register is allocated before the anchor offset is
+                    // read because allocation may emit spill code.
+                    const scratch = try self.allocTempGeneral();
+                    defer self.codegen.freeGeneral(scratch);
+                    const current = self.codegen.currentOffset();
+                    try self.codegen.emit.pcRelAddrSequence(dst_reg, scratch, 0, 0, false);
+                    try self.pending_message_addrs.append(self.allocator, .{ .instr_offset = current, .message_offset = message_offset });
+                },
+                .x86_64 => {
+                    const current = self.codegen.currentOffset();
+                    try self.codegen.emit.leaRegRipRel(dst_reg, 0);
+                    try self.pending_message_addrs.append(self.allocator, .{ .instr_offset = current, .message_offset = message_offset });
+                },
             }
         }
 
@@ -21764,10 +22681,13 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         }
 
         fn emitTrap(self: *Self) Allocator.Error!void {
-            if (comptime target.toCpuArch() == .aarch64) {
-                try self.codegen.emit.brk();
-            } else {
-                try self.codegen.emit.ud2();
+            switch (isa) {
+                .aarch64 => {
+                    try self.codegen.emit.brk();
+                },
+                .x86_64 => {
+                    try self.codegen.emit.ud2();
+                },
             }
         }
 
@@ -21782,7 +22702,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         /// 6. Returns `void`
         pub fn generateEntrypointWrapper(
             self: *Self,
-            _: []const u8,
+            symbol_name: []const u8,
             entry_proc: lir.LIR.LirProcSpecId,
             arg_layouts: []const layout.Idx,
             ret_layout: layout.Idx,
@@ -21820,168 +22740,169 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             self.clearLocalLocationsRetainingCapacity();
             self.codegen.callee_saved_used = 0;
 
-            if (arch == .aarch64 or arch == .aarch64_be) {
-                const saved_callee_saved_used = self.codegen.callee_saved_used;
-                const saved_callee_saved_available = self.codegen.callee_saved_available;
-                const saved_early_return_patches_len = self.early_return_patches.items.len;
+            switch (isa) {
+                .aarch64 => {
+                    const saved_callee_saved_used = self.codegen.callee_saved_used;
+                    const saved_callee_saved_available = self.codegen.callee_saved_available;
+                    const saved_early_return_patches_len = self.early_return_patches.items.len;
 
-                const x19_bit = @as(u32, 1) << @backingInt(aarch64.GeneralReg.X19);
-                const x20_bit = @as(u32, 1) << @backingInt(aarch64.GeneralReg.X20);
-                const x21_bit = @as(u32, 1) << @backingInt(aarch64.GeneralReg.X21);
-                self.codegen.callee_saved_used = x19_bit | x20_bit | x21_bit;
-                self.codegen.callee_saved_available &= ~(x19_bit | x20_bit | x21_bit);
-                self.codegen.stack_offset = 16 + CodeGen.CALLEE_SAVED_AREA_SIZE;
+                    const x19_bit = @as(u32, 1) << @backingInt(aarch64.GeneralReg.X19);
+                    const x20_bit = @as(u32, 1) << @backingInt(aarch64.GeneralReg.X20);
+                    const x21_bit = @as(u32, 1) << @backingInt(aarch64.GeneralReg.X21);
+                    self.codegen.callee_saved_used = x19_bit | x20_bit | x21_bit;
+                    self.codegen.callee_saved_available &= ~(x19_bit | x20_bit | x21_bit);
+                    self.codegen.stack_offset = 16 + CodeGen.CALLEE_SAVED_AREA_SIZE;
 
-                const body_start = self.codegen.currentOffset();
-                const relocs_before = self.codegen.relocations.items.len;
+                    const body_start = self.codegen.currentOffset();
+                    const relocs_before = self.codegen.relocations.items.len;
 
-                if (self.generation_mode.internalEntrypoints()) {
-                    // The compiler and the shim call the wrapper with the
-                    // (ret_ptr, args_ptr) convention.
-                    try self.codegen.emit.movRegReg(.w64, .X20, .X0);
-                    try self.codegen.emit.movRegReg(.w64, .X21, .X1);
-                    if (self.boxy_runtime_used) try self.emitBoxyDictProcRegistrations();
-                    try self.generateEntrypointProcCall(entry_proc, arg_layouts, ret_layout, .X20, .X21);
-                } else {
-                    // Object files export natural C-ABI entrypoints. The
-                    // incoming sret pointer (if any) is captured into X20
-                    // inside generateEntrypointBodyCAbi.
-                    try self.generateEntrypointBodyCAbi(entry_proc, arg_layouts, ret_layout, .X20, &incoming_stack_copies);
-                }
-
-                const body_epilogue_offset = self.codegen.currentOffset();
-                const actual_locals: u32 = @intCast(self.codegen.stack_offset - 16 - CodeGen.CALLEE_SAVED_AREA_SIZE);
-                {
-                    var builder = CodeGen.DeferredFrameBuilder.init();
-                    builder.setCalleeSavedMask(self.codegen.callee_saved_used);
-                    builder.setStackSize(actual_locals);
-                    try builder.emitEpilogue(&self.codegen.emit);
-                }
-
-                const body_end = self.codegen.currentOffset();
-                const body_bytes = self.allocator.dupe(u8, self.codegen.emit.buf.items[body_start..body_end]) catch return error.OutOfMemory;
-                defer self.allocator.free(body_bytes);
-
-                self.codegen.emit.buf.shrinkRetainingCapacity(body_start);
-
-                const prologue_start = self.codegen.currentOffset();
-                {
-                    var frame_builder = CodeGen.DeferredFrameBuilder.init();
-                    frame_builder.setCalleeSavedMask(self.codegen.callee_saved_used);
-                    frame_builder.setStackSize(actual_locals);
-                    _ = try frame_builder.emitPrologue(&self.codegen.emit);
-                    frame_size = frame_builder.actual_stack_alloc;
-                }
-                try self.emitEntryIncomingStackCopies(incoming_stack_copies.items, @intCast(frame_size));
-                const prologue_size_val = self.codegen.currentOffset() - prologue_start;
-                prologue_size = @intCast(prologue_size_val);
-                stack_alloc = actual_locals;
-                callee_saved_mask = self.codegen.callee_saved_used;
-
-                self.codegen.emit.buf.appendSlice(self.allocator, body_bytes) catch return error.OutOfMemory;
-
-                for (self.codegen.relocations.items[relocs_before..]) |*reloc| {
-                    reloc.adjustOffset(prologue_size_val);
-                }
-
-                try self.shiftNestedCompiledRcHelperOffsets(body_start, body_end, prologue_size_val, std.math.maxInt(u64));
-                self.shiftPendingPatches(body_start, body_end, prologue_size_val);
-                self.shiftPendingMessageAddrs(body_start, body_end, prologue_size_val);
-                self.shiftPendingRcRefs(body_start, body_end, prologue_size_val);
-                self.repatchInternalCalls(body_start, body_end, prologue_size_val, body_start);
-                self.repatchInternalAddrPatches(body_start, body_end, prologue_size_val, body_start);
-
-                for (self.early_return_patches.items[saved_early_return_patches_len..]) |*patch| {
-                    patch.* += prologue_size_val;
-                }
-                const final_epilogue = body_epilogue_offset - body_start + prologue_size_val + prologue_start;
-                epilogue_offset = @intCast(final_epilogue - prologue_start);
-                for (self.early_return_patches.items[saved_early_return_patches_len..]) |patch| {
-                    try self.codegen.patchJump(patch, final_epilogue);
-                }
-                self.early_return_patches.shrinkRetainingCapacity(saved_early_return_patches_len);
-
-                self.codegen.callee_saved_used = saved_callee_saved_used;
-                self.codegen.callee_saved_available = saved_callee_saved_available;
-            } else {
-                const saved_callee_saved_used = self.codegen.callee_saved_used;
-                const saved_callee_saved_available = self.codegen.callee_saved_available;
-                const saved_early_return_patches_len = self.early_return_patches.items.len;
-
-                const rbx_bit = @as(u32, 1) << @backingInt(x86_64.GeneralReg.RBX);
-                const r12_bit = @as(u32, 1) << @backingInt(x86_64.GeneralReg.R12);
-                const r13_bit = @as(u32, 1) << @backingInt(x86_64.GeneralReg.R13);
-                self.codegen.callee_saved_used = rbx_bit | r12_bit | r13_bit;
-                self.codegen.callee_saved_available &= ~(rbx_bit | r12_bit | r13_bit);
-                self.codegen.stack_offset = -CodeGen.CALLEE_SAVED_AREA_SIZE;
-
-                const body_start = self.codegen.currentOffset();
-                const relocs_before = self.codegen.relocations.items.len;
-
-                if (self.generation_mode.internalEntrypoints()) {
-                    // The compiler and the shim call the wrapper with the
-                    // (ret_ptr, args_ptr) convention.
-                    if (target.isWindows()) {
-                        try self.codegen.emit.movRegReg(.w64, .RBX, .RCX);
-                        try self.codegen.emit.movRegReg(.w64, .R13, .RDX);
+                    if (self.generation_mode.internalEntrypoints()) {
+                        // The compiler and the shim call the wrapper with the
+                        // (ret_ptr, args_ptr) convention.
+                        try self.codegen.emit.movRegReg(.w64, .X20, .X0);
+                        try self.codegen.emit.movRegReg(.w64, .X21, .X1);
+                        try self.generateEntrypointProcCall(entry_proc, arg_layouts, ret_layout, .X20, .X21);
                     } else {
-                        try self.codegen.emit.movRegReg(.w64, .RBX, .RDI);
-                        try self.codegen.emit.movRegReg(.w64, .R13, .RSI);
+                        // Object files export natural C-ABI entrypoints. The
+                        // incoming sret pointer (if any) is captured into X20
+                        // inside generateEntrypointBodyCAbi.
+                        try self.generateEntrypointBodyCAbi(entry_proc, arg_layouts, ret_layout, .X20, &incoming_stack_copies);
                     }
-                    if (self.boxy_runtime_used) try self.emitBoxyDictProcRegistrations();
-                    try self.generateEntrypointProcCall(entry_proc, arg_layouts, ret_layout, .RBX, .R13);
-                } else {
-                    // Object files export natural C-ABI entrypoints. The
-                    // incoming sret pointer (if any) is captured into RBX
-                    // inside generateEntrypointBodyCAbi.
-                    try self.generateEntrypointBodyCAbi(entry_proc, arg_layouts, ret_layout, .RBX, &incoming_stack_copies);
-                }
 
-                const body_epilogue_offset = self.codegen.currentOffset();
-                const actual_locals_x86: u32 = @intCast(-self.codegen.stack_offset - CodeGen.CALLEE_SAVED_AREA_SIZE);
-                {
-                    var builder = CodeGen.DeferredFrameBuilder.init();
-                    builder.setCalleeSavedMask(self.codegen.callee_saved_used);
-                    builder.setStackSize(actual_locals_x86);
-                    try builder.emitEpilogue(&self.codegen.emit);
-                }
+                    const body_epilogue_offset = self.codegen.currentOffset();
+                    const actual_locals: u32 = @intCast(self.codegen.stack_offset - 16 - CodeGen.CALLEE_SAVED_AREA_SIZE);
+                    {
+                        var builder = CodeGen.DeferredFrameBuilder.init();
+                        builder.setCalleeSavedMask(self.codegen.callee_saved_used);
+                        builder.setStackSize(actual_locals);
+                        try builder.emitEpilogue(&self.codegen.emit);
+                    }
 
-                const body_end = self.codegen.currentOffset();
-                // The prologue's size is known only now: emit it after the body, then
-                // move it in front.
-                const prologue_start_x86 = body_start;
-                const prologue_at = self.codegen.currentOffset();
-                try self.codegen.emitPrologueWithAlloc(actual_locals_x86);
-                const prologue_size_x86 = try self.placeDeferredPrologue(body_start, prologue_at);
+                    const body_end = self.codegen.currentOffset();
+                    const body_bytes = self.allocator.dupe(u8, self.codegen.emit.buf.items[body_start..body_end]) catch return error.OutOfMemory;
+                    defer self.allocator.free(body_bytes);
 
-                prologue_size = @intCast(prologue_size_x86);
-                stack_alloc = actual_locals_x86;
-                frame_size = actual_locals_x86;
-                callee_saved_mask = self.codegen.callee_saved_used;
+                    self.codegen.emit.buf.shrinkRetainingCapacity(body_start);
 
-                for (self.codegen.relocations.items[relocs_before..]) |*reloc| {
-                    reloc.adjustOffset(prologue_size_x86);
-                }
+                    const prologue_start = self.codegen.currentOffset();
+                    {
+                        var frame_builder = CodeGen.DeferredFrameBuilder.init();
+                        frame_builder.setCalleeSavedMask(self.codegen.callee_saved_used);
+                        frame_builder.setStackSize(actual_locals);
+                        _ = try frame_builder.emitPrologue(&self.codegen.emit);
+                        frame_size = frame_builder.actual_stack_alloc;
+                    }
+                    try self.emitEntryIncomingStackCopies(incoming_stack_copies.items, @intCast(frame_size));
+                    const prologue_size_val = self.codegen.currentOffset() - prologue_start;
+                    prologue_size = @intCast(prologue_size_val);
+                    stack_alloc = actual_locals;
+                    callee_saved_mask = self.codegen.callee_saved_used;
 
-                try self.shiftNestedCompiledRcHelperOffsets(body_start, body_end, prologue_size_x86, std.math.maxInt(u64));
-                self.shiftPendingPatches(body_start, body_end, prologue_size_x86);
-                self.shiftPendingMessageAddrs(body_start, body_end, prologue_size_x86);
-                self.shiftPendingRcRefs(body_start, body_end, prologue_size_x86);
-                self.repatchInternalCalls(body_start, body_end, prologue_size_x86, body_start);
-                self.repatchInternalAddrPatches(body_start, body_end, prologue_size_x86, body_start);
+                    self.codegen.emit.buf.appendSlice(self.allocator, body_bytes) catch return error.OutOfMemory;
 
-                for (self.early_return_patches.items[saved_early_return_patches_len..]) |*patch| {
-                    patch.* += prologue_size_x86;
-                }
-                const final_epilogue = body_epilogue_offset - body_start + prologue_size_x86 + prologue_start_x86;
-                epilogue_offset = @intCast(final_epilogue - prologue_start_x86);
-                for (self.early_return_patches.items[saved_early_return_patches_len..]) |patch| {
-                    try self.codegen.patchJump(patch, final_epilogue);
-                }
-                self.early_return_patches.shrinkRetainingCapacity(saved_early_return_patches_len);
+                    for (self.codegen.relocations.items[relocs_before..]) |*reloc| {
+                        reloc.adjustOffset(prologue_size_val);
+                    }
 
-                self.codegen.callee_saved_used = saved_callee_saved_used;
-                self.codegen.callee_saved_available = saved_callee_saved_available;
+                    try self.shiftNestedCompiledRcHelperOffsets(body_start, body_end, prologue_size_val, null);
+                    self.shiftPendingPatches(body_start, body_end, prologue_size_val);
+                    self.shiftPendingMessageAddrs(body_start, body_end, prologue_size_val);
+                    self.shiftPendingRcRefs(body_start, body_end, prologue_size_val);
+                    self.repatchInternalCalls(body_start, body_end, prologue_size_val, body_start);
+                    self.repatchInternalAddrPatches(body_start, body_end, prologue_size_val, body_start);
+
+                    for (self.early_return_patches.items[saved_early_return_patches_len..]) |*patch| {
+                        patch.* += prologue_size_val;
+                    }
+                    const final_epilogue = body_epilogue_offset - body_start + prologue_size_val + prologue_start;
+                    epilogue_offset = @intCast(final_epilogue - prologue_start);
+                    for (self.early_return_patches.items[saved_early_return_patches_len..]) |patch| {
+                        try self.codegen.patchJump(patch, final_epilogue);
+                    }
+                    self.early_return_patches.shrinkRetainingCapacity(saved_early_return_patches_len);
+
+                    self.codegen.callee_saved_used = saved_callee_saved_used;
+                    self.codegen.callee_saved_available = saved_callee_saved_available;
+                },
+                .x86_64 => {
+                    const saved_callee_saved_used = self.codegen.callee_saved_used;
+                    const saved_callee_saved_available = self.codegen.callee_saved_available;
+                    const saved_early_return_patches_len = self.early_return_patches.items.len;
+
+                    const rbx_bit = @as(u32, 1) << @backingInt(x86_64.GeneralReg.RBX);
+                    const r12_bit = @as(u32, 1) << @backingInt(x86_64.GeneralReg.R12);
+                    const r13_bit = @as(u32, 1) << @backingInt(x86_64.GeneralReg.R13);
+                    self.codegen.callee_saved_used = rbx_bit | r12_bit | r13_bit;
+                    self.codegen.callee_saved_available &= ~(rbx_bit | r12_bit | r13_bit);
+                    self.codegen.stack_offset = -CodeGen.CALLEE_SAVED_AREA_SIZE;
+
+                    const body_start = self.codegen.currentOffset();
+                    const relocs_before = self.codegen.relocations.items.len;
+
+                    if (self.generation_mode.internalEntrypoints()) {
+                        // The compiler and the shim call the wrapper with the
+                        // (ret_ptr, args_ptr) convention.
+                        if (machine_abi.isWindows()) {
+                            try self.codegen.emit.movRegReg(.w64, .RBX, .RCX);
+                            try self.codegen.emit.movRegReg(.w64, .R13, .RDX);
+                        } else {
+                            try self.codegen.emit.movRegReg(.w64, .RBX, .RDI);
+                            try self.codegen.emit.movRegReg(.w64, .R13, .RSI);
+                        }
+                        try self.generateEntrypointProcCall(entry_proc, arg_layouts, ret_layout, .RBX, .R13);
+                    } else {
+                        // Object files export natural C-ABI entrypoints. The
+                        // incoming sret pointer (if any) is captured into RBX
+                        // inside generateEntrypointBodyCAbi.
+                        try self.generateEntrypointBodyCAbi(entry_proc, arg_layouts, ret_layout, .RBX, &incoming_stack_copies);
+                    }
+
+                    const body_epilogue_offset = self.codegen.currentOffset();
+                    const actual_locals_x86: u32 = @intCast(-self.codegen.stack_offset - CodeGen.CALLEE_SAVED_AREA_SIZE);
+                    {
+                        var builder = CodeGen.DeferredFrameBuilder.init();
+                        builder.setCalleeSavedMask(self.codegen.callee_saved_used);
+                        builder.setStackSize(actual_locals_x86);
+                        try builder.emitEpilogue(&self.codegen.emit);
+                    }
+
+                    const body_end = self.codegen.currentOffset();
+                    // The prologue's size is known only now: emit it after the body, then
+                    // move it in front.
+                    const prologue_start_x86 = body_start;
+                    const prologue_at = self.codegen.currentOffset();
+                    try self.codegen.emitPrologueWithAlloc(actual_locals_x86);
+                    const prologue_size_x86 = try self.placeDeferredPrologue(body_start, prologue_at);
+
+                    prologue_size = @intCast(prologue_size_x86);
+                    stack_alloc = actual_locals_x86;
+                    frame_size = actual_locals_x86;
+                    callee_saved_mask = self.codegen.callee_saved_used;
+
+                    for (self.codegen.relocations.items[relocs_before..]) |*reloc| {
+                        reloc.adjustOffset(prologue_size_x86);
+                    }
+
+                    try self.shiftNestedCompiledRcHelperOffsets(body_start, body_end, prologue_size_x86, null);
+                    self.shiftPendingPatches(body_start, body_end, prologue_size_x86);
+                    self.shiftPendingMessageAddrs(body_start, body_end, prologue_size_x86);
+                    self.shiftPendingRcRefs(body_start, body_end, prologue_size_x86);
+                    self.repatchInternalCalls(body_start, body_end, prologue_size_x86, body_start);
+                    self.repatchInternalAddrPatches(body_start, body_end, prologue_size_x86, body_start);
+
+                    for (self.early_return_patches.items[saved_early_return_patches_len..]) |*patch| {
+                        patch.* += prologue_size_x86;
+                    }
+                    const final_epilogue = body_epilogue_offset - body_start + prologue_size_x86 + prologue_start_x86;
+                    epilogue_offset = @intCast(final_epilogue - prologue_start_x86);
+                    for (self.early_return_patches.items[saved_early_return_patches_len..]) |patch| {
+                        try self.codegen.patchJump(patch, final_epilogue);
+                    }
+                    self.early_return_patches.shrinkRetainingCapacity(saved_early_return_patches_len);
+
+                    self.codegen.callee_saved_used = saved_callee_saved_used;
+                    self.codegen.callee_saved_available = saved_callee_saved_available;
+                },
             }
 
             const func_end = self.codegen.currentOffset();
@@ -21999,7 +22920,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 .start = func_start,
                 .end = func_end,
                 .entry = 0,
-                .kind = .entrypoint,
+                .kind = .{ .entrypoint = symbol_name },
             });
             try self.maybeDrainRcHelpers();
 
@@ -22016,417 +22937,10 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             };
         }
 
-        /// Generate a dictionary-dispatch thunk for `proc_id` and return its
-        /// code offset. The thunk has the C ABI
-        /// `fn(ops, test_context, args, ret, ret_desc)` that
-        /// `roc_boxy_call_dict` invokes
-        /// for a worker slot: `args` is an array of pointers to the fully
-        /// adapted argument values, `ret` receives the procedure's result, and
-        /// `ret_desc` receives the result descriptor. The thunk rebuilds the
-        /// procedure's native calling convention from those pieces and calls
-        /// it. Frame construction mirrors `generateEntrypointWrapper`: the body
-        /// is generated first to discover callee-saved usage, then the prologue
-        /// is prepended and the body's relocations and internal patches are
-        /// shifted to their final positions.
-        fn generateBoxyDictProcThunk(self: *Self, proc_id: lir.LIR.LirProcSpecId) Allocator.Error!usize {
-            // A wrapper is an independent function. Register reservations from
-            // its enclosing emitter cannot cross this procedure boundary.
-            const saved_free_general = self.codegen.free_general;
-            const saved_free_float = self.codegen.free_float;
-            const saved_available = self.codegen.callee_saved_available;
-            defer {
-                self.codegen.free_general = saved_free_general;
-                self.codegen.free_float = saved_free_float;
-                self.codegen.callee_saved_available = saved_available;
-            }
-            self.codegen.free_general = CodeGen.INITIAL_FREE_GENERAL;
-            self.codegen.free_float = CodeGen.INITIAL_FREE_FLOAT;
-            self.codegen.callee_saved_available = CodeGen.CALLEE_SAVED_GENERAL_MASK;
-
-            const func_start = self.codegen.currentOffset();
-
-            if (arch == .aarch64 or arch == .aarch64_be) {
-                const saved_callee_saved_used = self.codegen.callee_saved_used;
-                const saved_callee_saved_available = self.codegen.callee_saved_available;
-                const saved_early_return_patches_len = self.early_return_patches.items.len;
-
-                const x19_bit = @as(u32, 1) << @backingInt(aarch64.GeneralReg.X19);
-                const x20_bit = @as(u32, 1) << @backingInt(aarch64.GeneralReg.X20);
-                const x21_bit = @as(u32, 1) << @backingInt(aarch64.GeneralReg.X21);
-                self.codegen.callee_saved_used = x19_bit | x20_bit | x21_bit;
-                self.codegen.callee_saved_available &= ~(x19_bit | x20_bit | x21_bit);
-                self.codegen.stack_offset = 16 + CodeGen.CALLEE_SAVED_AREA_SIZE;
-
-                const body_start = self.codegen.currentOffset();
-                const relocs_before = self.codegen.relocations.items.len;
-
-                try self.generateBoxyDictThunkBody(proc_id);
-
-                const body_epilogue_offset = self.codegen.currentOffset();
-                const actual_locals: u32 = @intCast(self.codegen.stack_offset - 16 - CodeGen.CALLEE_SAVED_AREA_SIZE);
-                {
-                    var builder = CodeGen.DeferredFrameBuilder.init();
-                    builder.setCalleeSavedMask(self.codegen.callee_saved_used);
-                    builder.setStackSize(actual_locals);
-                    try builder.emitEpilogue(&self.codegen.emit);
-                }
-
-                const body_end = self.codegen.currentOffset();
-                // The prologue's size is known only now: emit it after the body, then
-                // move it in front.
-                const prologue_start = body_start;
-                const prologue_at = self.codegen.currentOffset();
-                {
-                    var frame_builder = CodeGen.DeferredFrameBuilder.init();
-                    frame_builder.setCalleeSavedMask(self.codegen.callee_saved_used);
-                    frame_builder.setStackSize(actual_locals);
-                    _ = try frame_builder.emitPrologue(&self.codegen.emit);
-                }
-                const prologue_size_val = try self.placeDeferredPrologue(body_start, prologue_at);
-
-                for (self.codegen.relocations.items[relocs_before..]) |*reloc| {
-                    reloc.adjustOffset(prologue_size_val);
-                }
-                try self.shiftNestedCompiledRcHelperOffsets(body_start, body_end, prologue_size_val, std.math.maxInt(u64));
-                self.shiftPendingPatches(body_start, body_end, prologue_size_val);
-                self.shiftPendingMessageAddrs(body_start, body_end, prologue_size_val);
-                self.repatchInternalCalls(body_start, body_end, prologue_size_val, body_start);
-                self.repatchInternalAddrPatches(body_start, body_end, prologue_size_val, body_start);
-
-                for (self.early_return_patches.items[saved_early_return_patches_len..]) |*patch| {
-                    patch.* += prologue_size_val;
-                }
-                const final_epilogue = body_epilogue_offset - body_start + prologue_size_val + prologue_start;
-                for (self.early_return_patches.items[saved_early_return_patches_len..]) |patch| {
-                    try self.codegen.patchJump(patch, final_epilogue);
-                }
-                self.early_return_patches.shrinkRetainingCapacity(saved_early_return_patches_len);
-
-                self.codegen.callee_saved_used = saved_callee_saved_used;
-                self.codegen.callee_saved_available = saved_callee_saved_available;
-            } else {
-                const saved_callee_saved_used = self.codegen.callee_saved_used;
-                const saved_callee_saved_available = self.codegen.callee_saved_available;
-                const saved_early_return_patches_len = self.early_return_patches.items.len;
-
-                const rbx_bit = @as(u32, 1) << @backingInt(x86_64.GeneralReg.RBX);
-                const r12_bit = @as(u32, 1) << @backingInt(x86_64.GeneralReg.R12);
-                const r13_bit = @as(u32, 1) << @backingInt(x86_64.GeneralReg.R13);
-                self.codegen.callee_saved_used = rbx_bit | r12_bit | r13_bit;
-                self.codegen.callee_saved_available &= ~(rbx_bit | r12_bit | r13_bit);
-                self.codegen.stack_offset = -CodeGen.CALLEE_SAVED_AREA_SIZE;
-
-                const body_start = self.codegen.currentOffset();
-                const relocs_before = self.codegen.relocations.items.len;
-
-                try self.generateBoxyDictThunkBody(proc_id);
-
-                const body_epilogue_offset = self.codegen.currentOffset();
-                const actual_locals_x86: u32 = @intCast(-self.codegen.stack_offset - CodeGen.CALLEE_SAVED_AREA_SIZE);
-                {
-                    var builder = CodeGen.DeferredFrameBuilder.init();
-                    builder.setCalleeSavedMask(self.codegen.callee_saved_used);
-                    builder.setStackSize(actual_locals_x86);
-                    try builder.emitEpilogue(&self.codegen.emit);
-                }
-
-                const body_end = self.codegen.currentOffset();
-                // The prologue's size is known only now: emit it after the body, then
-                // move it in front.
-                const prologue_start_x86 = body_start;
-                const prologue_at = self.codegen.currentOffset();
-                try self.codegen.emitPrologueWithAlloc(actual_locals_x86);
-                const prologue_size_x86 = try self.placeDeferredPrologue(body_start, prologue_at);
-
-                for (self.codegen.relocations.items[relocs_before..]) |*reloc| {
-                    reloc.adjustOffset(prologue_size_x86);
-                }
-                try self.shiftNestedCompiledRcHelperOffsets(body_start, body_end, prologue_size_x86, std.math.maxInt(u64));
-                self.shiftPendingPatches(body_start, body_end, prologue_size_x86);
-                self.shiftPendingMessageAddrs(body_start, body_end, prologue_size_x86);
-                self.repatchInternalCalls(body_start, body_end, prologue_size_x86, body_start);
-                self.repatchInternalAddrPatches(body_start, body_end, prologue_size_x86, body_start);
-
-                for (self.early_return_patches.items[saved_early_return_patches_len..]) |*patch| {
-                    patch.* += prologue_size_x86;
-                }
-                const final_epilogue = body_epilogue_offset - body_start + prologue_size_x86 + prologue_start_x86;
-                for (self.early_return_patches.items[saved_early_return_patches_len..]) |patch| {
-                    try self.codegen.patchJump(patch, final_epilogue);
-                }
-                self.early_return_patches.shrinkRetainingCapacity(saved_early_return_patches_len);
-
-                self.codegen.callee_saved_used = saved_callee_saved_used;
-                self.codegen.callee_saved_available = saved_callee_saved_available;
-            }
-
-            try self.code_regions.append(self.allocator, .{
-                .start = func_start,
-                .end = self.codegen.currentOffset(),
-                .entry = 0,
-                .kind = .{ .boxy_thunk = proc_id },
-            });
-            return func_start;
-        }
-
-        /// Emit the body of a dictionary-dispatch thunk: capture the worker
-        /// call's `ops`, argument-pointer array, result pointer, and result
-        /// descriptor pointer; rebuild the procedure's arguments from the
-        /// pointer array; call the compiled procedure; store the result; and
-        /// clear the result descriptor.
-        fn generateBoxyDictThunkBody(self: *Self, proc_id: lir.LIR.LirProcSpecId) Allocator.Error!void {
-            const proc_spec = self.store.getProcSpec(proc_id);
-            const compiled = try self.compiledProcForId(proc_id);
-            const param_refs = self.store.getLocalSpan(proc_spec.args);
-
-            // Spill the incoming argument-array, result, and result-descriptor
-            // pointers to the frame before any of these registers can be
-            // clobbered by argument setup or the procedure call.
-            const args_ptr_slot = self.codegen.allocStackSlot(8);
-            const ret_ptr_slot = self.codegen.allocStackSlot(8);
-            const ret_desc_ptr_slot = self.codegen.allocStackSlot(8);
-            try self.saveIncomingPointerArg(args_ptr_slot, 0);
-            try self.saveIncomingPointerArg(ret_ptr_slot, 1);
-            try self.saveIncomingPointerArg(ret_desc_ptr_slot, 2);
-
-            // Rebuild each argument from the pointer array. Every entry points
-            // to the argument's bytes in the value's layout, so the bytes are
-            // copied into a stack slot and treated exactly as a
-            // freshly-materialized entrypoint argument.
-            const arg_infos_start = self.scratch_arg_infos.top();
-            defer self.scratch_arg_infos.clearFrom(arg_infos_start);
-            const param_slots = try self.allocator.alloc(?i32, param_refs.len);
-            defer self.allocator.free(param_slots);
-            for (0..GuardedList.borrowLen(param_refs)) |i| {
-                const param_ref = GuardedList.at(param_refs, i);
-                const arg_layout = self.localLayout(param_ref);
-                const slot_size = self.entrypointParamSlotSize(arg_layout);
-                if (slot_size == 0) {
-                    param_slots[i] = null;
-                    try self.scratch_arg_infos.append(.{
-                        .loc = .{ .immediate_i64 = 0 },
-                        .layout_idx = arg_layout,
-                        .num_regs = 0,
-                    });
-                    continue;
-                }
-
-                const slot_offset = self.codegen.allocStackSlot(@intCast(slot_size));
-                param_slots[i] = slot_offset;
-                const ptr_reg = try self.allocTempGeneral();
-                try self.emitLoad(.w64, ptr_reg, frame_ptr, args_ptr_slot);
-                try self.emitLoad(.w64, ptr_reg, ptr_reg, @intCast(i * 8));
-                try self.copyBytesFromMemToStackOffset(
-                    ptr_reg,
-                    0,
-                    slot_offset,
-                    self.getLayoutSize(arg_layout),
-                    slot_size,
-                );
-                self.codegen.freeGeneral(ptr_reg);
-
-                const loc = self.stackLocationForLayout(arg_layout, slot_offset);
-                try self.scratch_arg_infos.append(.{
-                    .loc = loc,
-                    .layout_idx = arg_layout,
-                    .num_regs = self.calcArgRegCount(loc, arg_layout),
-                });
-            }
-
-            const arg_infos = self.scratch_arg_infos.sliceFromStart(arg_infos_start);
-            var runtime_ret_desc_slot: ?i32 = null;
-            const result_loc = try self.callCompiledOffsetWithArgInfos(
-                compiled,
-                arg_infos,
-                proc_spec.ret_layout,
-                &runtime_ret_desc_slot,
-            );
-
-            if (self.getLayoutSize(proc_spec.ret_layout) > 0) {
-                const ret_ptr_reg = try self.allocTempGeneral();
-                try self.emitLoad(.w64, ret_ptr_reg, frame_ptr, ret_ptr_slot);
-                try self.storeResultToSavedPtr(result_loc, proc_spec.ret_layout, ret_ptr_reg);
-                self.codegen.freeGeneral(ret_ptr_reg);
-            }
-
-            try self.emitBoxyDictThunkReturnDesc(
-                proc_id,
-                ret_desc_ptr_slot,
-                runtime_ret_desc_slot,
-                param_refs,
-                param_slots,
-            );
-        }
-
-        fn paramSlotForLocal(
-            param_refs: lir.LirStore.StoreSpanBorrow(lir.LIR.LocalId, "local_ids"),
-            param_slots: []const ?i32,
-            local: lir.LIR.LocalId,
-        ) ?i32 {
-            for (0..GuardedList.borrowLen(param_refs)) |i| {
-                if (GuardedList.at(param_refs, i) == local) return param_slots[i];
-            }
-            return null;
-        }
-
-        fn emitBoxyDictThunkReturnDesc(
-            self: *Self,
-            proc_id: lir.LIR.LirProcSpecId,
-            ret_desc_ptr_slot: i32,
-            runtime_ret_desc_slot: ?i32,
-            param_refs: lir.LirStore.StoreSpanBorrow(lir.LIR.LocalId, "local_ids"),
-            param_slots: []const ?i32,
-        ) Allocator.Error!void {
-            const proc = self.store.getProcSpec(proc_id);
-            if (builtin.mode == .debug and (runtime_ret_desc_slot != null) != (proc.runtime_ret_desc != null)) {
-                base.invariant(
-                    "Dev/codegen invariant violated: dictionary thunk runtime return descriptor slot disagreed with proc {d} ABI",
-                    .{@backingInt(proc_id)},
-                );
-            }
-            const desc_value_slot: ?i32 = if (runtime_ret_desc_slot) |slot|
-                slot
-            else if (proc.ret_desc) |desc_ref|
-                switch (desc_ref) {
-                    .static => try self.boxyDescRefToSlot(desc_ref),
-                    .local => |local| paramSlotForLocal(param_refs, param_slots, local) orelse
-                        base.invariant("{s}", .{"Dev/codegen invariant violated: dictionary thunk return descriptor was not a procedure parameter"}),
-                    .runtime, .dict_method_hidden => base.invariant(
-                        "Dev/codegen invariant violated: runtime boxy desc ref in dictionary thunk return",
-                        .{},
-                    ),
-                }
-            else
-                null;
-
-            const desc_ptr_reg = try self.allocTempGeneral();
-            try self.emitLoad(.w64, desc_ptr_reg, frame_ptr, ret_desc_ptr_slot);
-            const value_reg = try self.allocTempGeneral();
-            if (desc_value_slot) |slot| {
-                try self.emitLoad(.w64, value_reg, frame_ptr, slot);
-            } else {
-                try self.codegen.emitLoadImm(value_reg, 0);
-            }
-            try self.emitStore(.w64, desc_ptr_reg, 0, value_reg);
-            self.freeGenerals(.{ value_reg, desc_ptr_reg });
-        }
-
-        /// Emit a `roc_boxy_register_erased_proc` call recording an erased
-        /// worker's return layout, argument layouts, and capture metadata
-        /// under its runtime code address, the value stored at an erased
-        /// callable's function-pointer field.
-        fn emitErasedProcRegistration(self: *Self, proc_id: lir.LIR.LirProcSpecId, metadata_offset: u32, capture_prefix_size: u32) Allocator.Error!void {
-            const proc_spec = self.store.getProcSpec(proc_id);
-            const proc = try self.compiledProcForId(proc_id);
-            const addr_reg = try self.allocTempGeneral();
-            if (proc.code_start == unresolved_proc_code_start)
-                try self.emitPendingProcAddress(proc_id, addr_reg)
-            else
-                try self.emitInternalCodeAddress(.{ .proc = proc.id }, proc.code_start, addr_reg);
-            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-            defer builder.deinit();
-            var runtime_regs: RuntimeRefRegs = .{};
-            try builder.addRegArg(addr_reg);
-            try self.addRuntimeLayoutArg(&builder, &runtime_regs, self.runtimeRepresentationLayoutIdx(proc_spec.ret_layout));
-            try builder.addImmArg(metadata_offset);
-            try self.addErasedArgLayoutsArgs(&builder, &runtime_regs, proc_spec.erased_arg_layouts);
-            try builder.addImmArg(proc_spec.erased_arg_desc_offsets.start);
-            try builder.addImmArg(proc_spec.erased_arg_desc_offsets.len);
-            try builder.addImmArg(capture_prefix_size);
-            try self.callBoxyBuiltin(&builder, .register_erased_proc);
-            runtime_regs.release(self);
-            self.codegen.freeGeneral(addr_reg);
-        }
-
-        /// Emit `roc_boxy_register_proc` calls that bind each dictionary worker
-        /// procedure to its dispatch thunk, and register each erased worker
-        /// whose callable values were frozen into static data, which no packing
-        /// statement registers. Emitted at entrypoint startup after the boxy
-        /// runtime is installed so the runtime's tables are populated before
-        /// any dictionary dispatch or erased call.
-        fn emitBoxyDictProcRegistrations(self: *Self) Allocator.Error!void {
-            // In identity order, which no cache hit changes, unlike the
-            // program's procedure numbering.
-            var frozen_workers = std.ArrayList(lir.LIR.LirProcSpecId).empty;
-            defer frozen_workers.deinit(self.allocator);
-            for (self.store.getProcSpecs(), 0..) |proc_spec, index| {
-                if (proc_spec.static_erased_capture_layout == null) continue;
-                try frozen_workers.append(self.allocator, @fromBackingInt(@intCast(index)));
-            }
-            std.mem.sort(lir.LIR.LirProcSpecId, frozen_workers.items, self.store, struct {
-                fn before(store: @TypeOf(self.store), a: lir.LIR.LirProcSpecId, b: lir.LIR.LirProcSpecId) bool {
-                    return std.mem.lessThan(u8, &store.getProcSpec(a).identity.bytes, &store.getProcSpec(b).identity.bytes);
-                }
-            }.before);
-            for (frozen_workers.items) |proc_id| {
-                const capture_layout = self.store.getProcSpec(proc_id).static_erased_capture_layout.?;
-                // A frozen value reserves the program's capture prefix, like
-                // one this code packs, before its captures and metadata.
-                const capture_prefix_size: u32 = self.erased_capture_prefix;
-                const capture_size = capture_prefix_size + self.getLayoutSize(capture_layout);
-                try self.emitErasedProcRegistration(proc_id, @intCast(builtins.erased_callable.compilerMetadataOffset(capture_size)), capture_prefix_size);
-            }
-            for (self.boxy_worker_procs) |proc_id| {
-                const proc_index = @backingInt(proc_id);
-                const thunk_offset = self.boxy_dict_thunks.get(proc_index) orelse {
-                    base.invariant("Dev/codegen invariant violated: Boxy worker proc {d} had no generated dispatch thunk", .{proc_index});
-                };
-                const proc = self.store.getProcSpec(proc_id);
-                const ret_layout = self.runtimeRepresentationLayoutIdx(proc.ret_layout);
-
-                const addr_reg = try self.allocTempGeneral();
-                try self.emitInternalCodeAddress(.{ .boxy_thunk = proc_id }, thunk_offset, addr_reg);
-                var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-                defer builder.deinit();
-                var runtime_regs: RuntimeRefRegs = .{};
-                try builder.addImmArg(@intCast(proc_index));
-                try builder.addRegArg(addr_reg);
-                try self.addRuntimeLayoutArg(&builder, &runtime_regs, ret_layout);
-                try builder.addImmArg(@bitCast(proc.rc_borrowed_params));
-                try builder.addImmArg(if (proc.rc_ret_borrowed) 1 else 0);
-                try builder.addImmArg(@bitCast(proc.rc_ret_lenders));
-                try self.callBoxyBuiltin(&builder, .register_proc);
-                runtime_regs.release(self);
-                self.codegen.freeGeneral(addr_reg);
-            }
-        }
-
-        const EntrypointArgOrder = struct {
-            index: usize,
-            alignment: u32,
-            size: u32,
-        };
-
-        fn computeEntrypointArgOffsets(self: *Self, arg_layouts: []const layout.Idx, offsets: []u32) Allocator.Error!void {
-            std.debug.assert(arg_layouts.len == offsets.len);
-
-            var ordered = try self.allocator.alloc(EntrypointArgOrder, arg_layouts.len);
-            defer self.allocator.free(ordered);
-
-            for (arg_layouts, 0..) |arg_layout, i| {
-                const size_align = self.layout_store.layoutSizeAlign(self.layout_store.getLayout(arg_layout));
-                ordered[i] = .{
-                    .index = i,
-                    .alignment = @intCast(size_align.alignment.toByteUnits()),
-                    .size = size_align.size,
-                };
-            }
-
-            const SortCtx = struct {
-                fn lessThan(_: void, lhs: EntrypointArgOrder, rhs: EntrypointArgOrder) bool {
-                    if (lhs.alignment != rhs.alignment) return lhs.alignment > rhs.alignment;
-                    return lhs.index < rhs.index;
-                }
-            };
-
-            std.mem.sort(EntrypointArgOrder, ordered, {}, SortCtx.lessThan);
-
-            var current_offset: u32 = 0;
-            for (ordered) |arg| {
-                current_offset = std.mem.alignForward(u32, current_offset, arg.alignment);
-                offsets[arg.index] = current_offset;
-                current_offset += arg.size;
-            }
+        /// Offsets of the arguments in the buffer an entrypoint wrapper receives,
+        /// laid out as the LLVM backend's host-facing wrapper writes it.
+        fn computeEntrypointArgOffsets(self: *Self, arg_layouts: []const layout.Idx, offsets: []u32) void {
+            layout.entrypoint_args.computeOffsets(self.layout_store, arg_layouts, offsets);
         }
 
         fn entrypointParamSlotSize(self: *Self, layout_idx: layout.Idx) u32 {
@@ -22468,7 +22982,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
             const arg_offsets = try self.allocator.alloc(u32, arg_layouts.len);
             defer self.allocator.free(arg_offsets);
-            try self.computeEntrypointArgOffsets(arg_layouts, arg_offsets);
+            self.computeEntrypointArgOffsets(arg_layouts, arg_offsets);
 
             for (arg_layouts, 0..) |arg_layout, i| {
                 const slot_size = self.entrypointParamSlotSize(arg_layout);
@@ -22506,31 +23020,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             compiled: CompiledProc,
             arg_infos: []const ArgInfo,
             ret_layout: layout.Idx,
-            runtime_desc_slot_out: ?*?i32,
         ) Allocator.Error!ValueLocation {
-            const has_runtime_ret_desc = self.store.getProcSpecImmediate(compiled.id).runtime_ret_desc != null;
-            var runtime_desc_result_slot: ?i32 = null;
-            const call_arg_infos: []const ArgInfo = if (has_runtime_ret_desc) blk: {
-                const combined = try self.allocator.alloc(ArgInfo, arg_infos.len + 1);
-                @memcpy(combined[0..arg_infos.len], arg_infos);
-
-                const result_slot = self.codegen.allocStackSlot(8);
-                runtime_desc_result_slot = result_slot;
-                const pointer_slot = self.codegen.allocStackSlot(8);
-                const pointer_reg = try self.allocTempGeneral();
-                try self.emitLeaStack(pointer_reg, result_slot);
-                try self.emitStore(.w64, frame_ptr, pointer_slot, pointer_reg);
-                self.codegen.freeGeneral(pointer_reg);
-                combined[arg_infos.len] = .{
-                    .loc = self.stackLocationForLayout(.opaque_ptr, pointer_slot),
-                    .layout_idx = .opaque_ptr,
-                    .num_regs = 1,
-                };
-                break :blk combined;
-            } else arg_infos;
-            defer if (has_runtime_ret_desc) self.allocator.free(call_arg_infos);
-            if (runtime_desc_slot_out) |out| out.* = runtime_desc_result_slot;
-
             const needs_ret_ptr = self.needsInternalReturnByPointer(ret_layout);
             const ret_buffer_offset = if (needs_ret_ptr) blk: {
                 const runtime_ret_layout = self.runtimeRepresentationLayoutIdx(ret_layout);
@@ -22538,16 +23028,16 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 break :blk self.codegen.allocStackSlot(size);
             } else 0;
 
-            const pbp_plan = try self.computePassByPtrPlan(call_arg_infos, if (needs_ret_ptr) 1 else 0);
+            const pbp_plan = try self.computePassByPtrPlan(arg_infos, if (needs_ret_ptr) 1 else 0);
             defer self.scratch_pass_by_ptr.clearFrom(pbp_plan.start);
 
-            const placed_call = try self.placeCallArguments(call_arg_infos, .{
+            const placed_call = try self.placeCallArguments(arg_infos, .{
                 .needs_ret_ptr = needs_ret_ptr,
                 .ret_buffer_offset = ret_buffer_offset,
                 .pass_by_ptr = pbp_plan.slice,
                 .callee_owns_block = true,
             });
-            try self.emitCallToOffset(.{ .proc = compiled.id }, compiled.code_start);
+            try self.emitCallToOffset(.{ .proc = compiled.id }, compiled.code_start.get().?);
 
             if (placed_call.stack_spill_size > 0) {
                 try self.emitAddStackPtr(placed_call.stack_spill_size);
@@ -22601,19 +23091,14 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             incoming_stack_copies: *std.ArrayList(EntryStackCopy),
         ) Allocator.Error!void {
             const compiled = try self.compiledProcForId(entry_proc);
-            if (compiled.code_start == unresolved_proc_code_start) {
+            if (compiled.code_start == .none) {
                 base.invariant(
                     "entrypoint proc {d} was not compiled before wrapper generation",
                     .{@backingInt(entry_proc)},
                 );
             }
 
-            const abi_target: layout.abi.Target = if (comptime target.toCpuArch() == .aarch64)
-                layout.abi.aarch64Target(target.toOsTag())
-            else if (comptime roc_target.isWindows())
-                .x86_64_windows
-            else
-                .x86_64_sysv;
+            const abi_target: layout.abi.Target = comptime machine_abi.cAbi();
             var arena_state = base.SingleThreadArena.init(self.allocator);
             defer arena_state.deinit();
             const lowered = layout.abi.lower(arena_state.allocator(), self.layout_store, abi_target, arg_layouts, ret_layout, false) catch return error.OutOfMemory;
@@ -22624,10 +23109,13 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
             // Capture the sret pointer before anything else can clobber it.
             if (lowered.ret == .indirect) {
-                if (comptime target.toCpuArch() == .aarch64) {
-                    try self.codegen.emit.movRegReg(.w64, sret_reg, .XR);
-                } else {
-                    try self.codegen.emit.movRegReg(.w64, sret_reg, int_param_regs[0]);
+                switch (isa) {
+                    .aarch64 => {
+                        try self.codegen.emit.movRegReg(.w64, sret_reg, .XR);
+                    },
+                    .x86_64 => {
+                        try self.codegen.emit.movRegReg(.w64, sret_reg, int_param_regs[0]);
+                    },
                 }
             }
 
@@ -22759,44 +23247,37 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 }
             }
 
-            // Install the process-global boxy runtime from the embedded sidecar
-            // before running the proc. Every incoming argument is already spilled
-            // to the frame, so this C-ABI call preserves the entrypoint's live
-            // state. The
-            // call is idempotent, so emitting it per entrypoint is safe.
-            if (self.boxy_runtime_used) {
-                try self.emitBoxyRuntimeInit();
-                try self.emitBoxyDictProcRegistrations();
-            }
-
             // Pass 2: x86_64 reads the caller's stack slots at a fixed frame
             // offset, so its copies happen here in the body. (On aarch64 the
             // offset depends on the final frame size; those copies are emitted
             // by emitEntryIncomingStackCopies right after the prologue.)
-            if (comptime target.toCpuArch() == .x86_64) {
-                for (incoming_stack_copies.items) |copy| {
-                    const src_off = incoming_stack_arg_base_offset + @as(i32, @intCast(copy.incoming_byte_offset));
-                    switch (copy.kind) {
-                        .value => |width| {
-                            const register_width: x86_64.RegisterWidth = switch (width) {
-                                1 => .w8,
-                                2 => .w16,
-                                4 => .w32,
-                                8 => .w64,
-                                else => base.invariant("LIR/codegen invariant violated: entry stack copy has width {d}", .{width}),
-                            };
-                            try self.codegen.emit.movRegMem(register_width, scratch_reg, frame_ptr, src_off);
-                            try self.codegen.emit.movMemReg(register_width, frame_ptr, copy.dest_off, scratch_reg);
-                        },
-                        .deref => |size| {
-                            try self.emitLoad(.w64, scratch_reg, frame_ptr, src_off);
-                            const temp_reg = try self.allocTempGeneral();
-                            try self.copyChunked(temp_reg, scratch_reg, 0, frame_ptr, copy.dest_off, size);
-                            self.codegen.freeGeneral(temp_reg);
-                        },
+            switch (isa) {
+                .x86_64 => {
+                    for (incoming_stack_copies.items) |copy| {
+                        const src_off = incoming_stack_arg_base_offset + @as(i32, @intCast(copy.incoming_byte_offset));
+                        switch (copy.kind) {
+                            .value => |width| {
+                                const register_width: x86_64.RegisterWidth = switch (width) {
+                                    1 => .w8,
+                                    2 => .w16,
+                                    4 => .w32,
+                                    8 => .w64,
+                                    else => base.invariant("LIR/codegen invariant violated: entry stack copy has width {d}", .{width}),
+                                };
+                                try self.codegen.emit.movRegMem(register_width, scratch_reg, frame_ptr, src_off);
+                                try self.codegen.emit.movMemReg(register_width, frame_ptr, copy.dest_off, scratch_reg);
+                            },
+                            .deref => |size| {
+                                try self.emitLoad(.w64, scratch_reg, frame_ptr, src_off);
+                                const temp_reg = try self.allocTempGeneral();
+                                try self.copyChunked(temp_reg, scratch_reg, 0, frame_ptr, copy.dest_off, size);
+                                self.codegen.freeGeneral(temp_reg);
+                            },
+                        }
                     }
-                }
-                incoming_stack_copies.clearRetainingCapacity();
+                    incoming_stack_copies.clearRetainingCapacity();
+                },
+                .aarch64 => {},
             }
 
             // Dereference indirectly-passed arguments whose pointers were
@@ -22810,7 +23291,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             }
 
             const arg_infos = self.scratch_arg_infos.sliceFromStart(arg_infos_start);
-            const result_loc = try self.callCompiledOffsetWithArgInfos(compiled, arg_infos, ret_layout, null);
+            const result_loc = try self.callCompiledOffsetWithArgInfos(compiled, arg_infos, ret_layout);
 
             switch (lowered.ret) {
                 .none => {},
@@ -22819,8 +23300,11 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                         try self.storeResultToSavedPtr(result_loc, ret_layout, sret_reg);
                     }
                     // Both SysV and Win64 require the sret pointer back in RAX.
-                    if (comptime target.toCpuArch() == .x86_64) {
-                        try self.codegen.emit.movRegReg(.w64, .RAX, sret_reg);
+                    switch (isa) {
+                        .x86_64 => {
+                            try self.codegen.emit.movRegReg(.w64, .RAX, sret_reg);
+                        },
+                        .aarch64 => {},
                     }
                 },
                 .registers => |registers| {
@@ -22852,44 +23336,50 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
         /// Store an incoming float argument register into the frame.
         fn emitEntryFloatStore(self: *Self, dest_off: i32, freg: FloatReg, size: u8) Allocator.Error!void {
-            if (comptime target.toCpuArch() == .aarch64) {
-                switch (size) {
-                    4 => try self.codegen.emitStoreStackF32(dest_off, freg),
-                    8 => try self.codegen.emitStoreStackF64(dest_off, freg),
-                    16 => try self.codegen.emitStoreStackV128(dest_off, freg),
-                    else => base.invariant("LIR/codegen invariant violated: entry float argument has size {d}", .{size}),
-                }
-            } else {
-                switch (size) {
-                    4 => try self.codegen.emit.movssMemReg(frame_ptr, dest_off, freg),
-                    8 => try self.codegen.emit.movsdMemReg(frame_ptr, dest_off, freg),
-                    16 => try self.codegen.emit.movdquMemReg(frame_ptr, dest_off, freg),
-                    else => base.invariant("LIR/codegen invariant violated: entry float argument has size {d}", .{size}),
-                }
+            switch (isa) {
+                .aarch64 => {
+                    switch (size) {
+                        4 => try self.codegen.emitStoreStackF32(dest_off, freg),
+                        8 => try self.codegen.emitStoreStackF64(dest_off, freg),
+                        16 => try self.codegen.emitStoreStackV128(dest_off, freg),
+                        else => base.invariant("LIR/codegen invariant violated: entry float argument has size {d}", .{size}),
+                    }
+                },
+                .x86_64 => {
+                    switch (size) {
+                        4 => try self.codegen.emit.movssMemReg(frame_ptr, dest_off, freg),
+                        8 => try self.codegen.emit.movsdMemReg(frame_ptr, dest_off, freg),
+                        16 => try self.codegen.emit.movdquMemReg(frame_ptr, dest_off, freg),
+                        else => base.invariant("LIR/codegen invariant violated: entry float argument has size {d}", .{size}),
+                    }
+                },
             }
         }
 
         /// Load C-ABI float return piece `index` from the frame into the
         /// float return register sequence (V0..V3 / XMM0..XMM1).
         fn emitEntryFloatLoad(self: *Self, src_off: i32, index: usize, size: u8) Allocator.Error!void {
-            if (comptime target.toCpuArch() == .aarch64) {
-                const fregs = [_]FloatReg{ .V0, .V1, .V2, .V3 };
-                const freg = fregs[index];
-                switch (size) {
-                    4 => try self.codegen.emitLoadStackF32(freg, src_off),
-                    8 => try self.codegen.emitLoadStackF64(freg, src_off),
-                    16 => try self.codegen.emitLoadStackV128(freg, src_off),
-                    else => base.invariant("LIR/codegen invariant violated: entry float return piece has size {d}", .{size}),
-                }
-            } else {
-                const fregs = [_]FloatReg{ .XMM0, .XMM1 };
-                const freg = fregs[index];
-                switch (size) {
-                    4 => try self.codegen.emit.movssRegMem(freg, frame_ptr, src_off),
-                    8 => try self.codegen.emit.movsdRegMem(freg, frame_ptr, src_off),
-                    16 => try self.codegen.emit.movdquRegMem(freg, frame_ptr, src_off),
-                    else => base.invariant("LIR/codegen invariant violated: entry float return piece has size {d}", .{size}),
-                }
+            switch (isa) {
+                .aarch64 => {
+                    const fregs = [_]FloatReg{ .V0, .V1, .V2, .V3 };
+                    const freg = fregs[index];
+                    switch (size) {
+                        4 => try self.codegen.emitLoadStackF32(freg, src_off),
+                        8 => try self.codegen.emitLoadStackF64(freg, src_off),
+                        16 => try self.codegen.emitLoadStackV128(freg, src_off),
+                        else => base.invariant("LIR/codegen invariant violated: entry float return piece has size {d}", .{size}),
+                    }
+                },
+                .x86_64 => {
+                    const fregs = [_]FloatReg{ .XMM0, .XMM1 };
+                    const freg = fregs[index];
+                    switch (size) {
+                        4 => try self.codegen.emit.movssRegMem(freg, frame_ptr, src_off),
+                        8 => try self.codegen.emit.movsdRegMem(freg, frame_ptr, src_off),
+                        16 => try self.codegen.emit.movdquRegMem(freg, frame_ptr, src_off),
+                        else => base.invariant("LIR/codegen invariant violated: entry float return piece has size {d}", .{size}),
+                    }
+                },
             }
         }
 
@@ -22897,9 +23387,12 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         /// area into the frame. Emitted right after the prologue on aarch64,
         /// where that area begins at [fp + frame_total].
         fn emitEntryIncomingStackCopies(self: *Self, copies: []const EntryStackCopy, frame_total: i32) Allocator.Error!void {
-            if (comptime target.toCpuArch() != .aarch64) {
-                std.debug.assert(copies.len == 0);
-                return;
+            switch (isa) {
+                .x86_64 => {
+                    std.debug.assert(copies.len == 0);
+                    return;
+                },
+                .aarch64 => {},
             }
             for (copies) |copy| {
                 const src_off = frame_total + @as(i32, @intCast(copy.incoming_byte_offset));
@@ -22950,7 +23443,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             args_ptr_reg: GeneralReg,
         ) Allocator.Error!void {
             const compiled = try self.compiledProcForId(entry_proc);
-            if (compiled.code_start == unresolved_proc_code_start) {
+            if (compiled.code_start == .none) {
                 base.invariant(
                     "entrypoint proc {d} was not compiled before wrapper generation",
                     .{@backingInt(entry_proc)},
@@ -22958,7 +23451,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             }
 
             const arg_infos = try self.materializeEntrypointArgInfos(arg_layouts, args_ptr_reg);
-            const result_loc = try self.callCompiledOffsetWithArgInfos(compiled, arg_infos, ret_layout, null);
+            const result_loc = try self.callCompiledOffsetWithArgInfos(compiled, arg_infos, ret_layout);
             if (self.getLayoutSize(ret_layout) > 0) {
                 try self.storeResultToSavedPtr(result_loc, ret_layout, ret_ptr_reg);
             }
@@ -22967,12 +23460,15 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         /// Emit a jump placeholder (will be patched later).
         /// Returns the patch location for use with patchJump.
         fn emitJumpPlaceholder(self: *Self) Allocator.Error!usize {
-            if (comptime target.toCpuArch() == .aarch64) {
-                return try self.codegen.emitJump();
-            } else {
-                const patch_loc = self.codegen.currentOffset() + 1; // after E9 opcode
-                try self.codegen.emit.jmp(0);
-                return patch_loc;
+            switch (isa) {
+                .aarch64 => {
+                    return try self.codegen.emitJump();
+                },
+                .x86_64 => {
+                    const patch_loc = self.codegen.currentOffset() + 1; // after E9 opcode
+                    try self.codegen.emit.jmp(0);
+                    return patch_loc;
+                },
             }
         }
 
@@ -23020,6 +23516,23 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             return self.codegen.getCode();
         }
 
+        /// Free what only linking the finished image reads, once a linker
+        /// has copied it into an executable mapping (`HostSplice.link`): the
+        /// code bytes, their relocations, and the symbol declarations those
+        /// name, which may borrow names the image's other inputs own. The
+        /// tables mapping an offset of the mapped code back to its
+        /// procedure, statement, and failure stay. The generator emits and
+        /// links nothing afterwards.
+        pub fn releaseLinkedCode(self: *Self) void {
+            self.assertImageFinished();
+            const emit = &self.codegen.emit;
+            emit.buf.clearAndFree(emit.allocator);
+            emit.relocs.clearAndFree(emit.allocator);
+            self.codegen.relocations.clearAndFree(self.codegen.allocator);
+            self.codegen.symbols.deinit(self.codegen.allocator);
+            self.codegen.symbols = .{};
+        }
+
         /// Get generated callable ranges for dynamic unwind registration.
         pub fn getUnwindFunctions(self: *const Self) []const coff.FunctionInfo {
             return self.unwind_functions.items;
@@ -23033,7 +23546,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             try self.logBranchIsland(island_start);
         }
 
-        /// Every range of the code buffer with its producer, in emission order.
         pub fn codeRegions(self: *const Self) []const CodeRegion {
             return self.code_regions.items;
         }
@@ -23046,11 +23558,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         /// Code offset of a compiled RC helper by its encoded key.
         pub fn compiledRcHelperOffset(self: *const Self, key: u64) ?usize {
             return self.compiled_rc_helpers.get(key);
-        }
-
-        /// Code offset of a Boxy dictionary thunk by the proc it dispatches to.
-        pub fn boxyThunkOffset(self: *const Self, proc_id: lir.LIR.LirProcSpecId) ?usize {
-            return self.boxy_dict_thunks.get(@backingInt(proc_id));
         }
 
         /// Name of an interned symbol.
@@ -23076,7 +23583,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
         /// Append a previously compiled region's bytes and register it exactly
         /// as compiling it here would have: registry entry, RC helper offset,
-        /// thunk offset, unwind record, and region log. Returns the region's
+        /// unwind record, and region log. Returns the region's
         /// start offset. References inside the bytes still point at their old
         /// targets until `patchAssembledRef` re-resolves them.
         pub fn appendAssembledRegion(
@@ -23087,10 +23594,13 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             frame: ?AssembledFrame,
         ) Allocator.Error!usize {
             self.assertImageOpen();
-            if (comptime target.toCpuArch() == .aarch64) {
-                const island_start = self.codegen.currentOffset();
-                try self.codegen.prepareForAppend(bytes.len);
-                try self.logBranchIsland(island_start);
+            switch (isa) {
+                .aarch64 => {
+                    const island_start = self.codegen.currentOffset();
+                    try self.codegen.prepareForAppend(bytes.len);
+                    try self.logBranchIsland(island_start);
+                },
+                .x86_64 => {},
             }
             const start = self.codegen.currentOffset();
             try self.codegen.emit.buf.appendSlice(self.allocator, bytes);
@@ -23101,7 +23611,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     const frame_info = frame orelse base.invariant("LIR/codegen invariant violated: assembled proc region has no frame", .{});
                     try self.proc_registry.put(@backingInt(proc_id), .{
                         .id = proc_id,
-                        .code_start = start,
+                        .code_start = .some(std.math.cast(u32, start) orelse return error.OutOfMemory),
                         .code_end = end,
                         .name = proc.name,
                         .args = proc.args,
@@ -23114,8 +23624,7 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                     });
                 },
                 .rc_helper => |key| try self.recordCompiledRcHelper(key, start + entry),
-                .boxy_thunk => |proc_id| try self.boxy_dict_thunks.put(@backingInt(proc_id), start + entry),
-                .entrypoint, .message_pool_run, .branch_island, .hosted_stub, .spliced_proc, .spliced_boxy_thunk, .spliced_helper => {},
+                .entrypoint, .message_pool_run, .branch_island, .hosted_stub, .spliced_proc, .spliced_helper => {},
             }
             if (frame) |frame_info| {
                 try self.recordUnwindFunction(
@@ -23146,31 +23655,36 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             if (!gop.found_existing) gop.value_ptr.* = entry;
         }
 
-        /// Remember the source location a procedure placed from an artifact
-        /// set carries; the first placement of an identity wins, as for its
-        /// code.
-        pub fn registerAssembledProcLoc(self: *Self, identity: lir.ProcIdentity, loc: base.SourceLoc) Allocator.Error!void {
-            const gop = try self.assembled_proc_locs.getOrPut(self.allocator, identity);
-            if (!gop.found_existing) gop.value_ptr.* = loc;
+        /// Where a procedure placed from an excerpt set came from in the
+        /// source: its location and its source name, empty when it has none.
+        pub const AssembledProcSource = struct {
+            loc: base.SourceLoc,
+            name: []const u8,
+        };
+
+        /// Remember the source location and name a procedure placed from an
+        /// excerpt set carries; the first placement of an identity wins, as
+        /// for its code. The name is copied.
+        pub fn registerAssembledProcSource(self: *Self, identity: lir.ProcIdentity, loc: base.SourceLoc, name: []const u8) Allocator.Error!void {
+            const gop = try self.assembled_proc_sources.getOrPut(self.allocator, identity);
+            if (gop.found_existing) return;
+            gop.value_ptr.* = .{ .loc = loc, .name = "" };
+            gop.value_ptr.name = try self.allocator.dupe(u8, name);
         }
 
-        /// The source location a procedure placed from an artifact set
-        /// carries, when one was placed.
-        pub fn assembledProcLoc(self: *const Self, identity: lir.ProcIdentity) ?base.SourceLoc {
-            return self.assembled_proc_locs.get(identity);
+        /// The source location and name a procedure placed from an excerpt
+        /// set carries, when one was placed.
+        pub fn assembledProcSource(self: *const Self, identity: lir.ProcIdentity) ?AssembledProcSource {
+            return self.assembled_proc_sources.get(identity);
         }
 
-        pub fn registerAssembledThunk(self: *Self, identity: lir.ProcIdentity, entry: usize) Allocator.Error!void {
-            try self.assembled_thunks.put(self.allocator, identity, entry);
-        }
-
-        /// Thunks and workers share an identity but never a code entry or ABI.
-        pub fn assembledThunkEntry(self: *const Self, identity: lir.ProcIdentity) ?usize {
-            return self.assembled_thunks.get(identity);
+        fn freeAssembledProcNames(self: *Self) void {
+            var sources = self.assembled_proc_sources.valueIterator();
+            while (sources.next()) |source| self.allocator.free(source.name);
         }
 
         /// The queue owns helper names through the generator's symbol table;
-        /// callers may destroy the source artifact immediately after append.
+        /// callers may destroy the source excerpt immediately after append.
         pub fn queueAssembledSymbolicRef(self: *Self, reference: anytype) Allocator.Error!void {
             var owned = SymbolicReference{
                 .site = reference.site,
@@ -23181,7 +23695,6 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 },
                 .target = switch (reference.target) {
                     .proc => |identity| .{ .proc = identity },
-                    .boxy_thunk => |identity| .{ .boxy_thunk = identity },
                     .rc_helper => |name| .{ .rc_helper = name },
                 },
                 .veneer = reference.veneer,
@@ -23190,10 +23703,13 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
                 const symbol = try self.internSymbolName(reference.target.rc_helper, .shared);
                 owned.target = .{ .rc_helper = self.symbolName(symbol) };
             }
-            if (comptime target.toCpuArch() == .aarch64) {
-                if (reference.form == .call) {
-                    try self.codegen.registerAssembledCallVeneer(reference.site, if (reference.veneer) |veneer| @as(usize, veneer) else null);
-                }
+            switch (isa) {
+                .aarch64 => {
+                    if (reference.form == .call) {
+                        try self.codegen.registerAssembledCallVeneer(reference.site, if (reference.veneer) |veneer| @as(usize, veneer) else null);
+                    }
+                },
+                .x86_64 => {},
             }
             try self.assembled_symbolic_refs.append(self.allocator, owned);
         }
@@ -23210,10 +23726,11 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             }
             for (self.assembled_symbolic_refs.items) |reference| {
                 const offset = switch (reference.target) {
-                    .proc => |identity| self.spliced_proc_starts.get(identity),
-                    .boxy_thunk => |identity| self.assembled_thunks.get(identity),
-                    .rc_helper => |name| self.spliced_helper_offsets.get(name),
-                } orelse base.invariant("unresolved independent machine-code fragment target", .{});
+                    .proc => |identity| self.spliced_proc_starts.get(identity) orelse
+                        base.invariant("unresolved independent machine-code fragment target: procedure {s} ({s} reference)", .{ &identity.symbolHex(), @tagName(reference.form) }),
+                    .rc_helper => |name| self.spliced_helper_offsets.get(name) orelse
+                        base.invariant("unresolved independent machine-code fragment target: helper {s}", .{name}),
+                };
                 try self.patchAssembledRef(reference.site, switch (reference.form) {
                     .call => .call,
                     .inline_call => .inline_call,
@@ -23225,13 +23742,19 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
         /// Producer-authored placement metadata; never decode it from bytes.
         pub fn codeRefVeneer(self: *const Self, site: usize) ?usize {
-            if (comptime target.toCpuArch() == .aarch64) return self.codegen.callVeneer(site);
+            switch (isa) {
+                .aarch64 => return self.codegen.callVeneer(site),
+                .x86_64 => {},
+            }
             return null;
         }
 
         pub fn registerAssembledRefVeneer(self: *Self, site: usize, veneer: ?usize) Allocator.Error!void {
-            if (comptime target.toCpuArch() == .aarch64) {
-                try self.codegen.registerAssembledCallVeneer(site, veneer);
+            switch (isa) {
+                .aarch64 => {
+                    try self.codegen.registerAssembledCallVeneer(site, veneer);
+                },
+                .x86_64 => {},
             }
         }
 
@@ -23312,15 +23835,19 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         /// Re-resolve one assembled reference to its target's new offset.
         pub fn patchAssembledRef(self: *Self, site: usize, form: CodeRefForm, ref_target: CodeRefTarget, target_offset: usize) Allocator.Error!void {
             switch (form) {
-                .call => if (comptime target.toCpuArch() == .aarch64) {
-                    try self.codegen.registerAssembledCallSite(site);
-                    try self.patchCallTarget(site, target_offset);
-                } else {
-                    try self.patchCallTarget(site, target_offset);
+                .call => switch (isa) {
+                    .aarch64 => {
+                        try self.codegen.registerAssembledCallSite(site);
+                        try self.patchCallTarget(site, target_offset);
+                    },
+                    .x86_64 => {
+                        try self.patchCallTarget(site, target_offset);
+                    },
                 },
-                .inline_call => if (comptime target.toCpuArch() == .aarch64) {
-                    self.codegen.patchDirectCall(site, target_offset);
-                } else base.invariant("LIR/codegen invariant violated: inline-call references exist only in aarch64 code", .{}),
+                .inline_call => switch (isa) {
+                    .aarch64 => self.codegen.patchDirectCall(site, target_offset),
+                    .x86_64 => base.invariant("LIR/codegen invariant violated: inline-call references exist only in aarch64 code", .{}),
+                },
                 .addr => self.patchInternalCodeAddress(site, target_offset),
             }
             try self.code_refs.append(self.allocator, .{ .site = site, .form = form, .target = ref_target });
@@ -23332,12 +23859,15 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
         pub fn appendAssembledRelocation(self: *Self, relocation: Relocation) Allocator.Error!void {
             const reloc_index: u32 = @intCast(self.codegen.relocations.items.len);
             try self.codegen.relocations.append(self.allocator, relocation);
-            if (comptime target.toCpuArch() == .aarch64) {
-                if (relocation == .linked_function) {
-                    const loc: usize = @intCast(relocation.linked_function.offset);
-                    std.debug.assert(relocation.linked_function.kind == .aarch64_call26);
-                    try self.codegen.registerAssembledExternCall(loc, reloc_index);
-                }
+            switch (isa) {
+                .aarch64 => {
+                    if (relocation == .linked_function) {
+                        const loc: usize = @intCast(relocation.linked_function.offset);
+                        std.debug.assert(relocation.linked_function.kind == .aarch64_call26);
+                        try self.codegen.registerAssembledExternCall(loc, reloc_index);
+                    }
+                },
+                .x86_64 => {},
             }
         }
 
@@ -23354,25 +23884,28 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
 
         /// Detached stubs belong to placement. Embedded stubs stay with their
         /// body's branch so a large body never loses its reachable reservation.
-        pub fn artifactRelocations(self: *Self, allocator: Allocator) Allocator.Error![]Relocation {
+        pub fn excerptRelocations(self: *Self, allocator: Allocator) Allocator.Error![]Relocation {
             const relocations = try allocator.dupe(Relocation, self.getRelocations());
-            if (comptime target.toCpuArch() == .aarch64) {
-                for (self.codegen.extern_stubs.items) |stub| {
-                    const stub_start = relocations[stub.page_relocation].linked_data.offset;
-                    if (self.artifactContainsExternStub(stub.call, stub_start)) continue;
-                    relocations[stub.original_relocation] = .{ .linked_function = .{
-                        .offset = @intCast(stub.call),
-                        .symbol = stub.symbol,
-                        .kind = .aarch64_call26,
-                    } };
-                    relocations[stub.page_relocation] = .retired;
-                    relocations[stub.page_relocation + 1] = .retired;
-                }
+            switch (isa) {
+                .aarch64 => {
+                    for (self.codegen.extern_stubs.items) |stub| {
+                        const stub_start = relocations[stub.page_relocation].linked_data.offset;
+                        if (self.excerptContainsExternStub(stub.call, stub_start)) continue;
+                        relocations[stub.original_relocation] = .{ .linked_function = .{
+                            .offset = @intCast(stub.call),
+                            .symbol = stub.symbol,
+                            .kind = .aarch64_call26,
+                        } };
+                        relocations[stub.page_relocation] = .retired;
+                        relocations[stub.page_relocation + 1] = .retired;
+                    }
+                },
+                .x86_64 => {},
             }
             return relocations;
         }
 
-        fn artifactContainsExternStub(self: *const Self, call: usize, stub_start: u64) bool {
+        fn excerptContainsExternStub(self: *const Self, call: usize, stub_start: u64) bool {
             for (self.code_regions.items) |region| {
                 if (region.kind == .branch_island) continue;
                 if (call >= region.start and call < region.end and
@@ -23381,35 +23914,85 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             return false;
         }
 
+        /// The fields a unit image records for a reference at `site` of
+        /// `form` to `target_offset` that the assembly resolved in place
+        /// (`UnitImage.CodeEdge`): the reference's own field, or for an
+        /// AArch64 call through its veneer, the branch to the veneer and
+        /// the veneer's address sequence.
+        pub fn codeRefEdges(self: *const Self, site: usize, form: CodeRefForm, target_offset: usize) CodeRefEdges {
+            switch (isa) {
+                .aarch64 => switch (form) {
+                    .addr => return .one(.{ .site = site, .target = target_offset, .kind = .pc_sequence, .addend = 0 }),
+                    .inline_call => return .one(.{ .site = site, .target = target_offset, .kind = if (self.codegen.directCallBranches(site)) .branch26 else .pc_sequence, .addend = 0 }),
+                    .call => {
+                        const veneer = self.codegen.callVeneerTaken(site, target_offset) orelse return .one(.{ .site = site, .target = target_offset, .kind = .branch26, .addend = 0 });
+                        return .{ .edges = .{
+                            .{ .site = site, .target = veneer, .kind = .branch26, .addend = 0 },
+                            .{ .site = veneer, .target = target_offset, .kind = .pc_sequence, .addend = 0 },
+                        }, .len = 2 };
+                    },
+                },
+                // A call's and a LEA's displacement is their last 4 bytes,
+                // counting from the end of the instruction.
+                .x86_64 => return .one(.{
+                    .site = site + switch (form) {
+                        .call => @as(usize, 1),
+                        .addr => 3,
+                        .inline_call => unreachable, // only aarch64 direct calls record the inline-call form
+                    },
+                    .target = target_offset,
+                    .kind = .pc32,
+                    .addend = -4,
+                }),
+            }
+        }
+
+        /// The one or two fields of a resolved code reference.
+        pub const CodeRefEdges = struct {
+            edges: [2]UnitImage.CodeEdge,
+            len: u8,
+
+            fn one(edge: UnitImage.CodeEdge) CodeRefEdges {
+                return .{ .edges = .{ edge, undefined }, .len = 1 };
+            }
+
+            pub fn slice(self: *const CodeRefEdges) []const UnitImage.CodeEdge {
+                return self.edges[0..self.len];
+            }
+        };
+
         /// Remove placement-specific stub displacements using producer records.
         /// Clear the placement-specific displacement of a reference at
-        /// `site` in an artifact's `bytes`, and of the in-body veneer it
+        /// `site` in an excerpt's `bytes`, and of the in-body veneer it
         /// goes through, as if it named itself. Placement patches every
-        /// reference again, so an artifact's bytes are then the same however
+        /// reference again, so an excerpt's bytes are then the same however
         /// the buffer it was lifted from was laid out.
-        pub fn normalizeArtifactRefSite(bytes: []u8, site: usize, form: CodeRefForm, veneer: ?usize) void {
-            if (comptime target.toCpuArch() == .aarch64) {
-                const EmitT = aarch64.Emit(target);
-                switch (form) {
-                    .call, .inline_call => {
-                        const word = std.mem.readInt(u32, bytes[site..][0..4], .little);
-                        std.mem.writeInt(u32, bytes[site..][0..4], word & 0xFC000000, .little);
-                    },
-                    .addr => {
-                        const adr_existing = std.mem.readInt(u32, bytes[site..][0..4], .little);
-                        const movz_existing = std.mem.readInt(u32, bytes[site + 4 ..][0..4], .little);
-                        const dst: GeneralReg = @fromBackingInt(@intCast(@as(u5, @truncate(adr_existing & 0x1F))));
-                        const scratch: GeneralReg = @fromBackingInt(@intCast(@as(u5, @truncate(movz_existing & 0x1F))));
-                        writePcRelSelf(bytes, site, EmitT, dst, scratch);
-                    },
-                }
-                if (veneer) |offset| writePcRelSelf(bytes, offset, EmitT, .IP0, .IP1);
-            } else {
-                switch (form) {
-                    .call => @memset(bytes[site + 1 ..][0..4], 0),
-                    .addr => @memset(bytes[site + 3 ..][0..4], 0),
-                    .inline_call => unreachable, // only aarch64 direct calls record the inline-call form
-                }
+        pub fn normalizeExcerptRefSite(bytes: []u8, site: usize, form: CodeRefForm, veneer: ?usize) void {
+            switch (isa) {
+                .aarch64 => {
+                    const EmitT = aarch64.Emit(machine_abi);
+                    switch (form) {
+                        .call, .inline_call => {
+                            const word = std.mem.readInt(u32, bytes[site..][0..4], .little);
+                            std.mem.writeInt(u32, bytes[site..][0..4], word & 0xFC000000, .little);
+                        },
+                        .addr => {
+                            const adr_existing = std.mem.readInt(u32, bytes[site..][0..4], .little);
+                            const movz_existing = std.mem.readInt(u32, bytes[site + 4 ..][0..4], .little);
+                            const dst: GeneralReg = @fromBackingInt(@intCast(@as(u5, @truncate(adr_existing & 0x1F))));
+                            const scratch: GeneralReg = @fromBackingInt(@intCast(@as(u5, @truncate(movz_existing & 0x1F))));
+                            writePcRelSelf(bytes, site, EmitT, dst, scratch);
+                        },
+                    }
+                    if (veneer) |offset| writePcRelSelf(bytes, offset, EmitT, .IP0, .IP1);
+                },
+                .x86_64 => {
+                    switch (form) {
+                        .call => @memset(bytes[site + 1 ..][0..4], 0),
+                        .addr => @memset(bytes[site + 3 ..][0..4], 0),
+                        .inline_call => unreachable, // only aarch64 direct calls record the inline-call form
+                    }
+                },
             }
         }
 
@@ -23423,14 +24006,17 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             for (words, 0..) |word, i| std.mem.writeInt(u32, bytes[loc + i * 4 ..][0..4], word, .little);
         }
 
-        pub fn normalizeArtifactCode(self: *const Self, start: usize, bytes: []u8) void {
-            if (comptime target.toCpuArch() == .aarch64) {
-                for (self.codegen.extern_stubs.items) |stub| {
-                    if (stub.call < start or stub.call >= start + bytes.len) continue;
-                    const stub_start = self.codegen.relocations.items[stub.page_relocation].linked_data.offset;
-                    if (stub_start >= start and stub_start + 12 <= start + bytes.len) continue;
-                    std.mem.writeInt(u32, bytes[stub.call - start ..][0..4], 0x94000000, .little);
-                }
+        pub fn normalizeExcerptCode(self: *const Self, start: usize, bytes: []u8) void {
+            switch (isa) {
+                .aarch64 => {
+                    for (self.codegen.extern_stubs.items) |stub| {
+                        if (stub.call < start or stub.call >= start + bytes.len) continue;
+                        const stub_start = self.codegen.relocations.items[stub.page_relocation].linked_data.offset;
+                        if (stub_start >= start and stub_start + 12 <= start + bytes.len) continue;
+                        std.mem.writeInt(u32, bytes[stub.call - start ..][0..4], 0x94000000, .little);
+                    }
+                },
+                .x86_64 => {},
             }
         }
 
@@ -23440,10 +24026,13 @@ pub fn LirCodeGen(comptime target: RocTarget) type {
             if (self.image_finished) return;
             try self.resolveAssembledSymbolicRefs();
             try self.placeMessagePool();
-            if (comptime target.toCpuArch() == .aarch64) {
-                const island_start = self.codegen.currentOffset();
-                try self.codegen.finishImage();
-                try self.logBranchIsland(island_start);
+            switch (isa) {
+                .aarch64 => {
+                    const island_start = self.codegen.currentOffset();
+                    try self.codegen.finishImage();
+                    try self.logBranchIsland(island_start);
+                },
+                .x86_64 => {},
             }
             self.image_finished = true;
         }
@@ -23484,24 +24073,110 @@ pub const host_lir_codegen_target = RocTarget.detectNative();
 /// Whether this compiler build has a fast native dev backend for the target it
 /// is being compiled to run on.
 ///
-/// 32-bit ARM builds intentionally report false for now. The long-term fix is
-/// for dev builds on those targets to route through LLVM rather than trying to
-/// instantiate a nonexistent fast native backend.
-pub const host_lir_codegen_available =
-    switch (roc_target_mod.classifyCpuArch(host_lir_codegen_target.toCpuArch())) {
-        .x86_64, .aarch64, .aarch64_be => true,
-        .arm, .wasm32, .other => false,
-    };
+/// Asks `isa.host`, not `host_lir_codegen_target`: `detectNative` maps an
+/// unknown architecture (riscv64, powerpc64le, ...) to an x64 target and
+/// big-endian aarch64 to a little-endian one, neither of which this host can
+/// execute. 32-bit ARM builds intentionally report false for now. The long-term
+/// fix is for dev builds on those targets to route through LLVM rather than
+/// trying to instantiate a nonexistent fast native backend.
+pub const host_lir_codegen_available = host_isa != null;
 
 /// Host LirCodeGen for the target this compiler build runs on.
 pub const HostLirCodeGen = if (host_lir_codegen_available)
-    LirCodeGen(host_lir_codegen_target)
+    LirCodeGen(abiOf(host_lir_codegen_target))
 else
     void;
 
 // Tests
 
 const ExecutableMemory = @import("ExecutableMemory.zig").ExecutableMemory;
+
+test "issue 13186: x64mac inline expect site survives unit image construction" {
+    // Exercise the target's emitter, not a handwritten relocation, so the
+    // test also covers a change to the instruction/relocation encoding.
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+    var codegen = try LirCodeGen(abiOf(.x64mac)).init(allocator, &store, &test_state.layout_store, .{}, .default);
+    defer codegen.deinit();
+    try codegen.emitRelocatableExpectSite(.RAX, 7);
+    const writer = @import("ObjectWriter.zig");
+    const symbols = [_]writer.Symbol{.{
+        .name = relocation_mod.expect_site_base_symbol,
+        .offset = 0,
+        .size = 0,
+        .is_global = true,
+        .is_function = false,
+        .is_external = true,
+    }};
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const image = try writer.indexedImageObject(
+        arena.allocator(),
+        .x64mac,
+        codegen.codegen.emit.buf.items,
+        .{},
+        0,
+        &symbols,
+        codegen.codegen.relocations.items,
+        &.{},
+        &.{},
+        null,
+        false,
+    );
+    try std.testing.expectEqual(@as(usize, 1), image.relocs.len);
+    try std.testing.expectEqual(@as(i64, 7), image.relocs[0].addend);
+    try std.testing.expectEqualStrings(relocation_mod.expect_site_base_symbol, image.symbols[image.relocs[0].symbol].name);
+}
+
+test "x86_64 expect sites are zero-extended 32-bit fields in every object format" {
+    const allocator = std.testing.allocator;
+    const writer = @import("ObjectWriter.zig");
+    const symbols = [_]writer.Symbol{.{
+        .name = relocation_mod.expect_site_base_symbol,
+        .offset = 0,
+        .size = 0,
+        .is_global = true,
+        .is_function = false,
+        .is_external = true,
+    }};
+    inline for (.{ .x64mac, .x64linux, .x64win }) |target| {
+        var store = LirStore.init(allocator);
+        defer store.deinit();
+        var test_state = try TestLayoutState.init(allocator);
+        defer test_state.deinit();
+        var codegen = try LirCodeGen(abiOf(target)).init(allocator, &store, &test_state.layout_store, .{}, .default);
+        defer codegen.deinit();
+        // mov eax, imm32 then mov r13d, imm32, which takes a REX.B prefix.
+        try codegen.emitRelocatableExpectSite(.RAX, 0);
+        try codegen.emitRelocatableExpectSite(.R13, std.math.maxInt(u32));
+        const code = codegen.codegen.emit.buf.items;
+        try std.testing.expectEqualSlices(u8, &.{ 0xB8, 0, 0, 0, 0, 0x41, 0xBD, 0xFF, 0xFF, 0xFF, 0xFF }, code);
+
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const image = try writer.indexedImageObject(arena.allocator(), target, code, .{}, 0, &symbols, codegen.codegen.relocations.items, &.{}, &.{}, null, false);
+        var encoded: std.ArrayList(u8) = .empty;
+        defer encoded.deinit(allocator);
+        try writer.generateIndexedObjectFileWithDebug(allocator, target, code, .{}, 0, &symbols, codegen.codegen.relocations.items, &.{}, &.{}, null, &encoded);
+        try std.testing.expectEqual(@as(usize, 2), image.relocs.len);
+        for (image.relocs, [_]u64{ 1, 7 }, [_]i64{ 0, std.math.maxInt(u32) }) |reloc, offset, addend| {
+            try std.testing.expectEqual(UnitImage.RelocKind.abs32, reloc.kind);
+            try std.testing.expectEqual(offset, reloc.offset);
+            try std.testing.expectEqual(addend, reloc.addend);
+            try std.testing.expectEqualStrings(relocation_mod.expect_site_base_symbol, image.symbols[reloc.symbol].name);
+        }
+        // The encoded object reads back into the same image.
+        const options: UnitImage.BuildOptions = .{ .keep_debug = false, .atoms = .whole };
+        const from_bytes = try UnitImage.build(allocator, &.{encoded.items}, options);
+        defer allocator.free(from_bytes);
+        const from_object = try UnitImage.buildObjects(allocator, &.{image}, options);
+        defer allocator.free(from_object);
+        try std.testing.expectEqualSlices(u8, from_object, from_bytes);
+    }
+}
 
 const TestLayoutState = struct {
     layout_store: layout.Store,
@@ -23612,7 +24287,7 @@ fn addNoArgProc(store: *LirStore, body: CFStmtId, ret_layout: layout.Idx) Alloca
         .name = store.freshSyntheticSymbol(),
         .identity = lir.LIR.ProcIdentity.forTest(1),
         .args = LocalSpan.empty(),
-        .body = body,
+        .body = .some(body),
         .ret_layout = ret_layout,
     }, .none);
 }
@@ -23622,7 +24297,7 @@ fn addProc(store: *LirStore, args: []const LocalId, body: CFStmtId, ret_layout: 
         .name = store.freshSyntheticSymbol(),
         .identity = lir.LIR.ProcIdentity.forTest(2),
         .args = try store.addLocalSpan(args),
-        .body = body,
+        .body = .some(body),
         .ret_layout = ret_layout,
     }, .none);
 }
@@ -23630,7 +24305,6 @@ fn addProc(store: *LirStore, args: []const LocalId, body: CFStmtId, ret_layout: 
 /// Test helper: compile `demand` serially in the given order, the way a
 /// non-fragment image lane does, so fragment assembly can be compared against it.
 fn compileProcSpecsInOrder(cg: anytype, demand: []const lir.LIR.LirProcSpecId) Allocator.Error!void {
-    const unresolved_proc_code_start = @TypeOf(cg.*).unresolved_proc_code_start;
     cg.assertImageOpen();
     for (demand) |proc_id| {
         const proc = cg.store.getProcSpec(proc_id);
@@ -23638,7 +24312,7 @@ fn compileProcSpecsInOrder(cg: anytype, demand: []const lir.LIR.LirProcSpecId) A
         if (cg.proc_registry.contains(@backingInt(proc_id))) continue;
         try cg.proc_registry.put(@backingInt(proc_id), .{
             .id = proc_id,
-            .code_start = unresolved_proc_code_start,
+            .code_start = .none,
             .code_end = 0,
             .name = proc.name,
             .args = proc.args,
@@ -23647,18 +24321,20 @@ fn compileProcSpecsInOrder(cg: anytype, demand: []const lir.LIR.LirProcSpecId) A
     for (demand) |proc_id| {
         const proc = cg.store.getProcSpec(proc_id);
         if (cg.proc_registry.get(@backingInt(proc_id))) |registered| {
-            if (registered.code_start != unresolved_proc_code_start) continue;
+            if (registered.code_start != .none) continue;
         }
-        std.debug.assert(!proc.external or proc.c_abi_entry);
-        if (comptime @TypeOf(cg.*).roc_target.toCpuArch() == .aarch64) {
-            try cg.emitBranchIslandIfNeeded();
-            try cg.codegen.compactBranchSites();
+        std.debug.assert(!proc.external);
+        switch (comptime @TypeOf(cg.*).code_abi.isa()) {
+            .aarch64 => {
+                try cg.emitBranchIslandIfNeeded();
+                try cg.codegen.compactBranchSites();
+            },
+            .x86_64 => {},
         }
         try cg.compileProcSpec(proc_id, proc);
     }
     try cg.patchPendingCalls();
     try cg.patchPendingProcAddrs();
-    try cg.generateBoxyDictProcThunks();
 }
 
 fn addLiteralProc(store: *LirStore, value: lir.LiteralValue, ret_layout: layout.Idx) Allocator.Error!lir.LIR.LirProcSpecId {
@@ -23788,7 +24464,7 @@ fn deadTempChainFrameSize(temp_count: u32, step_value: i64) Allocator.Error!u32 
     var test_state = try TestLayoutState.init(allocator);
     defer test_state.deinit();
     const proc = try addDeadTempChainProc(&store, allocator, temp_count, step_value);
-    var codegen = try HostLirCodeGen.init(allocator, &store, &test_state.layout_store, .{}, &.{}, .default);
+    var codegen = try HostLirCodeGen.init(allocator, &store, &test_state.layout_store, .{}, .default);
     defer codegen.deinit();
     try codegen.compileAllProcSpecs(store.getProcSpecs());
     return codegen.proc_registry.get(@backingInt(proc)).?.frame_size;
@@ -23816,7 +24492,7 @@ test "aggregate entrypoint wrappers own independent register scopes" {
     } }, .test_fixture);
     const root = try addNoArgProc(&store, entry, record_layout);
     inline for (.{ RocTarget.x64linux, RocTarget.x64win, RocTarget.arm64mac, RocTarget.arm64win }) |target| {
-        var cg = try LirCodeGen(target).init(allocator, &store, &state.layout_store, .{}, &.{}, .default);
+        var cg = try LirCodeGen(abiOf(target)).init(allocator, &store, &state.layout_store, .{}, .default);
         defer cg.deinit();
         try cg.compileAllProcSpecs(store.getProcSpecs());
         // Reservations in another function are neither available temporaries
@@ -23866,11 +24542,11 @@ test "aggregate parameter copy preserves following argument registers" {
     } }, .test_fixture);
     const root = try addNoArgProc(&store, entry, .u64);
     inline for (.{ RocTarget.x64linux, RocTarget.x64win, RocTarget.arm64mac, RocTarget.arm64win }) |target| {
-        var cg = try LirCodeGen(target).init(allocator, &store, &state.layout_store, .{}, &.{}, .default);
+        var cg = try LirCodeGen(abiOf(target)).init(allocator, &store, &state.layout_store, .{}, .default);
         defer cg.deinit();
         try cg.compileAllProcSpecs(store.getProcSpecs());
     }
-    if (comptime builtin.cpu.arch == .x86_64 or builtin.cpu.arch == .aarch64) {
+    if (comptime host_lir_codegen_available) {
         try std.testing.expectEqual(@as(u64, 42), try runRootU64(&store, &state.layout_store, root, .u64));
     }
 }
@@ -23883,7 +24559,7 @@ test "aggregate copies have bounded native code size at large frame offsets" {
             defer store.deinit();
             var state = try TestLayoutState.init(allocator);
             defer state.deinit();
-            var cg = try LirCodeGen(target).init(allocator, &store, &state.layout_store, .{}, &.{}, .default);
+            var cg = try LirCodeGen(abiOf(target)).init(allocator, &store, &state.layout_store, .{}, .default);
             defer cg.deinit();
             try cg.copyStackRange(0x110000, 0x70000, size);
             try std.testing.expect(cg.codegen.getCode().len < 192);
@@ -23891,27 +24567,30 @@ test "aggregate copies have bounded native code size at large frame offsets" {
             try cg.zeroStackArea(0x110000, size);
             try cg.poisonStackArea(0x110000, size);
             try std.testing.expect(cg.codegen.currentOffset() - before_fill < 256);
-            if (comptime target.toCpuArch() == .aarch64) {
-                const before_entry = cg.codegen.currentOffset();
-                const free_general = cg.codegen.free_general;
-                const saved_mask = cg.codegen.callee_saved_used;
-                const stack_offset = cg.codegen.stack_offset;
-                try cg.emitEntryIncomingStackCopies(&.{.{
-                    .dest_off = 0x110000,
-                    .incoming_byte_offset = 64,
-                    .kind = .{ .deref = size },
-                }}, 0x70000);
-                try std.testing.expect(cg.codegen.currentOffset() - before_entry < 192);
-                try std.testing.expectEqual(free_general, cg.codegen.free_general);
-                try std.testing.expectEqual(saved_mask, cg.codegen.callee_saved_used);
-                try std.testing.expectEqual(stack_offset, cg.codegen.stack_offset);
+            switch (comptime isaOf(target)) {
+                .aarch64 => {
+                    const before_entry = cg.codegen.currentOffset();
+                    const free_general = cg.codegen.free_general;
+                    const saved_mask = cg.codegen.callee_saved_used;
+                    const stack_offset = cg.codegen.stack_offset;
+                    try cg.emitEntryIncomingStackCopies(&.{.{
+                        .dest_off = 0x110000,
+                        .incoming_byte_offset = 64,
+                        .kind = .{ .deref = size },
+                    }}, 0x70000);
+                    try std.testing.expect(cg.codegen.currentOffset() - before_entry < 192);
+                    try std.testing.expectEqual(free_general, cg.codegen.free_general);
+                    try std.testing.expectEqual(saved_mask, cg.codegen.callee_saved_used);
+                    try std.testing.expectEqual(stack_offset, cg.codegen.stack_offset);
+                },
+                .x86_64 => {},
             }
         }
     }
 }
 
 test "aggregate copy loops preserve exact bytes and base registers" {
-    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var source: [8208]u8 = undefined;
     var dest: [8208]u8 = undefined;
@@ -23923,7 +24602,7 @@ test "aggregate copy loops preserve exact bytes and base registers" {
         defer store.deinit();
         var state = try TestLayoutState.init(allocator);
         defer state.deinit();
-        var cg = try HostLirCodeGen.init(allocator, &store, &state.layout_store, .{}, &.{}, .default);
+        var cg = try HostLirCodeGen.init(allocator, &store, &state.layout_store, .{}, .default);
         defer cg.deinit();
         const src = try cg.allocTempGeneral();
         const dst = try cg.allocTempGeneral();
@@ -23946,7 +24625,7 @@ test "aggregate copy loops preserve exact bytes and base registers" {
 }
 
 test "aggregate initialization loops preserve exact extent" {
-    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var dest: [8208]u8 = undefined;
     for ([_]u8{ 0, 0xAA }) |byte| {
@@ -23957,7 +24636,7 @@ test "aggregate initialization loops preserve exact extent" {
             defer store.deinit();
             var state = try TestLayoutState.init(allocator);
             defer state.deinit();
-            var cg = try HostLirCodeGen.init(allocator, &store, &state.layout_store, .{}, &.{}, .default);
+            var cg = try HostLirCodeGen.init(allocator, &store, &state.layout_store, .{}, .default);
             defer cg.deinit();
             const dst = try cg.allocTempGeneral();
             try cg.codegen.emitLoadImm(dst, @bitCast(@intFromPtr(&dest)));
@@ -23976,7 +24655,7 @@ test "aggregate initialization loops preserve exact extent" {
 }
 
 test "frame size tracks peak liveness, not total temporary count" {
-    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
     const step_value: i64 = 3;
     const long_temps: u32 = 512;
     {
@@ -24044,11 +24723,11 @@ test "stack reuse does not allocate declaration-only join parameters" {
             .next = join,
         } }, .test_fixture);
         const proc = try addNoArgProc(&store, entry, .u64);
-        var cg = try HostLirCodeGen.init(allocator, &store, &state.layout_store, .{}, &.{}, .default);
+        var cg = try HostLirCodeGen.init(allocator, &store, &state.layout_store, .{}, .default);
         defer cg.deinit();
         try cg.compileAllProcSpecs(store.getProcSpecs());
         size.* = cg.proc_registry.get(@backingInt(proc)).?.frame_size;
-        if (comptime builtin.cpu.arch == .x86_64 or builtin.cpu.arch == .aarch64) {
+        if (comptime host_lir_codegen_available) {
             try std.testing.expectEqual(@as(u64, 42), try runRootU64(&store, &state.layout_store, proc, .u64));
         }
     }
@@ -24066,7 +24745,7 @@ test "stack reuse bounds locals and call scratch on both native architectures" {
                 var state = try TestLayoutState.init(allocator);
                 defer state.deinit();
                 const proc = if (calls) try addSineChainProc(&store, allocator, count) else try addDeadTempChainProc(&store, allocator, count, 3);
-                var cg = try LirCodeGen(target).init(allocator, &store, &state.layout_store, .{}, &.{}, .default);
+                var cg = try LirCodeGen(abiOf(target)).init(allocator, &store, &state.layout_store, .{}, .default);
                 defer cg.deinit();
                 try cg.compileAllProcSpecs(store.getProcSpecs());
                 size.* = cg.proc_registry.get(@backingInt(proc)).?.frame_size;
@@ -24075,7 +24754,7 @@ test "stack reuse bounds locals and call scratch on both native architectures" {
             try std.testing.expect(sizes[1] < 4096);
         }
     }
-    if (comptime builtin.cpu.arch == .x86_64 or builtin.cpu.arch == .aarch64) {
+    if (comptime host_lir_codegen_available) {
         var store = LirStore.init(allocator);
         defer store.deinit();
         var state = try TestLayoutState.init(allocator);
@@ -24116,7 +24795,7 @@ fn compileRootWith(
     const allocator = std.testing.allocator;
     // The callers of this run the code they get back, so it is held to what
     // the machine running the tests executes.
-    var codegen = try HostLirCodeGen.init(allocator, store, layout_store, .{}, &.{}, roc_target_mod.host_cpu.level());
+    var codegen = try HostLirCodeGen.init(allocator, store, layout_store, .{}, roc_target_mod.host_cpu.level());
     defer codegen.deinit();
     codegen.setHostedSymbolResolver(hosted_symbols);
     try codegen.compileAllProcSpecs(store.getProcSpecs());
@@ -24132,7 +24811,7 @@ fn compileRootWith(
     };
 }
 
-fn runRootI64(store: *LirStore, layout_store: *layout.Store, root_proc: lir.LIR.LirProcSpecId) (Allocator.Error || error{ EmptyCode, MmapFailed, VirtualAllocFailed, MprotectFailed, VirtualProtectFailed, UnsupportedPlatform, UnwindRegistrationFailed })!i64 {
+fn runRootI64(store: *LirStore, layout_store: *layout.Store, root_proc: lir.LIR.LirProcSpecId) (Allocator.Error || error{ EmptyCode, MmapFailed, VirtualAllocFailed, MprotectFailed, VirtualProtectFailed, FlushInstructionCacheFailed, UnsupportedPlatform, UnwindRegistrationFailed })!i64 {
     const allocator = std.testing.allocator;
     const compiled = try compileRoot(store, layout_store, root_proc, .i64);
     defer allocator.free(compiled.code);
@@ -24150,7 +24829,7 @@ fn runRootI64(store: *LirStore, layout_store: *layout.Store, root_proc: lir.LIR.
     return out;
 }
 
-fn runRootU64(store: *LirStore, layout_store: *layout.Store, root_proc: lir.LIR.LirProcSpecId, ret_layout: layout.Idx) (Allocator.Error || error{ EmptyCode, MmapFailed, VirtualAllocFailed, MprotectFailed, VirtualProtectFailed, UnsupportedPlatform, UnwindRegistrationFailed })!u64 {
+fn runRootU64(store: *LirStore, layout_store: *layout.Store, root_proc: lir.LIR.LirProcSpecId, ret_layout: layout.Idx) (Allocator.Error || error{ EmptyCode, MmapFailed, VirtualAllocFailed, MprotectFailed, VirtualProtectFailed, FlushInstructionCacheFailed, UnsupportedPlatform, UnwindRegistrationFailed })!u64 {
     const allocator = std.testing.allocator;
     const compiled = try compileRoot(store, layout_store, root_proc, ret_layout);
     defer allocator.free(compiled.code);
@@ -24168,7 +24847,7 @@ fn runRootU64(store: *LirStore, layout_store: *layout.Store, root_proc: lir.LIR.
     return out;
 }
 
-fn runRootU8(store: *LirStore, layout_store: *layout.Store, root_proc: lir.LIR.LirProcSpecId, ret_layout: layout.Idx) (Allocator.Error || error{ EmptyCode, MmapFailed, VirtualAllocFailed, MprotectFailed, VirtualProtectFailed, UnsupportedPlatform, UnwindRegistrationFailed })!u8 {
+fn runRootU8(store: *LirStore, layout_store: *layout.Store, root_proc: lir.LIR.LirProcSpecId, ret_layout: layout.Idx) (Allocator.Error || error{ EmptyCode, MmapFailed, VirtualAllocFailed, MprotectFailed, VirtualProtectFailed, FlushInstructionCacheFailed, UnsupportedPlatform, UnwindRegistrationFailed })!u8 {
     const allocator = std.testing.allocator;
     const compiled = try compileRoot(store, layout_store, root_proc, ret_layout);
     defer allocator.free(compiled.code);
@@ -24191,7 +24870,7 @@ fn runRootFloatBits(
     layout_store: *layout.Store,
     root_proc: lir.LIR.LirProcSpecId,
     ret_layout: layout.Idx,
-) (Allocator.Error || error{ EmptyCode, MmapFailed, VirtualAllocFailed, MprotectFailed, VirtualProtectFailed, UnsupportedPlatform, UnwindRegistrationFailed })!u64 {
+) (Allocator.Error || error{ EmptyCode, MmapFailed, VirtualAllocFailed, MprotectFailed, VirtualProtectFailed, FlushInstructionCacheFailed, UnsupportedPlatform, UnwindRegistrationFailed })!u64 {
     const allocator = std.testing.allocator;
     const compiled = try compileRoot(store, layout_store, root_proc, ret_layout);
     defer allocator.free(compiled.code);
@@ -24210,9 +24889,7 @@ fn runRootFloatBits(
 }
 
 test "dev keeps every float NaN payload" {
-    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) {
-        return error.SkipZigTest;
-    }
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
@@ -24230,9 +24907,7 @@ test "dev keeps every float NaN payload" {
 }
 
 test "dev lowering: init_uninitialized writes poison pattern" {
-    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) {
-        return error.SkipZigTest;
-    }
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
@@ -24276,9 +24951,7 @@ fn freshTestJoinPointId(next: *u32) lir.LIR.JoinPointId {
 }
 
 test "code generator initialization" {
-    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) {
-        return error.SkipZigTest;
-    }
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
@@ -24286,158 +24959,19 @@ test "code generator initialization" {
     var test_state = try TestLayoutState.init(allocator);
     defer test_state.deinit();
 
-    var codegen = try HostLirCodeGen.init(allocator, &store, &test_state.layout_store, .{}, &.{}, .default);
+    var codegen = try HostLirCodeGen.init(allocator, &store, &test_state.layout_store, .{}, .default);
     defer codegen.deinit();
-}
-
-test "Boxy dictionary thunks are emitted only for producer-named workers" {
-    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) {
-        return error.SkipZigTest;
-    }
-
-    const allocator = std.testing.allocator;
-    var store = LirStore.init(allocator);
-    defer store.deinit();
-    var test_state = try TestLayoutState.init(allocator);
-    defer test_state.deinit();
-
-    const ordinary_proc = try addLiteralProc(
-        &store,
-        .{ .i64_literal = .{ .value = 41, .layout_idx = .u64 } },
-        .u64,
-    );
-    const worker_proc = try addLiteralProc(
-        &store,
-        .{ .i64_literal = .{ .value = 42, .layout_idx = .u64 } },
-        .u64,
-    );
-
-    var codegen = try HostLirCodeGen.initWithBoxyMetadata(
-        allocator,
-        &store,
-        &test_state.layout_store,
-        .{},
-        &.{},
-        &.{},
-        &.{worker_proc},
-        0,
-        roc_target_mod.host_cpu.level(),
-    );
-    defer codegen.deinit();
-
-    try codegen.compileAllProcSpecs(store.getProcSpecs());
-
-    try std.testing.expectEqual(@as(usize, 1), codegen.boxy_dict_thunks.count());
-    try std.testing.expect(codegen.boxy_dict_thunks.contains(@backingInt(worker_proc)));
-    try std.testing.expect(!codegen.boxy_dict_thunks.contains(@backingInt(ordinary_proc)));
-}
-
-test "Boxy thunk artifact splice preserves worker namespace in both orders and across packs" {
-    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) return error.SkipZigTest;
-    const artifacts = @import("ProcArtifact.zig");
-    const allocator = std.testing.allocator;
-    var store = LirStore.init(allocator);
-    defer store.deinit();
-    var test_state = try TestLayoutState.init(allocator);
-    defer test_state.deinit();
-    const worker = try addLiteralProc(&store, .{ .i64_literal = .{ .value = 42, .layout_idx = .u64 } }, .u64);
-    const identity = store.getProcSpecImmediate(worker).identity;
-    var producer = try HostLirCodeGen.initWithBoxyMetadata(
-        allocator,
-        &store,
-        &test_state.layout_store,
-        .{},
-        &.{},
-        &.{},
-        &.{worker},
-        0,
-        roc_target_mod.host_cpu.level(),
-    );
-    defer producer.deinit();
-    try producer.compileAllProcSpecs(store.getProcSpecs());
-    try producer.finishImage();
-    var original = try artifacts.extract(HostLirCodeGen, allocator, &producer, store.getProcSpecs(), &test_state.layout_store, &.{}, &.{}, &.{});
-    defer original.deinit();
-    try std.testing.expectEqual(@as(usize, 2), original.artifacts.len);
-
-    for ([_]bool{ false, true }) |reverse| {
-        var set = try artifacts.combine(allocator, &.{&original});
-        defer set.deinit();
-        if (reverse) {
-            const entries = @constCast(set.artifacts);
-            std.mem.swap(artifacts.Artifact, &entries[0], &entries[1]);
-            for (entries) |*artifact| {
-                for (@constCast(artifact.refs)) |*ref| ref.target = 1 - ref.target;
-            }
-        }
-        for ([_]bool{ false, true }) |declared| {
-            var receiver = try HostLirCodeGen.initWithBoxyMetadata(
-                allocator,
-                &store,
-                &test_state.layout_store,
-                .{},
-                &.{},
-                &.{},
-                &.{worker},
-                0,
-                roc_target_mod.host_cpu.level(),
-            );
-            defer receiver.deinit();
-            var procs = std.AutoHashMap(lir.ProcIdentity, lir.LIR.LirProcSpecId).init(allocator);
-            defer procs.deinit();
-            if (declared) try procs.put(identity, worker);
-            var placed = std.AutoHashMap(u32, usize).init(allocator);
-            defer placed.deinit();
-            var data = std.ArrayList(artifacts.DataItem).empty;
-            defer data.deinit(allocator);
-            // Separate calls also prove a previously placed worker cannot hide
-            // its thunk, regardless of artifact ordering.
-            try artifacts.splice(HostLirCodeGen, allocator, &receiver, &set, &.{0}, &procs, &placed, &data);
-            try artifacts.splice(HostLirCodeGen, allocator, &receiver, &set, &.{1}, &procs, &placed, &data);
-            const worker_start = receiver.splicedProcStart(identity).?;
-            const thunk_entry = receiver.assembledThunkEntry(identity).?;
-            try std.testing.expect(worker_start != thunk_entry);
-            try std.testing.expectEqual(@as(usize, 2), receiver.code_regions.items.len);
-            if (declared) try std.testing.expectEqual(thunk_entry, receiver.boxyThunkOffset(worker).?);
-            for (receiver.code_refs.items) |ref| {
-                if (declared) try std.testing.expect(ref.target == .proc);
-            }
-            const code_len = receiver.codegen.currentOffset();
-            if (declared) {
-                try receiver.compileAllProcSpecs(store.getProcSpecs());
-                try std.testing.expectEqual(code_len, receiver.codegen.currentOffset());
-            }
-            // A second pack has its own placement map, but reuses both bodies.
-            placed.clearRetainingCapacity();
-            try artifacts.splice(HostLirCodeGen, allocator, &receiver, &set, &.{ 1, 0 }, &procs, &placed, &data);
-            try std.testing.expectEqual(code_len, receiver.codegen.currentOffset());
-            for (set.artifacts, 0..) |artifact, index| {
-                try std.testing.expectEqual(switch (artifact.kind) {
-                    .proc => worker_start,
-                    .boxy_thunk => thunk_entry - artifact.entry,
-                    .rc_helper, .entrypoint, .message_pool_run, .branch_island => return error.TestUnexpectedResult,
-                }, placed.get(@intCast(index)).?);
-            }
-            try receiver.finishImage();
-            var recaptured = try artifacts.extract(HostLirCodeGen, allocator, &receiver, store.getProcSpecs(), &test_state.layout_store, &.{}, &.{}, &.{});
-            defer recaptured.deinit();
-            try std.testing.expectEqual(@as(usize, 2), recaptured.artifacts.len);
-            try std.testing.expect(std.meta.activeTag(recaptured.artifacts[0].kind) != std.meta.activeTag(recaptured.artifacts[1].kind));
-        }
-    }
 }
 
 test "statement environments restore nested bindings and overwrites without allocation" {
-    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) {
-        return error.SkipZigTest;
-    }
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
     defer store.deinit();
     var test_state = try TestLayoutState.init(allocator);
     defer test_state.deinit();
-    var codegen = try HostLirCodeGen.init(allocator, &store, &test_state.layout_store, .{}, &.{}, .default);
+    var codegen = try HostLirCodeGen.init(allocator, &store, &test_state.layout_store, .{}, .default);
     defer codegen.deinit();
 
     const before = try addLocal(&store, .u64);
@@ -24492,16 +25026,14 @@ test "statement environments restore nested bindings and overwrites without allo
 }
 
 test "statement environments spill vectors before marks and undo arm spills in reverse" {
-    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) {
-        return error.SkipZigTest;
-    }
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
     defer store.deinit();
     var test_state = try TestLayoutState.init(allocator);
     defer test_state.deinit();
-    var codegen = try HostLirCodeGen.init(allocator, &store, &test_state.layout_store, .{}, &.{}, .default);
+    var codegen = try HostLirCodeGen.init(allocator, &store, &test_state.layout_store, .{}, .default);
     defer codegen.deinit();
 
     const before = try addLocal(&store, .u8x16);
@@ -24544,16 +25076,14 @@ test "statement environments spill vectors before marks and undo arm spills in r
 }
 
 test "statement environment journal survives procedure scopes" {
-    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) {
-        return error.SkipZigTest;
-    }
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
     defer store.deinit();
     var test_state = try TestLayoutState.init(allocator);
     defer test_state.deinit();
-    var codegen = try HostLirCodeGen.init(allocator, &store, &test_state.layout_store, .{}, &.{}, .default);
+    var codegen = try HostLirCodeGen.init(allocator, &store, &test_state.layout_store, .{}, .default);
     defer codegen.deinit();
 
     _ = try addLiteralProc(&store, .{ .i64_literal = .{ .value = 42, .layout_idx = .u64 } }, .u64);
@@ -24569,9 +25099,7 @@ test "statement environment journal survives procedure scopes" {
 }
 
 test "vector spill residency is independent of scalar local count" {
-    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) {
-        return error.SkipZigTest;
-    }
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
@@ -24579,7 +25107,7 @@ test "vector spill residency is independent of scalar local count" {
     var test_state = try TestLayoutState.init(allocator);
     defer test_state.deinit();
 
-    var codegen = try HostLirCodeGen.init(allocator, &store, &test_state.layout_store, .{}, &.{}, .default);
+    var codegen = try HostLirCodeGen.init(allocator, &store, &test_state.layout_store, .{}, .default);
     defer codegen.deinit();
 
     const vector_local = try addLocal(&store, .u8x16);
@@ -24604,9 +25132,7 @@ test "vector spill residency is independent of scalar local count" {
 }
 
 test "proc params and mutable list cells use distinct stack slots" {
-    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) {
-        return error.SkipZigTest;
-    }
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
@@ -24644,17 +25170,20 @@ test "proc params and mutable list cells use distinct stack slots" {
     } }, .test_fixture);
     const args = try store.addLocalSpan(&.{ start, end });
 
-    var codegen = try HostLirCodeGen.init(allocator, &store, &test_state.layout_store, .{}, &.{}, .default);
+    var codegen = try HostLirCodeGen.init(allocator, &store, &test_state.layout_store, .{}, .default);
     defer codegen.deinit();
 
     const HostCodeGen = @TypeOf(codegen.codegen);
-    if (comptime builtin.cpu.arch == .aarch64) {
-        codegen.codegen.stack_offset = 16 + HostCodeGen.CALLEE_SAVED_AREA_SIZE;
-    } else {
-        codegen.codegen.stack_offset = -HostCodeGen.CALLEE_SAVED_AREA_SIZE;
+    switch (comptime isaOf(host_lir_codegen_target)) {
+        .aarch64 => {
+            codegen.codegen.stack_offset = 16 + HostCodeGen.CALLEE_SAVED_AREA_SIZE;
+        },
+        .x86_64 => {
+            codegen.codegen.stack_offset = -HostCodeGen.CALLEE_SAVED_AREA_SIZE;
+        },
     }
 
-    try codegen.bindProcParams(args, 0, false);
+    try codegen.bindProcParams(args, 0, null, false, false);
     try codegen.ensureStableLocationsForStmtLocals(answer_stmt);
 
     const end_slot = try stackOffsetOfTestLocation(codegen.local_locations.get(@backingInt(end)).?);
@@ -24666,10 +25195,37 @@ test "proc params and mutable list cells use distinct stack slots" {
     try std.testing.expect(appended_slot != answer_slot);
 }
 
-test "immutable aliases share storage but aliases of mutable locals do not" {
-    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) {
-        return error.SkipZigTest;
+test "issue 12819: dev reads a single-definition join parameter in place" {
+    const gpa = std.testing.allocator;
+    inline for (.{ RocTarget.x64linux, RocTarget.arm64mac }) |target| {
+        var store = LirStore.init(gpa);
+        defer store.deinit();
+        var state = try TestLayoutState.init(gpa);
+        defer state.deinit();
+        const source = try addLocal(&store, .u64);
+        const joined = try addLocal(&store, .u64);
+        const alias = try addLocal(&store, .u64);
+        var next_join_point: u32 = 0;
+        const join_id = freshTestJoinPointId(&next_join_point);
+        const ret = try store.addCFStmt(.{ .ret = .{ .value = alias } }, .test_fixture);
+        const read = try store.addCFStmt(.{ .assign_ref = .{ .target = alias, .op = .local(joined), .next = ret } }, .test_fixture);
+        const jump = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+        const initialize = try store.addCFStmt(.{ .set_local = .{ .target = joined, .value = source, .mode = .initialize_join_param, .next = jump } }, .test_fixture);
+        const join = try store.addCFStmt(.{ .join = .{ .id = join_id, .params = try store.addLocalSpan(&.{joined}), .body = read, .remainder = initialize } }, .test_fixture);
+        const body = try store.addCFStmt(.{ .assign_literal = .{ .target = source, .value = .{ .i64_literal = .{ .value = 42, .layout_idx = .u64 } }, .next = join } }, .test_fixture);
+        const proc = try addNoArgProc(&store, body, .u64);
+        var codegen = try LirCodeGen(abiOf(target)).init(gpa, &store, &state.layout_store, .{}, .default);
+        defer codegen.deinit();
+        try codegen.ensureStableLocationsForStmtLocals(body);
+        try std.testing.expectEqualDeep(codegen.local_locations.get(@backingInt(joined)).?, codegen.local_locations.get(@backingInt(alias)).?);
+        if (comptime host_lir_codegen_available) {
+            try std.testing.expectEqual(@as(u64, 42), try runRootU64(&store, &state.layout_store, proc, .u64));
+        }
     }
+}
+
+test "immutable aliases share storage but aliases of mutable locals do not" {
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
@@ -24716,13 +25272,16 @@ test "immutable aliases share storage but aliases of mutable locals do not" {
         .next = alias1_stmt,
     } }, .test_fixture);
 
-    var codegen = try HostLirCodeGen.init(allocator, &store, &test_state.layout_store, .{}, &.{}, .default);
+    var codegen = try HostLirCodeGen.init(allocator, &store, &test_state.layout_store, .{}, .default);
     defer codegen.deinit();
     const HostCodeGen = @TypeOf(codegen.codegen);
-    if (comptime builtin.cpu.arch == .aarch64) {
-        codegen.codegen.stack_offset = 16 + HostCodeGen.CALLEE_SAVED_AREA_SIZE;
-    } else {
-        codegen.codegen.stack_offset = -HostCodeGen.CALLEE_SAVED_AREA_SIZE;
+    switch (comptime isaOf(host_lir_codegen_target)) {
+        .aarch64 => {
+            codegen.codegen.stack_offset = 16 + HostCodeGen.CALLEE_SAVED_AREA_SIZE;
+        },
+        .x86_64 => {
+            codegen.codegen.stack_offset = -HostCodeGen.CALLEE_SAVED_AREA_SIZE;
+        },
     }
 
     try codegen.ensureStableLocationsForStmtLocals(source_stmt);
@@ -24747,7 +25306,7 @@ test "Windows internal proc ABI reads stack arguments after shadow space" {
     var test_state = try TestLayoutState.init(allocator);
     defer test_state.deinit();
 
-    const WinCodeGen = LirCodeGen(.x64win);
+    const WinCodeGen = LirCodeGen(abiOf(.x64win));
     try std.testing.expectEqual(@as(i32, 48), WinCodeGen.incoming_stack_arg_base_offset);
     try std.testing.expectEqual(@as(i32, 32), WinCodeGen.outgoing_stack_arg_base_offset);
 
@@ -24760,13 +25319,13 @@ test "Windows internal proc ABI reads stack arguments after shadow space" {
     const list = try addLocal(&store, list_layout);
     const args = try store.addLocalSpan(&.{ a, b, c, d, list });
 
-    var codegen = try WinCodeGen.init(allocator, &store, &test_state.layout_store, .{}, &.{}, .default);
+    var codegen = try WinCodeGen.init(allocator, &store, &test_state.layout_store, .{}, .default);
     defer codegen.deinit();
 
     const InnerCodeGen = @TypeOf(codegen.codegen);
     codegen.codegen.stack_offset = -InnerCodeGen.CALLEE_SAVED_AREA_SIZE;
 
-    try codegen.bindProcParams(args, 0, false);
+    try codegen.bindProcParams(args, 0, null, false, false);
 
     _ = codegen.local_locations.get(@backingInt(list)) orelse return error.TestUnexpectedResult;
     try std.testing.expect(codegen.codegen.getCode().len > 0);
@@ -24779,14 +25338,14 @@ test "Windows erased callable ABI reads reuse pointer from caller stack" {
     var test_state = try TestLayoutState.init(allocator);
     defer test_state.deinit();
 
-    const WinCodeGen = LirCodeGen(.x64win);
+    const WinCodeGen = LirCodeGen(abiOf(.x64win));
     const explicit_arg = try addLocal(&store, .u64);
     const capture_arg = try addLocal(&store, .opaque_ptr);
     const reuse_arg = try addLocal(&store, .opaque_ptr);
     const args = try store.addLocalSpan(&.{ explicit_arg, capture_arg, reuse_arg });
     const arg_plan = try store.internErasedCallArgsPlan(&test_state.layout_store, &.{.u64});
 
-    var codegen = try WinCodeGen.init(allocator, &store, &test_state.layout_store, .{}, &.{}, .default);
+    var codegen = try WinCodeGen.init(allocator, &store, &test_state.layout_store, .{}, .default);
     defer codegen.deinit();
 
     const InnerCodeGen = @TypeOf(codegen.codegen);
@@ -24796,46 +25355,14 @@ test "Windows erased callable ABI reads reuse pointer from caller stack" {
         .name = store.freshSyntheticSymbol(),
         .identity = lir.LIR.ProcIdentity.forTest(3),
         .args = args,
-        .erased_reuse_arg = reuse_arg,
-        .erased_call_args = arg_plan,
-        .erased_capture_arg = capture_arg,
+        .erased_reuse_arg = .of(reuse_arg),
+        .erased_call_args = .of(arg_plan),
+        .erased_capture_arg = .of(capture_arg),
         .ret_layout = .u64,
     };
     try codegen.bindErasedCallableAdapterParams(proc, arg_plan);
 
     _ = codegen.local_locations.get(@backingInt(reuse_arg)) orelse return error.TestUnexpectedResult;
-    try std.testing.expect(codegen.codegen.getCode().len > 0);
-}
-
-test "Windows dictionary thunk ABI reads result descriptor pointer from caller stack" {
-    const allocator = std.testing.allocator;
-    var store = LirStore.init(allocator);
-    defer store.deinit();
-    var test_state = try TestLayoutState.init(allocator);
-    defer test_state.deinit();
-
-    const proc_id = try addLiteralProc(
-        &store,
-        .{ .i64_literal = .{ .value = 42, .layout_idx = .u64 } },
-        .u64,
-    );
-    const proc = store.getProcSpec(proc_id);
-
-    const WinCodeGen = LirCodeGen(.x64win);
-    var codegen = try WinCodeGen.init(allocator, &store, &test_state.layout_store, .{}, &.{}, .default);
-    defer codegen.deinit();
-
-    try codegen.proc_registry.put(@backingInt(proc_id), .{
-        .id = proc_id,
-        .code_start = 0,
-        .code_end = 0,
-        .name = proc.name,
-        .args = proc.args,
-    });
-
-    const thunk_offset = try codegen.generateBoxyDictProcThunk(proc_id);
-
-    try std.testing.expectEqual(@as(usize, 0), thunk_offset);
     try std.testing.expect(codegen.codegen.getCode().len > 0);
 }
 
@@ -24846,7 +25373,7 @@ test "AArch64 internal proc ABI uses caller stack arg base for stack arguments" 
     var test_state = try TestLayoutState.init(allocator);
     defer test_state.deinit();
 
-    const ArmCodeGen = LirCodeGen(.arm64mac);
+    const ArmCodeGen = LirCodeGen(abiOf(.arm64mac));
     try std.testing.expectEqual(@as(i32, 0), ArmCodeGen.incoming_stack_arg_base_offset);
 
     const a0 = try addLocal(&store, .u64);
@@ -24860,13 +25387,13 @@ test "AArch64 internal proc ABI uses caller stack arg base for stack arguments" 
     const stack_arg = try addLocal(&store, .u64);
     const args = try store.addLocalSpan(&.{ a0, a1, a2, a3, a4, a5, a6, a7, stack_arg });
 
-    var codegen = try ArmCodeGen.init(allocator, &store, &test_state.layout_store, .{}, &.{}, .default);
+    var codegen = try ArmCodeGen.init(allocator, &store, &test_state.layout_store, .{}, .default);
     defer codegen.deinit();
 
     const InnerCodeGen = @TypeOf(codegen.codegen);
     codegen.codegen.stack_offset = 16 + InnerCodeGen.CALLEE_SAVED_AREA_SIZE;
 
-    try codegen.bindProcParams(args, 0, false);
+    try codegen.bindProcParams(args, 0, null, false, false);
 
     const x28_bit = @as(u32, 1) << @backingInt(aarch64.GeneralReg.X28);
     try std.testing.expect(codegen.uses_caller_stack_arg_base);
@@ -24883,8 +25410,8 @@ test "AArch64 compare immediate accepts large bit masks" {
     var test_state = try TestLayoutState.init(allocator);
     defer test_state.deinit();
 
-    const ArmCodeGen = LirCodeGen(.arm64mac);
-    var codegen = try ArmCodeGen.init(allocator, &store, &test_state.layout_store, .{}, &.{}, .default);
+    const ArmCodeGen = LirCodeGen(abiOf(.arm64mac));
+    var codegen = try ArmCodeGen.init(allocator, &store, &test_state.layout_store, .{}, .default);
     defer codegen.deinit();
 
     try codegen.emitCmpImm(aarch64.GeneralReg.X0, @bitCast(@as(u64, 1) << 63));
@@ -24892,9 +25419,7 @@ test "AArch64 compare immediate accepts large bit masks" {
 }
 
 test "two-arg proc list join loop returns full length" {
-    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) {
-        return error.SkipZigTest;
-    }
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
@@ -25060,9 +25585,7 @@ test "two-arg proc list join loop returns full length" {
 }
 
 test "ptr_alloca slot is zeroed and ptr_store/ptr_load round trip" {
-    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) {
-        return error.SkipZigTest;
-    }
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
@@ -25131,9 +25654,7 @@ test "ptr_alloca slot is zeroed and ptr_store/ptr_load round trip" {
 }
 
 test "box_alloc_zeroed cell is zeroed, writable through ptr_cast, and freed by decref" {
-    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) {
-        return error.SkipZigTest;
-    }
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
@@ -25219,9 +25740,7 @@ test "box_alloc_zeroed cell is zeroed, writable through ptr_cast, and freed by d
 }
 
 test "generate i64 literal" {
-    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) {
-        return error.SkipZigTest;
-    }
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
@@ -25234,9 +25753,7 @@ test "generate i64 literal" {
 }
 
 test "generate bool literal" {
-    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) {
-        return error.SkipZigTest;
-    }
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
@@ -25259,9 +25776,7 @@ test "generate bool literal" {
 }
 
 test "tag payload bind invariant rejects mismatched pattern layout" {
-    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) {
-        return error.SkipZigTest;
-    }
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
@@ -25291,9 +25806,7 @@ test "tag payload bind invariant rejects mismatched pattern layout" {
 }
 
 test "generate addition" {
-    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) {
-        return error.SkipZigTest;
-    }
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
@@ -25306,9 +25819,7 @@ test "generate addition" {
 }
 
 test "dev backend detects u64 multiplication overflow" {
-    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) {
-        return error.SkipZigTest;
-    }
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
@@ -25324,9 +25835,7 @@ test "dev backend detects u64 multiplication overflow" {
 }
 
 test "dev backend fuses overflow predicate with matching wrapping result" {
-    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) {
-        return error.SkipZigTest;
-    }
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
@@ -25382,9 +25891,7 @@ test "dev backend fuses overflow predicate with matching wrapping result" {
 }
 
 test "dev lowering keeps F32 addition in binary32 locations" {
-    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) {
-        return error.SkipZigTest;
-    }
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
@@ -25397,9 +25904,7 @@ test "dev lowering keeps F32 addition in binary32 locations" {
 }
 
 test "generate modulo" {
-    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) {
-        return error.SkipZigTest;
-    }
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
@@ -25412,9 +25917,7 @@ test "generate modulo" {
 }
 
 test "generate shift left" {
-    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) {
-        return error.SkipZigTest;
-    }
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
@@ -25427,9 +25930,7 @@ test "generate shift left" {
 }
 
 test "generate shift right" {
-    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) {
-        return error.SkipZigTest;
-    }
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
@@ -25442,9 +25943,7 @@ test "generate shift right" {
 }
 
 test "generate shift right zero-fill" {
-    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) {
-        return error.SkipZigTest;
-    }
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
@@ -25461,7 +25960,7 @@ test "generate shift right zero-fill" {
 // (as an unsigned bit pattern), so both signed and unsigned expectations can be
 // compared directly.
 const ShiftHarness = struct {
-    fn run(op: lir.LowLevel, lhs: i64, rhs: i64, operand_layout: layout.Idx, comptime width: u7) (Allocator.Error || error{ EmptyCode, MmapFailed, VirtualAllocFailed, MprotectFailed, VirtualProtectFailed, UnsupportedPlatform, UnwindRegistrationFailed })!u64 {
+    fn run(op: lir.LowLevel, lhs: i64, rhs: i64, operand_layout: layout.Idx, comptime width: u7) (Allocator.Error || error{ EmptyCode, MmapFailed, VirtualAllocFailed, MprotectFailed, VirtualProtectFailed, FlushInstructionCacheFailed, UnsupportedPlatform, UnwindRegistrationFailed })!u64 {
         const allocator = std.testing.allocator;
         var store = LirStore.init(allocator);
         defer store.deinit();
@@ -25480,9 +25979,7 @@ const ShiftHarness = struct {
 };
 
 test "generate shift modulo - unsigned widths" {
-    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) {
-        return error.SkipZigTest;
-    }
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
     const H = ShiftHarness;
     const shl = lir.LowLevel.num_shift_left_by;
     const shr = lir.LowLevel.num_shift_right_by;
@@ -25541,9 +26038,7 @@ test "generate shift modulo - unsigned widths" {
 }
 
 test "generate shift modulo - signed widths" {
-    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) {
-        return error.SkipZigTest;
-    }
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
     const H = ShiftHarness;
     const shl = lir.LowLevel.num_shift_left_by;
     const shr = lir.LowLevel.num_shift_right_by;
@@ -25576,9 +26071,7 @@ test "generate shift modulo - signed widths" {
 }
 
 test "generate unary minus" {
-    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) {
-        return error.SkipZigTest;
-    }
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
@@ -25591,9 +26084,7 @@ test "generate unary minus" {
 }
 
 test "generate bit-count ops (popcount/clz/ctz)" {
-    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) {
-        return error.SkipZigTest;
-    }
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
     const Case = struct { op: lir.LowLevel, value: i64, layout: layout.Idx, expected: u8 };
@@ -25696,9 +26187,7 @@ test "generate bit-count ops (popcount/clz/ctz)" {
 }
 
 test "entrypoint arg offsets preserve Roc alignment order" {
-    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) {
-        return error.SkipZigTest;
-    }
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
@@ -25707,19 +26196,22 @@ test "entrypoint arg offsets preserve Roc alignment order" {
     var test_state = try TestLayoutState.init(allocator);
     defer test_state.deinit();
 
-    var codegen = try HostLirCodeGen.init(allocator, &store, &test_state.layout_store, .{}, &.{}, .default);
+    var codegen = try HostLirCodeGen.init(allocator, &store, &test_state.layout_store, .{}, .default);
     defer codegen.deinit();
 
     var offsets: [2]u32 = undefined;
-    try codegen.computeEntrypointArgOffsets(&.{ .bool, .i64 }, offsets[0..]);
+    codegen.computeEntrypointArgOffsets(&.{ .bool, .i64 }, offsets[0..]);
 
     try std.testing.expectEqualSlices(u32, &.{ 8, 0 }, offsets[0..]);
+
+    // Each argument takes a slot of at least 8 bytes, as the LLVM entrypoint
+    // wrapper that fills the buffer lays it out.
+    codegen.computeEntrypointArgOffsets(&.{ .u32, .u32 }, offsets[0..]);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 8 }, offsets[0..]);
 }
 
 test "entrypoint param slots round aggregates to ABI word width" {
-    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) {
-        return error.SkipZigTest;
-    }
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
@@ -25734,7 +26226,7 @@ test "entrypoint param slots round aggregates to ABI word width" {
         test_state.layout_store.getLayout(.f32),
     });
 
-    var codegen = try HostLirCodeGen.init(allocator, &store, &test_state.layout_store, .{}, &.{}, .default);
+    var codegen = try HostLirCodeGen.init(allocator, &store, &test_state.layout_store, .{}, .default);
     defer codegen.deinit();
 
     try std.testing.expectEqual(@as(u32, 16), codegen.entrypointParamSlotSize(aggregate_layout));
@@ -25743,7 +26235,7 @@ test "entrypoint param slots round aggregates to ABI word width" {
 }
 
 test "aarch64 hosted HFA and HVA returns expose V0 through V3" {
-    const ArmCodeGen = LirCodeGen(.arm64linux);
+    const ArmCodeGen = LirCodeGen(abiOf(.arm64linux));
     try std.testing.expectEqual(aarch64.FloatReg.V0, ArmCodeGen.hostedFloatResultReg(0));
     try std.testing.expectEqual(aarch64.FloatReg.V1, ArmCodeGen.hostedFloatResultReg(1));
     try std.testing.expectEqual(aarch64.FloatReg.V2, ArmCodeGen.hostedFloatResultReg(2));
@@ -25822,7 +26314,7 @@ fn runHostedRootOverDirtyStack(
     layout_store: *layout.Store,
     root: lir.LIR.LirProcSpecId,
     hosted: builtins.host_abi.HostedFn,
-) (Allocator.Error || error{ EmptyCode, MmapFailed, VirtualAllocFailed, MprotectFailed, VirtualProtectFailed, UnsupportedPlatform, UnwindRegistrationFailed })!void {
+) (Allocator.Error || error{ EmptyCode, MmapFailed, VirtualAllocFailed, MprotectFailed, VirtualProtectFailed, FlushInstructionCacheFailed, UnsupportedPlatform, UnwindRegistrationFailed })!void {
     const allocator = std.testing.allocator;
     const HostedResolver = struct {
         fn resolve(context: *const anyopaque, _: []const u8) ?usize {
@@ -25872,7 +26364,7 @@ fn addHostedCallRoot(
         .identity = lir.LIR.ProcIdentity.forTest(4),
         .args = try store.addLocalSpan(params),
         .ret_layout = .i64,
-        .hosted = .{ .symbol = try store.insertString(symbol_name), .dispatch_index = 0 },
+        .hosted = .some(.{ .symbol = try store.insertString(symbol_name), .dispatch_index = 0 }),
     }, .none);
 
     const args = try allocator.alloc(LocalId, arg_layouts.len);
@@ -25902,9 +26394,7 @@ fn addHostedCallRoot(
 }
 
 test "issue 10748: hosted call promotes narrow integer arguments in registers" {
-    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) {
-        return error.SkipZigTest;
-    }
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
@@ -25936,9 +26426,7 @@ test "issue 10748: hosted call promotes narrow integer arguments in registers" {
 }
 
 test "issue 10748: hosted call promotes narrow integer arguments that overflow to the stack" {
-    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) {
-        return error.SkipZigTest;
-    }
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
@@ -25974,13 +26462,13 @@ test "symbol producer caches reuse identities and reset with generated code" {
     const local = try store.addLocal(.{ .layout_idx = .str });
     const end = try store.addCFStmt(.{ .ret = .{ .value = local } }, .test_fixture);
     const body = try store.addCFStmt(.{ .assign_literal = .{ .target = local, .value = .{ .str_literal = .{ .backing = literal, .offset = 0, .len = @intCast(store.getString(literal).len) } }, .next = end } }, .test_fixture);
-    _ = try store.addProcSpec(.{ .name = store.freshSyntheticSymbol(), .identity = lir.LIR.ProcIdentity.forTest(11), .args = .empty(), .body = body, .ret_layout = .str }, .none);
+    _ = try store.addProcSpec(.{ .name = store.freshSyntheticSymbol(), .identity = lir.LIR.ProcIdentity.forTest(11), .args = .empty(), .body = .some(body), .ret_layout = .str }, .none);
     var test_state = try TestLayoutState.init(allocator);
     defer test_state.deinit();
     inline for (.{ RocTarget.x64linux, RocTarget.arm64linux }) |target| {
         var strings = try StaticStringData.build(allocator, &store, target);
         defer strings.deinit();
-        var codegen = try LirCodeGen(target).init(allocator, &store, &test_state.layout_store, strings.view(), &.{}, .default);
+        var codegen = try LirCodeGen(abiOf(target)).init(allocator, &store, &test_state.layout_store, strings.view(), .default);
         defer codegen.deinit();
         try std.testing.expectEqual(@as(usize, 0), codegen.getSymbolNames().len);
         const data_id: lir.LIR.StaticDataId = @fromBackingInt(@intCast(7));
@@ -25994,14 +26482,20 @@ test "symbol producer caches reuse identities and reset with generated code" {
         for (0..128) |_| {
             try std.testing.expectEqual(builtin_symbol, try codegen.builtinSymbol(.str_concat));
             _ = try codegen.staticStringSymbol(literal);
-            try codegen.emitStaticDataAddress(if (comptime target.toCpuArch() == .x86_64) .RAX else .X0, data_id);
+            try codegen.emitStaticDataAddress(switch (comptime isaOf(target)) {
+                .x86_64 => .RAX,
+                .aarch64 => .X0,
+            }, data_id);
         }
         try std.testing.expectEqual(@as(usize, 3), codegen.getSymbolNames().len);
         try std.testing.expectEqual(@as(usize, 2), codegen.codegen.symbols.required_definitions.items.len);
         const old_data_symbol = codegen.static_data_symbols.get(data_id).?.symbol.?;
         codegen.reset();
         try std.testing.expectEqual(@as(usize, 0), codegen.getSymbolNames().len);
-        try codegen.emitStaticDataAddress(if (comptime target.toCpuArch() == .x86_64) .RAX else .X0, data_id);
+        try codegen.emitStaticDataAddress(switch (comptime isaOf(target)) {
+            .x86_64 => .RAX,
+            .aarch64 => .X0,
+        }, data_id);
         const new_data_symbol = codegen.static_data_symbols.get(data_id).?.symbol.?;
         try std.testing.expect(old_data_symbol != new_data_symbol);
         try std.testing.expectEqualStrings("test_static_root", codegen.getSymbolNames()[@backingInt(new_data_symbol)]);
@@ -26016,7 +26510,7 @@ test "independent fragment emits only requested procedure with unresolved self a
         var store = LirStore.init(allocator);
         defer store.deinit();
         var origin = LIR.StmtOrigin.test_fixture;
-        origin.loc = .{ .file = 0, .line = 11, .column = 2 };
+        origin.loc = .{ .file = .some(0), .line = 11, .column = 2 };
         var layouts = try TestLayoutState.init(allocator);
         defer layouts.deinit();
         const other = try addLiteralProc(&store, .{ .i64_literal = .{ .value = 42, .layout_idx = .i64 } }, .i64);
@@ -26039,10 +26533,10 @@ test "independent fragment emits only requested procedure with unresolved self a
             .name = store.freshSyntheticSymbol(),
             .identity = LIR.ProcIdentity.forTest(81),
             .args = .empty(),
-            .body = call,
+            .body = .some(call),
             .ret_layout = .i64,
         }, .none);
-        var cg = try LirCodeGen(target).init(allocator, &store, &layouts.layout_store, .{}, &.{}, .default);
+        var cg = try LirCodeGen(abiOf(target)).init(allocator, &store, &layouts.layout_store, .{}, .default);
         defer cg.deinit();
         try cg.emitProcFragment(proc);
         try std.testing.expectEqual(@as(usize, 1), cg.proc_registry.count());
@@ -26075,7 +26569,7 @@ test "independent fragment defers shared RC helper demand" {
         .next = ret,
     } }, .test_fixture);
     const proc = try addProc(&store, &.{string}, drop, .str);
-    var cg = try HostLirCodeGen.init(allocator, &store, &layouts.layout_store, .{}, &.{}, .default);
+    var cg = try HostLirCodeGen.init(allocator, &store, &layouts.layout_store, .{}, .default);
     defer cg.deinit();
     try cg.emitProcFragment(proc);
     try std.testing.expectEqual(@as(usize, 0), cg.compiled_rc_helpers.count());
@@ -26084,7 +26578,7 @@ test "independent fragment defers shared RC helper demand" {
     try std.testing.expectEqual(@as(usize, 1), keys.len);
     try std.testing.expectEqual(@as(usize, 1), cg.codeRefs().len);
     try std.testing.expectEqual(keys[0], cg.codeRefs()[0].target.rc_helper);
-    var helper_lane = try HostLirCodeGen.init(allocator, &store, &layouts.layout_store, .{}, &.{}, .default);
+    var helper_lane = try HostLirCodeGen.init(allocator, &store, &layouts.layout_store, .{}, .default);
     defer helper_lane.deinit();
     try helper_lane.emitRcHelperFragment(keys[0]);
     try std.testing.expectEqual(@as(usize, 1), helper_lane.compiled_rc_helpers.count());
@@ -26094,7 +26588,7 @@ test "independent fragment defers shared RC helper demand" {
 test "independent fragment symbolic calls resolve after all procedures are placed" {
     const allocator = std.testing.allocator;
     inline for (.{ RocTarget.x64linux, RocTarget.arm64linux }) |target| {
-        const CG = LirCodeGen(target);
+        const CG = LirCodeGen(abiOf(target));
         var store = LirStore.init(allocator);
         defer store.deinit();
         var layouts = try TestLayoutState.init(allocator);
@@ -26112,13 +26606,13 @@ test "independent fragment symbolic calls resolve after all procedures are place
             .name = store.freshSyntheticSymbol(),
             .identity = LIR.ProcIdentity.forTest(99),
             .args = .empty(),
-            .body = call,
+            .body = .some(call),
             .ret_layout = .i64,
         }, .none);
-        var image = try CG.init(allocator, &store, &layouts.layout_store, .{}, &.{}, .default);
+        var image = try CG.init(allocator, &store, &layouts.layout_store, .{}, .default);
         defer image.deinit();
         for ([_]LIR.LirProcSpecId{ caller, callee }) |id| {
-            var lane = try CG.init(allocator, &store, &layouts.layout_store, .{}, &.{}, .default);
+            var lane = try CG.init(allocator, &store, &layouts.layout_store, .{}, .default);
             defer lane.deinit();
             try lane.emitProcFragment(id);
             const identity = store.getProcSpecImmediate(id).identity;
@@ -26133,7 +26627,7 @@ test "independent fragment symbolic calls resolve after all procedures are place
             }
         }
         try image.finishImage();
-        var serial = try CG.init(allocator, &store, &layouts.layout_store, .{}, &.{}, .default);
+        var serial = try CG.init(allocator, &store, &layouts.layout_store, .{}, .default);
         defer serial.deinit();
         serial.generation_mode = .shim_execution;
         try compileProcSpecsInOrder(&serial, &.{ caller, callee });
@@ -26142,19 +26636,19 @@ test "independent fragment symbolic calls resolve after all procedures are place
     }
 }
 
-test "AArch64 finalized artifacts preserve external calls across changed placement" {
-    const Artifact = @import("ProcArtifact.zig");
+test "AArch64 finalized excerpts preserve external calls across changed placement" {
+    const Excerpt = @import("CodeExcerpt.zig");
     const allocator = std.testing.allocator;
-    const CG = LirCodeGen(.arm64linux);
+    const CG = LirCodeGen(abiOf(.arm64linux));
     var store = LirStore.init(allocator);
     defer store.deinit();
     var layouts = try TestLayoutState.init(allocator);
     defer layouts.deinit();
     for ([_]bool{ false, true }) |embedded| {
-        var original = try CG.init(allocator, &store, &layouts.layout_store, .{}, &.{}, .default);
+        var original = try CG.init(allocator, &store, &layouts.layout_store, .{}, .default);
         defer original.deinit();
         original.codegen.branch_reach_limit = 4096;
-        const symbol = try original.internSymbolName("artifact_external_target", .shared);
+        const symbol = try original.internSymbolName("excerpt_external_target", .shared);
         while (original.codegen.currentOffset() < 4096) try original.codegen.emit.buf.appendSlice(allocator, &.{ 0x1f, 0x20, 0x03, 0xd5 });
         const call_offset = original.codegen.currentOffset();
         try original.codegen.emitExternCall(symbol);
@@ -26173,42 +26667,42 @@ test "AArch64 finalized artifacts preserve external calls across changed placeme
             .start = 0,
             .end = body_end,
             .entry = 0,
-            .kind = .entrypoint,
+            .kind = .{ .entrypoint = "" },
         });
         try original.finishImage();
         try std.testing.expectEqual(@as(usize, 1), original.codegen.extern_stubs.items.len);
-        var set = try Artifact.extract(CG, allocator, &original, &.{}, &layouts.layout_store, &.{}, &.{}, &.{});
+        var set = try Excerpt.extract(CG, allocator, &original, &.{}, &layouts.layout_store, &.{}, &.{}, &.{});
         defer set.deinit();
-        try std.testing.expectEqual(@as(usize, 1), set.artifacts.len);
-        const artifact = set.artifacts[0];
-        try std.testing.expectEqual(@as(usize, if (embedded) 2 else 1), artifact.relocations.len);
-        try std.testing.expectEqualStrings("artifact_external_target", artifact.relocations[0].name);
+        try std.testing.expectEqual(@as(usize, 1), set.excerpts.len);
+        const excerpt = set.excerpts[0];
+        try std.testing.expectEqual(@as(usize, if (embedded) 2 else 1), excerpt.relocations.len);
+        try std.testing.expectEqualStrings("excerpt_external_target", excerpt.relocations[0].name);
         if (embedded) {
-            try std.testing.expectEqual(.page21, artifact.relocations[0].kind.data);
-            try std.testing.expectEqual(.pageoff12, artifact.relocations[1].kind.data);
-            try std.testing.expectEqualSlices(u8, original.getGeneratedCode()[call_offset..][0..4], artifact.code[call_offset..][0..4]);
+            try std.testing.expectEqual(.page21, excerpt.relocations[0].kind.data);
+            try std.testing.expectEqual(.pageoff12, excerpt.relocations[1].kind.data);
+            try std.testing.expectEqualSlices(u8, original.getGeneratedCode()[call_offset..][0..4], excerpt.code[call_offset..][0..4]);
         } else {
-            try std.testing.expect(artifact.relocations[0].kind == .function);
-            try std.testing.expectEqual(@as(u32, @intCast(call_offset)), artifact.relocations[0].offset);
-            try std.testing.expectEqual(@as(u32, 0x94000000), std.mem.readInt(u32, artifact.code[call_offset..][0..4], .little));
+            try std.testing.expect(excerpt.relocations[0].kind == .function);
+            try std.testing.expectEqual(@as(u32, @intCast(call_offset)), excerpt.relocations[0].offset);
+            try std.testing.expectEqual(@as(u32, 0x94000000), std.mem.readInt(u32, excerpt.code[call_offset..][0..4], .little));
         }
 
-        var placed = try CG.init(allocator, &store, &layouts.layout_store, .{}, &.{}, .default);
+        var placed = try CG.init(allocator, &store, &layouts.layout_store, .{}, .default);
         defer placed.deinit();
         placed.codegen.branch_reach_limit = 4096;
         const prefix = @as([512]u8, @splat(0));
         _ = try placed.appendAssembledRegion(&prefix, .{ .message_pool_run = 0 }, 0, null);
-        var helpers = Artifact.HelperKeys.init(allocator);
+        var helpers = Excerpt.HelperKeys.init(allocator);
         defer helpers.deinit();
-        try Artifact.assemble(CG, allocator, &placed, &set, &.{}, &helpers);
+        try Excerpt.assemble(CG, allocator, &placed, &set, &.{}, &helpers);
         try placed.finishImage();
         if (embedded) {
             try std.testing.expectEqual(@as(usize, 0), placed.codegen.extern_stubs.items.len);
             const page = placed.getRelocations()[0].linked_data;
             const pageoff = placed.getRelocations()[1].linked_data;
-            try std.testing.expectEqual(prefix.len + artifact.relocations[0].offset, page.offset);
+            try std.testing.expectEqual(prefix.len + excerpt.relocations[0].offset, page.offset);
             try std.testing.expectEqual(page.offset + 4, pageoff.offset);
-            try std.testing.expectEqualStrings("artifact_external_target", placed.symbolName(page.symbol));
+            try std.testing.expectEqualStrings("excerpt_external_target", placed.symbolName(page.symbol));
             const moved_call = prefix.len + call_offset;
             const instruction = std.mem.readInt(u32, placed.getGeneratedCode()[moved_call..][0..4], .little);
             try std.testing.expectEqual(page.offset, moved_call + (instruction & 0x03ffffff) * 4);
@@ -26219,7 +26713,7 @@ test "AArch64 finalized artifacts preserve external calls across changed placeme
         try std.testing.expectEqual(prefix.len + call_offset, stub.call);
         const page = placed.getRelocations()[stub.page_relocation].linked_data;
         const pageoff = placed.getRelocations()[stub.page_relocation + 1].linked_data;
-        try std.testing.expectEqualStrings("artifact_external_target", placed.symbolName(page.symbol));
+        try std.testing.expectEqualStrings("excerpt_external_target", placed.symbolName(page.symbol));
         try std.testing.expectEqual(page.symbol, pageoff.symbol);
         try std.testing.expectEqual(page.offset + 4, pageoff.offset);
         const instruction = std.mem.readInt(u32, placed.getGeneratedCode()[stub.call..][0..4], .little);
@@ -26238,7 +26732,7 @@ test "independent fragment ownership survives allocation failure" {
     const proc = try addLiteralProc(&store, .{ .i64_literal = .{ .value = 42, .layout_idx = .i64 } }, .i64);
     try std.testing.checkAllAllocationFailures(allocator, struct {
         fn run(a: Allocator, s: *const LirStore, ls: *const LayoutStore, id: LIR.LirProcSpecId) Allocator.Error!void {
-            var cg = try HostLirCodeGen.init(a, s, ls, .{}, &.{}, .default);
+            var cg = try HostLirCodeGen.init(a, s, ls, .{}, .default);
             defer cg.deinit();
             try cg.emitProcFragment(id);
             const keys = try cg.getRequiredRcHelpers(a);
@@ -26257,7 +26751,7 @@ test "independent fragments record their static data use" {
     const pure = try addLiteralProc(&store, .{ .i64_literal = .{ .value = 42, .layout_idx = .i64 } }, .i64);
     const data_id: LIR.StaticDataId = @fromBackingInt(@intCast(8));
     const data_proc = try addLiteralProc(&store, .{ .static_data = .{ .id = data_id } }, .i64);
-    var source = try HostLirCodeGen.init(allocator, &store, &layouts.layout_store, .{}, &.{}, .default);
+    var source = try HostLirCodeGen.init(allocator, &store, &layouts.layout_store, .{}, .default);
     defer source.deinit();
     try source.setStaticDataSymbols(&.{.{
         .symbol_name = "fragment_static_value",
@@ -26265,7 +26759,7 @@ test "independent fragments record their static data use" {
         .bytes = &.{},
         .alignment = 8,
     }});
-    var cg = try HostLirCodeGen.init(allocator, &store, &layouts.layout_store, .{}, &.{}, .default);
+    var cg = try HostLirCodeGen.init(allocator, &store, &layouts.layout_store, .{}, .default);
     defer cg.deinit();
     cg.borrowStaticDataSymbolsFrom(&source);
     try cg.emitProcFragment(pure);
@@ -26282,13 +26776,13 @@ test "independent fragments record their static data use" {
             .linked_data => |data| {
                 if (std.mem.eql(u8, cg.getSymbolNames()[@backingInt(data.symbol)], "fragment_static_value")) reads_value = true;
             },
-            .linked_function, .retired, .runtime_ref => {},
+            .linked_function, .retired => {},
         }
     }
     try std.testing.expect(reads_value);
     try std.testing.checkAllAllocationFailures(allocator, struct {
         fn run(a: Allocator, owner: *const HostLirCodeGen, id: LIR.LirProcSpecId) (Allocator.Error || error{TestUnexpectedResult})!void {
-            var lane = try HostLirCodeGen.init(a, owner.store, owner.layout_store, .{}, &.{}, .default);
+            var lane = try HostLirCodeGen.init(a, owner.store, owner.layout_store, .{}, .default);
             defer lane.deinit();
             lane.borrowStaticDataSymbolsFrom(owner);
             try lane.emitProcFragment(id);
@@ -26298,13 +26792,13 @@ test "independent fragments record their static data use" {
 }
 
 test "branch location checkpoints restore only changed bindings in a wide procedure" {
-    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
     defer store.deinit();
     var test_state = try TestLayoutState.init(allocator);
     defer test_state.deinit();
-    var codegen = try HostLirCodeGen.init(allocator, &store, &test_state.layout_store, .{}, &.{}, .default);
+    var codegen = try HostLirCodeGen.init(allocator, &store, &test_state.layout_store, .{}, .default);
     defer codegen.deinit();
     for (0..4096) |index| try codegen.setLocalLocation(@intCast(index), .{ .immediate_i64 = @intCast(index) });
     const outer = try codegen.captureStmtEnv();
@@ -26330,4 +26824,53 @@ test "branch location checkpoints restore only changed bindings in a wide proced
     try codegen.setLocalLocation(8, .{ .immediate_i64 = 500 });
     codegen.restoreStmtEnv(&outer);
     try std.testing.expectEqual(@as(i64, 8), codegen.local_locations.get(8).?.immediate_i64);
+}
+
+fn expectSingleByteResultStoreIsOneStore(comptime target: roc_target_mod.RocTarget, value_reg: anytype, ptr_reg: anytype, result_layout: layout.Idx) (Allocator.Error || error{TestExpectedEqual})!void {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+
+    const CG = LirCodeGen(abiOf(target));
+
+    var expected_cg = try CG.init(allocator, &store, &test_state.layout_store, .{}, .default);
+    defer expected_cg.deinit();
+    try expected_cg.emitStoreScalarToPtr(ptr_reg, value_reg, 1);
+
+    var actual_cg = try CG.init(allocator, &store, &test_state.layout_store, .{}, .default);
+    defer actual_cg.deinit();
+    try actual_cg.storeResultToSavedPtr(.{ .general_reg = value_reg }, result_layout, ptr_reg);
+
+    try std.testing.expectEqualSlices(u8, expected_cg.codegen.getCode(), actual_cg.codegen.getCode());
+}
+
+// repro for https://github.com/roc-lang/roc/issues/12483
+// Storing a U8 or I8 result writes only the lowest byte, so the emitted code is
+// exactly one 1-byte store, with no shifts to clear or sign-extend upper bits.
+test "dev stores a U8 or I8 result with a single byte store" {
+    inline for (.{ layout.Idx.u8, layout.Idx.i8 }) |result_layout| {
+        try expectSingleByteResultStoreIsOneStore(.x64glibc, x86_64.GeneralReg.RAX, x86_64.GeneralReg.RDI, result_layout);
+        try expectSingleByteResultStoreIsOneStore(.arm64linux, aarch64.GeneralReg.X0, aarch64.GeneralReg.X1, result_layout);
+    }
+}
+
+test "dev stores an I8 result as its own byte" {
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+
+    // -10 is loaded sign-extended, so the register's upper bits are all ones.
+    // Only the lowest byte, 0xF6, may reach the result.
+    const values = [_]i64{ -10, -128, 127, -1, 0 };
+    for (values) |value| {
+        const proc = try addLiteralProc(&store, .{ .i64_literal = .{ .value = value, .layout_idx = .i8 } }, .i8);
+        const expected: u8 = @bitCast(@as(i8, @intCast(value)));
+        try std.testing.expectEqual(expected, try runRootU8(&store, &test_state.layout_store, proc, .i8));
+    }
 }

@@ -21,18 +21,22 @@ pub const DataRelocationKind = enum {
     rel32,
     page21,
     pageoff12,
+    /// A 4-byte field holding the symbol's value plus the field's own
+    /// little-endian contents (its addend), as an unsigned value the
+    /// instruction zero-extends (x86_64 `R_X86_64_32`). A test unit's
+    /// expect-site immediates take this form against
+    /// `expect_site_base_symbol` on x86_64.
+    abs32_field,
+    /// An 8-byte field holding the symbol's value plus the field's own
+    /// little-endian contents (its addend). A test unit's expect-site
+    /// literals take this form against `expect_site_base_symbol` on arm64,
+    /// which loads them from the instruction stream.
+    abs64_field,
 };
 
-/// A number the Boxy runtime reads its sidecar tables by, loaded into a
-/// register by a fixed-width instruction sequence at the relocation's offset.
-/// A canonical image renumbers what its code uses (design.md "Canonical Dev
-/// Images") and patches each load, so these are never linker relocations.
-pub const RuntimeRef = union(enum) {
-    /// A layout index.
-    layout: u32,
-    /// The start of a run of the program's erased argument layouts.
-    erased_arg_layouts: struct { start: u32, len: u32 },
-};
+/// The symbol a test unit's expect-site immediates are relative to: each
+/// loaded image binds it to the first program-wide site id of its sites.
+pub const expect_site_base_symbol = "roc__expect_site_base";
 
 /// A named relocation at a linker or process boundary. Machine-code producers
 /// use IndexedRelocation and carry its symbol-name column alongside the code.
@@ -91,9 +95,6 @@ pub const IndexedRelocation = union(enum) {
         kind: DataRelocationKind = .abs64,
     },
     local_data: @FieldType(Relocation, "local_data"),
-    /// A runtime table number's patchable load; `offset` is the encoding's
-    /// patch site (`CodeGen.patchRuntimeRef`).
-    runtime_ref: struct { offset: u64, ref: RuntimeRef },
     /// A relocation superseded by a stub that carries its own relocations.
     /// Consumers skip it; it keeps its slot so recorded relocation indices
     /// stay valid.
@@ -101,14 +102,14 @@ pub const IndexedRelocation = union(enum) {
 
     pub fn getOffset(self: IndexedRelocation) u64 {
         return switch (self) {
-            inline .linked_function, .linked_data, .local_data, .runtime_ref => |r| r.offset,
+            inline .linked_function, .linked_data, .local_data => |r| r.offset,
             .retired => 0,
         };
     }
 
     pub fn adjustOffset(self: *IndexedRelocation, delta: u64) void {
         switch (self.*) {
-            inline .linked_function, .linked_data, .local_data, .runtime_ref => |*r| r.offset += delta,
+            inline .linked_function, .linked_data, .local_data => |*r| r.offset += delta,
             .retired => {},
         }
     }
@@ -216,6 +217,19 @@ fn patchLinkedDataRelocation(
         },
         .page21 => return patchAarch64AdrpRelocation(code, reloc_offset, code_base_addr + reloc_offset, target_addr),
         .pageoff12 => return patchAarch64PageOffset12Relocation(code, reloc_offset, target_addr),
+        .abs32_field => {
+            if (reloc_offset + 4 > code.len) return error.InvalidOffset;
+            const field = code[reloc_offset..][0..4];
+            const value = @as(u128, target_addr) + std.mem.readInt(u32, field, .little);
+            const narrow = std.math.cast(u32, value) orelse return error.BranchOutOfRange;
+            std.mem.writeInt(u32, field, narrow, .little);
+        },
+        .abs64_field => {
+            if (reloc_offset + 8 > code.len) return error.InvalidOffset;
+            const field = code[reloc_offset..][0..8];
+            const value = @as(i64, @intCast(target_addr)) +% std.mem.readInt(i64, field, .little);
+            std.mem.writeInt(i64, field, value, .little);
+        },
     }
 }
 
@@ -223,9 +237,7 @@ fn patchX86Rel32Operand(code: []u8, operand_offset: usize, next_instr_addr: usiz
     if (operand_offset + 4 > code.len) return error.InvalidOffset;
 
     const rel_i128 = @as(i128, @intCast(target_addr)) - @as(i128, @intCast(next_instr_addr));
-    if (rel_i128 < std.math.minInt(i32) or rel_i128 > std.math.maxInt(i32)) return error.BranchOutOfRange;
-
-    const rel: i32 = @intCast(rel_i128);
+    const rel = std.math.cast(i32, rel_i128) orelse return error.BranchOutOfRange;
     const rel_bytes: [4]u8 = @bitCast(rel);
     @memcpy(code[operand_offset..][0..4], &rel_bytes);
 }
@@ -258,8 +270,8 @@ fn patchAbsolutePointerOperand(code: []u8, operand_offset: usize, target_addr: u
 
     if (@sizeOf(usize) == 4) {
         if (operand_offset + 4 > code.len) return error.InvalidOffset;
-        if (target_addr > std.math.maxInt(u32)) return error.BranchOutOfRange;
-        std.mem.writeInt(u32, code[operand_offset..][0..4], @intCast(target_addr), .little);
+        const target_addr32 = std.math.cast(u32, target_addr) orelse return error.BranchOutOfRange;
+        std.mem.writeInt(u32, code[operand_offset..][0..4], target_addr32, .little);
         return;
     }
 
@@ -307,8 +319,7 @@ fn patchAarch64PageOffset12Relocation(code: []u8, inst_offset: usize, target_add
 }
 
 fn asCodeOffset(offset: u64, code_len: usize) ApplyRelocationsError!usize {
-    if (offset > std.math.maxInt(usize)) return error.InvalidOffset;
-    const idx: usize = @intCast(offset);
+    const idx = std.math.cast(usize, offset) orelse return error.InvalidOffset;
     if (idx > code_len) return error.InvalidOffset;
     return idx;
 }

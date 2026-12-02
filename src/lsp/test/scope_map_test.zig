@@ -37,8 +37,8 @@ test "ScopeMap.isVisibleAt returns true for offset within range" {
         .ident = testIdent(0),
         .pattern_idx = undefined, // not read in isVisibleAt tests
         .visible_from = 10,
-        .visible_to = 50,
-        .is_parameter = false,
+        .visible_to = .some(50),
+        .owner = .binder,
     };
 
     // Inside the range
@@ -52,8 +52,8 @@ test "ScopeMap.isVisibleAt returns false for offset outside range" {
         .ident = testIdent(0),
         .pattern_idx = undefined, // not read in isVisibleAt tests
         .visible_from = 10,
-        .visible_to = 50,
-        .is_parameter = false,
+        .visible_to = .some(50),
+        .owner = .binder,
     };
 
     // Outside the range
@@ -68,8 +68,8 @@ test "ScopeMap.isVisibleAt handles zero-width binding" {
         .ident = testIdent(0),
         .pattern_idx = undefined, // not read in isVisibleAt tests
         .visible_from = 10,
-        .visible_to = 10, // Zero width
-        .is_parameter = false,
+        .visible_to = .some(10), // Zero width
+        .owner = .binder,
     };
 
     // Zero-width binding should not be visible at any offset
@@ -78,37 +78,37 @@ test "ScopeMap.isVisibleAt handles zero-width binding" {
     try std.testing.expect(!ScopeMap.isVisibleAt(binding, 11));
 }
 
-test "ScopeMap.isVisibleAt handles parameter flag correctly" {
+test "ScopeMap.isVisibleAt ignores the binding's owner" {
     const param_binding = Binding{
         .ident = testIdent(0),
         .pattern_idx = undefined, // not read in isVisibleAt tests
         .visible_from = 0,
-        .visible_to = 100,
-        .is_parameter = true,
+        .visible_to = .some(100),
+        .owner = .parameter,
     };
 
     const local_binding = Binding{
         .ident = testIdent(1),
         .pattern_idx = @fromBackingInt(@intCast(1)),
         .visible_from = 0,
-        .visible_to = 100,
-        .is_parameter = false,
+        .visible_to = .some(100),
+        .owner = .binder,
     };
 
-    // Both should be visible - is_parameter doesn't affect visibility
+    // Both should be visible - the owner doesn't affect visibility
     try std.testing.expect(ScopeMap.isVisibleAt(param_binding, 50));
     try std.testing.expect(ScopeMap.isVisibleAt(local_binding, 50));
-    try std.testing.expect(param_binding.is_parameter);
-    try std.testing.expect(!local_binding.is_parameter);
+    try std.testing.expect(param_binding.owner == .parameter);
+    try std.testing.expect(local_binding.owner == .binder);
 }
 
-test "ScopeMap.isVisibleAt handles max offset" {
+test "ScopeMap.isVisibleAt treats a module-level scope as unbounded" {
     const binding = Binding{
         .ident = testIdent(0),
         .pattern_idx = undefined, // not read in isVisibleAt tests
         .visible_from = 0,
-        .visible_to = std.math.maxInt(u32),
-        .is_parameter = false,
+        .visible_to = .none,
+        .owner = .binder,
     };
 
     // Should be visible at large offsets
@@ -135,16 +135,16 @@ test "ScopeMap manually added bindings are queryable" {
         .ident = testIdent(1),
         .pattern_idx = undefined, // not read in isVisibleAt tests
         .visible_from = 0,
-        .visible_to = 100,
-        .is_parameter = false,
+        .visible_to = .some(100),
+        .owner = .binder,
     });
 
     try sm.bindings.append(allocator, .{
         .ident = testIdent(2),
         .pattern_idx = @fromBackingInt(@intCast(1)),
         .visible_from = 50,
-        .visible_to = 100,
-        .is_parameter = false,
+        .visible_to = .some(100),
+        .owner = .binder,
     });
 
     // At offset 25, only first binding should be visible
@@ -181,15 +181,15 @@ test "Binding struct has expected fields" {
         .ident = testIdent(42),
         .pattern_idx = @fromBackingInt(@intCast(7)),
         .visible_from = 100,
-        .visible_to = 200,
-        .is_parameter = true,
+        .visible_to = .some(200),
+        .owner = .parameter,
     };
 
     try std.testing.expectEqual(@as(u29, 42), binding.ident.idx);
     try std.testing.expectEqual(@as(u32, 7), @backingInt(binding.pattern_idx));
     try std.testing.expectEqual(@as(u32, 100), binding.visible_from);
-    try std.testing.expectEqual(@as(u32, 200), binding.visible_to);
-    try std.testing.expect(binding.is_parameter);
+    try std.testing.expectEqual(@as(?u32, 200), binding.visible_to.get());
+    try std.testing.expect(binding.owner == .parameter);
 }
 
 test "ScopeMap bindings can track nested scopes" {
@@ -210,8 +210,8 @@ test "ScopeMap bindings can track nested scopes" {
         .ident = testIdent(1), // x
         .pattern_idx = undefined, // not read in isVisibleAt tests
         .visible_from = 0,
-        .visible_to = 100,
-        .is_parameter = false,
+        .visible_to = .some(100),
+        .owner = .binder,
     });
 
     // Inner scope variables
@@ -219,16 +219,16 @@ test "ScopeMap bindings can track nested scopes" {
         .ident = testIdent(2), // y
         .pattern_idx = @fromBackingInt(@intCast(1)),
         .visible_from = 20,
-        .visible_to = 80,
-        .is_parameter = false,
+        .visible_to = .some(80),
+        .owner = .binder,
     });
 
     try sm.bindings.append(allocator, .{
         .ident = testIdent(3), // z
         .pattern_idx = @fromBackingInt(@intCast(2)),
         .visible_from = 40,
-        .visible_to = 80,
-        .is_parameter = false,
+        .visible_to = .some(80),
+        .owner = .binder,
     });
 
     // At offset 10: only x visible

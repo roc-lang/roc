@@ -16,7 +16,6 @@ const layout_mod = @import("layout");
 const lir = @import("lir");
 const LIR = lir.LIR;
 const LirStore = lir.LirStore;
-const LirProgram = lir.Program;
 const GuardedList = LirStore.GuardedList;
 const CheckedArithmetic = lir.CheckedArithmetic;
 const lir_value = @import("value.zig");
@@ -25,11 +24,10 @@ const rc_conformance = @import("rc_conformance.zig");
 const backend = @import("backend");
 const host_trampoline = @import("host_trampoline.zig");
 const builtins = @import("builtins");
+const boxy = @import("boxy_runtime");
 const numeric_conversion = base.numeric_conversion;
 const sljmp = @import("sljmp");
 const build_options = @import("build_options");
-const boxy_runtime = @import("boxy_runtime.zig");
-const BoxyRuntime = boxy_runtime.BoxyRuntime;
 const RocTarget = @import("roc_target").RocTarget;
 const is_freestanding = builtin.target.os.tag == .freestanding;
 
@@ -85,6 +83,7 @@ const dev_wrappers = builtins.dev_wrappers;
 const RocStr = builtins.str.RocStr;
 const RocList = builtins.list.RocList;
 const RocOps = builtins.host_abi.RocOps;
+const TypeDesc = boxy.TypeDesc;
 const UpdateMode = builtins.utils.UpdateMode;
 const crash_boundary_mod = @import("crash_boundary.zig");
 const JmpBuf = sljmp.JmpBuf;
@@ -179,8 +178,11 @@ const InterpreterRocEnv = struct {
     /// running out of memory.
     fn recordCrash(self: *InterpreterRocEnv, msg: []const u8) void {
         self.crashed = true;
+        // A crash an erased callable re-delivers carries the recorded
+        // message itself, so the copy is made before the old one is freed.
+        const copy = self.allocator.dupe(u8, msg) catch null;
         if (self.crash_message) |old| self.allocator.free(old);
-        self.crash_message = self.allocator.dupe(u8, msg) catch null;
+        self.crash_message = copy;
     }
 
     fn clearExpectFailures(self: *InterpreterRocEnv) void {
@@ -263,7 +265,12 @@ const InterpreterRocEnv = struct {
 
     fn rocCrashedFn(ops: *RocOps, bytes: [*]const u8, len: usize) callconv(.c) void {
         const self: *InterpreterRocEnv = @ptrCast(@alignCast(ops.env));
-        self.recordCrash(bytes[0..len]);
+        self.deliverCrash(bytes[0..len]);
+    }
+
+    /// Record a Roc crash and unwind to the active jump buffer.
+    fn deliverCrash(self: *InterpreterRocEnv, msg: []const u8) noreturn {
+        self.recordCrash(msg);
         const active_jmp_buf = self.active_jmp_buf orelse {
             debugPrint(
                 "LIR/interpreter invariant violated: roc_crashed fired without an active jump buffer\n",
@@ -327,17 +334,16 @@ pub const Interpreter = struct {
     const ErasedCallableCaptureDrop = enum(u8) {
         none,
         rc_helper,
-        boxy_capture,
+        /// A dynamic capture record whose first word is its own descriptor.
+        desc,
     };
 
     pub const ErasedCallableInterpreterContext = extern struct {
         owner: ?*Retained,
         interpreter: *LirInterpreter,
-        result_desc: ?*const LirProgram.BoxyTypeDesc,
         proc_id: u32,
         drop_layout_plus_one: u32,
         capture_value_offset: u32,
-        drop_desc_field_offset: u32,
         drop_kind: u8,
         padding: [3]u8,
     };
@@ -349,9 +355,6 @@ pub const Interpreter = struct {
     store: *const LirStore,
     layout_store: *const layout_mod.Store,
     helper: LayoutHelper,
-    /// Arena for runtime-created descriptors whose identities can escape in a
-    /// retained callable or host result and must survive later evaluations.
-    descriptor_arena: base.SingleThreadArena,
     /// Values a statement computes before it stores its result in a frame
     /// local. Each statement releases what earlier statements of its frame
     /// left here, so scratch use is bounded by the deepest chain of
@@ -360,9 +363,11 @@ pub const Interpreter = struct {
     /// Frame storage: each procedure activation's locals and `ptr_alloca`
     /// cells, released when the activation ends.
     frame_stack: ValueStack,
-    /// Owned copy of the values `pending_erased` reads, which outlive the
-    /// statement and frame that deferred the call.
-    pending_erased_storage: std.ArrayListAlignedUnmanaged(u8, .@"16") = .empty,
+    /// Owned copy of what the pending call (`pending_erased` or
+    /// `pending_dyn`) reads, which outlives the statement and frame that
+    /// deferred the call. Driving the call copies it out first, so the call
+    /// it leaves pending can replace it.
+    pending_storage: std.ArrayListAlignedUnmanaged(u8, .@"16") = .empty,
     /// The arguments of a frame-replacing call, between the frame that makes
     /// it ending and the callee's frame beginning.
     tail_call_storage: std.ArrayListAlignedUnmanaged(u8, .@"16") = .empty,
@@ -384,23 +389,11 @@ pub const Interpreter = struct {
     /// Resolved immutable values indexed directly by compact `StaticDataId`.
     static_data: []const usize,
     /// Direct slot lookup per entered procedure: a frame local's slot is
-    /// `slot_of[id - base]`, and ids outside the frame hold `FrameSlotIndex.none`.
+    /// `slot_of.get(id - base)`, absent for ids outside the frame.
     /// An index is built the first time a procedure is entered and is checked
     /// against the frame-local span it was built from, so a procedure whose
     /// frame locals are rewritten gets a fresh index.
     frame_slot_indexes: collections.DenseMap(LirProcSpecId, FrameSlotIndex),
-    boxy_tables: BoxyTables,
-    runtime_boxy_type_descs: std.ArrayList(*const LirProgram.BoxyTypeDesc) = .empty,
-    runtime_boxy_desc_ids: std.AutoHashMapUnmanaged(usize, u32) = .empty,
-    desc_materializations: boxy_runtime.DescMaterializationCache = .empty,
-    adapter_desc_specializations: std.AutoHashMapUnmanaged(boxy_runtime.AdapterDescMergeKey, *const LirProgram.BoxyTypeDesc) = .empty,
-    runtime_boxy_desc_refs: std.ArrayList(LirProgram.BoxyDescRef) = .empty,
-    runtime_boxy_tag_variants: std.ArrayList(LirProgram.BoxyTagVariant) = .empty,
-    runtime_boxy_tag_payload_descs: std.ArrayList(LirProgram.BoxyTagPayloadDesc) = .empty,
-    runtime_boxy_dicts: boxy_runtime.RuntimeBoxyDicts = .{},
-    /// Descriptor-guided boxy value machinery, bound to this interpreter's live
-    /// descriptor tables by `bindBoxyRuntime` before each evaluation.
-    boxy_runtime: BoxyRuntime,
     /// Debug-only validation state for `box_alloc_zeroed` cells while their
     /// payload is intentionally zero-filled during recursive value construction.
     inflight_zeroed_box_payloads: std.AutoHashMapUnmanaged(usize, void) = .{},
@@ -410,6 +403,10 @@ pub const Interpreter = struct {
     /// An erased call a deferred tail call left for whoever awaits its
     /// procedure's result. It owns one reference to its closure.
     pending_erased: ?PendingErasedCall = null,
+    /// A dynamic erased call a deferred tail call left pending, as the
+    /// native runtime records one: its closure, one reference to which it
+    /// owns, and a copy of its argument record in `pending_storage`.
+    pending_dyn: ?PendingDynCall = null,
     /// Set while an erased call is entering its callee, so that callee can
     /// tell this caller, which makes pending calls, from any other.
     erased_caller_drives: bool = false,
@@ -432,8 +429,11 @@ pub const Interpreter = struct {
     /// Heap-pinned owner used by host-facing integrations whose erased
     /// callables can outlive the evaluation that created them.
     retained_owner: ?*Retained = null,
+    /// The result storage a call passes to a callee whose result is dynamic,
+    /// between the call and the callee's activation binding it.
+    pending_dyn_result: ?[*]u8 = null,
 
-    pub const Error = boxy_runtime.Error;
+    pub const Error = @import("layout_runtime.zig").Error;
 
     /// Explicit hosted-call data produced by LIR and the interpreter's ABI
     /// packing. Integrations consume this without reconstructing hosted
@@ -460,7 +460,7 @@ pub const Interpreter = struct {
     /// Runs the static erased callables of one interpreter static-data image.
     /// A caller of the erased-callable ABI supplies only its own RocOps and the
     /// capture pointer, so each callable reaches its owner through the
-    /// `StaticCallableHeader` stored before its allocation, never through the
+    /// `StaticCallableHeader` stored in its capture, never through the
     /// caller's RocOps.
     pub const StaticCallableOwner = struct {
         context: ?*anyopaque,
@@ -498,7 +498,6 @@ pub const Interpreter = struct {
             allocator: Allocator,
             store: *const LirStore,
             layout_store: *const layout_mod.Store,
-            boxy_tables: BoxyTables,
             static_strings: backend.StaticStringData.View,
             static_addresses: []const usize,
             synchronization_io: std.Io,
@@ -510,11 +509,10 @@ pub const Interpreter = struct {
 
         fn call(raw: ?*anyopaque, callable: InterpretedCallable, ops: *RocOps, ret: ?[*]u8, args: ?[*]const u8, reuse: ?[*]u8, out_desc: *?*const anyopaque) void {
             const parts = &@as(*const StaticCallableProgram, @ptrCast(@alignCast(raw.?))).parts;
-            const retained = Retained.createWithBoxyTables(
+            const retained = Retained.create(
                 parts.allocator,
                 parts.store,
                 parts.layout_store,
-                parts.boxy_tables,
                 parts.static_strings,
                 ops,
                 parts.synchronization_io,
@@ -529,8 +527,7 @@ pub const Interpreter = struct {
         }
     };
 
-    /// Interpreter-private header stored immediately before the allocation of
-    /// each static erased callable in an interpreter static-data image.
+    /// Interpreter-private ownership trailer inside a static callable's capture.
     pub const StaticCallableHeader = extern struct {
         owner: *const StaticCallableOwner,
         proc_id: u32,
@@ -543,8 +540,8 @@ pub const Interpreter = struct {
         std.mem.alignForward(usize, @sizeOf(usize), builtins.erased_callable.payload_alignment);
 
     pub fn staticCallableHeader(capture_ptr: [*]u8) *const StaticCallableHeader {
-        const payload = @intFromPtr(capture_ptr) - builtins.erased_callable.capture_offset;
-        return @ptrFromInt(payload - static_callable_payload_offset - @sizeOf(StaticCallableHeader));
+        const payload = builtins.erased_callable.payloadPtr(capture_ptr - builtins.erased_callable.capture_offset);
+        return @ptrCast(@alignCast(capture_ptr + payload.capture_size - @sizeOf(StaticCallableHeader)));
     }
 
     /// Native stack overflow is not caught here: see `max_call_depth`.
@@ -556,9 +553,8 @@ pub const Interpreter = struct {
     }
 
     const LocalSlot = struct {
-        /// `unassigned_value` until the local is assigned.
+        /// Runtime-safety builds use `unassigned_value` until the local is assigned.
         val: Value = unassigned_value,
-        desc: ?*const LirProgram.BoxyTypeDesc = null,
 
         /// No allocation and no zero-sized sentinel offset is ever at this
         /// address, so it marks a slot whose local has no value yet.
@@ -570,10 +566,15 @@ pub const Interpreter = struct {
     };
 
     /// See `frame_slot_indexes`.
+    const FrameSlotId = enum(u32) { _ };
+    const FrameSlotColumn = collections.OptionalIndexColumn(FrameSlotId);
+
     const FrameSlotIndex = struct {
-        span: LIR.LocalSpan,
+        /// The frame-local span this index was built from; absent while it
+        /// is not built.
+        span: collections.OptionalStruct(LIR.LocalSpan, "start"),
         base: u32,
-        slot_of: []u32,
+        slot_of: FrameSlotColumn,
         /// The slots of the frame's zero-sized locals.
         zst_slots: []u32 = &.{},
         /// Per slot: where the local's bytes live in the frame's storage, and
@@ -582,16 +583,34 @@ pub const Interpreter = struct {
         storage_sizes: []u32 = &.{},
         storage_size: usize = 0,
         storage_alignment: layout_mod.RocAlignment = .@"1",
+        /// The slots of the frame's `frame`- and `frame_callable`-storage
+        /// dynamic locals, whose bytes the procedure's `frame_alloc` places.
+        dyn_frame_slots: []u32 = &.{},
+        /// The storage of each frame packing (`PackedErasedFnData.frame`),
+        /// sorted by statement.
+        frame_callables: []FrameCallableSlot = &.{},
 
-        const none = std.math.maxInt(u32);
-
-        fn deinit(self: FrameSlotIndex, allocator: Allocator) void {
-            allocator.free(self.slot_of);
+        fn deinit(self: *FrameSlotIndex, allocator: Allocator) void {
+            allocator.free(self.frame_callables);
+            self.slot_of.deinit(allocator);
             allocator.free(self.zst_slots);
+            allocator.free(self.dyn_frame_slots);
             allocator.free(self.storage_offsets);
             allocator.free(self.storage_sizes);
         }
     };
+
+    /// Where in its frame's storage one frame packing builds its callable:
+    /// the callable's refcount word sits just before `offset +
+    /// frame_callable_prefix`, its data pointer.
+    const FrameCallableSlot = struct {
+        stmt: CFStmtId,
+        offset: u32,
+    };
+
+    /// Bytes of frame-callable storage before the callable's data pointer,
+    /// whose last word is the refcount word.
+    const frame_callable_prefix: u32 = builtins.erased_callable.payload_alignment;
 
     const Frame = struct {
         proc_id: LirProcSpecId,
@@ -603,7 +622,7 @@ pub const Interpreter = struct {
         locals: LirStore.StoreSpanBorrow(LocalId, "local_ids"),
         /// The proc's slot index (see `frame_slot_indexes`).
         slot_base: u32,
-        slot_of: []const u32,
+        slot_of: FrameSlotColumn.View,
         /// The proc's join points, sorted by id.
         join_points: LirStore.StoreSpanBorrow(LIR.JoinPoint, "join_points"),
         slots: []LocalSlot,
@@ -613,6 +632,13 @@ pub const Interpreter = struct {
         storage: [*]u8,
         storage_offsets: []const u32,
         storage_sizes: []const u32,
+        /// See `FrameSlotIndex.dyn_frame_slots`.
+        dyn_frame_slots: []const u32,
+        /// See `FrameSlotIndex.frame_callables`.
+        frame_callables: []const FrameCallableSlot,
+        /// The result storage the caller passed, for a procedure whose result
+        /// is dynamic (`LirProcSpec.dyn_result`).
+        dyn_result: ?[*]u8 = null,
         /// The top of `frame_stack` before this frame was pushed.
         stack_mark: ValueStack.Mark,
 
@@ -620,9 +646,8 @@ pub const Interpreter = struct {
             const id = @backingInt(local_id);
             if (id < self.slot_base) return null;
             const offset = id - self.slot_base;
-            if (offset >= self.slot_of.len) return null;
-            const slot = self.slot_of[offset];
-            return if (slot == FrameSlotIndex.none) null else slot;
+            if (offset >= self.slot_of.len()) return null;
+            return if (self.slot_of.get(offset)) |slot| @backingInt(slot) else null;
         }
 
         fn joinPoint(self: *const Frame, join_point_id: LIR.JoinPointId) ?LIR.JoinPoint {
@@ -670,33 +695,12 @@ pub const Interpreter = struct {
                 }
                 break :stored dest;
             };
-            self.slots[index] = .{
-                .val = stored,
-                .desc = null,
-            };
-        }
-
-        fn setLocalDesc(self: *Frame, local_id: LocalId, desc: ?*const LirProgram.BoxyTypeDesc) void {
-            const slot = &self.slots[self.slotIndex(local_id)];
-            if (builtin.mode == .debug and !slot.assigned()) {
-                debugPrint(
-                    "LIR/interpreter invariant violated: proc {d} tried to attach descriptor to unassigned local {d}\n",
-                    .{ @backingInt(self.proc_id), @backingInt(local_id) },
-                );
-            }
-            slot.desc = desc;
-        }
-
-        fn localDesc(self: *const Frame, local_id: LocalId) ?*const LirProgram.BoxyTypeDesc {
-            const slot = self.slots[self.slotIndex(local_id)];
-            return if (slot.assigned()) slot.desc else null;
+            self.slots[index] = .{ .val = stored };
         }
     };
 
     const ExecOutcome = union(enum) {
         returned: LocalId,
-        /// The procedure returned without a value because a call is pending.
-        returned_pending,
         /// A frame-replacing call: the procedure's result is whatever this
         /// call returns, so its own frame ends before the callee's begins.
         tail_call: TailCall,
@@ -706,6 +710,19 @@ pub const Interpreter = struct {
         proc: LirProcSpecId,
         args: []const Value,
         arg_layouts: []const layout_mod.Idx,
+        /// The ending activation's own result storage, which the callee's
+        /// dynamic result is written to.
+        dyn_result: ?[*]u8 = null,
+        /// Arguments passed to dynamic parameters as addresses of bytes the
+        /// ending frame owns. The bytes move with the call.
+        relocations: []const TailCallRelocation = &.{},
+        transfers_carry: bool = false,
+    };
+
+    const TailCallRelocation = struct {
+        arg: u32,
+        size: u32,
+        alignment: u32,
     };
 
     /// One procedure activation ends with its result, or with the call that
@@ -717,18 +734,8 @@ pub const Interpreter = struct {
 
     const EvalProcResult = struct {
         value: Value,
-        desc: ?*const LirProgram.BoxyTypeDesc = null,
-        /// The layout `value` and `desc` actually describe. This is the
-        /// returned local's layout whenever the declared return layout is only
-        /// a bitwise relabel of it (e.g. a concrete box local returned through
-        /// a dynamic-box return layout); descriptor conventions such as
-        /// box-self detection are keyed on this layout, not the declared one.
+        /// The layout `value` has: the returned local's layout.
         layout: layout_mod.Idx,
-    };
-
-    const EvalDescriptorBinding = struct {
-        local: LocalId,
-        desc: *const LirProgram.BoxyTypeDesc,
     };
 
     pub const EvalResult = union(enum) {
@@ -743,7 +750,6 @@ pub const Interpreter = struct {
         ret_ptr: ?*anyopaque = null,
     };
 
-    pub const BoxyTables = boxy_runtime.BoxyTables;
     /// Literal backing table a caller owns and lends to interpreters.
     pub const StaticStrings = backend.StaticStringData;
 
@@ -761,11 +767,10 @@ pub const Interpreter = struct {
         execution_depth: usize = 0,
         interpreter: LirInterpreter,
 
-        pub fn createWithBoxyTables(
+        pub fn create(
             allocator: Allocator,
             store: *const LirStore,
             layout_store: *const layout_mod.Store,
-            boxy_tables: BoxyTables,
             static_strings: backend.StaticStringData.View,
             caller_roc_ops: *RocOps,
             synchronization_io: std.Io,
@@ -777,11 +782,10 @@ pub const Interpreter = struct {
                 .allocator = allocator,
                 .references = .init(1),
                 .synchronization_io = synchronization_io,
-                .interpreter = try LirInterpreter.initWithBoxyTables(
+                .interpreter = try LirInterpreter.init(
                     allocator,
                     store,
                     layout_store,
-                    boxy_tables,
                     static_strings,
                     caller_roc_ops,
                 ),
@@ -875,43 +879,21 @@ pub const Interpreter = struct {
         static_strings: backend.StaticStringData.View,
         caller_roc_ops: *RocOps,
     ) Allocator.Error!LirInterpreter {
-        return initWithBoxyTablesAndHostedCallHandler(
+        return initWithHostedCallHandler(
             allocator,
             store,
             layout_store,
-            .{},
             static_strings,
             caller_roc_ops,
             null,
         );
     }
 
-    pub fn initWithBoxyTables(
+    /// Construct an interpreter with an optional hosted-call dependency.
+    pub fn initWithHostedCallHandler(
         allocator: Allocator,
         store: *const LirStore,
         layout_store: *const layout_mod.Store,
-        boxy_tables: BoxyTables,
-        static_strings: backend.StaticStringData.View,
-        caller_roc_ops: *RocOps,
-    ) Allocator.Error!LirInterpreter {
-        return initWithBoxyTablesAndHostedCallHandler(
-            allocator,
-            store,
-            layout_store,
-            boxy_tables,
-            static_strings,
-            caller_roc_ops,
-            null,
-        );
-    }
-
-    /// Construct an interpreter from the checked LIR image's explicit Boxy
-    /// tables and optional hosted-call dependency.
-    pub fn initWithBoxyTablesAndHostedCallHandler(
-        allocator: Allocator,
-        store: *const LirStore,
-        layout_store: *const layout_mod.Store,
-        boxy_tables: BoxyTables,
         static_strings: backend.StaticStringData.View,
         caller_roc_ops: *RocOps,
         hosted_call_handler: ?HostedCallHandler,
@@ -928,7 +910,6 @@ pub const Interpreter = struct {
             .store = store,
             .layout_store = layout_store,
             .helper = LayoutHelper.init(layout_store),
-            .descriptor_arena = base.SingleThreadArena.init(allocator),
             .scratch = ValueStack.init(allocator),
             .frame_stack = ValueStack.init(allocator),
             .hosted_call_arena = base.SingleThreadArena.init(allocator),
@@ -948,33 +929,6 @@ pub const Interpreter = struct {
             .expect_observer = null,
             .static_strings = static_strings,
             .static_data = &.{},
-            .boxy_tables = boxy_tables,
-            .runtime_boxy_type_descs = .empty,
-            .runtime_boxy_desc_ids = .empty,
-            .desc_materializations = .empty,
-            .adapter_desc_specializations = .empty,
-            .runtime_boxy_desc_refs = .empty,
-            .runtime_boxy_tag_variants = .empty,
-            .runtime_boxy_tag_payload_descs = .empty,
-            .runtime_boxy_dicts = .{},
-            .boxy_runtime = .{
-                .store = store,
-                .layout_store = layout_store,
-                .helper = LayoutHelper.init(layout_store),
-                .boxy_tables = boxy_tables,
-                .runtime_boxy_type_descs = undefined,
-                .runtime_boxy_desc_ids = undefined,
-                .desc_materializations = undefined,
-                .adapter_desc_specializations = undefined,
-                .runtime_boxy_desc_refs = undefined,
-                .runtime_boxy_tag_variants = undefined,
-                .runtime_boxy_tag_payload_descs = undefined,
-                .runtime_boxy_dicts = undefined,
-                .roc_ops = undefined,
-                .scratch = allocator,
-                .descriptor_arena = undefined,
-                .eval_arena = undefined,
-            },
             .call_stack = .empty,
             .failed_call_stack = .empty,
         };
@@ -983,19 +937,10 @@ pub const Interpreter = struct {
     pub fn deinit(self: *LirInterpreter) void {
         self.failed_call_stack.deinit(self.allocator);
         self.call_stack.deinit(self.allocator);
-        self.pending_erased_storage.deinit(self.allocator);
+        self.pending_storage.deinit(self.allocator);
         self.tail_call_storage.deinit(self.allocator);
-        self.runtime_boxy_dicts.deinit(self.allocator);
-        self.runtime_boxy_tag_payload_descs.deinit(self.allocator);
-        self.runtime_boxy_tag_variants.deinit(self.allocator);
-        self.runtime_boxy_desc_refs.deinit(self.allocator);
-        self.runtime_boxy_type_descs.deinit(self.allocator);
-        self.runtime_boxy_desc_ids.deinit(self.allocator);
-        self.desc_materializations.deinit(self.allocator);
-        self.adapter_desc_specializations.deinit(self.allocator);
         self.roc_env.deinit();
         self.allocator.destroy(self.roc_env);
-        self.descriptor_arena.deinit();
         self.scratch.deinit();
         self.frame_stack.deinit();
         self.hosted_call_arena.deinit();
@@ -1034,6 +979,13 @@ pub const Interpreter = struct {
     }
 
     fn staticErasedCallableOnDrop(_: ?[*]u8, _: *RocOps) callconv(.c) void {}
+
+    /// Frozen captures name immortal allocations, so retaining them is a no-op.
+    pub fn staticErasedCallableOnCopyAddress() usize {
+        return @intFromPtr(&staticErasedCallableOnCopy);
+    }
+
+    fn staticErasedCallableOnCopy(_: ?[*]u8, _: isize) callconv(.c) void {}
 
     fn evalAllocator(self: *LirInterpreter) Allocator {
         return self.scratch.allocator();
@@ -1099,9 +1051,9 @@ pub const Interpreter = struct {
     pub fn getFailedSourceFile(self: *const LirInterpreter) ?base.SourceFileEntry {
         if (!self.failed_stmt_loc.hasLocation()) return null;
         return .{
-            .name = self.store.sourceFileName(self.failed_stmt_loc.file),
-            .qualified_name = self.store.sourceFileQualifiedName(self.failed_stmt_loc.file),
-            .module_identity = self.store.sourceFileModuleIdentity(self.failed_stmt_loc.file),
+            .name = self.store.sourceFileName(self.failed_stmt_loc.fileIndex()),
+            .qualified_name = self.store.sourceFileQualifiedName(self.failed_stmt_loc.fileIndex()),
+            .module_identity = self.store.sourceFileModuleIdentity(self.failed_stmt_loc.fileIndex()),
         };
     }
 
@@ -1181,7 +1133,6 @@ pub const Interpreter = struct {
     /// Decrements reference counts for any heap-allocated data (strings, lists, boxes)
     /// according to the value's layout. No-op for non-refcounted types (ints, bools, etc).
     pub fn dropValue(self: *LirInterpreter, val: Value, layout_idx: layout_mod.Idx) void {
-        self.bindBoxyRuntime();
         self.performInterpreterApiRc(.decref, val, layout_idx, 0);
     }
 
@@ -1212,32 +1163,17 @@ pub const Interpreter = struct {
         self.invariantFailed(fmt, args);
     }
 
-    /// Point the boxy runtime at this interpreter's live descriptor tables,
-    /// `RocOps`, and evaluation arena. Their addresses are fixed once the
-    /// interpreter is pinned, so a single binding at each evaluation entry keeps
-    /// the runtime valid for every boxy operation reached from it.
-    fn bindBoxyRuntime(self: *LirInterpreter) void {
-        self.boxy_runtime.runtime_boxy_type_descs = &self.runtime_boxy_type_descs;
-        self.boxy_runtime.runtime_boxy_desc_ids = &self.runtime_boxy_desc_ids;
-        self.boxy_runtime.desc_materializations = &self.desc_materializations;
-        self.boxy_runtime.adapter_desc_specializations = &self.adapter_desc_specializations;
-        self.boxy_runtime.runtime_boxy_desc_refs = &self.runtime_boxy_desc_refs;
-        self.boxy_runtime.runtime_boxy_tag_variants = &self.runtime_boxy_tag_variants;
-        self.boxy_runtime.runtime_boxy_tag_payload_descs = &self.runtime_boxy_tag_payload_descs;
-        self.boxy_runtime.runtime_boxy_dicts = &self.runtime_boxy_dicts;
-        self.boxy_runtime.roc_ops = &self.roc_ops;
-        self.boxy_runtime.descriptor_arena = self.descriptor_arena.allocator();
-        self.boxy_runtime.eval_arena = self.evalAllocator();
+    fn layoutRuntime(self: *const LirInterpreter) @import("layout_runtime.zig").LayoutRuntime {
+        return .{ .layout_store = self.layout_store, .helper = self.helper, .roc_ops = @constCast(&self.roc_ops), .scratch = self.allocator };
     }
 
     /// Discard operation-local allocations between independent host entries.
-    /// Descriptor identities live in `descriptor_arena` and remain stable for
-    /// every callable retained from this interpreter.
     fn resetRetainedExecution(self: *LirInterpreter) void {
         self.call_stack.clearRetainingCapacity();
         self.failed_call_stack.clearRetainingCapacity();
         self.scratch.reset();
         self.frame_stack.reset();
+        self.pending_dyn_result = null;
 
         self.roc_env.resetForEval();
         self.active_stmt_id = null;
@@ -1250,7 +1186,7 @@ pub const Interpreter = struct {
 
     /// Prepare for an evaluation unrelated to every earlier one: no value,
     /// frame, or activation an earlier evaluation left is live afterwards.
-    /// Descriptor identities and per-procedure caches are kept.
+    /// Per-procedure caches are kept.
     pub fn resetBetweenEvaluations(self: *LirInterpreter) void {
         self.resetRetainedExecution();
         self.call_depth = 0;
@@ -1265,165 +1201,42 @@ pub const Interpreter = struct {
         self.roc_env.caller_roc_ops = caller_roc_ops;
     }
 
-    /// Frame-aware services the boxy runtime calls back into: descriptor and
-    /// dictionary reference resolution against the current frame's locals,
-    /// scratch value allocation, refcounted heap allocation, cached RC plan
-    /// queries, and debug diagnostics for the active proc.
-    const BoxyFrameHooks = struct {
+    /// The interpreter services `LayoutRuntime` calls back into: scratch value
+    /// allocation, refcounted heap allocation, and cached RC plan queries.
+    const ValueHooks = struct {
         interp: *LirInterpreter,
-        /// Null for operations that never resolve frame-local descriptor
-        /// references or trace against the active proc (e.g. boxing an
-        /// already-materialized payload).
-        frame: ?*const Frame,
 
-        pub fn resolveDescRef(self: BoxyFrameHooks, desc_ref: LIR.BoxyDescRef) Error!*const LirProgram.BoxyTypeDesc {
-            switch (desc_ref) {
-                .static => |desc_id| return self.interp.boxy_runtime.requireBoxyTypeDesc(desc_id),
-                .runtime => |runtime_id| {
-                    if (runtime_id >= self.interp.runtime_boxy_type_descs.items.len) {
-                        return self.interp.invariantFailedError(
-                            "LIR/interpreter invariant violated: runtime boxy descriptor id {d} exceeded descriptor table length {d}",
-                            .{ runtime_id, self.interp.runtime_boxy_type_descs.items.len },
-                        );
-                    }
-                    return self.interp.runtime_boxy_type_descs.items[runtime_id];
-                },
-                .local, .dict_method_hidden => {},
-            }
-            const frame = self.frame orelse return self.interp.invariantFailedError(
-                "LIR/interpreter invariant violated: boxy operation resolved a descriptor reference without a frame",
-                .{},
-            );
-            return self.interp.resolveBoxyDescRef(frame, desc_ref);
-        }
-
-        /// The ids and descriptors of the captured locals `captures` names.
-        pub fn captureDescs(
-            self: BoxyFrameHooks,
-            captures: LIR.LocalSpan,
-            ids: []u32,
-            descs: []?*const LirProgram.BoxyTypeDesc,
-        ) Error!void {
-            const frame = self.frame orelse return self.interp.invariantFailedError(
-                "LIR/interpreter invariant violated: boxy descriptor captures were read without a frame",
-                .{},
-            );
-            const locals = self.interp.store.getLocalSpan(captures);
-            for (ids, descs, 0..) |*id, *desc, index| {
-                const local = GuardedList.at(locals, index);
-                id.* = @backingInt(local);
-                desc.* = try self.interp.resolveBoxyDescRef(frame, .{ .local = local });
-            }
-        }
-
-        pub fn resolveDictRef(self: BoxyFrameHooks, dict_ref: LIR.BoxyDictRef) Error!*const LirProgram.BoxyDict {
-            const frame = self.frame orelse return self.interp.invariantFailedError(
-                "LIR/interpreter invariant violated: boxy operation resolved a dictionary reference without a frame",
-                .{},
-            );
-            return self.interp.resolveBoxyDictRef(frame, dict_ref);
-        }
-
-        fn activeFrame(self: BoxyFrameHooks, kind: boxy_runtime.DescriptorMethodKind) Error!*const Frame {
-            return self.frame orelse self.interp.invariantFailedError(
-                "LIR/interpreter invariant violated: {s} worker called without an active frame",
-                .{@tagName(kind)},
-            );
-        }
-
-        /// Crash at code checking rejected and already reported.
-        pub fn crashCheckedError(self: BoxyFrameHooks, message: []const u8) Error {
-            return self.interp.triggerCrash(message);
-        }
-
-        /// Call the `kind` method slot the first argument's descriptor
-        /// carries with the borrowed `args`.
-        pub fn callDescriptorMethod(
-            self: BoxyFrameHooks,
-            kind: boxy_runtime.DescriptorMethodKind,
-            method: LirProgram.BoxyMethodSlotId,
-            args: []const boxy_runtime.DictCallArg,
-        ) Error!boxy_runtime.DescriptorMethodCallResult {
-            const prepared = try self.interp.boxy_runtime.prepareDescriptorMethodCall(
-                self,
-                self.interp.evalAllocator(),
-                kind,
-                method,
-                args,
-            );
-            const proc = self.interp.store.getProcSpec(prepared.proc);
-            if (prepared.arg_values.len < args.len) {
-                return self.interp.invariantFailedError(
-                    "LIR/interpreter invariant violated: {s} worker call had {d} explicit arguments for {d} values",
-                    .{ @tagName(kind), prepared.arg_values.len, args.len },
-                );
-            }
-            for (0..args.len) |index| {
-                const bit = @as(u64, 1) << @intCast(index);
-                const argument_is_borrowed = (prepared.borrowed_args & bit) != 0;
-                const worker_borrows_argument = (proc.rc_borrowed_params & bit) != 0;
-                if (argument_is_borrowed and !worker_borrows_argument) {
-                    try self.interp.performBoxyLayoutDrop(try self.activeFrame(kind), prepared.arg_values[index], prepared.arg_layouts[index], prepared.arg_descs[index], .incref, 1, .atomic);
-                }
-            }
-            const result = try self.interp.evalProcById(prepared.proc, prepared.arg_values, prepared.arg_layouts);
-            for (0..args.len) |index| {
-                const bit = @as(u64, 1) << @intCast(index);
-                const argument_is_borrowed = (prepared.borrowed_args & bit) != 0;
-                const worker_borrows_argument = (proc.rc_borrowed_params & bit) != 0;
-                if (!argument_is_borrowed and worker_borrows_argument) {
-                    try self.interp.performBoxyLayoutDrop(try self.activeFrame(kind), prepared.arg_values[index], prepared.arg_layouts[index], prepared.arg_descs[index], .decref, 1, .atomic);
-                }
-            }
-            return .{
-                .value = result.value,
-                .layout = result.layout,
-                .desc = result.desc,
-                .borrowed = proc.rc_ret_borrowed,
-            };
-        }
-
-        pub fn layoutContainsRc(self: BoxyFrameHooks, layout_idx: layout_mod.Idx) bool {
+        pub fn layoutContainsRc(self: ValueHooks, layout_idx: layout_mod.Idx) bool {
             return self.interp.layout_store.layoutContainsRefcounted(self.interp.layout_store.getLayout(layout_idx));
         }
 
-        pub fn allocValue(self: BoxyFrameHooks, layout_idx: layout_mod.Idx) Error!Value {
+        pub fn allocValue(self: ValueHooks, layout_idx: layout_mod.Idx) Error!Value {
             return self.interp.alloc(layout_idx);
         }
 
-        pub fn allocValueUninit(self: BoxyFrameHooks, layout_idx: layout_mod.Idx) Error!Value {
+        pub fn allocValueUninit(self: ValueHooks, layout_idx: layout_mod.Idx) Error!Value {
             return self.interp.allocUninit(layout_idx);
         }
 
-        pub fn allocRocDataWithRc(self: BoxyFrameHooks, data_bytes: usize, element_alignment: u32, elements_refcounted: bool) Error![*]u8 {
+        pub fn allocRocDataWithRc(self: ValueHooks, data_bytes: usize, element_alignment: u32, elements_refcounted: bool) Error![*]u8 {
             return self.interp.allocRocDataWithRc(data_bytes, element_alignment, elements_refcounted);
         }
 
-        pub fn rcPlanFor(self: BoxyFrameHooks, helper: layout_mod.RcHelperKey) layout_mod.RcHelperPlan {
+        pub fn rcPlanFor(self: ValueHooks, helper: layout_mod.RcHelperKey) layout_mod.RcHelperPlan {
             return self.interp.layout_store.rcHelperPlan(helper);
         }
 
-        pub fn rcStructFieldPlan(self: BoxyFrameHooks, struct_plan: layout_mod.RcStructPlan, field_index: u32) ?layout_mod.RcFieldPlan {
+        pub fn rcStructFieldPlan(self: ValueHooks, struct_plan: layout_mod.RcStructPlan, field_index: u32) ?layout_mod.RcFieldPlan {
             return self.interp.layout_store.rcHelperStructFieldPlan(struct_plan, field_index);
         }
 
-        pub fn rcTagVariantPlan(self: BoxyFrameHooks, tag_plan: layout_mod.RcTagUnionPlan, variant_index: u32) ?layout_mod.RcHelperKey {
+        pub fn rcTagVariantPlan(self: ValueHooks, tag_plan: layout_mod.RcTagUnionPlan, variant_index: u32) ?layout_mod.RcHelperKey {
             return self.interp.layout_store.rcHelperTagUnionVariantPlan(tag_plan, variant_index);
-        }
-
-        pub fn traceProcId(self: BoxyFrameHooks) u32 {
-            const frame = self.frame orelse return std.math.maxInt(u32);
-            return @backingInt(frame.proc_id);
-        }
-
-        pub fn debugDumpProc(self: BoxyFrameHooks) void {
-            const frame = self.frame orelse return;
-            self.interp.debugDumpProc(frame.proc_id);
         }
     };
 
-    fn boxyFrameHooks(self: *LirInterpreter, frame: ?*const Frame) BoxyFrameHooks {
-        return .{ .interp = self, .frame = frame };
+    fn valueHooks(self: *LirInterpreter) ValueHooks {
+        return .{ .interp = self };
     }
 
     fn currentRocOps(self: *LirInterpreter) *RocOps {
@@ -1509,33 +1322,11 @@ pub const Interpreter = struct {
         var stack_first_buffer: [512]u8 align(@alignOf(usize)) = undefined;
         var stack_first = std.heap.BufferFirstAllocator.init(&stack_first_buffer, self.allocator);
         const offsets_allocator = stack_first.allocator();
-        // Arguments are packed in decreasing alignment order, ties in
-        // argument order.
-        const sorted_indices = try offsets_allocator.alloc(usize, arg_count);
-        defer offsets_allocator.free(sorted_indices);
-        for (sorted_indices, 0..) |*index, i| index.* = i;
-        const AlignmentOrder = struct {
-            interpreter: *const LirInterpreter,
-            layouts: []const layout_mod.Idx,
-
-            fn lessThan(order: @This(), a: usize, b: usize) bool {
-                const a_align = order.interpreter.helper.sizeAlignOf(order.layouts[a]).alignment.toByteUnits();
-                const b_align = order.interpreter.helper.sizeAlignOf(order.layouts[b]).alignment.toByteUnits();
-                return a_align > b_align;
-            }
-        };
-        std.sort.insertion(usize, sorted_indices, AlignmentOrder{ .interpreter = self, .layouts = arg_layouts }, AlignmentOrder.lessThan);
-
-        const arg_offsets = try offsets_allocator.alloc(usize, arg_count);
+        // The buffer is laid out by the code that wrote it (the LLVM backend's
+        // entrypoint wrapper), so read it at that same layout.
+        const arg_offsets = try offsets_allocator.alloc(u32, arg_count);
         defer offsets_allocator.free(arg_offsets);
-        var byte_offset: usize = 0;
-        for (sorted_indices) |orig_idx| {
-            const sa = self.helper.sizeAlignOf(arg_layouts[orig_idx]);
-            const byte_align = sa.alignment.toByteUnits();
-            byte_offset = std.mem.alignForward(usize, byte_offset, byte_align);
-            arg_offsets[orig_idx] = byte_offset;
-            byte_offset += sa.size;
-        }
+        layout_mod.entrypoint_args.computeOffsets(self.helper.store, arg_layouts, arg_offsets);
 
         for (0..arg_count) |i| {
             const sa = self.helper.sizeAlignOf(arg_layouts[i]);
@@ -1610,10 +1401,10 @@ pub const Interpreter = struct {
             base.ice_context.enter(.{ .phase = .interpret, .proc = self.store.iceContextProc(request.proc_id) })
         else {};
         defer if (comptime records_ice_context) ice.leave();
-        self.bindBoxyRuntime();
         self.roc_env.resetForEval();
         self.call_stack.clearRetainingCapacity();
         self.failed_call_stack.clearRetainingCapacity();
+        self.pending_dyn_result = null;
         self.active_stmt_id = null;
         self.failed_stmt_loc = base.SourceLoc.none;
         self.failed_stmt_region = base.Region.zero();
@@ -1661,18 +1452,7 @@ pub const Interpreter = struct {
         arg_layouts: []const layout_mod.Idx,
     ) Error!EvalProcResult {
         const proc_spec = self.store.getProcSpec(proc_id);
-        return self.evalProcSpec(proc_id, proc_spec, args, arg_layouts, &.{});
-    }
-
-    fn evalProcByIdWithDescriptors(
-        self: *LirInterpreter,
-        proc_id: LirProcSpecId,
-        args: []const Value,
-        arg_layouts: []const layout_mod.Idx,
-        descriptor_bindings: []const EvalDescriptorBinding,
-    ) Error!EvalProcResult {
-        const proc_spec = self.store.getProcSpec(proc_id);
-        return self.evalProcSpec(proc_id, proc_spec, args, arg_layouts, descriptor_bindings);
+        return self.evalProcSpec(proc_id, proc_spec, args, arg_layouts);
     }
 
     const DebugVisitedValue = struct {
@@ -1751,7 +1531,7 @@ pub const Interpreter = struct {
 
     fn getLocalChecked(self: *LirInterpreter, frame: *const Frame, local_id: LocalId) Error!Value {
         const slot = frame.slots[frame.slotIndex(local_id)];
-        if (!slot.assigned()) {
+        if (std.debug.runtime_safety and !slot.assigned()) {
             if (comptime builtin.target.os.tag != .freestanding) {
                 const proc = self.store.getProcSpec(frame.proc_id);
                 debugPrint(
@@ -1769,12 +1549,12 @@ pub const Interpreter = struct {
                 if (self.active_stmt_id) |stmt_id| {
                     const loc = self.store.stmtLoc(stmt_id);
                     if (loc.hasLocation()) {
-                        debugPrint("  source={s}:{d}:{d}\n", .{ self.store.sourceFileName(loc.file), loc.line, loc.column });
+                        debugPrint("  source={s}:{d}:{d}\n", .{ self.store.sourceFileName(loc.fileIndex()), loc.line, loc.column });
                     }
                 }
                 const proc_loc = self.store.procLoc(frame.proc_id);
                 if (proc_loc.hasLocation()) {
-                    debugPrint("  proc_source={s}:{d}:{d}\n", .{ self.store.sourceFileName(proc_loc.file), proc_loc.line, proc_loc.column });
+                    debugPrint("  proc_source={s}:{d}:{d}\n", .{ self.store.sourceFileName(proc_loc.fileIndex()), proc_loc.line, proc_loc.column });
                 }
                 const params = self.store.getLocalSpan(proc.args);
                 debugPrint("  proc params:", .{});
@@ -1864,10 +1644,10 @@ pub const Interpreter = struct {
                     }
                 }
             },
-            .zst, .hole, .box_of_zst, .erased_box => return,
+            .zst, .hole, .box_of_zst => return,
             // Compiler-internal pointers (TRMC holes) are opaque here: the slot they
             // point at may be a not-yet-filled hole, so there is nothing to validate.
-            .ptr => return,
+            .ptr, .dynamic => return,
             .box => {
                 const data_ptr = self.readBoxedDataPointer(value) orelse {
                     // Inside a TRMC-transformed proc a null box pointer is a
@@ -2092,6 +1872,11 @@ pub const Interpreter = struct {
                     );
                 }
 
+                // A tag union local whose residual shell names its one slot
+                // copies a payload whose stored unit has left; only its tag
+                // is readable.
+                if (path_len == 0 and residual_shell_absent_fields.len != 0) return;
+
                 const payload_layout = tag_union_info.variants.get(disc).payload_layout;
                 if (self.helper.sizeOf(payload_layout) == 0) return;
 
@@ -2179,18 +1964,19 @@ pub const Interpreter = struct {
         proc_spec: LirProcSpec,
         args: []const Value,
         arg_layouts: []const layout_mod.Idx,
-        descriptor_bindings: []const EvalDescriptorBinding,
     ) Error!EvalProcResult {
         const entry_mark = self.scratch.mark();
-        var step = try self.evalProcActivation(proc_id, proc_spec, args, arg_layouts, descriptor_bindings);
+        var carry_end = entry_mark;
+        var step = try self.evalProcActivation(proc_id, proc_spec, args, arg_layouts);
         while (true) switch (step) {
             .result => |result| return result,
             .tail_call => |saved| {
-                // Nothing the ended activation left in scratch is live, so a
-                // chain of frame-replacing calls runs in bounded scratch.
-                self.scratch.restore(entry_mark);
-                const call = try self.copyTailCallToScratch(saved);
-                step = try self.evalProcActivation(call.proc, self.store.getProcSpec(call.proc), call.args, call.arg_layouts, &.{});
+                // Only the incoming carry can survive a transfer. Staging
+                // the next call above it never accumulates activation data.
+                self.scratch.restore(if (saved.transfers_carry) carry_end else entry_mark);
+                const call = try self.copyTailCallToScratch(saved, &carry_end);
+                self.pending_dyn_result = call.dyn_result;
+                step = try self.evalProcActivation(call.proc, self.store.getProcSpec(call.proc), call.args, call.arg_layouts);
             },
         };
     }
@@ -2202,7 +1988,8 @@ pub const Interpreter = struct {
         storage.clearRetainingCapacity();
         const values_offset: usize = 0;
         const layouts_offset = std.mem.alignForward(usize, values_offset + call.args.len * @sizeOf(Value), @alignOf(layout_mod.Idx));
-        var bytes_end = layouts_offset + call.arg_layouts.len * @sizeOf(layout_mod.Idx);
+        const relocations_offset = std.mem.alignForward(usize, layouts_offset + call.arg_layouts.len * @sizeOf(layout_mod.Idx), @alignOf(TailCallRelocation));
+        var bytes_end = relocations_offset + call.relocations.len * @sizeOf(TailCallRelocation);
         const arg_offsets = try self.evalAllocator().alloc(usize, call.args.len);
         for (call.args, call.arg_layouts, arg_offsets) |arg, arg_layout, *arg_offset| {
             const sa = self.helper.sizeAlignOf(arg_layout);
@@ -2210,11 +1997,19 @@ pub const Interpreter = struct {
             arg_offset.* = bytes_end;
             if (!arg.isZst()) bytes_end += sa.size;
         }
+        const moved_offsets = try self.evalAllocator().alloc(usize, call.relocations.len);
+        for (call.relocations, moved_offsets) |relocation, *moved_offset| {
+            bytes_end = std.mem.alignForward(usize, bytes_end, relocation.alignment);
+            moved_offset.* = bytes_end;
+            bytes_end += relocation.size;
+        }
         try storage.resize(self.allocator, bytes_end);
         const base_ptr = storage.items.ptr;
         const values: [*]Value = @ptrCast(@alignCast(base_ptr + values_offset));
         const layouts: [*]layout_mod.Idx = @ptrCast(@alignCast(base_ptr + layouts_offset));
+        const relocations: [*]TailCallRelocation = @ptrCast(@alignCast(base_ptr + relocations_offset));
         @memcpy(layouts[0..call.arg_layouts.len], call.arg_layouts);
+        @memcpy(relocations[0..call.relocations.len], call.relocations);
         for (call.args, call.arg_layouts, arg_offsets, 0..) |arg, arg_layout, arg_offset, index| {
             values[index] = if (arg.isZst()) arg else copied: {
                 const copy = Value{ .ptr = base_ptr + arg_offset };
@@ -2222,18 +2017,38 @@ pub const Interpreter = struct {
                 break :copied copy;
             };
         }
-        return .{ .proc = call.proc, .args = values[0..call.args.len], .arg_layouts = layouts[0..call.arg_layouts.len] };
+        for (call.relocations, moved_offsets) |relocation, moved_offset| {
+            const moved = base_ptr + moved_offset;
+            const address_cell = values[relocation.arg];
+            @memcpy(moved[0..relocation.size], readAddress(address_cell)[0..relocation.size]);
+            address_cell.write(usize, @intFromPtr(moved));
+        }
+        return .{
+            .proc = call.proc,
+            .args = values[0..call.args.len],
+            .arg_layouts = layouts[0..call.arg_layouts.len],
+            .dyn_result = call.dyn_result,
+            .relocations = relocations[0..call.relocations.len],
+            .transfers_carry = call.transfers_carry,
+        };
     }
 
     /// Move a saved frame-replacing call into scratch, where it stays until
     /// the activation it starts ends.
-    fn copyTailCallToScratch(self: *LirInterpreter, saved: TailCall) Error!TailCall {
+    fn copyTailCallToScratch(self: *LirInterpreter, saved: TailCall, carry_end: *ValueStack.Mark) Error!TailCall {
+        for (saved.relocations) |relocation| {
+            const moved = try self.allocAlignedByteSliceUninit(relocation.size, .fromByteUnits(@intCast(relocation.alignment)));
+            const cell = saved.args[relocation.arg];
+            @memcpy(moved, readAddress(cell)[0..relocation.size]);
+            cell.write(usize, @intFromPtr(moved.ptr));
+        }
+        carry_end.* = self.scratch.mark();
         const args = try self.evalAllocator().alloc(Value, saved.args.len);
         const arg_layouts = try self.evalAllocator().dupe(layout_mod.Idx, saved.arg_layouts);
         for (saved.args, saved.arg_layouts, args) |arg, arg_layout, *copy| {
             copy.* = if (arg.isZst()) arg else try self.materializeLocalValue(arg, arg_layout);
         }
-        return .{ .proc = saved.proc, .args = args, .arg_layouts = arg_layouts };
+        return .{ .proc = saved.proc, .args = args, .arg_layouts = arg_layouts, .dyn_result = saved.dyn_result };
     }
 
     fn evalProcActivation(
@@ -2242,8 +2057,15 @@ pub const Interpreter = struct {
         proc_spec: LirProcSpec,
         args: []const Value,
         arg_layouts: []const layout_mod.Idx,
-        descriptor_bindings: []const EvalDescriptorBinding,
     ) Error!ProcStep {
+        const dyn_result = self.pending_dyn_result;
+        self.pending_dyn_result = null;
+        if ((proc_spec.dyn_result != .none) != (dyn_result != null)) {
+            return self.invariantFailedError(
+                "LIR/interpreter invariant violated: proc {d} dynamic result storage presence differed from its caller's",
+                .{@backingInt(proc_id)},
+            );
+        }
         try self.call_stack.append(self.allocator, proc_id);
         defer _ = self.call_stack.pop();
         errdefer self.recordFailedCallStackIfUnset() catch {};
@@ -2260,7 +2082,7 @@ pub const Interpreter = struct {
             );
         }
 
-        if (proc_spec.hosted) |hosted| {
+        if (proc_spec.hosted.get()) |hosted| {
             const param_layouts = try self.localLayouts(self.store.getLocalSpan(proc_spec.args));
             if (args.len != param_layouts.len) {
                 return self.invariantFailedError(
@@ -2279,23 +2101,26 @@ pub const Interpreter = struct {
         }
 
         trace.log(
-            "enter proc={d} name={d} depth={d} args={d} ret_layout={d} ret_desc={any}",
+            "enter proc={d} name={d} depth={d} args={d} ret_layout={d}",
             .{
                 @backingInt(proc_id),
                 proc_spec.name.raw(),
                 self.call_depth,
                 args.len,
                 @backingInt(proc_spec.ret_layout),
-                proc_spec.ret_desc,
             },
         );
         self.call_depth += 1;
         defer self.call_depth -= 1;
 
         var frame = try self.initFrame(proc_id, proc_spec);
-        defer self.frame_stack.restore(frame.stack_mark);
+        defer self.leaveFrame(&frame);
         frame.caller_drives = self.erased_caller_drives;
         self.erased_caller_drives = false;
+        if (proc_spec.dyn_result.get()) |result_local| {
+            frame.dyn_result = dyn_result;
+            bindDynAddress(&frame, result_local, dyn_result.?);
+        }
 
         const params = self.store.getLocalSpan(proc_spec.args);
         if (params.len != args.len) {
@@ -2309,7 +2134,7 @@ pub const Interpreter = struct {
                 for (arg_layouts, 0..) |arg_layout, i| {
                     debugPrint("{d}:{d} ", .{ i, @backingInt(arg_layout) });
                 }
-                debugPrint(" abi={s} hosted={}\n", .{ @tagName(proc_spec.abi), proc_spec.hosted != null });
+                debugPrint(" abi={s} hosted={}\n", .{ @tagName(proc_spec.abi), proc_spec.hosted.get() != null });
                 self.debugDumpProc(proc_id);
             }
             return self.invariantFailedError(
@@ -2328,7 +2153,7 @@ pub const Interpreter = struct {
             const arg = args[i];
             const arg_layout = arg_layouts[i];
             const param_layout = self.store.getLocal(param).layout_idx;
-            const is_erased_reuse_arg = proc_spec.erased_reuse_arg == param;
+            const is_erased_reuse_arg = proc_spec.erased_reuse_arg.get() == param;
             if (proc_spec.abi == .erased_callable and i + 2 == params.len) {
                 if (param_layout != .opaque_ptr or arg_layout != .opaque_ptr) {
                     return self.invariantFailedError(
@@ -2343,7 +2168,7 @@ pub const Interpreter = struct {
                 const expected_layout_val = self.layout_store.getLayout(param_layout);
                 if (actual_layout_val.tag == .struct_ or expected_layout_val.tag == .struct_ or
                     actual_layout_val.tag == .tag_union or expected_layout_val.tag == .tag_union or
-                    (actual_layout_val.tag == .scalar and (expected_layout_val.tag == .box or expected_layout_val.tag == .box_of_zst or expected_layout_val.tag == .erased_box)))
+                    (actual_layout_val.tag == .scalar and (expected_layout_val.tag == .box or expected_layout_val.tag == .box_of_zst)))
                 {
                     debugPrint(
                         "LIR/interpreter invariant violated before proc arg coercion: proc={d} name={d} arg_index={d} actual_layout={d} ({s}) expected_layout={d} ({s}) param_local={d}\n",
@@ -2388,38 +2213,34 @@ pub const Interpreter = struct {
                 try self.setLocalChecked(&frame, null, param, coerced, false);
             }
         }
-        for (descriptor_bindings) |binding| {
-            try self.setLocalPointerIntChecked(&frame, null, binding.local, @intFromPtr(binding.desc));
-        }
         const body = self.requireProcBody(proc_id, proc_spec);
         if (trace.enabled) self.debugDumpProc(proc_id);
         const outcome = try self.execStmtChain(&frame, body);
         return switch (outcome) {
             .tail_call => |call| .{ .tail_call = try self.saveTailCall(call) },
-            .returned_pending => .{ .result = .{
-                .value = try self.poisonUninitializedValue(proc_spec.ret_layout),
-                .layout = proc_spec.ret_layout,
-            } },
             .returned => |ret_local| blk: {
                 trace.log(
                     "return proc={d} name={d} depth={d}",
                     .{ @backingInt(proc_id), proc_spec.name.raw(), self.call_depth },
                 );
+                if (frame.dyn_result) |result_storage| {
+                    // The result is the caller's storage, which receives the
+                    // returned bytes unless the procedure built them there.
+                    // A procedure that left a call pending returns no value.
+                    const returned = try self.localBytes(&frame, ret_local);
+                    if (returned != result_storage and !self.hasPendingCall()) {
+                        boxy.walk.copy(try self.localDesc(&frame, proc_spec.dyn_result.get().?), result_storage, returned);
+                    }
+                    break :blk .{ .result = .{ .value = Value.zst, .layout = proc_spec.ret_layout } };
+                }
                 const raw_result = try self.getLocalChecked(&frame, ret_local);
                 const raw_layout = self.store.getLocal(ret_local).layout_idx;
                 // A procedure that left a call pending returns no value; the
                 // pending call produces the result.
-                if (self.pending_erased != null) break :blk .{ .result = .{
+                if (self.hasPendingCall()) break :blk .{ .result = .{
                     .value = try self.poisonUninitializedValue(raw_layout),
                     .layout = raw_layout,
                 } };
-                const result_desc = if (proc_spec.runtime_ret_desc) |runtime_ret_desc|
-                    try self.resolveBoxyDescRef(&frame, .{ .local = runtime_ret_desc })
-                else
-                    frame.localDesc(ret_local) orelse if (self.store.getLocal(ret_local).boxy_desc) |desc_ref|
-                        try self.resolveBoxyDescRef(&frame, desc_ref)
-                    else
-                        null;
                 if (builtin.mode == .debug) {
                     var visited = std.ArrayList(DebugVisitedValue).empty;
                     defer visited.deinit(self.evalAllocator());
@@ -2442,21 +2263,11 @@ pub const Interpreter = struct {
                     self.debugAssertValueMatchesLayout(proc_id, null, ret_local, coerced_result, proc_spec.ret_layout, &visited, false, .empty(), .items);
                 }
                 // When the declared return layout merely relabels the returned
-                // local's bytes, keep the local's own layout so the descriptor
-                // stays interpretable (box-self detection compares against it).
-                // When the coercion truly unwrapped a box, the descriptor must
-                // follow it down to the payload.
-                if (coercion_unwraps) {
-                    break :blk .{ .result = .{
-                        .value = try self.materializeLocalValue(coerced_result, proc_spec.ret_layout),
-                        .desc = if (result_desc) |desc| try self.boxy_runtime.boxyBoxAllocationPayloadDesc(self.boxyFrameHooks(&frame), raw_layout, desc) else null,
-                        .layout = proc_spec.ret_layout,
-                    } };
-                }
+                // local's bytes, the result keeps the local's own layout.
+                const result_layout = if (coercion_unwraps) proc_spec.ret_layout else raw_layout;
                 break :blk .{ .result = .{
-                    .value = try self.materializeLocalValue(coerced_result, raw_layout),
-                    .desc = result_desc,
-                    .layout = raw_layout,
+                    .value = try self.materializeLocalValue(coerced_result, result_layout),
+                    .layout = result_layout,
                 } };
             },
         };
@@ -2472,7 +2283,7 @@ pub const Interpreter = struct {
             .of(LocalSlot),
         )));
         const slots = slots_ptr[0..locals.len];
-        @memset(slots, .{});
+        if (std.debug.runtime_safety) @memset(slots, .{});
         // A zero-sized local holds its only value from the start.
         for (slot_index.zst_slots) |slot| slots[slot].val = Value.zst;
         const storage = try self.frame_stack.alloc(
@@ -2485,14 +2296,77 @@ pub const Interpreter = struct {
             .ret_layout = proc_spec.ret_layout,
             .locals = locals,
             .slot_base = slot_index.base,
-            .slot_of = slot_index.slot_of,
+            .slot_of = slot_index.slot_of.view(),
             .join_points = self.store.getJoinPointSpan(proc_spec.join_points),
             .slots = slots,
             .storage = storage,
             .storage_offsets = slot_index.storage_offsets,
             .storage_sizes = slot_index.storage_sizes,
+            .dyn_frame_slots = slot_index.dyn_frame_slots,
+            .frame_callables = slot_index.frame_callables,
             .stack_mark = stack_mark,
         };
+    }
+
+    /// The data pointer of the callable frame packing `stmt` builds in
+    /// `frame`'s storage.
+    fn frameCallableData(frame: *const Frame, stmt: CFStmtId) [*]u8 {
+        var low: usize = 0;
+        var high: usize = frame.frame_callables.len;
+        while (low < high) {
+            const mid = low + (high - low) / 2;
+            const slot = frame.frame_callables[mid];
+            if (slot.stmt == stmt) return frame.storage + slot.offset + frame_callable_prefix;
+            if (@backingInt(slot.stmt) < @backingInt(stmt)) low = mid + 1 else high = mid;
+        }
+        base.invariant("LIR/interpreter invariant violated: frame packing {d} has no frame storage", .{@backingInt(stmt)});
+    }
+
+    /// End `frame`: in a debug build, retire its frame callables first, so a
+    /// callable that outlived its frame fails when anything retains,
+    /// releases or calls it.
+    fn leaveFrame(self: *LirInterpreter, frame: *const Frame) void {
+        if (std.debug.runtime_safety) {
+            for (frame.frame_callables) |slot| builtins.erased_callable.retireFrame(frame.storage + slot.offset + frame_callable_prefix);
+        }
+        self.frame_stack.restore(frame.stack_mark);
+    }
+
+    /// The bytes one frame packing's storage takes: the refcount prefix, the
+    /// erased-callable header and the capture, as `evalPackedErasedFn`
+    /// lays them out.
+    fn frameCallableBytes(self: *LirInterpreter, data: LIR.PackedErasedFnData) usize {
+        const capture_value_size: usize = if (data.capture_layout.get()) |capture_layout| self.helper.sizeOf(capture_layout) else 0;
+        return frame_callable_prefix + builtins.erased_callable.payloadSize(erased_callable_context_capture_offset + capture_value_size);
+    }
+
+    /// The bytes a frame closure whose capture record `desc` describes takes
+    /// in the dynamic frame region, laid out as `allocInterpreterClosure`
+    /// lays out a heap one, after the refcount prefix.
+    fn frameClosureBytes(desc: *const boxy.TypeDesc) usize {
+        return frame_callable_prefix + builtins.erased_callable.payloadSize(erased_callable_context_capture_offset + desc.size);
+    }
+
+    /// The frame packings of `proc_id`'s body, sorted by statement.
+    fn collectFramePackings(self: *LirInterpreter, proc_id: LirProcSpecId) Allocator.Error![]const CFStmtId {
+        const spec = self.store.getProcSpecImmediate(proc_id);
+        if (!spec.shapes.erased_pack) return &.{};
+        const body = spec.body.get() orelse return &.{};
+        var packs = std.ArrayList(CFStmtId).empty;
+        errdefer packs.deinit(self.allocator);
+        var walk = try lir.BodyClone.ReachableStmts.initWithAllocator(self.store, body, self.allocator);
+        defer walk.deinit();
+        while (try walk.next()) |stmt_id| {
+            const stmt = self.store.getCFStmt(stmt_id);
+            if (stmt != .assign_packed_erased_fn) continue;
+            if (self.store.stmtRow(stmt.assign_packed_erased_fn.data).frame) try packs.append(self.allocator, stmt_id);
+        }
+        std.mem.sort(CFStmtId, packs.items, {}, struct {
+            fn lessThan(_: void, a: CFStmtId, b: CFStmtId) bool {
+                return @backingInt(a) < @backingInt(b);
+            }
+        }.lessThan);
+        return packs.toOwnedSlice(self.allocator);
     }
 
     /// The slot index of `proc_id`, built from its sorted frame locals on
@@ -2505,29 +2379,38 @@ pub const Interpreter = struct {
     ) Allocator.Error!FrameSlotIndex {
         const entry = try self.frame_slot_indexes.getOrPut(proc_id);
         if (entry.found_existing) {
-            if (entry.value_ptr.span.start == span.start and entry.value_ptr.span.len == span.len) return entry.value_ptr.*;
+            if (entry.value_ptr.span.get()) |built| {
+                if (built.start == span.start and built.len == span.len) return entry.value_ptr.*;
+            }
             entry.value_ptr.deinit(self.allocator);
         }
-        // Until the index is built, the entry names a span no procedure has,
-        // so a failed build is rebuilt on the next entry.
-        entry.value_ptr.* = .{ .span = .{ .start = std.math.maxInt(u32), .len = std.math.maxInt(u32) }, .base = 0, .slot_of = &.{} };
+        // Until the index is built, the entry names no span, so a failed
+        // build is rebuilt on the next entry.
+        entry.value_ptr.* = .{ .span = .none, .base = 0, .slot_of = .{} };
         if (locals.len == 0) {
-            entry.value_ptr.span = span;
+            entry.value_ptr.span = .some(span);
             return entry.value_ptr.*;
         }
         const base_id = @backingInt(GuardedList.at(locals, 0));
         const last_id = @backingInt(GuardedList.at(locals, locals.len - 1));
-        const slot_of = try self.allocator.alloc(u32, @as(usize, last_id - base_id) + 1);
-        errdefer self.allocator.free(slot_of);
-        @memset(slot_of, FrameSlotIndex.none);
+        var slot_of = try FrameSlotColumn.initFilled(self.allocator, @as(usize, last_id - base_id) + 1);
+        errdefer slot_of.deinit(self.allocator);
         var zst_count: usize = 0;
+        var dyn_frame_count: usize = 0;
         for (0..locals.len) |slot| {
             const local_id = GuardedList.at(locals, slot);
-            slot_of[@backingInt(local_id) - base_id] = @intCast(slot);
-            if (self.layout_store.getLayout(self.store.getLocal(local_id).layout_idx).tag == .zst) zst_count += 1;
+            slot_of.set(@backingInt(local_id) - base_id, @fromBackingInt(@intCast(slot)));
+            const local = self.store.getLocal(local_id);
+            if (self.layout_store.getLayout(local.layout_idx).tag == .zst) zst_count += 1;
+            if (local.dyn) |dyn| {
+                if (dyn.storage == .frame or dyn.storage == .frame_callable) dyn_frame_count += 1;
+            }
         }
         const zst_slots = try self.allocator.alloc(u32, zst_count);
         errdefer self.allocator.free(zst_slots);
+        const dyn_frame_slots = try self.allocator.alloc(u32, dyn_frame_count);
+        errdefer self.allocator.free(dyn_frame_slots);
+        var next_dyn_frame: usize = 0;
         const storage_offsets = try self.allocator.alloc(u32, locals.len);
         errdefer self.allocator.free(storage_offsets);
         const storage_sizes = try self.allocator.alloc(u32, locals.len);
@@ -2542,6 +2425,12 @@ pub const Interpreter = struct {
                 zst_slots[next_zst] = @intCast(slot);
                 next_zst += 1;
             }
+            if (self.store.getLocal(local_id).dyn) |dyn| {
+                if (dyn.storage == .frame or dyn.storage == .frame_callable) {
+                    dyn_frame_slots[next_dyn_frame] = @intCast(slot);
+                    next_dyn_frame += 1;
+                }
+            }
             const sa = self.helper.sizeAlignOf(layout_idx);
             storage_size = std.mem.alignForward(usize, storage_size, sa.alignment.toByteUnits());
             storage_offsets[slot] = std.math.cast(u32, storage_size) orelse return error.OutOfMemory;
@@ -2549,8 +2438,21 @@ pub const Interpreter = struct {
             storage_size += sa.size;
             storage_alignment = maxRocAlignment(storage_alignment, sa.alignment);
         }
+        const packs = try self.collectFramePackings(proc_id);
+        defer self.allocator.free(packs);
+        const frame_callables = try self.allocator.alloc(FrameCallableSlot, packs.len);
+        errdefer self.allocator.free(frame_callables);
+        if (packs.len != 0) {
+            const callable_alignment: layout_mod.RocAlignment = .fromByteUnits(builtins.erased_callable.payload_alignment);
+            storage_alignment = maxRocAlignment(storage_alignment, callable_alignment);
+            for (packs, frame_callables) |pack, *slot| {
+                storage_size = std.mem.alignForward(usize, storage_size, builtins.erased_callable.payload_alignment);
+                slot.* = .{ .stmt = pack, .offset = std.math.cast(u32, storage_size) orelse return error.OutOfMemory };
+                storage_size += self.frameCallableBytes(self.store.stmtRow(self.store.getCFStmtImmediate(pack).assign_packed_erased_fn.data));
+            }
+        }
         entry.value_ptr.* = .{
-            .span = span,
+            .span = .some(span),
             .base = base_id,
             .slot_of = slot_of,
             .zst_slots = zst_slots,
@@ -2558,12 +2460,14 @@ pub const Interpreter = struct {
             .storage_sizes = storage_sizes,
             .storage_size = storage_size,
             .storage_alignment = storage_alignment,
+            .dyn_frame_slots = dyn_frame_slots,
+            .frame_callables = frame_callables,
         };
         return entry.value_ptr.*;
     }
 
     fn requireProcBody(self: *LirInterpreter, proc_id: LirProcSpecId, proc_spec: LirProcSpec) CFStmtId {
-        return proc_spec.body orelse self.invariantFailed(
+        return proc_spec.body.get() orelse self.invariantFailed(
             "LIR/interpreter invariant violated: non-hosted proc {d} missing statement body",
             .{@backingInt(proc_id)},
         );
@@ -2584,6 +2488,30 @@ pub const Interpreter = struct {
             self.active_stmt_id = current;
             switch (self.store.getCFStmtImmediate(current).*) {
                 .assign_ref => |assign| {
+                    if (assign.op.kind == .field and self.store.getLocal(assign.op.source).dyn != null) {
+                        const record_desc = self.store.getLocal(assign.op.source).dyn.?.desc;
+                        try self.execDyn(frame, current, assign.target, .{ .field_addr = .{ .base = assign.op.source, .desc = record_desc, .field_index = .{ .immediate = assign.op.index } } });
+                        // Release the slot a stamped field take left
+                        // (`LIR.RefExtra.releases_recursion_box`).
+                        if (self.store.stmtRowOrDefault(assign.extra).releases_recursion_box) {
+                            boxy.compiled.fieldReleaseBox(try self.descAt(frame, record_desc), try self.localBytes(frame, assign.op.source), assign.op.index, &self.roc_ops);
+                        }
+                        current = assign.next;
+                        continue;
+                    }
+                    if (assign.op.kind == .tag_payload_struct and self.store.getLocal(assign.op.source).dyn != null) {
+                        try self.execDyn(frame, current, assign.target, .{ .tag_payload_addr = .{ .base = assign.op.source, .desc = self.store.getLocal(assign.op.source).dyn.?.desc, .payload_index = 0 } });
+                        if (self.store.stmtRowOrDefault(assign.extra).releases_recursion_box) {
+                            boxy.compiled.tagPayloadReleaseBox(try self.descAt(frame, self.store.getLocal(assign.op.source).dyn.?.desc), try self.localBytes(frame, assign.op.source), &self.roc_ops);
+                        }
+                        current = assign.next;
+                        continue;
+                    }
+                    if (assign.op.kind == .local and self.store.getLocal(assign.target).dyn != null) {
+                        try self.execDyn(frame, current, assign.target, .{ .copy = .{ .src = assign.op.source, .desc = self.store.getLocal(assign.target).dyn.?.desc } });
+                        current = assign.next;
+                        continue;
+                    }
                     const target_layout = self.store.getLocal(assign.target).layout_idx;
                     const value = try self.evalAssignRef(frame, assign.op, target_layout);
                     try self.setLocalCheckedWithResidualShell(
@@ -2598,53 +2526,19 @@ pub const Interpreter = struct {
                             .field, .tag_payload, .tag_payload_struct, .discriminant => .items,
                         },
                     );
-                    if (assign.op.kind == .local) {
-                        const source = assign.op.source;
-                        const source_desc = frame.localDesc(source) orelse if (self.store.getLocal(source).boxy_desc) |desc_ref|
-                            try self.resolveBoxyDescRef(frame, desc_ref)
-                        else
-                            null;
-                        frame.setLocalDesc(assign.target, source_desc);
-                    }
                     current = assign.next;
                 },
                 .assign_literal => |assign| {
-                    if (assign.value == .boxy_dynamic_num_literal) {
-                        const lit = self.store.stmtRow(assign.value.boxy_dynamic_num_literal);
-                        var desc = try self.resolveBoxyDescRef(frame, lit.desc);
-                        const target_layout = self.store.getLocal(assign.target).layout_idx;
-                        desc = try self.boxy_runtime.effectiveBoxyScalarLiteralDesc(desc, lit.default_layout);
-                        const boxed = try self.boxy_runtime.boxyDynamicNumLiteral(self.boxyFrameHooks(null), lit.value, desc, target_layout);
-                        try self.setLocalChecked(frame, current, assign.target, boxed, false);
-                        frame.setLocalDesc(assign.target, desc);
-                        if (self.store.getLocal(assign.target).boxy_desc) |target_desc| {
-                            if (target_desc.localOrNull()) |desc_local| {
-                                try self.setLocalPointerIntChecked(frame, current, desc_local, @intFromPtr(desc));
-                            }
-                        }
-                        current = assign.next;
-                        continue;
-                    }
-                    if (assign.value == .boxy_dynamic_frac_literal) {
-                        const lit = self.store.stmtRow(assign.value.boxy_dynamic_frac_literal);
-                        var desc = try self.resolveBoxyDescRef(frame, lit.desc);
-                        const target_layout = self.store.getLocal(assign.target).layout_idx;
-                        desc = try self.boxy_runtime.effectiveBoxyScalarLiteralDesc(desc, lit.default_layout);
-                        const boxed = try self.boxy_runtime.boxyDynamicFracLiteral(self.boxyFrameHooks(null), lit.dec_bits, desc, target_layout);
-                        try self.setLocalChecked(frame, current, assign.target, boxed, false);
-                        frame.setLocalDesc(assign.target, desc);
-                        if (self.store.getLocal(assign.target).boxy_desc) |target_desc| {
-                            if (target_desc.localOrNull()) |desc_local| {
-                                try self.setLocalPointerIntChecked(frame, current, desc_local, @intFromPtr(desc));
-                            }
-                        }
-                        current = assign.next;
-                        continue;
-                    }
                     try self.setLocalChecked(frame, current, assign.target, try self.evalLiteral(assign.value, self.store.getLocal(assign.target).layout_idx), false);
                     current = assign.next;
                 },
                 .init_uninitialized => |uninit| {
+                    // A dynamic local's storage exists once its address is
+                    // set; its bytes are undefined until written.
+                    if (self.store.getLocal(uninit.target).dyn != null) {
+                        current = uninit.next;
+                        continue;
+                    }
                     frame.setLocal(
                         uninit.target,
                         try self.poisonUninitializedValue(self.store.getLocal(uninit.target).layout_idx),
@@ -2653,136 +2547,80 @@ pub const Interpreter = struct {
                 },
                 .assign_call => |assign| {
                     const extra = self.store.stmtRowOrDefault(assign.extra);
-                    const arg_locals = self.store.getLocalSpan(assign.args);
-                    const arg_values = try self.collectLocalValues(frame, arg_locals);
-                    const arg_layouts = try self.localLayouts(arg_locals);
-                    if (extra.replaces_frame) {
-                        return .{ .tail_call = .{ .proc = assign.proc, .args = arg_values, .arg_layouts = arg_layouts } };
+                    const callee = self.store.getProcSpecImmediate(assign.proc);
+                    const call_args = try self.prepareCallArgs(frame, callee, self.store.getLocalSpan(assign.args), extra.frame_call);
+                    const arg_values = call_args.values;
+                    const arg_layouts = call_args.layouts;
+                    if (extra.frame_call != .ordinary) {
+                        return .{ .tail_call = .{
+                            .proc = assign.proc,
+                            .args = arg_values,
+                            .arg_layouts = arg_layouts,
+                            .dyn_result = if (callee.dyn_result == .none) null else frame.dyn_result orelse return self.invariantFailedError(
+                                "LIR/interpreter invariant violated: proc {d} replaces its frame with a dynamic-result call but has no result storage",
+                                .{@backingInt(frame.proc_id)},
+                            ),
+                            .relocations = call_args.relocations,
+                            .transfers_carry = extra.frame_call == .transfer,
+                        } };
                     }
+                    const result_storage: ?[*]u8 = if (callee.dyn_result == .none) null else try self.callResultStorage(frame, assign.target);
                     const call_loc = self.activeStmtLoc();
                     const call_region = self.activeStmtRegion();
                     const call_inline_scope = self.activeStmtInlineScope();
-                    var result = self.evalProcById(assign.proc, arg_values, arg_layouts) catch |err| {
+                    self.pending_dyn_result = result_storage;
+                    const result = self.evalProcById(assign.proc, arg_values, arg_layouts) catch |err| {
                         self.recordCallerFailureLocForCalleeError(call_loc, call_region, call_inline_scope, err);
                         return err;
                     };
-                    var stored_as: ?*const LirProgram.BoxyTypeDesc = null;
-                    if (self.pending_erased != null) {
+                    if (self.hasPendingCall()) {
                         if (!drivesHere(frame, extra.drive)) {
-                            // The conversions that follow would read a value
-                            // that is not there yet, so the procedure returns
-                            // now to whoever makes the pending call.
-                            if (extra.returns_pending) |pending_return| {
-                                self.pending_erased.?.conversion = .{
-                                    .layout = self.store.getProcSpecImmediate(frame.proc_id).ret_layout,
-                                    .desc = try self.resolveOptionalBoxyDescRef(frame, pending_return.result_desc),
-                                    .keeps_own_desc = pending_return.keeps_own_desc,
-                                };
-                                return .returned_pending;
-                            }
                             // The pending call produces this statement's
                             // value; this procedure returns to whoever makes
                             // it without reading the value.
-                            frame.setLocal(assign.target, result.value);
-                            if (extra.out_desc) |out_desc| self.setLocalPointerInt(frame, out_desc, 0);
+                            if (self.store.getLocal(assign.target).dyn == null) frame.setLocal(assign.target, result.value);
                             current = assign.next;
                             continue;
                         }
-                        const driven = (try self.drivePendingErasedCalls(frame)).?;
-                        result = .{ .value = driven.value, .layout = driven.layout, .desc = driven.desc };
-                        stored_as = driven.stored_as;
+                        const storage = try self.targetStorage(frame, assign.target);
+                        try self.drivePendingInto(storage, try self.targetSize(frame, assign.target));
+                        try self.finishResultStorage(frame, current, assign.target, storage);
+                        current = assign.next;
+                        continue;
                     }
-                    const materialized_result = self.materializeDrivenCallResult(
-                        frame,
-                        result.value,
-                        result.layout,
-                        result.desc,
-                        extra.result_desc,
-                        stored_as,
-                        self.store.getLocal(assign.target).layout_idx,
-                    ) catch |err| {
-                        if (comptime builtin.target.os.tag != .freestanding) {
-                            debugPrint(
-                                "LIR/interpreter call-result materialization failed in proc {d} stmt {d}: callee={d} target={d} actual_layout={d} target_layout={d}\n",
-                                .{
-                                    @backingInt(frame.proc_id),
-                                    @backingInt(current),
-                                    @backingInt(assign.proc),
-                                    @backingInt(assign.target),
-                                    @backingInt(result.layout),
-                                    @backingInt(self.store.getLocal(assign.target).layout_idx),
-                                },
-                            );
-                        }
-                        return err;
-                    };
+                    if (result_storage) |storage| {
+                        try self.finishResultStorage(frame, current, assign.target, storage);
+                        current = assign.next;
+                        continue;
+                    }
+                    if (self.store.getLocal(assign.target).dyn != null) {
+                        try self.writeDynLocal(frame, assign.target, result.value.ptr);
+                        current = assign.next;
+                        continue;
+                    }
+                    const target_layout = self.store.getLocal(assign.target).layout_idx;
+                    try self.checkCallResultLayout(result.layout, target_layout);
                     try self.setLocalChecked(
                         frame,
                         current,
                         assign.target,
-                        materialized_result.value,
+                        result.value,
                         false,
                     );
-                    frame.setLocalDesc(assign.target, materialized_result.desc);
-                    if (extra.out_desc) |out_desc| {
-                        const desc = materialized_result.desc orelse {
-                            return self.invariantFailedError(
-                                "LIR/interpreter invariant violated: direct call declared a descriptor output but produced no descriptor",
-                                .{},
-                            );
-                        };
-                        try self.setLocalPointerIntChecked(frame, current, out_desc, @intFromPtr(desc));
-                    }
                     current = assign.next;
                 },
                 .assign_call_erased => |assign_stmt| {
                     const assign = self.store.stmtRow(assign_stmt.data);
                     const arg_locals = self.store.getLocalSpan(assign.args);
                     const arg_values = try self.collectLocalValues(frame, arg_locals);
-                    const arg_layouts_end = @as(usize, assign.arg_layouts.start) + assign.arg_layouts.len;
-                    if (arg_layouts_end > self.boxy_runtime.boxy_tables.erased_arg_layouts.len or
-                        assign.arg_layouts.len != arg_locals.len)
-                    {
-                        return self.invariantFailedError(
-                            "LIR/interpreter invariant violated: erased-call argument layout span {d}+{d} exceeded table length {d} or disagreed with {d} argument locals",
-                            .{
-                                assign.arg_layouts.start,
-                                assign.arg_layouts.len,
-                                self.boxy_runtime.boxy_tables.erased_arg_layouts.len,
-                                arg_locals.len,
-                            },
-                        );
-                    }
-                    const arg_layouts = self.boxy_runtime.boxy_tables.erased_arg_layouts[assign.arg_layouts.start..arg_layouts_end];
-                    for (arg_layouts, 0..) |arg_layout, index| {
-                        const local_layout = self.store.getLocal(GuardedList.at(arg_locals, index)).layout_idx;
-                        if (arg_layout != self.layout_store.runtimeRepresentationLayoutIdx(local_layout)) {
-                            return self.invariantFailedError(
-                                "LIR/interpreter invariant violated: erased-call argument {d} layout metadata disagreed with its local",
-                                .{index},
-                            );
-                        }
-                    }
-                    const arg_desc_locals = self.store.getLocalSpan(assign.arg_descs);
-                    const arg_desc_keys = self.boxy_runtime.boxy_tables.erased_arg_desc_keys[assign.arg_desc_keys.start..][0..assign.arg_desc_keys.len];
-                    if (arg_desc_keys.len != arg_desc_locals.len) {
-                        return self.invariantFailedError(
-                            "LIR/interpreter invariant violated: erased-call argument descriptor locals and keys disagreed",
-                            .{},
-                        );
-                    }
-                    const arg_descs = try self.evalAllocator().alloc(*const LirProgram.BoxyTypeDesc, arg_desc_locals.len);
-                    for (0..arg_desc_locals.len) |index| {
-                        const local = GuardedList.at(arg_desc_locals, index);
-                        const raw_ptr = self.readPointerInt(try self.getLocalChecked(frame, local));
-                        arg_descs[index] = @ptrFromInt(raw_ptr);
-                    }
+                    const arg_layouts = try self.evalAllocator().alloc(layout_mod.Idx, arg_locals.len);
+                    for (arg_layouts, 0..) |*item, i| item.* = self.layout_store.runtimeRepresentationLayoutIdx(self.store.getLocal(GuardedList.at(arg_locals, i)).layout_idx);
                     const call_loc = self.activeStmtLoc();
                     const call_region = self.activeStmtRegion();
                     const call_inline_scope = self.activeStmtInlineScope();
                     const target_layout = self.store.getLocal(assign_stmt.target).layout_idx;
                     const result = if (assign.deferred) deferred: {
-                        if (self.pending_erased != null) {
+                        if (self.hasPendingCall()) {
                             return self.invariantFailedError(
                                 "LIR/interpreter invariant violated: deferred an erased call while another was pending",
                                 .{},
@@ -2793,41 +2631,24 @@ pub const Interpreter = struct {
                             .closure_layout = self.store.getLocal(assign.closure).layout_idx,
                             .args = arg_values,
                             .arg_layouts = arg_layouts,
-                            .arg_descs = arg_descs,
-                            .arg_desc_keys = arg_desc_keys,
                             .arg_plan = assign.arg_plan,
                             .site_layout = target_layout,
-                            .result_desc = try self.resolveOptionalBoxyDescRef(frame, assign.result_desc),
-                            .conversion = null,
+                            .transfer = assign.reuse_closure,
                         });
                         if (!drivesHere(frame, assign.drive)) {
-                            // The conversions that follow would read a value
-                            // that is not there yet, so the procedure returns
-                            // now to whoever makes the pending call.
-                            if (assign.returns_pending) |pending_return| {
-                                self.pending_erased.?.conversion = .{
-                                    .layout = self.store.getProcSpecImmediate(frame.proc_id).ret_layout,
-                                    .desc = try self.resolveOptionalBoxyDescRef(frame, pending_return.result_desc),
-                                    .keeps_own_desc = pending_return.keeps_own_desc,
-                                };
-                                return .returned_pending;
-                            }
                             frame.setLocal(assign_stmt.target, try self.poisonUninitializedValue(target_layout));
-                            if (assign.out_desc) |out_desc| self.setLocalPointerInt(frame, out_desc, 0);
                             current = assign_stmt.next;
                             continue;
                         }
-                        break :deferred (self.drivePendingErasedCalls(frame) catch |err| {
+                        break :deferred self.drivePendingValue(target_layout) catch |err| {
                             self.recordCallerFailureLocForCalleeError(call_loc, call_region, call_inline_scope, err);
                             return err;
-                        }).?;
+                        };
                     } else self.evalErasedCall(
                         frame,
                         assign.closure,
                         arg_values,
                         arg_layouts,
-                        arg_descs,
-                        arg_desc_keys,
                         assign.arg_plan,
                         target_layout,
                         assign.reuse_closure,
@@ -2835,32 +2656,14 @@ pub const Interpreter = struct {
                         self.recordCallerFailureLocForCalleeError(call_loc, call_region, call_inline_scope, err);
                         return err;
                     };
-                    const materialized_result = try self.materializeDrivenCallResult(
-                        frame,
-                        result.value,
-                        result.layout,
-                        result.desc,
-                        assign.result_desc,
-                        result.stored_as,
-                        self.store.getLocal(assign_stmt.target).layout_idx,
-                    );
+                    try self.checkCallResultLayout(result.layout, target_layout);
                     try self.setLocalChecked(
                         frame,
                         current,
                         assign_stmt.target,
-                        materialized_result.value,
+                        result.value,
                         false,
                     );
-                    frame.setLocalDesc(assign_stmt.target, materialized_result.desc);
-                    if (assign.out_desc) |out_desc| {
-                        const desc = materialized_result.desc orelse {
-                            return self.invariantFailedError(
-                                "LIR/interpreter invariant violated: erased call declared a descriptor output but produced no descriptor",
-                                .{},
-                            );
-                        };
-                        try self.setLocalPointerIntChecked(frame, current, out_desc, @intFromPtr(desc));
-                    }
                     current = assign_stmt.next;
                 },
                 .assign_packed_erased_fn => |assign_stmt| {
@@ -2869,317 +2672,17 @@ pub const Interpreter = struct {
                         frame,
                         current,
                         assign_stmt.target,
-                        try self.evalPackedErasedFn(frame, assign, self.store.getLocal(assign_stmt.target).layout_idx),
+                        try self.evalPackedErasedFn(frame, current, assign, self.store.getLocal(assign_stmt.target).layout_idx),
                         false,
                     );
                     current = assign_stmt.next;
-                },
-                .assign_call_dict => |assign_stmt| {
-                    const assign = self.store.stmtRow(assign_stmt.data);
-                    const dict = try self.resolveBoxyDictRef(frame, assign.dict);
-                    const required_method = @backingInt(assign.method);
-                    const arg_locals = self.store.getLocalSpan(assign.args);
-                    const arg_desc_locals = self.store.getLocalSpan(assign.arg_descs);
-                    const hidden_arg_locals = self.store.getLocalSpan(assign.hidden_args);
-                    if (arg_desc_locals.len != arg_locals.len) {
-                        return self.invariantFailedError(
-                            "LIR/interpreter invariant violated: dictionary call had {d} argument descriptor locals for {d} arguments",
-                            .{ arg_desc_locals.len, arg_locals.len },
-                        );
-                    }
-                    const call_args = try self.evalAllocator().alloc(boxy_runtime.DictCallArg, arg_locals.len);
-                    for (0..arg_locals.len) |arg_index| {
-                        const local = GuardedList.at(arg_locals, arg_index);
-                        const desc_local = GuardedList.at(arg_desc_locals, arg_index);
-                        const raw_desc_ptr = self.readPointerInt(try self.getLocalChecked(frame, desc_local));
-                        if (raw_desc_ptr == 0) {
-                            return self.invariantFailedError(
-                                "LIR/interpreter invariant violated: dictionary call argument descriptor local {d} was null",
-                                .{@backingInt(desc_local)},
-                            );
-                        }
-                        call_args[arg_index] = .{
-                            .value = try self.getLocalChecked(frame, local),
-                            .layout = self.store.getLocal(local).layout_idx,
-                            .source_desc = @ptrFromInt(raw_desc_ptr),
-                        };
-                    }
-                    const hidden_values = try self.evalAllocator().alloc(Value, hidden_arg_locals.len);
-                    for (0..hidden_arg_locals.len) |hidden_index| {
-                        const local = GuardedList.at(hidden_arg_locals, hidden_index);
-                        hidden_values[hidden_index] = try self.getLocalChecked(frame, local);
-                    }
-                    const call = try self.boxy_runtime.prepareDictCall(
-                        self.boxyFrameHooks(frame),
-                        self.evalAllocator(),
-                        dict,
-                        assign.method_slot,
-                        required_method,
-                        call_args,
-                        hidden_values,
-                        .move,
-                    );
-                    const call_loc = self.activeStmtLoc();
-                    const call_region = self.activeStmtRegion();
-                    const call_inline_scope = self.activeStmtInlineScope();
-                    const result = self.evalProcById(call.proc, call.arg_values, call.arg_layouts) catch |err| {
-                        self.recordCallerFailureLocForCalleeError(call_loc, call_region, call_inline_scope, err);
-                        return err;
-                    };
-                    const proc = self.store.getProcSpec(call.proc);
-                    if (proc.rc_ret_borrowed) {
-                        try self.performBoxyLayoutDrop(frame, result.value, result.layout, result.desc, .incref, 1, .atomic);
-                    }
-                    for (call.arg_values, call.arg_layouts, call.arg_descs, 0..) |arg_value, arg_layout, arg_desc, arg_index| {
-                        if (arg_index >= 64 or ((proc.rc_borrowed_params >> @as(u6, @intCast(arg_index))) & 1) == 0) continue;
-                        try self.performBoxyLayoutDrop(frame, arg_value, arg_layout, arg_desc, .decref, 1, .atomic);
-                    }
-                    const materialized_result = try self.materializeCallResultToLayout(
-                        frame,
-                        result.value,
-                        result.layout,
-                        result.desc,
-                        assign.result_desc,
-                        self.store.getLocal(assign_stmt.target).layout_idx,
-                    );
-                    try self.setLocalChecked(
-                        frame,
-                        current,
-                        assign_stmt.target,
-                        materialized_result.value,
-                        false,
-                    );
-                    frame.setLocalDesc(assign_stmt.target, materialized_result.desc);
-                    if (self.store.getLocal(assign_stmt.target).boxy_desc) |desc_ref| {
-                        if (desc_ref.localOrNull()) |desc_local| {
-                            const desc = materialized_result.desc orelse {
-                                return self.invariantFailedError(
-                                    "LIR/interpreter invariant violated: dictionary call declared a descriptor output but produced no descriptor",
-                                    .{},
-                                );
-                            };
-                            try self.setLocalPointerIntChecked(frame, current, desc_local, @intFromPtr(desc));
-                        }
-                    }
-                    current = assign_stmt.next;
-                },
-                .assign_boxy_desc_ref => |assign_stmt| {
-                    const assign = self.store.stmtRow(assign_stmt.data);
-                    const desc_value = try self.evalBoxyDescRefValueAtProjection(
-                        frame,
-                        assign.desc,
-                        assign.nested_index,
-                        assign.box_payload_layout,
-                        assign.tag_payload,
-                        assign.tag_ext,
-                        assign.tag_residual_for,
-                        assign.captures,
-                    );
-                    try self.setLocalChecked(frame, current, assign_stmt.target, desc_value, false);
-                    current = assign_stmt.next;
-                },
-                .assign_boxy_dict_ref => |assign| {
-                    try self.setLocalChecked(frame, current, assign.target, try self.evalBoxyDictRefValue(frame, assign.dict, assign.captures), false);
-                    current = assign.next;
-                },
-                .assign_boxy_box => |assign_stmt| {
-                    const assign = self.store.stmtRow(assign_stmt.data);
-                    const payload_value = try self.getLocalChecked(frame, assign.payload);
-                    const payload_desc = if (assign.payload_desc) |desc_ref| try self.resolveBoxyDescRef(frame, desc_ref) else {
-                        return self.invariantFailedError(
-                            "LIR/interpreter invariant violated: assign_boxy_box reached interpreter without a payload descriptor at stmt {d}",
-                            .{@backingInt(current)},
-                        );
-                    };
-                    const source_desc = if (assign.source_desc) |desc_ref|
-                        try self.resolveBoxyDescRef(frame, desc_ref)
-                    else
-                        payload_desc;
-                    const boxed = try self.boxy_runtime.boxyBoxValue(
-                        self.boxyFrameHooks(frame),
-                        payload_value,
-                        assign.payload_layout,
-                        source_desc,
-                        payload_desc,
-                        assign.payload_mode,
-                        self.store.getLocal(assign_stmt.target).layout_idx,
-                    );
-                    try self.setLocalChecked(frame, current, assign_stmt.target, boxed.value, false);
-                    frame.setLocalDesc(assign_stmt.target, boxed.desc);
-                    current = assign_stmt.next;
-                },
-                .assign_boxy_record_update => |assign_stmt| {
-                    const assign = self.store.stmtRow(assign_stmt.data);
-                    const updated = try self.boxy_runtime.boxyRecordUpdate(
-                        self.boxyFrameHooks(frame),
-                        try self.getLocalChecked(frame, assign.base),
-                        self.store.getLocal(assign.base).layout_idx,
-                        try self.resolveBoxyDescRef(frame, assign.base_desc),
-                        try self.getLocalChecked(frame, assign.fields),
-                        assign.fields_layout,
-                        try self.resolveBoxyDescRef(frame, assign.fields_desc),
-                        self.store.getLocal(assign_stmt.target).layout_idx,
-                    );
-                    try self.setLocalChecked(frame, current, assign_stmt.target, updated.value, false);
-                    frame.setLocalDesc(assign_stmt.target, updated.desc);
-                    current = assign_stmt.next;
-                },
-                .assign_boxy_unbox => |assign_stmt| {
-                    const assign = self.store.stmtRow(assign_stmt.data);
-                    const source_desc = try self.resolveBoxyDescRef(frame, assign.source_desc);
-                    const target_desc = try self.resolveOptionalBoxyDescRef(frame, assign.target_desc);
-                    const source_value = try self.getLocalChecked(frame, assign.source);
-                    const unboxed = try self.boxy_runtime.boxyUnboxValue(
-                        self.boxyFrameHooks(frame),
-                        source_value,
-                        self.store.getLocal(assign.source).layout_idx,
-                        source_desc,
-                        target_desc,
-                        assign.target_layout,
-                        assign.source_mode,
-                    );
-                    try self.setLocalChecked(frame, current, assign_stmt.target, unboxed.value, false);
-                    frame.setLocalDesc(assign_stmt.target, unboxed.desc);
-                    if (self.store.getLocal(assign_stmt.target).boxy_desc) |desc_ref| {
-                        if (desc_ref.localOrNull()) |desc_local| {
-                            const desc = unboxed.desc orelse return self.invariantFailedError(
-                                "LIR/interpreter invariant violated: boxy unbox produced no descriptor for descriptor-bearing target",
-                                .{},
-                            );
-                            try self.setLocalPointerIntChecked(frame, current, desc_local, @intFromPtr(desc));
-                        }
-                    }
-                    current = assign_stmt.next;
-                },
-                .assign_boxy_tag => |assign_stmt| {
-                    const assign = self.store.stmtRow(assign_stmt.data);
-                    const target_desc = try self.resolveBoxyDescRef(frame, assign.target_desc);
-                    const payload_desc = if (assign.payload_desc) |desc_ref|
-                        try self.resolveBoxyDescRef(frame, desc_ref)
-                    else
-                        null;
-                    const constructed = try self.constructBoxyTagValue(
-                        frame,
-                        target_desc,
-                        assign.tag_name,
-                        if (assign.payload) |payload_local| try self.getLocalChecked(frame, payload_local) else null,
-                        assign.payload_layout,
-                        payload_desc,
-                        assign.payload_mode,
-                        self.store.getLocal(assign_stmt.target).layout_idx,
-                    );
-                    try self.setLocalChecked(
-                        frame,
-                        current,
-                        assign_stmt.target,
-                        constructed,
-                        false,
-                    );
-                    frame.setLocalDesc(assign_stmt.target, target_desc);
-                    current = assign_stmt.next;
-                },
-                .assign_boxy_tag_payload => |assign_stmt| {
-                    const assign = self.store.stmtRow(assign_stmt.data);
-                    const source_desc = try self.resolveBoxyDescRef(frame, assign.source_desc);
-                    const source_value = try self.getLocalChecked(frame, assign.source);
-                    const target_layout = self.store.getLocal(assign_stmt.target).layout_idx;
-                    const payload_read = try self.boxy_runtime.readBoxyTagPayloadByName(self.boxyFrameHooks(frame), source_value, self.store.getLocal(assign.source).layout_idx, source_desc, assign.tag_name, assign.payload_index, target_layout, assign.source_mode);
-                    try self.setLocalChecked(frame, current, assign_stmt.target, payload_read.value, false);
-                    frame.setLocalDesc(assign_stmt.target, try self.resolveOptionalBoxyDescRef(frame, payload_read.desc));
-                    if (assign.target_desc) |target_desc| {
-                        const payload_desc = payload_read.desc orelse {
-                            return self.invariantFailedError(
-                                "LIR/interpreter invariant violated: boxy tag payload {d} for tag {s} had no descriptor to bind",
-                                .{ assign.payload_index, self.store.getBoxyName(assign.tag_name) },
-                            );
-                        };
-                        try self.setLocalChecked(frame, current, target_desc, try self.evalBoxyDescRefValue(frame, payload_desc), false);
-                    }
-                    current = assign_stmt.next;
-                },
-                .assign_boxy_inspect => |assign_stmt| {
-                    const assign = self.store.stmtRow(assign_stmt.data);
-                    const source_desc = try self.resolveBoxyDescRef(frame, assign.source_desc);
-                    const source_value = try self.getLocalChecked(frame, assign.source);
-                    try self.setLocalChecked(
-                        frame,
-                        current,
-                        assign_stmt.target,
-                        try self.inspectBoxyValue(frame, source_value, self.store.getLocal(assign.source).layout_idx, source_desc),
-                        false,
-                    );
-                    current = assign_stmt.next;
-                },
-                .assign_boxy_eq => |assign_stmt| {
-                    const assign = self.store.stmtRow(assign_stmt.data);
-                    const desc = try self.resolveBoxyDescRef(frame, assign.desc);
-                    const value_layout = self.store.getLocal(assign.lhs).layout_idx;
-                    if (self.store.getLocal(assign.rhs).layout_idx != value_layout) {
-                        return self.invariantFailedError(
-                            "LIR/interpreter invariant violated: boxy equality operands had layouts {d} and {d}",
-                            .{ @backingInt(value_layout), @backingInt(self.store.getLocal(assign.rhs).layout_idx) },
-                        );
-                    }
-                    const equal = try self.boxy_runtime.boxyEq(
-                        self.boxyFrameHooks(frame),
-                        try self.getLocalChecked(frame, assign.lhs),
-                        try self.getLocalChecked(frame, assign.rhs),
-                        value_layout,
-                        desc,
-                    );
-                    const result = try self.alloc(self.store.getLocal(assign_stmt.target).layout_idx);
-                    result.write(u8, if (equal) 1 else 0);
-                    try self.setLocalChecked(frame, current, assign_stmt.target, result, false);
-                    current = assign_stmt.next;
-                },
-                .assign_boxy_hash => |assign_stmt| {
-                    const assign = self.store.stmtRow(assign_stmt.data);
-                    const desc = try self.resolveBoxyDescRef(frame, assign.desc);
-                    const state = try self.boxy_runtime.boxyHash(
-                        self.boxyFrameHooks(frame),
-                        try self.getLocalChecked(frame, assign.value),
-                        self.store.getLocal(assign.value).layout_idx,
-                        desc,
-                        (try self.getLocalChecked(frame, assign.hasher)).read(u64),
-                    );
-                    const result = try self.alloc(self.store.getLocal(assign_stmt.target).layout_idx);
-                    result.write(u64, state);
-                    try self.setLocalChecked(frame, current, assign_stmt.target, result, false);
-                    current = assign_stmt.next;
-                },
-                .assign_boxy_adapt => |assign_stmt| {
-                    const assign = self.store.stmtRow(assign_stmt.data);
-                    const source_desc = if (assign.source_desc) |desc| try self.resolveBoxyDescRef(frame, desc) else null;
-                    const target_desc = if (assign.target_desc) |desc| try self.resolveBoxyDescRef(frame, desc) else null;
-                    const source_value = try self.getLocalChecked(frame, assign.source);
-                    const adapted = try self.boxy_runtime.boxyAdaptValue(
-                        self.boxyFrameHooks(frame),
-                        source_value,
-                        source_desc,
-                        target_desc,
-                        assign.adapter,
-                        assign.source_mode,
-                    );
-                    try self.setLocalChecked(frame, current, assign_stmt.target, adapted.value, false);
-                    frame.setLocalDesc(assign_stmt.target, adapted.desc);
-                    if (self.store.getLocal(assign_stmt.target).boxy_desc) |desc_ref| {
-                        if (desc_ref.localOrNull()) |desc_local| {
-                            const desc = adapted.desc orelse return self.invariantFailedError(
-                                "LIR/interpreter invariant violated: boxy adapter produced no descriptor for descriptor-bearing target",
-                                .{},
-                            );
-                            try self.setLocalPointerIntChecked(frame, current, desc_local, @intFromPtr(desc));
-                        }
-                    }
-                    current = assign_stmt.next;
-                },
-                .boxy_tag_match => |tag_match| {
-                    const source_desc = try self.resolveBoxyDescRef(frame, self.store.stmtRow(tag_match.source_desc));
-                    const source_value = try self.getLocalChecked(frame, tag_match.source);
-                    const matched = try self.boxy_runtime.boxyTagMatches(self.boxyFrameHooks(frame), source_value, self.store.getLocal(tag_match.source).layout_idx, source_desc, tag_match.tag_name);
-                    current = if (matched) tag_match.on_match else tag_match.on_miss;
                 },
                 .assign_low_level => |assign| {
+                    if (self.store.stmtRowOrDefault(assign.extra).dyn_elem_desc) {
+                        try self.execDynElemLowLevel(frame, current, assign);
+                        current = assign.next;
+                        continue;
+                    }
                     const arg_locals = self.store.getLocalSpan(assign.args);
                     // Low-level operations read their arguments only for the
                     // duration of `evalLowLevel`, so short argument lists live
@@ -3187,7 +2690,6 @@ pub const Interpreter = struct {
                     // which is not released until the evaluation ends.
                     var value_buffer: [low_level_inline_args]Value = undefined;
                     var layout_buffer: [low_level_inline_args]layout_mod.Idx = undefined;
-                    var desc_buffer: [low_level_inline_args]?*const LirProgram.BoxyTypeDesc = undefined;
                     const inline_args = arg_locals.len <= low_level_inline_args;
                     const arg_values = if (inline_args)
                         try self.collectLocalValuesInto(frame, arg_locals, value_buffer[0..arg_locals.len])
@@ -3197,22 +2699,14 @@ pub const Interpreter = struct {
                         self.localLayoutsInto(arg_locals, layout_buffer[0..arg_locals.len])
                     else
                         try self.localLayouts(arg_locals);
-                    const arg_descs = if (inline_args)
-                        try self.localBoxyDescsInto(frame, arg_locals, desc_buffer[0..arg_locals.len])
-                    else
-                        try self.localBoxyDescs(frame, arg_locals);
                     const ret_layout = self.store.getLocal(assign.target).layout_idx;
-                    const ret_desc = try self.resolveOptionalBoxyDescRef(frame, self.store.getLocal(assign.target).boxy_desc);
                     const observation = rc_conformance.beginStatement(assign.op, arg_values.len);
                     if (observation) |obs| self.conformanceSnapshotArgs(obs, arg_values, arg_layouts);
                     const value = try self.evalLowLevel(.{
                         .op = assign.op,
                         .args = arg_values,
                         .arg_layouts = arg_layouts,
-                        .arg_descs = arg_descs,
                         .ret_layout = ret_layout,
-                        .ret_desc = ret_desc,
-                        .frame = frame,
                         .callable_proc = null,
                         .unique_args = self.store.stmtRowOrDefault(assign.extra).unique_args,
                         .interchangeable = self.store.stmtRowOrDefault(assign.extra).interchangeable,
@@ -3222,22 +2716,17 @@ pub const Interpreter = struct {
                         rc_conformance.endStatement(obs);
                     }
                     try self.setLocalChecked(frame, current, assign.target, value, assign.op == .box_alloc_zeroed);
-                    frame.setLocalDesc(assign.target, ret_desc);
                     current = assign.next;
                 },
                 .assign_list => |assign| {
                     try self.setLocalChecked(frame, current, assign.target, try self.evalListLiteral(frame, assign.elems, self.store.getLocal(assign.target).layout_idx), false);
-                    frame.setLocalDesc(assign.target, try self.resolveOptionalBoxyDescRef(frame, self.store.getLocal(assign.target).boxy_desc));
                     current = assign.next;
                 },
                 .assign_struct => |assign| {
                     try self.setLocalChecked(frame, current, assign.target, try self.evalStructLiteral(frame, assign.fields, self.store.getLocal(assign.target).layout_idx), false);
-                    const target_desc = self.store.optionalStmtRow(assign.contents_desc) orelse self.store.getLocal(assign.target).boxy_desc;
-                    frame.setLocalDesc(assign.target, try self.resolveOptionalBoxyDescRef(frame, target_desc));
                     current = assign.next;
                 },
                 .assign_tag => |assign| {
-                    const target_desc = try self.resolveOptionalBoxyDescRef(frame, self.store.optionalStmtRow(assign.target_desc));
                     const tag_value = try self.evalTagLiteral(
                         frame,
                         assign.variant_index,
@@ -3246,7 +2735,6 @@ pub const Interpreter = struct {
                         self.store.getLocal(assign.target).layout_idx,
                     );
                     try self.setLocalChecked(frame, current, assign.target, tag_value, false);
-                    frame.setLocalDesc(assign.target, target_desc);
                     current = assign.next;
                 },
                 .store_struct => |assign| {
@@ -3268,11 +2756,12 @@ pub const Interpreter = struct {
                     current = assign.next;
                 },
                 .set_local => |assign| {
+                    if (self.store.getLocal(assign.target).dyn != null or self.store.getLocal(assign.value).dyn != null) {
+                        try self.copyLocalBytes(frame, current, assign.target, assign.value);
+                        current = assign.next;
+                        continue;
+                    }
                     const target_layout = self.store.getLocal(assign.target).layout_idx;
-                    const source_desc = frame.localDesc(assign.value) orelse if (self.store.getLocal(assign.value).boxy_desc) |desc_ref|
-                        try self.resolveBoxyDescRef(frame, desc_ref)
-                    else
-                        null;
                     const normalized = try self.coerceExplicitRefValueToLayout(
                         try self.getLocalChecked(frame, assign.value),
                         self.store.getLocal(assign.value).layout_idx,
@@ -3285,8 +2774,11 @@ pub const Interpreter = struct {
                         normalized,
                         false,
                     );
-                    frame.setLocalDesc(assign.target, source_desc);
                     current = assign.next;
+                },
+                .dyn => |dyn_stmt| {
+                    try self.execDyn(frame, current, dyn_stmt.target, self.store.stmtRow(dyn_stmt.data));
+                    current = dyn_stmt.next;
                 },
                 .debug => |debug_stmt| {
                     self.roc_ops.dbg(self.readRocStr(try self.getLocalChecked(frame, debug_stmt.message)));
@@ -3294,7 +2786,7 @@ pub const Interpreter = struct {
                 },
                 .expect => |expect_stmt| {
                     const cond_local = expect_stmt.condition;
-                    const cond_value = try self.boxy_runtime.readSwitchValue(
+                    const cond_value = try self.layoutRuntime().readSwitchValue(
                         try self.getLocalChecked(frame, cond_local),
                         self.store.getLocal(cond_local).layout_idx,
                     );
@@ -3344,14 +2836,15 @@ pub const Interpreter = struct {
                         @intFromPtr((try self.getLocalChecked(frame, inc.value)).ptr),
                         self.store.rcHelper(inc.rc),
                     });
+                    if (self.store.getLocal(inc.value).dyn != null) {
+                        try self.dynIncref(frame, inc.value, inc.count);
+                        current = inc.next;
+                        continue;
+                    }
                     const inc_value = try self.getLocalChecked(frame, inc.value);
-                    const inc_layout = self.store.getLocal(inc.value).layout_idx;
                     try self.performExplicitRcStmt(
-                        frame,
-                        .incref,
                         self.store.rcHelper(inc.rc),
                         inc_value,
-                        inc_layout,
                         inc.count,
                         inc.atomicity,
                     );
@@ -3373,14 +2866,15 @@ pub const Interpreter = struct {
                         @intFromPtr((try self.getLocalChecked(frame, dec.value)).ptr),
                         self.store.rcHelper(dec.rc),
                     });
+                    if (self.store.getLocal(dec.value).dyn != null) {
+                        try self.dynDecref(frame, dec.value);
+                        current = dec.next;
+                        continue;
+                    }
                     const dec_value = try self.getLocalChecked(frame, dec.value);
-                    const dec_layout = self.store.getLocal(dec.value).layout_idx;
                     try self.performExplicitRcStmt(
-                        frame,
-                        .decref,
                         self.store.rcHelper(dec.rc),
                         dec_value,
-                        dec_layout,
                         0,
                         dec.atomicity,
                     );
@@ -3388,7 +2882,7 @@ pub const Interpreter = struct {
                 },
                 .decref_if_initialized => |dec_stmt| {
                     const dec = self.store.stmtRow(dec_stmt.data);
-                    const cond_value = try self.boxy_runtime.readSwitchValue(
+                    const cond_value = try self.layoutRuntime().readSwitchValue(
                         try self.getLocalChecked(frame, dec_stmt.cond),
                         self.store.getLocal(dec_stmt.cond).layout_idx,
                     );
@@ -3409,19 +2903,26 @@ pub const Interpreter = struct {
                             @backingInt(self.store.getLocal(dec_stmt.value).layout_idx),
                             @intFromPtr((try self.getLocalChecked(frame, dec_stmt.value)).ptr),
                         });
-                        try self.performExplicitRcStmt(
-                            frame,
-                            .decref,
-                            dec.rc,
-                            try self.getLocalChecked(frame, dec_stmt.value),
-                            self.store.getLocal(dec_stmt.value).layout_idx,
-                            0,
-                            dec.atomicity,
-                        );
+                        if (self.store.getLocal(dec_stmt.value).dyn != null) {
+                            try self.dynDecref(frame, dec_stmt.value);
+                        } else {
+                            try self.performExplicitRcStmt(
+                                dec.rc,
+                                try self.getLocalChecked(frame, dec_stmt.value),
+                                0,
+                                dec.atomicity,
+                            );
+                        }
                     }
                     current = dec_stmt.next;
                 },
                 .free => |free_stmt| {
+                    if (self.store.getLocal(free_stmt.value).dyn != null) {
+                        return self.invariantFailedError(
+                            "LIR/interpreter invariant violated: free of dynamic local {d} in proc {d}",
+                            .{ @backingInt(free_stmt.value), @backingInt(frame.proc_id) },
+                        );
+                    }
                     if (builtin.mode == .debug and !frame.isAssigned(free_stmt.value)) {
                         debugPrint(
                             "LIR/interpreter invariant violated before free: local {d} unassigned in proc {d} at stmt {d}\n",
@@ -3437,18 +2938,15 @@ pub const Interpreter = struct {
                         @intFromPtr((try self.getLocalChecked(frame, free_stmt.value)).ptr),
                     });
                     try self.performExplicitRcStmt(
-                        frame,
-                        .free,
                         self.store.rcHelper(free_stmt.rc),
                         try self.getLocalChecked(frame, free_stmt.value),
-                        self.store.getLocal(free_stmt.value).layout_idx,
                         0,
                         free_stmt.atomicity,
                     );
                     current = free_stmt.next;
                 },
                 .switch_stmt => |switch_stmt| {
-                    const cond_value = try self.boxy_runtime.readSwitchValue(
+                    const cond_value = try self.layoutRuntime().readSwitchValue(
                         try self.getLocalChecked(frame, switch_stmt.cond),
                         self.store.getLocal(switch_stmt.cond).layout_idx,
                     );
@@ -3480,7 +2978,7 @@ pub const Interpreter = struct {
                     current = target;
                 },
                 .switch_initialized_payload => |switch_stmt| {
-                    const cond_value = try self.boxy_runtime.readSwitchValue(
+                    const cond_value = try self.layoutRuntime().readSwitchValue(
                         try self.getLocalChecked(frame, switch_stmt.cond),
                         self.store.getLocal(switch_stmt.cond).layout_idx,
                     );
@@ -3585,32 +3083,9 @@ pub const Interpreter = struct {
         return layouts;
     }
 
-    fn localBoxyDescs(self: *LirInterpreter, frame: *const Frame, locals: anytype) Error![]?*const LirProgram.BoxyTypeDesc {
-        if (locals.len == 0) return &.{};
-        return try self.localBoxyDescsInto(frame, locals, try self.evalAllocator().alloc(?*const LirProgram.BoxyTypeDesc, locals.len));
-    }
-
-    fn localBoxyDescsInto(
-        self: *LirInterpreter,
-        frame: *const Frame,
-        locals: anytype,
-        descs: []?*const LirProgram.BoxyTypeDesc,
-    ) Error![]?*const LirProgram.BoxyTypeDesc {
-        for (0..locals.len) |i| {
-            const local_id = GuardedList.at(locals, i);
-            descs[i] = frame.localDesc(local_id) orelse
-                try self.resolveOptionalBoxyDescRef(frame, self.store.getLocal(local_id).boxy_desc);
-        }
-        return descs;
-    }
-
     const ErasedCallResult = struct {
         value: Value,
         layout: layout_mod.Idx,
-        desc: ?*const LirProgram.BoxyTypeDesc = null,
-        /// When the value came unconverted from a pending call: the
-        /// descriptor that call's statement stored it as.
-        stored_as: ?*const LirProgram.BoxyTypeDesc = null,
     };
 
     const PendingErasedCall = struct {
@@ -3618,33 +3093,10 @@ pub const Interpreter = struct {
         closure_layout: layout_mod.Idx,
         args: []const Value,
         arg_layouts: []const layout_mod.Idx,
-        arg_descs: []const *const LirProgram.BoxyTypeDesc,
-        arg_desc_keys: []const LIR.ErasedArgDescKey,
         arg_plan: LIR.ErasedCallArgsPlanId,
-        /// The layout and result descriptor the deferring statement calls
-        /// with.
+        /// The layout the deferring statement calls with.
         site_layout: layout_mod.Idx,
-        result_desc: ?*const LirProgram.BoxyTypeDesc,
-        /// The last conversion a procedure skipped by returning while this
-        /// call was pending. Each procedure that returns early replaces it.
-        conversion: ?PendingConversion,
-        /// The conversion skipped when the call this driver made left this
-        /// call pending: from that call's callee result to the layout and
-        /// result descriptor the call was made with. It applies after
-        /// `conversion` and is replaced by any boundary skipped nearer whoever
-        /// makes the call, as in the native erased-call runtime.
-        callee_boundary: ?PendingConversion = null,
-    };
-
-    /// A conversion of a pending call's result that a procedure left to
-    /// whoever makes the call: the layout that procedure returns and the
-    /// descriptor it would have stored the result as.
-    const PendingConversion = struct {
-        layout: layout_mod.Idx,
-        desc: ?*const LirProgram.BoxyTypeDesc,
-        /// The conversion stores the result under the descriptor the value
-        /// arrives with.
-        keeps_own_desc: bool,
+        transfer: bool,
     };
 
     /// Whether calls pending after a statement are made in this frame.
@@ -3656,94 +3108,151 @@ pub const Interpreter = struct {
         };
     }
 
-    /// Make every pending erased call in turn. Each is made exactly as its
-    /// statement wrote it. The result that ends the chain is then converted
-    /// the way the procedures that returned early would have converted it,
-    /// as the native erased-call runtime does.
-    fn drivePendingErasedCalls(self: *LirInterpreter, frame: *Frame) Error!?ErasedCallResult {
-        var result: ?ErasedCallResult = null;
-        // The conversion skipped on the way out to this caller. It belongs
-        // to the first pending call; later ones are left inside its extent.
-        var outermost: ?PendingConversion = null;
-        // The first pending call's own site: a later call's value, once
-        // converted out of its own extent, is stored as the first call's
-        // statement stores it before the outermost conversion applies.
-        var first_site: ?PendingConversion = null;
-        var first = true;
+    /// A dynamic erased call left pending (`pending_dyn`).
+    const PendingDynCall = struct {
+        closure: [*]u8,
+        args: ?[]const u8,
+        /// The driven call passes the reference this record owns on to the
+        /// callee as its reuse input (an owned deferred call).
+        transfer: bool,
+    };
+
+    /// Whether an erased call is pending.
+    fn hasPendingCall(self: *const LirInterpreter) bool {
+        return self.pending_erased != null or self.pending_dyn != null;
+    }
+
+    /// The size of a statement target's bytes.
+    fn targetSize(self: *LirInterpreter, frame: *const Frame, target: LocalId) Error!usize {
+        if (self.store.getLocal(target).dyn != null) return (try self.localDesc(frame, target)).size;
+        return self.helper.sizeOf(self.store.getLocal(target).layout_idx);
+    }
+
+    /// Make every pending erased call in turn, each exactly as its statement
+    /// wrote it, and leave the result of the one that leaves none pending in
+    /// a fresh value of `layout`.
+    fn drivePendingValue(self: *LirInterpreter, layout_idx: layout_mod.Idx) Error!ErasedCallResult {
+        const size = self.helper.sizeOf(layout_idx);
+        if (size == 0) {
+            try self.drivePendingInto(null, 0);
+            return .{ .value = Value.zst, .layout = layout_idx };
+        }
+        const value = try self.alloc(layout_idx);
+        try self.drivePendingInto(value.ptr, size);
+        return .{ .value = value, .layout = layout_idx };
+    }
+
+    /// Make every pending erased call in turn, each exactly as its statement
+    /// wrote it. The call that leaves none pending writes its result, of
+    /// `ret_size` bytes, to `ret`; a dynamic call writes it there itself.
+    fn drivePendingInto(self: *LirInterpreter, ret: ?[*]u8, ret_size: usize) Error!void {
         // Only the last call of a chain produces the result, so each call
         // that leaves another pending leaves nothing in scratch the next
         // needs.
         const chain_mark = self.scratch.mark();
-        while (self.pending_erased) |owned| {
+        while (self.hasPendingCall()) {
             self.scratch.restore(chain_mark);
+            if (self.pending_dyn) |pending| {
+                self.pending_dyn = null;
+                // The call may leave another pending, which replaces the
+                // owned copy, so it reads its arguments from scratch.
+                const args: ?[*]const u8 = if (pending.args) |owned| copy: {
+                    const copy = try self.evalAllocator().alignedAlloc(u8, .@"16", owned.len);
+                    @memcpy(copy, owned);
+                    break :copy copy.ptr;
+                } else null;
+                try self.invokeErasedInto(pending.closure, if (ret_size == 0) null else ret, args, if (pending.transfer) pending.closure else null);
+                // ARC explicitly transferred this reference to the pending
+                // call: an owned call's callee consumed it, and every other
+                // is released here.
+                if (!pending.transfer) builtins.erased_callable.decref(pending.closure, &self.roc_ops);
+                continue;
+            }
             // The call may leave another pending, which replaces the owned
             // copy, so this one is read from scratch.
-            const call = try self.copyPendingErasedCall(owned, self.evalAllocator());
+            const call = try self.copyPendingErasedCall(self.pending_erased.?, self.evalAllocator());
             self.pending_erased = null;
-            const back_to_first: ?PendingConversion = if (first_site) |site|
-                (if (site.layout == call.site_layout and site.desc == call.result_desc and call.conversion == null and call.callee_boundary == null) null else site)
-            else
-                null;
-            const raw = try self.evalErasedCallOnce(frame, call.closure, null, call.args, call.arg_layouts, call.arg_descs, call.arg_desc_keys, call.arg_plan, call.site_layout, false);
-            if (self.pending_erased) |*next| {
-                next.callee_boundary = .{ .layout = call.site_layout, .desc = call.result_desc, .keeps_own_desc = false };
+            const raw = try self.evalErasedCallOnce(call.closure, null, call.args, call.arg_layouts, call.arg_plan, call.site_layout, call.transfer);
+            if (!self.hasPendingCall()) {
+                try self.checkCallResultLayout(raw.layout, call.site_layout);
+                if (ret_size != 0) @memcpy(ret.?[0..ret_size], raw.value.ptr[0..ret_size]);
             }
-            if (self.pending_erased == null) {
-                var current = try self.boxy_runtime.materializeCallResult(
-                    self.boxyFrameHooks(frame),
-                    raw.value,
-                    raw.layout,
-                    raw.desc,
-                    call.result_desc,
-                    call.site_layout,
-                );
-                var current_layout = call.site_layout;
-                for ([_]?PendingConversion{ call.conversion, call.callee_boundary, back_to_first, outermost }) |skipped| {
-                    const conversion = skipped orelse continue;
-                    current = try self.boxy_runtime.materializeCallResult(
-                        self.boxyFrameHooks(frame),
-                        current.value,
-                        current_layout,
-                        current.desc,
-                        if (conversion.keeps_own_desc) current.desc else conversion.desc,
-                        conversion.layout,
-                    );
-                    current_layout = conversion.layout;
-                }
-                result = .{
-                    .value = current.value,
-                    .layout = current_layout,
-                    .desc = current.desc,
-                    .stored_as = if (call.conversion == null and call.callee_boundary == null and back_to_first == null and outermost == null) call.result_desc else null,
-                };
-            }
-            if (first) {
-                outermost = call.conversion;
-                first_site = .{ .layout = call.site_layout, .desc = call.result_desc, .keeps_own_desc = false };
-                first = false;
-            }
-            const closure_ptr = self.readBoxedDataPointer(call.closure) orelse return self.invariantFailedError(
-                "LIR/interpreter invariant violated: pending erased call had a null closure",
-                .{},
-            );
-            builtins.erased_callable.decref(closure_ptr, &self.roc_ops);
+            if (!call.transfer) builtins.erased_callable.decref(self.readBoxedDataPointer(call.closure), &self.roc_ops);
         }
-        return result;
+    }
+
+    /// Call the erased callable `closure` in the uniform erased-callable
+    /// ABI, as the native erased-call runtime does: an interpreted callee
+    /// learns that its caller makes the calls it leaves pending.
+    /// A fresh closure of `proc` whose descriptor-described capture record
+    /// is a copy of `record`, with the record's size as its capture
+    /// capacity; the callable takes over the record's references.
+    fn allocInterpreterClosure(self: *LirInterpreter, proc: LirProcSpecId, record: [*]const u8, record_desc: *const boxy.TypeDesc) Error![*]u8 {
+        const capture_size = erased_callable_context_capture_offset + record_desc.size;
+        const data_ptr = try self.allocRocDataWithRc(
+            builtins.erased_callable.payloadSize(capture_size),
+            builtins.erased_callable.payload_alignment,
+            builtins.erased_callable.allocation_has_refcounted_children,
+        );
+        if (self.retained_owner) |owner| owner.retain();
+        self.writeInterpreterClosure(data_ptr, proc, record, record_desc, self.retained_owner);
+        return data_ptr;
+    }
+
+    /// Write the header, context and capture of an interpreter closure whose
+    /// capture is the dynamic record `record` into `data_ptr`. A frame
+    /// closure holds no owner.
+    fn writeInterpreterClosure(self: *LirInterpreter, data_ptr: [*]u8, proc: LirProcSpecId, record: [*]const u8, record_desc: *const boxy.TypeDesc, owner: ?*Retained) void {
+        const capture_size = erased_callable_context_capture_offset + record_desc.size;
+        builtins.erased_callable.payloadPtr(data_ptr).* = .{
+            .callable_fn_ptr = &interpreterErasedCallableTrampoline,
+            .on_drop = &interpreterErasedCallableOnDrop,
+            .on_copy = &interpreterErasedCallableOnCopy,
+            .capture_size = capture_size,
+        };
+        erasedCallableInterpreterContextFromPayload(data_ptr).* = .{
+            .owner = owner,
+            .interpreter = self,
+            .proc_id = @backingInt(proc),
+            .drop_layout_plus_one = 0,
+            .capture_value_offset = @intCast(erased_callable_context_capture_offset),
+            .drop_kind = @backingInt(ErasedCallableCaptureDrop.desc),
+            .padding = .{ 0, 0, 0 },
+        };
+        const capture = erasedCallableInterpreterCaptureValuePtr(data_ptr);
+        @memcpy(capture[0..record_desc.size], record[0..record_desc.size]);
+        @as(*align(1) usize, @ptrCast(capture + @sizeOf(usize))).* = record_desc.size;
+    }
+
+    /// Invoke `closure` with its own capture; `reuse` is the allocation an
+    /// owned call transfers to it, which is `closure` or null.
+    fn invokeErasedInto(self: *LirInterpreter, closure: [*]u8, ret: ?[*]u8, args: ?[*]const u8, reuse: ?[*]u8) Error!void {
+        if (std.debug.runtime_safety) {
+            const count = @as(*const isize, @ptrCast(@alignCast(closure - @sizeOf(usize)))).*;
+            if (count == builtins.utils.POISON_VALUE) self.invariantFailed("LIR/interpreter invariant violated: a frame callable was called after its frame returned", .{});
+        }
+        var out_desc: ?*const anyopaque = null;
+        if (interpretedCallable(closure)) |callable| {
+            self.erased_caller_drives = true;
+            try self.callInterpreterErasedCallable(callable, &self.roc_ops, ret, args, reuse, &out_desc);
+        } else {
+            builtins.erased_callable.payloadPtr(closure).callable_fn_ptr(&self.roc_ops, ret, args, builtins.erased_callable.capturePtr(closure), reuse, &out_desc);
+        }
     }
 
     /// Copy the values a deferred erased call reads into storage that
     /// outlives the statement and frame deferring it.
     fn ownPendingErasedCall(self: *LirInterpreter, call: PendingErasedCall) Error!PendingErasedCall {
-        self.pending_erased_storage.clearRetainingCapacity();
+        self.pending_storage.clearRetainingCapacity();
         return try self.copyPendingErasedCall(call, null);
     }
 
     /// Copy a pending erased call's values into `allocator`, or into
-    /// `pending_erased_storage` when `allocator` is null.
+    /// `pending_storage` when `allocator` is null.
     fn copyPendingErasedCall(self: *LirInterpreter, call: PendingErasedCall, allocator: ?Allocator) Error!PendingErasedCall {
-        const descs_offset = call.args.len * @sizeOf(Value);
+        const layouts_offset = call.args.len * @sizeOf(Value);
         const closure_sa = self.helper.sizeAlignOf(call.closure_layout);
-        var end = std.mem.alignForward(usize, descs_offset + call.arg_descs.len * @sizeOf(*const LirProgram.BoxyTypeDesc), closure_sa.alignment.toByteUnits());
+        var end = std.mem.alignForward(usize, layouts_offset + call.arg_layouts.len * @sizeOf(layout_mod.Idx), closure_sa.alignment.toByteUnits());
         const closure_offset = end;
         end += closure_sa.size;
         var inline_arg_offsets: [low_level_inline_args]usize = undefined;
@@ -3760,12 +3269,12 @@ pub const Interpreter = struct {
         const bytes: [*]align(16) u8 = if (allocator) |a|
             (try a.alignedAlloc(u8, .@"16", @max(end, 1))).ptr
         else blk: {
-            try self.pending_erased_storage.resize(self.allocator, end);
-            break :blk self.pending_erased_storage.items.ptr;
+            try self.pending_storage.resize(self.allocator, end);
+            break :blk self.pending_storage.items.ptr;
         };
         const args: [*]Value = @ptrCast(bytes);
-        const descs: [*]*const LirProgram.BoxyTypeDesc = @ptrCast(@alignCast(bytes + descs_offset));
-        @memcpy(descs[0..call.arg_descs.len], call.arg_descs);
+        const layouts: [*]layout_mod.Idx = @ptrCast(@alignCast(bytes + layouts_offset));
+        @memcpy(layouts[0..call.arg_layouts.len], call.arg_layouts);
         for (call.args, call.arg_layouts, arg_offsets, 0..) |arg, arg_layout, arg_offset, index| {
             args[index] = if (arg.isZst()) arg else copied: {
                 const copy = Value{ .ptr = bytes + arg_offset };
@@ -3775,7 +3284,7 @@ pub const Interpreter = struct {
         }
         var copied = call;
         copied.args = args[0..call.args.len];
-        copied.arg_descs = descs[0..call.arg_descs.len];
+        copied.arg_layouts = layouts[0..call.arg_layouts.len];
         if (!call.closure.isZst()) {
             copied.closure = .{ .ptr = bytes + closure_offset };
             copied.closure.copyFrom(call.closure, closure_sa.size);
@@ -3788,7 +3297,7 @@ pub const Interpreter = struct {
         value: Value,
         target_layout: layout_mod.Idx,
     ) Error!Value {
-        return try self.boxy_runtime.materializeLocalValue(self.boxyFrameHooks(null), value, target_layout);
+        return try self.layoutRuntime().materializeLocalValue(self.valueHooks(), value, target_layout);
     }
 
     fn evalAssignRef(
@@ -3848,7 +3357,7 @@ pub const Interpreter = struct {
             .tag_payload => blk: {
                 const source_val = try self.getLocalChecked(frame, op.source);
                 const source_layout = self.store.getLocal(op.source).layout_idx;
-                const tag_base = self.boxy_runtime.resolveTagUnionBaseValue(source_val, source_layout);
+                const tag_base = self.layoutRuntime().resolveTagUnionBaseValue(source_val, source_layout);
                 const disc = self.helper.readTagDiscriminant(tag_base.value, tag_base.layout);
                 if (builtin.mode == .debug and disc != op.tag_discriminant) {
                     self.invariantFailed(
@@ -3856,7 +3365,7 @@ pub const Interpreter = struct {
                         .{ op.tag_discriminant, disc },
                     );
                 }
-                const actual_payload_layout = self.boxy_runtime.tagPayloadLayout(source_layout, op.variant_index);
+                const actual_payload_layout = self.layoutRuntime().tagPayloadLayout(source_layout, op.variant_index);
                 const payload_layout_val = self.layout_store.getLayout(actual_payload_layout);
                 switch (payload_layout_val.tag) {
                     .struct_ => {
@@ -3878,7 +3387,6 @@ pub const Interpreter = struct {
                     .scalar,
                     .box,
                     .box_of_zst,
-                    .erased_box,
                     .list,
                     .list_of_zst,
                     .closure,
@@ -3887,6 +3395,7 @@ pub const Interpreter = struct {
                     .hole,
                     .tag_union,
                     .ptr,
+                    .dynamic,
                     => {
                         if (builtin.mode == .debug and op.index != 0) {
                             self.invariantFailed(
@@ -3902,7 +3411,7 @@ pub const Interpreter = struct {
             .tag_payload_struct => blk: {
                 const source_val = try self.getLocalChecked(frame, op.source);
                 const source_layout = self.store.getLocal(op.source).layout_idx;
-                const tag_base = self.boxy_runtime.resolveTagUnionBaseValue(source_val, source_layout);
+                const tag_base = self.layoutRuntime().resolveTagUnionBaseValue(source_val, source_layout);
                 const disc = self.helper.readTagDiscriminant(tag_base.value, tag_base.layout);
                 if (builtin.mode == .debug and disc != op.tag_discriminant) {
                     self.invariantFailed(
@@ -3910,22 +3419,22 @@ pub const Interpreter = struct {
                         .{ op.tag_discriminant, disc },
                     );
                 }
-                const actual_payload_layout = self.boxy_runtime.tagPayloadLayout(source_layout, op.variant_index);
+                const actual_payload_layout = self.layoutRuntime().tagPayloadLayout(source_layout, op.variant_index);
                 const payload_value = try self.coerceExplicitRefValueToLayout(tag_base.value, actual_payload_layout, target_layout);
                 break :blk payload_value;
             },
             .list_reinterpret => blk: {
-                const reinterpreted = try self.boxy_runtime.coerceExplicitListValueToLayout(try self.getLocalChecked(frame, op.source), self.store.getLocal(op.source).layout_idx, target_layout);
+                const reinterpreted = try self.layoutRuntime().coerceExplicitListValueToLayout(try self.getLocalChecked(frame, op.source), self.store.getLocal(op.source).layout_idx, target_layout);
                 break :blk reinterpreted;
             },
             .nominal => blk: {
-                const reinterpreted = try self.boxy_runtime.coerceExplicitNominalValueToLayout(self.boxyFrameHooks(null), try self.getLocalChecked(frame, op.source), self.store.getLocal(op.source).layout_idx, target_layout);
+                const reinterpreted = try self.layoutRuntime().coerceExplicitNominalValueToLayout(self.valueHooks(), try self.getLocalChecked(frame, op.source), self.store.getLocal(op.source).layout_idx, target_layout);
                 break :blk reinterpreted;
             },
             .discriminant => blk: {
                 const source_val = try self.getLocalChecked(frame, op.source);
                 const source_layout = self.store.getLocal(op.source).layout_idx;
-                const tag_base = self.boxy_runtime.resolveTagUnionBaseValue(source_val, source_layout);
+                const tag_base = self.layoutRuntime().resolveTagUnionBaseValue(source_val, source_layout);
                 const disc = self.helper.readTagDiscriminant(tag_base.value, tag_base.layout);
                 const disc_value = try self.alloc(target_layout);
                 switch (self.helper.sizeOf(target_layout)) {
@@ -3948,20 +3457,12 @@ pub const Interpreter = struct {
             .i64_literal => |lit| self.evalI64Literal(lit.value, lit.layout_idx),
             .i128_literal => |lit_id| blk_lit: {
                 const lit = self.store.stmtRow(lit_id);
-                break :blk_lit self.boxy_runtime.i128LiteralValue(self.boxyFrameHooks(null), lit.value, lit.layout_idx);
+                break :blk_lit self.layoutRuntime().i128LiteralValue(self.valueHooks(), lit.value, lit.layout_idx);
             },
             .f64_literal => |value| self.evalF64Literal(value),
             .f32_literal => |value| self.evalF32Literal(value),
             .dec_literal => |value| self.evalDecLiteral(value),
             .str_literal => |idx| self.evalStrLiteral(idx),
-            .boxy_dynamic_num_literal => self.invariantFailedError(
-                "LIR/interpreter invariant violated: descriptor-guided numeric literal reached plain literal evaluation",
-                .{},
-            ),
-            .boxy_dynamic_frac_literal => self.invariantFailedError(
-                "LIR/interpreter invariant violated: descriptor-guided fractional literal reached plain literal evaluation",
-                .{},
-            ),
             .bytes_literal => |idx| self.evalBytesLiteral(idx, target_layout),
             .proc_ref => |proc_id| self.evalProcRefLiteral(proc_id),
             .static_data => |read| self.evalStaticDataLiteral(read.id, target_layout),
@@ -3998,7 +3499,6 @@ pub const Interpreter = struct {
     pub const InterpretedCallable = struct {
         proc: LIR.LirProcSpecId,
         capture_ptr: [*]u8,
-        result_desc: ?*const LirProgram.BoxyTypeDesc = null,
     };
 
     /// Decode only the explicit static-header or interpreter-context ABI.
@@ -4011,7 +3511,7 @@ pub const Interpreter = struct {
         }
         if (code != @intFromPtr(&interpreterErasedCallableTrampoline)) return null;
         const context = erasedCallableInterpreterContextFromPayload(data_ptr);
-        return .{ .proc = @fromBackingInt(@intCast(context.proc_id)), .capture_ptr = erasedCallableInterpreterCaptureValuePtr(data_ptr), .result_desc = context.result_desc };
+        return .{ .proc = @fromBackingInt(@intCast(context.proc_id)), .capture_ptr = erasedCallableInterpreterCaptureValuePtr(data_ptr) };
     }
 
     fn staticErasedCallableTrampoline(ops: *RocOps, ret: ?[*]u8, args: ?[*]const u8, capture: ?[*]u8, reuse: ?[*]u8, out_desc: *?*const anyopaque) callconv(.c) void {
@@ -4057,7 +3557,7 @@ pub const Interpreter = struct {
             retained.retain();
             retained.enter();
         }
-        context.interpreter.callInterpreterErasedCallable(.{ .proc = @fromBackingInt(@intCast(context.proc_id)), .capture_ptr = capture_ptr + context.capture_value_offset, .result_desc = context.result_desc }, ops, ret, args, reuse, out_desc) catch |err| context.interpreter.crashErasedCallable(owner, ops, err, .call);
+        context.interpreter.callInterpreterErasedCallable(.{ .proc = @fromBackingInt(@intCast(context.proc_id)), .capture_ptr = capture_ptr + context.capture_value_offset }, ops, ret, args, reuse, out_desc) catch |err| context.interpreter.crashErasedCallable(owner, ops, err, .call);
         leaveAndReleaseErasedCallableOwner(owner);
     }
 
@@ -4104,6 +3604,26 @@ pub const Interpreter = struct {
         leaveAndReleaseErasedCallableOwner(owner);
     }
 
+    fn interpreterErasedCallableOnCopy(capture: ?[*]u8, amount: isize) callconv(.c) void {
+        const context = erasedCallableInterpreterContextFromCapture(capture);
+        if (context.owner) |owner| {
+            owner.enter();
+            for (0..@intCast(amount)) |_| owner.retain();
+        }
+        defer if (context.owner) |owner| owner.leave();
+        const ptr = capture.? + context.capture_value_offset;
+        switch (@as(ErasedCallableCaptureDrop, @fromBackingInt(@intCast(context.drop_kind)))) {
+            .none => {},
+            .desc => boxy.walk.captureIncref(ptr, amount, &context.interpreter.roc_ops),
+            .rc_helper => context.interpreter.performRcHelperRequired(
+                .{ .op = .incref, .layout_idx = @fromBackingInt(@intCast(context.drop_layout_plus_one - 1)) },
+                .{ .ptr = ptr },
+                @intCast(amount),
+                .atomic,
+            ),
+        }
+    }
+
     fn dropInterpreterErasedCallableCapture(
         self: *LirInterpreter,
         context: *ErasedCallableInterpreterContext,
@@ -4111,6 +3631,11 @@ pub const Interpreter = struct {
     ) Error!void {
         const drop_kind: ErasedCallableCaptureDrop = @fromBackingInt(@intCast(context.drop_kind));
         if (drop_kind == .none) return;
+        if (drop_kind == .desc) {
+            const capture_ptr = capture orelse unreachable; // interpreterErasedCallableOnDrop derived context from this capture, which rejects null
+            boxy.walk.captureDrop(capture_ptr + context.capture_value_offset, &self.roc_ops);
+            return;
+        }
         const scratch_mark = self.scratch.mark();
         defer self.scratch.restore(scratch_mark);
         const capture_layout: layout_mod.Idx = if (context.drop_layout_plus_one == 0)
@@ -4123,34 +3648,13 @@ pub const Interpreter = struct {
         const capture_ptr = capture orelse unreachable; // interpreterErasedCallableOnDrop derived context from this capture, which rejects null
         const capture_value_ptr = capture_ptr + context.capture_value_offset;
         switch (drop_kind) {
-            .none => unreachable, // the .none drop kind returned above
+            .none, .desc => unreachable, // these drop kinds returned above
             .rc_helper => self.performRcHelperRequired(
                 .{ .op = .decref, .layout_idx = capture_layout },
                 .{ .ptr = capture_value_ptr },
                 1,
                 .atomic,
             ),
-            .boxy_capture => {
-                const desc_address = self.readPointerInt(.{
-                    .ptr = capture_value_ptr + context.drop_desc_field_offset,
-                });
-                const desc: *const LirProgram.BoxyTypeDesc = if (desc_address == 0)
-                    self.invariantFailed(
-                        "LIR/interpreter invariant violated: Boxy erased callable capture drop descriptor was null",
-                        .{},
-                    )
-                else
-                    @ptrFromInt(desc_address);
-                try self.boxy_runtime.performBoxyLayoutDrop(
-                    self.boxyFrameHooks(null),
-                    .{ .ptr = capture_value_ptr },
-                    capture_layout,
-                    desc,
-                    .decref,
-                    1,
-                    .atomic,
-                );
-            },
         }
     }
 
@@ -4164,7 +3668,6 @@ pub const Interpreter = struct {
         out_desc: *?*const anyopaque,
     ) Error!void {
         self.bindCallerRocOps(ops);
-        self.bindBoxyRuntime();
         // The result is copied to `ret`, so nothing the call leaves in the
         // interpreter's stacks outlives it, including after a crash unwinds
         // past the frames that would release their own storage.
@@ -4186,6 +3689,10 @@ pub const Interpreter = struct {
 
         const proc_id = callable.proc;
         const proc_spec = self.store.getProcSpec(proc_id);
+        if (proc_spec.abi == .erased_record) {
+            out_desc.* = null;
+            return self.callErasedRecordProc(proc_id, proc_spec, callable.capture_ptr, ret, args, reuse_ptr);
+        }
         const proc_arg_locals = self.store.getLocalSpan(proc_spec.args);
         if (proc_arg_locals.len < 2) {
             return self.invariantFailedError(
@@ -4197,7 +3704,7 @@ pub const Interpreter = struct {
         const explicit_arg_count = proc_arg_locals.len - 2;
         var proc_args = try self.evalAllocator().alloc(Value, proc_arg_locals.len);
         var proc_arg_layouts = try self.evalAllocator().alloc(layout_mod.Idx, proc_arg_locals.len);
-        const arg_plan = self.store.getErasedCallArgsPlan(proc_spec.erased_call_args orelse {
+        const arg_plan = self.store.getErasedCallArgsPlan(proc_spec.erased_call_args.get() orelse {
             return self.invariantFailedError(
                 "LIR/interpreter invariant violated: erased callable proc {d} has no argument plan",
                 .{@backingInt(proc_id)},
@@ -4240,16 +3747,8 @@ pub const Interpreter = struct {
         proc_args[reuse_index] = self.pointerIntCellValue(&reuse_cell, if (reuse_ptr) |ptr| @intFromPtr(ptr) else 0);
         proc_arg_layouts[reuse_index] = self.store.getLocal(GuardedList.at(proc_arg_locals, reuse_index)).layout_idx;
 
-        const descriptor_bindings = try self.erasedDescriptorBindingsFromCapture(proc_spec, capture_value_ptr);
-        // A consuming call transfers ownership of the callable allocation to the
-        // callee (the host passes the payload as `reuse_ptr`), so evaluating the
-        // proc can free the allocation that `context` points into. Read the
-        // context's result descriptor before the call so the post-call fixup,
-        // which uses it when the proc returns no descriptor of its own, never
-        // dereferences freed memory.
-        const context_result_desc = callable.result_desc;
-        const result = try self.evalProcByIdWithDescriptors(proc_id, proc_args, proc_arg_layouts, descriptor_bindings);
-        out_desc.* = @ptrCast(result.desc orelse context_result_desc);
+        const result = try self.evalProcById(proc_id, proc_args, proc_arg_layouts);
+        out_desc.* = null;
         const ret_size = self.helper.sizeOf(proc_spec.ret_layout);
         if (ret_size > 0) {
             const ret_ptr = ret orelse {
@@ -4262,70 +3761,6 @@ pub const Interpreter = struct {
         }
     }
 
-    fn erasedDescriptorBindingsFromCapture(
-        self: *LirInterpreter,
-        proc_spec: LirProcSpec,
-        capture_ptr: [*]u8,
-    ) Error![]EvalDescriptorBinding {
-        const params = self.boxy_runtime.boxy_tables.erased_arg_desc_params[proc_spec.erased_arg_desc_params.start..][0..proc_spec.erased_arg_desc_params.len];
-        const offsets = self.boxy_runtime.boxy_tables.erased_arg_desc_offsets[proc_spec.erased_arg_desc_offsets.start..][0..proc_spec.erased_arg_desc_offsets.len];
-        const bindings = try self.evalAllocator().alloc(EvalDescriptorBinding, params.len);
-
-        // Parameters and capture offsets are both in increasing key order, so
-        // one forward walk over the offsets pairs every `call_key` parameter
-        // with its offset.
-        var next_offset: usize = 0;
-        for (params, 0..) |param, param_index| {
-            const desc = if (param.read == .call_key) direct: {
-                while (next_offset < offsets.len and erasedArgDescKeyLessThan(offsets[next_offset].key, param.key)) {
-                    next_offset += 1;
-                }
-                if (next_offset >= offsets.len or !std.meta.eql(offsets[next_offset].key, param.key)) {
-                    return self.invariantFailedError(
-                        "LIR/interpreter invariant violated: exact erased descriptor parameter had no capture offset",
-                        .{},
-                    );
-                }
-                const offset = offsets[next_offset].offset;
-                next_offset += 1;
-                const raw_ptr = self.readPointerInt(.{ .ptr = capture_ptr + offset });
-                if (raw_ptr == 0) {
-                    return self.invariantFailedError(
-                        "LIR/interpreter invariant violated: exact erased descriptor capture was null",
-                        .{},
-                    );
-                }
-                break :direct @as(*const LirProgram.BoxyTypeDesc, @ptrFromInt(raw_ptr));
-            } else projected: {
-                var parent: ?*const LirProgram.BoxyTypeDesc = null;
-                for (params[0..param_index], bindings[0..param_index]) |candidate, binding| {
-                    if (candidate.key.arg_index == param.key.arg_index and
-                        candidate.key.descriptor_index == param.source_descriptor_index)
-                    {
-                        parent = binding.desc;
-                        break;
-                    }
-                }
-                const parent_desc = parent orelse return self.invariantFailedError(
-                    "LIR/interpreter invariant violated: erased descriptor projection parent was not bound",
-                    .{},
-                );
-                break :projected switch (param.read) {
-                    .call_key => return self.invariantFailedError("LIR/interpreter invariant violated: erased descriptor parameter read from its call key reached a parent read", .{}),
-                    .nested => try self.boxy_runtime.nestedBoxyDesc(self.boxyFrameHooks(null), parent_desc, param.source_nested_index),
-                    .tag_payload => try self.boxy_runtime.tagPayloadBoxyDesc(self.boxyFrameHooks(null), parent_desc, param.source_tag_name, param.source_nested_index),
-                    .tag_ext => try self.boxy_runtime.resolveBoxyTagExtDesc(self.boxyFrameHooks(null), parent_desc),
-                };
-            };
-            bindings[param_index] = .{ .local = param.local, .desc = desc };
-        }
-        return bindings;
-    }
-
-    fn erasedArgDescKeyLessThan(a: LIR.ErasedArgDescKey, b: LIR.ErasedArgDescKey) bool {
-        return a.arg_index < b.arg_index or (a.arg_index == b.arg_index and a.descriptor_index < b.descriptor_index);
-    }
-
     /// Make an erased call and then every call it leaves pending, as the
     /// native erased-call runtime does.
     fn evalErasedCall(
@@ -4334,8 +3769,6 @@ pub const Interpreter = struct {
         closure_local: LocalId,
         args: []const Value,
         arg_layouts: []const layout_mod.Idx,
-        arg_descs: []const *const LirProgram.BoxyTypeDesc,
-        arg_desc_keys: []const LIR.ErasedArgDescKey,
         arg_plan: LIR.ErasedCallArgsPlanId,
         ret_layout: layout_mod.Idx,
         reuse_closure: bool,
@@ -4348,19 +3781,17 @@ pub const Interpreter = struct {
             );
         }
         const closure_value = try self.getLocalChecked(frame, closure_local);
-        const first = try self.evalErasedCallOnce(frame, closure_value, closure_local, args, arg_layouts, arg_descs, arg_desc_keys, arg_plan, ret_layout, reuse_closure);
-        return try self.drivePendingErasedCalls(frame) orelse first;
+        const first = try self.evalErasedCallOnce(closure_value, closure_local, args, arg_layouts, arg_plan, ret_layout, reuse_closure);
+        if (!self.hasPendingCall()) return first;
+        return try self.drivePendingValue(ret_layout);
     }
 
     fn evalErasedCallOnce(
         self: *LirInterpreter,
-        frame: *Frame,
         closure_value: Value,
         closure_local: ?LocalId,
         args: []const Value,
         arg_layouts: []const layout_mod.Idx,
-        arg_descs: []const *const LirProgram.BoxyTypeDesc,
-        arg_desc_keys: []const LIR.ErasedArgDescKey,
         arg_plan: LIR.ErasedCallArgsPlanId,
         ret_layout: layout_mod.Idx,
         reuse_closure: bool,
@@ -4373,7 +3804,10 @@ pub const Interpreter = struct {
         };
 
         const payload = builtins.erased_callable.payloadPtr(closure_ptr);
-        if (interpretedCallable(closure_ptr)) |callable| {
+        // A `.boxy` worker takes the uniform record ABI, which the packed
+        // call below supplies through its trampoline.
+        if (interpretedCallable(closure_ptr)) |callable| interpreted: {
+            if (self.store.getProcSpecImmediate(callable.proc).abi == .erased_record) break :interpreted;
             const proc_id = callable.proc;
             const proc_spec = self.store.getProcSpec(proc_id);
             const proc_params = self.store.getLocalSpan(proc_spec.args);
@@ -4383,14 +3817,13 @@ pub const Interpreter = struct {
                     .{@backingInt(proc_id)},
                 );
             }
-            const desc_params = self.boxy_runtime.boxy_tables.erased_arg_desc_params[proc_spec.erased_arg_desc_params.start..][0..proc_spec.erased_arg_desc_params.len];
-            const capture_param = proc_spec.erased_capture_arg orelse {
+            const capture_param = proc_spec.erased_capture_arg.get() orelse {
                 return self.invariantFailedError(
                     "LIR/interpreter invariant violated: erased callable proc {d} had no capture parameter metadata",
                     .{@backingInt(proc_id)},
                 );
             };
-            const explicit_arg_count = proc_spec.erased_arg_layouts.len;
+            const explicit_arg_count = self.store.getErasedCallArgsPlan(proc_spec.erased_call_args.get().?).offsets.len;
             if (proc_params.len != explicit_arg_count + 2) {
                 return self.invariantFailedError(
                     "LIR/interpreter invariant violated: erased callable proc {d} had {d} parameters for {d} explicit arguments plus capture/reuse",
@@ -4403,110 +3836,17 @@ pub const Interpreter = struct {
                     .{ @backingInt(proc_id), explicit_arg_count, args.len, arg_layouts.len },
                 );
             }
-            const worker_layouts_end = @as(usize, proc_spec.erased_arg_layouts.start) + proc_spec.erased_arg_layouts.len;
-            if (worker_layouts_end > self.boxy_runtime.boxy_tables.erased_arg_layouts.len or
-                proc_spec.erased_arg_layouts.len != explicit_arg_count)
-            {
-                return self.invariantFailedError(
-                    "LIR/interpreter invariant violated: erased callable proc {d} argument layout span was invalid",
-                    .{@backingInt(proc_id)},
-                );
-            }
-            const worker_arg_layouts = self.boxy_runtime.boxy_tables.erased_arg_layouts[proc_spec.erased_arg_layouts.start..worker_layouts_end];
-
             const proc_args = try self.evalAllocator().alloc(Value, proc_params.len);
             const proc_arg_layouts = try self.evalAllocator().alloc(layout_mod.Idx, proc_params.len);
             @memset(proc_args, undefined);
             @memset(proc_arg_layouts, undefined);
             for (args, arg_layouts, 0..) |arg, arg_layout, index| {
                 const param_layout = self.store.getLocal(GuardedList.at(proc_params, index)).layout_idx;
-                const expected_layout = worker_arg_layouts[index];
-                if (expected_layout != self.layout_store.runtimeRepresentationLayoutIdx(param_layout)) {
-                    return self.invariantFailedError(
-                        "LIR/interpreter invariant violated: erased callable proc {d} argument {d} layout metadata disagreed with its parameter",
-                        .{ @backingInt(proc_id), index },
-                    );
+                if (arg_layout != self.layout_store.runtimeRepresentationLayoutIdx(param_layout)) {
+                    return self.invariantFailedError("LIR/interpreter invariant violated: erased callable argument ABI differs from its worker", .{});
                 }
-                // A closure built in a providing module against an abstract type
-                // reads its arguments in an erased form; a caller that resolved
-                // the same argument to a concrete layout must box it into that
-                // erased form before the worker runs. Only the erased worker's
-                // param layout differs from the concrete call-site layout, so the
-                // conversion is confined to those args.
-                if (arg_layout != expected_layout) {
-                    var arg_desc: ?*const LirProgram.BoxyTypeDesc = null;
-                    for (arg_desc_keys, arg_descs) |key, desc| {
-                        if (key.arg_index != index or key.descriptor_index != 0) continue;
-                        if (arg_desc != null) {
-                            return self.invariantFailedError(
-                                "LIR/interpreter invariant violated: erased call supplied the root argument descriptor more than once",
-                                .{},
-                            );
-                        }
-                        arg_desc = desc;
-                    }
-                    proc_args[index] = try self.boxy_runtime.materializeErasedCallArgument(
-                        self.boxyFrameHooks(frame),
-                        arg,
-                        arg_layout,
-                        arg_desc,
-                        expected_layout,
-                    );
-                    proc_arg_layouts[index] = param_layout;
-                } else {
-                    proc_args[index] = arg;
-                    proc_arg_layouts[index] = arg_layout;
-                }
-            }
-            if (arg_desc_keys.len != arg_descs.len) {
-                return self.invariantFailedError(
-                    "LIR/interpreter invariant violated: erased argument descriptor values and keys disagreed",
-                    .{},
-                );
-            }
-            const resolved_descs = try self.evalAllocator().alloc(*const LirProgram.BoxyTypeDesc, desc_params.len);
-            const descriptor_bindings = try self.evalAllocator().alloc(EvalDescriptorBinding, desc_params.len);
-            for (desc_params, 0..) |param, desc_param_index| {
-                const desc = if (param.read == .call_key) direct: {
-                    var incoming_desc: ?*const LirProgram.BoxyTypeDesc = null;
-                    for (arg_desc_keys, arg_descs) |key, desc| {
-                        if (!std.meta.eql(key, param.key)) continue;
-                        if (incoming_desc != null) {
-                            return self.invariantFailedError(
-                                "LIR/interpreter invariant violated: erased call supplied one descriptor key more than once",
-                                .{},
-                            );
-                        }
-                        incoming_desc = desc;
-                    }
-                    break :direct incoming_desc orelse
-                        return self.invariantFailedError(
-                            "LIR/interpreter invariant violated: erased callable proc {d} required missing descriptor key ({d}, {d})",
-                            .{ @backingInt(proc_id), param.key.arg_index, param.key.descriptor_index },
-                        );
-                } else projected: {
-                    var parent_desc: ?*const LirProgram.BoxyTypeDesc = null;
-                    for (desc_params[0..desc_param_index], resolved_descs[0..desc_param_index]) |candidate, candidate_desc| {
-                        if (candidate.key.arg_index == param.key.arg_index and
-                            candidate.key.descriptor_index == param.source_descriptor_index)
-                        {
-                            parent_desc = candidate_desc;
-                            break;
-                        }
-                    }
-                    const parent = parent_desc orelse return self.invariantFailedError(
-                        "LIR/interpreter invariant violated: erased descriptor projection parent was not bound",
-                        .{},
-                    );
-                    break :projected switch (param.read) {
-                        .call_key => return self.invariantFailedError("LIR/interpreter invariant violated: erased descriptor parameter read from its call key reached a parent read", .{}),
-                        .nested => try self.boxy_runtime.nestedBoxyDesc(self.boxyFrameHooks(frame), parent, param.source_nested_index),
-                        .tag_payload => try self.boxy_runtime.tagPayloadBoxyDesc(self.boxyFrameHooks(frame), parent, param.source_tag_name, param.source_nested_index),
-                        .tag_ext => try self.boxy_runtime.resolveBoxyTagExtDesc(self.boxyFrameHooks(frame), parent),
-                    };
-                };
-                resolved_descs[desc_param_index] = desc;
-                descriptor_bindings[desc_param_index] = .{ .local = param.local, .desc = desc };
+                proc_args[index] = arg;
+                proc_arg_layouts[index] = arg_layout;
             }
             if (GuardedList.at(proc_params, explicit_arg_count) != capture_param) {
                 return self.invariantFailedError(
@@ -4522,7 +3862,7 @@ pub const Interpreter = struct {
             proc_arg_layouts[explicit_arg_count] = .opaque_ptr;
 
             const reuse_index = explicit_arg_count + 1;
-            const reuse_param = proc_spec.erased_reuse_arg orelse return self.invariantFailedError(
+            const reuse_param = proc_spec.erased_reuse_arg.get() orelse return self.invariantFailedError(
                 "LIR/interpreter invariant violated: erased callable proc had no reuse parameter metadata",
                 .{},
             );
@@ -4536,11 +3876,10 @@ pub const Interpreter = struct {
             proc_arg_layouts[reuse_index] = self.store.getLocal(reuse_param).layout_idx;
 
             self.erased_caller_drives = true;
-            const proc_result = try self.evalProcByIdWithDescriptors(proc_id, proc_args, proc_arg_layouts, descriptor_bindings);
+            const proc_result = try self.evalProcById(proc_id, proc_args, proc_arg_layouts);
             return .{
                 .value = proc_result.value,
                 .layout = proc_spec.ret_layout,
-                .desc = proc_result.desc orelse callable.result_desc,
             };
         }
 
@@ -4571,42 +3910,42 @@ pub const Interpreter = struct {
         const ret_size = self.helper.sizeOf(call_ret_layout);
         const ret_ptr: ?[*]u8 = if (ret_size == 0) null else result.ptr;
 
-        var returned_desc: ?*const anyopaque = null;
+        var out_desc: ?*const anyopaque = null;
         payload.callable_fn_ptr(
             &self.roc_ops,
             ret_ptr,
             if (arg_bytes) |bytes| @ptrCast(bytes.ptr) else null,
             builtins.erased_callable.capturePtr(closure_ptr),
             if (reuse_closure) closure_ptr else null,
-            &returned_desc,
+            &out_desc,
         );
 
         return .{
             .value = if (ret_size == 0) Value.zst else result,
             .layout = call_ret_layout,
-            .desc = if (returned_desc) |desc| @ptrCast(@alignCast(desc)) else null,
         };
     }
 
     fn evalPackedErasedFn(
         self: *LirInterpreter,
         frame: *Frame,
+        stmt_id: CFStmtId,
         assign: anytype,
         target_layout: layout_mod.Idx,
     ) Error!Value {
-        const has_capture = assign.capture != null;
-        if (has_capture != (assign.capture_layout != null)) {
+        const has_capture = assign.capture != .none;
+        if (has_capture != (assign.capture_layout != .none)) {
             return self.invariantFailedError(
                 "LIR/interpreter invariant violated: packed erased fn capture/layout presence differed",
                 .{},
             );
         }
 
-        const capture_value_size: usize = if (assign.capture_layout) |capture_layout|
+        const capture_value_size: usize = if (assign.capture_layout.get()) |capture_layout|
             self.helper.sizeOf(capture_layout)
         else
             0;
-        if (assign.capture_layout) |capture_layout| {
+        if (assign.capture_layout.get()) |capture_layout| {
             const capture_align = self.helper.sizeAlignOf(capture_layout).alignment.toByteUnits();
             if (capture_align > builtins.erased_callable.capture_alignment) {
                 return self.invariantFailedError(
@@ -4617,11 +3956,19 @@ pub const Interpreter = struct {
         }
         const result = try self.alloc(target_layout);
         const capture_size = erased_callable_context_capture_offset + capture_value_size;
-        const data_ptr = if (assign.reuse) |reuse_local| blk: {
+        const data_ptr = if (assign.frame) blk: {
+            // The callable lives in this frame; its refcount word is the
+            // frame marker, so retains and releases of it do nothing.
+            const data = frameCallableData(frame, stmt_id);
+            @as(*isize, @ptrCast(@alignCast(data - @sizeOf(usize)))).* = builtins.utils.REFCOUNT_FRAME;
+            break :blk data;
+        } else if (assign.reuse.get()) |reuse_local| blk: {
             const reuse_value = try self.getLocalChecked(frame, reuse_local);
             if (self.readBoxedDataPointer(reuse_value)) |reuse_ptr| {
-                if (assign.reuse_unique or builtins.utils.isUnique(reuse_ptr, &self.roc_ops)) {
-                    self.boxy_runtime.performErasedCallableFinalDrop(reuse_ptr, .decref, 1);
+                if (builtins.erased_callable.payloadPtr(reuse_ptr).capture_size >= capture_size and
+                    (assign.reuse_unique or builtins.utils.isUnique(reuse_ptr, &self.roc_ops)))
+                {
+                    self.layoutRuntime().performErasedCallableFinalDrop(reuse_ptr, .decref, 1);
                     break :blk reuse_ptr;
                 }
 
@@ -4648,18 +3995,15 @@ pub const Interpreter = struct {
         const capture_drop_kind: ErasedCallableCaptureDrop = switch (assign.on_drop) {
             .none => .none,
             .rc_helper => .rc_helper,
-            .boxy_capture => .boxy_capture,
         };
         const drop_layout: ?layout_mod.Idx = switch (assign.on_drop) {
             .none => null,
             .rc_helper => |helper| helper.layout_idx,
-            .boxy_capture => |plan| plan.capture_layout,
         };
-        const drop_desc_field_offset: u32 = switch (assign.on_drop) {
-            .boxy_capture => |plan| plan.desc_field_offset,
-            .none, .rc_helper => 0,
-        };
-        const on_drop: ?builtins.erased_callable.OnDropFn = if (self.retained_owner != null or capture_drop_kind != .none)
+        // A frame callable is never dropped: the procedure releases its
+        // capture record, and it holds no owner.
+        const owner = if (assign.frame) null else self.retained_owner;
+        const on_drop: ?builtins.erased_callable.OnDropFn = if (owner != null or capture_drop_kind != .none)
             &interpreterErasedCallableOnDrop
         else
             null;
@@ -4667,29 +4011,28 @@ pub const Interpreter = struct {
         payload.* = .{
             .callable_fn_ptr = &interpreterErasedCallableTrampoline,
             .on_drop = on_drop,
+            .on_copy = &interpreterErasedCallableOnCopy,
+            .capture_size = capture_size,
         };
 
         const context = erasedCallableInterpreterContextFromPayload(data_ptr);
-        const capture_value = if (assign.capture) |capture_local|
+        const capture_value = if (assign.capture.get()) |capture_local|
             try self.getLocalChecked(frame, capture_local)
         else
             null;
-        const result_desc = try self.resolveOptionalBoxyDescRef(frame, assign.result_desc);
-        if (self.retained_owner) |owner| owner.retain();
+        if (owner) |retained| retained.retain();
         context.* = .{
-            .owner = self.retained_owner,
+            .owner = owner,
             .interpreter = self,
-            .result_desc = result_desc,
             .proc_id = @backingInt(assign.proc),
             .drop_layout_plus_one = if (drop_layout) |layout_idx| @backingInt(layout_idx) + 1 else 0,
             .capture_value_offset = @intCast(erased_callable_context_capture_offset),
-            .drop_desc_field_offset = drop_desc_field_offset,
             .drop_kind = @backingInt(capture_drop_kind),
             .padding = .{ 0, 0, 0 },
         };
 
         if (capture_value) |value| {
-            const capture_layout = assign.capture_layout orelse self.invariantFailed(
+            const capture_layout = assign.capture_layout.get() orelse self.invariantFailed(
                 "LIR/interpreter invariant violated: erased callable proc {d} has a capture but no capture layout",
                 .{@backingInt(assign.proc)},
             );
@@ -4719,12 +4062,12 @@ pub const Interpreter = struct {
                 .base_layout = .zst,
             },
             .box_of_zst => return .{
-                .outer = try self.boxy_runtime.allocBoxOfZstValue(self.boxyFrameHooks(null), struct_layout),
+                .outer = try self.layoutRuntime().allocBoxOfZstValue(self.valueHooks(), struct_layout),
                 .base = Value.zst,
                 .base_layout = .zst,
             },
             .box => {
-                const box_info = self.boxy_runtime.boxAllocInfo(self.boxyFrameHooks(null), struct_layout_val);
+                const box_info = self.layoutRuntime().boxAllocInfo(self.valueHooks(), struct_layout_val);
                 const data_ptr = try self.allocRocDataWithRc(
                     box_info.elem_size,
                     box_info.elem_alignment,
@@ -4752,13 +4095,13 @@ pub const Interpreter = struct {
                 };
             },
             .scalar,
-            .erased_box,
             .list,
             .list_of_zst,
             .closure,
             .erased_callable,
             .tag_union,
             .ptr,
+            .dynamic,
             => self.invariantFailed(
                 "LIR/interpreter invariant violated: assign_struct target layout {d} is not a struct or boxed struct",
                 .{@backingInt(struct_layout)},
@@ -4849,7 +4192,7 @@ pub const Interpreter = struct {
         payload_local: ?LocalId,
         union_layout: layout_mod.Idx,
     ) Error!Value {
-        const allocated = try self.boxy_runtime.allocTagValue(self.boxyFrameHooks(null), union_layout);
+        const allocated = try self.layoutRuntime().allocTagValue(self.valueHooks(), union_layout);
         if (self.helper.sizeOf(allocated.base_layout) > 0) {
             self.helper.writeTagDiscriminant(allocated.base, allocated.base_layout, discriminant);
         } else if (builtin.mode == .debug and discriminant != 0) {
@@ -4859,7 +4202,7 @@ pub const Interpreter = struct {
             );
         }
 
-        const payload_layout = self.boxy_runtime.tagPayloadLayout(union_layout, variant_index);
+        const payload_layout = self.layoutRuntime().tagPayloadLayout(union_layout, variant_index);
         if (payload_local) |local| {
             const payload_size = self.helper.sizeOf(payload_layout);
             if (payload_size > 0) {
@@ -4878,7 +4221,7 @@ pub const Interpreter = struct {
     }
 
     fn evalListLiteral(self: *LirInterpreter, frame: *const Frame, elems: LocalSpan, list_layout: layout_mod.Idx) Error!Value {
-        const elem_layout = self.boxy_runtime.listElemLayout(list_layout);
+        const elem_layout = self.layoutRuntime().listElemLayout(list_layout);
         const elem_size = self.helper.sizeOf(elem_layout);
         const elem_locals = self.store.getLocalSpan(elems);
         if (elem_locals.len == 0) {
@@ -4996,10 +4339,10 @@ pub const Interpreter = struct {
                 args_buf.ptr,
                 arg_offsets,
                 ret_buf.ptr,
-            ) catch |err| return self.invariantFailedError(
-                "hosted call C-ABI lowering failed for proc {d}: {s}",
-                .{ @backingInt(proc_id), @errorName(err) },
-            );
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.UnsupportedArch => unreachable, // this branch is compiled only where the trampoline is available
+            };
         } else {
             const hosted_fn = self.roc_ops.hosted_fns.fns[hosted.dispatch_index];
             // Architectures without a register-image trampoline (e.g. wasm32, where
@@ -5179,21 +4522,9 @@ pub const Interpreter = struct {
     }
 
     fn readRocStr(_: *LirInterpreter, val: Value) []const u8 {
-        return boxy_runtime.readRocStr(val);
-    }
-
-    fn inspectBoxyValue(
-        self: *LirInterpreter,
-        frame: *const Frame,
-        value: Value,
-        value_layout: layout_mod.Idx,
-        desc: *const LirProgram.BoxyTypeDesc,
-    ) Error!Value {
-        var out = std.ArrayList(u8).empty;
-        defer out.deinit(self.evalAllocator());
-
-        try self.boxy_runtime.appendBoxyInspect(self.boxyFrameHooks(frame), &out, value, value_layout, desc);
-        return try self.makeRocStr(out.items);
+        const rs = valueToRocStr(val);
+        if (rs.isSmallStr()) return val.ptr[0..rs.len()];
+        return rs.asSlice();
     }
 
     fn execStrMatch(
@@ -5316,84 +4647,22 @@ pub const Interpreter = struct {
 
     fn performRawRc(self: *LirInterpreter, op: RcOp, val: Value, layout_idx: layout_mod.Idx, count: u32) void {
         trace.log("performRawRc: op={s} layout={any} val.ptr={*} count={d}", .{ @tagName(op), layout_idx, val.ptr, count });
-        const helper = self.boxy_runtime.rcHelperForLayout(op, layout_idx);
-        self.boxy_runtime.performRcHelperIfNeeded(self.boxyFrameHooks(null), helper, val, count, .atomic);
+        const helper = self.layoutRuntime().rcHelperForLayout(op, layout_idx);
+        self.layoutRuntime().performRcHelperIfNeeded(self.valueHooks(), helper, val, count, .atomic);
     }
 
     fn performExplicitRcStmt(
         self: *LirInterpreter,
-        frame: *const Frame,
-        op: RcOp,
         helper: LIR.RcHelper,
         val: Value,
-        value_layout: layout_mod.Idx,
         count: u32,
         atomicity: LIR.RcAtomicity,
     ) Error!void {
         switch (helper) {
             .concrete => |concrete| self.performRcHelperRequired(concrete, val, count, runtimeRcAtomicity(atomicity)),
-            .boxy => |desc_ref| try self.performBoxyRcStmt(frame, op, desc_ref, val, value_layout, count, runtimeRcAtomicity(atomicity)),
         }
     }
 
-    fn performBoxyRcStmt(
-        self: *LirInterpreter,
-        frame: *const Frame,
-        op: RcOp,
-        desc_ref: LIR.BoxyDescRef,
-        val: Value,
-        value_layout: layout_mod.Idx,
-        count: u32,
-        atomicity: RcAtomicity,
-    ) Error!void {
-        const desc = try self.resolveBoxyDescRef(frame, desc_ref);
-        const layout_value = self.layout_store.getLayout(value_layout);
-        switch (op) {
-            .incref => {
-                if (layout_value.tag == .box or layout_value.tag == .box_of_zst) {
-                    // Box values are heap-indirect; incref bumps only the outer
-                    // allocation and the layout describes that pointer slot.
-                    const payload_helper = self.boxy_runtime.rcHelperForLayout(op, value_layout);
-                    self.boxy_runtime.performRcHelperIfNeeded(self.boxyFrameHooks(null), payload_helper, val, count, atomicity);
-                    return;
-                }
-                try self.performBoxyLayoutDrop(frame, val, value_layout, desc, .incref, count, atomicity);
-            },
-            .decref => {
-                try self.performBoxyLayoutDrop(frame, val, value_layout, desc, .decref, count, atomicity);
-            },
-            .free => {
-                try self.performBoxyLayoutDrop(frame, val, value_layout, desc, .free, count, atomicity);
-            },
-            // `host_drop` names a generated adapter's signature, not an
-            // operation the interpreter performs, so no RC statement carries it.
-            .host_drop => return self.invariantFailedError(
-                "LIR/interpreter invariant violated: RC statement carried a host-shaped drop adapter",
-                .{},
-            ),
-        }
-    }
-
-    fn performBoxyLayoutDrop(
-        self: *LirInterpreter,
-        frame: *const Frame,
-        val: Value,
-        layout_idx: layout_mod.Idx,
-        desc: ?*const LirProgram.BoxyTypeDesc,
-        op: RcOp,
-        count: u32,
-        atomicity: RcAtomicity,
-    ) Error!void {
-        try self.boxy_runtime.performBoxyLayoutDrop(self.boxyFrameHooks(frame), val, layout_idx, desc, op, count, atomicity);
-    }
-
-    /// A box-self descriptor can arrive attached to a value whose static label
-    /// is a different box-family layout: concrete Box locals erase to dynamic
-    /// box storage (and back) as pure relabels, with the descriptor unchanged.
-    /// The descriptor still describes the box value itself. A box-family
-    /// payload layout on a box-family value can only mean box-self, because a
-    /// box's erasure is the box pointer itself—a dynamic box interior is
-    /// never a bare box value.
     fn performBuiltinInternalRc(
         self: *LirInterpreter,
         comptime _: []const u8,
@@ -5421,7 +4690,7 @@ pub const Interpreter = struct {
                 .{@backingInt(helper.layout_idx)},
             );
         }
-        self.boxy_runtime.performRcPlan(self.boxyFrameHooks(null), plan, val, count, atomicity);
+        self.layoutRuntime().performRcPlan(self.valueHooks(), plan, val, count, atomicity, null);
     }
 
     // ── RcEffect conformance observation (debug builds only) ──
@@ -5449,15 +4718,17 @@ pub const Interpreter = struct {
                 if (rs.isSmallStr()) break :blk null;
                 break :blk rc_conformance.allocationAt(rs.getAllocationPtr());
             },
-            .list_decref => rc_conformance.allocationAt(valueToRocList(val).getAllocationDataPtr(&self.roc_ops)),
-            .box_decref, .erased_callable_decref => rc_conformance.allocationAt(val.read(?[*]u8)),
+            .list_decref, .list_decref_queued => rc_conformance.allocationAt(valueToRocList(val).getAllocationDataPtr(&self.roc_ops)),
+            .box_decref, .box_decref_queued, .erased_callable_decref => rc_conformance.allocationAt(val.read(?[*]u8)),
             .noop,
             .str_incref,
             .str_free,
             .list_incref,
             .list_free,
+            .list_free_queued,
             .box_incref,
             .box_free,
+            .box_free_queued,
             .erased_callable_incref,
             .erased_callable_free,
             .struct_,
@@ -5483,7 +4754,7 @@ pub const Interpreter = struct {
         return switch (self.layout_store.getLayout(layout_idx).tag) {
             .list => rc_conformance.allocationAt(valueToRocList(val).getAllocationDataPtr(&self.roc_ops)),
             .box => rc_conformance.allocationAt(val.read(?[*]u8)),
-            .hole, .scalar, .box_of_zst, .list_of_zst, .struct_, .closure, .erased_callable, .zst, .tag_union, .ptr, .erased_box => self.invariantFailed(
+            .hole, .scalar, .box_of_zst, .list_of_zst, .struct_, .closure, .erased_callable, .zst, .tag_union, .ptr, .dynamic => self.invariantFailed(
                 "LIR/interpreter invariant violated: a value holding a demand hole had layout {d} ({s}), not a list or box",
                 .{ @backingInt(layout_idx), @tagName(self.layout_store.getLayout(layout_idx).tag) },
             ),
@@ -5515,16 +4786,16 @@ pub const Interpreter = struct {
         switch (plan) {
             // The walk always asks for decref plans, so the incref and free
             // shapes of each plan never reach here.
-            .noop, .str_incref, .list_incref, .box_incref, .erased_callable_incref, .str_free, .list_free, .box_free, .erased_callable_free => {},
+            .noop, .str_incref, .list_incref, .box_incref, .erased_callable_incref, .str_free, .list_free, .list_free_queued, .box_free, .box_free_queued, .erased_callable_free => {},
             .str_decref => {
                 const rs = valueToRocStr(val);
                 if (rs.isSmallStr()) return;
                 if (rc_conformance.allocationAt(rs.getAllocationPtr())) |found| sink.add(found.rc_addr);
             },
-            .list_decref => |list_plan| {
+            inline .list_decref, .list_decref_queued => |list_plan| {
                 const rl = valueToRocList(val);
                 if (rc_conformance.allocationAt(rl.getAllocationDataPtr(&self.roc_ops))) |found| sink.add(found.rc_addr);
-                const child_key = list_plan.child orelse return;
+                const child_key = @as(?layout_mod.RcHelperKey, list_plan.child) orelse return;
                 const bytes = rl.bytes orelse return;
                 const child_plan = self.layout_store.rcHelperPlan(child_key);
                 for (0..rl.len()) |index| {
@@ -5532,10 +4803,10 @@ pub const Interpreter = struct {
                     self.conformanceCollectPlan(child_plan, elem, sink, depth + 1);
                 }
             },
-            .box_decref => |box_plan| {
+            inline .box_decref, .box_decref_queued => |box_plan| {
                 const alloc_ptr = val.read(?[*]u8);
                 if (rc_conformance.allocationAt(alloc_ptr)) |found| sink.add(found.rc_addr);
-                const child_key = box_plan.child orelse return;
+                const child_key = @as(?layout_mod.RcHelperKey, box_plan.child) orelse return;
                 const data_ptr = self.readBoxedDataPointer(val) orelse return;
                 self.conformanceCollectPlan(self.layout_store.rcHelperPlan(child_key), .{ .ptr = data_ptr }, sink, depth + 1);
             },
@@ -5623,7 +4894,7 @@ pub const Interpreter = struct {
 
     // ── Value ↔ RocStr/RocList marshaling ──
 
-    const valueToRocStr = boxy_runtime.valueToRocStr;
+    const valueToRocStr = @import("layout_runtime.zig").valueToRocStr;
 
     const PrefixParseSource = union(enum) { str: RocStr, utf8: RocList };
     const PrefixParseOut = struct { err: [*]u8, rest: [*]u8, value: [*]u8 };
@@ -5654,30 +4925,46 @@ pub const Interpreter = struct {
         return val;
     }
 
-    const valueToRocList = boxy_runtime.valueToRocList;
+    const valueToRocList = @import("layout_runtime.zig").valueToRocList;
 
     fn valueToRocListForLayout(
         self: *LirInterpreter,
         list_val: Value,
         list_layout: layout_mod.Idx,
     ) RocList {
-        return self.boxy_runtime.valueToRocListForLayout(list_val, list_layout);
+        return self.layoutRuntime().valueToRocListForLayout(list_val, list_layout);
     }
 
     fn rocListToValue(self: *LirInterpreter, rl: RocList, ret_layout: layout_mod.Idx) Error!Value {
-        return try self.boxy_runtime.rocListToValue(self.boxyFrameHooks(null), rl, ret_layout);
+        return try self.layoutRuntime().rocListToValue(self.valueHooks(), rl, ret_layout);
     }
 
     const ListElemInfo = struct { alignment: u32, width: usize };
 
-    const ListElementRcContext = struct {
-        interp: *LirInterpreter,
-        frame: *const Frame,
-        elem_layout: layout_mod.Idx,
-        elem_desc: ?*const LirProgram.BoxyTypeDesc,
+    /// Where a list operation reads its element facts: the list's static
+    /// layout, or the element descriptor a `.boxy` generic body passes.
+    const ListElemSource = union(enum) {
+        list_layout: layout_mod.Idx,
+        desc: *const TypeDesc,
     };
 
-    fn listElemInfo(self: *LirInterpreter, list_layout: layout_mod.Idx) ListElemInfo {
+    const ListElementRcContext = struct {
+        interp: *LirInterpreter,
+        elem: union(enum) {
+            layout: layout_mod.Idx,
+            desc: *const TypeDesc,
+        },
+    };
+
+    fn listElemSource(ll: LowLevelEvalInput, list_layout: layout_mod.Idx) ListElemSource {
+        return if (ll.elem_desc) |desc| .{ .desc = desc } else .{ .list_layout = list_layout };
+    }
+
+    fn listElemInfo(self: *LirInterpreter, source: ListElemSource) ListElemInfo {
+        const list_layout = switch (source) {
+            .desc => |desc| return .{ .alignment = if (desc.size == 0) 1 else desc.alignment, .width = desc.size },
+            .list_layout => |list_layout| list_layout,
+        };
         const resolved_layout = self.layout_store.resolvedListLayoutIdx(list_layout) orelse self.invariantFailed(
             "LIR/interpreter invariant violated: expected explicit resolved list layout for layout {d}",
             .{@backingInt(list_layout)},
@@ -5694,11 +4981,81 @@ pub const Interpreter = struct {
         return .{ .alignment = 1, .width = 0 };
     }
 
-    fn builtinListElemRc(self: *LirInterpreter, list_layout: layout_mod.Idx) bool {
-        return self.builtinInternalContainsRefcounted("interpreter.builtinListElemRc", self.boxy_runtime.listElemLayout(list_layout));
+    fn builtinListElemRc(self: *LirInterpreter, source: ListElemSource) bool {
+        return switch (source) {
+            .desc => |desc| desc.containsRefcounted(),
+            .list_layout => |list_layout| self.builtinInternalContainsRefcounted("interpreter.builtinListElemRc", self.layoutRuntime().listElemLayout(list_layout)),
+        };
     }
 
-    const canonicalZstList = boxy_runtime.canonicalZstList;
+    /// A list operand: a statically laid out list value, or a list's bytes.
+    fn listValue(self: *LirInterpreter, source: ListElemSource, list_val: Value) RocList {
+        return switch (source) {
+            .desc => valueToRocList(list_val),
+            .list_layout => |list_layout| self.valueToRocListForLayout(list_val, list_layout),
+        };
+    }
+
+    /// A list result: a value of the result layout, or a dynamic list's bytes.
+    fn listResult(self: *LirInterpreter, ll: LowLevelEvalInput, rl: RocList) Error!Value {
+        if (self.layout_store.getLayout(ll.ret_layout).tag != .dynamic) return self.rocListToValue(rl, ll.ret_layout);
+        const val = try self.allocAlignedBytes(@sizeOf(RocList), .fromByteUnits(@alignOf(RocList)));
+        @memcpy(val.ptr[0..@sizeOf(RocList)], std.mem.asBytes(&rl));
+        return val;
+    }
+
+    /// Storage for an element result: a value of the result layout, or a
+    /// dynamic element's bytes.
+    fn listElemResult(self: *LirInterpreter, ll: LowLevelEvalInput, info: ListElemInfo) Error!Value {
+        if (self.layout_store.getLayout(ll.ret_layout).tag != .dynamic) return self.alloc(ll.ret_layout);
+        return self.allocAlignedBytes(info.width, .fromByteUnits(@intCast(info.alignment)));
+    }
+
+    const ListReplaceResultShape = struct {
+        value: Value,
+        list_offset: u32,
+        value_offset: u32,
+    };
+
+    /// The `{ list : List(a), value : a }` result of `list_replace_unsafe`,
+    /// from its static layout or its descriptor.
+    fn listReplaceResultShape(self: *LirInterpreter, ll: LowLevelEvalInput) Error!ListReplaceResultShape {
+        if (ll.ret_desc) |ret_desc| {
+            const record = backingDesc(ret_desc);
+            if (record.kind != .record or record.count != 2) {
+                return self.invariantFailedError("LIR/interpreter invariant violated: list_replace_unsafe result descriptor is not a two-field record", .{});
+            }
+            const first = record.fieldBySemanticIndex(0);
+            const second = record.fieldBySemanticIndex(1);
+            const first_is_list = first.desc.kind == .list;
+            return .{
+                .value = try self.allocAlignedBytes(record.size, .fromByteUnits(@intCast(record.alignment))),
+                .list_offset = if (first_is_list) first.offset else second.offset,
+                .value_offset = if (first_is_list) second.offset else first.offset,
+            };
+        }
+        // Disambiguate the two fields by their layout tag (one is a list, one is the element).
+        const ret_layout_val = self.layout_store.getLayout(ll.ret_layout);
+        if (ret_layout_val.tag != .struct_) return self.runtimeError("list_replace_unsafe: expected struct return layout");
+        const rec_idx = ret_layout_val.getStruct().idx;
+        const f0_layout = self.layout_store.getStructFieldLayoutByOriginalIndex(rec_idx, 0);
+        const f0_layout_val = self.layout_store.getLayout(f0_layout);
+        const f0_offset = self.layout_store.getStructFieldOffsetByOriginalIndex(rec_idx, 0);
+        const f1_offset = self.layout_store.getStructFieldOffsetByOriginalIndex(rec_idx, 1);
+        const f0_is_list = f0_layout_val.tag == .list or f0_layout_val.tag == .list_of_zst;
+        return .{
+            .value = try self.alloc(ll.ret_layout),
+            .list_offset = if (f0_is_list) f0_offset else f1_offset,
+            .value_offset = if (f0_is_list) f1_offset else f0_offset,
+        };
+    }
+
+    /// A list of `len` zero-sized items and no spare capacity. A list of
+    /// zero-sized items holds no allocation, so its capacity is a count alone
+    /// (design.md "Static Lists And Strings Keep Their Capacity").
+    fn canonicalZstList(len: usize) RocList {
+        return RocList.zeroSized(len, len);
+    }
 
     fn zstSublistLen(size: usize, start_u64: u64, len_u64: u64) usize {
         if (size == 0 or len_u64 == 0 or start_u64 >= @as(u64, @intCast(size))) return 0;
@@ -5712,12 +5069,9 @@ pub const Interpreter = struct {
         if (element == null) return;
         const ctx_ptr = context orelse unreachable; // every list op that passes this callback passes its ListElementRcContext with it
         const ctx: *const ListElementRcContext = @ptrCast(@alignCast(ctx_ptr));
-        const value = Value{ .ptr = element.? };
-        if (ctx.elem_desc) |desc| {
-            ctx.interp.performBoxyLayoutDrop(ctx.frame, value, ctx.elem_layout, desc, .incref, 1, .atomic) catch |err|
-                ctx.interp.invariantFailed("descriptor-guided list element incref failed: {s}", .{@errorName(err)});
-        } else {
-            ctx.interp.performBuiltinInternalRc("interpreter.listElementIncref", .incref, value, ctx.elem_layout, 1);
+        switch (ctx.elem) {
+            .layout => |elem_layout| ctx.interp.performBuiltinInternalRc("interpreter.listElementIncref", .incref, .{ .ptr = element.? }, elem_layout, 1),
+            .desc => |desc| boxy.walk.incref(desc, element.?, 1, &ctx.interp.roc_ops),
         }
     }
 
@@ -5725,12 +5079,9 @@ pub const Interpreter = struct {
         if (element == null) return;
         const ctx_ptr = context orelse unreachable; // every list op that passes this callback passes its ListElementRcContext with it
         const ctx: *const ListElementRcContext = @ptrCast(@alignCast(ctx_ptr));
-        const value = Value{ .ptr = element.? };
-        if (ctx.elem_desc) |desc| {
-            ctx.interp.performBoxyLayoutDrop(ctx.frame, value, ctx.elem_layout, desc, .decref, 1, .atomic) catch |err|
-                ctx.interp.invariantFailed("descriptor-guided list element decref failed: {s}", .{@errorName(err)});
-        } else {
-            ctx.interp.performBuiltinInternalRc("interpreter.listElementDecref", .decref, value, ctx.elem_layout, 1);
+        switch (ctx.elem) {
+            .layout => |elem_layout| ctx.interp.performBuiltinInternalRc("interpreter.listElementDecref", .decref, .{ .ptr = element.? }, elem_layout, 1),
+            .desc => |desc| boxy.walk.decref(desc, element.?, &ctx.interp.roc_ops),
         }
     }
 
@@ -5766,10 +5117,7 @@ pub const Interpreter = struct {
         op: LIR.LowLevel,
         args: []const Value,
         arg_layouts: []const layout_mod.Idx,
-        arg_descs: []const ?*const LirProgram.BoxyTypeDesc,
         ret_layout: layout_mod.Idx,
-        ret_desc: ?*const LirProgram.BoxyTypeDesc,
-        frame: *const Frame,
         callable_proc: ?LirProcSpecId = null,
         /// The statement's statically-proven-unique argument mask; bit i set
         /// means argument i's runtime uniqueness check is redundant and the
@@ -5780,36 +5128,22 @@ pub const Interpreter = struct {
         /// in-place branch is statically dead, so the op yields 0 without the
         /// runtime uniqueness check. Ignored by every other op.
         interchangeable: layout_mod.WidthValues(bool) = layout_mod.WidthValues(bool).both(true, true),
+        /// The element descriptor of a list operation a `.boxy` generic body
+        /// emits (`LowLevelExtra.dyn_elem_desc`). Its list arguments and
+        /// results, and element results, are then the values' bytes.
+        elem_desc: ?*const TypeDesc = null,
+        /// The descriptor of a dynamic result, for an operation whose result
+        /// layout is a record the static layout store does not have.
+        ret_desc: ?*const TypeDesc = null,
     };
 
-    fn listElementRcContext(self: *LirInterpreter, ll: LowLevelEvalInput, list_layout: layout_mod.Idx) Error!ListElementRcContext {
-        const elem_layout = self.boxy_runtime.listElemLayout(list_layout);
-        const elem_layout_value = self.layout_store.getLayout(elem_layout);
-        const elem_is_erased_box = elem_layout_value.tag == .erased_box;
-        const elem_is_box = elem_is_erased_box or elem_layout_value.tag == .box;
-        var elem_desc: ?*const LirProgram.BoxyTypeDesc = null;
-
-        if (elem_is_box) {
-            const list_desc = if (ll.arg_descs.len > 0) ll.arg_descs[0] orelse ll.ret_desc else ll.ret_desc;
-            if (list_desc) |desc| {
-                elem_desc = try self.boxy_runtime.firstNestedBoxyDesc(self.boxyFrameHooks(ll.frame), desc) orelse
-                    return self.invariantFailedError(
-                        "LIR/interpreter invariant violated: descriptor-backed list layout {d} had no element descriptor",
-                        .{@backingInt(list_layout)},
-                    );
-            } else if (elem_is_erased_box) {
-                return self.invariantFailedError(
-                    "LIR/interpreter invariant violated: erased-box list element layout {d} reached a refcounted list builtin without a Boxy list descriptor",
-                    .{@backingInt(elem_layout)},
-                );
-            }
-        }
-
+    fn listElementRcContext(self: *LirInterpreter, source: ListElemSource) ListElementRcContext {
         return .{
             .interp = self,
-            .frame = ll.frame,
-            .elem_layout = elem_layout,
-            .elem_desc = elem_desc,
+            .elem = switch (source) {
+                .desc => |desc| .{ .desc = desc },
+                .list_layout => |list_layout| .{ .layout = self.layoutRuntime().listElemLayout(list_layout) },
+            },
         };
     }
 
@@ -5853,17 +5187,17 @@ pub const Interpreter = struct {
 
     /// Evaluate `list_reserve` or `list_reserve_for_append` through `reserve`,
     /// the builtin that picks the grown capacity.
-    fn evalListReserve(self: *LirInterpreter, ll: LowLevelEvalInput, arg_layout: layout_mod.Idx, comptime reserve: anytype) Error!Value {
-        const info = self.listElemInfo(arg_layout);
-        const elems_rc = self.builtinListElemRc(arg_layout);
-        const list_val = self.valueToRocListForLayout(ll.args[0], arg_layout);
+    fn evalListReserve(self: *LirInterpreter, ll: LowLevelEvalInput, list_elems: ListElemSource, comptime reserve: anytype) Error!Value {
+        const info = self.listElemInfo(list_elems);
+        const elems_rc = self.builtinListElemRc(list_elems);
+        const list_val = self.listValue(list_elems, ll.args[0]);
         if (info.width == 0) {
-            return self.rocListToValue(canonicalZstList(list_val.len()), ll.ret_layout);
+            return self.listResult(ll, list_val.zeroSizedReserving(ll.args[1].read(u64)));
         }
         var crash_boundary = self.enterCrashBoundary();
         defer crash_boundary.deinit();
         if (crash_boundary.set() != 0) return error.Crash;
-        var elem_rc_ctx = try self.listElementRcContext(ll, arg_layout);
+        var elem_rc_ctx = self.listElementRcContext(list_elems);
         const result = reserve(
             list_val,
             info.alignment,
@@ -5877,7 +5211,7 @@ pub const Interpreter = struct {
             updateModeForArg0(ll.unique_args),
             &self.roc_ops,
         );
-        return self.rocListToValue(result, ll.ret_layout);
+        return self.listResult(ll, result);
     }
 
     fn evalLowLevel(self: *LirInterpreter, ll: LowLevelEvalInput) Error!Value {
@@ -5888,6 +5222,7 @@ pub const Interpreter = struct {
             ll.arg_layouts[0]
         else
             ll.ret_layout;
+        const list_elems = listElemSource(ll, arg_layout);
 
         return switch (ll.op) {
             .num_plus, .num_minus, .num_times => unreachable, // lowering resolves source-policy arithmetic to a family member, and verifyArithmeticBoundary rejects it in LIR
@@ -5933,7 +5268,7 @@ pub const Interpreter = struct {
                 val.write(u8, if (result) 1 else 0);
                 break :blk val;
             },
-            .str_concat => self.callBuiltinStr2Mode(builtins.str.strConcatC, valueToRocStr(args[0]), valueToRocStr(args[1]), updateModeForArg0(ll.unique_args), ll.ret_layout),
+            .str_concat, .str_append => self.callBuiltinStr2Mode(builtins.str.strConcatC, valueToRocStr(args[0]), valueToRocStr(args[1]), updateModeForArg0(ll.unique_args), ll.ret_layout),
             .str_contains => blk: {
                 const result = builtins.str.strContains(valueToRocStr(args[0]), valueToRocStr(args[1]));
                 const val = try self.alloc(ll.ret_layout);
@@ -6094,7 +5429,7 @@ pub const Interpreter = struct {
                 const tu_data = self.layout_store.getTagUnionData(ret_layout_val.getTagUnion().idx);
                 // `Try`'s `Err` is discriminant 0 and `Ok` is 1; `Err`'s payload is the error record.
                 const err_payload = self.layout_store.getTagUnionVariants(tu_data).get(0).payload_layout;
-                const err_layout = self.layout_store.getLayout(self.boxy_runtime.unwrapSingleFieldPayloadLayout(err_payload) orelse err_payload);
+                const err_layout = self.layout_store.getLayout(self.layoutRuntime().unwrapSingleFieldPayloadLayout(err_payload) orelse err_payload);
                 if (err_layout.tag != .struct_) {
                     return self.invariantFailedError("str_from_utf8's error was not a record", .{});
                 }
@@ -6151,6 +5486,16 @@ pub const Interpreter = struct {
                 defer crash_boundary.deinit();
                 if (crash_boundary.set() != 0) return self.crashError();
                 const result = builtins.str.strJoinWithC(self.valueToRocListForLayout(args[0], arg_layout), valueToRocStr(args[1]), &self.roc_ops);
+                break :blk self.rocStrToValue(result, ll.ret_layout);
+            },
+            .str_from_parts => blk: {
+                var crash_boundary = self.enterCrashBoundary();
+                defer crash_boundary.deinit();
+                if (crash_boundary.set() != 0) return self.crashError();
+                const parts = try self.allocator.alloc(RocStr, args.len);
+                defer self.allocator.free(parts);
+                for (args, parts) |arg, *part| part.* = valueToRocStr(arg);
+                const result = builtins.str.strFromParts(parts, &self.roc_ops);
                 break :blk self.rocStrToValue(result, ll.ret_layout);
             },
             .str_with_capacity => blk: {
@@ -6224,47 +5569,44 @@ pub const Interpreter = struct {
             // A hint only: nothing to do, and nothing to return.
             .list_prefetch => Value.zst,
             .list_len => blk: {
-                const rl = self.valueToRocListForLayout(args[0], arg_layout);
+                const rl = self.listValue(list_elems, args[0]);
                 const val = try self.alloc(ll.ret_layout);
                 val.write(u64, @intCast(rl.len()));
                 break :blk val;
             },
             .list_capacity => blk: {
-                const rl = self.valueToRocListForLayout(args[0], arg_layout);
+                const rl = self.listValue(list_elems, args[0]);
                 const val = try self.alloc(ll.ret_layout);
-                // A list of zero-width elements never allocates, so its stored
-                // capacity is zero however many elements it holds. Report the
-                // stored capacity as it is.
                 val.write(u64, @intCast(rl.getCapacity()));
                 break :blk val;
             },
             .list_slack_unique => blk: {
-                const rl = self.valueToRocListForLayout(args[0], arg_layout);
+                const rl = self.listValue(list_elems, args[0]);
                 const val = try self.alloc(ll.ret_layout);
                 val.write(u64, builtins.list.listSlackUnique(rl, &self.roc_ops));
                 break :blk val;
             },
             .list_owned_unique => blk: {
-                const rl = self.valueToRocListForLayout(args[0], arg_layout);
+                const rl = self.listValue(list_elems, args[0]);
                 const val = try self.alloc(ll.ret_layout);
                 val.write(u64, builtins.list.listOwnedUnique(rl, &self.roc_ops));
                 break :blk val;
             },
             .list_get_unsafe => blk: {
-                const rl = self.valueToRocListForLayout(args[0], arg_layout);
+                const rl = self.listValue(list_elems, args[0]);
                 const idx = args[1].read(u64);
-                const info = self.listElemInfo(arg_layout);
-                if (info.width == 0 or rl.bytes == null) break :blk try self.alloc(ll.ret_layout);
+                const info = self.listElemInfo(list_elems);
+                if (info.width == 0 or rl.bytes == null) break :blk try self.listElemResult(ll, info);
                 const elem_ptr = rl.bytes.? + @as(usize, @intCast(idx)) * info.width;
-                const val = try self.alloc(ll.ret_layout);
+                const val = try self.listElemResult(ll, info);
                 @memcpy(val.ptr[0..info.width], elem_ptr[0..info.width]);
                 break :blk val;
             },
             .list_append_unsafe => blk: {
-                const info = self.listElemInfo(arg_layout);
-                const list_val = self.valueToRocListForLayout(args[0], arg_layout);
+                const info = self.listElemInfo(list_elems);
+                const list_val = self.listValue(list_elems, args[0]);
                 if (info.width == 0) {
-                    break :blk self.rocListToValue(canonicalZstList(list_val.len() + 1), ll.ret_layout);
+                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(list_val.len() + 1));
                 }
                 const result = builtins.list.listAppendUnsafe(
                     list_val,
@@ -6272,16 +5614,16 @@ pub const Interpreter = struct {
                     info.width,
                     &builtins.list.copy_fallback,
                 );
-                break :blk self.rocListToValue(result, ll.ret_layout);
+                break :blk self.listResult(ll, result);
             },
             .list_concat => blk: {
-                const info = self.listElemInfo(arg_layout);
-                const elems_rc = self.builtinListElemRc(arg_layout);
-                const list_a = self.valueToRocListForLayout(args[0], arg_layout);
-                const list_b = self.valueToRocListForLayout(args[1], arg_layout);
+                const info = self.listElemInfo(list_elems);
+                const elems_rc = self.builtinListElemRc(list_elems);
+                const list_a = self.listValue(list_elems, args[0]);
+                const list_b = self.listValue(list_elems, args[1]);
                 if (info.width == 0) {
                     const total_len = list_a.len() + list_b.len();
-                    break :blk self.rocListToValue(canonicalZstList(total_len), ll.ret_layout);
+                    break :blk self.listResult(ll, list_a.zeroSizedKeeping(total_len));
                 }
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
@@ -6289,7 +5631,7 @@ pub const Interpreter = struct {
                 if (sj != 0) {
                     return self.crashError();
                 }
-                var elem_rc_ctx = try self.listElementRcContext(ll, arg_layout);
+                var elem_rc_ctx = self.listElementRcContext(list_elems);
                 const result = builtins.list.listConcat(
                     list_a,
                     list_b,
@@ -6304,23 +5646,23 @@ pub const Interpreter = struct {
                     updateModeForArg1(ll.unique_args),
                     &self.roc_ops,
                 );
-                break :blk self.rocListToValue(result, ll.ret_layout);
+                break :blk self.listResult(ll, result);
             },
             .list_append_range_within => blk: {
-                const info = self.listElemInfo(arg_layout);
-                const elems_rc = self.builtinListElemRc(arg_layout);
-                const list_val = self.valueToRocListForLayout(args[0], arg_layout);
+                const info = self.listElemInfo(list_elems);
+                const elems_rc = self.builtinListElemRc(list_elems);
+                const list_val = self.listValue(list_elems, args[0]);
                 const count = args[2].read(u64);
                 if (info.width == 0) {
-                    break :blk self.rocListToValue(canonicalZstList(list_val.len() + @as(usize, @intCast(count))), ll.ret_layout);
+                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(list_val.len() + @as(usize, @intCast(count))));
                 }
                 if (count == 0) {
-                    break :blk self.rocListToValue(list_val, ll.ret_layout);
+                    break :blk self.listResult(ll, list_val);
                 }
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
                 if (crash_boundary.set() != 0) return self.crashError();
-                var elem_rc_ctx = try self.listElementRcContext(ll, arg_layout);
+                var elem_rc_ctx = self.listElementRcContext(list_elems);
                 const result = builtins.list.listAppendRangeWithin(
                     list_val,
                     args[1].read(u64),
@@ -6335,20 +5677,20 @@ pub const Interpreter = struct {
                     updateModeForArg0(ll.unique_args),
                     &self.roc_ops,
                 );
-                break :blk self.rocListToValue(result, ll.ret_layout);
+                break :blk self.listResult(ll, result);
             },
             .list_copy_range_within => blk: {
-                const info = self.listElemInfo(arg_layout);
-                const elems_rc = self.builtinListElemRc(arg_layout);
-                const list_val = self.valueToRocListForLayout(args[0], arg_layout);
+                const info = self.listElemInfo(list_elems);
+                const elems_rc = self.builtinListElemRc(list_elems);
+                const list_val = self.listValue(list_elems, args[0]);
                 const count = args[3].read(u64);
                 if (info.width == 0 or count == 0) {
-                    break :blk self.rocListToValue(list_val, ll.ret_layout);
+                    break :blk self.listResult(ll, list_val);
                 }
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
                 if (crash_boundary.set() != 0) return self.crashError();
-                var elem_rc_ctx = try self.listElementRcContext(ll, arg_layout);
+                var elem_rc_ctx = self.listElementRcContext(list_elems);
                 const result = builtins.list.listCopyRangeWithin(
                     list_val,
                     args[1].read(u64),
@@ -6363,20 +5705,20 @@ pub const Interpreter = struct {
                     if (elems_rc) &listElementDecref else &builtins.utils.rcNone,
                     &self.roc_ops,
                 );
-                break :blk self.rocListToValue(result, ll.ret_layout);
+                break :blk self.listResult(ll, result);
             },
             .list_append_range_within_unsafe => blk: {
-                const info = self.listElemInfo(arg_layout);
-                const elems_rc = self.builtinListElemRc(arg_layout);
-                const list_val = self.valueToRocListForLayout(args[0], arg_layout);
+                const info = self.listElemInfo(list_elems);
+                const elems_rc = self.builtinListElemRc(list_elems);
+                const list_val = self.listValue(list_elems, args[0]);
                 const count = args[2].read(u64);
                 if (info.width == 0) {
-                    break :blk self.rocListToValue(canonicalZstList(list_val.len() + @as(usize, @intCast(count))), ll.ret_layout);
+                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(list_val.len() + @as(usize, @intCast(count))));
                 }
                 if (count == 0) {
-                    break :blk self.rocListToValue(list_val, ll.ret_layout);
+                    break :blk self.listResult(ll, list_val);
                 }
-                var elem_rc_ctx = try self.listElementRcContext(ll, arg_layout);
+                var elem_rc_ctx = self.listElementRcContext(list_elems);
                 const result = builtins.list.listAppendRangeWithinUnsafe(
                     list_val,
                     args[1].read(u64),
@@ -6387,10 +5729,10 @@ pub const Interpreter = struct {
                     if (elems_rc) &listElementIncref else &builtins.utils.rcNone,
                     &self.roc_ops,
                 );
-                break :blk self.rocListToValue(result, ll.ret_layout);
+                break :blk self.listResult(ll, result);
             },
             .list_append_le_bytes, .list_append_le_bytes_unsafe => blk: {
-                const list_val = self.valueToRocListForLayout(args[0], arg_layout);
+                const list_val = self.listValue(list_elems, args[0]);
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
                 if (crash_boundary.set() != 0) return self.crashError();
@@ -6404,21 +5746,21 @@ pub const Interpreter = struct {
                     if (ll.op == .list_append_le_bytes_unsafe) .InPlace else updateModeForArg0(ll.unique_args),
                     &self.roc_ops,
                 );
-                break :blk self.rocListToValue(result, ll.ret_layout);
+                break :blk self.listResult(ll, result);
             },
             .list_append_sublist => blk: {
-                const info = self.listElemInfo(arg_layout);
-                const elems_rc = self.builtinListElemRc(arg_layout);
-                const list_val = self.valueToRocListForLayout(args[0], arg_layout);
-                const src_val = self.valueToRocListForLayout(args[1], arg_layout);
+                const info = self.listElemInfo(list_elems);
+                const elems_rc = self.builtinListElemRc(list_elems);
+                const list_val = self.listValue(list_elems, args[0]);
+                const src_val = self.listValue(list_elems, args[1]);
                 const count = args[3].read(u64);
                 if (info.width == 0) {
-                    break :blk self.rocListToValue(canonicalZstList(list_val.len() + @as(usize, @intCast(count))), ll.ret_layout);
+                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(list_val.len() + @as(usize, @intCast(count))));
                 }
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
                 if (crash_boundary.set() != 0) return self.crashError();
-                var elem_rc_ctx = try self.listElementRcContext(ll, arg_layout);
+                var elem_rc_ctx = self.listElementRcContext(list_elems);
                 const result = builtins.list.listAppendSublist(
                     list_val,
                     src_val,
@@ -6434,19 +5776,19 @@ pub const Interpreter = struct {
                     updateModeForArg0(ll.unique_args),
                     &self.roc_ops,
                 );
-                break :blk self.rocListToValue(result, ll.ret_layout);
+                break :blk self.listResult(ll, result);
             },
             .list_prepend => blk: {
-                const info = self.listElemInfo(arg_layout);
-                const elems_rc = self.builtinListElemRc(arg_layout);
-                const list_val = self.valueToRocListForLayout(args[0], arg_layout);
+                const info = self.listElemInfo(list_elems);
+                const elems_rc = self.builtinListElemRc(list_elems);
+                const list_val = self.listValue(list_elems, args[0]);
                 if (info.width == 0) {
-                    break :blk self.rocListToValue(canonicalZstList(list_val.len() + 1), ll.ret_layout);
+                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(list_val.len() + 1));
                 }
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
                 if (crash_boundary.set() != 0) return self.crashError();
-                var elem_rc_ctx = try self.listElementRcContext(ll, arg_layout);
+                var elem_rc_ctx = self.listElementRcContext(list_elems);
                 const result = builtins.list.listPrepend(
                     list_val,
                     info.alignment,
@@ -6461,20 +5803,20 @@ pub const Interpreter = struct {
                     &builtins.list.copy_fallback,
                     &self.roc_ops,
                 );
-                break :blk self.rocListToValue(result, ll.ret_layout);
+                break :blk self.listResult(ll, result);
             },
             .list_swap => blk: {
-                const info = self.listElemInfo(arg_layout);
-                const elems_rc = self.builtinListElemRc(arg_layout);
-                const list_val = self.valueToRocListForLayout(args[0], arg_layout);
+                const info = self.listElemInfo(list_elems);
+                const elems_rc = self.builtinListElemRc(list_elems);
+                const list_val = self.listValue(list_elems, args[0]);
                 if (info.width == 0) {
                     // ZST elements: swap is a no-op on observable contents; length unchanged.
-                    break :blk self.rocListToValue(canonicalZstList(list_val.len()), ll.ret_layout);
+                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(list_val.len()));
                 }
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
                 if (crash_boundary.set() != 0) return self.crashError();
-                var elem_rc_ctx = try self.listElementRcContext(ll, arg_layout);
+                var elem_rc_ctx = self.listElementRcContext(list_elems);
                 const result = builtins.list.listSwap(
                     list_val,
                     info.alignment,
@@ -6490,7 +5832,7 @@ pub const Interpreter = struct {
                     &builtins.list.copy_fallback,
                     &self.roc_ops,
                 );
-                break :blk self.rocListToValue(result, ll.ret_layout);
+                break :blk self.listResult(ll, result);
             },
             .list_map_prepare_reuse => args[0],
             .list_map_can_reuse => blk: {
@@ -6500,49 +5842,49 @@ pub const Interpreter = struct {
                     val.write(u8, 0);
                     break :blk val;
                 }
-                const rl = self.valueToRocListForLayout(args[0], arg_layout);
+                const rl = self.listValue(list_elems, args[0]);
                 val.write(u8, if (builtins.list.listMapCanReuse(rl, &self.roc_ops)) 1 else 0);
                 break :blk val;
             },
             .list_item_size_at_most => blk: {
-                const fits = self.listElemInfo(arg_layout).width <= args[1].read(u64);
+                const fits = self.listElemInfo(list_elems).width <= args[1].read(u64);
                 const val = try self.alloc(ll.ret_layout);
                 val.write(u8, @as(u8, @intFromBool(fits)));
                 break :blk val;
             },
             .list_map_cast_unsafe => blk: {
-                const rl = self.valueToRocListForLayout(args[0], arg_layout);
-                break :blk self.rocListToValue(rl, ll.ret_layout);
+                const rl = self.listValue(list_elems, args[0]);
+                break :blk self.listResult(ll, rl);
             },
-            .list_map_extract_unsafe => blk: {
+            .list_map_extract_unsafe, .list_move_out_unsafe => blk: {
                 // Same data movement as list_get_unsafe; ownership of the
                 // element transfers out of the buffer, which is RC metadata
                 // rather than runtime behavior.
-                const rl = self.valueToRocListForLayout(args[0], arg_layout);
+                const rl = self.listValue(list_elems, args[0]);
                 const idx = args[1].read(u64);
-                const info = self.listElemInfo(arg_layout);
-                if (info.width == 0) break :blk try self.alloc(ll.ret_layout);
+                const info = self.listElemInfo(list_elems);
+                if (info.width == 0) break :blk try self.listElemResult(ll, info);
                 const elem_ptr = rl.bytes.? + @as(usize, @intCast(idx)) * info.width;
-                const val = try self.alloc(ll.ret_layout);
+                const val = try self.listElemResult(ll, info);
                 @memcpy(val.ptr[0..info.width], elem_ptr[0..info.width]);
                 break :blk val;
             },
             .list_map_write_unsafe => blk: {
-                const rl = self.valueToRocListForLayout(args[0], arg_layout);
+                const rl = self.listValue(list_elems, args[0]);
                 const idx = args[1].read(u64);
-                const info = self.listElemInfo(arg_layout);
-                if (info.width == 0) break :blk self.rocListToValue(rl, ll.ret_layout);
+                const info = self.listElemInfo(list_elems);
+                if (info.width == 0) break :blk self.listResult(ll, rl);
                 const elem_ptr = rl.bytes.? + @as(usize, @intCast(idx)) * info.width;
                 @memcpy(elem_ptr[0..info.width], args[2].ptr[0..info.width]);
-                break :blk self.rocListToValue(rl, ll.ret_layout);
+                break :blk self.listResult(ll, rl);
             },
             .list_sublist, .list_sublist_borrowed => blk: {
                 if (args.len != 2 or ll.arg_layouts.len != 2) {
                     return self.runtimeError("list_sublist expected 2 arguments");
                 }
 
-                const info = self.listElemInfo(arg_layout);
-                const elems_rc = self.builtinListElemRc(arg_layout);
+                const info = self.listElemInfo(list_elems);
+                const elems_rc = self.builtinListElemRc(list_elems);
                 const record_layout = ll.arg_layouts[1];
                 const record_layout_val = self.layout_store.getLayout(record_layout);
                 if (record_layout_val.tag != .struct_) {
@@ -6554,21 +5896,21 @@ pub const Interpreter = struct {
                 const start_field_off = self.layout_store.getStructFieldOffsetByOriginalIndex(record_idx, 1);
                 const start = args[1].offset(start_field_off).read(u64);
                 const len = args[1].offset(len_field_off).read(u64);
-                const source_list = self.valueToRocListForLayout(args[0], arg_layout);
+                const source_list = self.listValue(list_elems, args[0]);
                 if (info.width == 0) {
                     const result_len = zstSublistLen(source_list.len(), start, len);
-                    break :blk self.rocListToValue(canonicalZstList(result_len), ll.ret_layout);
+                    break :blk self.listResult(ll, canonicalZstList(result_len));
                 }
 
                 if (ll.op == .list_sublist_borrowed) {
                     const result = builtins.list.listSublistBorrowed(source_list, info.width, start, len, elems_rc, &self.roc_ops);
-                    break :blk self.rocListToValue(result, ll.ret_layout);
+                    break :blk self.listResult(ll, result);
                 }
 
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
                 if (crash_boundary.set() != 0) return self.crashError();
-                var elem_rc_ctx = try self.listElementRcContext(ll, arg_layout);
+                var elem_rc_ctx = self.listElementRcContext(list_elems);
                 const result = builtins.list.listSublist(
                     source_list,
                     info.alignment,
@@ -6581,22 +5923,22 @@ pub const Interpreter = struct {
                     updateModeForArg0(ll.unique_args),
                     &self.roc_ops,
                 );
-                break :blk self.rocListToValue(result, ll.ret_layout);
+                break :blk self.listResult(ll, result);
             },
             .list_drop_at => blk: {
-                const info = self.listElemInfo(arg_layout);
-                const elems_rc = self.builtinListElemRc(arg_layout);
-                const source_list = self.valueToRocListForLayout(args[0], arg_layout);
+                const info = self.listElemInfo(list_elems);
+                const elems_rc = self.builtinListElemRc(list_elems);
+                const source_list = self.listValue(list_elems, args[0]);
                 if (info.width == 0) {
                     const len = source_list.len();
                     const drop_index = args[1].read(u64);
                     const result_len = if (drop_index >= @as(u64, @intCast(len))) len else len -| 1;
-                    break :blk self.rocListToValue(canonicalZstList(result_len), ll.ret_layout);
+                    break :blk self.listResult(ll, source_list.zeroSizedKeeping(result_len));
                 }
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
                 if (crash_boundary.set() != 0) return self.crashError();
-                var elem_rc_ctx = try self.listElementRcContext(ll, arg_layout);
+                var elem_rc_ctx = self.listElementRcContext(list_elems);
                 const result = builtins.list.listDropAt(
                     source_list,
                     info.alignment,
@@ -6610,41 +5952,30 @@ pub const Interpreter = struct {
                     updateModeForArg0(ll.unique_args),
                     &self.roc_ops,
                 );
-                break :blk self.rocListToValue(result, ll.ret_layout);
+                break :blk self.listResult(ll, result);
             },
             .list_replace_unsafe => blk: {
-                const info = self.listElemInfo(arg_layout);
-                const elems_rc = self.builtinListElemRc(arg_layout);
+                const info = self.listElemInfo(list_elems);
+                const elems_rc = self.builtinListElemRc(list_elems);
 
-                // The return layout is a 2-field record { list : List(a), value : a }.
-                // Disambiguate the two fields by their layout tag (one is a list, one is the element).
-                const ret_layout_val = self.layout_store.getLayout(ll.ret_layout);
-                if (ret_layout_val.tag != .struct_) return self.runtimeError("list_replace_unsafe: expected struct return layout");
-                const rec_idx = ret_layout_val.getStruct().idx;
-                const f0_layout = self.layout_store.getStructFieldLayoutByOriginalIndex(rec_idx, 0);
-                const f0_layout_val = self.layout_store.getLayout(f0_layout);
-                const f0_offset = self.layout_store.getStructFieldOffsetByOriginalIndex(rec_idx, 0);
-                const f1_offset = self.layout_store.getStructFieldOffsetByOriginalIndex(rec_idx, 1);
-                const f1_layout = self.layout_store.getStructFieldLayoutByOriginalIndex(rec_idx, 1);
-                const f0_is_list = f0_layout_val.tag == .list or f0_layout_val.tag == .list_of_zst;
-                const list_field_off = if (f0_is_list) f0_offset else f1_offset;
-                const value_field_off = if (f0_is_list) f1_offset else f0_offset;
-                const list_field_layout = if (f0_is_list) f0_layout else f1_layout;
-
-                const val = try self.alloc(ll.ret_layout);
+                // The result is the record { list : List(a), value : a }.
+                const shape = try self.listReplaceResultShape(ll);
+                const list_field_off = shape.list_offset;
+                const value_field_off = shape.value_offset;
+                const val = shape.value;
 
                 if (info.width == 0) {
                     // ZST element: list is unchanged, value field is zero-sized so we don't write to it.
-                    const source_list = self.valueToRocListForLayout(args[0], arg_layout);
-                    const list_val_inner = try self.rocListToValue(canonicalZstList(source_list.len()), list_field_layout);
-                    @memcpy(val.offset(list_field_off).ptr[0..@sizeOf(RocList)], list_val_inner.ptr[0..@sizeOf(RocList)]);
+                    const source_list = self.listValue(list_elems, args[0]);
+                    const unchanged = source_list.zeroSizedKeeping(source_list.len());
+                    @memcpy(val.offset(list_field_off).ptr[0..@sizeOf(RocList)], std.mem.asBytes(&unchanged));
                     break :blk val;
                 }
 
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
                 if (crash_boundary.set() != 0) return self.crashError();
-                var elem_rc_ctx = try self.listElementRcContext(ll, arg_layout);
+                var elem_rc_ctx = self.listElementRcContext(list_elems);
 
                 // listReplace writes the displaced (old) element into the out_element slot.
                 // Aim that slot directly at the value field of the result record.
@@ -6652,7 +5983,7 @@ pub const Interpreter = struct {
 
                 const result_list = if (updateModeForArg0(ll.unique_args) == .InPlace)
                     builtins.list.listReplaceInPlace(
-                        self.valueToRocListForLayout(args[0], arg_layout),
+                        self.listValue(list_elems, args[0]),
                         args[1].read(u64),
                         @ptrCast(args[2].ptr),
                         info.width,
@@ -6661,7 +5992,7 @@ pub const Interpreter = struct {
                     )
                 else
                     builtins.list.listReplace(
-                        self.valueToRocListForLayout(args[0], arg_layout),
+                        self.listValue(list_elems, args[0]),
                         info.alignment,
                         args[1].read(u64),
                         @ptrCast(args[2].ptr),
@@ -6677,28 +6008,27 @@ pub const Interpreter = struct {
                     );
 
                 // Write the resulting list into the list field of the record.
-                const list_val_inner = try self.rocListToValue(result_list, list_field_layout);
-                @memcpy(val.offset(list_field_off).ptr[0..@sizeOf(RocList)], list_val_inner.ptr[0..@sizeOf(RocList)]);
+                @memcpy(val.offset(list_field_off).ptr[0..@sizeOf(RocList)], std.mem.asBytes(&result_list));
 
                 break :blk val;
             },
             .list_set, .list_set_in_place_unsafe => blk: {
-                const info = self.listElemInfo(arg_layout);
-                const elems_rc = self.builtinListElemRc(arg_layout);
+                const info = self.listElemInfo(list_elems);
+                const elems_rc = self.builtinListElemRc(list_elems);
                 if (info.width == 0) {
-                    const source_list = self.valueToRocListForLayout(args[0], arg_layout);
-                    break :blk self.rocListToValue(canonicalZstList(source_list.len()), ll.ret_layout);
+                    const source_list = self.listValue(list_elems, args[0]);
+                    break :blk self.listResult(ll, source_list.zeroSizedKeeping(source_list.len()));
                 }
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
                 if (crash_boundary.set() != 0) return self.crashError();
-                var elem_rc_ctx = try self.listElementRcContext(ll, arg_layout);
+                var elem_rc_ctx = self.listElementRcContext(list_elems);
                 // listReplace moves the old element into a scratch slot. list_set does not
                 // return that ownership unit, so release it after the replacement.
                 const old_elem = try self.allocAlignedBytes(info.width, layout_mod.RocAlignment.fromByteUnits(@intCast(info.alignment)));
                 const result = if (ll.op == .list_set_in_place_unsafe or updateModeForArg0(ll.unique_args) == .InPlace)
                     builtins.list.listReplaceInPlace(
-                        self.valueToRocListForLayout(args[0], arg_layout),
+                        self.listValue(list_elems, args[0]),
                         args[1].read(u64),
                         @ptrCast(args[2].ptr),
                         info.width,
@@ -6707,7 +6037,7 @@ pub const Interpreter = struct {
                     )
                 else
                     builtins.list.listReplace(
-                        self.valueToRocListForLayout(args[0], arg_layout),
+                        self.listValue(list_elems, args[0]),
                         info.alignment,
                         args[1].read(u64),
                         @ptrCast(args[2].ptr),
@@ -6724,67 +6054,65 @@ pub const Interpreter = struct {
                 if (elems_rc) {
                     listElementDecref(@ptrCast(&elem_rc_ctx), @ptrCast(old_elem.ptr));
                 }
-                break :blk self.rocListToValue(result, ll.ret_layout);
+                break :blk self.listResult(ll, result);
             },
             .list_with_capacity => blk: {
-                const elem_layout = self.boxy_runtime.listElemLayout(ll.ret_layout);
-                const sa = self.helper.sizeAlignOf(elem_layout);
-                if (sa.size == 0) {
-                    break :blk self.rocListToValue(canonicalZstList(0), ll.ret_layout);
+                const result_elems = listElemSource(ll, ll.ret_layout);
+                const info = self.listElemInfo(result_elems);
+                if (info.width == 0) {
+                    break :blk self.listResult(ll, RocList.zeroSized(0, args[0].read(u64)));
                 }
-                const elems_rc = self.builtinInternalContainsRefcounted("interpreter.list_with_capacity.elem_rc", elem_layout);
+                const elems_rc = self.builtinListElemRc(result_elems);
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
                 if (crash_boundary.set() != 0) return self.crashError();
                 const result = builtins.list.listWithCapacity(
                     args[0].read(u64),
-                    @intCast(sa.alignment.toByteUnits()),
-                    sa.size,
+                    info.alignment,
+                    info.width,
                     elems_rc,
                     null,
                     &builtins.utils.rcNone,
                     &self.roc_ops,
                 );
-                break :blk self.rocListToValue(result, ll.ret_layout);
+                break :blk self.listResult(ll, result);
             },
-            .list_reserve => try self.evalListReserve(ll, arg_layout, builtins.list.listReserve),
-            .list_reserve_for_append => try self.evalListReserve(ll, arg_layout, builtins.list.listReserveForAppend),
+            .list_reserve => try self.evalListReserve(ll, list_elems, builtins.list.listReserve),
+            .list_reserve_for_append => try self.evalListReserve(ll, list_elems, builtins.list.listReserveForAppend),
             .list_clear => blk: {
-                const info = self.listElemInfo(arg_layout);
-                const elems_rc = self.builtinListElemRc(arg_layout);
-                const source_list = self.valueToRocListForLayout(args[0], arg_layout);
+                const info = self.listElemInfo(list_elems);
+                const elems_rc = self.builtinListElemRc(list_elems);
+                const source_list = self.listValue(list_elems, args[0]);
                 if (info.width == 0) {
-                    break :blk self.rocListToValue(canonicalZstList(0), ll.ret_layout);
+                    break :blk self.listResult(ll, source_list.zeroSizedKeeping(0));
                 }
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
                 if (crash_boundary.set() != 0) return self.crashError();
-                var elem_rc_ctx = try self.listElementRcContext(ll, arg_layout);
-                const result = builtins.list.listSublist(
+                var elem_rc_ctx = self.listElementRcContext(list_elems);
+                const result = builtins.list.listClear(
                     source_list,
                     info.alignment,
                     info.width,
                     elems_rc,
-                    0,
-                    0,
                     if (elems_rc) @ptrCast(&elem_rc_ctx) else null,
                     if (elems_rc) &listElementDecref else &builtins.utils.rcNone,
                     updateModeForArg0(ll.unique_args),
                     &self.roc_ops,
                 );
-                break :blk self.rocListToValue(result, ll.ret_layout);
+                break :blk self.listResult(ll, result);
             },
             .list_release_excess_capacity => blk: {
-                const info = self.listElemInfo(arg_layout);
-                const elems_rc = self.builtinListElemRc(arg_layout);
-                const list_val = self.valueToRocListForLayout(args[0], arg_layout);
+                const info = self.listElemInfo(list_elems);
+                const elems_rc = self.builtinListElemRc(list_elems);
+                const list_val = self.listValue(list_elems, args[0]);
                 if (info.width == 0) {
-                    break :blk self.rocListToValue(canonicalZstList(list_val.len()), ll.ret_layout);
+                    break :blk self.listResult(ll, canonicalZstList(list_val.len()));
                 }
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
                 if (crash_boundary.set() != 0) return self.crashError();
-                var elem_rc_ctx = try self.listElementRcContext(ll, arg_layout);
+                var elem_rc_ctx = self.listElementRcContext(list_elems);
                 const result = builtins.list.listReleaseExcessCapacity(
                     list_val,
                     info.alignment,
@@ -6797,11 +6125,9 @@ pub const Interpreter = struct {
                     updateModeForArg0(ll.unique_args),
                     &self.roc_ops,
                 );
-                break :blk self.rocListToValue(result, ll.ret_layout);
+                break :blk self.listResult(ll, result);
             },
-            .list_take_first => self.evalListSublist(args[0], arg_layout, ll.ret_layout, updateModeForArg0(ll.unique_args), ll, 0, args[1].read(u64)),
-            .list_take_last => self.evalListTakeLast(args[0], args[1], arg_layout, ll.ret_layout, updateModeForArg0(ll.unique_args), ll),
-            .list_reverse => self.evalListReverse(args[0], arg_layout, ll.ret_layout, updateModeForArg0(ll.unique_args), ll),
+            .list_reverse => self.evalListReverse(ll, list_elems, args[0], updateModeForArg0(ll.unique_args)),
 
             // ── Arithmetic ──
             .num_int_add_wrap,
@@ -6820,6 +6146,13 @@ pub const Interpreter = struct {
             .num_float_add => self.numBinOp(args[0], args[1], ll.ret_layout, arg_layout, .add, null),
             .num_float_sub => self.numBinOp(args[0], args[1], ll.ret_layout, arg_layout, .sub, null),
             .num_float_mul, .dec_mul => self.numBinOp(args[0], args[1], ll.ret_layout, arg_layout, .mul, null),
+            .dec_mul_saturated => blk: {
+                const val = try self.alloc(ll.ret_layout);
+                const a = RocDec{ .num = args[0].read(i128) };
+                const b = RocDec{ .num = args[1].read(i128) };
+                val.write(i128, a.mulSaturated(b).num);
+                break :blk val;
+            },
             .num_div_by => self.numBinOp(args[0], args[1], ll.ret_layout, arg_layout, .div, null),
             .num_div_by_checked => self.numBinOp(args[0], args[1], ll.ret_layout, arg_layout, .div, .num_div_by_checked),
             .num_div_trunc_by => self.numBinOp(args[0], args[1], ll.ret_layout, arg_layout, .div_trunc, null),
@@ -7200,10 +6533,33 @@ pub const Interpreter = struct {
             },
 
             // ── Box ops ──
-            .box_box => try self.boxy_runtime.boxBox(self.boxyFrameHooks(null), args[0], ll.ret_layout),
+            .box_box => try self.layoutRuntime().boxBox(self.valueHooks(), args[0], ll.ret_layout),
             .box_unbox, .box_unbox_borrowed => try self.evalBoxUnbox(args[0], ll.ret_layout),
             .box_prepare_update => try self.evalBoxPrepareUpdate(args[0], ll.ret_layout, ll.unique_args),
-            .erased_capture_load => try self.evalErasedCaptureLoad(args[0], ll.ret_layout),
+            .erased_capture_load, .erased_capture_load_borrowed => try self.evalErasedCaptureLoad(args[0], ll.ret_layout),
+            .erased_capture_take => blk: {
+                const value = try self.evalErasedCaptureLoad(args[0], ll.ret_layout);
+                if (self.readBoxedDataPointer(args[1])) |owner| {
+                    if (builtins.utils.isUnique(owner, &self.roc_ops)) {
+                        // Only the child units moved. The final drop of the
+                        // context still releases its retained interpreter.
+                        const payload = builtins.erased_callable.payloadPtr(owner);
+                        if (@intFromPtr(payload.callable_fn_ptr) == staticErasedCallableTrampolineAddress()) {
+                            // A host can copy a frozen step into a heap
+                            // allocation. Its owner trailer is not a context.
+                            payload.on_drop = null;
+                            payload.on_copy = null;
+                        } else {
+                            std.debug.assert(payload.callable_fn_ptr == &interpreterErasedCallableTrampoline);
+                            const context = erasedCallableInterpreterContextFromPayload(owner);
+                            context.drop_kind = @backingInt(ErasedCallableCaptureDrop.none);
+                        }
+                        break :blk value;
+                    }
+                }
+                self.performRcHelperRequired(.{ .op = .incref, .layout_idx = ll.ret_layout }, value, 1, .atomic);
+                break :blk value;
+            },
             .ptr_alloca => try self.evalPtrAlloca(ll.ret_layout),
             .box_alloc_zeroed => try self.evalBoxAllocZeroed(ll.ret_layout),
             .ptr_store => try self.evalPtrStore(args[0], args[1], ll.arg_layouts[1]),
@@ -7477,7 +6833,7 @@ pub const Interpreter = struct {
         actual_value: Value,
         actual_layout: layout_mod.Idx,
     ) Error!void {
-        try self.boxy_runtime.writeStructFieldValue(self.boxyFrameHooks(null), struct_base, field_offset, expected_layout, actual_value, actual_layout);
+        try self.layoutRuntime().writeStructFieldValue(self.valueHooks(), struct_base, field_offset, expected_layout, actual_value, actual_layout);
     }
 
     const NumOp = enum { add, sub, mul, div, div_trunc, rem, mod, negate, abs, abs_diff };
@@ -7788,9 +7144,9 @@ pub const Interpreter = struct {
         if (op == .eq and switch (layout_val.tag) {
             .zst, .hole, .struct_, .list, .list_of_zst, .tag_union => true,
             .scalar => layout_val.getScalar().tag == .str,
-            .box, .box_of_zst, .erased_box, .closure, .erased_callable, .ptr => false,
+            .box, .box_of_zst, .closure, .erased_callable, .ptr, .dynamic => false,
         }) {
-            val.write(u8, if (try self.boxy_runtime.valuesEqual(a, b, arg_layout)) 1 else 0);
+            val.write(u8, if (try self.layoutRuntime().valuesEqual(a, b, arg_layout)) 1 else 0);
             return val;
         }
 
@@ -8341,49 +7697,15 @@ pub const Interpreter = struct {
 
     // ── List operation helpers ──
 
-    /// Keep `len` elements of the list starting at `start`, releasing the rest.
-    fn evalListSublist(self: *LirInterpreter, list_arg: Value, list_layout: layout_mod.Idx, ret_layout: layout_mod.Idx, update_mode: UpdateMode, ll: LowLevelEvalInput, start: u64, len: u64) Error!Value {
-        const rl = self.valueToRocListForLayout(list_arg, list_layout);
-        const info = self.listElemInfo(list_layout);
-        if (info.width == 0) {
-            return self.rocListToValue(canonicalZstList(zstSublistLen(rl.len(), start, len)), ret_layout);
-        }
-        const elems_rc = self.builtinListElemRc(list_layout);
+    fn evalListReverse(self: *LirInterpreter, ll: LowLevelEvalInput, list_elems: ListElemSource, list_arg: Value, update_mode: UpdateMode) Error!Value {
+        const rl = self.listValue(list_elems, list_arg);
+        const info = self.listElemInfo(list_elems);
+        const elems_rc = self.builtinListElemRc(list_elems);
+        if (info.width == 0) return self.listResult(ll, rl.zeroSizedKeeping(rl.len()));
         var crash_boundary = self.enterCrashBoundary();
         defer crash_boundary.deinit();
         if (crash_boundary.set() != 0) return self.crashError();
-        var elem_rc_ctx = try self.listElementRcContext(ll, list_layout);
-        const result = builtins.list.listSublist(
-            rl,
-            info.alignment,
-            info.width,
-            elems_rc,
-            start,
-            len,
-            if (elems_rc) @ptrCast(&elem_rc_ctx) else null,
-            if (elems_rc) &listElementDecref else &builtins.utils.rcNone,
-            update_mode,
-            &self.roc_ops,
-        );
-        return self.rocListToValue(result, ret_layout);
-    }
-
-    fn evalListTakeLast(self: *LirInterpreter, list_arg: Value, count_arg: Value, list_layout: layout_mod.Idx, ret_layout: layout_mod.Idx, update_mode: UpdateMode, ll: LowLevelEvalInput) Error!Value {
-        const len = self.valueToRocListForLayout(list_arg, list_layout).len();
-        const take = count_arg.read(u64);
-        const start = if (take >= len) 0 else len - @as(usize, @intCast(take));
-        return self.evalListSublist(list_arg, list_layout, ret_layout, update_mode, ll, @intCast(start), take);
-    }
-
-    fn evalListReverse(self: *LirInterpreter, list_arg: Value, list_layout: layout_mod.Idx, ret_layout: layout_mod.Idx, update_mode: UpdateMode, ll: LowLevelEvalInput) Error!Value {
-        const rl = self.valueToRocListForLayout(list_arg, list_layout);
-        const info = self.listElemInfo(list_layout);
-        const elems_rc = self.builtinListElemRc(list_layout);
-        if (info.width == 0) return self.rocListToValue(canonicalZstList(rl.len()), ret_layout);
-        var crash_boundary = self.enterCrashBoundary();
-        defer crash_boundary.deinit();
-        if (crash_boundary.set() != 0) return self.crashError();
-        var elem_rc_ctx = try self.listElementRcContext(ll, list_layout);
+        var elem_rc_ctx = self.listElementRcContext(list_elems);
         const result = builtins.list.listReverse(
             rl,
             info.alignment,
@@ -8397,7 +7719,7 @@ pub const Interpreter = struct {
             &builtins.list.copy_fallback,
             &self.roc_ops,
         );
-        return self.rocListToValue(result, ret_layout);
+        return self.listResult(ll, result);
     }
 
     /// Generic integer binary operation.
@@ -8596,13 +7918,7 @@ pub const Interpreter = struct {
     // Layout helpers
 
     fn readPointerInt(self: *const LirInterpreter, value: Value) usize {
-        return self.boxy_runtime.readPointerInt(value);
-    }
-
-    fn allocPointerIntValue(self: *LirInterpreter, raw_ptr: usize) Error!Value {
-        const value = try self.allocUninit(.opaque_ptr);
-        self.boxy_runtime.writePointerInt(value, raw_ptr);
-        return value;
+        return self.layoutRuntime().readPointerInt(value);
     }
 
     /// Storage for one pointer-sized integer outside interpreter scratch, for
@@ -8613,204 +7929,17 @@ pub const Interpreter = struct {
 
     fn pointerIntCellValue(self: *const LirInterpreter, cell: *PointerIntCell, raw_ptr: usize) Value {
         const value = Value{ .ptr = &cell.bytes };
-        self.boxy_runtime.writePointerInt(value, raw_ptr);
+        self.layoutRuntime().writePointerInt(value, raw_ptr);
         return value;
     }
 
-    /// Store the pointer-sized integer `raw_ptr` directly in `local_id`.
-    fn setLocalPointerInt(self: *const LirInterpreter, frame: *Frame, local_id: LocalId, raw_ptr: usize) void {
-        var cell: PointerIntCell = .{};
-        frame.setLocal(local_id, self.pointerIntCellValue(&cell, raw_ptr));
-    }
-
-    fn setLocalPointerIntChecked(
-        self: *LirInterpreter,
-        frame: *Frame,
-        stmt_id: ?CFStmtId,
-        local_id: LocalId,
-        raw_ptr: usize,
-    ) Error!void {
-        var cell: PointerIntCell = .{};
-        try self.setLocalChecked(frame, stmt_id, local_id, self.pointerIntCellValue(&cell, raw_ptr), false);
-    }
-
     fn readBoxedDataPointer(self: *const LirInterpreter, boxed: Value) ?[*]u8 {
-        return self.boxy_runtime.readBoxedDataPointer(boxed);
+        return self.layoutRuntime().readBoxedDataPointer(boxed);
     }
 
     fn writeBoxedDataPointer(self: *const LirInterpreter, boxed: Value, data_ptr: ?[*]u8) void {
-        self.boxy_runtime.writeBoxedDataPointer(boxed, data_ptr);
+        self.layoutRuntime().writeBoxedDataPointer(boxed, data_ptr);
     }
-
-    fn resolveBoxyDescRef(self: *LirInterpreter, frame: *const Frame, desc_ref: LIR.BoxyDescRef) Error!*const LirProgram.BoxyTypeDesc {
-        return switch (desc_ref) {
-            .static => |desc_id| self.boxy_runtime.requireBoxyTypeDesc(desc_id),
-            .runtime => |runtime_id| blk: {
-                if (runtime_id >= self.runtime_boxy_type_descs.items.len) {
-                    return self.invariantFailedError(
-                        "LIR/interpreter invariant violated: runtime boxy descriptor id {d} exceeded descriptor table length {d}",
-                        .{ runtime_id, self.runtime_boxy_type_descs.items.len },
-                    );
-                }
-                break :blk self.runtime_boxy_type_descs.items[runtime_id];
-            },
-            .local => |local| blk: {
-                const value = try self.getLocalChecked(frame, local);
-                const raw_ptr = self.readPointerInt(value);
-                if (raw_ptr == 0) {
-                    return self.invariantFailedError(
-                        "LIR/interpreter invariant violated: boxy descriptor local {d} contained a null descriptor pointer",
-                        .{@backingInt(local)},
-                    );
-                }
-                break :blk @ptrFromInt(raw_ptr);
-            },
-            .dict_method_hidden => |projection| blk: {
-                const dict = try self.resolveBoxyDictRef(frame, .{ .local = projection.dict });
-                break :blk try self.boxy_runtime.resolveDictMethodHiddenDesc(
-                    BoxyFrameHooks{ .interp = self, .frame = frame },
-                    dict,
-                    projection.method_slot,
-                    @backingInt(projection.method),
-                    projection.hidden_index,
-                    projection.shape,
-                );
-            },
-        };
-    }
-
-    fn resolveOptionalBoxyDescRef(
-        self: *LirInterpreter,
-        frame: *const Frame,
-        desc_ref: ?LIR.BoxyDescRef,
-    ) Error!?*const LirProgram.BoxyTypeDesc {
-        return if (desc_ref) |ref| try self.resolveBoxyDescRef(frame, ref) else null;
-    }
-
-    fn resolveBoxyDictRef(self: *LirInterpreter, frame: *const Frame, dict_ref: LIR.BoxyDictRef) Error!*const LirProgram.BoxyDict {
-        return switch (dict_ref) {
-            .static => |dict_id| blk: {
-                const dict = self.boxy_runtime.requireBoxyDict(dict_id);
-                if (dict.template) {
-                    return self.invariantFailedError(
-                        "LIR/interpreter invariant violated: template dictionary {d} was read without materializing its captures",
-                        .{@backingInt(dict_id)},
-                    );
-                }
-                break :blk dict;
-            },
-            .local => |local| blk: {
-                const value = try self.getLocalChecked(frame, local);
-                const raw_ptr = self.readPointerInt(value);
-                if (raw_ptr == 0) {
-                    return self.invariantFailedError(
-                        "LIR/interpreter invariant violated: boxy dictionary local {d} contained a null dictionary pointer",
-                        .{@backingInt(local)},
-                    );
-                }
-                break :blk @ptrFromInt(raw_ptr);
-            },
-            .runtime => |runtime_id| try self.boxy_runtime.requireRuntimeBoxyDict(runtime_id),
-        };
-    }
-
-    fn evalBoxyDescRefValue(self: *LirInterpreter, frame: *const Frame, desc_ref: LIR.BoxyDescRef) Error!Value {
-        const desc = try self.boxy_runtime.materializeBoxyDescRefValue(self.boxyFrameHooks(frame), desc_ref);
-        return try self.allocPointerIntValue(@intFromPtr(desc));
-    }
-
-    fn evalBoxyDescRefValueAtProjection(
-        self: *LirInterpreter,
-        frame: *const Frame,
-        desc_ref: LIR.BoxyDescRef,
-        nested_index: ?u32,
-        box_payload_layout: ?layout_mod.Idx,
-        tag_payload: ?LIR.BoxyTagPayloadRead,
-        tag_ext: bool,
-        tag_residual_for: ?LIR.BoxyDescRef,
-        captures: LIR.LocalSpan,
-    ) Error!Value {
-        const projection_count = @intFromBool(tag_ext) + @intFromBool(nested_index != null) +
-            @intFromBool(box_payload_layout != null) +
-            @intFromBool(tag_payload != null) + @intFromBool(tag_residual_for != null);
-        if (projection_count > 1) {
-            return self.invariantFailedError("LIR/interpreter invariant violated: descriptor materialization selected multiple projection paths", .{});
-        }
-        const desc = if (tag_residual_for) |target_desc_ref|
-            try self.boxy_runtime.materializeTagResidualBoxyDescRefValue(
-                self.boxyFrameHooks(frame),
-                desc_ref,
-                target_desc_ref,
-                captures,
-            )
-        else if (tag_ext)
-            try self.boxy_runtime.materializeTagExtBoxyDescRefValue(self.boxyFrameHooks(frame), desc_ref, captures)
-        else if (tag_payload) |payload|
-            try self.boxy_runtime.materializeTagPayloadBoxyDescRefValue(
-                self.boxyFrameHooks(frame),
-                desc_ref,
-                payload.tag_name,
-                payload.payload_index,
-                captures,
-            )
-        else if (box_payload_layout) |box_layout|
-            try self.boxy_runtime.materializeBoxPayloadBoxyDescRefValue(
-                self.boxyFrameHooks(frame),
-                desc_ref,
-                box_layout,
-                captures,
-            )
-        else if (nested_index) |index|
-            try self.boxy_runtime.materializeNestedBoxyDescRefValue(self.boxyFrameHooks(frame), desc_ref, index, captures)
-        else
-            try self.boxy_runtime.materializeBoxyDescRefValueWithCaptures(self.boxyFrameHooks(frame), desc_ref, captures);
-        return try self.allocPointerIntValue(@intFromPtr(desc));
-    }
-
-    fn evalBoxyDictRefValue(
-        self: *LirInterpreter,
-        frame: *const Frame,
-        dict_ref: LIR.BoxyDictRef,
-        captures: LIR.LocalSpan,
-    ) Error!Value {
-        const dict = switch (dict_ref) {
-            .static => |dict_id| if (self.boxy_runtime.requireBoxyDict(dict_id).template) template: {
-                const capture_locals = self.store.getLocalSpan(captures);
-                const values = try self.evalAllocator().alloc(usize, GuardedList.borrowLen(capture_locals));
-                for (values, 0..) |*value, index| {
-                    value.* = self.readPointerInt(try self.getLocalChecked(frame, GuardedList.at(capture_locals, index)));
-                }
-                break :template try self.boxy_runtime.materializeBoxyDictTemplate(self.boxyFrameHooks(frame), dict_id, values);
-            } else try self.resolveBoxyDictRef(frame, dict_ref),
-            .local, .runtime => try self.resolveBoxyDictRef(frame, dict_ref),
-        };
-        return try self.allocPointerIntValue(@intFromPtr(dict));
-    }
-
-    fn constructBoxyTagValue(
-        self: *LirInterpreter,
-        frame: *const Frame,
-        desc: *const LirProgram.BoxyTypeDesc,
-        tag_name: LIR.BoxyNameId,
-        payload: ?Value,
-        payload_layout: layout_mod.Idx,
-        payload_desc: ?*const LirProgram.BoxyTypeDesc,
-        payload_mode: LIR.BoxyTransferMode,
-        target_layout: layout_mod.Idx,
-    ) Error!Value {
-        return try self.boxy_runtime.constructBoxyTagValue(
-            self.boxyFrameHooks(frame),
-            desc,
-            tag_name,
-            payload,
-            payload_layout,
-            payload_desc,
-            payload_mode,
-            target_layout,
-        );
-    }
-
-    const BoxyTagPayloadRead = boxy_runtime.BoxyTagPayloadRead;
 
     const ResolvedStructBase = struct {
         value: Value,
@@ -8848,7 +7977,6 @@ pub const Interpreter = struct {
             },
             .scalar,
             .box_of_zst,
-            .erased_box,
             .list,
             .list_of_zst,
             .closure,
@@ -8857,6 +7985,7 @@ pub const Interpreter = struct {
             .hole,
             .tag_union,
             .ptr,
+            .dynamic,
             => self.invariantFailed(
                 "LIR/interpreter invariant violated: field projection source layout {d} is not a struct or boxed struct",
                 .{@backingInt(struct_layout)},
@@ -8864,52 +7993,13 @@ pub const Interpreter = struct {
         }
     }
 
-    /// Get the payload layout for a given tag discriminant.
-    fn materializeCallResultToLayout(
-        self: *LirInterpreter,
-        frame: *const Frame,
-        value: Value,
-        actual_layout: layout_mod.Idx,
-        actual_desc: ?*const LirProgram.BoxyTypeDesc,
-        result_desc_ref: ?LIR.BoxyDescRef,
-        expected_layout: layout_mod.Idx,
-    ) Error!boxy_runtime.BoxyAssignedValue {
-        const result_desc = try self.resolveOptionalBoxyDescRef(frame, result_desc_ref);
-        return try self.boxy_runtime.materializeCallResult(
-            self.boxyFrameHooks(frame),
-            value,
-            actual_layout,
-            actual_desc,
-            result_desc,
-            expected_layout,
-        );
-    }
-
-    /// Store a call's result as the statement's own descriptor describes.
-    /// `stored_as` is the descriptor a pending call's statement already
-    /// stored the value as; applying the same one again changes nothing.
-    fn materializeDrivenCallResult(
-        self: *LirInterpreter,
-        frame: *const Frame,
-        value: Value,
-        actual_layout: layout_mod.Idx,
-        actual_desc: ?*const LirProgram.BoxyTypeDesc,
-        result_desc_ref: ?LIR.BoxyDescRef,
-        stored_as: ?*const LirProgram.BoxyTypeDesc,
-        expected_layout: layout_mod.Idx,
-    ) Error!boxy_runtime.BoxyAssignedValue {
-        const own = try self.resolveOptionalBoxyDescRef(frame, result_desc_ref);
-        if (stored_as) |applied| {
-            if (own == applied and actual_layout == expected_layout) return .{ .value = value, .desc = actual_desc };
-        }
-        return try self.boxy_runtime.materializeCallResult(
-            self.boxyFrameHooks(frame),
-            value,
-            actual_layout,
-            actual_desc,
-            own,
-            expected_layout,
-        );
+    /// Callers and workers share an exact ABI: a call's result already has
+    /// the representation of the statement's target.
+    fn checkCallResultLayout(self: *LirInterpreter, actual_layout: layout_mod.Idx, expected_layout: layout_mod.Idx) Error!void {
+        const actual = self.layout_store.runtimeRepresentationLayoutIdx(actual_layout);
+        const expected = self.layout_store.runtimeRepresentationLayoutIdx(expected_layout);
+        if (actual != expected and !try self.layout_store.acceptsAtHoles(self.allocator, actual, expected))
+            return self.invariantFailedError("call result ABI differs from its worker: {d} to {d}", .{ @backingInt(actual), @backingInt(expected) });
     }
 
     fn coerceExplicitRefValueToLayout(
@@ -8918,7 +8008,7 @@ pub const Interpreter = struct {
         actual_layout: layout_mod.Idx,
         expected_layout: layout_mod.Idx,
     ) Error!Value {
-        return try self.boxy_runtime.coerceExplicitRefValueToLayout(self.boxyFrameHooks(null), value, actual_layout, expected_layout);
+        return try self.layoutRuntime().coerceExplicitRefValueToLayout(self.valueHooks(), value, actual_layout, expected_layout);
     }
 
     fn getLayout(self: *LirInterpreter, idx: layout_mod.Idx) Layout {
@@ -8941,9 +8031,9 @@ pub const Interpreter = struct {
     fn evalBoxPrepareUpdate(self: *LirInterpreter, boxed: Value, ret_layout: layout_mod.Idx, unique_args: u64) Error!Value {
         const ret_layout_val = self.layout_store.getLayout(ret_layout);
         switch (ret_layout_val.tag) {
-            .box_of_zst => return try self.boxy_runtime.allocBoxOfZstValue(self.boxyFrameHooks(null), ret_layout),
+            .box_of_zst => return try self.layoutRuntime().allocBoxOfZstValue(self.valueHooks(), ret_layout),
             .box => {
-                const box_info = self.boxy_runtime.boxAllocInfo(self.boxyFrameHooks(null), ret_layout_val);
+                const box_info = self.layoutRuntime().boxAllocInfo(self.valueHooks(), ret_layout_val);
                 const data_ptr = self.readBoxedDataPointer(boxed) orelse {
                     const result = try self.alloc(ret_layout);
                     self.writeBoxedDataPointer(result, null);
@@ -8986,7 +8076,6 @@ pub const Interpreter = struct {
                 return result;
             },
             .scalar,
-            .erased_box,
             .list,
             .list_of_zst,
             .struct_,
@@ -8996,6 +8085,7 @@ pub const Interpreter = struct {
             .hole,
             .tag_union,
             .ptr,
+            .dynamic,
             => return error.RuntimeError,
         }
     }
@@ -9037,7 +8127,7 @@ pub const Interpreter = struct {
         // Zero-filled, so the cell reads as null holes until written.
         @memset(slot, 0);
         const result = try self.alloc(ret_layout);
-        self.boxy_runtime.writePointerInt(result, @intFromPtr(slot.ptr));
+        self.layoutRuntime().writePointerInt(result, @intFromPtr(slot.ptr));
         return result;
     }
 
@@ -9045,9 +8135,9 @@ pub const Interpreter = struct {
     /// rc=1 and a zero-filled payload (so any box fields inside read as null).
     fn evalBoxAllocZeroed(self: *LirInterpreter, ret_layout: layout_mod.Idx) Error!Value {
         const ret_layout_val = self.layout_store.getLayout(ret_layout);
-        if (ret_layout_val.tag == .box_of_zst) return try self.boxy_runtime.allocBoxOfZstValue(self.boxyFrameHooks(null), ret_layout);
+        if (ret_layout_val.tag == .box_of_zst) return try self.layoutRuntime().allocBoxOfZstValue(self.valueHooks(), ret_layout);
 
-        const box_info = self.boxy_runtime.boxAllocInfo(self.boxyFrameHooks(null), ret_layout_val);
+        const box_info = self.layoutRuntime().boxAllocInfo(self.valueHooks(), ret_layout_val);
         const data_ptr = try self.allocRocDataWithRc(box_info.elem_size, box_info.elem_alignment, box_info.contains_rc);
         if (box_info.elem_size > 0) {
             @memset(data_ptr[0..box_info.elem_size], 0);
@@ -9102,8 +8192,705 @@ pub const Interpreter = struct {
     /// ptr_cast: identity bits (box(T) -> ptr(T) or ptr -> ptr).
     fn evalPtrCast(self: *LirInterpreter, ptr_val: Value, ret_layout: layout_mod.Idx) Error!Value {
         const result = try self.alloc(ret_layout);
-        self.boxy_runtime.writePointerInt(result, self.readPointerInt(ptr_val));
+        self.layoutRuntime().writePointerInt(result, self.readPointerInt(ptr_val));
         return result;
+    }
+
+    // ── `.boxy` dynamic values (design.md "`.boxy` Runtime Lowering") ──
+    //
+    // A dynamic local's slot holds the address of its bytes, which its
+    // descriptor describes. Everything except the operations below treats it
+    // as that one pointer-sized word.
+
+    fn readAddress(value: Value) [*]u8 {
+        return @ptrFromInt(value.read(usize));
+    }
+
+    /// Set dynamic local `local`'s address.
+    fn bindDynAddress(frame: *Frame, local: LocalId, address: [*]u8) void {
+        var cell: usize = @intFromPtr(address);
+        frame.setLocal(local, .{ .ptr = @ptrCast(&cell) });
+    }
+
+    /// The address of dynamic local `local`'s bytes.
+    fn dynAddress(self: *LirInterpreter, frame: *const Frame, local: LocalId) Error![*]u8 {
+        return readAddress(try self.getLocalChecked(frame, local));
+    }
+
+    /// The address of a local's bytes: a dynamic local's storage, or a
+    /// closed local's slot.
+    fn localBytes(self: *LirInterpreter, frame: *const Frame, local: LocalId) Error![*]u8 {
+        const value = try self.getLocalChecked(frame, local);
+        return if (self.store.getLocal(local).dyn != null) readAddress(value) else value.ptr;
+    }
+
+    fn localWord(self: *LirInterpreter, frame: *const Frame, local: LocalId) Error!usize {
+        return (try self.getLocalChecked(frame, local)).read(usize);
+    }
+
+    /// The descriptor an `opaque_ptr` descriptor local holds.
+    fn descAt(self: *LirInterpreter, frame: *const Frame, desc_local: LocalId) Error!*const TypeDesc {
+        const word = try self.localWord(frame, desc_local);
+        if (word == 0) return self.invariantFailedError("LIR/interpreter invariant violated: descriptor local {d} is null", .{@backingInt(desc_local)});
+        return @ptrFromInt(word);
+    }
+
+    /// The static data an `opaque_ptr` plan local addresses.
+    fn planAt(self: *LirInterpreter, frame: *const Frame, comptime T: type, plan_local: LocalId) Error!*const T {
+        const word = try self.localWord(frame, plan_local);
+        if (word == 0) return self.invariantFailedError("LIR/interpreter invariant violated: plan local {d} is null", .{@backingInt(plan_local)});
+        return @ptrFromInt(word);
+    }
+
+    /// The value of an index operand: the immediate, or the `u32` local
+    /// holding it.
+    fn indexAt(self: *LirInterpreter, frame: *const Frame, index: LIR.DynIndex) Error!u32 {
+        return switch (index) {
+            .immediate => |value| value,
+            .local => |local| (try self.getLocalChecked(frame, local)).read(u32),
+        };
+    }
+
+    /// The descriptor of dynamic local `local`.
+    fn localDesc(self: *LirInterpreter, frame: *const Frame, local: LocalId) Error!*const TypeDesc {
+        const dyn = self.store.getLocal(local).dyn orelse return self.invariantFailedError(
+            "LIR/interpreter invariant violated: local {d} is not dynamic",
+            .{@backingInt(local)},
+        );
+        return self.descAt(frame, dyn.desc);
+    }
+
+    /// A nominal shares its backing's layout; field and tag lookups read the
+    /// backing's entries.
+    fn backingDesc(desc: *const TypeDesc) *const TypeDesc {
+        var current = desc;
+        while (current.kind == .nominal) current = current.child.?;
+        return current;
+    }
+
+    /// Where a closed local's bytes live in its frame.
+    fn closedStorage(frame: *const Frame, local: LocalId) [*]u8 {
+        const index = frame.slotIndex(local);
+        if (frame.storage_sizes[index] == 0) return boxy.walk.zeroSizedPtr();
+        return frame.storage + frame.storage_offsets[index];
+    }
+
+    /// The value of a closed local whose bytes are at `bytes`.
+    fn closedValueAt(frame: *const Frame, local: LocalId, bytes: [*]u8) Value {
+        return if (frame.storage_sizes[frame.slotIndex(local)] == 0) Value.zst else .{ .ptr = bytes };
+    }
+
+    /// Where a statement writes `target`'s bytes in place.
+    fn targetStorage(self: *LirInterpreter, frame: *const Frame, target: LocalId) Error![*]u8 {
+        if (self.store.getLocal(target).dyn != null) return self.dynAddress(frame, target);
+        return closedStorage(frame, target);
+    }
+
+    /// Complete a write a statement made into `target`'s storage.
+    fn finishResultStorage(self: *LirInterpreter, frame: *Frame, stmt_id: CFStmtId, target: LocalId, storage: [*]u8) Error!void {
+        if (self.store.getLocal(target).dyn != null) return;
+        try self.setLocalChecked(frame, stmt_id, target, closedValueAt(frame, target, storage), false);
+    }
+
+    /// The result storage a call to a procedure with a dynamic result
+    /// passes: the target's own bytes.
+    fn callResultStorage(self: *LirInterpreter, frame: *const Frame, target: LocalId) Error![*]u8 {
+        return self.targetStorage(frame, target);
+    }
+
+    /// Write `desc.size` bytes from `src` into dynamic local `local`.
+    fn writeDynLocal(self: *LirInterpreter, frame: *const Frame, local: LocalId, src: [*]const u8) Error!void {
+        boxy.walk.copy(try self.localDesc(frame, local), try self.dynAddress(frame, local), src);
+    }
+
+    /// Write a dynamic or closed target from the bytes at `src`.
+    fn writeTargetBytes(self: *LirInterpreter, frame: *Frame, stmt_id: CFStmtId, target: LocalId, src: [*]u8) Error!void {
+        if (self.store.getLocal(target).dyn != null) return self.writeDynLocal(frame, target, src);
+        try self.setLocalChecked(frame, stmt_id, target, closedValueAt(frame, target, src), false);
+    }
+
+    /// `set_local` where either side is dynamic: the value's bytes are copied.
+    fn copyLocalBytes(self: *LirInterpreter, frame: *Frame, stmt_id: CFStmtId, target: LocalId, value: LocalId) Error!void {
+        if (self.store.getLocal(target).dyn) |dyn| {
+            if (dyn.storage == .view) {
+                return self.invariantFailedError("LIR/interpreter invariant violated: set_local wrote view local {d}", .{@backingInt(target)});
+            }
+        }
+        try self.writeTargetBytes(frame, stmt_id, target, try self.localBytes(frame, value));
+    }
+
+    fn dynIncref(self: *LirInterpreter, frame: *const Frame, local: LocalId, count: u32) Error!void {
+        boxy.walk.incref(try self.localDesc(frame, local), try self.dynAddress(frame, local), @intCast(count), &self.roc_ops);
+    }
+
+    fn dynDecref(self: *LirInterpreter, frame: *const Frame, local: LocalId) Error!void {
+        boxy.walk.decref(try self.localDesc(frame, local), try self.dynAddress(frame, local), &self.roc_ops);
+    }
+
+    const CallArgs = struct {
+        values: []Value,
+        layouts: []layout_mod.Idx,
+        relocations: []const TailCallRelocation = &.{},
+    };
+
+    /// The arguments of a direct call to `callee`. A dynamic parameter
+    /// receives the address of its argument's bytes: a dynamic argument's
+    /// address, or a closed argument's slot. A frame-replacing call also
+    /// records the bytes those addresses name, which move with the call.
+    fn prepareCallArgs(
+        self: *LirInterpreter,
+        frame: *const Frame,
+        callee: *const LirProcSpec,
+        arg_locals: LirStore.StoreSpanBorrow(LocalId, "local_ids"),
+        plan: LIR.FrameCall,
+    ) Error!CallArgs {
+        const values = try self.collectLocalValues(frame, arg_locals);
+        const layouts = try self.localLayouts(arg_locals);
+        const params = self.store.getLocalSpan(callee.args);
+        // A count mismatch is reported when the callee's activation begins.
+        if (params.len != arg_locals.len) return .{ .values = values, .layouts = layouts };
+        var relocations: std.ArrayList(TailCallRelocation) = .empty;
+        for (0..arg_locals.len) |i| {
+            const arg_local = GuardedList.at(arg_locals, i);
+            const arg = self.store.getLocal(arg_local);
+            const param = self.store.getLocal(GuardedList.at(params, i));
+            if (param.dyn == null) {
+                if (arg.dyn != null) {
+                    return self.invariantFailedError(
+                        "LIR/interpreter invariant violated: dynamic local {d} passed to a closed parameter of proc {d}",
+                        .{ @backingInt(arg_local), callee.name.raw() },
+                    );
+                }
+                continue;
+            }
+            var size: u32 = undefined;
+            var alignment: u32 = undefined;
+            if (arg.dyn != null) {
+                if (plan != .relocate) continue;
+                const desc = try self.localDesc(frame, arg_local);
+                size = desc.size;
+                alignment = desc.alignment;
+            } else {
+                const sa = self.helper.sizeAlignOf(arg.layout_idx);
+                size = sa.size;
+                alignment = @intCast(sa.alignment.toByteUnits());
+                const cell = try self.alloc(.opaque_ptr);
+                cell.write(usize, @intFromPtr(if (values[i].isZst()) boxy.walk.zeroSizedPtr() else values[i].ptr));
+                values[i] = cell;
+                layouts[i] = param.layout_idx;
+            }
+            if (plan == .relocate) {
+                if (size != 0) {
+                    try relocations.append(self.evalAllocator(), .{ .arg = @intCast(i), .size = size, .alignment = alignment });
+                } else {
+                    const cell = try self.alloc(.opaque_ptr);
+                    cell.write(usize, @intFromPtr(boxy.walk.zeroSizedPtr()));
+                    values[i] = cell;
+                }
+            }
+        }
+        return .{ .values = values, .layouts = layouts, .relocations = relocations.items };
+    }
+
+    /// Enter an `erased_record` procedure through the uniform erased ABI.
+    fn callErasedRecordProc(
+        self: *LirInterpreter,
+        proc_id: LirProcSpecId,
+        proc_spec: LirProcSpec,
+        capture: [*]u8,
+        ret: ?[*]u8,
+        args: ?[*]const u8,
+        reuse: ?[*]u8,
+    ) Error!void {
+        const params = self.store.getLocalSpan(proc_spec.args);
+        const capture_param = proc_spec.erased_capture_arg.get() orelse return self.invariantFailedError(
+            "LIR/interpreter invariant violated: erased_record proc {d} has no capture parameter",
+            .{@backingInt(proc_id)},
+        );
+        const proc_args = try self.evalAllocator().alloc(Value, params.len);
+        const proc_arg_layouts = try self.evalAllocator().alloc(layout_mod.Idx, params.len);
+        var explicit_count: usize = 0;
+        for (0..params.len) |i| {
+            const param_id = GuardedList.at(params, i);
+            const param = self.store.getLocal(param_id);
+            proc_arg_layouts[i] = param.layout_idx;
+            if (param_id == capture_param) {
+                const cell = try self.alloc(.opaque_ptr);
+                cell.write(usize, @intFromPtr(capture));
+                proc_args[i] = cell;
+                continue;
+            }
+            if (proc_spec.erased_reuse_arg != .none and param_id == proc_spec.erased_reuse_arg.get().?) {
+                const cell = try self.alloc(param.layout_idx);
+                cell.write(usize, @intFromPtr(reuse));
+                proc_args[i] = cell;
+                continue;
+            }
+            explicit_count += 1;
+            if (param.dyn != null) {
+                const cell = try self.alloc(.opaque_ptr);
+                cell.write(usize, if (args) |bytes| @intFromPtr(bytes) else @intFromPtr(boxy.walk.zeroSizedPtr()));
+                proc_args[i] = cell;
+            } else if (self.helper.sizeOf(param.layout_idx) == 0) {
+                proc_args[i] = Value.zst;
+            } else {
+                const bytes = args orelse return self.invariantFailedError(
+                    "LIR/interpreter invariant violated: erased_record proc {d} expected an argument record",
+                    .{@backingInt(proc_id)},
+                );
+                proc_args[i] = .{ .ptr = @constCast(bytes) };
+            }
+        }
+        if (explicit_count > 1) {
+            return self.invariantFailedError(
+                "LIR/interpreter invariant violated: erased_record proc {d} has {d} explicit parameters",
+                .{ @backingInt(proc_id), explicit_count },
+            );
+        }
+        if (proc_spec.dyn_result != .none) {
+            self.pending_dyn_result = ret orelse boxy.walk.zeroSizedPtr();
+            _ = try self.evalProcById(proc_id, proc_args, proc_arg_layouts);
+            return;
+        }
+        const result = try self.evalProcById(proc_id, proc_args, proc_arg_layouts);
+        const ret_size = self.helper.sizeOf(proc_spec.ret_layout);
+        // A procedure that left a call pending returns no value.
+        if (ret_size > 0 and !self.hasPendingCall()) {
+            const ret_ptr = ret orelse return self.invariantFailedError(
+                "LIR/interpreter invariant violated: erased_record proc {d} returned a non-ZST result without result storage",
+                .{@backingInt(proc_id)},
+            );
+            @memcpy(ret_ptr[0..ret_size], result.value.ptr[0..ret_size]);
+        }
+    }
+
+    /// A list operation a `.boxy` generic body emits: its last argument is
+    /// the element descriptor, and dynamic arguments and results are read and
+    /// written through their addresses.
+    fn execDynElemLowLevel(self: *LirInterpreter, frame: *Frame, stmt_id: CFStmtId, assign: anytype) Error!void {
+        const all_args = self.store.getLocalSpan(assign.args);
+        if (all_args.len == 0) {
+            return self.invariantFailedError("LIR/interpreter invariant violated: {s} with an element descriptor has no arguments", .{@tagName(assign.op)});
+        }
+        const arg_count = all_args.len - 1;
+        const elem_desc = try self.descAt(frame, GuardedList.at(all_args, arg_count));
+        const values = try self.evalAllocator().alloc(Value, arg_count);
+        const layouts = try self.evalAllocator().alloc(layout_mod.Idx, arg_count);
+        for (0..arg_count) |i| {
+            const local = GuardedList.at(all_args, i);
+            const value = try self.getLocalChecked(frame, local);
+            values[i] = if (self.store.getLocal(local).dyn != null) .{ .ptr = readAddress(value) } else value;
+            layouts[i] = self.store.getLocal(local).layout_idx;
+        }
+        const target_dynamic = self.store.getLocal(assign.target).dyn != null;
+        const extra = self.store.stmtRowOrDefault(assign.extra);
+        const value = try self.evalLowLevel(.{
+            .op = assign.op,
+            .args = values,
+            .arg_layouts = layouts,
+            .ret_layout = self.store.getLocal(assign.target).layout_idx,
+            .unique_args = extra.unique_args,
+            .interchangeable = extra.interchangeable,
+            .elem_desc = elem_desc,
+            .ret_desc = if (target_dynamic) try self.localDesc(frame, assign.target) else null,
+        });
+        if (target_dynamic) return self.writeDynLocal(frame, assign.target, value.ptr);
+        try self.setLocalChecked(frame, stmt_id, assign.target, value, false);
+    }
+
+    /// Place every `frame`-storage dynamic local of the running procedure in
+    /// one region of the frame stack, released when the activation ends.
+    fn dynFrameAlloc(self: *LirInterpreter, frame: *Frame) Error!void {
+        var size: usize = 0;
+        var alignment: u32 = 1;
+        for (frame.dyn_frame_slots) |slot| {
+            const local = GuardedList.at(frame.locals, slot);
+            const desc = try self.localDesc(frame, local);
+            if (self.store.localDyn(local).?.storage == .frame_callable) {
+                size = std.mem.alignForward(usize, size, frame_callable_prefix) + frameClosureBytes(desc);
+                alignment = @max(alignment, frame_callable_prefix);
+                continue;
+            }
+            if (desc.size == 0) continue;
+            size = std.mem.alignForward(usize, size, desc.alignment) + desc.size;
+            alignment = @max(alignment, desc.alignment);
+        }
+        const region = try self.frame_stack.alloc(@max(size, 1), .fromByteUnits(alignment));
+        var offset: usize = 0;
+        for (frame.dyn_frame_slots) |slot| {
+            const local = GuardedList.at(frame.locals, slot);
+            const desc = try self.localDesc(frame, local);
+            if (self.store.localDyn(local).?.storage == .frame_callable) {
+                // A frame closure's storage; the local is its data pointer.
+                offset = std.mem.alignForward(usize, offset, frame_callable_prefix);
+                bindDynAddress(frame, local, region + offset + frame_callable_prefix);
+                offset += frameClosureBytes(desc);
+                continue;
+            }
+            if (desc.size == 0) {
+                bindDynAddress(frame, local, boxy.walk.zeroSizedPtr());
+                continue;
+            }
+            offset = std.mem.alignForward(usize, offset, desc.alignment);
+            bindDynAddress(frame, local, region + offset);
+            offset += desc.size;
+        }
+    }
+
+    fn requireDynTarget(self: *LirInterpreter, target: ?LocalId, op: LIR.DynOp) Error!LocalId {
+        return target orelse self.invariantFailedError("LIR/interpreter invariant violated: dyn {s} has no target", .{@tagName(op)});
+    }
+
+    /// Write a pointer-sized word (a descriptor, name, dictionary, or
+    /// callable) to `target`.
+    fn setWordTarget(self: *LirInterpreter, frame: *Frame, stmt_id: CFStmtId, target: LocalId, word: usize) Error!void {
+        var cell: usize = word;
+        try self.setLocalChecked(frame, stmt_id, target, .{ .ptr = @ptrCast(&cell) }, false);
+    }
+
+    /// Write a scalar result to a closed `target`.
+    fn setScalarTarget(self: *LirInterpreter, frame: *Frame, stmt_id: CFStmtId, target: LocalId, comptime T: type, scalar: T) Error!void {
+        const value = try self.alloc(self.store.getLocal(target).layout_idx);
+        value.write(T, scalar);
+        try self.setLocalChecked(frame, stmt_id, target, value, false);
+    }
+
+    /// A component address: a `view` target takes it, a closed target loads
+    /// the component's bytes.
+    fn setComponentTarget(self: *LirInterpreter, frame: *Frame, stmt_id: CFStmtId, target: LocalId, address: [*]u8) Error!void {
+        if (self.store.getLocal(target).dyn) |dyn| {
+            if (dyn.storage == .view) {
+                bindDynAddress(frame, target, address);
+            } else {
+                try self.writeDynLocal(frame, target, address);
+            }
+            return;
+        }
+        try self.setLocalChecked(frame, stmt_id, target, closedValueAt(frame, target, address), false);
+    }
+
+    fn recordFields(self: *LirInterpreter, desc: *const TypeDesc) Error!*const TypeDesc {
+        const backing = backingDesc(desc);
+        if (backing.kind != .record and backing.kind != .tuple) {
+            return self.invariantFailedError("LIR/interpreter invariant violated: field of a {s} descriptor", .{@tagName(backing.kind)});
+        }
+        return backing;
+    }
+
+    fn fieldBySemanticIndex(self: *LirInterpreter, desc: *const TypeDesc, semantic_index: u32) Error!*const boxy.Field {
+        const record = try self.recordFields(desc);
+        if (semantic_index >= record.count) {
+            return self.invariantFailedError("LIR/interpreter invariant violated: field {d} of a {d}-field descriptor", .{ semantic_index, record.count });
+        }
+        return record.fieldBySemanticIndex(semantic_index);
+    }
+
+    fn variantAt(self: *LirInterpreter, desc: *const TypeDesc, discriminant: u32) Error!struct { union_desc: *const TypeDesc, variant: *const boxy.Variant } {
+        const union_desc = backingDesc(desc);
+        if (union_desc.kind != .tag_union) {
+            return self.invariantFailedError("LIR/interpreter invariant violated: tag of a {s} descriptor", .{@tagName(union_desc.kind)});
+        }
+        if (discriminant >= union_desc.count) {
+            return self.invariantFailedError("LIR/interpreter invariant violated: discriminant {d} of a {d}-variant union", .{ discriminant, union_desc.count });
+        }
+        return .{ .union_desc = union_desc, .variant = &union_desc.variants()[discriminant] };
+    }
+
+    /// The offset of argument `index` of `variant` within the union's bytes.
+    fn variantPayloadOffset(self: *LirInterpreter, variant: *const boxy.Variant, index: u32) Error!u32 {
+        if (index >= variant.payload_count) {
+            return self.invariantFailedError("LIR/interpreter invariant violated: argument {d} of a {d}-argument tag", .{ index, variant.payload_count });
+        }
+        if (variant.payload_count == 1) return 0;
+        return variant.payload.fieldBySemanticIndex(index).offset;
+    }
+
+    fn variantPayloadDesc(variant: *const boxy.Variant, index: u32) *const TypeDesc {
+        if (variant.payload_count == 1) return variant.payload;
+        return variant.payload.fieldBySemanticIndex(index).desc;
+    }
+
+    /// Move the value at `src` into the component slot `desc` describes,
+    /// boxing it when the slot is a recursive type's box.
+    fn writeComponent(self: *LirInterpreter, desc: *const TypeDesc, slot: [*]u8, src: [*]const u8) Error!void {
+        if (desc.kind != .recursive_box) {
+            @memcpy(slot[0..desc.size], src[0..desc.size]);
+            return;
+        }
+        const payload = desc.child.?;
+        const word: usize = if (payload.size == 0) 0 else blk: {
+            const data = try self.allocRocDataWithRc(payload.size, payload.alignment, payload.containsRefcounted());
+            @memcpy(data[0..payload.size], src[0..payload.size]);
+            break :blk @intFromPtr(data);
+        };
+        @as(*align(1) usize, @ptrCast(slot)).* = word;
+    }
+
+    fn writeDiscriminant(desc: *const TypeDesc, bytes: [*]u8, discriminant: u32) void {
+        const at = bytes + desc.discriminant_offset;
+        switch (desc.discriminant_size) {
+            0 => {},
+            1 => at[0] = @intCast(discriminant),
+            2 => std.mem.writeInt(u16, at[0..2], @intCast(discriminant), .little),
+            4 => std.mem.writeInt(u32, at[0..4], discriminant, .little),
+            8 => std.mem.writeInt(u64, at[0..8], discriminant, .little),
+            else => unreachable, // the compiler only produces 0, 1, 2, 4, or 8
+        }
+    }
+
+    fn execDyn(self: *LirInterpreter, frame: *Frame, stmt_id: CFStmtId, target_or_null: ?LocalId, op: LIR.DynOp) Error!void {
+        if (op == .frame_alloc) return self.dynFrameAlloc(frame);
+        const target = try self.requireDynTarget(target_or_null, op);
+        switch (op) {
+            .frame_alloc => unreachable, // handled above
+            .table_entry => |entry| {
+                const table: [*]const u8 = @ptrFromInt(try self.localWord(frame, entry.table));
+                const word = std.mem.readInt(usize, table[LIR.tableEntryOffset(entry.index, @sizeOf(usize))..][0..@sizeOf(usize)], builtin.cpu.arch.endian());
+                if (self.store.getLocal(target).layout_idx == .u32) {
+                    // A field's or variant's position: the word's low 32 bits.
+                    try self.setScalarTarget(frame, stmt_id, target, u32, @truncate(word));
+                } else {
+                    try self.setWordTarget(frame, stmt_id, target, word);
+                }
+            },
+            .copy => |c| {
+                const desc = try self.descAt(frame, c.desc);
+                const src = try self.localBytes(frame, c.src);
+                if (self.store.getLocal(target).dyn != null) {
+                    boxy.walk.copy(desc, try self.dynAddress(frame, target), src);
+                } else {
+                    try self.setLocalChecked(frame, stmt_id, target, closedValueAt(frame, target, src), false);
+                }
+            },
+            .field_addr => |f| {
+                const field = try self.fieldBySemanticIndex(try self.descAt(frame, f.desc), try self.indexAt(frame, f.field_index));
+                try self.setComponentTarget(frame, stmt_id, target, boxy.compiled.componentAddr(field.desc, (try self.localBytes(frame, f.base)) + field.offset));
+            },
+            .list_item_addr => |e| {
+                const elem = try self.descAt(frame, e.elem_desc);
+                const list = valueToRocList(.{ .ptr = try self.localBytes(frame, e.list) });
+                const index = (try self.getLocalChecked(frame, e.index)).read(u64);
+                const address = if (elem.size == 0) boxy.walk.zeroSizedPtr() else list.bytes.? + @as(usize, @intCast(index)) * elem.size;
+                try self.setComponentTarget(frame, stmt_id, target, address);
+            },
+            .box_payload_addr => |b| {
+                const payload = try self.descAt(frame, b.desc);
+                const address = boxy.compiled.boxPayloadAddr(payload, @ptrCast(@alignCast(try self.localBytes(frame, b.box))));
+                try self.setComponentTarget(frame, stmt_id, target, address);
+            },
+            .tag_discriminant => |t| {
+                const desc = backingDesc(try self.descAt(frame, t.desc));
+                if (desc.kind != .tag_union and desc.kind != .bool) {
+                    return self.invariantFailedError("LIR/interpreter invariant violated: discriminant of a {s} descriptor", .{@tagName(desc.kind)});
+                }
+                try self.setScalarTarget(frame, stmt_id, target, u32, desc.readDiscriminant(try self.localBytes(frame, t.base)));
+            },
+            .tag_payload_addr => |t| {
+                const address = boxy.compiled.tagPayloadAddr(try self.descAt(frame, t.desc), try self.localBytes(frame, t.base), t.payload_index, &self.roc_ops);
+                try self.setComponentTarget(frame, stmt_id, target, address);
+            },
+            .record => |r| {
+                const record = try self.recordFields(try self.descAt(frame, r.desc));
+                const fields = self.store.getLocalSpan(r.fields);
+                const dst = try self.targetStorage(frame, target);
+                @memset(dst[0..record.size], 0);
+                for (0..fields.len) |i| {
+                    const field = try self.fieldBySemanticIndex(record, @intCast(i));
+                    try self.writeComponent(field.desc, dst + field.offset, try self.localBytes(frame, GuardedList.at(fields, i)));
+                }
+                try self.finishResultStorage(frame, stmt_id, target, dst);
+            },
+            .record_update => |u| {
+                const values_span = self.store.getLocalSpan(u.values);
+                const values = try self.allocator.alloc([*]const u8, values_span.len);
+                defer self.allocator.free(values);
+                for (values, 0..) |*value, i| value.* = try self.localBytes(frame, GuardedList.at(values_span, i));
+                const desc = try self.descAt(frame, u.desc);
+                const plan: [*]const u32 = @ptrCast(try self.planAt(frame, u32, u.plan));
+                const dst = try self.targetStorage(frame, target);
+                boxy.compiled.updateRecord(try self.descAt(frame, u.base_desc), try self.localBytes(frame, u.base), desc, dst, plan, values, &self.roc_ops);
+                try self.finishResultStorage(frame, stmt_id, target, dst);
+            },
+            .tag => |t| {
+                const found = try self.variantAt(try self.descAt(frame, t.desc), try self.indexAt(frame, t.discriminant));
+                const payloads = self.store.getLocalSpan(t.payloads);
+                if (payloads.len != found.variant.payload_count) {
+                    return self.invariantFailedError("LIR/interpreter invariant violated: tag with {d} payloads for {d} arguments", .{ payloads.len, found.variant.payload_count });
+                }
+                const dst = try self.targetStorage(frame, target);
+                @memset(dst[0..found.union_desc.size], 0);
+                for (0..payloads.len) |i| {
+                    const offset = try self.variantPayloadOffset(found.variant, @intCast(i));
+                    try self.writeComponent(variantPayloadDesc(found.variant, @intCast(i)), dst + offset, try self.localBytes(frame, GuardedList.at(payloads, i)));
+                }
+                writeDiscriminant(found.union_desc, dst, found.variant.discriminant);
+                try self.finishResultStorage(frame, stmt_id, target, dst);
+            },
+            .list => |l| {
+                const elem = try self.descAt(frame, l.elem_desc);
+                const elems = self.store.getLocalSpan(l.elems);
+                const list: RocList = if (elems.len == 0)
+                    canonicalZstList(0)
+                else if (elem.size == 0)
+                    canonicalZstList(elems.len)
+                else blk: {
+                    const data = try self.allocRocDataWithRc(elem.size * elems.len, elem.alignment, elem.containsRefcounted());
+                    for (0..elems.len) |i| {
+                        @memcpy((data + i * elem.size)[0..elem.size], (try self.localBytes(frame, GuardedList.at(elems, i)))[0..elem.size]);
+                    }
+                    break :blk .{ .bytes = data, .length = elems.len, .capacity_or_alloc_ptr = RocList.encodeCapacity(elems.len) };
+                };
+                const dst = try self.targetStorage(frame, target);
+                @memcpy(dst[0..@sizeOf(RocList)], std.mem.asBytes(&list));
+                try self.finishResultStorage(frame, stmt_id, target, dst);
+            },
+            .slot_alloc => |s| {
+                const payload = try self.descAt(frame, s.desc);
+                const word: usize = if (payload.size == 0) 0 else blk: {
+                    const data = try self.allocRocDataWithRc(payload.size, payload.alignment, payload.containsRefcounted());
+                    @memset(data[0..payload.size], 0);
+                    // Its payload holds no value until `slot_store` fills it.
+                    if (builtin.mode == .debug) try self.inflight_zeroed_box_payloads.put(self.allocator, @intFromPtr(data), {});
+                    break :blk @intFromPtr(data);
+                };
+                const dst = try self.targetStorage(frame, target);
+                @as(*align(1) usize, @ptrCast(dst)).* = word;
+                try self.finishResultStorage(frame, stmt_id, target, dst);
+            },
+            .slot_store => |s| {
+                const payload = try self.descAt(frame, s.desc);
+                const word = @as(*align(1) const usize, @ptrCast(try self.localBytes(frame, s.slot))).*;
+                if (payload.size != 0) {
+                    const data: [*]u8 = @ptrFromInt(word);
+                    @memcpy(data[0..payload.size], (try self.localBytes(frame, s.value))[0..payload.size]);
+                    if (builtin.mode == .debug) _ = self.inflight_zeroed_box_payloads.remove(word);
+                }
+                const dst = try self.targetStorage(frame, target);
+                @as(*align(1) usize, @ptrCast(dst)).* = word;
+                try self.finishResultStorage(frame, stmt_id, target, dst);
+            },
+            .box => |b| {
+                const payload = try self.descAt(frame, b.desc);
+                const dst = try self.targetStorage(frame, target);
+                boxy.compiled.buildBox(payload, @ptrCast(@alignCast(dst)), try self.localBytes(frame, b.payload), &self.roc_ops);
+                try self.finishResultStorage(frame, stmt_id, target, dst);
+            },
+            .eq => |e| {
+                const desc = try self.descAt(frame, e.desc);
+                const lhs = try self.localBytes(frame, e.lhs);
+                const rhs = try self.localBytes(frame, e.rhs);
+                var crash_boundary = self.enterCrashBoundary();
+                defer crash_boundary.deinit();
+                if (crash_boundary.set() != 0) return self.crashError();
+                const equal = boxy.walk.eq(desc, lhs, rhs, &self.roc_ops);
+                try self.setScalarTarget(frame, stmt_id, target, u8, @intFromBool(equal));
+            },
+            .hash => |h| {
+                const desc = try self.descAt(frame, h.desc);
+                const seed = @as(*align(1) const u64, @ptrCast(try self.localBytes(frame, h.hasher))).*;
+                const value = try self.localBytes(frame, h.value);
+                var crash_boundary = self.enterCrashBoundary();
+                defer crash_boundary.deinit();
+                if (crash_boundary.set() != 0) return self.crashError();
+                const next = boxy.walk.hash(desc, seed, value, &self.roc_ops);
+                try self.setScalarTarget(frame, stmt_id, target, u64, next);
+            },
+            .inspect => |i| {
+                const desc = try self.descAt(frame, i.desc);
+                const names: ?*const boxy.desc.Names = @ptrFromInt(try self.localWord(frame, i.names));
+                const value = try self.localBytes(frame, i.value);
+                var crash_boundary = self.enterCrashBoundary();
+                defer crash_boundary.deinit();
+                if (crash_boundary.set() != 0) return self.crashError();
+                const rendered = boxy.walk.inspect(desc, names, value, &self.roc_ops);
+                try self.setLocalChecked(frame, stmt_id, target, try self.rocStrToValue(rendered, self.store.getLocal(target).layout_idx), false);
+            },
+            .view => |v| try self.setComponentTarget(frame, stmt_id, target, @ptrFromInt(try self.localWord(frame, v.address))),
+            .adapt => |a| {
+                const plan = try self.planAt(frame, boxy.desc.AdaptPlan, a.plan);
+                const src = try self.localBytes(frame, a.src);
+                const dst = try self.targetStorage(frame, target);
+                var crash_boundary = self.enterCrashBoundary();
+                defer crash_boundary.deinit();
+                if (crash_boundary.set() != 0) return self.crashError();
+                boxy.compiled.adapt(plan, dst, src, &self.roc_ops);
+                try self.finishResultStorage(frame, stmt_id, target, dst);
+            },
+            .closure => |c| if (c.frame) |storage| {
+                const record = try self.localBytes(frame, c.capture);
+                const record_desc: *const boxy.TypeDesc = @ptrFromInt(@as(*const usize, @ptrCast(@alignCast(record))).*);
+                const data = try self.localBytes(frame, storage);
+                @as(*isize, @ptrCast(@alignCast(data - @sizeOf(usize)))).* = builtins.utils.REFCOUNT_FRAME;
+                self.writeInterpreterClosure(data, c.proc, record, record_desc, null);
+                try self.setWordTarget(frame, stmt_id, target, @intFromPtr(data));
+            } else {
+                const record = try self.localBytes(frame, c.capture);
+                const record_desc: *const boxy.TypeDesc = @ptrFromInt(@as(*const usize, @ptrCast(@alignCast(record))).*);
+                const reuse: ?[*]u8 = if (c.reuse) |reuse_local| blk: {
+                    const word = @as(*align(1) const usize, @ptrCast(try self.localBytes(frame, reuse_local))).*;
+                    break :blk if (word == 0) null else @ptrFromInt(word);
+                } else null;
+                // A transferred allocation is repacked in place when it is
+                // one of this interpreter's closures with a descriptor-
+                // described capture, unique, and large enough; its old
+                // capture is released first. Any other transfer is released.
+                const data_ptr: [*]u8 = if (reuse) |old| repack: {
+                    const payload = builtins.erased_callable.payloadPtr(old);
+                    if (@intFromPtr(payload.callable_fn_ptr) == @intFromPtr(&interpreterErasedCallableTrampoline)) {
+                        const context = erasedCallableInterpreterContextFromPayload(old);
+                        const old_record = erasedCallableInterpreterCaptureValuePtr(old);
+                        const capacity = @as(*align(1) const usize, @ptrCast(old_record + @sizeOf(usize))).*;
+                        if (context.interpreter == self and context.drop_kind == @backingInt(ErasedCallableCaptureDrop.desc) and
+                            record_desc.size <= capacity and (c.reuse_unique or builtins.utils.isUnique(old, &self.roc_ops)))
+                        {
+                            boxy.walk.captureDrop(old_record, &self.roc_ops);
+                            context.proc_id = @backingInt(c.proc);
+                            @memcpy(old_record[0..record_desc.size], record[0..record_desc.size]);
+                            @as(*align(1) usize, @ptrCast(old_record + @sizeOf(usize))).* = capacity;
+                            break :repack old;
+                        }
+                    }
+                    const fresh = try self.allocInterpreterClosure(c.proc, record, record_desc);
+                    builtins.erased_callable.decref(old, &self.roc_ops);
+                    break :repack fresh;
+                } else try self.allocInterpreterClosure(c.proc, record, record_desc);
+                try self.setWordTarget(frame, stmt_id, target, @intFromPtr(data_ptr));
+            },
+            .call_erased => |c| {
+                const closure_word = @as(*align(1) const usize, @ptrCast(try self.localBytes(frame, c.closure))).*;
+                if (closure_word == 0) {
+                    return self.invariantFailedError("LIR/interpreter invariant violated: call_erased of null closure local {d}", .{@backingInt(c.closure)});
+                }
+                const closure: [*]u8 = @ptrFromInt(closure_word);
+                const args: ?[*]const u8 = if (c.args) |args_local| try self.localBytes(frame, args_local) else null;
+                const ret = try self.targetStorage(frame, target);
+                const ret_size = try self.targetSize(frame, target);
+                if (c.deferred) {
+                    if (self.hasPendingCall()) {
+                        return self.invariantFailedError("LIR/interpreter invariant violated: deferred an erased call while another was pending", .{});
+                    }
+                    const owned_args: ?[]const u8 = if (c.args) |args_local| owned: {
+                        const size = try self.targetSize(frame, args_local);
+                        try self.pending_storage.resize(self.allocator, size);
+                        @memcpy(self.pending_storage.items, args.?[0..size]);
+                        break :owned self.pending_storage.items;
+                    } else null;
+                    self.pending_dyn = .{ .closure = closure, .args = owned_args, .transfer = c.reuse_closure };
+                    // The target holds no value until whoever makes the
+                    // pending call writes it.
+                    if (!drivesHere(frame, c.drive)) {
+                        if (self.store.getLocal(target).dyn == null) frame.setLocal(target, try self.poisonUninitializedValue(self.store.getLocal(target).layout_idx));
+                        return;
+                    }
+                } else {
+                    // An owned call transfers the closure allocation as the
+                    // callee's reuse input.
+                    try self.invokeErasedInto(closure, if (ret_size == 0) null else ret, args, if (c.reuse_closure) closure else null);
+                }
+                if (self.hasPendingCall()) try self.drivePendingInto(ret, ret_size);
+                try self.finishResultStorage(frame, stmt_id, target, ret);
+            },
+        }
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -9131,7 +8918,7 @@ test "interpreter float NaN mode preserves runtime payloads and normalizes compi
         .name = store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(2),
         .args = LIR.LocalSpan.empty(),
-        .body = f32_body,
+        .body = .some(f32_body),
         .ret_layout = .f32,
         .frame_locals = try store.addLocalSpan(&.{f32_local}),
     }, .none);
@@ -9147,7 +8934,7 @@ test "interpreter float NaN mode preserves runtime payloads and normalizes compi
         .name = store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(1),
         .args = LIR.LocalSpan.empty(),
-        .body = f64_body,
+        .body = .some(f64_body),
         .ret_layout = .f64,
         .frame_locals = try store.addLocalSpan(&.{f64_local}),
     }, .none);
@@ -9192,7 +8979,7 @@ test "interpreter evaluates explicit static data by compact id" {
         .name = store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(1),
         .args = LIR.LocalSpan.empty(),
-        .body = body,
+        .body = .some(body),
         .ret_layout = .u64,
         .frame_locals = frame_locals,
     }, .none);
@@ -9236,7 +9023,7 @@ test "interpreter turns a compiler host allocation failure into a Roc crash" {
         .name = store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(1),
         .args = LIR.LocalSpan.empty(),
-        .body = body,
+        .body = .some(body),
         .ret_layout = list_layout,
         .frame_locals = try store.addLocalSpan(&.{ capacity, list }),
     }, .none);

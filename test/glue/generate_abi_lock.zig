@@ -9,6 +9,7 @@ fn scalar(comptime T: type, comptime lang: Language) []const u8 {
     if (T == void) return if (lang == .c) "void" else "()";
     if (T == anyopaque) return if (lang == .c) "void" else "core::ffi::c_void";
     if (T == usize) return if (lang == .c) "size_t" else "usize";
+    if (T == isize) return if (lang == .c) "intptr_t" else "isize";
     if (T == u8) return if (lang == .c) "uint8_t" else "u8";
     if (T == Ops) return if (lang == .c) "struct RocOps" else "RocHost";
     return switch (@typeInfo(T)) {
@@ -45,7 +46,9 @@ fn declaration(comptime T: type, comptime name: []const u8, comptime lang: Langu
         return if (lang == .c)
             returnType(f.return_type.?, lang) ++ " (*" ++ name ++ ")(" ++ args ++ ")"
         else
-            name ++ ": extern \"C\" fn(" ++ args ++ ") -> " ++ returnType(f.return_type.?, lang);
+            // A callback's contract is on the pointers it is handed, so Rust
+            // spells it as an `unsafe` function pointer.
+            name ++ ": unsafe extern \"C\" fn(" ++ args ++ ") -> " ++ returnType(f.return_type.?, lang);
     }
     return if (lang == .c) scalar(T, lang) ++ " " ++ name else name ++ ": " ++ scalar(T, lang);
 }
@@ -105,7 +108,7 @@ fn output(comptime lang: Language) []const u8 {
     var result: []const u8 = lock(builtins.str.RocStr, "RocStr", "CanonicalStr", &.{ "bytes", "capacity_or_alloc_ptr", "length" }, lang) ++
         lock(builtins.list.RocList, if (lang == .c) "RocList" else "RocList<u8>", "CanonicalList", &.{ "elements", "length", "capacity_or_alloc_ptr" }, lang);
     if (lang == .c) {
-        result = result ++ lock(builtins.erased_callable.Payload, "RocErasedCallablePayload", "CanonicalCallablePayload", &.{ "callable_fn_ptr", "on_drop" }, lang);
+        result = result ++ lock(builtins.erased_callable.Payload, "RocErasedCallablePayload", "CanonicalCallablePayload", &.{ "callable_fn_ptr", "on_drop", "on_copy", "capture_size" }, lang);
         for (@typeInfo(builtins.host_abi.ExternHostFns).@"struct".decl_names) |decl_name| {
             const T = @field(builtins.host_abi.ExternHostFns, decl_name);
             result = result ++ "ROC_STATIC_ASSERT(__builtin_types_compatible_p(__typeof__(&" ++ decl_name ++ "), " ++ declaration(T, "", lang) ++ "), \"runtime symbol signature mismatch\");\n";
@@ -132,11 +135,10 @@ fn output(comptime lang: Language) []const u8 {
             result = result ++ "const _: fn(" ++ name ++ ") = |value| { let _: " ++ d[colon + 2 ..] ++ " = value; };\n";
         }
         for (@typeInfo(builtins.host_abi.ExternHostFns).@"struct".decl_names) |decl_name| {
-            // Rust foreign declarations are unsafe to call, unlike vtable callbacks.
             const T = @field(builtins.host_abi.ExternHostFns, decl_name);
             const d = declaration(T, "_", lang);
             const colon = std.mem.findScalar(u8, d, ':').?;
-            result = result ++ "const _: unsafe " ++ d[colon + 2 ..] ++ " = " ++ decl_name ++ ";\n";
+            result = result ++ "const _: " ++ d[colon + 2 ..] ++ " = " ++ decl_name ++ ";\n";
         }
     }
     return result;
@@ -150,6 +152,12 @@ pub fn main(init: std.process.Init) GenerateError!void {
     if (args.len != 4) return error.ExpectedHeaderRustInputRustOutput;
     try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = args[1], .data = comptime output(.c) });
     const rust = try std.Io.Dir.cwd().readFileAlloc(init.io, args[2], init.arena.allocator(), .limited(16 * 1024 * 1024));
-    const combined = try std.mem.concat(init.arena.allocator(), u8, &.{ rust, "\n", comptime output(.rust) });
+    // The canonical mirrors exist only to be compared against, so nothing reads them.
+    const combined = try std.mem.concat(init.arena.allocator(), u8, &.{
+        rust,
+        "\n#[allow(dead_code)]\nmod canonical_host_abi_lock {\nuse super::*;\n",
+        comptime output(.rust),
+        "}\n",
+    });
     try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = args[3], .data = combined });
 }

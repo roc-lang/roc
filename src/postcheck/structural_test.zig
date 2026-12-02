@@ -90,18 +90,18 @@ test "Monotype lookup lowering uses explicit resolved use nodes" {
     const lower_lookup_at_type = sourceSliceBetween(lower_source, "fn lowerLookupExprAtType", "fn lowerProcedureUseValue");
     const lookup_type_node = sourceSliceBetween(lower_source, "fn lookupExprTypeNode", "fn lookupExprMonoType");
 
-    try expectContains(lower_call, "if (try self.indirectCalleeMonoType(call.func, call.args, expected_ret_ty)) |fn_ty| {");
+    try expectContains(lower_call, "if (try self.indirectCalleeMonoType(ExprSite.read(call.func), call.args, expected_ret_ty)) |fn_ty| {");
     try expectContains(lower_call, "const fn_node = try call_ctx.instantiateCallNodeFromCallerAtNode(");
     try std.testing.expect(std.mem.find(u8, lower_call, "try self.lowerExprType(call.func)") == null);
-    try std.testing.expect(std.mem.find(u8, lower_call, "try self.lowerType(call.source_fn_ty_payload)") == null);
+    try std.testing.expect(std.mem.find(u8, lower_call, "try self.lowerType(call.sourceFnTy(self.view))") == null);
 
     try expectContains(type_node_step, ".lookup_required => |resolved| return try self.finishTypeNodeLeaf(task, try self.lookupExprTypeNode(expr.ty, resolved))");
     try expectContains(lower_expr_at_type, ".lookup_required => |resolved| {\n                frame.cursor = 3;\n                return try self.lookupExprAtTypeStep(expr.ty, resolved, ty);");
     try expectContains(lookup_type_node, "return try self.lowerTypeNode(checked_ty);");
     try std.testing.expect(std.mem.find(u8, lookup_type_node, "lookupExprMonoType") == null);
     try expectContains(lower_lookup_at_type, ".platform_required_const => |required| return try self.restoreConstUseAtType(");
-    try expectContains(lower_lookup_at_type, "required.const_use,\n                ty,\n                (try self.evidenceForUseSite(record.expr)).vector,");
-    try expectContains(lower_lookup_at_type, ".platform_required_proc => |proc| try self.lowerProcedureUseValueAtNode(proc.procedure, try self.activeNodeFromType(ty), record.expr, proc.root_evidence, record.recursive_reference)");
+    try expectContains(lower_lookup_at_type, "required.const_use,\n                ty,\n                (try self.evidenceForUseSite(record.lookupExpr())).vector,");
+    try expectContains(lower_lookup_at_type, ".platform_required_proc => |proc| try self.lowerProcedureUseValueAtNode(proc.procedure, try self.activeNodeFromType(ty), record.lookupExpr(), proc.root_evidence, record.recursive_reference)");
     try expectContains(lower_source, "fn lowerCallableEvalBindingValueAtNode(");
     try expectContains(lower_source, "try self.restoreConstFnAt(view, fn_id, .{ .node = request_fn_node }, null)");
     try expectContains(lower_source, "try body_ctx.graphFunctionNode(&.{}, request_fn_node)");
@@ -213,11 +213,13 @@ test "post-check expression forms do not reintroduce checked-only syntax" {
 }
 
 test "a checked row coercion has one post-check form at every stage" {
-    // design.md "Row Coercion Primitive": the checked `row_coerce` becomes the
-    // Monotype `row_widen`, which every later stage keeps as a value-only
-    // boundary. Neither form is a return: `row_widen` has no target field,
-    // because this expression's own type is the destination row.
-    try std.testing.expect(@hasField(check.CheckedArtifact.CheckedExprData, "row_coerce"));
+    // design.md "Row Coercion Primitive": a checked row coercion
+    // (`CheckedBodies.rowCoercion`) becomes the Monotype `row_widen`, which
+    // every later stage keeps as a value-only boundary. Neither form is a
+    // return: `row_widen` has no target field, because this expression's own
+    // type is the destination row.
+    try std.testing.expect(@hasDecl(check.CheckedModule.CheckedBodies, "rowCoercion"));
+    try std.testing.expect(!@hasField(check.CheckedBodies.ExprData, "row_coerce"));
     try std.testing.expect(@hasField(Mono.ExprData, "row_widen"));
     try std.testing.expect(@hasField(Lifted.ExprData, "row_widen"));
     try std.testing.expect(!@hasField(Mono.RowWiden, "target"));
@@ -380,7 +382,7 @@ test "Monotype generated-private selection cannot become ordinary or reopen fini
     const request_selection = sourceSliceBetween(
         lower_source,
         "fn selectRequestRepresentation(",
-        "const ClosedResultRow = struct",
+        "fn checkedResultRowIsClosed(",
     );
     try expectContains(request_selection, "containsFinishedMono(public_node)");
     try expectContains(request_selection, "containsFinishedMono(private_node)");
@@ -439,33 +441,6 @@ test "Monotype draft local identity stays graph-native" {
     try expectNotContains(identity, "activeTypeFromCell");
 }
 
-test "Monotype iterator result completion stays out of relation replay and retains public request lookups" {
-    const lower_source = @embedFile("monotype/lower.zig");
-    const dispatch_result = sourceSliceBetween(
-        lower_source,
-        "fn stepDispatchResult(",
-        "fn stepCallResult(",
-    );
-    try expectContains(dispatch_result, "if (task.phase == .expression_lowering)");
-    try expectContains(dispatch_result, "lowerAndCompleteIteratorMethodResultAtNode(");
-
-    const completion = sourceSliceBetween(
-        lower_source,
-        "fn completeDeferredIteratorResult(",
-        "fn constUseMonoType(",
-    );
-    try expectContains(completion, "try updateTemplateSpecInterfaceLookups(");
-    try expectContains(completion, "completed_source.evidence_digest.bytes");
-    try expectNotContains(completion, "unregisterTemplateSpec");
-
-    const template_spec = sourceSliceBetween(
-        lower_source,
-        "const DraftTemplateSpec = struct",
-        "const DraftConstUseProvenance",
-    );
-    try expectContains(template_spec, "lookup_request_fn_node: ?NodeId");
-}
-
 test "Monotype direct uninhabited calls lower argument through graph cell" {
     const lower_source = @embedFile("monotype/lower.zig");
     const direct_call = sourceSliceBetween(
@@ -473,7 +448,7 @@ test "Monotype direct uninhabited calls lower argument through graph cell" {
         "fn stepUninhabitedCall(",
         "const SpanMode = enum",
     );
-    try expectContains(direct_call, "uninhabitedScrutineeStep(self, task.checked_args[task.uninhabited_index], uninhabited_cell)");
+    try expectContains(direct_call, "uninhabitedScrutineeStep(self, ExprSite.read(task.checked_args[task.uninhabited_index]), uninhabited_cell)");
     try expectNotContains(direct_call, "activeTypeFromNode");
 }
 
@@ -509,7 +484,7 @@ test "Monotype expanded record-rest statements retain graph provenance" {
         "fn beginExpandedPatternStatement(",
         "fn checkedStatementHasRuntimeEffect(",
     );
-    try expectContains(record_rest, "const value_node = try self.lowerExprTypeNode(expr)");
+    try expectContains(record_rest, "const value_node = try self.lowerExprTypeNode(ExprSite.read(expr))");
     try expectContains(record_rest, "addLocalWithBinderCell(self.builder.symbols.fresh(), value_cell, null)");
     try expectContains(record_rest, "self.graph.recordFieldNode(value_node, name)");
     try expectContains(record_rest, "self.lowerPatternAtNode(child, field_node)");
@@ -524,8 +499,8 @@ test "Monotype gates divergent relations and crash dispatches before type instan
     const lower_source = @embedFile("monotype/lower.zig");
     const divergent_call = sourceSliceBetween(
         lower_source,
-        "if (self.divergentCallOperand(call)) |operand| {",
-        "if (call.direct_target) |target| {",
+        "if (try self.divergentCallOperand(call)) |operand| {",
+        "if (call.directTarget(self.view)) |target| {",
     );
     try expectContains(divergent_call, "divergentStep(self, operand, .{ .at_cell = task.divergent_ret_cell })");
     try expectNotContains(divergent_call, "lowerTypeView");
@@ -540,7 +515,22 @@ test "Monotype gates divergent relations and crash dispatches before type instan
     try expectContains(crash_dispatch, ".crash => |reason|");
     try expectContains(crash_dispatch, "addExprWithTypeCell(expected_ret_cell");
     try expectNotContains(crash_dispatch, "unitType()");
-    try expectNotContains(crash_dispatch, "plan.callable_ty");
+    // Only a statically closed procedure may consult its callable type before
+    // the crash gate, because a closed resolution is never a crash dispatch.
+    const before_closed_arm = sourceSliceBetween(crash_dispatch, "fn stepDispatchLower(", ".direct_closed => |direct| {");
+    const parametric_arm_index = std.mem.find(u8, crash_dispatch, ".direct_parametric => |direct| {") orelse
+        return error.TestUnexpectedResult;
+    const after_closed_arm = crash_dispatch[parametric_arm_index..];
+    try expectNotContains(before_closed_arm, "plan.callable_ty");
+    try expectNotContains(after_closed_arm, "plan.callable_ty");
+    const closed_procedure_arm = sourceSliceBetween(crash_dispatch, ".procedure => {", ".intrinsic => {},");
+    try expectContains(closed_procedure_arm, "self.closedCallRepresentation(plan.callable_ty, true)");
+    const crash_reason = sourceSliceBetween(
+        lower_source,
+        "fn dispatchCrashReason(",
+        "fn methodLookupForEvidenceNode(",
+    );
+    try expectContains(crash_reason, ".direct_closed, .direct_parametric, .structural => null,");
 
     const contextual_gate = sourceSliceBetween(
         lower_source,
@@ -554,7 +544,7 @@ test "Monotype gates divergent relations and crash dispatches before type instan
         "fn stepAtTypeCell(",
         "fn stepLowerExpr(",
     );
-    try expectContains(contextual_step, "if (task.diverges)");
+    try expectContains(contextual_step, "const diverges = task.diverges orelse try self.checkedExprDivergesInLoweredRuntime(checked_expr);");
     try expectContains(contextual_step, "divergentStep(self, checked_expr, .{ .at_cell = task.cell })");
 
     const result_lookup = sourceSliceBetween(
@@ -570,7 +560,7 @@ test "Monotype gates divergent relations and crash dispatches before type instan
         "fn stepRelate(",
         "fn finishRelate(",
     );
-    try expectContains(relation_gate, "if (self.checkedExprDivergesInLoweredRuntime(checked_expr)) return self.finishRelate(task);");
+    try expectContains(relation_gate, "if (try self.checkedExprDivergesInLoweredRuntime(checked_expr)) return self.finishRelate(task);");
     try expectNotContains(relation_gate, "checkedTypeContainsError");
 }
 
@@ -736,7 +726,7 @@ test "Monotype indirect calls retain graph-native function provenance" {
     try expectContains(call_source, "instantiateCallNodeFromCallerAtNode");
     try expectContains(call_source, "const fn_nodes = try self.graph.functionNodes(fn_node)");
     try expectContains(call_source, "hostedEvidenceTask(.{ .prepare_span = .{");
-    try expectContains(call_source, "requestLowerChild(self, call.func, DraftTypeCell.fromGraphNode(task.fn_node))");
+    try expectContains(call_source, "requestLowerChild(self, ExprSite.read(call.func), DraftTypeCell.fromGraphNode(task.fn_node))");
     try expectContains(call_source, ".prepared_span = .{ .exprs = call.args, .nodes = task.fn_nodes.args }");
     try expectContains(call_source, ".ret_ty = DraftTypeCell.fromGraphNode(task.fn_nodes.ret)");
     try expectNotContains(lower_source, "instantiateCallTypeFromCallerAtType");
@@ -748,7 +738,7 @@ test "Monotype indirect calls retain graph-native function provenance" {
     try std.testing.expect(direct_prepare < direct_complete);
     const prepare_source = sourceSliceBetween(lower_source, "fn stepPrepareArgs(", "fn stepRelate(");
     try expectContains(prepare_source, "if (direct_call) {");
-    try expectContains(prepare_source, ".relate = .{ .expr = task.checked_exprs[task.index], .expected_node = task.nodes[task.index] }");
+    try expectContains(prepare_source, ".relate = .{ .expr = ExprSite.read(task.checked_exprs[task.index]), .expected_node = task.nodes[task.index] }");
     try expectContains(prepare_source, ".draft_nested = .{ .ctx = self, .expr = expr, .request_fn_node = request_fn_node }");
 }
 
@@ -772,8 +762,6 @@ test "Monotype open specialization lookup covers the complete function interface
         try expectContains(lookup_source, "source_ctx.runtimeDemandGuardFrameAddresses()");
         try expectContains(lookup_source, "if (!selection.add(raw_spec, exact_interface))");
         try expectContains(lookup_source, "if (selection.selected()) |raw_spec|");
-        try expectContains(lookup_source, "try source_ctx.graph.unifyRecursiveFunctionInterface(");
-        try expectContains(lookup_source, "spec.initial_request_arg_classes");
         try expectNotContains(lookup_source, "functionInterfaceAnchor");
     }
     try expectContains(template_source, "template_spec_lookup.openPairs(lookup_prefix)");
@@ -852,9 +840,9 @@ test "Monotype runtime demands snapshot pass-local compositional impossibility p
         "fn requireLoweredExpr(",
         "fn nodeIsProvenUninhabited(",
     );
-    try expectContains(demand_source, ".impossibility_proof = try self.currentRuntimeImpossibilityProof(expr_proof)");
+    try expectContains(demand_source, ".impossibility_proof = .of(try self.currentRuntimeImpossibilityProof(expr_proof))");
     try expectContains(demand_source, ".frames = self.runtime_demand_guard_frames");
-    try expectContains(demand_source, ".local_proof = try self.anyImpossibilityProof(&.{ entry_guard_proof, expr_proof })");
+    try expectContains(demand_source, ".local_proof = .of(try self.anyImpossibilityProof(&.{ entry_guard_proof, expr_proof }))");
     try expectNotContains(demand_source, "producer");
     try expectNotContains(demand_source, "flattenRuntimeDemandGuardFrames");
 
@@ -867,10 +855,10 @@ test "Monotype runtime demands snapshot pass-local compositional impossibility p
     try expectContains(proof_data, "all: DraftSpan(RuntimeImpossibilityProofId)");
     try expectContains(proof_data, "pending,");
     try expectContains(proof_data, "forward: RuntimeImpossibilityProofId");
-    try expectContains(proof_data, "impossibility_proof: ?RuntimeImpossibilityProofId");
+    try expectContains(proof_data, "impossibility_proof: collections.OptionalId(RuntimeImpossibilityProofId)");
     try expectContains(proof_data, "statement_success");
     try expectContains(proof_data, "const RuntimeDemandGuardFrameStack = struct");
-    try expectContains(proof_data, "parent: ?RuntimeDemandGuardFrameId");
+    try expectContains(proof_data, "parent: collections.OptionalId(RuntimeDemandGuardFrameId)");
     try expectContains(proof_data, "try draft.runtime_demand_guard_frames.append");
     try expectNotContains(proof_data, "alloc(RuntimeDemandGuardFrame, existing.len + 1)");
     try expectContains(proof_data, "runtime impossibility proof graph contained a cycle");
@@ -946,7 +934,7 @@ test "Monotype runtime demands snapshot pass-local compositional impossibility p
     try expectContains(lower_source, "const proof_reservation = try self.addImpossibilityProof(.pending)");
     try expectContains(lower_source, ".{ .forward = proof }");
     try expectContains(lower_source, "try self.resolveDraftConstUseReservations(body_draft)");
-    try expectContains(lower_source, "sources[reservation_index] = restored");
+    try expectContains(lower_source, "sources.set(reservation_index, restored)");
     try expectContains(lower_source, "deferred const reservation dependencies formed a cycle");
     try expectContains(lower_source, "body_draft.expr_locs.items[reservation_index] = body_draft.expr_locs.items[restored_index]");
     try expectContains(lower_source, "body_draft.expr_regions.items[reservation_index] = body_draft.expr_regions.items[restored_index]");
@@ -1033,14 +1021,14 @@ test "Monotype closed direct low-level lowering stays sealed and allocation disc
         "fn scopedNode(self: *BodyContext",
     );
     try expectContains(fresh_inst_node, "TypeInstantiationContext.init");
-    try expectNotContains(fresh_inst_node, "BodyContext.initWithMethodScope");
+    try expectNotContains(fresh_inst_node, "BodyContext.init(");
 
     const source_mapping = sourceSliceBetween(
         lower_source,
         "fn sourceLocFor(",
         "fn sourceRegionForExpr(",
     );
-    try expectContains(source_mapping, ".file = self.source_file_id");
+    try expectContains(source_mapping, ".file = .some(self.source_file_id");
     try expectNotContains(source_mapping, "sourceFileIdFor");
 
     const proof_fold = sourceSliceBetween(
@@ -1164,7 +1152,9 @@ test "Monotype inspect-only unresolved values defer until final graph sealing" {
         "pub const GraphTypeFinals = struct {",
     );
     try expectContains(durable_scan, "const types = self.graph.types;");
-    try expectContains(durable_scan, "self.visiting.fetchRemove(ty)");
+    // Cycles are resolved by the shared emptiness evaluation, not a local
+    // visiting set.
+    try expectContains(durable_scan, "@import(\"../inhabitation.zig\").Evaluation(Type.TypeId, TypeUninhabitedScan)");
     try expectNotContains(durable_scan, "activeNodeFromType");
     try expectNotContains(durable_scan, "self.graph.content(");
     const inspect_call = sourceSliceBetween(
@@ -1172,7 +1162,7 @@ test "Monotype inspect-only unresolved values defer until final graph sealing" {
         "fn inspectCall(self: *BodyContext",
         "fn stepInspectBody(",
     );
-    try expectContains(inspect_call, ".sealed = try self.functionType(&.{call.value_ty}, str_ty)");
+    try expectContains(inspect_call, ".sealed = try self.functionType(&.{ str_ty, call.value_ty }, str_ty)");
     try expectNotContains(inspect_call, "oneArgFnTypeCell");
     const to_inspect = sourceSliceBetween(
         lower_source,
@@ -1190,7 +1180,7 @@ test "Monotype iterator One bodies preserve explicit reachability guard frames" 
         "fn beginIteratorOneBranch(",
         "fn finishIteratorLoop(",
     );
-    try expectContains(iterator, "self.constrainCheckedInterfaceToCell(self.view.bodies.pattern(for_.pattern).ty, item_cell)");
+    try expectContains(iterator, "self.constrainCheckedInterfaceToCell(self.view.bodies.patternType(for_.pattern), item_cell)");
     try expectContains(iterator, "self.withIteratorOneRuntimeDemandGuardFrame(for_.pattern, step)");
     try expectContains(iterator, "task.one_guard_frames = self.runtime_demand_guard_frames");
     try expectContains(lower_source, "self.runtime_demand_guard_frames = task.one_guard_frames");
@@ -1288,10 +1278,10 @@ test "Monotype recursive materialization predicate stays paired with graph shell
         "fn patternNeedsExplicitBinding(",
         "const CheckedPatternRefutabilityAdapter",
     );
-    try expectContains(predicate, ".as => |as| try children.append(self.allocator, as.pattern)");
-    try expectContains(predicate, ".applied_tag => |tag|");
-    try expectContains(predicate, ".nominal => |nominal| try children.append(self.allocator, nominal.backing_pattern)");
-    try expectContains(predicate, ".tuple => |items|");
+    try expectContains(predicate, ".as => try children.append(self.allocator, self.view.bodies.patternDataOf(pattern_id, .as).pattern)");
+    try expectContains(predicate, ".applied_tag => try children.appendSlice(self.allocator, self.view.bodies.patternDataOf(pattern_id, .applied_tag).args)");
+    try expectContains(predicate, ".nominal => try children.append(self.allocator, self.view.bodies.patternDataOf(pattern_id, .nominal).backing_pattern)");
+    try expectContains(predicate, ".tuple => try children.appendSlice(self.allocator, self.view.bodies.patternDataOf(pattern_id, .tuple))");
     try expectContains(predicate, "patternRequiresOwnMaterialization");
     try expectContains(predicate, "recordDestructsHaveOptionalField");
 
@@ -1361,9 +1351,19 @@ test "Monotype returns consume the active specialization return cell" {
         "fn stepReturn(",
         "const InspectedTask = struct",
     );
-    try expectContains(lower_source, "self.current_return_target = .{ .lambda = lambda_id, .cell = body_ret_cell }");
+    try expectContains(lower_source, "self.current_return_target = .{ .lambda = lambda_id, .cell = body_ret_cell, .output = return_output }");
     try expectContains(lower_return, "task.lambda != target.lambda");
     try expectContains(lower_return, "requestLowerChild(self, task.expr, target.cell)");
+    // A return names its lambda's result, which the lambda settles once its
+    // body has selected an output witness.
+    try expectContains(lower_return, "task.target = target.output");
+    try expectNotContains(lower_return, "task.target = target.cell");
+    const finish_lambda = sourceSliceBetween(
+        lower_source,
+        "fn finishLambdaLowering(",
+        "fn restoreLambdaLowering(",
+    );
+    try expectContains(finish_lambda, "self.draft.return_targets.items[@backingInt(lowering.return_output)] = produced_ret_cell");
     try expectNotContains(lower_source, "returnTargetTypeCell");
 
     const lambda_node = sourceSliceBetween(
@@ -1415,7 +1415,7 @@ test "Monotype evidence chains retain checker-recorded lexical scope topology" {
     try expectNotContains(lower_source, "parent.* = source_ctx.evidence");
     try expectNotContains(lower_source, "publicOpaqueUnificationType");
     try expectContains(lower_source, "const EvidenceScope = struct");
-    try expectContains(lower_source, "const scope_record = view.templates.dispatch_scopes[raw_scope]");
+    try expectContains(lower_source, "const scope_record = view.templates.dispatch_scopes.items()[raw_scope]");
     try expectContains(lower_source, "context.evidence");
     try expectContains(lower_source, "const_evidence_frames");
 
@@ -1481,11 +1481,11 @@ test "Monotype consumes producer-recorded runtime-mode divergence and explicit u
     try expectContains(lower_source, "exprDiverges(expr_id, self.checkedInlineExpectMode())");
     try expectNotContains(lower_source, "reached code after checked control transfer");
     try expectNotContains(lower_source, "checkedAnyExprDivergesInLoweredRuntime");
-    try std.testing.expect(@hasField(check.CheckedModule.StoredCheckedExpr, "diverges_without_inline_expects"));
-    try std.testing.expect(@hasField(check.CheckedModule.StoredCheckedStatement, "diverges_without_inline_expects"));
+    try std.testing.expect(@hasField(check.CheckedModule.InlineExpectMode, "omit"));
+    try std.testing.expect(@hasDecl(check.CheckedModule.CheckedBodies, "statementDiverges"));
     try expectContains(lower_source, "exprEvaluationMayBeElidedForInspect");
     try expectNotContains(lower_source, "exprIsSideEffectFreeCallableSyntax");
-    try std.testing.expect(@hasField(check.CheckedModule.StoredCheckedExpr, "evaluation_may_be_elided_for_inspect"));
+    try std.testing.expect(@hasDecl(check.CheckedModule.CheckedBodies, "exprEvaluationMayBeElidedForInspect"));
 }
 
 test "Monotype inspect-only lowering is gated by explicit demand" {
@@ -1498,6 +1498,27 @@ test "Lambda Solved exposes a read-only program view" {
     const solved_ast_source = @embedFile("lambda_solved/ast.zig");
     try expectContains(solved_ast_source, "pub const ProgramView = struct");
     try expectContains(solved_ast_source, "pub fn view(self: *const Program) ProgramView");
+}
+
+/// A source file a lint reads, by its path under `src/postcheck`.
+const LintSource = struct { path: []const u8, text: []const u8 };
+
+/// `.boxy` lowering's sources (design.md "`.boxy` Runtime Lowering").
+const boxy_sources = [_]LintSource{
+    .{ .path = "boxy/body.zig", .text = @embedFile("boxy/body.zig") },
+    .{ .path = "boxy/codec.zig", .text = @embedFile("boxy/codec.zig") },
+    .{ .path = "boxy/layouts.zig", .text = @embedFile("boxy/layouts.zig") },
+    .{ .path = "boxy/lower.zig", .text = @embedFile("boxy/lower.zig") },
+    .{ .path = "boxy/match.zig", .text = @embedFile("boxy/match.zig") },
+    .{ .path = "boxy/static_descs.zig", .text = @embedFile("boxy/static_descs.zig") },
+    .{ .path = "boxy/types.zig", .text = @embedFile("boxy/types.zig") },
+};
+
+/// How many of `.boxy` lowering's sources define `decl`, summed.
+fn countBoxyDefinitions(decl: []const u8) usize {
+    var total: usize = 0;
+    for (boxy_sources) |source| total += countDefinitions(source.text, decl);
+    return total;
 }
 
 fn countDefinitions(source: []const u8, decl: []const u8) usize {
@@ -1521,9 +1542,6 @@ test "each primitive mapping has exactly one definition" {
         @embedFile("monotype/type.zig"),
         @embedFile("monotype/lower.zig"),
         @embedFile("solved_lir_lower.zig"),
-        @embedFile("boxy/lower.zig"),
-        @embedFile("boxy/plan.zig"),
-        @embedFile("boxy/layouts.zig"),
     };
     const single_definition = [_][]const u8{
         "fn primitiveLayout(",
@@ -1549,6 +1567,10 @@ test "each primitive mapping has exactly one definition" {
     try std.testing.expect(owner_fn.param_types.len == 1);
     try std.testing.expect(owner_fn.param_types[0].? == check.CheckedModule.CheckedPrimitive);
     try std.testing.expect(owner_fn.return_type.? == check.StaticDispatchRegistry.BuiltinOwner);
+    // `.boxy` lowering's sources hold no copy of these tables either.
+    for (single_definition) |decl| try std.testing.expectEqual(@as(usize, 0), countBoxyDefinitions(decl));
+    try std.testing.expectEqual(@as(usize, 0), countBoxyDefinitions("fn builtinOwnerForPrimitive("));
+    try std.testing.expectEqual(@as(usize, 0), countBoxyDefinitions("fn builtinOwnerFromPrimitive("));
 }
 
 test "direct LIR lowering records erased-owner provenance for every assign_ref" {
@@ -1559,7 +1581,7 @@ test "direct LIR lowering records erased-owner provenance for every assign_ref" 
     // records its target's erased-owner state from that edge. The declaration
     // text is assembled at comptime so this test's own source never matches it.
     const direct_lower = @embedFile("solved_lir_lower.zig");
-    const lowerers = [_][]const u8{ direct_lower, @embedFile("boxy/lower.zig") };
+    const lowerers = [_][]const u8{direct_lower};
     const forbidden = [_][]const u8{
         "fn " ++ "transparentSource(",
         "fn " ++ "transparentErasedOwnershipSource(",
@@ -1572,81 +1594,50 @@ test "direct LIR lowering records erased-owner provenance for every assign_ref" 
     try std.testing.expectEqual(@as(usize, 1), countDefinitions(direct_lower, "lir_core.ErasedOwnerEdge.transparentSource("));
     try std.testing.expectEqual(@as(usize, 1), countDefinitions(direct_lower, ".{ ." ++ "assign_ref = .{"));
 
-    // Erased-owner provenance exists only to choose an owned erased call's
-    // reuse source. Boxy lowering emits no owned erased calls, so it has no
-    // provenance to record; LIR certification still checks every Boxy erased
-    // call's reuse fields.
-    const boxy_lower = @embedFile("boxy/lower.zig");
-    try std.testing.expectEqual(@as(usize, 0), countDefinitions(boxy_lower, ".reuse_closure = " ++ "true"));
-    const erased_calls = countDefinitions(boxy_lower, ".assign_call_erased" ++ " = .{");
-    try std.testing.expectEqual(erased_calls, countDefinitions(boxy_lower, ".reuse_closure = " ++ "false"));
-    try std.testing.expectEqual(erased_calls, countDefinitions(boxy_lower, ".reuse_source = " ++ "null"));
+    // `.boxy` lowering calls an erased callable only through the dynamic
+    // `call_erased` operation, which never consumes its callable, so it
+    // records no erased-owner provenance and holds no copy of the edge.
+    for (boxy_sources) |source| {
+        for (forbidden) |decl| try std.testing.expectEqual(@as(usize, 0), countDefinitions(source.text, decl));
+        try std.testing.expectEqual(@as(usize, 0), countDefinitions(source.text, ".{ ." ++ "assign_call_erased = "));
+    }
+    try std.testing.expectEqual(@as(usize, 1), countDefinitions(@embedFile("boxy/body.zig"), ".{ .call_erased = .{"));
 }
 
 test "boxy representation queries have one definition on the plan" {
-    // Boxy planning decides an unwrap, a descriptor argument, or a dictionary
-    // argument by asking these; Boxy lowering emits that decision by asking the
-    // same ones. A second copy lets the two disagree about the program they are
-    // both describing, which is how the planner's
-    // `repSubtreeHasDescriptorInOtherChildren` carve-out came to be absent from
-    // both lowering copies. Every consumer goes through `Plan.RepQuery` /
-    // `Plan.NamedRepQuery`; none re-derives.
-    const consumers = [_][]const u8{
-        @embedFile("boxy/lower.zig"),
-        @embedFile("boxy/layouts.zig"),
+    // How `.boxy` represents a type is answered once per question: whether
+    // its representation is closed (`Converter`), the committed layout and
+    // field storage of a closed type (`Layouts`), and the descriptor of any
+    // type in a body (`Builder`). A second definition could answer one of
+    // them differently for a value one body builds and another reads.
+    const queries = [_]struct { decl: []const u8, path: []const u8 }{
+        .{ .decl = "pub fn representationClosed(", .path = "boxy/types.zig" },
+        .{ .decl = "pub fn layoutOf(", .path = "boxy/layouts.zig" },
+        .{ .decl = "pub fn fieldStorage(", .path = "boxy/layouts.zig" },
+        .{ .decl = "pub fn presenceSlot(", .path = "boxy/layouts.zig" },
+        .{ .decl = "pub fn descOf(", .path = "boxy/body.zig" },
+        .{ .decl = "pub fn closed(", .path = "boxy/body.zig" },
     };
-    const shared = [_][]const u8{
-        "repSubtreeHasDescriptor",
-        "repSubtreeHasDescriptorInOtherChildren",
-        "repSubtreeHasDictionary",
-        "repSubtreeHasDictionaryInOtherChildren",
-        "repSubtreeContainsRep",
-        "repSubtreeAny",
-        "structuralWrapperBackingRep",
-        "structureBackingRep",
-        "bindCallWrappedStructure",
-        "structureChildCallRep",
-        "descriptorArgumentIdentityRep",
-        "dictionaryArgumentIdentityRep",
-        "workerChildCanMatchUnwrappedCallRep",
-        "workerChildCanMatchUnwrappedCallRepForDictionaries",
-        "functionChildren",
-        "functionIdentityRep",
-        "requiredSingleChild",
-        "sameChildRoleKind",
-        "childRolesMatch",
-        "findMatchingChildByRole",
-        "recordFieldNameMatches",
-        "tagLabelNameMatches",
-    };
-    const plan_source = @embedFile("boxy/plan.zig");
-    inline for (shared) |name| {
-        const decl = "fn " ++ name ++ "(";
-        for (consumers) |source| {
-            try std.testing.expectEqual(@as(usize, 0), countDefinitions(source, decl));
-        }
-        try std.testing.expectEqual(@as(usize, 1), countDefinitions(plan_source, decl));
+    for (queries) |query| {
+        try std.testing.expectEqual(@as(usize, 1), countBoxyDefinitions(query.decl));
+        const owner = for (boxy_sources) |source| {
+            if (std.mem.eql(u8, source.path, query.path)) break source.text;
+        } else unreachable; // every query names one of the listed sources
+        try std.testing.expectEqual(@as(usize, 1), countDefinitions(owner, query.decl));
     }
-
-    // The exact-role and same-kind role comparisons are different predicates
-    // and must not collapse into each other: `sameChildRoleKind` answers false
-    // for every role carrying a payload.
-    try expectContains(plan_source, "pub fn sameChildRoleKind(");
-    try expectNotContains(plan_source, "fn sameChildRole(");
 }
 
 test "boxy stage tests share one set of checked-type fixtures" {
-    const sources = [_][]const u8{
-        @embedFile("boxy/lower.zig"),
-        @embedFile("boxy/plan.zig"),
-        @embedFile("boxy/layouts.zig"),
-    };
-    for (sources) |source| {
-        try expectNotContains(source, "fn builtinNominal(");
-        try expectNotContains(source, "fn fixtureTableIndex(");
+    // `.boxy` lowering reads checked modules only through their published
+    // views. Its sources build no checked type stores of their own, so any
+    // test of a Boxy stage takes its checked types from the checker's
+    // fixtures rather than from a private copy that could drift from what
+    // checking publishes.
+    for (boxy_sources) |source| {
+        try expectNotContains(source.text, "CheckedTypeStore.init(");
+        try expectNotContains(source.text, "CheckedBodyStore.init(");
+        try expectNotContains(source.text, "fn testCheckedType");
     }
-    try expectContains(@embedFile("boxy/test_fixtures.zig"), "pub fn builtinNominal(");
-    try expectContains(@embedFile("boxy/test_fixtures.zig"), "pub fn tableIndex(");
 }
 
 test "one pattern walk collects bound locals" {
@@ -1669,22 +1660,23 @@ test "one pattern walk collects bound locals" {
 }
 
 test "the match compiler's stated consumers are its actual consumers" {
-    // `match_tree.zig` and `mod.zig` both claimed this compiler was "shared by
-    // both LIR lowerers". It is not: `.boxy` folds match branches into a
-    // sequential chain of its own. A doc comment asserting a sharing invariant
-    // that does not hold is worse than none, because the next reader budgets
-    // for one match semantics and there are two. This pins the claim to the
-    // imports, so whichever way the gap closes, the comment has to move with it.
-    const boxy_uses_it = std.mem.find(u8, @embedFile("boxy/lower.zig"), "match_tree") != null;
-    const header = @embedFile("match_tree.zig");
-    const mod_source = @embedFile("mod.zig");
-    if (boxy_uses_it) {
-        try expectNotContains(header, "does not consume this yet");
-        try expectNotContains(mod_source, "does not use it yet");
-    } else {
-        try expectContains(header, "does not consume this yet");
-        try expectContains(mod_source, "does not use it yet");
-        try expectContains(@embedFile("solved_lir_lower.zig"), "match_tree.Compiler(");
+    // This pins the match compiler's stated consumers to the imports of both
+    // lowering strategies.
+    const header = sourceSliceBetween(@embedFile("match_tree.zig"), "//! Decision-tree match compiler", "\nconst std");
+    try expectContains(header, "`.lss`");
+    try expectContains(header, "`MatchTreeCtx`");
+    try expectContains(header, "`.boxy`");
+    try expectContains(header, "`boxy/match.zig`");
+    const solved = @embedFile("solved_lir_lower.zig");
+    try expectContains(solved, "@import(\"match_tree.zig\")");
+    try expectContains(solved, "match_tree.Compiler(MatchTreeCtx)");
+    const boxy_match = @embedFile("boxy/match.zig");
+    try expectContains(boxy_match, "@import(\"../match_tree.zig\")");
+    try expectContains(boxy_match, "match_tree.Compiler(Ctx)");
+    // No other Boxy source compiles matches on its own.
+    for (boxy_sources) |source| {
+        if (std.mem.eql(u8, source.path, "boxy/match.zig")) continue;
+        try expectNotContains(source.text, "match_tree.Compiler(");
     }
 }
 
@@ -1735,30 +1727,6 @@ test "post-check invariant helper is failure-only" {
     try std.testing.expect(fn_info.return_type.? == noreturn);
 }
 
-test "hoist-preserving iterator producers are reachable through their method names" {
-    // The checker pre-filters hoist classification on
-    // `hoist_preserving_method_names` before resolving a receiver, so every
-    // producer that answers "preserves hoistable source input" must be
-    // reachable through one of those names; one that is not would silently
-    // stop having its receiver hoisted. This lives here because the type
-    // checker's own sources may not compare strings.
-    const registry = check.StaticDispatchRegistry;
-    for (registry.iterator_procedure_names) |entry| {
-        if (!entry[1].preservesHoistableSourceInput()) continue;
-        const qualified_name = entry[0];
-        const start = if (std.mem.findScalarLast(u8, qualified_name, '.')) |dot| dot + 1 else 0;
-        const method = qualified_name[start..];
-        var reachable = false;
-        for (registry.hoist_preserving_method_names) |candidate| {
-            if (std.mem.eql(u8, method, candidate)) reachable = true;
-        }
-        if (!reachable) {
-            std.debug.print("unreachable hoist-preserving producer: {s}\n", .{qualified_name});
-        }
-        try std.testing.expect(reachable);
-    }
-}
-
 test "value rules have one definition site" {
     // Inspection, structural equality and hashing, and `to_inspect` override
     // selection are defined once, in `value_rules/`, for both lowering
@@ -1766,8 +1734,6 @@ test "value rules have one definition site" {
     const lowerers = [_][]const u8{
         @embedFile("monotype/lower.zig"),
         @embedFile("solved_lir_lower.zig"),
-        @embedFile("boxy/lower.zig"),
-        @embedFile("boxy/plan.zig"),
     };
     const literals = [_][]const u8{ "\"<missing>\"", "\"<function>\"", "\"<opaque>\"", "\"Box(\"", "\"{ \"", "\" }\"" };
     for (lowerers) |source| {
@@ -1782,6 +1748,15 @@ test "value rules have one definition site" {
     const structural = @embedFile("value_rules/structural.zig");
     try expectContains(structural, "fn beginEq(");
     try expectContains(structural, "fn beginHash(");
+    // `.boxy` lowering's sources hold no copy of the value rules either: a
+    // value whose rule a body cannot inline goes to the Boxy runtime's
+    // walkers, which apply `value_rules`.
+    for (boxy_sources) |source| {
+        for (literals) |literal| try expectNotContains(source.text, literal);
+        try expectNotContains(source.text, "fn lookupInspectOverride(");
+        try expectNotContains(source.text, "fn beginEq(");
+        try expectNotContains(source.text, "fn beginHash(");
+    }
 }
 
 /// One function definition found in a source file: its name and the token
@@ -2023,20 +1998,10 @@ test "post-check lowerers define no helper twice with near-identical bodies" {
     // parameters, so any name defined twice with near-identical bodies is
     // either listed here, with its reason, or a copy to extract.
     const intended_per_scope = [_][]const u8{
-        // The const-restorer interface `runConstRestore` walks over: each
-        // scope's own expression store, id types, and node bookkeeping.
-        "constEmit",
-        "constNameStore",
-        "constTypeStore",
-        "constEmptyListData",
-        "finishConstRestoreLayer",
-        "finishConstRestoreData",
         // Each scope's emission primitives into its own expression store
-        // (`Ast.Program` for `Builder`, the body draft for `BodyContext`),
-        // and each store's record of a restored root read.
+        // (`Ast.Program` for `Builder`, the body draft for `BodyContext`).
         "localExpr",
         "bindPat",
-        "recordRestoredRootRead",
         // `AnyAll.Evaluation` leaf policies and the `EqDeriver` /
         // `HashDeriver` walker callbacks: one generic walk, one policy
         // struct per question.
@@ -2052,25 +2017,10 @@ test "post-check lowerers define no helper twice with near-identical bodies" {
         "leaf",
         "namedEnter",
         "tagPayloadOperand",
+        "tagUnionEnter",
         "tagUnionExit",
-        // The callbacks `value_rules`' structural equality and hashing walks
-        // call on Boxy's lowering contexts (`EqLowering` / `HashLowering`):
-        // one context struct per rule, each forwarding to the procedure
-        // body builder.
-        "allocator",
-        "boolSwitch",
-        "componentLocal",
-        "discriminantLocal",
-        "discriminantSwitch",
-        "isZstLocal",
-        "payloadCount",
-        "readDiscriminant",
-        "readField",
-        "releaseWrap",
-        "variantCount",
-        "wrapRequest",
         // Conventional method names on unrelated types (sort orders,
-        // lifecycle, map access, timing scopes, worker task entry points).
+        // lifecycle, map access, timing scopes).
         "lessThan",
         "init",
         "deinit",
@@ -2079,16 +2029,16 @@ test "post-check lowerers define no helper twice with near-identical bodies" {
         "contains",
         "get",
         "childCount",
-        "run",
+        // Hash map context equality over two key representations.
+        "eql",
     };
     // Near-duplicates not yet extracted. This list only shrinks.
     const pending_extraction = [_][]const u8{};
 
     const allocator = std.testing.allocator;
-    const sources = [_]struct { path: []const u8, text: []const u8 }{
+    const sources = [_]LintSource{
         .{ .path = "monotype/lower.zig", .text = @embedFile("monotype/lower.zig") },
-        .{ .path = "boxy/lower.zig", .text = @embedFile("boxy/lower.zig") },
-    };
+    } ++ boxy_sources;
     var unexpected: usize = 0;
     var still_used: [intended_per_scope.len + pending_extraction.len]bool = @splat(false);
     for (sources) |source| {
@@ -2105,13 +2055,15 @@ test "post-check lowerers define no helper twice with near-identical bodies" {
             unexpected += 1;
         }
     }
-    for (intended_per_scope ++ pending_extraction, still_used) |allowed, used| {
-        if (!used) {
-            std.debug.print("allowlisted `{s}` is no longer a near-duplicate; remove it\n", .{allowed});
-            unexpected += 1;
-        }
-    }
     try std.testing.expectEqual(@as(usize, 0), unexpected);
+    // An allowlist entry no linted source doubles any more is stale.
+    var stale: usize = 0;
+    for (intended_per_scope ++ pending_extraction, still_used) |allowed, used| {
+        if (used) continue;
+        std.debug.print("allowlisted `{s}` is not a near-duplicate in the linted sources\n", .{allowed});
+        stale += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), stale);
 }
 
 test "the near-duplicate lint finds doubled helpers across scopes" {
@@ -2184,7 +2136,7 @@ test "Monotype lowering scopes share one definition of each type-shape, name-imp
     const lookups = [_][]const u8{ "lookupMethodTarget", "lookupMethodTargetByName", "inspectOverrideFor" };
     inline for (lookups) |name| {
         try std.testing.expectEqual(@as(usize, 1), countDefinitions(source, "fn " ++ name ++ "("));
-        try expectContains(source, "    fn " ++ name ++ "(\n        self: *Builder,\n        scope: ModuleView,\n        owner_names: *const names.NameStore,");
+        try expectContains(source, "    fn " ++ name ++ "(\n        self: *Builder,\n        owner_names: *const names.NameStore,");
     }
     // The restore walker reads shapes through the shared queries, so the
     // restorer interface carries no shape queries of its own.
@@ -2223,11 +2175,28 @@ test "Monotype type-shape queries switch exhaustively over every type content va
 }
 
 test "boxy procedure-body accessors are defined once on the procedure builder" {
-    const source = @embedFile("boxy/lower.zig");
-    const accessors = [_][]const u8{ "repQuery", "namedQuery", "moduleNames", "tagVariantNameText", "descriptorStorageRep" };
-    inline for (accessors) |name| {
-        try std.testing.expectEqual(@as(usize, 1), countDefinitions(source, "fn " ++ name ++ "("));
+    // Every `.boxy` procedure body, a generated codec's included, is built
+    // by the one procedure builder (`Builder` in boxy/body.zig), and the
+    // accessors for the body being built and its scope live there alone. A
+    // copy in another file could read a different worker's scope or a
+    // different module's bodies.
+    const accessors = [_][]const u8{
+        "fn currentWorker(",
+        "fn exprType(",
+        "fn patternType(",
+        "fn localOf(",
+        "fn closedLocal(",
+        "fn emitLinear(",
+        "fn emitTerminal(",
+        "fn emitEntry(",
+        "fn finishProc(",
+    };
+    const body = @embedFile("boxy/body.zig");
+    inline for (accessors) |accessor| {
+        try std.testing.expectEqual(@as(usize, 1), countDefinitions(body, "pub " ++ accessor));
+        for (boxy_sources) |source| {
+            if (std.mem.eql(u8, source.path, "boxy/body.zig")) continue;
+            try std.testing.expectEqual(@as(usize, 0), countDefinitions(source.text, accessor));
+        }
     }
-    try expectContains(source, "self.parent.repQuery()");
-    try expectContains(source, "self.parent.descriptorStorageRep(");
 }

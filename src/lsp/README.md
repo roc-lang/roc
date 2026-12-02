@@ -26,6 +26,10 @@ The following notifications are handled:
 - `didClose` (drops the buffer and forgets the document's URI)
 
 Diagnostics are pushed as `textDocument/publishDiagnostics` when a document is opened or changed.
+The check behind them runs once the server has handled every message it has received, so a burst
+of edits is checked once, against its final text, and an edit that arrives while its document is
+being checked cancels that check. A request that needs checked types runs its document's pending
+check first.
 Diagnostics and locations for an open document always use the URI the client opened it under,
 exactly as the client spelled it, since a URI rebuilt from the file's path can name the same file
 differently (percent-encoding, drive-letter case, or a path through a symlink).
@@ -130,6 +134,19 @@ is respected. Type errors do not stop it: checking replaces rejected code with r
 and every query here reads through those replacements to the code as written, so occurrences
 inside rejected code are renamed, listed, and highlighted like any other.
 
+Associated functions keep their canonical qualified identity, but rename uses their
+written member name. A lazy, LSP-owned source index joins the parser's exact name tokens
+to checked bindings, so renaming `Validate.run` edits only `run` and includes both its
+annotation and definition. No refactoring metadata is added to ordinary compiler output
+or serialized caches.
+
+Associated-name collision checking runs the proposed edit through the compiler and
+compares local binding identities, including references that were not edited. Merely
+checking that the edit compiles would miss capture. The speculative document never
+replaces the open document or its diagnostics. Generic method uses that cannot be
+attributed to one definition, and implicit uses with no editable name token, prevent
+renaming that associated name.
+
 It refuses rather than producing a partial rewrite, because editing every occurrence but one
 silently breaks the program. It refuses when:
 - the document could not be built, so there is no CIR to read occurrences from
@@ -155,17 +172,17 @@ LSP method, like `textDocument/completion` for example, the handler should be ad
 directory and its call should be added either in `request` (if it expects a response) or `notification`
 (if it doesn't expect a response). `textDocument/completion` for example would go here :
 ```zig
-const request_handlers = std.StaticStringMap(HandlerPtr).initComptime(.{
-    .{ "initialize", &InitializeHandler.call },
-    .{ "shutdown", &ShutdownHandler.call },
-    .{ "textDocument/completion", &CompletionHandler.call },
+const request_handlers = std.StaticStringMap(HandlerRegistration).initComptime(.{
+    .{ "initialize", HandlerRegistration{ .call = &InitializeHandler.call, .requires_check = false } },
+    .{ "shutdown", HandlerRegistration{ .call = &ShutdownHandler.call, .requires_check = false } },
+    .{ "textDocument/completion", HandlerRegistration{ .call = &CompletionHandler.call, .requires_check = true } },
 });
 ```
 When adding a new capability, if the server is ready to support it, you need to add the capabilities to
 the `capabilities.zig` file for the `initialize` response to tell the client the capabilities is available :
 ```zig
-pub fn buildCapabilities(trusted_workspace: bool) ServerCapabilities {
-    const parse_only: ServerCapabilities = .{
+pub fn buildCapabilities() ServerCapabilities {
+    return .{
         .textDocumentSync = .{
             .openClose = true,
             .change = @backingInt(ServerCapabilities.TextDocumentSyncKind.incremental),
@@ -175,8 +192,8 @@ pub fn buildCapabilities(trusted_workspace: bool) ServerCapabilities {
 }
 ```
 Here we tell the client that `textDocumentSync` is available in accordance to the LSP specifications data
-structure. Capabilities that need a full build belong in the trusted branch only, matching
-`requires_trust` on their handler.
+structure. Handlers that need a full build declare `requires_check = true` so any
+scheduled check of their document runs before the request.
 
 The `Server` struct holds the state, meaning in has the knowledge of the project files, the
 documentation, the type inference, the syntax, etc. Every handler has access to it. These points of knowledge
@@ -217,25 +234,6 @@ which log build environment activity, syntax/type checking, and server lifecycle
 to the same session log file. Logs are created exclusively with owner-only permissions
 on Unix; existing files and symlinks are never reopened. Transport logs contain
 full document contents.
-
-## Workspace trust
-
-By default, opening or changing a document does not compile it. Formatting,
-folding ranges, and selection ranges remain available; diagnostics and semantic
-features require the client to send this in its `initialize` params:
-
-```json
-"initializationOptions": { "trustedWorkspace": true }
-```
-
-Enable this only after the user trusts the workspace: checking can download URL
-packages and execute compile-time Roc code inside the server. Clients must derive
-trust from their own user-controlled trust mechanism, never repository settings.
-Restart the server when trust changes. Trust applies to the entire server session,
-including every opened document and transitive dependency; use separate sessions
-for untrusted folders. Clients without a trust integration remain in syntax-only
-mode. In that mode the `initialize` response only advertises formatting, folding
-ranges, and selection ranges, and other requests return a trust-required error.
 
 ## Editor examples
 

@@ -9,6 +9,7 @@ const collections = @import("collections");
 const ctx_mod = @import("ctx");
 
 const cache_versioning = @import("cache_versioning.zig");
+const artifacts = @import("artifact_store.zig");
 const CoreCtx = ctx_mod.CoreCtx;
 
 const ModuleEnv = can.ModuleEnv;
@@ -43,15 +44,20 @@ pub const Header = struct {
         InvalidVersionHash,
     };
 
-    /// Verify that the given buffer begins with a valid Header
+    /// Where the data section starts: the header, padded so the data keeps the
+    /// serialization alignment. Writers and readers both use this, so a buffer
+    /// is never checked against one size and sliced at another.
+    pub const data_offset = std.mem.alignForward(usize, @sizeOf(Header), collections.SERIALIZATION_ALIGNMENT.toByteUnits());
+
+    /// Verify that the given buffer begins with a valid Header and holds the
+    /// whole data section it describes.
     pub fn initFromBytes(buf: []align(@alignOf(Header)) u8) InitError!*Header {
-        if (buf.len < @sizeOf(Header)) {
+        if (buf.len < data_offset) {
             return InitError.PartialRead;
         }
 
         const header = @as(*Header, @ptrCast(buf.ptr));
-        const data_start = @sizeOf(Header);
-        const data_end = data_start + header.data_size;
+        const data_end = data_offset + header.data_size;
 
         // The buffer might not contain complete data after the header
         if (buf.len < data_end) {
@@ -104,8 +110,7 @@ pub const CacheModule = struct {
         const total_data_size = writer.total_bytes;
 
         // Allocate cache_data for header + data
-        const header_size = std.mem.alignForward(usize, @sizeOf(Header), SERIALIZATION_ALIGNMENT.toByteUnits());
-        const total_size = header_size + total_data_size;
+        const total_size = Header.data_offset + total_data_size;
         const cache_data = try allocator.alignedAlloc(u8, SERIALIZATION_ALIGNMENT, total_size);
         errdefer allocator.free(cache_data);
 
@@ -121,7 +126,7 @@ pub const CacheModule = struct {
         };
 
         // Consolidate the scattered iovecs into the cache data buffer
-        const data_section = cache_data[header_size..];
+        const data_section = cache_data[Header.data_offset..];
         var offset: usize = 0;
         for (writer.iovecs.items) |iovec| {
             const end = offset + iovec.iov_len;
@@ -134,14 +139,9 @@ pub const CacheModule = struct {
 
     /// Load a cache from memory-mapped data
     pub fn fromMappedMemory(mapped_data: []align(SERIALIZATION_ALIGNMENT.toByteUnits()) const u8) (Allocator.Error || error{ BufferTooSmall, InvalidMagicNumber, CacheVersionHashMismatch })!CacheModule {
-        if (mapped_data.len < @sizeOf(Header)) {
-            return error.BufferTooSmall;
-        }
-
-        const header = @as(*const Header, @ptrCast(mapped_data.ptr));
-
-        // Validate header (including version hash)
-        _ = Header.initFromBytes(@constCast(mapped_data)) catch |err| {
+        // Validates the magic, the version hash, and that the buffer holds the
+        // whole data section.
+        const header = Header.initFromBytes(@constCast(mapped_data)) catch |err| {
             return switch (err) {
                 error.PartialRead => error.BufferTooSmall,
                 error.InvalidMagic => error.InvalidMagicNumber,
@@ -149,13 +149,7 @@ pub const CacheModule = struct {
             };
         };
 
-        // Validate data size
-        const expected_total_size = @sizeOf(Header) + header.data_size;
-        if (mapped_data.len < expected_total_size) return error.BufferTooSmall;
-
-        // Get data section (must be aligned)
-        const header_size = std.mem.alignForward(usize, @sizeOf(Header), SERIALIZATION_ALIGNMENT.toByteUnits());
-        const data = mapped_data[header_size .. header_size + header.data_size];
+        const data = mapped_data[Header.data_offset..][0..header.data_size];
 
         return CacheModule{
             .header = header,
@@ -181,22 +175,29 @@ pub const CacheModule = struct {
         const deserialized_ptr = @as(*ModuleEnv.Serialized, @ptrCast(@alignCast(@constCast(serialized_data.ptr))));
         deserialized_ptr.validate(serialized_data.len) catch return error.CorruptSerializedModuleEnv;
 
-        // Calculate the base address of the serialized data
-        const base_addr = @intFromPtr(serialized_data.ptr);
-
-        // Deserialize the ModuleEnv with mutable types so it can be type-checked further
-        const module_env_ptr: *ModuleEnv = try deserialized_ptr.deserializeWithMutableTypes(base_addr, allocator, source, module_basename);
+        // The env is relocated in place, so its lists borrow this module's data.
+        const module_env_ptr = try allocator.create(ModuleEnv);
+        errdefer allocator.destroy(module_env_ptr);
+        module_env_ptr.* = try deserialized_ptr.deserializeInPlace(@intFromPtr(serialized_data.ptr), allocator, source, module_basename, .sealed);
 
         return module_env_ptr;
     }
 
-    /// Tagged union to represent cache data that can be either memory-mapped or heap-allocated
-    pub const CacheData = union(enum) {
-        mapped: CoreCtx.MappedFile,
-        allocated: []align(SERIALIZATION_ALIGNMENT.toByteUnits()) const u8,
+    /// A loaded cache entry file, memory-mapped or read onto the heap, whose
+    /// payload lies between the file's length prefix and length trailer.
+    pub const CacheData = struct {
+        storage: Storage,
+        /// Which file was loaded, for discarding it when it proves corrupt.
+        stamp: artifacts.Stamp,
 
-        pub fn data(self: CacheData) []align(SERIALIZATION_ALIGNMENT.toByteUnits()) const u8 {
-            return switch (self) {
+        pub const Storage = union(enum) {
+            mapped: CoreCtx.MappedFile,
+            allocated: []align(SERIALIZATION_ALIGNMENT.toByteUnits()) const u8,
+        };
+
+        /// The whole file, its length prefix and trailer included.
+        pub fn file(self: CacheData) []align(SERIALIZATION_ALIGNMENT.toByteUnits()) const u8 {
+            return switch (self.storage) {
                 .mapped => |m| blk: {
                     // Mappings are page-aligned, which satisfies the 16-byte
                     // serialization alignment.
@@ -207,20 +208,52 @@ pub const CacheModule = struct {
             };
         }
 
+        /// The payload: the file between its length prefix and trailer,
+        /// which keeps the file's 16-byte alignment. The file passed the
+        /// length check when it was loaded.
+        pub fn data(self: CacheData) []align(SERIALIZATION_ALIGNMENT.toByteUnits()) const u8 {
+            comptime std.debug.assert(artifacts.length_prefix_len % SERIALIZATION_ALIGNMENT.toByteUnits() == 0);
+            return @alignCast(artifacts.payload(self.file()));
+        }
+
         pub fn deinit(self: CacheData, allocator: Allocator) void {
-            switch (self) {
+            switch (self.storage) {
                 .mapped => |m| m.unmap(),
                 .allocated => |a| allocator.free(a),
             }
         }
-    };
 
-    /// Copy-on-write map `file_path` into a `CacheData.mapped` value, or return
-    /// `null` when `roc_ctx` cannot map it (a virtual filesystem, a target without
-    /// `mmap`, or a missing, empty, or kernel-refused file). A `null` result is
-    /// the caller's cue to read the file onto the heap.
-    pub fn tryMapCacheFile(roc_ctx: CoreCtx, file_path: []const u8) ?CacheData {
-        const mapped = roc_ctx.mapFilePrivate(file_path) orelse return null;
-        return CacheData{ .mapped = mapped };
-    }
+        /// Hand the data to an environment relocated in place inside it, whose
+        /// `deinit` releases it with the allocator that allocated it (the
+        /// environment's), so it must not be released here as well.
+        pub fn intoLoadedEntry(self: CacheData) ModuleEnv.LoadedEntry {
+            return switch (self.storage) {
+                .mapped => |mapped| .{ .bytes = mapped.region, .release = &releaseMapped },
+                .allocated => |allocated| .{ .bytes = @constCast(allocated), .release = &releaseAllocated },
+            };
+        }
+
+        fn releaseMapped(bytes: []align(SERIALIZATION_ALIGNMENT.toByteUnits()) u8, _: Allocator) void {
+            const mapped: CoreCtx.MappedFile = .{ .region = @alignCast(bytes), .file_len = bytes.len };
+            mapped.unmap();
+        }
+
+        fn releaseAllocated(bytes: []align(SERIALIZATION_ALIGNMENT.toByteUnits()) u8, allocator: Allocator) void {
+            allocator.free(bytes);
+        }
+    };
 };
+
+test "fromMappedMemory rejects a buffer that ends before the data section starts" {
+    // A header that claims no data, in a buffer one byte short of the data offset.
+    var buf: [Header.data_offset - 1]u8 align(CacheModule.SERIALIZATION_ALIGNMENT.toByteUnits()) = @splat(0);
+    const header: *Header = @ptrCast(&buf);
+    header.* = .{
+        .magic = CACHE_MAGIC,
+        .version_hash = cache_versioning.module_env_layout,
+        .data_size = 0,
+        .error_count = 0,
+        .warning_count = 0,
+    };
+    try std.testing.expectError(error.BufferTooSmall, CacheModule.fromMappedMemory(&buf));
+}

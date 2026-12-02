@@ -27,7 +27,6 @@ const builtins = @import("builtins");
 const shim_symbols = builtins.shim_symbols;
 const layout = @import("layout");
 const lir = @import("lir");
-const boxy_call_plan = @import("backend").boxy_call_plan;
 const GuardedList = lir.LirStore.GuardedList;
 const CheckedArithmetic = lir.CheckedArithmetic;
 const roc_target = @import("roc_target");
@@ -36,6 +35,7 @@ const CoreCtx = @import("ctx").CoreCtx;
 const LlvmBuilder = @import("vendor_llvm_ir").Builder;
 const SlotLifetimes = @import("SlotLifetimes.zig");
 const ValuePlan = @import("ValuePlan.zig");
+const boxy_runtime = @import("boxy_runtime");
 
 const Allocator = std.mem.Allocator;
 const CFStmtId = lir.CFStmtId;
@@ -248,6 +248,39 @@ const max_wrapper_inline_stmts: usize = 32;
 /// loops exceeds the work it does.
 const max_leaf_inline_stmts: usize = 400;
 
+/// The longest literal a string equality compares inline against constants,
+/// which reads every byte of a string of the literal's length. A longer
+/// literal is compared by the general loop, which stops at the first
+/// difference.
+const max_inline_literal_eq_bytes: usize = 64;
+
+/// One crash block a function shares among the checked operations that fail
+/// with one message. A framed block reads each site's source frames from
+/// phis whose operands accumulate as sites branch to it.
+const SharedCrash = struct {
+    wip: *const LlvmBuilder.WipFunction,
+    msg: []const u8,
+    framed: bool,
+    block: LlvmBuilder.Function.Block.Index,
+    frames_ptr_phi: ?LlvmBuilder.WipFunction.WipPhi = null,
+    frames_len_phi: ?LlvmBuilder.WipFunction.WipPhi = null,
+    frames_ptrs: std.ArrayListUnmanaged(LlvmBuilder.Value) = .empty,
+    frames_lens: std.ArrayListUnmanaged(LlvmBuilder.Value) = .empty,
+    from_blocks: std.ArrayListUnmanaged(LlvmBuilder.Function.Block.Index) = .empty,
+
+    fn deinit(self: *SharedCrash, allocator: std.mem.Allocator) void {
+        self.frames_ptrs.deinit(allocator);
+        self.frames_lens.deinit(allocator);
+        self.from_blocks.deinit(allocator);
+    }
+};
+
+/// A debug scope together with the source file of the code placed in it.
+const DebugFileScope = struct {
+    scope: LlvmBuilder.Metadata,
+    file: collections.OptionalU32,
+};
+
 /// Lowers statement-only LIR procedures to LLVM bitcode.
 pub const MonoLlvmCodeGen = struct {
     pub const Entrypoint = struct {
@@ -261,6 +294,15 @@ pub const MonoLlvmCodeGen = struct {
     /// Per proc, whether it is marked always-inline; see
     /// `computeInlineEverywhere`.
     inline_everywhere: std.ArrayList(bool) = .empty,
+    /// Set when compiling for a wasm platform that reserves low memory, whose
+    /// stack sits above static data where nothing traps an overflow, so
+    /// generated code checks the stack bounds; see `emitStackCheck`.
+    stack_checks: bool = false,
+    /// Per proc, whether its body checks the stack bounds; see
+    /// `computeStackCheckProcs`.
+    stack_check_procs: std.ArrayList(bool) = .empty,
+    /// The declarations a stack-bound check names in the current module.
+    stack_check_decls: ?StackCheckDecls = null,
     target: std.Target,
     triple: []const u8,
     data_layout: []const u8,
@@ -270,10 +312,6 @@ pub const MonoLlvmCodeGen = struct {
     /// linker, or the compiler itself after loading the object in-process.
     program_kind: ProgramKind = .in_process,
     store: *const lir.LirStore,
-    erased_arg_desc_offsets: []const lir.LIR.ErasedArgDescOffset,
-    erased_arg_desc_params: []const lir.LIR.ErasedArgDescParam,
-    /// Exact dense LIR proc ids reachable through Boxy method slots.
-    boxy_worker_procs: []const LirProcSpecId,
 
     /// Layout store for resolving composite type layouts (records, tuples).
     /// Set by the evaluator before calling generateCode.
@@ -288,8 +326,6 @@ pub const MonoLlvmCodeGen = struct {
     args_ptr_arg: ?LlvmBuilder.Value = null,
     capture_ptr_arg: ?LlvmBuilder.Value = null,
     reuse_ptr_arg: ?LlvmBuilder.Value = null,
-    ret_desc_ptr_arg: ?LlvmBuilder.Value = null,
-    current_runtime_ret_desc: ?LocalId = null,
     current_ret_layout: layout.Idx = .zst,
     /// Source statement whose machine instructions are currently being emitted.
     /// Default-platform crash lowering consumes its explicit inline-scope chain.
@@ -324,6 +360,29 @@ pub const MonoLlvmCodeGen = struct {
     /// Where the erased-callable procedure being compiled keeps whether the
     /// erased-call runtime invoked it, when its body reads that.
     caller_drives_flag: ?LlvmBuilder.Value = null,
+    /// The address of the pending cell of the procedure being compiled
+    /// (`LirProcSpec.uses_pending_cell`).
+    pending_cell: ?LlvmBuilder.Value = null,
+    /// The `result` dynamic local of the procedure being compiled, when its
+    /// result is dynamic (`LirProcSpec.dyn_result`).
+    current_dyn_result: ?LocalId = null,
+    /// The tail carry the procedure being compiled receives, when it takes
+    /// one (`LirProcSpec.takesTailCarry`).
+    current_carry: ?LlvmBuilder.Value = null,
+    /// The frame locals of the procedure being compiled, whose `frame`
+    /// dynamic locals `frame_alloc` places.
+    current_frame_locals: LocalSpan = LocalSpan.empty(),
+    /// The runs of `frame` dynamic locals of the procedure being compiled
+    /// that share a descriptor, in the order `frame_slots` holds their
+    /// address slots (`allocFrameSlots`).
+    frame_runs: std.ArrayListUnmanaged(FrameRun) = .empty,
+    /// One address slot per `frame` dynamic local of the procedure being
+    /// compiled, in run order.
+    frame_slots: LlvmBuilder.Value = .none,
+    /// The `frame_callable` dynamic locals of the procedure being compiled,
+    /// whose storage `frame_alloc` places after the runs (design.md "Frame
+    /// Callables").
+    frame_callable_locals: std.ArrayListUnmanaged(LocalId) = .empty,
     /// Group storage this function allocated to enter other groups, and the
     /// function those slots belong to.
     tail_scratch_slots: std.ArrayList(?LlvmBuilder.Value) = .empty,
@@ -344,6 +403,10 @@ pub const MonoLlvmCodeGen = struct {
     /// so the argument local's own slot address never escapes into the call.
     /// Follows `wip`: saved and restored wherever the active function swaps.
     rc_arg_scratch: ?LlvmBuilder.Value = null,
+    /// While a `decref_queued` helper's body is emitted: the drop queue it
+    /// received, which it passes to each `decref_queued` child and each
+    /// queued teardown. Null in every other body, which passes a null queue.
+    rc_queue_arg: ?LlvmBuilder.Value = null,
     /// Shims that give cold-path builtin calls the preserve_most convention,
     /// indexed by `BuiltinSymbol`. See `emitBuiltinCall`.
     cold_shims: [builtin_symbol_count]?ColdShim = @splat(null),
@@ -352,6 +415,7 @@ pub const MonoLlvmCodeGen = struct {
     cold_depth: u32 = 0,
     static_bytes: std.StringHashMap(LlvmBuilder.Value),
     static_refcounted_backings: collections.DenseMap(u32, LlvmBuilder.Value),
+    output_backings: ?Base.StringLiteral.OutputBackings = null,
     static_data_globals: std.AutoHashMap(u32, LlvmBuilder.Value),
     /// In-process consumers supply a relocated image that outlives execution.
     /// Object emission leaves this null and uses linker-visible data symbols.
@@ -365,26 +429,14 @@ pub const MonoLlvmCodeGen = struct {
     /// opaque copy from a linker symbol.
     static_data_exports: []const lir.Program.StaticDataExport = &.{},
     static_data_export_rows: std.AutoHashMap(u32, u32),
+    /// Self-contained objects own their entire frozen graph instead of
+    /// referring to a separately linked readonly-data object.
+    embed_static_data: bool = false,
     /// External declarations of readonly-object symbols, by name, so a
     /// symbol referenced from several constants is declared once.
     static_data_symbols: std.StringHashMap(LlvmBuilder.Constant),
     /// Distinguishes callable exports from independent modules in one JIT library.
     static_symbol_prefix: []const u8 = "",
-    /// Emit an object-cache pack's object: every procedure and helper is
-    /// internal to the object, each constant is weak data under its content
-    /// name (`pack_data_names`), and each entrypoint is a weak C-ABI entry,
-    /// so the object links beside the program and beside other packs'
-    /// objects, which may define the same entries and constants.
-    object_cache_pack: bool = false,
-    /// By static-data export row, the content name an object-cache pack's
-    /// object defines each export under (`ProcArtifact.ContentNames.
-    /// initObjectData`); a host-visible export keeps its own name and stays
-    /// internal to the object.
-    pack_data_names: []const []const u8 = &.{},
-    /// The variable defining each static-data export of an object-cache
-    /// pack, by export row, declared before any procedure and initialized
-    /// once every procedure its code pointers name is declared.
-    pack_data_variables: std.ArrayList(LlvmBuilder.Variable.Index) = .empty,
     runtime_error_func: ?LlvmBuilder.Function.Index = null,
     rc_helpers: std.AutoHashMap(u64, RcHelperEntry),
     /// Atomic helpers required by relocations in the separately emitted
@@ -394,14 +446,15 @@ pub const MonoLlvmCodeGen = struct {
     /// external linkage under the symbol ABI; the rest stay internal so the
     /// LLVM pipeline can see every call site and specialize across them.
     static_data_procs: []const LirProcSpecId = &.{},
-    boxy_capture_drop_helpers: std.AutoHashMap(u64, BoxyCaptureDropHelper),
-    boxy_dict_thunks: collections.DenseMap(u32, LlvmBuilder.Function.Index),
     join_points: collections.DenseMap(u32, JoinInfo),
     compiled_joins: collections.DenseMap(u32, void),
     stmt_incoming_counts: collections.DenseMap(u32, u32),
     /// The current procedure's slot lifetime markers.
     slot_lifetimes: SlotLifetimes,
     stmt_entry_blocks: collections.DenseMap(u32, LlvmBuilder.Function.Block.Index),
+    /// The join body being entered in its own block, which is also the entry
+    /// block of that statement when other paths arrive at it.
+    entering_join_body: ?CFStmtId = null,
     /// Store-indexed statement marks for one statement-graph walk at a time:
     /// a statement is visited when its mark equals `stmt_visit_epoch`.
     stmt_visit_marks: std.ArrayList(u32) = .empty,
@@ -422,6 +475,11 @@ pub const MonoLlvmCodeGen = struct {
     local_slots: []LocalSlot = &.{},
     /// The current procedure's local representations (see `ValuePlan`).
     value_plan: ValuePlan,
+    /// The active procedure's one array of `str_from_parts` operands, sized
+    /// for its largest concatenation, once a concatenation needs it. Each
+    /// concatenation's builtin reads its parts before returning, so every
+    /// concatenation in the procedure reuses the same frame bytes.
+    str_parts_slot: ?LlvmBuilder.Value = null,
     /// By local id, the current definition of each SSA local. Rows are set
     /// from the procedure's own plan and cleared from its SSA inventory.
     local_value_storage: std.ArrayList(LocalValue) = .empty,
@@ -452,6 +510,9 @@ pub const MonoLlvmCodeGen = struct {
     /// materializing one changes the map.
     deferred_str_capture_scratch: std.ArrayList(LocalId) = .empty,
     string_counter: u32 = 0,
+    /// The crash block each function under construction shares among its
+    /// checked operations that fail with one message (`emitCrashIf`).
+    shared_crashes: std.ArrayListUnmanaged(SharedCrash) = .empty,
     /// When true the module is built with DWARF debug info: a compile unit,
     /// one subprogram per proc, and per-statement line locations from the
     /// LIR store's source-location tables.
@@ -467,6 +528,9 @@ pub const MonoLlvmCodeGen = struct {
     /// Synthetic default-platform apps preserve source proc names and local
     /// debug locations for crash and stack-overflow diagnostics.
     enable_default_platform_diagnostics: bool = false,
+    /// What LLVM optimizes this module's functions for, which decides the
+    /// inlining attributes they carry (`addInliningAttrs`).
+    optimization: Optimization = .speed,
     /// Translates to DW_AT_producer for the compile unit (in DWARF). Users of
     /// this module for codegen should set the value (with the following format)
     /// so that it carries the compiler version:
@@ -480,7 +544,7 @@ pub const MonoLlvmCodeGen = struct {
     debug_enums_fwd_ref: LlvmBuilder.Metadata.Optional = .none,
     debug_globals_fwd_ref: LlvmBuilder.Metadata.Optional = .none,
     current_subprogram: LlvmBuilder.Metadata.Optional = .none,
-    current_debug_file: u32 = SourceLoc.no_file,
+    current_debug_file: collections.OptionalU32 = .none,
     /// The current procedure's source line, where SSA locals' debug values
     /// are placed when their defining statement is in an inline scope.
     current_proc_line: u32 = 0,
@@ -489,11 +553,11 @@ pub const MonoLlvmCodeGen = struct {
     /// call-site scope is that procedure's concrete `DISubprogram`.
     debug_inline_subprograms: std.AutoHashMap(u32, LlvmBuilder.Metadata),
     debug_inline_callsites: std.AutoHashMap(u32, LlvmBuilder.Metadata),
+    /// Lexical blocks that put a scope's code from another source file under
+    /// that file (see `debugScopeInFile`), cleared with the inline scopes.
+    debug_file_scopes: std.AutoHashMap(DebugFileScope, LlvmBuilder.Metadata),
     /// Debug type metadata per layout index, memoized per module build.
     debug_types: std.AutoHashMap(u32, LlvmBuilder.Metadata),
-    /// Set as soon as this module lowers a Boxy operation. Linked entrypoints
-    /// use it to initialize the sidecar runtime.
-    boxy_runtime_used: bool = false,
 
     /// Errors reported while building LLVM IR.
     pub const Error = error{
@@ -525,12 +589,10 @@ pub const MonoLlvmCodeGen = struct {
 
     /// Who runs the module.
     pub const ProgramKind = enum {
-        /// A platform program: entrypoints follow the platform's C ABI and
-        /// the boxy runtime is installed from the embedded sidecar.
+        /// A platform program: entrypoints follow the platform's C ABI.
         platform,
         /// An object the compiler loads in-process: entrypoints take the
-        /// internal (ret_ptr, args_ptr) convention and the evaluator installs
-        /// the boxy runtime before calling in.
+        /// internal (ret_ptr, args_ptr) convention.
         in_process,
     };
 
@@ -546,6 +608,15 @@ pub const MonoLlvmCodeGen = struct {
                 .crashed => shim_symbols.roc_crashed,
             };
         }
+    };
+
+    /// A run of `frame` dynamic locals sharing one descriptor local, whose
+    /// address slots are `count` consecutive entries of `frame_slots` from
+    /// `start`.
+    const FrameRun = struct {
+        desc: LocalId,
+        start: u32,
+        count: u32,
     };
 
     const LocalSlot = struct {
@@ -578,11 +649,6 @@ pub const MonoLlvmCodeGen = struct {
         phis: []LlvmBuilder.WipFunction.WipPhi = &.{},
         blocks: std.ArrayList(LlvmBuilder.Function.Block.Index) = .empty,
         values: std.ArrayList(LlvmBuilder.Value) = .empty,
-    };
-
-    const BoxyListElementDesc = struct {
-        elem_layout: layout.Idx,
-        desc: lir.LIR.BoxyDescRef,
     };
 
     const JoinInfo = struct {
@@ -622,13 +688,6 @@ pub const MonoLlvmCodeGen = struct {
         compiled: bool = false,
     };
 
-    const BoxyCaptureDropHelper = struct {
-        capture_layout: layout.Idx,
-        desc_field_offset: u32,
-        function: LlvmBuilder.Function.Index,
-        compiled: bool = false,
-    };
-
     const ArgOrder = struct {
         index: usize,
         alignment: u32,
@@ -644,9 +703,6 @@ pub const MonoLlvmCodeGen = struct {
     pub fn init(
         allocator: Allocator,
         store: *const lir.LirStore,
-        erased_arg_desc_offsets: []const lir.LIR.ErasedArgDescOffset,
-        erased_arg_desc_params: []const lir.LIR.ErasedArgDescParam,
-        boxy_worker_procs: []const LirProcSpecId,
     ) MonoLlvmCodeGen {
         return .{
             .allocator = allocator,
@@ -654,9 +710,6 @@ pub const MonoLlvmCodeGen = struct {
             .triple = getLlvmTriple(builtin.target),
             .data_layout = getLlvmDataLayout(builtin.target),
             .store = store,
-            .erased_arg_desc_offsets = erased_arg_desc_offsets,
-            .erased_arg_desc_params = erased_arg_desc_params,
-            .boxy_worker_procs = boxy_worker_procs,
             .proc_registry = collections.DenseMap(u32, LlvmBuilder.Function.Index).init(allocator),
             .fast_registry = collections.DenseMap(u32, LlvmBuilder.Function.Index).init(allocator),
             .hosted_abi_arena = Base.SingleThreadArena.init(allocator),
@@ -667,8 +720,6 @@ pub const MonoLlvmCodeGen = struct {
             .static_data_export_rows = std.AutoHashMap(u32, u32).init(allocator),
             .static_data_symbols = std.StringHashMap(LlvmBuilder.Constant).init(allocator),
             .rc_helpers = std.AutoHashMap(u64, RcHelperEntry).init(allocator),
-            .boxy_capture_drop_helpers = std.AutoHashMap(u64, BoxyCaptureDropHelper).init(allocator),
-            .boxy_dict_thunks = collections.DenseMap(u32, LlvmBuilder.Function.Index).init(allocator),
             .join_points = collections.DenseMap(u32, JoinInfo).init(allocator),
             .compiled_joins = collections.DenseMap(u32, void).init(allocator),
             .deferred_str_captures = collections.DenseMap(LocalId, DeferredStrCapture).init(allocator),
@@ -680,6 +731,7 @@ pub const MonoLlvmCodeGen = struct {
             .stmt_entry_blocks = collections.DenseMap(u32, LlvmBuilder.Function.Block.Index).init(allocator),
             .debug_inline_subprograms = std.AutoHashMap(u32, LlvmBuilder.Metadata).init(allocator),
             .debug_inline_callsites = std.AutoHashMap(u32, LlvmBuilder.Metadata).init(allocator),
+            .debug_file_scopes = std.AutoHashMap(DebugFileScope, LlvmBuilder.Metadata).init(allocator),
             .debug_types = std.AutoHashMap(u32, LlvmBuilder.Metadata).init(allocator),
         };
     }
@@ -688,12 +740,9 @@ pub const MonoLlvmCodeGen = struct {
     pub fn initWithTarget(
         allocator: Allocator,
         store: *const lir.LirStore,
-        erased_arg_desc_offsets: []const lir.LIR.ErasedArgDescOffset,
-        erased_arg_desc_params: []const lir.LIR.ErasedArgDescParam,
-        boxy_worker_procs: []const LirProcSpecId,
         target: std.Target,
     ) MonoLlvmCodeGen {
-        var self = init(allocator, store, erased_arg_desc_offsets, erased_arg_desc_params, boxy_worker_procs);
+        var self = init(allocator, store);
         self.target = target;
         self.triple = getLlvmTriple(target);
         self.data_layout = getLlvmDataLayout(target);
@@ -704,14 +753,11 @@ pub const MonoLlvmCodeGen = struct {
     pub fn initForLinkedObject(
         allocator: Allocator,
         store: *const lir.LirStore,
-        erased_arg_desc_offsets: []const lir.LIR.ErasedArgDescOffset,
-        erased_arg_desc_params: []const lir.LIR.ErasedArgDescParam,
-        boxy_worker_procs: []const LirProcSpecId,
         target: std.Target,
     ) MonoLlvmCodeGen {
         // Linked objects import the runtime and hosted symbols the platform
         // host defines.
-        var self = initWithTarget(allocator, store, erased_arg_desc_offsets, erased_arg_desc_params, boxy_worker_procs, target);
+        var self = initWithTarget(allocator, store, target);
         self.builtin_symbol_mode = .native_object;
         self.proc_symbol_mode = .lir_symbol;
         self.program_kind = .platform;
@@ -720,7 +766,12 @@ pub const MonoLlvmCodeGen = struct {
 
     /// Releases backend-owned scratch maps.
     pub fn deinit(self: *MonoLlvmCodeGen) void {
+        for (self.shared_crashes.items) |*shared| shared.deinit(self.allocator);
+        self.shared_crashes.deinit(self.allocator);
+        self.frame_runs.deinit(self.allocator);
+        self.frame_callable_locals.deinit(self.allocator);
         self.inline_everywhere.deinit(self.allocator);
+        self.stack_check_procs.deinit(self.allocator);
         self.local_slot_storage.deinit(self.allocator);
         self.value_plan.deinit();
         self.local_value_storage.deinit(self.allocator);
@@ -732,6 +783,7 @@ pub const MonoLlvmCodeGen = struct {
         self.deferred_str_captures.deinit();
         self.deferred_str_capture_scratch.deinit(self.allocator);
         self.debug_types.deinit();
+        self.debug_file_scopes.deinit();
         self.debug_inline_callsites.deinit();
         self.debug_inline_subprograms.deinit();
         self.proc_registry.deinit();
@@ -748,14 +800,12 @@ pub const MonoLlvmCodeGen = struct {
         self.clearStaticBytes();
         self.static_bytes.deinit();
         self.static_refcounted_backings.deinit();
+        if (self.output_backings) |*pool| pool.deinit(self.allocator);
         self.static_data_globals.deinit();
         self.static_data_export_rows.deinit();
         self.clearStaticDataSymbols();
         self.static_data_symbols.deinit();
-        self.pack_data_variables.deinit(self.allocator);
         self.rc_helpers.deinit();
-        self.boxy_capture_drop_helpers.deinit();
-        self.boxy_dict_thunks.deinit();
         self.join_points.deinit();
         self.compiled_joins.deinit();
         self.stmt_incoming_counts.deinit();
@@ -781,11 +831,11 @@ pub const MonoLlvmCodeGen = struct {
         self.cold_depth = 0;
         self.clearStaticBytes();
         self.static_refcounted_backings.clearRetainingCapacity();
+        if (self.output_backings) |*pool| pool.deinit(self.allocator);
+        self.output_backings = null;
         self.static_data_globals.clearRetainingCapacity();
         self.clearStaticDataSymbols();
         self.rc_helpers.clearRetainingCapacity();
-        self.boxy_capture_drop_helpers.clearRetainingCapacity();
-        self.boxy_dict_thunks.clearRetainingCapacity();
         self.join_points.clearRetainingCapacity();
         self.compiled_joins.clearRetainingCapacity();
         self.stmt_incoming_counts.clearRetainingCapacity();
@@ -796,12 +846,13 @@ pub const MonoLlvmCodeGen = struct {
         self.debug_enums_fwd_ref = .none;
         self.debug_globals_fwd_ref = .none;
         self.current_subprogram = .none;
-        self.current_debug_file = SourceLoc.no_file;
+        self.current_debug_file = .none;
         self.current_source_stmt = null;
         self.debug_inline_subprograms.clearRetainingCapacity();
         self.debug_inline_callsites.clearRetainingCapacity();
+        self.debug_file_scopes.clearRetainingCapacity();
         self.debug_types.clearRetainingCapacity();
-        self.boxy_runtime_used = false;
+        self.stack_check_decls = null;
     }
 
     fn clearStaticDataSymbols(self: *MonoLlvmCodeGen) void {
@@ -1001,6 +1052,9 @@ pub const MonoLlvmCodeGen = struct {
                 \\_start:
                 \\    mov %rsp, %rbx
                 \\    and $-16, %rsp
+                \\    mov (%rbx), %rdi
+                \\    lea 8(%rbx), %rsi
+                \\    call {s}
                 \\    call {s}
                 \\    mov (%rbx), %rdi
                 \\    lea 8(%rbx), %rsi
@@ -1011,7 +1065,7 @@ pub const MonoLlvmCodeGen = struct {
                 \\    ud2
                 \\.size _start, .-_start
                 \\
-            , .{ shim_symbols.roc_default_runtime_init, shim_symbols.roc_shim_default_main }) catch return error.OutOfMemory;
+            , .{ shim_symbols.roc_default_linux_relocate, shim_symbols.roc_default_runtime_init, shim_symbols.roc_shim_default_main }) catch return error.OutOfMemory;
         } else if (self.target.cpu.arch == .aarch64) {
             w.print(
                 \\.text
@@ -1019,6 +1073,9 @@ pub const MonoLlvmCodeGen = struct {
                 \\.type _start,%function
                 \\_start:
                 \\    mov x19, sp
+                \\    ldr x0, [x19]
+                \\    add x1, x19, #8
+                \\    bl {s}
                 \\    bl {s}
                 \\    ldr x0, [x19]
                 \\    add x1, x19, #8
@@ -1028,7 +1085,7 @@ pub const MonoLlvmCodeGen = struct {
                 \\    brk #0
                 \\.size _start, .-_start
                 \\
-            , .{ shim_symbols.roc_default_runtime_init, shim_symbols.roc_shim_default_main }) catch return error.OutOfMemory;
+            , .{ shim_symbols.roc_default_linux_relocate, shim_symbols.roc_default_runtime_init, shim_symbols.roc_shim_default_main }) catch return error.OutOfMemory;
         } else {
             return error.CompilationFailed;
         }
@@ -1090,15 +1147,19 @@ pub const MonoLlvmCodeGen = struct {
             if (self.target.ofmt == .elf) try self.embedGdbScript(builder);
         }
 
-        if (self.object_cache_pack) try self.declarePackStaticData();
         const procs = self.store.getProcSpecs();
-        try self.compileAllProcSpecs(procs);
-        if (self.object_cache_pack) try self.initializePackStaticData();
+        const frozen_globals = if (self.embed_static_data) try self.declareFrozenData() else &.{};
+        defer if (self.embed_static_data) self.allocator.free(frozen_globals);
+        try self.compileProcSpecs(procs, entrypoints);
+        for (frozen_globals, self.static_data_exports[0..frozen_globals.len]) |variable, data_export| {
+            const initializer = (try self.frozenExportConstant(data_export)) orelse
+                llvmInvariantFmt("materialized frozen data must have an LLVM constant representation", .{});
+            variable.setInitializer(initializer, builder) catch return error.OutOfMemory;
+        }
         for (self.static_data_rc_helpers) |helper_key| {
             _ = try self.declareRcHelper(helper_key, .atomic);
         }
         try self.compilePendingRcHelpers();
-        try self.compilePendingBoxyCaptureDropHelpers();
         try self.compilePendingColdShims();
 
         for (entrypoints) |entrypoint| {
@@ -1231,10 +1292,10 @@ pub const MonoLlvmCodeGen = struct {
                 allocated_name = symbol_name;
                 break :blk symbol_name;
             };
-            const file = if (loc.file == SourceLoc.no_file or loc.file >= self.store.sourceFileCount())
+            const file = if (loc.file.get()) |file_index| (if (file_index >= self.store.sourceFileCount())
                 ""
             else
-                self.store.sourceFileName(loc.file);
+                self.store.sourceFileName(file_index)) else "";
 
             const name_ptr = (try self.staticBytes(name)).toConst().?;
             const file_ptr = (try self.staticBytes(file)).toConst().?;
@@ -1282,15 +1343,62 @@ pub const MonoLlvmCodeGen = struct {
 
     /// DIFile metadata for one source file table entry (interned by the
     /// builder, so repeated calls are cheap).
-    fn debugFileFor(self: *MonoLlvmCodeGen, builder: *LlvmBuilder, file: u32) Error!LlvmBuilder.Metadata {
-        const name = if (file == SourceLoc.no_file)
-            "<roc-generated>"
+    fn debugFileFor(self: *MonoLlvmCodeGen, builder: *LlvmBuilder, file: collections.OptionalU32) Error!LlvmBuilder.Metadata {
+        const name = if (file.get()) |file_index|
+            self.store.sourceFileName(file_index)
         else
-            self.store.sourceFileName(file);
+            "<roc-generated>";
         return builder.debugFile(
             builder.metadataString(name) catch return error.OutOfMemory,
             builder.metadataString(".") catch return error.OutOfMemory,
         ) catch return error.OutOfMemory;
+    }
+
+    /// Gives the generated function under construction an artificial
+    /// subprogram and puts its instructions at line 0 in it. LLVM keeps the
+    /// locations of inlined code only in callers that have a subprogram, so
+    /// every generated function that calls Roc procs needs one.
+    fn beginGeneratedFunctionDebugInfo(
+        self: *MonoLlvmCodeGen,
+        name: LlvmBuilder.Metadata.String,
+        linkage_name: LlvmBuilder.Metadata.String,
+        loc: SourceLoc,
+    ) Error!void {
+        const builder, const wip = try self.builderAndWip();
+        if (wip.strip) return;
+        const compile_unit = self.debug_compile_unit.unwrap() orelse return;
+        const line = if (loc.hasLocation()) loc.line else 0;
+        const func = wip.function;
+        const subprogram = builder.debugSubprogram(
+            try self.debugFileFor(builder, loc.file),
+            name,
+            linkage_name,
+            line,
+            line,
+            builder.debugSubroutineType(null) catch return error.OutOfMemory,
+            .{
+                .di_flags = .{ .Artificial = true },
+                .sp_flags = .{
+                    .Definition = true,
+                    .LocalToUnit = func.ptrConst(builder).global.ptrConst(builder).linkage == .internal,
+                },
+            },
+            compile_unit,
+        ) catch return error.OutOfMemory;
+        func.setSubprogram(subprogram, builder);
+        wip.debug_location = .{ .location = .{
+            .line = 0,
+            .column = 0,
+            .scope = subprogram.toOptional(),
+            .inlined_at = .none,
+        } };
+    }
+
+    fn beginEntrypointWrapperDebugInfo(self: *MonoLlvmCodeGen, symbol_name: []const u8, entry_proc: LirProcSpecId) Error!void {
+        const builder = self.builder orelse return error.CompilationFailed;
+        if (builder.strip) return;
+        const name = builder.metadataString(symbol_name) catch return error.OutOfMemory;
+        try self.beginGeneratedFunctionDebugInfo(name, name, self.store.procLoc(entry_proc));
     }
 
     fn procDebugName(
@@ -1299,10 +1407,8 @@ pub const MonoLlvmCodeGen = struct {
         proc_id: LirProcSpecId,
         proc: LirProcSpec,
     ) Error!LlvmBuilder.Metadata.String {
-        if (self.enable_default_platform_diagnostics) {
-            if (self.store.procDebugName(proc_id)) |name| {
-                return builder.metadataString(name) catch return error.OutOfMemory;
-            }
+        if (self.store.procDebugName(proc_id)) |name| {
+            return builder.metadataString(name) catch return error.OutOfMemory;
         }
         return try self.procSymbolDebugName(builder, proc_id, proc);
     }
@@ -1390,6 +1496,7 @@ pub const MonoLlvmCodeGen = struct {
     ) Error!DebugTypeStep {
         const lay = self.layoutValue(frame.idx);
         switch (lay.tag) {
+            .dynamic => return .{ .done = try self.buildDebugType(builder, frame.idx, null) },
             .box, .ptr, .list => {
                 const elem = component orelse return .{ .component = lay.getIdx() };
                 return .{ .done = try self.buildDebugType(builder, frame.idx, elem) };
@@ -1434,7 +1541,7 @@ pub const MonoLlvmCodeGen = struct {
                     builder.metadataTuple(frame.members.items) catch return error.OutOfMemory,
                 ) catch return error.OutOfMemory };
             },
-            .scalar, .box_of_zst, .erased_box, .list_of_zst, .tag_union, .closure, .erased_callable, .zst, .hole => return .{ .done = try self.buildDebugType(builder, frame.idx, null) },
+            .scalar, .box_of_zst, .list_of_zst, .tag_union, .closure, .erased_callable, .zst, .hole => return .{ .done = try self.buildDebugType(builder, frame.idx, null) },
         }
     }
 
@@ -1584,7 +1691,7 @@ pub const MonoLlvmCodeGen = struct {
                     ) catch return error.OutOfMemory,
                 }
             },
-            .box, .box_of_zst, .erased_box => {
+            .box, .box_of_zst => {
                 const elem_ty: ?LlvmBuilder.Metadata = if (lay.tag == .box) elem.? else null;
                 return builder.debugPointerType(
                     builder.metadataString("Box") catch return error.OutOfMemory,
@@ -1597,7 +1704,7 @@ pub const MonoLlvmCodeGen = struct {
                     0,
                 ) catch return error.OutOfMemory;
             },
-            .ptr => {
+            .ptr, .dynamic => {
                 const elem_ty = elem.?;
                 return builder.debugPointerType(
                     builder.metadataString("Ptr") catch return error.OutOfMemory,
@@ -1668,7 +1775,7 @@ pub const MonoLlvmCodeGen = struct {
                     .erased_callable => "ErasedCallable",
                     .zst => "Unit",
                     .hole => "hole",
-                    .scalar, .box, .box_of_zst, .erased_box, .list, .list_of_zst, .struct_, .tag_union, .ptr => unreachable, // the enclosing prong matched only closure, erased_callable, zst, and hole
+                    .scalar, .box, .box_of_zst, .list, .list_of_zst, .struct_, .tag_union, .ptr, .dynamic => unreachable, // the enclosing prong matched only closure, erased_callable, zst, and hole
                 };
                 return builder.debugStructType(
                     builder.metadataString(name) catch return error.OutOfMemory,
@@ -1734,8 +1841,13 @@ pub const MonoLlvmCodeGen = struct {
 
     /// Declares and compiles every procedure in dependency-index order.
     pub fn compileAllProcSpecs(self: *MonoLlvmCodeGen, procs: []const LirProcSpec) Error!void {
+        try self.compileProcSpecs(procs, &.{});
+    }
+
+    fn compileProcSpecs(self: *MonoLlvmCodeGen, procs: []const LirProcSpec, entrypoints: []const Entrypoint) Error!void {
         try self.ensureLocalScratch();
-        try self.computeInlineEverywhere(procs);
+        try self.computeInlineEverywhere(procs, entrypoints);
+        if (self.stack_checks) try self.computeStackCheckProcs(procs);
         try self.computeTailScratch(procs);
         const order = try self.procEmitOrder(procs);
         defer self.allocator.free(order);
@@ -1747,9 +1859,6 @@ pub const MonoLlvmCodeGen = struct {
         if (self.usesTailDrivers()) try self.emitTailDrivers(procs, order);
         try self.declareRuntimeErrorHelper();
         try self.compileRuntimeErrorHelper();
-        // A Boxy runtime entry body registers every worker's dispatch thunk,
-        // so the thunks exist before any body is compiled.
-        try self.generateBoxyDictProcThunks();
         for (order) |i| {
             const proc = procs[i];
             if (proc.is_static_initializer) continue;
@@ -1765,122 +1874,7 @@ pub const MonoLlvmCodeGen = struct {
     fn procEmitOrder(self: *MonoLlvmCodeGen, procs: []const LirProcSpec) Error![]u32 {
         const order = self.allocator.alloc(u32, procs.len) catch return error.OutOfMemory;
         for (order, 0..) |*index, i| index.* = @intCast(i);
-        if (self.object_cache_pack) {
-            std.mem.sort(u32, order, procs, struct {
-                fn lessThan(all: []const LirProcSpec, lhs: u32, rhs: u32) bool {
-                    return switch (std.mem.order(u8, &all[lhs].identity.bytes, &all[rhs].identity.bytes)) {
-                        .lt => true,
-                        .gt => false,
-                        .eq => lhs < rhs,
-                    };
-                }
-            }.lessThan);
-        }
         return order;
-    }
-
-    fn generateBoxyDictProcThunks(self: *MonoLlvmCodeGen) Error!void {
-        for (self.boxy_worker_procs) |proc_id| {
-            const proc = self.store.getProcSpec(proc_id);
-            if (proc.is_static_initializer or proc.abi == .erased_callable or proc.hosted != null or proc.body == null) {
-                llvmInvariantFmt("boxy worker proc {d} had a non-worker procedure shape", .{@backingInt(proc_id)});
-            }
-            try self.generateBoxyDictProcThunk(proc_id, proc);
-        }
-    }
-
-    fn generateBoxyDictProcThunk(self: *MonoLlvmCodeGen, proc_id: LirProcSpecId, proc: LirProcSpec) Error!void {
-        const builder = self.builder orelse return error.CompilationFailed;
-        const ptr_ty = try self.ptrType();
-        const fn_ty = builder.fnType(.void, &.{ ptr_ty, ptr_ty, ptr_ty }, .normal) catch return error.OutOfMemory;
-        const name = builder.strtabStringFmt("roc_boxy_dict_thunk_{d}", .{@backingInt(proc_id)}) catch return error.OutOfMemory;
-        const func = builder.addFunction(fn_ty, name, .default) catch return error.OutOfMemory;
-        func.setLinkage(.internal, builder);
-        var attrs: LlvmBuilder.FunctionAttributes.Wip = .{};
-        defer attrs.deinit(builder);
-        try self.addGeneratedFunctionStackProbeAttrs(&attrs);
-        func.setAttributes(attrs.finish(builder) catch return error.OutOfMemory, builder);
-        try self.boxy_dict_thunks.put(@backingInt(proc_id), func);
-
-        const outer_wip = self.wip;
-        const outer_ret = self.ret_ptr_arg;
-        const outer_args = self.args_ptr_arg;
-        const outer_capture = self.capture_ptr_arg;
-        const outer_ret_desc_ptr = self.ret_desc_ptr_arg;
-        const outer_runtime_ret_desc = self.current_runtime_ret_desc;
-        const outer_ret_layout = self.current_ret_layout;
-        const outer_slots = self.local_slots;
-        defer {
-            self.wip = outer_wip;
-            self.ret_ptr_arg = outer_ret;
-            self.args_ptr_arg = outer_args;
-            self.capture_ptr_arg = outer_capture;
-            self.ret_desc_ptr_arg = outer_ret_desc_ptr;
-            self.current_runtime_ret_desc = outer_runtime_ret_desc;
-            self.current_ret_layout = outer_ret_layout;
-            self.local_slots = outer_slots;
-        }
-
-        var wip = LlvmBuilder.WipFunction.init(builder, .{ .function = func, .strip = true }) catch return error.OutOfMemory;
-        defer wip.deinit();
-        self.wip = &wip;
-        self.ret_ptr_arg = wip.arg(1);
-        self.args_ptr_arg = wip.arg(0);
-        self.capture_ptr_arg = null;
-        self.ret_desc_ptr_arg = null;
-        self.current_runtime_ret_desc = null;
-        self.current_ret_layout = proc.ret_layout;
-        self.local_slots = &.{};
-
-        const entry = wip.block(0, "entry") catch return error.OutOfMemory;
-        wip.cursor = .{ .block = entry };
-        const params = self.store.getLocalSpan(proc.args);
-        const arg_layouts = try self.procArgLayouts(proc, .all);
-        defer self.allocator.free(arg_layouts);
-        const offsets = try self.computeArgOffsets(arg_layouts, true);
-        defer self.allocator.free(offsets);
-        const args_buf = try self.allocArgBuffer(arg_layouts, true);
-        const raw_args = wip.arg(0);
-        for (0..params.len) |i| {
-            const size = self.layoutDataSize(arg_layouts[i]);
-            if (size == 0) continue;
-            const source_ptr = try self.loadPointer(try self.offsetPtr(raw_args, @intCast(i * self.targetWordSize())));
-            try self.copyBytes(try self.offsetPtr(args_buf, offsets[i]), source_ptr, size, self.alignmentForLayout(arg_layouts[i]));
-        }
-
-        const proc_fn = self.proc_registry.get(@backingInt(proc_id)) orelse return error.CompilationFailed;
-        const runtime_out_desc = if (proc.runtime_ret_desc != null)
-            try self.boxyOutDescPtr("dict_thunk_runtime_desc")
-        else
-            null;
-        try self.callProcFunctionIndex(proc_fn, proc, wip.arg(1), args_buf, runtime_out_desc, false);
-
-        const return_desc = if (runtime_out_desc) |runtime_desc_ptr|
-            try self.loadPointer(runtime_desc_ptr)
-        else if (proc.ret_desc) |desc|
-            switch (desc) {
-                .static => try self.resolveBoxyDesc(desc),
-                .local => |local| blk: {
-                    var param_index: ?usize = null;
-                    for (0..params.len) |i| {
-                        if (GuardedList.at(params, i) == local) {
-                            param_index = i;
-                            break;
-                        }
-                    }
-                    if (param_index) |index| {
-                        const source_ptr = try self.loadPointer(try self.offsetPtr(raw_args, @intCast(index * self.targetWordSize())));
-                        break :blk try self.loadPointer(source_ptr);
-                    }
-                    return error.CompilationFailed;
-                },
-                .runtime, .dict_method_hidden => return error.CompilationFailed,
-            }
-        else
-            try self.boxyNullPtr();
-        try self.storePointer(wip.arg(2), return_desc);
-        _ = wip.retVoid() catch return error.OutOfMemory;
-        try self.finishCurrentWipFunction();
     }
 
     fn declareRuntimeErrorHelper(self: *MonoLlvmCodeGen) Error!void {
@@ -1913,8 +1907,6 @@ pub const MonoLlvmCodeGen = struct {
         const outer_args = self.args_ptr_arg;
         const outer_capture = self.capture_ptr_arg;
         const outer_reuse = self.reuse_ptr_arg;
-        const outer_ret_desc_ptr = self.ret_desc_ptr_arg;
-        const outer_runtime_ret_desc = self.current_runtime_ret_desc;
         const outer_ret_layout = self.current_ret_layout;
         const outer_slots = self.local_slots;
         defer {
@@ -1924,8 +1916,6 @@ pub const MonoLlvmCodeGen = struct {
             self.args_ptr_arg = outer_args;
             self.capture_ptr_arg = outer_capture;
             self.reuse_ptr_arg = outer_reuse;
-            self.ret_desc_ptr_arg = outer_ret_desc_ptr;
-            self.current_runtime_ret_desc = outer_runtime_ret_desc;
             self.current_ret_layout = outer_ret_layout;
             self.local_slots = outer_slots;
         }
@@ -1938,8 +1928,6 @@ pub const MonoLlvmCodeGen = struct {
         self.args_ptr_arg = null;
         self.capture_ptr_arg = null;
         self.reuse_ptr_arg = null;
-        self.ret_desc_ptr_arg = null;
-        self.current_runtime_ret_desc = null;
         self.current_ret_layout = .zst;
         self.local_slots = &.{};
 
@@ -1952,54 +1940,52 @@ pub const MonoLlvmCodeGen = struct {
     fn declareProcSpec(self: *MonoLlvmCodeGen, proc_id: LirProcSpecId, proc: LirProcSpec) Error!void {
         const builder = self.builder orelse return error.CompilationFailed;
         const ptr_ty = builder.ptrType(.default) catch return error.OutOfMemory;
-        // An erased callable keeps the public erased ABI
+        // An erased callable, and a `.boxy` worker entered the same way
+        // (`erased_record`), keep the public erased ABI
         // (ops, ret, args, capture, reuse, out_desc), whose leading host
-        // pointer generated code never reads. Every other procedure takes
-        // (ret, args) plus a descriptor slot when it produces one.
-        const params: []const LlvmBuilder.Type = if (proc.abi == .erased_callable)
+        // pointer and trailing descriptor output generated code never reads.
+        // Every other procedure takes (ret, args).
+        const erased_abi = proc.abi != .roc;
+        const params: []const LlvmBuilder.Type = if (erased_abi)
             &.{ ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty }
-        else if (proc.runtime_ret_desc != null)
-            &.{ ptr_ty, ptr_ty, ptr_ty }
         else
             &.{ ptr_ty, ptr_ty };
         const fn_ty = builder.fnType(.void, params, .normal) catch return error.OutOfMemory;
         const name = try self.procFunctionName(builder, proc_id, proc);
         const func = builder.addFunction(fn_ty, name, .default) catch return error.OutOfMemory;
-        const externally_referenced = self.procNeedsExternalLinkage(proc_id);
+        // A procedure another object of the link defines is a declaration;
+        // one this object defines for other objects is a global definition.
+        const externally_referenced = self.procNeedsExternalLinkage(proc_id) or proc.linked or proc.exported;
         func.setLinkage(if (externally_referenced) .external else .internal, builder);
-        if (externally_referenced and self.target.os.tag == .windows) {
+        if (externally_referenced and !proc.linked and self.target.os.tag == .windows) {
             func.ptrConst(builder).global.setDllStorageClass(.dllexport, builder);
         }
         var attrs_wip: LlvmBuilder.FunctionAttributes.Wip = .{};
         defer attrs_wip.deinit(builder);
         try self.addGeneratedFunctionStackProbeAttrs(&attrs_wip);
-        if (self.enable_default_platform_diagnostics) {
-            try attrs_wip.addFnAttr(.@"noinline", builder);
-        } else {
-            if (self.inlineEverywhere(proc_id)) {
-                try attrs_wip.addFnAttr(.alwaysinline, builder);
-            } else {
-                try attrs_wip.addFnAttr(.inlinehint, builder);
-            }
-        }
+        try self.addInliningAttrs(&attrs_wip, proc_id);
         // The erased ABI's unused host pointer and the argument pack are
         // distinct objects. The return slot can point into a reused allocation.
         // In the erased ABI, capture also
         // points inside the callable passed as reuse, so neither pointer may
         // promise noalias: capture reads must precede an explicit release or
         // overwrite through reuse, exactly as ordered in LIR.
-        const ret_param_index: usize = if (proc.abi == .erased_callable) 1 else 0;
+        const ret_param_index: usize = if (erased_abi) 1 else 0;
         for (0..params.len) |param_index| {
             if (param_index == ret_param_index) continue;
-            if (proc.abi == .erased_callable and
+            if (erased_abi and
                 (param_index == ret_param_index + 2 or param_index == ret_param_index + 3)) continue;
             try attrs_wip.addParamAttr(param_index, .@"noalias", builder);
         }
         // The argument pack is only ever copied out of, and its address never
         // outlives the call, so calls leave it unchanged and it can stay a
-        // caller-local object across them.
-        try attrs_wip.addParamAttr(ret_param_index + 1, .readonly, builder);
-        try attrs_wip.addParamAttr(ret_param_index + 1, .nocapture, builder);
+        // caller-local object across them. A `.boxy` worker's dynamic
+        // argument record is a parameter whose bytes the worker addresses
+        // in place.
+        if (proc.abi != .erased_record) {
+            try attrs_wip.addParamAttr(ret_param_index + 1, .readonly, builder);
+            try attrs_wip.addParamAttr(ret_param_index + 1, .nocapture, builder);
+        }
         if (self.enable_default_platform_runtime or self.enable_default_platform_diagnostics) {
             if (self.enable_default_platform_runtime) {
                 try attrs_wip.addFnAttr(.{ .string = .{
@@ -2023,12 +2009,18 @@ pub const MonoLlvmCodeGen = struct {
     /// function. Erased callables keep the public erased ABI, and hosted
     /// procedures have no body of their own.
     fn fastAbiEligible(proc: LirProcSpec) bool {
-        return proc.abi != .erased_callable and proc.hosted == null and proc.body != null;
+        return proc.abi == .roc and proc.hosted.get() == null and (proc.body != .none or proc.linked);
+    }
+
+    /// The result layout a register-passing function returns: none for a
+    /// procedure whose result is dynamic, which writes it to the storage
+    /// whose address its caller passes after the arguments.
+    fn fastRetLayout(proc: LirProcSpec) layout.Idx {
+        return if (proc.dyn_result != .none) .zst else proc.ret_layout;
     }
 
     /// The signature of a procedure's register-passing function: its C-ABI
-    /// classification of arguments and result, with an optional trailing
-    /// descriptor output pointer. The classification only decides how a
+    /// classification of arguments and result. The classification only decides how a
     /// value splits into scalars; `fastCallConv` leaves register assignment to
     /// LLVM.
     const FastSignature = struct {
@@ -2036,8 +2028,14 @@ pub const MonoLlvmCodeGen = struct {
         arg_layouts: []const layout.Idx,
         /// Parameter index of the first argument piece.
         args_start: u32,
-        /// Parameter index of the descriptor output pointer, if any.
-        desc_index: ?u32,
+        /// Parameter index of the address of the caller's result storage,
+        /// for a procedure whose result is dynamic (`LirProcSpec.dyn_result`).
+        dyn_result_index: ?u32,
+        /// Parameter index of the tail carry (`LirProcSpec.takesTailCarry`).
+        carry_index: ?u32,
+        /// Parameter index of the caller's pending cell
+        /// (`LirProcSpec.takesPendingCell`).
+        pending_index: ?u32,
         /// Parameter index of the tail group's shared argument storage, and
         /// that storage's shape, if the group passes any argument in memory.
         scratch_index: ?u32,
@@ -2077,24 +2075,40 @@ pub const MonoLlvmCodeGen = struct {
 
     fn computeFastSignature(self: *MonoLlvmCodeGen, arena: std.mem.Allocator, proc: LirProcSpec) Error!FastSignature {
         const owned = try self.procArgLayoutsIn(arena, proc, .explicit);
-        const lowered = layout.abi.lower(arena, self.layouts(), self.abiTarget(), owned, proc.ret_layout, false) catch return error.OutOfMemory;
-        const scratch: TailScratch = if (proc.tail_group) |group| blk: {
+        const lowered = layout.abi.lower(arena, self.layouts(), self.abiTarget(), owned, fastRetLayout(proc), false) catch return error.OutOfMemory;
+        const group_scratch: TailScratch = if (proc.tail_group.get()) |group| blk: {
             if (@backingInt(group) >= self.tail_scratch.items.len) llvmInvariantFmt("tail group {d} has no recorded argument storage", .{@backingInt(group)});
             break :blk self.tail_scratch.items[@backingInt(group)];
         } else .{};
-        const tail_args = try self.tailArgs(arena, proc, lowered, owned, scratch.size > 0);
+        const tail_args = try self.tailArgs(arena, proc, lowered, owned, group_scratch.size > 0);
+        // Under tail drivers, and for a procedure outside every tail group,
+        // each call's stored arguments live in storage its caller owns, sized
+        // for this procedure alone.
+        const scratch: TailScratch = if (self.usesTailDrivers() or proc.tail_group == .none) tail_args.scratch else group_scratch;
         var cursor: u32 = if (lowered.ret == .indirect) 1 else 0;
         const args_start = cursor;
         for (lowered.args, tail_args.stored) |placement, stored| {
             if (!stored) cursor += fastPlacementParamCount(placement);
         }
-        const desc_index: ?u32 = if (proc.runtime_ret_desc != null) cursor else null;
-        if (desc_index != null) cursor += 1;
+        const dyn_result_index: ?u32 = if (proc.dyn_result != .none) blk: {
+            cursor += 1;
+            break :blk cursor - 1;
+        } else null;
+        const carry_index: ?u32 = if (proc.takesTailCarry()) blk: {
+            cursor += 1;
+            break :blk cursor - 1;
+        } else null;
+        const pending_index: ?u32 = if (proc.takesPendingCell()) blk: {
+            cursor += 1;
+            break :blk cursor - 1;
+        } else null;
         return .{
             .lowered = lowered,
             .arg_layouts = owned,
             .args_start = args_start,
-            .desc_index = desc_index,
+            .dyn_result_index = dyn_result_index,
+            .carry_index = carry_index,
+            .pending_index = pending_index,
             .scratch_index = if (scratch.size > 0) cursor else null,
             .scratch = scratch,
             .tail_args = tail_args,
@@ -2121,15 +2135,34 @@ pub const MonoLlvmCodeGen = struct {
         @memset(offsets, 0);
         const stored = try arena.alloc(bool, lowered.args.len);
         @memset(stored, false);
-        if (proc.tail_group != null and !self.usesTailDrivers()) {
-            // Any descriptor pointer and the group storage pointer follow the
-            // arguments, so their registers are reserved up front.
-            const trailing_pointers: u32 = @as(u32, @intFromBool(proc.runtime_ret_desc != null)) + @intFromBool(group_storage);
+        // The dynamic result address, the tail carry, the pending cell, and
+        // the storage pointer follow the arguments, so their registers are
+        // reserved up front.
+        const trailing_pointers: u32 = @as(u32, @intFromBool(proc.dyn_result != .none)) + @intFromBool(proc.takesTailCarry()) + @intFromBool(proc.takesPendingCell());
+        if (self.usesTailDrivers()) {
+            // Only a signature past the wasm parameter limit takes a storage
+            // pointer, which then counts against the limit too.
             layout.abi.markRegisterOverflow(self.abiTarget(), lowered, trailing_pointers, stored);
+            if (std.mem.findScalar(bool, stored, true) != null) {
+                layout.abi.markRegisterOverflow(self.abiTarget(), lowered, trailing_pointers + 1, stored);
+            }
+        } else if (proc.tail_group != .none) {
+            layout.abi.markRegisterOverflow(self.abiTarget(), lowered, trailing_pointers + @intFromBool(group_storage), stored);
+        } else {
+            // Arguments past the registers travel in storage the caller owns,
+            // through one pointer, rather than each in its own stack slot:
+            // the callee then reads each where it uses it, instead of holding
+            // every incoming argument from entry to its use, which LLVM's
+            // register allocator handles quadratically in the number of them.
+            layout.abi.markRegisterOverflow(self.abiTarget(), lowered, trailing_pointers, stored);
+            if (std.mem.findScalar(bool, stored, true) != null) {
+                layout.abi.markRegisterOverflow(self.abiTarget(), lowered, trailing_pointers + 1, stored);
+            }
         }
+        const own_storage = self.usesTailDrivers() or proc.tail_group == .none;
         var cursor: TailScratchCursor = .{};
         for (lowered.args, arg_layouts, offsets, stored) |placement, arg_layout, *offset, is_stored| {
-            if (placement != .indirect and !is_stored) continue;
+            if (!is_stored and (placement != .indirect or own_storage)) continue;
             offset.* = cursor.place(self.layoutDataSize(arg_layout), @intCast(@max(self.sizeAlignOf(arg_layout).alignment.toByteUnits(), 1)));
         }
         return .{
@@ -2161,7 +2194,7 @@ pub const MonoLlvmCodeGen = struct {
         self.clearFastSignatures();
         var group_count: usize = 0;
         for (procs) |proc| {
-            if (proc.tail_group) |group| group_count = @max(group_count, @as(usize, @backingInt(group)) + 1);
+            if (proc.tail_group.get()) |group| group_count = @max(group_count, @as(usize, @backingInt(group)) + 1);
         }
         self.tail_scratch.appendNTimes(self.allocator, .{}, group_count) catch return error.OutOfMemory;
         // Under tail drivers the arguments travel through static storage.
@@ -2173,14 +2206,14 @@ pub const MonoLlvmCodeGen = struct {
         defer arena_state.deinit();
         for ([_]bool{ false, true }) |group_storage| {
             for (procs) |proc| {
-                const group = proc.tail_group orelse continue;
+                const group = proc.tail_group.get() orelse continue;
                 if (proc.is_static_initializer or !fastAbiEligible(proc)) continue;
                 if (group_storage and !needs_storage[@backingInt(group)]) continue;
                 _ = arena_state.reset(.retain_capacity);
                 const arena = arena_state.allocator();
                 const arg_layouts = try self.procArgLayouts(proc, .explicit);
                 defer self.allocator.free(arg_layouts);
-                const lowered = layout.abi.lower(arena, self.layouts(), self.abiTarget(), arg_layouts, proc.ret_layout, false) catch return error.OutOfMemory;
+                const lowered = layout.abi.lower(arena, self.layouts(), self.abiTarget(), arg_layouts, fastRetLayout(proc), false) catch return error.OutOfMemory;
                 const tail_args = try self.tailArgs(arena, proc, lowered, arg_layouts, group_storage);
                 if (!group_storage) {
                     if (tail_args.scratch.size > 0) needs_storage[@backingInt(group)] = true;
@@ -2212,20 +2245,21 @@ pub const MonoLlvmCodeGen = struct {
     }
 
     fn isTailDriverMember(proc: LirProcSpec) bool {
-        return proc.tail_group != null and !proc.is_static_initializer and fastAbiEligible(proc);
+        return proc.tail_group != .none and !proc.is_static_initializer and fastAbiEligible(proc);
     }
 
     fn tailDriverFor(self: *MonoLlvmCodeGen, proc: LirProcSpec) ?*TailDriver {
         if (!self.usesTailDrivers() or !isTailDriverMember(proc)) return null;
         for (self.tail_drivers.items) |*driver| {
-            if (driver.group == proc.tail_group.? and driver.ret_layout == proc.ret_layout) return driver;
+            if (driver.group == proc.tail_group.get().? and driver.ret_layout == proc.ret_layout) return driver;
         }
         return null;
     }
 
     /// Where a pending frame-replacing call keeps each of its callee's
-    /// arguments in the static argument storage, and the storage one such
-    /// call needs.
+    /// arguments in the static argument storage, and where those arguments
+    /// end, which is where it keeps the callee's tail carry and, a word
+    /// later, its pending cell.
     fn tailArgOffsets(self: *MonoLlvmCodeGen, arg_layouts: []const layout.Idx, offsets: ?[]u32) u32 {
         var offset: u32 = 0;
         for (arg_layouts, 0..) |arg_layout, i| {
@@ -2243,10 +2277,11 @@ pub const MonoLlvmCodeGen = struct {
     }
 
     /// Declare and define every tail driver. A driver takes the address of
-    /// the result an ordinary call into its group produced, and the address
-    /// of that result's runtime descriptor when the call returned one. While
-    /// a member has left a call pending, it calls that callee with the
-    /// arguments in static storage and has it write to the same addresses.
+    /// the result an ordinary call into its group produced. While a member
+    /// has left a call pending, it calls that callee with the arguments and
+    /// tail carry in static storage and has it write to the same address,
+    /// which is also the address of a dynamic result: a frame-replacing call
+    /// passes its callee the result storage its own caller passed.
     fn emitTailDrivers(self: *MonoLlvmCodeGen, procs: []const LirProcSpec, order: []const u32) Error!void {
         const builder = self.builder orelse return error.CompilationFailed;
         const ptr_ty = try self.ptrType();
@@ -2256,14 +2291,14 @@ pub const MonoLlvmCodeGen = struct {
             if (!isTailDriverMember(proc)) continue;
             const arg_layouts = try self.procArgLayouts(proc, .explicit);
             defer self.allocator.free(arg_layouts);
-            area_size = @max(area_size, self.tailArgOffsets(arg_layouts, null));
+            area_size = @max(area_size, self.tailArgOffsets(arg_layouts, null) + 2 * self.targetWordSize());
             const driver = self.tailDriverFor(proc) orelse blk: {
-                const fn_ty = builder.fnType(.void, &.{ ptr_ty, ptr_ty }, .normal) catch return error.OutOfMemory;
+                const fn_ty = builder.fnType(.void, &.{ptr_ty}, .normal) catch return error.OutOfMemory;
                 const name = builder.strtabStringFmt("{s}roc_tail_driver.{d}", .{ self.static_symbol_prefix, self.tail_drivers.items.len }) catch return error.OutOfMemory;
                 const function = builder.addFunction(fn_ty, name, .default) catch return error.OutOfMemory;
                 function.setLinkage(.internal, builder);
                 function.setCallConv(self.fastCallConv(proc), builder);
-                self.tail_drivers.append(self.allocator, .{ .group = proc.tail_group.?, .ret_layout = proc.ret_layout, .function = function }) catch return error.OutOfMemory;
+                self.tail_drivers.append(self.allocator, .{ .group = proc.tail_group.get().?, .ret_layout = proc.ret_layout, .function = function }) catch return error.OutOfMemory;
                 break :blk &self.tail_drivers.items[self.tail_drivers.items.len - 1];
             };
             driver.members.append(self.allocator, @fromBackingInt(@as(u32, @intCast(i)))) catch return error.OutOfMemory;
@@ -2301,11 +2336,14 @@ pub const MonoLlvmCodeGen = struct {
         var wip = LlvmBuilder.WipFunction.init(builder, .{ .function = driver.function, .strip = builder.strip }) catch return error.OutOfMemory;
         defer wip.deinit();
         self.wip = &wip;
+        if (!builder.strip) {
+            const name = builder.metadataString(driver.function.name(builder).slice(builder).?) catch return error.OutOfMemory;
+            try self.beginGeneratedFunctionDebugInfo(name, name, .none);
+        }
         const ptr_ty = try self.ptrType();
         const pending_ptr = self.tail_pending_ptr.?;
         const args_ptr = self.tail_args_ptr.?;
         const result_ptr = wip.arg(0);
-        const desc_ptr = wip.arg(1);
         const i32_align = LlvmBuilder.Alignment.fromByteUnits(4);
 
         const entry = wip.block(0, "entry") catch return error.OutOfMemory;
@@ -2315,11 +2353,12 @@ pub const MonoLlvmCodeGen = struct {
         const invalid = wip.block(0, "invalid") catch return error.OutOfMemory;
 
         wip.cursor = .{ .block = entry };
+        if (self.stack_checks) try self.emitStackCheck(driver.function);
         _ = wip.br(check) catch return error.OutOfMemory;
 
         wip.cursor = .{ .block = check };
         const pending = wip.load(.normal, .i32, pending_ptr, i32_align, "") catch return error.OutOfMemory;
-        const none_pending = wip.icmp(.eq, pending, try self.boxyInt(.i32, 0), "") catch return error.OutOfMemory;
+        const none_pending = wip.icmp(.eq, pending, try self.intValue(.i32, 0), "") catch return error.OutOfMemory;
         _ = wip.brCond(none_pending, done, dispatch, .none) catch return error.OutOfMemory;
 
         wip.cursor = .{ .block = done };
@@ -2333,7 +2372,7 @@ pub const MonoLlvmCodeGen = struct {
         for (member_blocks) |*block| block.* = wip.block(0, "member") catch return error.OutOfMemory;
 
         wip.cursor = .{ .block = dispatch };
-        _ = wip.store(.normal, try self.boxyInt(.i32, 0), pending_ptr, i32_align) catch return error.OutOfMemory;
+        _ = wip.store(.normal, try self.intValue(.i32, 0), pending_ptr, i32_align) catch return error.OutOfMemory;
         var switch_inst = wip.@"switch"(pending, invalid, @intCast(member_blocks.len), .none) catch return error.OutOfMemory;
         for (member_blocks, 0..) |block, index| {
             switch_inst.addCase(builder.intConst(.i32, index + 1) catch return error.OutOfMemory, block, &wip) catch return error.OutOfMemory;
@@ -2347,7 +2386,7 @@ pub const MonoLlvmCodeGen = struct {
             const sig = self.fastSignatureOf(member);
             const offsets = try self.allocator.alloc(u32, sig.arg_layouts.len);
             defer self.allocator.free(offsets);
-            _ = self.tailArgOffsets(sig.arg_layouts, offsets);
+            const carry_offset = self.tailArgOffsets(sig.arg_layouts, offsets);
 
             var param_types = std.ArrayList(LlvmBuilder.Type).empty;
             defer param_types.deinit(self.allocator);
@@ -2360,7 +2399,12 @@ pub const MonoLlvmCodeGen = struct {
                 try param_types.append(self.allocator, ptr_ty);
                 try call_args.append(self.allocator, result_ptr);
             }
-            for (sig.lowered.args, sig.arg_layouts, offsets) |placement, arg_layout, offset| {
+            const scratch: ?LlvmBuilder.Value = if (sig.scratch_index != null) try self.wasmStoredArgs(sig) else null;
+            for (sig.lowered.args, sig.arg_layouts, offsets, 0..) |placement, arg_layout, offset, i| {
+                if (sig.tail_args.stored[i]) {
+                    _ = try self.writeTailArg(scratch.?, sig, i, try self.offsetPtr(args_ptr, offset));
+                    continue;
+                }
                 switch (placement) {
                     .none => {},
                     .indirect => {
@@ -2370,9 +2414,21 @@ pub const MonoLlvmCodeGen = struct {
                     .registers => |registers| try self.appendCAbiRegisterCallArg(builder, &attrs_wip, &param_types, &call_args, registers, .{ .memory = try self.offsetPtr(args_ptr, offset) }, arg_layout),
                 }
             }
-            if (sig.desc_index != null) {
+            if (sig.dyn_result_index != null) {
                 try param_types.append(self.allocator, ptr_ty);
-                try call_args.append(self.allocator, desc_ptr);
+                try call_args.append(self.allocator, result_ptr);
+            }
+            if (sig.carry_index != null) {
+                try param_types.append(self.allocator, ptr_ty);
+                try call_args.append(self.allocator, try self.loadPointer(try self.offsetPtr(args_ptr, carry_offset)));
+            }
+            if (sig.pending_index != null) {
+                try param_types.append(self.allocator, ptr_ty);
+                try call_args.append(self.allocator, try self.loadPointer(try self.offsetPtr(args_ptr, carry_offset + self.targetWordSize())));
+            }
+            if (scratch) |storage| {
+                try param_types.append(self.allocator, ptr_ty);
+                try call_args.append(self.allocator, storage);
             }
             const result = wip.call(.normal, self.fastCallConv(proc), attrs_wip.finish(builder) catch return error.OutOfMemory, fast.typeOf(builder), fast.toValue(builder), call_args.items, "") catch return error.OutOfMemory;
             if (sig.lowered.ret == .registers) {
@@ -2385,16 +2441,16 @@ pub const MonoLlvmCodeGen = struct {
 
     /// After an ordinary call to a tail-group member has written its result
     /// to `result_ptr`, run whatever frame-replacing call it left pending.
-    fn emitTailDrive(self: *MonoLlvmCodeGen, proc: LirProcSpec, result_ptr: LlvmBuilder.Value, desc_ptr: ?LlvmBuilder.Value) Error!void {
+    fn emitTailDrive(self: *MonoLlvmCodeGen, proc: LirProcSpec, result_ptr: LlvmBuilder.Value) Error!void {
         const driver = self.tailDriverFor(proc) orelse return;
         const wip = self.wip orelse return error.CompilationFailed;
-        _ = wip.call(.normal, self.fastCallConv(proc), .none, driver.function.typeOf(self.builder.?), driver.function.toValue(self.builder.?), &.{ result_ptr, desc_ptr orelse try self.boxyNullPtr() }, "") catch return error.OutOfMemory;
+        _ = wip.call(.normal, self.fastCallConv(proc), .none, driver.function.typeOf(self.builder.?), driver.function.toValue(self.builder.?), &.{result_ptr}, "") catch return error.OutOfMemory;
     }
 
     /// The WebAssembly form of a frame-replacing call: leave the callee and
     /// its arguments pending for the group's driver and return. The value
     /// returned is never read; the driver writes the callee's result over it.
-    fn emitPendingTailCall(self: *MonoLlvmCodeGen, proc_id: LirProcSpecId, args: LocalSpan) Error!void {
+    fn emitPendingTailCall(self: *MonoLlvmCodeGen, proc_id: LirProcSpecId, args: LocalSpan, plan: lir.LIR.FrameCall) Error!void {
         const builder = self.builder orelse return error.CompilationFailed;
         const wip = self.wip orelse return error.CompilationFailed;
         const proc = self.store.getProcSpec(proc_id);
@@ -2407,50 +2463,36 @@ pub const MonoLlvmCodeGen = struct {
         if (arg_layouts.len != arg_locals.len) return error.CompilationFailed;
         const offsets = try self.allocator.alloc(u32, arg_layouts.len);
         defer self.allocator.free(offsets);
-        _ = self.tailArgOffsets(arg_layouts, offsets);
+        const carry_offset = self.tailArgOffsets(arg_layouts, offsets);
+        const moved = try self.allocator.alloc(LlvmBuilder.Value, arg_locals.len);
+        defer self.allocator.free(moved);
+        const carry = try self.tailCallStorage(plan, proc, arg_locals, moved);
+        const param_locals = self.store.getLocalSpan(proc.args);
         for (arg_layouts, offsets, 0..) |arg_layout, offset, i| {
+            const dst = try self.offsetPtr(self.tail_args_ptr.?, offset);
+            const arg_local = GuardedList.at(arg_locals, i);
+            if (self.localDyn(GuardedList.at(param_locals, i)) != null) {
+                try self.storePointer(dst, moved[i]);
+                continue;
+            }
+            if (self.localDyn(arg_local) != null) {
+                llvmInvariantFmt("dynamic local {d} passed to a closed parameter of proc {d}", .{ @backingInt(arg_local), @backingInt(proc_id) });
+            }
             const size = self.layoutDataSize(arg_layout);
             if (size == 0) continue;
-            try self.storeLocalToMemory(try self.offsetPtr(self.tail_args_ptr.?, offset), GuardedList.at(arg_locals, i), size, self.alignmentForLayout(arg_layout));
+            try self.storeLocalToMemory(dst, arg_local, size, self.alignmentForLayout(arg_layout));
         }
-        _ = wip.store(.normal, try self.boxyInt(.i32, tailMemberNumber(driver, proc_id)), self.tail_pending_ptr.?, LlvmBuilder.Alignment.fromByteUnits(4)) catch return error.OutOfMemory;
+        if (carry) |storage| try self.storePointer(try self.offsetPtr(self.tail_args_ptr.?, carry_offset), storage);
+        if (proc.takesPendingCell()) try self.storePointer(try self.offsetPtr(self.tail_args_ptr.?, carry_offset + self.targetWordSize()), self.pending_cell orelse
+            llvmInvariantFmt("frame-replacing call to proc {d} without a pending cell", .{@backingInt(proc_id)}));
+        if (plan != .transfer) try self.emitFreeCarry();
+        _ = wip.store(.normal, try self.intValue(.i32, tailMemberNumber(driver, proc_id)), self.tail_pending_ptr.?, LlvmBuilder.Alignment.fromByteUnits(4)) catch return error.OutOfMemory;
         if (self.fast_ret_registers) |registers| {
             const ret_ty = try self.cAbiRegisterCarrierType(builder, registers);
             _ = wip.ret((builder.zeroInitConst(ret_ty) catch return error.OutOfMemory).toValue()) catch return error.OutOfMemory;
         } else {
             _ = wip.retVoid() catch return error.OutOfMemory;
         }
-    }
-
-    /// Return from the procedure without a value while an erased call is
-    /// pending, as the tail-drive pass marked the statement just emitted. The
-    /// caller makes the pending call and never reads this return.
-    fn emitReturnIfCallPending(self: *MonoLlvmCodeGen, pending_return: lir.LIR.PendingReturn) Error!void {
-        const builder = self.builder orelse return error.CompilationFailed;
-        const wip = self.wip orelse return error.CompilationFailed;
-        const result_desc_ptr = if (pending_return.result_desc) |desc| try self.resolveBoxyDesc(desc) else try self.boxyNullPtr();
-        const flag = try self.callBoxy(
-            "roc_boxy_return_pending",
-            .i8,
-            &.{ try self.ptrType(), .i32, .i8 },
-            &.{
-                result_desc_ptr,
-                try self.boxyInt(.i32, @backingInt(self.layouts().runtimeRepresentationLayoutIdx(self.current_ret_layout))),
-                try self.boxyInt(.i8, @intFromBool(pending_return.keeps_own_desc)),
-            },
-        );
-        const pending = wip.icmp(.ne, flag, try self.boxyInt(.i8, 0), "") catch return error.OutOfMemory;
-        const return_block = wip.block(0, "return_pending") catch return error.OutOfMemory;
-        const continue_block = wip.block(0, "none_pending") catch return error.OutOfMemory;
-        _ = wip.brCond(pending, return_block, continue_block, .none) catch return error.OutOfMemory;
-        wip.cursor = .{ .block = return_block };
-        if (self.fast_ret_registers) |registers| {
-            const ret_ty = try self.cAbiRegisterCarrierType(builder, registers);
-            _ = wip.ret((builder.zeroInitConst(ret_ty) catch return error.OutOfMemory).toValue()) catch return error.OutOfMemory;
-        } else {
-            _ = wip.retVoid() catch return error.OutOfMemory;
-        }
-        wip.cursor = .{ .block = continue_block };
     }
 
     /// The calling convention of `proc`'s register-passing function. `tailcc`
@@ -2462,7 +2504,7 @@ pub const MonoLlvmCodeGen = struct {
     /// spill reload placed between that call and the caller's stack
     /// readjustment from the stack pointer before the pop (#12191).
     fn fastCallConv(self: *const MonoLlvmCodeGen, proc: LirProcSpec) LlvmBuilder.CallConv {
-        if (self.target.cpu.arch.isWasm() or proc.tail_group == null) return .fastcc;
+        if (self.target.cpu.arch.isWasm() or proc.tail_group == .none) return .fastcc;
         return .tailcc;
     }
 
@@ -2470,7 +2512,8 @@ pub const MonoLlvmCodeGen = struct {
     /// in the same group passes its own along; any other caller owns a slot
     /// for that group in its frame.
     fn tailScratchArg(self: *MonoLlvmCodeGen, callee: LirProcSpec, sig: *const FastSignature) Error!LlvmBuilder.Value {
-        const group = callee.tail_group orelse llvmInvariantFmt("procedure without a tail group takes tail argument storage", .{});
+        const group = callee.tail_group.get() orelse return self.wasmStoredArgs(sig);
+        if (self.usesTailDrivers()) return self.wasmStoredArgs(sig);
         if (self.current_tail_scratch) |own| {
             if (self.current_tail_group == group) return own;
         }
@@ -2485,6 +2528,13 @@ pub const MonoLlvmCodeGen = struct {
             storage.* = try self.allocEntryBlockSlot(.i8, sig.scratch.size, LlvmBuilder.Alignment.fromByteUnits(sig.scratch.alignment), "tail_scratch");
         }
         return storage.*.?;
+    }
+
+    /// Storage in this frame for the stored arguments of a call under tail
+    /// drivers or to a procedure outside every tail group. The callee reads a
+    /// parameter it never writes in place and copies out the rest on entry.
+    fn wasmStoredArgs(self: *MonoLlvmCodeGen, sig: *const FastSignature) Error!LlvmBuilder.Value {
+        return self.allocEntryBlockSlot(.i8, sig.scratch.size, LlvmBuilder.Alignment.fromByteUnits(sig.scratch.alignment), "stored_args");
     }
 
     /// This procedure's tail group storage, where a frame-replacing call
@@ -2570,23 +2620,17 @@ pub const MonoLlvmCodeGen = struct {
                 .registers => |registers| try self.appendCAbiRegisterParamTypes(builder, &attrs_wip, &param_types, registers),
             }
         }
-        if (sig.desc_index != null) try param_types.append(self.allocator, ptr_ty);
+        if (sig.dyn_result_index != null) try param_types.append(self.allocator, ptr_ty);
+        if (sig.carry_index != null) try param_types.append(self.allocator, ptr_ty);
+        if (sig.pending_index != null) try param_types.append(self.allocator, ptr_ty);
         if (sig.scratch_index != null) try param_types.append(self.allocator, ptr_ty);
 
         const fn_ty = builder.fnType(ret_ty, param_types.items, .normal) catch return error.OutOfMemory;
         const func = builder.addFunction(fn_ty, try self.fastProcFunctionName(builder, proc_id, proc), .default) catch return error.OutOfMemory;
-        func.setLinkage(.internal, builder);
+        func.setLinkage(if (proc.linked or proc.exported) .external else .internal, builder);
         func.setCallConv(self.fastCallConv(proc), builder);
         try self.addGeneratedFunctionStackProbeAttrs(&attrs_wip);
-        if (self.enable_default_platform_diagnostics) {
-            try attrs_wip.addFnAttr(.@"noinline", builder);
-        } else {
-            if (self.inlineEverywhere(proc_id)) {
-                try attrs_wip.addFnAttr(.alwaysinline, builder);
-            } else {
-                try attrs_wip.addFnAttr(.inlinehint, builder);
-            }
-        }
+        try self.addInliningAttrs(&attrs_wip, proc_id);
         if (self.enable_default_platform_runtime) {
             try attrs_wip.addFnAttr(.{ .string = .{
                 .kind = builder.string("frame-pointer") catch return error.OutOfMemory,
@@ -2605,8 +2649,8 @@ pub const MonoLlvmCodeGen = struct {
 
     /// Bind the fast function's parameters to the procedure's parameters:
     /// register pieces store into a slot or assemble an SSA value, and
-    /// indirect arguments borrow stable storage when proven immutable, while
-    /// stored tail-group arguments copy out of the caller's memory.
+    /// indirect and stored arguments borrow stable storage when proven
+    /// immutable, while the rest copy out of the caller's memory.
     fn unpackFastProcArgs(self: *MonoLlvmCodeGen, proc: LirProcSpec, sig: *const FastSignature) Error!void {
         const builder, const wip = try self.builderAndWip();
         const params = self.store.getLocalSpan(proc.args);
@@ -2615,6 +2659,17 @@ pub const MonoLlvmCodeGen = struct {
             const param = GuardedList.at(params, i);
             if (sig.tail_args.stored[i]) {
                 const scratch = wip.arg(sig.scratch_index orelse llvmInvariantFmt("stored argument without tail group storage", .{}));
+                if (self.value_plan.place(param) == .parameter) {
+                    const sa = self.sizeAlignOf(arg_layout);
+                    self.local_slots[@backingInt(param)] = .{
+                        .ptr = try self.offsetPtr(scratch, sig.tail_args.offsets[i]),
+                        .layout_idx = arg_layout,
+                        .size = sa.size,
+                        .alignment = self.llvmAlignment(sa.alignment),
+                        .allocated = true,
+                    };
+                    continue;
+                }
                 const param_slot = self.slot(param);
                 if (param_slot.size != 0) {
                     try self.copyBytes(param_slot.ptr, try self.offsetPtr(scratch, sig.tail_args.offsets[i]), self.layoutDataSize(arg_layout), param_slot.alignment);
@@ -2665,8 +2720,14 @@ pub const MonoLlvmCodeGen = struct {
         var wip = LlvmBuilder.WipFunction.init(builder, .{ .function = packed_fn, .strip = builder.strip }) catch return error.OutOfMemory;
         defer wip.deinit();
         self.wip = &wip;
+        if (!builder.strip) try self.beginGeneratedFunctionDebugInfo(
+            try self.procDebugName(builder, proc_id, proc),
+            try self.procSymbolDebugName(builder, proc_id, proc),
+            self.store.procLoc(proc_id),
+        );
         const entry = wip.block(0, "entry") catch return error.OutOfMemory;
         wip.cursor = .{ .block = entry };
+        if (self.stack_checks) try self.emitStackCheck(packed_fn);
 
         const sig = self.fastSignatureOf(proc_id);
         const offsets = try self.computeArgOffsets(sig.arg_layouts, true);
@@ -2704,9 +2765,22 @@ pub const MonoLlvmCodeGen = struct {
                 .registers => |registers| try self.appendCAbiRegisterCallArg(builder, &attrs_wip, &param_types, &call_args, registers, .{ .memory = try self.offsetPtr(args_ptr, offset) }, arg_layout),
             }
         }
-        if (sig.desc_index != null) {
+        if (sig.dyn_result_index != null) {
+            // The result pointer is the dynamic result's storage.
             try param_types.append(self.allocator, ptr_ty);
-            try call_args.append(self.allocator, wip.arg(2));
+            try call_args.append(self.allocator, ret_ptr);
+        }
+        if (sig.carry_index != null) {
+            // An ordinary call's arguments stay in its caller's frame.
+            try param_types.append(self.allocator, ptr_ty);
+            try call_args.append(self.allocator, try self.nullPtr());
+        }
+        // Whatever calls this function expects a result, so it makes the
+        // call its procedure leaves pending.
+        const pending_cell: ?LlvmBuilder.Value = if (sig.pending_index != null) try self.allocPendingCell() else null;
+        if (pending_cell) |cell| {
+            try param_types.append(self.allocator, ptr_ty);
+            try call_args.append(self.allocator, cell);
         }
         if (scratch) |storage| {
             try param_types.append(self.allocator, ptr_ty);
@@ -2716,7 +2790,8 @@ pub const MonoLlvmCodeGen = struct {
         if (sig.lowered.ret == .registers) {
             try self.storeCAbiRegisterResult(builder, sig.lowered.ret.registers, result, ret_ptr, proc.ret_layout);
         }
-        try self.emitTailDrive(proc, ret_ptr, if (sig.desc_index != null) wip.arg(2) else null);
+        try self.emitTailDrive(proc, ret_ptr);
+        if (pending_cell) |cell| try self.callBuiltinVoid(.native_callable_drive, &.{ ptr_ty, ptr_ty }, &.{ cell, ret_ptr });
         _ = wip.retVoid() catch return error.OutOfMemory;
         try self.finishCurrentWipFunction();
     }
@@ -2744,7 +2819,7 @@ pub const MonoLlvmCodeGen = struct {
     /// procedure a static-data relocation points at can; entrypoints reach
     /// their procedure through a wrapper compiled into this same module.
     fn procNeedsExternalLinkage(self: *const MonoLlvmCodeGen, proc_id: LirProcSpecId) bool {
-        if (self.proc_symbol_mode != .lir_symbol or self.object_cache_pack) return false;
+        if (self.proc_symbol_mode != .lir_symbol) return false;
         for (self.static_data_procs) |referenced| {
             if (referenced == proc_id) return true;
         }
@@ -2764,6 +2839,9 @@ pub const MonoLlvmCodeGen = struct {
     }
 
     fn compileProcBody(self: *MonoLlvmCodeGen, proc_id: LirProcSpecId, proc: LirProcSpec) Error!void {
+        // A procedure another object of the link defines was declared and
+        // has no body here.
+        if (proc.linked) return;
         const ice = Base.ice_context.enter(.{ .phase = .codegen, .stage = "llvm backend", .proc = self.store.iceContextProc(proc_id) });
         defer ice.leave();
         const builder = self.builder orelse return error.CompilationFailed;
@@ -2777,8 +2855,6 @@ pub const MonoLlvmCodeGen = struct {
         const outer_args = self.args_ptr_arg;
         const outer_capture = self.capture_ptr_arg;
         const outer_reuse = self.reuse_ptr_arg;
-        const outer_ret_desc_ptr = self.ret_desc_ptr_arg;
-        const outer_runtime_ret_desc = self.current_runtime_ret_desc;
         const outer_ret_layout = self.current_ret_layout;
         const outer_slots = self.local_slots;
         const outer_values = self.local_values;
@@ -2786,6 +2862,10 @@ pub const MonoLlvmCodeGen = struct {
         const outer_tail_scratch = self.current_tail_scratch;
         const outer_tail_group = self.current_tail_group;
         const outer_caller_drives_flag = self.caller_drives_flag;
+        const outer_pending_cell = self.pending_cell;
+        const outer_dyn_result = self.current_dyn_result;
+        const outer_carry = self.current_carry;
+        const outer_frame_locals = self.current_frame_locals;
         // Procedure bodies are emitted serially by compileAllProcSpecs. Helper
         // emission saves/restores the active views without owning this storage.
         std.debug.assert(self.deferred_str_captures.count() == 0);
@@ -2800,8 +2880,10 @@ pub const MonoLlvmCodeGen = struct {
             self.current_tail_scratch = outer_tail_scratch;
             self.current_tail_group = outer_tail_group;
             self.caller_drives_flag = outer_caller_drives_flag;
-            self.ret_desc_ptr_arg = outer_ret_desc_ptr;
-            self.current_runtime_ret_desc = outer_runtime_ret_desc;
+            self.pending_cell = outer_pending_cell;
+            self.current_dyn_result = outer_dyn_result;
+            self.current_carry = outer_carry;
+            self.current_frame_locals = outer_frame_locals;
             self.current_ret_layout = outer_ret_layout;
             self.local_slots = outer_slots;
             self.local_values = outer_values;
@@ -2813,6 +2895,7 @@ pub const MonoLlvmCodeGen = struct {
         self.stmt_entry_blocks.clearRetainingCapacity();
         self.debug_inline_subprograms.clearRetainingCapacity();
         self.debug_inline_callsites.clearRetainingCapacity();
+        self.debug_file_scopes.clearRetainingCapacity();
 
         const outer_subprogram = self.current_subprogram;
         const outer_debug_file = self.current_debug_file;
@@ -2821,18 +2904,16 @@ pub const MonoLlvmCodeGen = struct {
             self.current_debug_file = outer_debug_file;
         }
         self.current_subprogram = .none;
-        self.current_debug_file = SourceLoc.no_file;
+        self.current_debug_file = .none;
         if (!builder.strip) {
             const proc_loc = self.store.procLoc(proc_id);
             const file = try self.debugFileFor(builder, proc_loc.file);
-            const name_str = if (self.enable_default_platform_diagnostics)
-                try self.procDebugName(builder, proc_id, proc)
-            else
-                try self.procSymbolDebugName(builder, proc_id, proc);
-            const linkage_name_str = if (self.enable_default_platform_diagnostics)
-                try self.procSymbolDebugName(builder, proc_id, proc)
-            else
-                name_str;
+            // The debug name is the procedure's source name and the linkage
+            // name is its symbol, so a debugger shows the Roc function and
+            // still finds the code. A compiler-generated procedure has only
+            // its symbol.
+            const name_str = try self.procDebugName(builder, proc_id, proc);
+            const linkage_name_str = try self.procSymbolDebugName(builder, proc_id, proc);
             const subprogram = builder.debugSubprogram(
                 file,
                 name_str,
@@ -2862,32 +2943,50 @@ pub const MonoLlvmCodeGen = struct {
 
         const entry = wip.block(0, "entry") catch return error.OutOfMemory;
         wip.cursor = .{ .block = entry };
+        if (self.stack_checks and self.stack_check_procs.items[@backingInt(proc_id)]) try self.emitStackCheck(func);
 
-        self.current_tail_group = proc.tail_group;
+        self.current_tail_group = proc.tail_group.get();
         self.current_tail_scratch = if (fast_sig) |sig|
             if (sig.scratch_index) |index| wip.arg(index) else null
         else
             null;
         self.caller_drives_flag = null;
-        if (proc.reads_caller_drives) {
-            // Read before anything else can make an erased call: the
-            // runtime's answer describes only this invocation.
-            const flag_ptr = try self.allocEntryBlockSlot(.i8, 1, LlvmBuilder.Alignment.fromByteUnits(1), "caller_drives");
-            // The runtime names the callable it invokes by the function
-            // pointer callable values hold, which is this procedure's.
-            const own_fn = self.proc_registry.get(@backingInt(proc_id)) orelse return error.CompilationFailed;
-            const flag = try self.callBoxy("roc_boxy_caller_drives", .i8, &.{try self.ptrType()}, &.{own_fn.toValue(builder)});
-            _ = wip.store(.normal, flag, flag_ptr, LlvmBuilder.Alignment.fromByteUnits(1)) catch return error.OutOfMemory;
-            self.caller_drives_flag = flag_ptr;
+        self.pending_cell = null;
+        if (fast_sig) |sig| {
+            if (sig.pending_index) |index| self.pending_cell = wip.arg(index);
+        }
+        if (proc.uses_pending_cell and self.pending_cell == null) {
+            const own_cell = try self.allocPendingCell();
+            self.pending_cell = own_cell;
+            if (proc.reads_caller_drives) {
+                // A cell in the erased ABI's last argument belongs to the
+                // runtime that invoked this procedure, and makes its calls.
+                const ptr_ty = try self.ptrType();
+                const caller_cell = try self.callBuiltin(.native_callable_caller_cell, ptr_ty, &.{ptr_ty}, &.{wip.arg(5)});
+                const caller_drives = wip.icmp(.ne, caller_cell, try self.nullPtr(), "") catch return error.OutOfMemory;
+                const flag_ptr = try self.allocEntryBlockSlot(.i1, 1, LlvmBuilder.Alignment.fromByteUnits(1), "caller_drives");
+                _ = wip.store(.normal, caller_drives, flag_ptr, LlvmBuilder.Alignment.fromByteUnits(1)) catch return error.OutOfMemory;
+                self.caller_drives_flag = flag_ptr;
+                self.pending_cell = wip.select(.normal, caller_drives, caller_cell, own_cell, "") catch return error.OutOfMemory;
+            }
         }
 
+        self.current_dyn_result = proc.dyn_result.get();
+        self.current_carry = null;
+        self.current_frame_locals = proc.frame_locals;
         if (proc.abi == .erased_callable) {
             // Parameter 0 is the public erased ABI's host pointer, unread.
             self.ret_ptr_arg = wip.arg(1);
             self.args_ptr_arg = wip.arg(2);
             self.capture_ptr_arg = wip.arg(3);
             self.reuse_ptr_arg = wip.arg(4);
-            self.ret_desc_ptr_arg = wip.arg(5);
+        } else if (proc.abi == .erased_record) {
+            // The same public erased ABI.
+            self.fast_ret_registers = null;
+            self.ret_ptr_arg = wip.arg(1);
+            self.args_ptr_arg = wip.arg(2);
+            self.capture_ptr_arg = wip.arg(3);
+            self.reuse_ptr_arg = wip.arg(4);
         } else if (fast_sig) |sig| {
             // The fast function returns small results by value, read from
             // the returned local itself. A larger result arrives through the
@@ -2904,16 +3003,13 @@ pub const MonoLlvmCodeGen = struct {
             self.args_ptr_arg = null;
             self.capture_ptr_arg = null;
             self.reuse_ptr_arg = null;
-            self.ret_desc_ptr_arg = if (sig.desc_index) |index| wip.arg(index) else null;
         } else {
             self.fast_ret_registers = null;
             self.ret_ptr_arg = wip.arg(0);
             self.args_ptr_arg = wip.arg(1);
             self.capture_ptr_arg = null;
             self.reuse_ptr_arg = null;
-            self.ret_desc_ptr_arg = if (proc.runtime_ret_desc != null) wip.arg(2) else null;
         }
-        self.current_runtime_ret_desc = proc.runtime_ret_desc;
         self.current_ret_layout = proc.ret_layout;
 
         self.local_slots = self.local_slot_storage.items;
@@ -2923,22 +3019,29 @@ pub const MonoLlvmCodeGen = struct {
         defer self.clearProcLocalSlots(proc);
         defer self.clearDeferredStrCaptures();
         defer self.clearValuePlan();
-        if (proc.body) |body| {
+        if (proc.body.get()) |body| {
             try self.collectStmtIncomingCounts(body);
             try self.planLocalValues(proc, body, fast_sig);
         }
         try self.allocProcLocalSlots(proc);
         if (fast_sig) |sig| {
             try self.unpackFastProcArgs(proc, sig);
+            if (sig.dyn_result_index) |index| try self.storePointer(self.slot(proc.dyn_result.get().?).ptr, wip.arg(index));
+            if (sig.carry_index) |index| self.current_carry = wip.arg(index);
+        } else if (proc.abi == .erased_record) {
+            try self.bindErasedRecordParams(proc);
         } else {
+            if (proc.dyn_result != .none) llvmInvariantFmt("procedure {d} with a dynamic result has no register-passing function", .{@backingInt(proc_id)});
             try self.unpackProcArgs(proc);
         }
         for (self.value_plan.inventory.items) |local| {
-            const place = self.value_plan.place(local);
-            if (place != .view) continue;
+            const view = switch (self.value_plan.place(local)) {
+                .view, .part => |view| view,
+                .slot, .parameter => continue,
+            };
             const sa = self.sizeAlignOf(self.localLayout(local));
             self.local_slots[@backingInt(local)] = .{
-                .ptr = try self.offsetPtr(self.slot(place.view.source).ptr, place.view.offset),
+                .ptr = try self.offsetPtr(self.slot(view.source).ptr, view.offset),
                 .layout_idx = self.localLayout(local),
                 .size = sa.size,
                 .alignment = self.llvmAlignment(sa.alignment),
@@ -2947,12 +3050,11 @@ pub const MonoLlvmCodeGen = struct {
         }
         // The prologue's definitions are where every path starts.
         self.value_journal.clearRetainingCapacity();
-        if (proc.boxy_runtime_entry) try self.emitBoxyRuntimeInit();
         if (!builder.strip and self.emit_local_debug_info) {
             try self.declareFrameLocals(proc, self.store.procLoc(proc_id).line);
         }
 
-        if (proc.hosted) |hosted| {
+        if (proc.hosted.get()) |hosted| {
             try self.emitHostedProcBody(hosted, proc);
         } else {
             // A missing body is a lowering defect, not a compilation failure the
@@ -2961,7 +3063,7 @@ pub const MonoLlvmCodeGen = struct {
             // why. The error itself stays recoverable: a failed module has to
             // leave this instance reusable, which the issue-11132 scratch test
             // pins by injecting exactly this condition.
-            const body = proc.body orelse {
+            const body = proc.body.get() orelse {
                 // Silenced under `zig test` only because the scratch test
                 // injects this exact condition on purpose; a real compilation
                 // never reaches here without a defect worth printing.
@@ -3003,6 +3105,7 @@ pub const MonoLlvmCodeGen = struct {
     }
 
     fn clearValuePlan(self: *MonoLlvmCodeGen) void {
+        self.str_parts_slot = null;
         for (self.value_plan.ssaLocals()) |local| self.local_values[@backingInt(local)] = .{};
         self.value_plan.clear();
         self.value_journal.clearRetainingCapacity();
@@ -3024,27 +3127,36 @@ pub const MonoLlvmCodeGen = struct {
             const sig = self.fast_sig orelse return false;
             // Tail-group argument storage is overwritten before the next
             // member enters; those parameters must keep their snapshots.
-            return self.proc.tail_group == null and !sig.tail_args.stored[index] and sig.lowered.args[index] == .indirect;
+            // Storage a caller owns for one call lives until the call returns.
+            return self.proc.tail_group == .none and (sig.tail_args.stored[index] or sig.lowered.args[index] == .indirect);
         }
 
+        /// A whole-value alias of a record, tuple, tag union, string, list, or
+        /// box, or a record or tag payload component of a record or tag union,
+        /// names the bytes of its source. Every emitter of these layouts writes
+        /// a local's slot only at the local's own definition (builtins and
+        /// in-place updates write through the target's address or into heap
+        /// memory), so the planner's single-definition proof covers them all.
         pub fn memoryView(self: PlanOps, assign: @FieldType(lir.LIR.CFStmt, "assign_ref")) ?ValuePlan.View {
             const cg = self.codegen;
             const target_layout = cg.localLayout(assign.target);
             const target = cg.layoutValue(target_layout);
-            if (target.tag != .struct_ and target.tag != .tag_union) return null;
             const source_layout = cg.localLayout(assign.op.source);
             const source = cg.layoutValue(source_layout);
-            if (source.tag != .struct_ and source.tag != .tag_union) return null;
             var field_layout = source_layout;
             var offset: u32 = 0;
             switch (assign.op.kind) {
-                .local, .nominal, .list_reinterpret => {},
+                .local, .nominal, .list_reinterpret => {
+                    if (!wholeValueViewable(target_layout, target) or !wholeValueViewable(source_layout, source)) return null;
+                },
                 .field => {
+                    if (target.tag != .struct_ and target.tag != .tag_union) return null;
                     if (source.tag != .struct_) return null;
                     offset = cg.layouts().getStructFieldOffsetByOriginalIndex(source.getStruct().idx, assign.op.index);
                     field_layout = cg.layouts().getStructFieldLayoutByOriginalIndex(source.getStruct().idx, assign.op.index);
                 },
                 .tag_payload, .tag_payload_struct => {
+                    if (target.tag != .struct_ and target.tag != .tag_union) return null;
                     if (source.tag != .tag_union) return null;
                     field_layout = cg.tagPayloadLayout(source_layout, assign.op.tag_discriminant);
                     const payload = cg.layoutValue(field_layout);
@@ -3062,13 +3174,50 @@ pub const MonoLlvmCodeGen = struct {
             return .{ .source = assign.op.source, .offset = offset };
         }
 
+        fn wholeValueViewable(layout_idx: layout.Idx, value: layout.Layout) bool {
+            if (layout_idx == .str) return true;
+            return switch (value.tag) {
+                .struct_, .tag_union, .list, .list_of_zst, .box, .box_of_zst => true,
+                .scalar, .closure, .erased_callable, .zst, .ptr, .hole, .dynamic => false,
+            };
+        }
+
+        /// Where a record or tag construction stores operand `operand` in its
+        /// target's own slot, when the operand has exactly the stored layout
+        /// and nonzero size: a record field's offset, or a tag payload's 0. A
+        /// box target's bytes live in a fresh heap cell instead.
+        pub fn partOffset(self: PlanOps, target: LocalId, operand: LocalId, construction: ValuePlan.Construction) ?u32 {
+            const cg = self.codegen;
+            if (cg.localDyn(target) != null or cg.localDyn(operand) != null) return null;
+            const target_layout = cg.localLayout(target);
+            const target_value = cg.layoutValue(target_layout);
+            switch (construction) {
+                .field => |index| {
+                    if (target_value.tag != .struct_) return null;
+                    const struct_idx = target_value.getStruct().idx;
+                    const field_layout = cg.layouts().getStructFieldLayoutByOriginalIndex(struct_idx, index);
+                    if (cg.localLayout(operand) != field_layout or cg.layoutDataSize(field_layout) == 0) return null;
+                    return cg.layouts().getStructFieldOffsetByOriginalIndex(struct_idx, index);
+                },
+                .payload => |discriminant| {
+                    if (target_value.tag != .tag_union) return null;
+                    const payload_layout = cg.tagPayloadLayout(target_layout, discriminant);
+                    if (cg.localLayout(operand) != payload_layout or cg.layoutByteSize(payload_layout) == 0) return null;
+                    return 0;
+                },
+            }
+        }
+
+        pub fn slotSize(self: PlanOps, local: LocalId) u32 {
+            return self.codegen.sizeAlignOf(self.codegen.localLayout(local)).size;
+        }
+
         /// The prologue reads register pieces and copies packed or erased
         /// arguments by value; an indirect fast argument borrows memory or
         /// copies a snapshot, while tail-group storage is copied into its slot, and an erased callable's
-        /// hidden capture, reuse, and descriptor parameters are written
-        /// through theirs.
+        /// hidden capture and reuse parameters are written through theirs.
         pub fn paramAccess(self: PlanOps, index: usize) ValuePlan.Access {
-            if (self.proc.hosted != null) return .address;
+            if (self.proc.hosted.get() != null) return .address;
             if (self.proc.abi == .erased_callable) {
                 const explicit = explicitProcParamCount(self.proc.abi, self.codegen.store.getLocalSpan(self.proc.args).len) catch return .address;
                 return if (index < explicit) .value else .address;
@@ -3088,7 +3237,13 @@ pub const MonoLlvmCodeGen = struct {
         pub fn callAccess(self: PlanOps, call: @FieldType(lir.LIR.CFStmt, "assign_call"), operand: ValuePlan.CallOperand) ValuePlan.Access {
             const codegen = self.codegen;
             const callee = codegen.store.getProcSpec(call.proc);
-            if (callee.hosted != null) return .address;
+            if (callee.hosted.get() != null) return .address;
+            // A dynamic parameter receives the address of its argument's
+            // bytes, and a dynamic result is written to the target's.
+            switch (operand) {
+                .result => if (callee.dyn_result != .none) return .address,
+                .arg => |index| if (codegen.localDyn(GuardedList.at(codegen.store.getLocalSpan(callee.args), index)) != null) return .address,
+            }
             if (!fastAbiEligible(callee)) return switch (operand) {
                 .result => .address,
                 .arg => .value,
@@ -3103,7 +3258,7 @@ pub const MonoLlvmCodeGen = struct {
                     };
                 },
                 .arg => |index| {
-                    if (codegen.store.stmtRowOrDefault(call.extra).replaces_frame) return .value;
+                    if (codegen.store.stmtRowOrDefault(call.extra).frame_call != .ordinary) return .value;
                     if (sig.tail_args.stored[index]) return .value;
                     return switch (sig.lowered.args[index]) {
                         .none, .registers => .value,
@@ -3115,6 +3270,11 @@ pub const MonoLlvmCodeGen = struct {
 
         pub fn isShared(self: PlanOps, stmt: CFStmtId) bool {
             return (self.codegen.stmt_incoming_counts.get(@backingInt(stmt)) orelse 0) > 1;
+        }
+
+        /// A dynamic result is copied from the returned value's bytes.
+        pub fn returnAccess(self: PlanOps) ValuePlan.Access {
+            return if (self.proc.dyn_result != .none) .address else .value;
         }
     };
 
@@ -3183,12 +3343,7 @@ pub const MonoLlvmCodeGen = struct {
         const wrapper_ty = builder.fnType(ret_ty, param_types.items, .normal) catch return error.OutOfMemory;
         const wrapper_name = try self.exportedFunctionName(builder, symbol_name);
         const wrapper = builder.addFunction(wrapper_ty, wrapper_name, .default) catch return error.OutOfMemory;
-        if (self.object_cache_pack) {
-            wrapper.setLinkage(.weak_odr, builder);
-            wrapper.setComdat(try self.packComdat(builder, wrapper.name(builder)), builder);
-        } else {
-            wrapper.setLinkage(.external, builder);
-        }
+        wrapper.setLinkage(.external, builder);
         try self.addGeneratedFunctionStackProbeAttrs(&attrs_wip);
         wrapper.setAttributes(attrs_wip.finish(builder) catch return error.OutOfMemory, builder);
         self.configureExportCallConv(wrapper, builder);
@@ -3200,13 +3355,15 @@ pub const MonoLlvmCodeGen = struct {
             self.rc_arg_scratch = outer_rc_scratch;
         }
 
-        var wip = LlvmBuilder.WipFunction.init(builder, .{ .function = wrapper, .strip = true }) catch return error.OutOfMemory;
+        var wip = LlvmBuilder.WipFunction.init(builder, .{ .function = wrapper, .strip = builder.strip }) catch return error.OutOfMemory;
         defer wip.deinit();
         self.wip = &wip;
         self.rc_arg_scratch = null;
+        if (entry_proc) |proc_id| try self.beginEntrypointWrapperDebugInfo(symbol_name, proc_id);
 
         const entry = wip.block(0, "entry") catch return error.OutOfMemory;
         wip.cursor = .{ .block = entry };
+        if (self.stack_checks) try self.emitStackCheck(wrapper);
 
         const ops_value = if (shim != null) blk: {
             // The interpreter needs a real RocOps; the prelinked shim builds
@@ -3248,8 +3405,6 @@ pub const MonoLlvmCodeGen = struct {
             }
         }
 
-        try self.emitBoxyRuntimeInit();
-
         if (shim) |sh| {
             const idx_value = builder.intValue(.i32, sh.entry_index) catch return error.OutOfMemory;
             const usize_ty: LlvmBuilder.Type = if (self.targetWordSize() == 8) .i64 else .i32;
@@ -3264,12 +3419,7 @@ pub const MonoLlvmCodeGen = struct {
                 _ = wip.call(.normal, .ccc, .none, entry_ty, entry_fn.toValue(builder), &.{ idx_value, ops_value, ret_slot, args_buf }, "") catch return error.OutOfMemory;
             }
         } else {
-            const proc = self.store.getProcSpec(entry_proc.?);
-            const runtime_out_desc = if (proc.runtime_ret_desc != null)
-                try self.boxyOutDescPtr("entry_runtime_desc")
-            else
-                null;
-            try self.callProcFunctionIndex(proc_fn.?, proc, ret_slot, args_buf, runtime_out_desc, false);
+            try self.callProcFunctionIndex(proc_fn.?, ret_slot, args_buf, false);
         }
 
         if (ret_registers) |registers| {
@@ -3317,22 +3467,18 @@ pub const MonoLlvmCodeGen = struct {
         defer wip.deinit();
         self.wip = &wip;
         self.rc_arg_scratch = null;
+        try self.beginEntrypointWrapperDebugInfo(symbol_name, entry_proc);
 
         const entry = wip.block(0, "entry") catch return error.OutOfMemory;
         wip.cursor = .{ .block = entry };
+        if (self.stack_checks) try self.emitStackCheck(wrapper);
 
         const ret_ptr = wip.arg(0);
         const args_ptr = wip.arg(1);
 
         const args_buf = try self.allocArgBuffer(arg_layouts, true);
         try self.copyEntrypointArgsToInternalBuffer(args_ptr, args_buf, arg_layouts);
-        try self.emitBoxyRuntimeInit();
-        const proc = self.store.getProcSpec(entry_proc);
-        const runtime_out_desc = if (proc.runtime_ret_desc != null)
-            try self.boxyOutDescPtr("entry_runtime_desc")
-        else
-            null;
-        try self.callProcFunctionIndex(proc_fn, proc, ret_ptr, args_buf, runtime_out_desc, false);
+        try self.callProcFunctionIndex(proc_fn, ret_ptr, args_buf, false);
         _ = wip.retVoid() catch return error.OutOfMemory;
         try self.finishCurrentWipFunction();
     }
@@ -3380,49 +3526,6 @@ pub const MonoLlvmCodeGen = struct {
         try self.finishCurrentWipFunction();
     }
 
-    fn emitBoxyRuntimeInit(self: *MonoLlvmCodeGen) Error!void {
-        if (!self.boxy_runtime_used and self.boxy_worker_procs.len == 0) return;
-        const builder = self.builder orelse return error.CompilationFailed;
-        // An object the compiler loads in-process runs against the runtime the
-        // evaluator installs before calling it; only a platform program links
-        // the boxy runtime object and installs it from the embedded sidecar.
-        if (self.program_kind == .platform) {
-            const wip = self.wip orelse return error.CompilationFailed;
-            const fn_ty = builder.fnType(.void, &.{try self.ptrType()}, .normal) catch return error.OutOfMemory;
-            const init_fn = try self.declareExternSymbol("roc_boxy_init_embedded", fn_ty);
-            _ = wip.call(.normal, .ccc, .none, fn_ty, init_fn.toValue(builder), &.{try self.boxyNullPtr()}, "") catch return error.OutOfMemory;
-        }
-
-        for (self.boxy_worker_procs) |proc_id| {
-            const proc_index = @backingInt(proc_id);
-            const thunk = self.boxy_dict_thunks.get(proc_index) orelse llvmInvariantFmt(
-                "boxy worker proc {d} had no generated dispatch thunk",
-                .{proc_index},
-            );
-            const proc = self.store.getProcSpec(proc_id);
-            try self.callBoxyVoid(
-                "roc_boxy_register_proc",
-                &.{ .i32, try self.ptrType(), .i32, .i64, .i1, .i64 },
-                &.{
-                    try self.boxyInt(.i32, proc_index),
-                    thunk.toValue(builder),
-                    try self.boxyInt(.i32, @backingInt(self.layouts().runtimeRepresentationLayoutIdx(proc.ret_layout))),
-                    try self.boxyInt(.i64, proc.rc_borrowed_params),
-                    try self.boxyInt(.i1, @intFromBool(proc.rc_ret_borrowed)),
-                    try self.boxyInt(.i64, proc.rc_ret_lenders),
-                },
-            );
-        }
-
-        // An erased worker whose callable values were frozen into static data
-        // is registered here: no packing statement builds those values.
-        for (self.store.getProcSpecs(), 0..) |proc_spec, index| {
-            const capture_layout = proc_spec.static_erased_capture_layout orelse continue;
-            const proc_fn = self.proc_registry.get(@intCast(index)) orelse return error.CompilationFailed;
-            try self.emitErasedProcRegistration(@fromBackingInt(@intCast(index)), proc_fn, @intCast(builtins.erased_callable.compilerMetadataOffset(self.layoutByteSize(capture_layout))));
-        }
-    }
-
     fn createBuilder(self: *MonoLlvmCodeGen, name: []const u8) Error!LlvmBuilder {
         return LlvmBuilder.init(.{
             .allocator = self.allocator,
@@ -3464,7 +3567,7 @@ pub const MonoLlvmCodeGen = struct {
     }
 
     fn configureExportCallConv(self: *MonoLlvmCodeGen, func: LlvmBuilder.Function.Index, builder: *LlvmBuilder) void {
-        if (self.target.os.tag == .windows and !self.object_cache_pack) {
+        if (self.target.os.tag == .windows) {
             func.ptrConst(builder).global.setDllStorageClass(.dllexport, builder);
         }
         if (self.target.cpu.arch != .x86_64) return;
@@ -3564,10 +3667,91 @@ pub const MonoLlvmCodeGen = struct {
             const local_id = GuardedList.at(proc_args, i);
             try self.allocProcLocalSlot(local_id);
         }
+        try self.allocFrameSlots(proc);
         const frame_locals = self.store.getLocalSpan(proc.frame_locals);
         for (0..frame_locals.len) |i| {
             const local_id = GuardedList.at(frame_locals, i);
             try self.allocProcLocalSlot(local_id);
+        }
+    }
+
+    /// Whether `local` is a `frame` dynamic local, whose address slot is an
+    /// entry of `frame_slots`.
+    fn isFrameLocal(self: *const MonoLlvmCodeGen, local: LocalId) bool {
+        const dyn = self.localDyn(local) orelse return false;
+        return dyn.storage == .frame;
+    }
+
+    /// Give the procedure's `frame` dynamic locals their address slots: one
+    /// array, in runs of locals that share a descriptor local, so
+    /// `emitDynFrameAlloc` places each run with one runtime call that writes
+    /// the run's slots itself. The procedure then makes no store per frame
+    /// local; each such store would be a stack access in its entry block,
+    /// and LLVM's WebAssembly register stackifier does work proportional to a
+    /// block's length for every use of the frame register in that block.
+    fn allocFrameSlots(self: *MonoLlvmCodeGen, proc: LirProcSpec) Error!void {
+        self.frame_runs.clearRetainingCapacity();
+        self.frame_callable_locals.clearRetainingCapacity();
+        self.frame_slots = .none;
+        const frame_locals = self.store.getLocalSpan(proc.frame_locals);
+        for (0..frame_locals.len) |i| {
+            const local = GuardedList.at(frame_locals, i);
+            const dyn = self.localDyn(local) orelse continue;
+            if (dyn.storage != .frame_callable) continue;
+            try self.frame_callable_locals.append(self.allocator, local);
+            const local_slot = &self.local_slots[@backingInt(local)];
+            if (local_slot.allocated) continue;
+            local_slot.* = .{
+                .ptr = try self.allocEntryBlockSlot(.i8, self.targetWordSize(), self.targetPointerAlignment(), "frame_callable"),
+                .layout_idx = self.store.getLocal(local).layout_idx,
+                .size = self.targetWordSize(),
+                .alignment = self.targetPointerAlignment(),
+                .allocated = true,
+            };
+        }
+        var count: u32 = 0;
+        for (0..frame_locals.len) |i| {
+            const local = GuardedList.at(frame_locals, i);
+            if (!self.isFrameLocal(local)) continue;
+            const desc = self.localDyn(local).?.desc;
+            count += 1;
+            for (self.frame_runs.items) |*run| {
+                if (run.desc == desc) {
+                    run.count += 1;
+                    break;
+                }
+            } else try self.frame_runs.append(self.allocator, .{ .desc = desc, .start = 0, .count = 1 });
+        }
+        if (count == 0) return;
+        var start: u32 = 0;
+        for (self.frame_runs.items) |*run| {
+            run.start = start;
+            start += run.count;
+        }
+        const word = self.targetWordSize();
+        self.frame_slots = try self.dynInputArray(word, count);
+        const next = try self.allocator.alloc(u32, self.frame_runs.items.len);
+        defer self.allocator.free(next);
+        for (next, self.frame_runs.items) |*position, run| position.* = run.start;
+        for (0..frame_locals.len) |i| {
+            const local = GuardedList.at(frame_locals, i);
+            if (!self.isFrameLocal(local)) continue;
+            const desc = self.localDyn(local).?.desc;
+            const run_index = for (self.frame_runs.items, 0..) |run, index| {
+                if (run.desc == desc) break index;
+            } else unreachable; // every frame local joined a run above
+            const position = next[run_index];
+            next[run_index] += 1;
+            const local_slot = &self.local_slots[@backingInt(local)];
+            if (local_slot.allocated) continue;
+            const layout_idx = self.store.getLocal(local).layout_idx;
+            local_slot.* = .{
+                .ptr = try self.offsetPtr(self.frame_slots, position * word),
+                .layout_idx = layout_idx,
+                .size = word,
+                .alignment = self.targetPointerAlignment(),
+                .allocated = true,
+            };
         }
     }
 
@@ -3622,7 +3806,7 @@ pub const MonoLlvmCodeGen = struct {
         const explicit_count = try explicitProcParamCount(proc.abi, params.len);
         const args_ptr = self.args_ptr_arg orelse return error.CompilationFailed;
         if (proc.abi == .erased_callable) {
-            const plan = self.store.getErasedCallArgsPlan(proc.erased_call_args orelse return error.CompilationFailed);
+            const plan = self.store.getErasedCallArgsPlan(proc.erased_call_args.get() orelse return error.CompilationFailed);
             const offsets = self.store.getErasedCallArgOffsets(plan);
             if (offsets.len != explicit_count) return error.CompilationFailed;
             try self.unpackProcArgsAtOffsets(params, explicit_count, args_ptr, offsets);
@@ -3636,7 +3820,7 @@ pub const MonoLlvmCodeGen = struct {
 
         if (proc.abi != .erased_callable) return;
 
-        const capture_param = proc.erased_capture_arg orelse
+        const capture_param = proc.erased_capture_arg.get() orelse
             llvmInvariantFmt("erased callable adapter has no hidden capture arg", .{});
         if (GuardedList.at(params, explicit_count) != capture_param) {
             llvmInvariantFmt("erased callable capture arg was not the first hidden parameter", .{});
@@ -3647,64 +3831,6 @@ pub const MonoLlvmCodeGen = struct {
         const reuse_param = GuardedList.at(params, explicit_count + 1);
         const reuse_ptr = self.reuse_ptr_arg orelse return error.CompilationFailed;
         try self.storePointer(self.slot(reuse_param).ptr, reuse_ptr);
-
-        const desc_start: usize = proc.erased_arg_desc_params.start;
-        const desc_end = desc_start + proc.erased_arg_desc_params.len;
-        if (desc_end > self.erased_arg_desc_params.len) {
-            llvmInvariantFmt(
-                "erased descriptor-param span [{d}, {d}) exceeded table length {d}",
-                .{ desc_start, desc_end, self.erased_arg_desc_params.len },
-            );
-        }
-        const desc_params = self.erased_arg_desc_params[desc_start..desc_end];
-        for (desc_params, 0..) |param, param_index| {
-            const desc = if (self.erasedArgDescOffsetForKey(proc.erased_arg_desc_offsets, param.key)) |offset|
-                try self.loadPointer(try self.offsetPtr(capture_ptr, offset))
-            else blk: {
-                if (param.read == .call_key) {
-                    llvmInvariantFmt("exact erased descriptor parameter had no capture offset", .{});
-                }
-                var parent_local: ?LocalId = null;
-                for (desc_params[0..param_index]) |candidate| {
-                    if (candidate.key.arg_index == param.key.arg_index and
-                        candidate.key.descriptor_index == param.source_descriptor_index)
-                    {
-                        parent_local = candidate.local;
-                        break;
-                    }
-                }
-                const parent = parent_local orelse
-                    llvmInvariantFmt("projected erased descriptor had no preceding parent parameter", .{});
-                break :blk switch (param.read) {
-                    .call_key, .nested => try self.callBoxy(
-                        "roc_boxy_nested_desc",
-                        try self.ptrType(),
-                        &.{ try self.ptrType(), .i32 },
-                        &.{
-                            try self.loadPointer(self.slot(parent).ptr),
-                            try self.boxyInt(.i32, param.source_nested_index),
-                        },
-                    ),
-                    .tag_payload => try self.callBoxy(
-                        "roc_boxy_tag_payload_desc",
-                        try self.ptrType(),
-                        &.{ try self.ptrType(), .i32, .i32 },
-                        &.{
-                            try self.loadPointer(self.slot(parent).ptr),
-                            try self.boxyInt(.i32, @backingInt(param.source_tag_name)),
-                            try self.boxyInt(.i32, param.source_nested_index),
-                        },
-                    ),
-                    .tag_ext => try self.callBoxy(
-                        "roc_boxy_tag_ext_desc",
-                        try self.ptrType(),
-                        &.{try self.ptrType()},
-                        &.{try self.loadPointer(self.slot(parent).ptr)},
-                    ),
-                };
-            };
-            try self.storePointer(self.slot(param.local).ptr, desc);
-        }
     }
 
     fn unpackProcArgsAtOffsets(
@@ -3721,25 +3847,6 @@ pub const MonoLlvmCodeGen = struct {
             const src = try self.offsetPtr(args_ptr, GuardedList.at(offsets, i));
             try self.defineLocalFromMemory(param, src, self.layoutDataSize(param_layout), self.alignmentForLayout(param_layout));
         }
-    }
-
-    fn erasedArgDescOffsetForKey(
-        self: *const MonoLlvmCodeGen,
-        span: lir.LIR.BoxySpan,
-        key: lir.LIR.ErasedArgDescKey,
-    ) ?u32 {
-        const start: usize = span.start;
-        const end = start + span.len;
-        if (end > self.erased_arg_desc_offsets.len) {
-            llvmInvariantFmt(
-                "erased descriptor-offset span [{d}, {d}) exceeded table length {d}",
-                .{ start, end, self.erased_arg_desc_offsets.len },
-            );
-        }
-        for (self.erased_arg_desc_offsets[start..end]) |entry| {
-            if (std.meta.eql(entry.key, key)) return entry.offset;
-        }
-        return null;
     }
 
     fn emitHostedProcBody(self: *MonoLlvmCodeGen, hosted: lir.LIR.HostedProc, proc: LirProcSpec) Error!void {
@@ -3836,7 +3943,6 @@ pub const MonoLlvmCodeGen = struct {
         join_after_remainder: JoinState,
         join_after_body: JoinState,
         str_match_body: StrMatchBody,
-        boxy_tag_body: struct { block: LlvmBuilder.Function.Block.Index, stmt: CFStmtId, mark: u32 },
     };
 
     fn compileStmt(self: *MonoLlvmCodeGen, stmt_id: CFStmtId) Error!void {
@@ -3908,6 +4014,7 @@ pub const MonoLlvmCodeGen = struct {
                         wip.cursor = .{ .block = state.join_block };
                         self.rollbackValues(state.mark);
                         try self.enterMerge(state.body);
+                        self.entering_join_body = state.body;
                         try work.append(wa, .{ .join_after_body = state });
                         try work.append(wa, .{ .node = state.body });
                     } else {
@@ -3930,12 +4037,6 @@ pub const MonoLlvmCodeGen = struct {
                         try self.installDeferredStrCapture(capture.local, capture.capture);
                     }
                     if (body.captures_len > 0) self.str_match_captures.shrinkRetainingCapacity(body.captures_start);
-                    try work.append(wa, .{ .node = body.stmt });
-                },
-                .boxy_tag_body => |body| {
-                    const wip = self.wip orelse return error.CompilationFailed;
-                    wip.cursor = .{ .block = body.block };
-                    self.rollbackValues(body.mark);
                     try work.append(wa, .{ .node = body.stmt });
                 },
             }
@@ -3962,22 +4063,11 @@ pub const MonoLlvmCodeGen = struct {
                 .assign_call,
                 .assign_call_erased,
                 .assign_packed_erased_fn,
-                .assign_boxy_desc_ref,
-                .assign_boxy_dict_ref,
-                .assign_boxy_box,
-                .assign_boxy_record_update,
-                .assign_boxy_unbox,
-                .assign_boxy_adapt,
-                .assign_boxy_inspect,
-                .assign_boxy_eq,
-                .assign_boxy_hash,
-                .assign_boxy_tag,
-                .assign_boxy_tag_payload,
-                .assign_call_dict,
                 .assign_low_level,
                 .assign_list,
                 .assign_struct,
                 .assign_tag,
+                .dyn,
                 .store_struct,
                 .store_tag,
                 .set_local,
@@ -4007,10 +4097,6 @@ pub const MonoLlvmCodeGen = struct {
                     try self.noteStmtIncoming(&stack, str_match.on_match);
                     try self.noteStmtIncoming(&stack, str_match.on_miss);
                 },
-                .boxy_tag_match => |tag_match| {
-                    try self.noteStmtIncoming(&stack, tag_match.on_match);
-                    try self.noteStmtIncoming(&stack, tag_match.on_miss);
-                },
                 .str_match_set => |str_match_set| {
                     const arms = self.store.getStrMatchArms(str_match_set.arms);
                     for (0..arms.len) |i| {
@@ -4034,43 +4120,292 @@ pub const MonoLlvmCodeGen = struct {
         }
     }
 
-    /// What the always-inline decision reads off a body: its statement count,
-    /// whether it loops, whether it calls through a value it cannot name, and
-    /// the procs it calls directly.
+    /// Explicit entrypoint membership and the body facts the always-inline
+    /// decision consumes: size, loops, opaque calls, and direct callees.
     const InlineShape = struct {
         count: usize = 0,
         has_loop: bool = false,
         opaque_call: bool = false,
+        application_entry: bool = false,
         callees: std.ArrayList(LirProcSpecId) = .empty,
     };
 
-    /// Decide which procs are worth inlining at every call site. LLVM sizes a
+    /// What LLVM optimizes a module's functions for.
+    pub const Optimization = enum {
+        /// LLVM runs no optimization passes. No function carries an inlining
+        /// attribute, so every procedure's code is generated exactly once.
+        none,
+        /// Every function carries LLVM's `optsize` and `minsize`
+        /// (`builder.zig` marks the whole module before optimization), no
+        /// `inlinehint`, and no shape-based `alwaysinline`, so LLVM's size
+        /// cost model decides each call on the callee's expanded size alone.
+        size,
+        /// The procedures `computeInlineEverywhere` selects are inlined
+        /// everywhere and the rest carry `inlinehint`.
+        speed,
+    };
+
+    /// The inlining attributes of a generated procedure, which
+    /// `optimization` decides. Diagnostics builds keep every procedure out
+    /// of line so crash frames name it.
+    fn addInliningAttrs(self: *MonoLlvmCodeGen, attrs_wip: *LlvmBuilder.FunctionAttributes.Wip, proc_id: LirProcSpecId) Error!void {
+        const builder = self.builder orelse return error.CompilationFailed;
+        if (self.enable_default_platform_diagnostics) {
+            try attrs_wip.addFnAttr(.@"noinline", builder);
+        } else if (self.inlineEverywhere(proc_id)) {
+            try attrs_wip.addFnAttr(.alwaysinline, builder);
+        } else if (self.optimization == .speed) {
+            try attrs_wip.addFnAttr(.inlinehint, builder);
+        }
+    }
+
+    /// Select the procedures a speed build inlines everywhere. LLVM sizes a
     /// proc only after the builtins it calls have been expanded into it, so a
     /// checked wrapper around one operation, or a helper whose bounds checks
     /// each expand into a compare-and-branch pair, looks far larger to it
-    /// than its LIR is. Two shapes are inlined everywhere: a handful of
-    /// statements with no loop, and a leaf of moderate size. Larger bodies
-    /// remain ordinary calls, so LLVM can simplify them before deciding
-    /// whether to duplicate them into their callers.
-    fn computeInlineEverywhere(self: *MonoLlvmCodeGen, procs: []const LirProcSpec) Error!void {
+    /// than its LIR is. Two shapes are inlined everywhere, because their
+    /// per-call cost in their callers' loops exceeds the work they do: a
+    /// wrapper (no loop, few statements of its own) and a leaf (moderate
+    /// size, no calls). Larger bodies remain ordinary calls, so LLVM can
+    /// simplify them before deciding whether to duplicate them into their
+    /// callers. That is a speed policy: a size build selects nothing and
+    /// leaves every decision to LLVM's size cost model, and an unoptimized
+    /// build selects nothing because it inlines nothing.
+    ///
+    /// A leaf is judged by the body it has once its always-inline callees
+    /// are expanded into it, which is the body LLVM emits: it calls nothing
+    /// only when every proc it calls is inlined everywhere and calls nothing
+    /// itself, and its size counts a copy of each such callee at each of its
+    /// call sites. A helper is a leaf whether an earlier stage inlined its
+    /// callees into it or this selection does, and a leaf's every call site
+    /// duplicates at most `max_leaf_inline_stmts` statements of expanded
+    /// body either way. A proc on a cycle of direct calls always keeps a
+    /// call, so it is never a leaf.
+    fn computeInlineEverywhere(self: *MonoLlvmCodeGen, procs: []const LirProcSpec, entrypoints: []const Entrypoint) Error!void {
+        self.inline_everywhere.clearRetainingCapacity();
+        try self.inline_everywhere.appendNTimes(self.allocator, false, procs.len);
+        if (self.optimization != .speed) return;
         const shapes = try self.allocator.alloc(InlineShape, procs.len);
         defer {
             for (shapes) |*shape| shape.callees.deinit(self.allocator);
             self.allocator.free(shapes);
         }
         @memset(shapes, .{});
+        if (self.program_kind == .platform) {
+            for (entrypoints) |entrypoint| shapes[@backingInt(entrypoint.proc)].application_entry = true;
+        }
         for (procs, 0..) |proc, i| {
             if (proc.is_static_initializer) continue;
-            if (proc.body) |body| try self.inlineShapeOf(body, &shapes[i]);
+            if (proc.body.get()) |body| try self.inlineShapeOf(body, &shapes[i]);
         }
-        self.inline_everywhere.clearRetainingCapacity();
-        try self.inline_everywhere.appendNTimes(self.allocator, false, procs.len);
-        for (procs, 0..) |proc, i| {
-            if (proc.body == null or proc.is_static_initializer) continue;
-            const shape = &shapes[i];
-            const wrapper = shape.count <= max_wrapper_inline_stmts and !shape.has_loop;
-            const leaf = shape.count <= max_leaf_inline_stmts and shape.callees.items.len == 0 and !shape.opaque_call;
-            self.inline_everywhere.items[i] = wrapper or leaf;
+
+        const Expansion = struct {
+            state: enum { unvisited, active, done } = .unvisited,
+            /// Statements once every always-inline callee is expanded,
+            /// saturating.
+            size: usize = 0,
+            /// Whether a call remains once every always-inline callee is
+            /// expanded.
+            calls: bool = false,
+        };
+        const expansions = try self.allocator.alloc(Expansion, procs.len);
+        defer self.allocator.free(expansions);
+        @memset(expansions, .{});
+        const Frame = struct { proc: usize, next_callee: usize };
+        var stack: std.ArrayList(Frame) = .empty;
+        defer stack.deinit(self.allocator);
+
+        for (procs, 0..) |root_proc, root| {
+            if (root_proc.body == .none or root_proc.is_static_initializer) continue;
+            if (expansions[root].state != .unvisited) continue;
+            expansions[root] = .{ .state = .active, .size = shapes[root].count, .calls = shapes[root].opaque_call };
+            try stack.append(self.allocator, .{ .proc = root, .next_callee = 0 });
+            while (stack.items.len > 0) {
+                const frame = &stack.items[stack.items.len - 1];
+                const shape = &shapes[frame.proc];
+                if (frame.next_callee < shape.callees.items.len) {
+                    const callee: usize = @backingInt(shape.callees.items[frame.next_callee]);
+                    const callee_proc = procs[callee];
+                    if (callee_proc.body == .none or callee_proc.is_static_initializer) {
+                        expansions[frame.proc].calls = true;
+                        frame.next_callee += 1;
+                        continue;
+                    }
+                    switch (expansions[callee].state) {
+                        .unvisited => {
+                            expansions[callee] = .{ .state = .active, .size = shapes[callee].count, .calls = shapes[callee].opaque_call };
+                            try stack.append(self.allocator, .{ .proc = callee, .next_callee = 0 });
+                            continue;
+                        },
+                        // A call back into a proc still being expanded is a
+                        // cycle, which no amount of inlining removes.
+                        .active => expansions[frame.proc].calls = true,
+                        .done => {
+                            if (self.inline_everywhere.items[callee]) {
+                                expansions[frame.proc].size +|= expansions[callee].size;
+                                expansions[frame.proc].calls = expansions[frame.proc].calls or expansions[callee].calls;
+                            } else {
+                                expansions[frame.proc].calls = true;
+                            }
+                        },
+                    }
+                    frame.next_callee += 1;
+                    continue;
+                }
+                const finished = frame.proc;
+                _ = stack.pop();
+                const expansion = &expansions[finished];
+                expansion.state = .done;
+                const wrapper = shape.count <= max_wrapper_inline_stmts and !shape.has_loop;
+                // An application entry's single ABI-wrapper caller can inline
+                // it after simplification. Forcing transitive leaves in early
+                // pessimizes that code; retain the original direct-leaf rule.
+                const eligible_leaf = !shape.application_entry or shape.callees.items.len == 0;
+                const leaf = eligible_leaf and expansion.size <= max_leaf_inline_stmts and !expansion.calls;
+                self.inline_everywhere.items[finished] = wrapper or leaf;
+            }
+        }
+    }
+
+    /// The declarations a stack-bound check names.
+    const StackCheckDecls = struct {
+        stack_pointer: LlvmBuilder.Variable.Index,
+        /// `__stack_low`'s address as an integer. The relocation against it
+        /// carries the room the check needs as its addend, which the composed
+        /// object's analysis fills in (`StackRoom.fillCheckRooms`).
+        bound: LlvmBuilder.Value,
+        overflow: LlvmBuilder.Function.Index,
+    };
+
+    fn stackCheckDecls(self: *MonoLlvmCodeGen) Error!StackCheckDecls {
+        if (self.stack_check_decls) |decls| return decls;
+        const builder = self.builder orelse return error.CompilationFailed;
+
+        const stack_pointer = builder.addVariable(builder.strtabString("__stack_pointer") catch return error.OutOfMemory, .i32, LlvmBuilder.AddrSpace.wasm.variable) catch return error.OutOfMemory;
+        stack_pointer.ptrConst(builder).global.setLinkage(.external, builder);
+
+        // Hidden, so position-independent code addresses it relative to
+        // `__memory_base` instead of through a GOT entry.
+        const stack_low = builder.addVariable(builder.strtabString("__stack_low") catch return error.OutOfMemory, .i8, .default) catch return error.OutOfMemory;
+        stack_low.ptrConst(builder).global.ptr(builder).visibility = .hidden;
+        stack_low.ptrConst(builder).global.setLinkage(.external, builder);
+        const bound = (builder.castConst(.ptrtoint, stack_low.toConst(builder), .i32) catch return error.OutOfMemory).toValue();
+
+        const overflow_ty = builder.fnType(.void, &.{}, .normal) catch return error.OutOfMemory;
+        const overflow = builder.addFunction(overflow_ty, builder.strtabString(shim_symbols.roc_wasm_stack_overflow) catch return error.OutOfMemory, .default) catch return error.OutOfMemory;
+        overflow.setLinkage(.external, builder);
+        var attrs: LlvmBuilder.FunctionAttributes.Wip = .{};
+        defer attrs.deinit(builder);
+        try attrs.addFnAttr(.cold, builder);
+        try attrs.addFnAttr(.noreturn, builder);
+        try attrs.addFnAttr(.nounwind, builder);
+        overflow.setAttributes(attrs.finish(builder) catch return error.OutOfMemory, builder);
+
+        const decls = StackCheckDecls{ .stack_pointer = stack_pointer, .bound = bound, .overflow = overflow };
+        self.stack_check_decls = decls;
+        return decls;
+    }
+
+    /// Begin `func`, whose entry block the cursor is at, with a stack-bound
+    /// check, and leave the cursor in the block the rest of its body follows.
+    /// A checked function is never inlined, so its check always runs at the
+    /// entry of the function the composed object's analysis reads it in.
+    fn emitStackCheck(self: *MonoLlvmCodeGen, func: LlvmBuilder.Function.Index) Error!void {
+        const builder, const wip = try self.builderAndWip();
+        const decls = try self.stackCheckDecls();
+        try self.markNoInline(func);
+
+        const stack_pointer = wip.load(.normal, .i32, decls.stack_pointer.toValue(builder), LlvmBuilder.Alignment.fromByteUnits(4), "") catch return error.OutOfMemory;
+        const overflowed = wip.icmp(.ult, stack_pointer, decls.bound, "") catch return error.OutOfMemory;
+        const overflow_block = wip.block(1, "stack_overflow") catch return error.OutOfMemory;
+        const ok_block = wip.block(1, "stack_ok") catch return error.OutOfMemory;
+        _ = wip.brCond(overflowed, overflow_block, ok_block, .else_likely) catch return error.OutOfMemory;
+
+        wip.cursor = .{ .block = overflow_block };
+        _ = wip.call(.normal, .ccc, .none, decls.overflow.typeOf(builder), decls.overflow.toValue(builder), &.{}, "") catch return error.OutOfMemory;
+        _ = wip.@"unreachable"() catch return error.OutOfMemory;
+
+        wip.cursor = .{ .block = ok_block };
+    }
+
+    /// Replace `func`'s inlining attributes with `noinline`.
+    fn markNoInline(self: *MonoLlvmCodeGen, func: LlvmBuilder.Function.Index) Error!void {
+        const builder = self.builder orelse return error.CompilationFailed;
+        const existing = func.ptrConst(builder).attributes;
+        var fn_attrs = std.ArrayList(LlvmBuilder.Attribute.Index).empty;
+        defer fn_attrs.deinit(self.allocator);
+        for (existing.func(builder).slice(builder)) |attribute| {
+            const kind = attribute.getKind(builder);
+            if (kind == .alwaysinline or kind == .inlinehint or kind == .@"noinline") continue;
+            try fn_attrs.append(self.allocator, attribute);
+        }
+        try fn_attrs.append(self.allocator, builder.attr(.@"noinline") catch return error.OutOfMemory);
+
+        const param_count = func.typeOf(builder).functionParameters(builder).len;
+        const all = try self.allocator.alloc(LlvmBuilder.Attributes, 2 + param_count);
+        defer self.allocator.free(all);
+        all[0] = builder.attrs(fn_attrs.items) catch return error.OutOfMemory;
+        all[1] = existing.ret(builder);
+        for (all[2..], 0..) |*param_attrs, index| param_attrs.* = existing.param(index, builder);
+        func.setAttributes(builder.fnAttrs(all) catch return error.OutOfMemory, builder);
+    }
+
+    /// The procedures whose bodies check the stack bounds: those on a cycle
+    /// of direct calls, and those code can call through a function pointer,
+    /// since builtins and the runtime call back into them on cycles LIR cannot
+    /// show. Every other function this module generates checks too
+    /// (`emitStackCheck`), except the refcount increment helpers, which never
+    /// recurse.
+    fn computeStackCheckProcs(self: *MonoLlvmCodeGen, procs: []const LirProcSpec) Error!void {
+        self.stack_check_procs.clearRetainingCapacity();
+        try self.stack_check_procs.appendNTimes(self.allocator, false, procs.len);
+        const needs = self.stack_check_procs.items;
+
+        var arena_state = Base.SingleThreadArena.init(self.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const succ_starts = try arena.alloc(u32, procs.len + 1);
+        var succs = std.ArrayList(u32).empty;
+        var work = std.ArrayList(CFStmtId).empty;
+        for (procs, 0..) |proc, index| {
+            succ_starts[index] = @intCast(succs.items.len);
+            if (proc.abi == .erased_callable) needs[index] = true;
+            const body = proc.body.get() orelse continue;
+            try self.beginStmtVisit();
+            try work.append(arena, body);
+            while (work.pop()) |stmt_id| {
+                if (!self.markStmtVisited(stmt_id)) continue;
+                switch (self.store.getCFStmt(stmt_id)) {
+                    .assign_call => |call| try succs.append(arena, @backingInt(call.proc)),
+                    .assign_packed_erased_fn => |packed_fn| needs[@backingInt(self.store.stmtRow(packed_fn.data).proc)] = true,
+                    .assign_literal => |literal| {
+                        switch (literal.value) {
+                            .proc_ref => |proc_id| needs[@backingInt(proc_id)] = true,
+                            .i64_literal, .i128_literal, .f64_literal, .f32_literal, .dec_literal, .str_literal, .bytes_literal, .static_data => {},
+                        }
+                    },
+                    // A dictionary's entry is called through the address
+                    // its composition takes.
+                    .dyn => |dyn_stmt| switch (self.store.stmtRow(dyn_stmt.data)) {
+                        .frame_alloc, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .call_erased, .closure, .view, .adapt => {},
+                    },
+                    .init_uninitialized, .assign_ref, .assign_call_erased, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => {},
+                }
+                try lir.BodyClone.appendSuccessors(self.store, &work, stmt_id, arena);
+            }
+        }
+        succ_starts[procs.len] = @intCast(succs.items.len);
+        for (self.static_data_procs) |proc_id| needs[@backingInt(proc_id)] = true;
+
+        const preds = try collections.csr.transpose(arena, succ_starts, succs.items);
+        const components = try collections.scc.compute(arena, succ_starts, succs.items, preds.starts, preds.targets);
+        for (0..components.count()) |component| {
+            const members = components.membersOf(component);
+            var cyclic = members.len > 1;
+            for (succs.items[succ_starts[members[0]]..succ_starts[members[0] + 1]]) |callee| cyclic = cyclic or callee == members[0];
+            if (!cyclic) continue;
+            for (members) |member| needs[member] = true;
         }
     }
 
@@ -4088,22 +4423,10 @@ pub const MonoLlvmCodeGen = struct {
             switch (stmt) {
                 .join => |join| try joins.append(self.allocator, .{ .id = join.id, .body = join.body }),
                 .assign_call => |call| try shape.callees.append(self.allocator, call.proc),
-                .assign_call_erased, .assign_call_dict, .assign_packed_erased_fn => shape.opaque_call = true,
+                .assign_call_erased, .assign_packed_erased_fn, .dyn => shape.opaque_call = true,
                 .init_uninitialized,
                 .assign_ref,
                 .assign_literal,
-                .assign_boxy_desc_ref,
-                .assign_boxy_dict_ref,
-                .assign_boxy_box,
-                .assign_boxy_record_update,
-                .assign_boxy_unbox,
-                .assign_boxy_adapt,
-                .assign_boxy_inspect,
-                .assign_boxy_eq,
-                .assign_boxy_hash,
-                .assign_boxy_tag,
-                .assign_boxy_tag_payload,
-                .boxy_tag_match,
                 .assign_low_level,
                 .assign_list,
                 .assign_struct,
@@ -4157,11 +4480,13 @@ pub const MonoLlvmCodeGen = struct {
             try self.stmt_visit_marks.resize(self.allocator, count);
             @memset(self.stmt_visit_marks.items[old_len..], 0);
         }
-        if (self.stmt_visit_epoch == std.math.maxInt(u32)) {
+        const next_epoch, const overflowed = @addWithOverflow(self.stmt_visit_epoch, 1);
+        if (overflowed != 0) {
             @memset(self.stmt_visit_marks.items, 0);
-            self.stmt_visit_epoch = 0;
+            self.stmt_visit_epoch = 1;
+        } else {
+            self.stmt_visit_epoch = next_epoch;
         }
-        self.stmt_visit_epoch += 1;
     }
 
     /// Mark `stmt_id` visited in the current walk; false if it already was.
@@ -4184,6 +4509,10 @@ pub const MonoLlvmCodeGen = struct {
     }
 
     fn enterSharedStmtBlock(self: *MonoLlvmCodeGen, stmt_id: CFStmtId) Error!bool {
+        if (self.entering_join_body == stmt_id) {
+            self.entering_join_body = null;
+            return false;
+        }
         const key = @backingInt(stmt_id);
         const count = self.stmt_incoming_counts.get(key) orelse 0;
         if (count <= 1) return false;
@@ -4214,28 +4543,42 @@ pub const MonoLlvmCodeGen = struct {
     fn setStmtDebugLocation(self: *MonoLlvmCodeGen, stmt_id: CFStmtId) Error!void {
         const wip = self.wip orelse return;
         if (wip.strip) return;
-        if (self.current_subprogram.unwrap() == null) return;
+        const current_subprogram = self.current_subprogram.unwrap() orelse return;
         const loc = self.store.stmtLoc(stmt_id);
         const inline_scope = self.store.stmtInlineScope(stmt_id);
-        const scope = if (inline_scope == lir.LIR.InlineScopeId.none)
-            self.current_subprogram
+        const scope, const scope_file = if (inline_scope == lir.LIR.InlineScopeId.none)
+            .{ current_subprogram, self.current_debug_file }
         else
-            (try self.debugInlineSubprogram(inline_scope)).toOptional();
+            .{ try self.debugInlineSubprogram(inline_scope), self.store.inlineScope(inline_scope).source_loc.file };
         const inlined_at = if (inline_scope == lir.LIR.InlineScopeId.none)
             LlvmBuilder.Metadata.Optional.none
         else
             (try self.debugInlineCallsite(inline_scope)).toOptional();
         // ARC-inserted statements get line 0 so they do not affect stepping;
         // see `OriginKind.isArcInserted`.
-        const has_compatible_location = loc.hasLocation() and
-            !self.store.stmtOriginKind(stmt_id).isArcInserted() and
-            (inline_scope != lir.LIR.InlineScopeId.none or loc.file == self.current_debug_file);
+        const has_location = loc.hasLocation() and
+            !self.store.stmtOriginKind(stmt_id).isArcInserted();
         wip.debug_location = .{ .location = .{
-            .line = if (has_compatible_location) loc.line else 0,
-            .column = if (has_compatible_location) loc.column else 0,
-            .scope = scope,
+            .line = if (has_location) loc.line else 0,
+            .column = if (has_location) loc.column else 0,
+            .scope = (if (has_location) try self.debugScopeInFile(scope, scope_file, loc.file) else scope).toOptional(),
             .inlined_at = inlined_at,
         } };
+    }
+
+    /// The scope for code from source `file` inside `scope`, whose own file is
+    /// `scope_file`. A DWARF line row takes its file from its scope, so code
+    /// from another file (e.g. a compiler-generated callee's body, which
+    /// carries its call site's location, or a procedure with no location of
+    /// its own) goes in a lexical block that names its file.
+    fn debugScopeInFile(self: *MonoLlvmCodeGen, scope: LlvmBuilder.Metadata, scope_file: collections.OptionalU32, file: collections.OptionalU32) Error!LlvmBuilder.Metadata {
+        if (file == scope_file or file == .none) return scope;
+        const key: DebugFileScope = .{ .scope = scope, .file = file };
+        if (self.debug_file_scopes.get(key)) |existing| return existing;
+        const builder = self.builder orelse return error.CompilationFailed;
+        const block = builder.debugLexicalBlock(scope, try self.debugFileFor(builder, file), 0, 0) catch return error.OutOfMemory;
+        try self.debug_file_scopes.put(key, block);
+        return block;
     }
 
     fn debugInlineSubprogram(self: *MonoLlvmCodeGen, id: lir.LIR.InlineScopeId) Error!LlvmBuilder.Metadata {
@@ -4281,17 +4624,17 @@ pub const MonoLlvmCodeGen = struct {
         if (self.debug_inline_callsites.get(@backingInt(root))) |existing| return existing;
         const builder = self.builder orelse return error.CompilationFailed;
 
-        const Pending = struct { id: lir.LIR.InlineScopeId, parent_scope: LlvmBuilder.Metadata };
+        const Pending = struct { id: lir.LIR.InlineScopeId, parent_scope: LlvmBuilder.Metadata, parent_file: collections.OptionalU32 };
         var chain: std.ArrayList(Pending) = .empty;
         defer chain.deinit(self.allocator);
         var id = root;
         while (true) {
             const scope = self.store.inlineScope(id);
-            const parent_scope = if (scope.parent == lir.LIR.InlineScopeId.none)
-                self.current_subprogram.unwrap().?
+            const parent_scope, const parent_file = if (scope.parent == lir.LIR.InlineScopeId.none)
+                .{ self.current_subprogram.unwrap().?, self.current_debug_file }
             else
-                try self.debugInlineSubprogram(scope.parent);
-            try chain.append(self.allocator, .{ .id = id, .parent_scope = parent_scope });
+                .{ try self.debugInlineSubprogram(scope.parent), self.store.inlineScope(scope.parent).source_loc.file };
+            try chain.append(self.allocator, .{ .id = id, .parent_scope = parent_scope, .parent_file = parent_file });
             if (scope.parent == lir.LIR.InlineScopeId.none) break;
             if (self.debug_inline_callsites.contains(@backingInt(scope.parent))) break;
             id = scope.parent;
@@ -4307,7 +4650,7 @@ pub const MonoLlvmCodeGen = struct {
             callsite = builder.debugLocation(
                 if (scope.call_site.hasLocation()) scope.call_site.line else 0,
                 if (scope.call_site.hasLocation()) scope.call_site.column else 0,
-                pending.parent_scope,
+                try self.debugScopeInFile(pending.parent_scope, pending.parent_file, scope.call_site.file),
                 parent_callsite,
             ) catch return error.OutOfMemory;
             try self.debug_inline_callsites.put(@backingInt(pending.id), callsite);
@@ -4330,8 +4673,24 @@ pub const MonoLlvmCodeGen = struct {
         try self.setStmtDebugLocation(stmt_id);
         try self.emitSlotLifetimeMarkers(stmt_id);
         switch (stmt) {
+            .dyn => |dyn_stmt| {
+                try self.emitDyn(dyn_stmt.target, self.store.stmtRow(dyn_stmt.data));
+                try work.append(wa, .{ .node = dyn_stmt.next });
+            },
             .assign_ref => |assign| {
                 try self.emitAssignRef(assign.target, assign.op);
+                // Release the slot a stamped field take left
+                // (`LIR.RefExtra.releases_recursion_box`).
+                if (self.store.stmtRowOrDefault(assign.extra).releases_recursion_box) {
+                    const ptr_ty = try self.ptrType();
+                    const desc = try self.wordValue(self.localDyn(assign.op.source).?.desc);
+                    const bytes = try self.bytesAddress(assign.op.source);
+                    switch (assign.op.kind) {
+                        .field => _ = try self.callBoxyRuntime("roc_desc_field_release_box", .void, &.{ ptr_ty, ptr_ty, .i32 }, &.{ desc, bytes, try self.intValue(.i32, assign.op.index) }),
+                        .tag_payload_struct => _ = try self.callBoxyRuntime("roc_desc_tag_payload_release_box", .void, &.{ ptr_ty, ptr_ty }, &.{ desc, bytes }),
+                        .local, .discriminant, .tag_payload, .list_reinterpret, .nominal => unreachable, // ARC stamps only field and whole-payload takes
+                    }
+                }
                 try work.append(wa, .{ .node = assign.next });
             },
             .assign_literal => |assign| {
@@ -4341,13 +4700,12 @@ pub const MonoLlvmCodeGen = struct {
             .init_uninitialized => |uninit| {
                 try work.append(wa, .{ .node = uninit.next });
             },
-            .assign_call => |assign| if (self.store.stmtRowOrDefault(assign.extra).replaces_frame) {
-                try self.emitFrameReplacingCall(assign.proc, assign.args);
+            .assign_call => |assign| if (self.store.stmtRowOrDefault(assign.extra).frame_call != .ordinary) {
+                try self.emitFrameReplacingCall(assign.proc, assign.args, self.store.stmtRowOrDefault(assign.extra).frame_call);
             } else {
                 const extra = self.store.stmtRowOrDefault(assign.extra);
-                try self.emitDirectCall(assign.target, assign.proc, assign.args, extra.out_desc, extra.is_cold);
-                try self.emitDrivePending(extra.drive, assign.target, extra.result_desc, extra.out_desc);
-                if (extra.returns_pending) |pending| try self.emitReturnIfCallPending(pending);
+                try self.emitDirectCall(assign.target, assign.proc, assign.args, extra.is_cold);
+                try self.emitDrivePending(extra.drive, assign.target);
                 try work.append(wa, .{ .node = assign.next });
             },
             .assign_call_erased => |assign_stmt| {
@@ -4356,17 +4714,11 @@ pub const MonoLlvmCodeGen = struct {
                     assign_stmt.target,
                     assign.closure,
                     assign.args,
-                    assign.arg_layouts,
-                    assign.arg_descs,
-                    assign.arg_desc_keys,
                     assign.arg_plan,
-                    assign.result_desc,
-                    assign.out_desc,
                     assign.reuse_closure,
                     assign.deferred,
                 );
-                try self.emitDrivePending(assign.drive, assign_stmt.target, assign.result_desc, assign.out_desc);
-                if (assign.returns_pending) |pending| try self.emitReturnIfCallPending(pending);
+                try self.emitDrivePending(assign.drive, assign_stmt.target);
                 try work.append(wa, .{ .node = assign_stmt.next });
             },
             .assign_packed_erased_fn => |assign_stmt| {
@@ -4374,33 +4726,20 @@ pub const MonoLlvmCodeGen = struct {
                 try self.emitPackedErasedFn(
                     assign_stmt.target,
                     assign.proc,
-                    assign.capture,
-                    assign.capture_layout,
+                    assign.capture.get(),
+                    assign.capture_layout.get(),
                     assign.on_drop,
-                    assign.result_desc,
-                    assign.reuse,
+                    assign.on_copy,
+                    assign.reuse.get(),
                     assign.reuse_unique,
+                    assign.frame,
                 );
                 try work.append(wa, .{ .node = assign_stmt.next });
             },
-            .assign_boxy_desc_ref => |assign| {
-                try self.emitBoxyDescRef(assign.target, self.store.stmtRow(assign.data));
+            .assign_low_level => |assign| if (self.store.stmtRowOrDefault(assign.extra).dyn_elem_desc) {
+                try self.emitDynElemLowLevel(assign.target, assign.op, assign.args, self.store.stmtRowOrDefault(assign.extra));
                 try work.append(wa, .{ .node = assign.next });
-            },
-            .assign_boxy_dict_ref => |assign| {
-                try self.emitBoxyDictRef(assign);
-                try work.append(wa, .{ .node = assign.next });
-            },
-            inline .assign_boxy_box, .assign_boxy_record_update, .assign_boxy_unbox, .assign_boxy_adapt, .assign_boxy_inspect, .assign_boxy_eq, .assign_boxy_hash, .assign_boxy_tag, .assign_boxy_tag_payload => |assign, tag| {
-                try self.emitBoxyValueOp(boxy_call_plan.forStatement(tag, assign.target, self.store.stmtRow(assign.data)));
-                try work.append(wa, .{ .node = assign.next });
-            },
-            .boxy_tag_match => |tag_match| try self.emitBoxyTagMatch(tag_match, wa, work),
-            .assign_call_dict => |assign| {
-                try self.emitBoxyCallDict(assign.target, self.store.stmtRow(assign.data));
-                try work.append(wa, .{ .node = assign.next });
-            },
-            .assign_low_level => |assign| {
+            } else {
                 try self.emitLowLevel(assign.target, assign.op, assign.args, self.store.stmtRowOrDefault(assign.extra).unique_args, self.store.stmtRowOrDefault(assign.extra).interchangeable, self.store.stmtRowOrDefault(assign.extra).simd_concat_count);
                 try work.append(wa, .{ .node = assign.next });
             },
@@ -4425,7 +4764,11 @@ pub const MonoLlvmCodeGen = struct {
                 try work.append(wa, .{ .node = assign.next });
             },
             .set_local => |assign| {
-                try self.copyLocal(assign.target, assign.value);
+                if (self.localDyn(assign.target) != null or self.localDyn(assign.value) != null) {
+                    try self.emitDynSetLocal(assign.target, assign.value);
+                } else {
+                    try self.copyLocal(assign.target, assign.value);
+                }
                 try work.append(wa, .{ .node = assign.next });
             },
             .debug => |debug_stmt| {
@@ -4444,11 +4787,19 @@ pub const MonoLlvmCodeGen = struct {
                 try self.emitCrashBytes(lir.LIR.comptime_exhaustiveness_failure_message);
             },
             .incref => |inc| {
-                try self.emitExplicitRcStmt(self.store.rcHelper(inc.rc), .incref, inc.value, inc.count, inc.atomicity);
+                if (self.localDyn(inc.value) != null) {
+                    try self.emitDynIncref(inc.value, inc.count);
+                } else {
+                    try self.emitExplicitRcStmt(self.store.rcHelper(inc.rc), inc.value, inc.count, inc.atomicity);
+                }
                 try work.append(wa, .{ .node = inc.next });
             },
             .decref => |dec| {
-                try self.emitExplicitRcStmt(self.store.rcHelper(dec.rc), .decref, dec.value, 1, dec.atomicity);
+                if (self.localDyn(dec.value) != null) {
+                    try self.emitDynDecref(dec.value);
+                } else {
+                    try self.emitExplicitRcStmt(self.store.rcHelper(dec.rc), dec.value, 1, dec.atomicity);
+                }
                 try work.append(wa, .{ .node = dec.next });
             },
             .decref_if_initialized => |dec_stmt| {
@@ -4457,7 +4808,8 @@ pub const MonoLlvmCodeGen = struct {
                 try work.append(wa, .{ .node = dec_stmt.next });
             },
             .free => |free_stmt| {
-                try self.emitExplicitRcStmt(self.store.rcHelper(free_stmt.rc), .free, free_stmt.value, 1, free_stmt.atomicity);
+                if (self.localDyn(free_stmt.value) != null) llvmInvariantFmt("free of dynamic local {d}", .{@backingInt(free_stmt.value)});
+                try self.emitExplicitRcStmt(self.store.rcHelper(free_stmt.rc), free_stmt.value, 1, free_stmt.atomicity);
                 try work.append(wa, .{ .node = free_stmt.next });
             },
             .switch_stmt => |sw| try self.emitSwitch(sw, wa, work),
@@ -4498,6 +4850,15 @@ pub const MonoLlvmCodeGen = struct {
     }
 
     fn emitAssignRef(self: *MonoLlvmCodeGen, target: LocalId, op: lir.LIR.RefOp) Error!void {
+        if (op.kind == .field and self.localDyn(op.source) != null) {
+            return self.emitDyn(target, .{ .field_addr = .{ .base = op.source, .desc = self.localDyn(op.source).?.desc, .field_index = .{ .immediate = op.index } } });
+        }
+        if (op.kind == .tag_payload_struct and self.localDyn(op.source) != null) {
+            return self.emitDyn(target, .{ .tag_payload_addr = .{ .base = op.source, .desc = self.localDyn(op.source).?.desc, .payload_index = 0 } });
+        }
+        if (op.kind == .local and self.localDyn(target) != null) {
+            return self.emitDyn(target, .{ .copy = .{ .src = op.source, .desc = self.localDyn(target).?.desc } });
+        }
         if (self.value_plan.place(target) == .view) return;
         switch (op.kind) {
             .local => try self.copyLocal(target, op.source),
@@ -4555,7 +4916,7 @@ pub const MonoLlvmCodeGen = struct {
                 .f64_literal => |lit| try self.floatLiteralValue(.f64, lit),
                 .f32_literal => |lit| try self.floatLiteralValue(.f32, lit),
                 .dec_literal => |lit| try self.i128LiteralValue(.dec, lit),
-                .str_literal, .boxy_dynamic_num_literal, .boxy_dynamic_frac_literal, .static_data, .bytes_literal, .proc_ref => llvmInvariantFmt("non-numeric literal assigned to SSA local {d}", .{@backingInt(target)}),
+                .str_literal, .static_data, .bytes_literal, .proc_ref => llvmInvariantFmt("non-numeric literal assigned to SSA local {d}", .{@backingInt(target)}),
             };
             if (self.simdVectorForLayout(target_layout) != null) return self.storeSimdLocal(target, literal);
             return self.storeLocalScalar(target, target_layout, literal);
@@ -4571,14 +4932,6 @@ pub const MonoLlvmCodeGen = struct {
             .f32_literal => |lit| try self.storeFloatLiteral(slot_v.ptr, .f32, lit),
             .dec_literal => |lit| try self.storeI128Literal(slot_v.ptr, .dec, lit),
             .str_literal => |str_idx| try self.emitStrLiteral(slot_v.ptr, str_idx),
-            .boxy_dynamic_num_literal => |id| {
-                const lit = self.store.stmtRow(id);
-                try self.emitBoxyDynamicLiteral(target, lit.value, lit.desc, lit.default_layout, false);
-            },
-            .boxy_dynamic_frac_literal => |id| {
-                const lit = self.store.stmtRow(id);
-                try self.emitBoxyDynamicLiteral(target, lit.dec_bits, lit.desc, lit.default_layout, true);
-            },
             .static_data => |read| try self.emitStaticDataLiteral(slot_v, read.id),
             .bytes_literal => |bytes_idx| try self.emitBytesLiteral(slot_v.ptr, bytes_idx),
             .proc_ref => |proc_id| {
@@ -4588,391 +4941,35 @@ pub const MonoLlvmCodeGen = struct {
         }
     }
 
-    fn boxyNullPtr(self: *MonoLlvmCodeGen) Error!LlvmBuilder.Value {
+    fn nullPtr(self: *MonoLlvmCodeGen) Error!LlvmBuilder.Value {
         const builder = self.builder orelse return error.CompilationFailed;
         return builder.nullValue(try self.ptrType()) catch return error.OutOfMemory;
     }
 
-    fn boxyInt(self: *MonoLlvmCodeGen, ty: LlvmBuilder.Type, value: anytype) Error!LlvmBuilder.Value {
+    fn intValue(self: *MonoLlvmCodeGen, ty: LlvmBuilder.Type, value: anytype) Error!LlvmBuilder.Value {
         const builder = self.builder orelse return error.CompilationFailed;
         return builder.intValue(ty, value) catch return error.OutOfMemory;
-    }
-
-    fn callBoxy(
-        self: *MonoLlvmCodeGen,
-        name: []const u8,
-        ret_type: LlvmBuilder.Type,
-        param_types: []const LlvmBuilder.Type,
-        args: []const LlvmBuilder.Value,
-    ) Error!LlvmBuilder.Value {
-        const builder, const wip = try self.builderAndWip();
-        self.boxy_runtime_used = true;
-        const fn_ty = builder.fnType(ret_type, param_types, .normal) catch return error.OutOfMemory;
-        const func = try self.declareExternSymbol(name, fn_ty);
-        return wip.call(.normal, .ccc, .none, fn_ty, func.toValue(builder), args, "") catch return error.OutOfMemory;
-    }
-
-    fn callBoxyVoid(
-        self: *MonoLlvmCodeGen,
-        name: []const u8,
-        param_types: []const LlvmBuilder.Type,
-        args: []const LlvmBuilder.Value,
-    ) Error!void {
-        _ = try self.callBoxy(name, .void, param_types, args);
-    }
-
-    fn boxyValuePtr(self: *MonoLlvmCodeGen, local: LocalId) Error!LlvmBuilder.Value {
-        try self.materializeLocalIfDeferred(local);
-        return if (self.slot(local).size == 0) try self.boxyNullPtr() else self.slot(local).ptr;
-    }
-
-    fn resolveBoxyDesc(self: *MonoLlvmCodeGen, desc: lir.LIR.BoxyDescRef) Error!LlvmBuilder.Value {
-        const ptr_ty = try self.ptrType();
-        return switch (desc) {
-            .static => |desc_id| try self.callBoxy(
-                "roc_boxy_static_desc",
-                ptr_ty,
-                &.{.i32},
-                &.{try self.boxyInt(.i32, @backingInt(desc_id))},
-            ),
-            .local => |local| blk: {
-                try self.materializeLocalIfDeferred(local);
-                break :blk try self.loadPointer(self.slot(local).ptr);
-            },
-            .dict_method_hidden => |projection| try self.callBoxy(
-                "roc_boxy_dict_method_hidden_desc",
-                ptr_ty,
-                &.{ ptr_ty, .i32, .i32, .i32, .i32 },
-                &.{
-                    try self.resolveBoxyDict(.{ .local = projection.dict }),
-                    try self.boxyInt(.i32, projection.method_slot),
-                    try self.boxyInt(.i32, @backingInt(projection.method)),
-                    try self.boxyInt(.i32, projection.hidden_index),
-                    try self.boxyInt(.i32, @backingInt(projection.shape)),
-                },
-            ),
-            .runtime => error.CompilationFailed,
-        };
-    }
-
-    fn resolveBoxyDict(self: *MonoLlvmCodeGen, dict: lir.LIR.BoxyDictRef) Error!LlvmBuilder.Value {
-        const ptr_ty = try self.ptrType();
-        return switch (dict) {
-            .static => |dict_id| try self.callBoxy(
-                "roc_boxy_static_dict",
-                ptr_ty,
-                &.{.i32},
-                &.{try self.boxyInt(.i32, @backingInt(dict_id))},
-            ),
-            .local => |local| blk: {
-                try self.materializeLocalIfDeferred(local);
-                break :blk try self.loadPointer(self.slot(local).ptr);
-            },
-            .runtime => error.CompilationFailed,
-        };
-    }
-
-    fn storeBoxyOutDesc(self: *MonoLlvmCodeGen, target: LocalId, out_desc_ptr: LlvmBuilder.Value) Error!void {
-        const desc_ref = self.store.getLocal(target).boxy_desc orelse return;
-        const desc_local = desc_ref.localOrNull() orelse return;
-        try self.prepareLocalWrite(desc_local);
-        try self.storePointer(self.slot(desc_local).ptr, try self.loadPointer(out_desc_ptr));
-    }
-
-    fn emitBoxyDescRef(self: *MonoLlvmCodeGen, target: LocalId, assign: anytype) Error!void {
-        try self.prepareLocalWrite(target);
-        const ptr_ty = try self.ptrType();
-        const captures = self.store.getLocalSpan(assign.captures);
-        var desc: LlvmBuilder.Value = undefined;
-
-        if (assign.tag_residual_for) |target_ref| {
-            if (assign.nested_index != null or assign.box_payload_layout != null or assign.tag_payload != null or assign.tag_ext or captures.len != 0) return error.CompilationFailed;
-            desc = try self.callBoxy(
-                "roc_boxy_tag_residual_desc",
-                ptr_ty,
-                &.{ ptr_ty, ptr_ty },
-                &.{ try self.resolveBoxyDesc(assign.desc), try self.resolveBoxyDesc(target_ref) },
-            );
-        } else if (captures.len == 0) {
-            desc = try self.resolveBoxyDesc(assign.desc);
-        } else {
-            const desc_id = switch (assign.desc) {
-                .static => |id| id,
-                .local, .runtime, .dict_method_hidden => return error.CompilationFailed,
-            };
-            const wip = self.wip orelse return error.CompilationFailed;
-            const ids = try self.allocEntryBlockSlot(.i32, @intCast(captures.len), LlvmBuilder.Alignment.fromByteUnits(4), "boxy_capture_ids");
-            const descs = try self.allocEntryBlockSlot(ptr_ty, @intCast(captures.len), self.targetPointerAlignment(), "boxy_capture_descs");
-            for (0..captures.len) |i| {
-                const capture = GuardedList.at(captures, i);
-                const id_ptr = try self.offsetPtr(ids, @intCast(i * 4));
-                _ = wip.store(.normal, try self.boxyInt(.i32, @backingInt(capture)), id_ptr, LlvmBuilder.Alignment.fromByteUnits(4)) catch return error.OutOfMemory;
-                try self.storePointer(try self.offsetPtr(descs, @intCast(i * self.targetWordSize())), try self.resolveBoxyDesc(.{ .local = capture }));
-            }
-            desc = try self.callBoxy(
-                "roc_boxy_desc_copy",
-                ptr_ty,
-                &.{ .i32, ptr_ty, ptr_ty, self.ptrSizedIntType() },
-                &.{
-                    try self.boxyInt(.i32, @backingInt(desc_id)),
-                    ids,
-                    descs,
-                    try self.boxyInt(self.ptrSizedIntType(), captures.len),
-                },
-            );
-        }
-
-        const projection_count = @intFromBool(assign.nested_index != null) +
-            @intFromBool(assign.box_payload_layout != null) +
-            @intFromBool(assign.tag_payload != null) + @intFromBool(assign.tag_ext);
-        if (projection_count > 1) return error.CompilationFailed;
-        if (assign.box_payload_layout) |box_layout| {
-            desc = try self.callBoxy(
-                "roc_boxy_box_payload_desc",
-                ptr_ty,
-                &.{ ptr_ty, .i32 },
-                &.{ desc, try self.boxyInt(.i32, @backingInt(box_layout)) },
-            );
-        } else if (assign.nested_index) |nested_index| {
-            desc = try self.callBoxy(
-                "roc_boxy_nested_desc",
-                ptr_ty,
-                &.{ ptr_ty, .i32 },
-                &.{ desc, try self.boxyInt(.i32, nested_index) },
-            );
-        } else if (assign.tag_payload) |payload| {
-            desc = try self.callBoxy(
-                "roc_boxy_tag_payload_desc",
-                ptr_ty,
-                &.{ ptr_ty, .i32, .i32 },
-                &.{
-                    desc,
-                    try self.boxyInt(.i32, @backingInt(payload.tag_name)),
-                    try self.boxyInt(.i32, payload.payload_index),
-                },
-            );
-        } else if (assign.tag_ext) {
-            desc = try self.callBoxy("roc_boxy_tag_ext_desc", ptr_ty, &.{ptr_ty}, &.{desc});
-        }
-        try self.storePointer(self.slot(target).ptr, desc);
-    }
-
-    fn emitBoxyDictRef(self: *MonoLlvmCodeGen, assign: anytype) Error!void {
-        try self.prepareLocalWrite(assign.target);
-        const captures = self.store.getLocalSpan(assign.captures);
-        if (captures.len == 0) {
-            try self.storePointer(self.slot(assign.target).ptr, try self.resolveBoxyDict(assign.dict));
-            return;
-        }
-        // A template dictionary is materialized with the values of the frame
-        // locals its method slots name.
-        const dict_id = switch (assign.dict) {
-            .static => |id| id,
-            .local, .runtime => return error.CompilationFailed,
-        };
-        const ptr_ty = try self.ptrType();
-        const wip = self.wip orelse return error.CompilationFailed;
-        const ids = try self.allocEntryBlockSlot(.i32, @intCast(captures.len), LlvmBuilder.Alignment.fromByteUnits(4), "boxy_dict_capture_ids");
-        const values = try self.allocEntryBlockSlot(ptr_ty, @intCast(captures.len), self.targetPointerAlignment(), "boxy_dict_capture_values");
-        for (0..captures.len) |i| {
-            const capture = GuardedList.at(captures, i);
-            const id_ptr = try self.offsetPtr(ids, @intCast(i * 4));
-            _ = wip.store(.normal, try self.boxyInt(.i32, @backingInt(capture)), id_ptr, LlvmBuilder.Alignment.fromByteUnits(4)) catch return error.OutOfMemory;
-            try self.materializeLocalIfDeferred(capture);
-            try self.storePointer(try self.offsetPtr(values, @intCast(i * self.targetWordSize())), try self.loadPointer(self.slot(capture).ptr));
-        }
-        const dict = try self.callBoxy(
-            "roc_boxy_dict_copy",
-            ptr_ty,
-            &.{ .i32, ptr_ty, ptr_ty, self.ptrSizedIntType() },
-            &.{
-                try self.boxyInt(.i32, @backingInt(dict_id)),
-                ids,
-                values,
-                try self.boxyInt(self.ptrSizedIntType(), captures.len),
-            },
-        );
-        try self.storePointer(self.slot(assign.target).ptr, dict);
-    }
-
-    fn boxyOutDescPtr(self: *MonoLlvmCodeGen, name: []const u8) Error!LlvmBuilder.Value {
-        return try self.allocEntryBlockSlot(try self.ptrType(), 1, self.targetPointerAlignment(), name);
-    }
-
-    /// Marshal a Boxy runtime call plan into LLVM values in C parameter order
-    /// and call its wrapper. `out_desc` is the slot for the plan's `out_desc`
-    /// operand.
-    fn callBoxyPlan(self: *MonoLlvmCodeGen, plan: *const boxy_call_plan.Plan, ret_type: LlvmBuilder.Type, out_desc: LlvmBuilder.Value) Error!LlvmBuilder.Value {
-        const ptr_ty = try self.ptrType();
-        var types: [boxy_call_plan.max_operands]LlvmBuilder.Type = undefined;
-        var values: [boxy_call_plan.max_operands]LlvmBuilder.Value = undefined;
-        for (plan.operands(), 0..) |operand, i| {
-            types[i] = switch (operand) {
-                .out, .out_desc, .value, .opt_value, .desc, .opt_desc => ptr_ty,
-                .local_layout, .layout, .imm32 => .i32,
-                .imm8 => .i8,
-            };
-            values[i] = switch (operand) {
-                .out => try self.boxyValuePtr(plan.target),
-                .out_desc => out_desc,
-                .value => |local| try self.boxyValuePtr(local),
-                .opt_value => |local| if (local) |l| try self.boxyValuePtr(l) else try self.boxyNullPtr(),
-                .desc => |ref| try self.resolveBoxyDesc(ref),
-                .opt_desc => |ref| if (ref) |r| try self.resolveBoxyDesc(r) else try self.boxyNullPtr(),
-                .local_layout => |local| try self.boxyInt(.i32, @backingInt(self.localLayout(local))),
-                .layout => |layout_idx| try self.boxyInt(.i32, @backingInt(layout_idx)),
-                .imm32 => |value| try self.boxyInt(.i32, value),
-                .imm8 => |value| try self.boxyInt(.i8, value),
-            };
-        }
-        return try self.callBoxy(plan.func.symbolName(), ret_type, types[0..plan.len], values[0..plan.len]);
-    }
-
-    /// Emit a Boxy value statement from its call plan: the wrapper writes the
-    /// value into the target's slot and the descriptor where the plan says.
-    fn emitBoxyValueOp(self: *MonoLlvmCodeGen, plan: boxy_call_plan.Plan) Error!void {
-        try self.prepareLocalWrite(plan.target);
-        const out_desc = switch (plan.out_desc) {
-            .none => undefined,
-            .target_boxy_desc, .local => try self.boxyOutDescPtr("boxy_out_desc"),
-        };
-        _ = try self.callBoxyPlan(&plan, .void, out_desc);
-        switch (plan.out_desc) {
-            .none => {},
-            .target_boxy_desc => try self.storeBoxyOutDesc(plan.target, out_desc),
-            .local => |local| if (local) |desc_local| {
-                try self.prepareLocalWrite(desc_local);
-                try self.storePointer(self.slot(desc_local).ptr, try self.loadPointer(out_desc));
-            },
-        }
-    }
-
-    fn emitBoxyTagMatch(self: *MonoLlvmCodeGen, tag_match: anytype, wa: Allocator, work: *std.ArrayList(StmtWork)) Error!void {
-        const wip = self.wip orelse return error.CompilationFailed;
-        const matches = try self.callBoxyPlan(&boxy_call_plan.tagMatch(tag_match, self.store.stmtRow(tag_match.source_desc)), .i1, undefined);
-        const on_match = wip.block(0, "boxy_tag_match") catch return error.OutOfMemory;
-        const on_miss = wip.block(0, "boxy_tag_miss") catch return error.OutOfMemory;
-        _ = wip.brCond(matches, on_match, on_miss, .none) catch return error.OutOfMemory;
-        const mark = self.valueMark();
-        try work.append(wa, .{ .boxy_tag_body = .{ .block = on_miss, .stmt = tag_match.on_miss, .mark = mark } });
-        try work.append(wa, .{ .boxy_tag_body = .{ .block = on_match, .stmt = tag_match.on_match, .mark = mark } });
-    }
-
-    fn emitBoxyCallDict(self: *MonoLlvmCodeGen, target: LocalId, assign: anytype) Error!void {
-        try self.prepareLocalWrite(target);
-        if (self.builder == null) return error.CompilationFailed;
-        const wip = self.wip orelse return error.CompilationFailed;
-        const ptr_ty = try self.ptrType();
-        const arg_locals = self.store.getLocalSpan(assign.args);
-        const arg_desc_locals = self.store.getLocalSpan(assign.arg_descs);
-        const hidden_locals = self.store.getLocalSpan(assign.hidden_args);
-        if (arg_desc_locals.len != arg_locals.len) return error.CompilationFailed;
-        const word = self.targetWordSize();
-        const layout_offset = word;
-        const desc_offset = std.mem.alignForward(u32, layout_offset + 4, word);
-        const arg_stride = desc_offset + word;
-
-        const args_ptr = if (arg_locals.len == 0) try self.boxyNullPtr() else blk: {
-            const raw = try self.allocEntryBlockSlot(.i8, @intCast(arg_locals.len * arg_stride), self.targetPointerAlignment(), "boxy_call_args");
-            for (0..arg_locals.len) |i| {
-                const local = GuardedList.at(arg_locals, i);
-                const desc_local = GuardedList.at(arg_desc_locals, i);
-                const entry = try self.offsetPtr(raw, @intCast(i * arg_stride));
-                try self.storePointer(entry, try self.boxyValuePtr(local));
-                _ = wip.store(.normal, try self.boxyInt(.i32, @backingInt(self.localLayout(local))), try self.offsetPtr(entry, layout_offset), LlvmBuilder.Alignment.fromByteUnits(4)) catch return error.OutOfMemory;
-                const desc = try self.loadPointer(self.slot(desc_local).ptr);
-                try self.storePointer(try self.offsetPtr(entry, desc_offset), desc);
-            }
-            break :blk raw;
-        };
-
-        const hidden_ptr = if (hidden_locals.len == 0) try self.boxyNullPtr() else blk: {
-            const raw = try self.allocEntryBlockSlot(ptr_ty, @intCast(hidden_locals.len), self.targetPointerAlignment(), "boxy_hidden_args");
-            for (0..hidden_locals.len) |i| {
-                const local = GuardedList.at(hidden_locals, i);
-                try self.storePointer(try self.offsetPtr(raw, @intCast(i * word)), try self.loadPointer(self.slot(local).ptr));
-            }
-            break :blk raw;
-        };
-
-        const out_desc = try self.boxyOutDescPtr("boxy_call_desc");
-        try self.callBoxyVoid(
-            "roc_boxy_call_dict",
-            &.{ ptr_ty, ptr_ty, ptr_ty, .i32, .i32, ptr_ty, self.ptrSizedIntType(), ptr_ty, self.ptrSizedIntType(), ptr_ty, .i32 },
-            &.{
-                try self.boxyValuePtr(target),
-                out_desc,
-                try self.resolveBoxyDict(assign.dict),
-                try self.boxyInt(.i32, assign.method_slot),
-                try self.boxyInt(.i32, @backingInt(assign.method)),
-                args_ptr,
-                try self.boxyInt(self.ptrSizedIntType(), arg_locals.len),
-                hidden_ptr,
-                try self.boxyInt(self.ptrSizedIntType(), hidden_locals.len),
-                if (assign.result_desc) |ref| try self.resolveBoxyDesc(ref) else try self.boxyNullPtr(),
-                try self.boxyInt(.i32, @backingInt(self.localLayout(target))),
-            },
-        );
-        try self.storeBoxyOutDesc(target, out_desc);
-    }
-
-    fn emitBoxyDynamicLiteral(
-        self: *MonoLlvmCodeGen,
-        target: LocalId,
-        value: i128,
-        desc: lir.LIR.BoxyDescRef,
-        default_layout: layout.Idx,
-        fractional: bool,
-    ) Error!void {
-        const ptr_ty = try self.ptrType();
-        const literal_ptr = try self.allocEntryBlockSlot(.i128, 1, LlvmBuilder.Alignment.fromByteUnits(16), "boxy_literal");
-        try self.storeI128Literal(literal_ptr, .i128, value);
-        const out_desc = try self.boxyOutDescPtr("boxy_literal_desc");
-        try self.callBoxyVoid(
-            if (fractional) "roc_boxy_dynamic_frac_literal_ref" else "roc_boxy_dynamic_num_literal_ref",
-            &.{ ptr_ty, ptr_ty, ptr_ty, ptr_ty, .i32, .i32 },
-            &.{
-                try self.boxyValuePtr(target),
-                out_desc,
-                literal_ptr,
-                try self.resolveBoxyDesc(desc),
-                try self.boxyInt(.i32, @backingInt(default_layout)),
-                try self.boxyInt(.i32, @backingInt(self.localLayout(target))),
-            },
-        );
-        try self.storeBoxyOutDesc(target, out_desc);
     }
 
     fn callProcFunctionIndex(
         self: *MonoLlvmCodeGen,
         func: LlvmBuilder.Function.Index,
-        proc: LirProcSpec,
         ret_ptr: LlvmBuilder.Value,
         args_ptr: LlvmBuilder.Value,
-        out_desc_ptr: ?LlvmBuilder.Value,
         is_cold: bool,
     ) Error!void {
-        if ((proc.runtime_ret_desc != null) != (out_desc_ptr != null)) {
-            llvmInvariantFmt(
-                "procedure descriptor output ({}) did not match callee ABI ({})",
-                .{ out_desc_ptr != null, proc.runtime_ret_desc != null },
-            );
-        }
-        if (out_desc_ptr) |desc_ptr| {
-            _ = try self.callFunctionIndex(func, &.{ ret_ptr, args_ptr, desc_ptr }, is_cold);
-        } else {
-            _ = try self.callFunctionIndex(func, &.{ ret_ptr, args_ptr }, is_cold);
-        }
+        _ = try self.callFunctionIndex(func, &.{ ret_ptr, args_ptr }, is_cold);
     }
 
     fn inlineEverywhere(self: *const MonoLlvmCodeGen, proc_id: LirProcSpecId) bool {
         return self.inline_everywhere.items.len > @backingInt(proc_id) and self.inline_everywhere.items[@backingInt(proc_id)];
     }
 
-    /// The locals whose slot addresses `emitDirectCall` passes to an
-    /// out-of-line callee, for `SlotLifetimes`: the target of a result
-    /// returned through memory, and each argument passed by pointer. An
-    /// `alwaysinline` callee is never out of line.
+    /// The local addresses passed to out-of-line procedures, explicit RC
+    /// helpers, and low-level operations. Procedure calls follow the fast
+    /// ABI; RC calls follow the same scratch-versus-local rule as emission;
+    /// low-level operations follow `ValuePlan.lowLevelAccess`. No ownership
+    /// is inferred here.
     const AddressedCallLocals = struct {
         codegen: *MonoLlvmCodeGen,
 
@@ -4982,37 +4979,94 @@ pub const MonoLlvmCodeGen = struct {
             return self.codegen.value_plan.storageRoot(local);
         }
 
-        pub fn appendAddressed(self: AddressedCallLocals, call: @FieldType(lir.LIR.CFStmt, "assign_call"), out: *std.ArrayList(LocalId)) AppendError!void {
+        pub fn ownerDefinition(self: AddressedCallLocals, local: LocalId) lir.StackPlan.AliasDefinition {
+            return self.codegen.value_plan.ownerDefinition(local);
+        }
+
+        pub fn isDeferredCapture(self: AddressedCallLocals, local: LocalId) bool {
+            return self.codegen.value_plan.isDeferredCapture(local);
+        }
+
+        fn appendLowLevelOperand(self: AddressedCallLocals, local: LocalId, access: ValuePlan.Access, out: *std.ArrayList(LocalId)) AppendError!void {
             const codegen = self.codegen;
-            if (codegen.store.stmtRowOrDefault(call.extra).replaces_frame) return;
+            if (access != .address or codegen.isSsaLocal(local) or codegen.localDyn(local) != null) return;
+            if (codegen.layoutByteSize(codegen.localLayout(local)) == 0) return;
+            try out.append(codegen.allocator, local);
+        }
+
+        pub fn appendAddressed(self: AddressedCallLocals, stmt: lir.LIR.CFStmt, out: *std.ArrayList(LocalId)) AppendError!void {
+            const codegen = self.codegen;
+            switch (stmt) {
+                inline .incref, .decref, .decref_if_initialized, .free => |rc| {
+                    if (codegen.localDyn(rc.value) == null and rcUsesLocalSlot(codegen.layoutByteSize(codegen.localLayout(rc.value)))) {
+                        try out.append(codegen.allocator, rc.value);
+                    }
+                    return;
+                },
+                .assign_call => {},
+                // A builtin reads and writes the operands it takes by address
+                // only during its own statement.
+                .assign_low_level => |assign| {
+                    if (codegen.store.stmtRowOrDefault(assign.extra).dyn_elem_desc) return;
+                    const access = ValuePlan.lowLevelAccess(assign.op);
+                    try self.appendLowLevelOperand(assign.target, access.target(), out);
+                    const args = codegen.store.getLocalSpan(assign.args);
+                    for (0..args.len) |i| try self.appendLowLevelOperand(GuardedList.at(args, i), access.arg(i), out);
+                    return;
+                },
+                .init_uninitialized, .assign_ref, .assign_literal, .assign_call_erased, .assign_packed_erased_fn, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .dyn, .runtime_error, .comptime_exhaustiveness_failed, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => return,
+            }
+            const call = stmt.assign_call;
+            if (codegen.store.stmtRowOrDefault(call.extra).frame_call != .ordinary) return;
             const proc = codegen.store.getProcSpec(call.proc);
-            if (proc.hosted != null) return;
+            if (proc.hosted.get() != null) return;
             if (!codegen.enable_default_platform_diagnostics and codegen.inlineEverywhere(call.proc)) return;
             if (codegen.fast_registry.get(@backingInt(call.proc)) == null) {
                 try out.append(codegen.allocator, call.target);
                 return;
             }
             const sig = codegen.fastSignatureOf(call.proc);
-            if (sig.lowered.ret == .indirect) try out.append(codegen.allocator, call.target);
+            // A dynamic local's slot holds an address; the bytes it names
+            // live elsewhere.
+            if ((sig.lowered.ret == .indirect or sig.dyn_result_index != null) and codegen.localDyn(call.target) == null) try out.append(codegen.allocator, call.target);
             const args = codegen.store.getLocalSpan(call.args);
+            const params = codegen.store.getLocalSpan(proc.args);
             for (sig.lowered.args, 0..) |placement, i| {
-                if (placement == .indirect and !sig.tail_args.stored[i]) try out.append(codegen.allocator, GuardedList.at(args, i));
+                const arg = GuardedList.at(args, i);
+                if (codegen.localDyn(GuardedList.at(params, i)) != null) {
+                    if (codegen.localDyn(arg) == null and !sig.tail_args.stored[i]) try out.append(codegen.allocator, arg);
+                    continue;
+                }
+                if (placement == .indirect and !sig.tail_args.stored[i]) try out.append(codegen.allocator, arg);
             }
         }
     };
 
+    /// Whether the storage of `a` and `b` overlaps.
+    fn sharesBytes(self: *MonoLlvmCodeGen, a: LocalId, b: LocalId) bool {
+        const plan = &self.value_plan;
+        if (plan.storageRoot(a) != plan.storageRoot(b)) return false;
+        const a_start = plan.storageOffset(a);
+        const b_start = plan.storageOffset(b);
+        return a_start < b_start + self.sizeAlignOf(self.localLayout(b)).size and
+            b_start < a_start + self.sizeAlignOf(self.localLayout(a)).size;
+    }
+
     fn emitSlotLifetimeMarkers(self: *MonoLlvmCodeGen, stmt_id: CFStmtId) Error!void {
         const markers = self.slot_lifetimes.at(stmt_id);
-        if (markers.len == 0) return;
-        const wip = self.wip orelse return error.CompilationFailed;
-        const ptr_ty = try self.ptrType();
         for (markers) |marker| {
             const intrinsic: LlvmBuilder.Intrinsic = switch (marker.kind) {
                 .start => .@"lifetime.start",
                 .end => .@"lifetime.end",
             };
-            _ = wip.callIntrinsic(.normal, .none, intrinsic, &.{ptr_ty}, &.{self.slot(marker.local).ptr}, "") catch return error.OutOfMemory;
+            try self.emitLifetimeMarker(intrinsic, self.slot(marker.local).ptr);
         }
+    }
+
+    /// Mark the start or end of the lifetime of the stack slot at `ptr`.
+    fn emitLifetimeMarker(self: *MonoLlvmCodeGen, intrinsic: LlvmBuilder.Intrinsic, ptr: LlvmBuilder.Value) Error!void {
+        const wip = self.wip orelse return error.CompilationFailed;
+        _ = wip.callIntrinsic(.normal, .none, intrinsic, &.{try self.ptrType()}, &.{ptr}, "") catch return error.OutOfMemory;
     }
 
     fn emitDirectCall(
@@ -5020,22 +5074,18 @@ pub const MonoLlvmCodeGen = struct {
         target: LocalId,
         proc_id: LirProcSpecId,
         args: LocalSpan,
-        out_desc: ?LocalId,
         is_cold: bool,
     ) Error!void {
         try self.prepareLocalWrite(target);
         const proc = self.store.getProcSpec(proc_id);
-        if ((out_desc != null) != (proc.runtime_ret_desc != null)) {
-            llvmInvariantFmt(
-                "direct call to proc {d} descriptor output ({}) did not match callee ABI ({})",
-                .{ @backingInt(proc_id), out_desc != null, proc.runtime_ret_desc != null },
-            );
-        }
         const arg_locals = self.store.getLocalSpan(args);
         try self.materializeLocalSpanIfDeferred(arg_locals);
         const param_locals = self.store.getLocalSpan(proc.args);
         if (arg_locals.len != param_locals.len) return error.CompilationFailed;
-        if (proc.hosted) |hosted| {
+        if (proc.hosted.get()) |hosted| {
+            if (builtin.mode == .debug and (self.localDyn(target) != null or self.anyDynamic(arg_locals))) {
+                invariant("LLVM codegen invariant violated: a hosted call to proc {d} passes dynamic values", .{@backingInt(proc_id)});
+            }
             const arg_layouts = try self.allocator.alloc(layout.Idx, arg_locals.len);
             defer self.allocator.free(arg_layouts);
             for (0..param_locals.len) |i| {
@@ -5053,10 +5103,13 @@ pub const MonoLlvmCodeGen = struct {
         }
 
         if (self.fast_registry.get(@backingInt(proc_id))) |fast| {
-            try self.emitFastDirectCall(target, proc_id, proc, fast, arg_locals, out_desc, is_cold);
+            try self.emitFastDirectCall(target, proc_id, proc, fast, arg_locals, is_cold);
             return;
         }
 
+        if (builtin.mode == .debug and (proc.dyn_result != .none or self.localDyn(target) != null or self.anyDynamic(param_locals))) {
+            invariant("LLVM codegen invariant violated: a packed call to proc {d} passes dynamic values", .{@backingInt(proc_id)});
+        }
         const arg_layouts = try self.allocator.alloc(layout.Idx, arg_locals.len);
         defer self.allocator.free(arg_layouts);
         for (0..param_locals.len) |i| {
@@ -5066,15 +5119,7 @@ pub const MonoLlvmCodeGen = struct {
         const args_buf = try self.allocArgBuffer(arg_layouts, true);
         try self.packRocArgsFromLocals(args_buf, arg_locals, arg_layouts);
         const func = self.proc_registry.get(@backingInt(proc_id)) orelse return error.CompilationFailed;
-        const out_desc_ptr = if (proc.runtime_ret_desc != null)
-            try self.boxyOutDescPtr("direct_call_desc")
-        else
-            null;
-        try self.callProcFunctionIndex(func, proc, self.slot(target).ptr, args_buf, out_desc_ptr, is_cold);
-        if (out_desc) |desc_local| {
-            try self.prepareLocalWrite(desc_local);
-            try self.storePointer(self.slot(desc_local).ptr, try self.loadPointer(out_desc_ptr.?));
-        }
+        try self.callProcFunctionIndex(func, self.slot(target).ptr, args_buf, is_cold);
     }
 
     /// A direct call through the callee's register-passing function: each
@@ -5088,7 +5133,6 @@ pub const MonoLlvmCodeGen = struct {
         proc: LirProcSpec,
         fast: LlvmBuilder.Function.Index,
         arg_locals: anytype,
-        out_desc: ?LocalId,
         is_cold: bool,
     ) Error!void {
         const builder, const wip = try self.builderAndWip();
@@ -5103,21 +5147,36 @@ pub const MonoLlvmCodeGen = struct {
         defer attrs_wip.deinit(builder);
         const ptr_ty = try self.ptrType();
 
+        // A dynamic target receives the callee's result at its own storage.
+        const target_storage = if (self.localDyn(target) != null) try self.dynAddress(target) else null;
         if (sig.lowered.ret == .indirect) {
-            // The `sret` pointer is `noalias`: no argument may name its slot.
+            // The `sret` pointer is `noalias`: no argument may name its bytes.
             if (builtin.mode == .debug) {
                 for (0..arg_locals.len) |i| {
-                    if (self.value_plan.storageRoot(GuardedList.at(arg_locals, i)) == self.value_plan.storageRoot(target)) invariant("LLVM codegen invariant violated: call target {d} is also one of its arguments", .{@backingInt(target)});
+                    if (self.sharesBytes(GuardedList.at(arg_locals, i), target)) invariant("LLVM codegen invariant violated: call target {d} is also one of its arguments", .{@backingInt(target)});
                 }
             }
             try param_types.append(self.allocator, ptr_ty);
-            try call_args.append(self.allocator, self.slot(target).ptr);
+            try call_args.append(self.allocator, target_storage orelse self.slot(target).ptr);
         }
+        const param_locals = self.store.getLocalSpan(proc.args);
         const scratch: ?LlvmBuilder.Value = if (sig.scratch_index != null) try self.tailScratchArg(proc, sig) else null;
+        // Storage for one call to a procedure outside every tail group lives
+        // only for that call, so exclusive call sites can share stack space.
+        const call_storage: ?LlvmBuilder.Value = if (proc.tail_group == .none) scratch else null;
+        if (call_storage) |storage| try self.emitLifetimeMarker(.@"lifetime.start", storage);
         for (sig.lowered.args, sig.arg_layouts, 0..) |placement, arg_layout, i| {
             const arg_local = GuardedList.at(arg_locals, i);
+            const dynamic_param = self.localDyn(GuardedList.at(param_locals, i)) != null;
+            if (!dynamic_param and self.localDyn(arg_local) != null) {
+                invariant("LLVM codegen invariant violated: dynamic local {d} passed to a closed parameter of proc {d}", .{ @backingInt(arg_local), @backingInt(proc_id) });
+            }
             if (sig.tail_args.stored[i]) {
-                _ = try self.writeTailArgLocal(scratch.?, sig, i, arg_local);
+                if (dynamic_param) {
+                    _ = try self.writeTailArgAddress(scratch.?, sig, i, try self.bytesAddress(arg_local));
+                } else {
+                    _ = try self.writeTailArgLocal(scratch.?, sig, i, arg_local);
+                }
                 continue;
             }
             switch (placement) {
@@ -5126,13 +5185,26 @@ pub const MonoLlvmCodeGen = struct {
                     try param_types.append(self.allocator, ptr_ty);
                     try call_args.append(self.allocator, self.slot(arg_local).ptr);
                 },
-                .registers => |registers| try self.appendCAbiRegisterCallArg(builder, &attrs_wip, param_types, call_args, registers, try self.localPieceSource(arg_local), arg_layout),
+                .registers => |registers| {
+                    // A dynamic parameter receives the address of its
+                    // argument's bytes.
+                    const source: PieceSource = if (dynamic_param) try self.addressPieceSource(try self.bytesAddress(arg_local)) else try self.localPieceSource(arg_local);
+                    try self.appendCAbiRegisterCallArg(builder, &attrs_wip, param_types, call_args, registers, source, arg_layout);
+                },
             }
         }
-        const out_desc_ptr = if (sig.desc_index != null) try self.boxyOutDescPtr("direct_call_desc") else null;
-        if (out_desc_ptr) |desc_ptr| {
+        if (sig.dyn_result_index != null) {
             try param_types.append(self.allocator, ptr_ty);
-            try call_args.append(self.allocator, desc_ptr);
+            try call_args.append(self.allocator, target_storage orelse self.slot(target).ptr);
+        }
+        if (sig.carry_index != null) {
+            // An ordinary call's arguments stay in this frame.
+            try param_types.append(self.allocator, ptr_ty);
+            try call_args.append(self.allocator, try self.nullPtr());
+        }
+        if (sig.pending_index != null) {
+            try param_types.append(self.allocator, ptr_ty);
+            try call_args.append(self.allocator, try self.pendingCell());
         }
         if (scratch) |storage| {
             try param_types.append(self.allocator, ptr_ty);
@@ -5148,14 +5220,11 @@ pub const MonoLlvmCodeGen = struct {
                 const scalar = try self.scalarFromCAbiResult(builder, sig.lowered.ret.registers, result, proc.ret_layout, self.ssaMemoryType(target));
                 try self.defineSsa(target, try self.toSsaType(scalar, self.local_values[@backingInt(target)].ty, false));
             } else {
-                try self.storeCAbiRegisterResult(builder, sig.lowered.ret.registers, result, self.slot(target).ptr, proc.ret_layout);
+                try self.storeCAbiRegisterResult(builder, sig.lowered.ret.registers, result, target_storage orelse self.slot(target).ptr, proc.ret_layout);
             }
         }
-        if (self.tailDriverFor(proc) != null) try self.emitTailDrive(proc, self.slot(target).ptr, out_desc_ptr);
-        if (out_desc) |desc_local| {
-            try self.prepareLocalWrite(desc_local);
-            try self.storePointer(self.slot(desc_local).ptr, try self.loadPointer(out_desc_ptr.?));
-        }
+        if (self.tailDriverFor(proc) != null) try self.emitTailDrive(proc, target_storage orelse self.slot(target).ptr);
+        if (call_storage) |storage| try self.emitLifetimeMarker(.@"lifetime.end", storage);
     }
 
     /// A direct call whose callee returns on this procedure's behalf. Every
@@ -5163,14 +5232,14 @@ pub const MonoLlvmCodeGen = struct {
     /// storage, a result returned through a pointer goes straight to this
     /// procedure's own result pointer, and the call is the function's last
     /// instruction before its return.
-    fn emitFrameReplacingCall(self: *MonoLlvmCodeGen, proc_id: LirProcSpecId, args: LocalSpan) Error!void {
-        if (self.usesTailDrivers()) return self.emitPendingTailCall(proc_id, args);
+    fn emitFrameReplacingCall(self: *MonoLlvmCodeGen, proc_id: LirProcSpecId, args: LocalSpan, plan: lir.LIR.FrameCall) Error!void {
+        if (self.usesTailDrivers()) return self.emitPendingTailCall(proc_id, args, plan);
         const builder = self.builder orelse return error.CompilationFailed;
         const wip = self.wip orelse return error.CompilationFailed;
         const proc = self.store.getProcSpec(proc_id);
         const fast = self.fast_registry.get(@backingInt(proc_id)) orelse
             llvmInvariantFmt("frame-replacing call to proc {d} has no register-passing function", .{@backingInt(proc_id)});
-        if ((proc.runtime_ret_desc != null) != (self.ret_desc_ptr_arg != null) or proc.ret_layout != self.current_ret_layout) {
+        if (proc.ret_layout != self.current_ret_layout) {
             llvmInvariantFmt("frame-replacing call to proc {d} does not share its caller's return contract", .{@backingInt(proc_id)});
         }
         const arg_locals = self.store.getLocalSpan(args);
@@ -5191,10 +5260,19 @@ pub const MonoLlvmCodeGen = struct {
             try param_types.append(self.allocator, ptr_ty);
             try call_args.append(self.allocator, self.ret_ptr_arg orelse return error.CompilationFailed);
         }
+        const moved = try self.allocator.alloc(LlvmBuilder.Value, arg_locals.len);
+        defer self.allocator.free(moved);
+        const carry = try self.tailCallStorage(plan, proc, arg_locals, moved);
+        const param_locals = self.store.getLocalSpan(proc.args);
         for (sig.lowered.args, sig.arg_layouts, 0..) |placement, arg_layout, i| {
             const arg_local = GuardedList.at(arg_locals, i);
+            const dynamic_param = self.localDyn(GuardedList.at(param_locals, i)) != null;
             if (sig.tail_args.stored[i]) {
-                _ = try self.writeTailArgLocal(self.ownTailScratch(), sig, i, arg_local);
+                if (dynamic_param) {
+                    _ = try self.writeTailArgAddress(self.ownTailScratch(), sig, i, moved[i]);
+                } else {
+                    _ = try self.writeTailArgLocal(self.ownTailScratch(), sig, i, arg_local);
+                }
                 continue;
             }
             switch (placement) {
@@ -5203,20 +5281,35 @@ pub const MonoLlvmCodeGen = struct {
                     try param_types.append(self.allocator, ptr_ty);
                     try call_args.append(self.allocator, try self.writeTailArgLocal(self.ownTailScratch(), sig, i, arg_local));
                 },
-                .registers => |registers| try self.appendCAbiRegisterCallArg(builder, &attrs_wip, param_types, call_args, registers, try self.localPieceSource(arg_local), arg_layout),
+                .registers => |registers| {
+                    const source: PieceSource = if (dynamic_param) try self.addressPieceSource(moved[i]) else try self.localPieceSource(arg_local);
+                    try self.appendCAbiRegisterCallArg(builder, &attrs_wip, param_types, call_args, registers, source, arg_layout);
+                },
             }
         }
-        // The callee writes its result descriptor where this procedure's
-        // caller asked for this procedure's.
-        if (sig.desc_index != null) {
+        if (sig.dyn_result_index != null) {
+            // The callee writes its result where this procedure's caller
+            // asked for this procedure's.
+            const own_result = self.current_dyn_result orelse llvmInvariantFmt("frame-replacing call with a dynamic result from a procedure without one", .{});
             try param_types.append(self.allocator, ptr_ty);
-            try call_args.append(self.allocator, self.ret_desc_ptr_arg.?);
+            try call_args.append(self.allocator, try self.dynAddress(own_result));
+        }
+        if (carry) |storage| {
+            try param_types.append(self.allocator, ptr_ty);
+            try call_args.append(self.allocator, storage);
+        }
+        if (sig.pending_index != null) {
+            // The callee leaves its pending call where this procedure's
+            // caller waits for this procedure's.
+            try param_types.append(self.allocator, ptr_ty);
+            try call_args.append(self.allocator, try self.pendingCell());
         }
         if (sig.scratch_index != null) {
             try param_types.append(self.allocator, ptr_ty);
             try call_args.append(self.allocator, self.current_tail_scratch orelse
                 llvmInvariantFmt("frame-replacing call into a tail group from outside it", .{}));
         }
+        if (plan != .transfer) try self.emitFreeCarry();
         const result = wip.call(.musttail, self.fastCallConv(proc), attrs_wip.finish(builder) catch return error.OutOfMemory, fast.typeOf(builder), fast.toValue(builder), call_args.items, "") catch return error.OutOfMemory;
         if (sig.lowered.ret == .registers) {
             _ = wip.ret(result) catch return error.OutOfMemory;
@@ -5230,12 +5323,7 @@ pub const MonoLlvmCodeGen = struct {
         target: LocalId,
         closure: LocalId,
         args: LocalSpan,
-        arg_layouts: lir.LIR.BoxySpan,
-        arg_descs: LocalSpan,
-        arg_desc_keys: lir.LIR.BoxySpan,
         arg_plan: lir.LIR.ErasedCallArgsPlanId,
-        result_desc: ?lir.LIR.BoxyDescRef,
-        out_desc: ?LocalId,
         reuse_closure: bool,
         deferred: bool,
     ) Error!void {
@@ -5245,24 +5333,10 @@ pub const MonoLlvmCodeGen = struct {
         const ptr_ty = try self.ptrType();
         const closure_ptr = try self.loadPointer(self.slot(closure).ptr);
         const fn_ptr = try self.loadPointer(closure_ptr);
-        const capture_ptr = try self.offsetPtr(closure_ptr, builtins.erased_callable.capture_offset);
+        const capture_ptr = try self.offsetPtr(closure_ptr, builtins.erased_callable.captureOffset(self.targetWordSize()));
         const reuse_ptr = if (reuse_closure) closure_ptr else builder.nullValue(ptr_ty) catch return error.OutOfMemory;
         const arg_locals = self.store.getLocalSpan(args);
-        const arg_desc_locals = self.store.getLocalSpan(arg_descs);
-        if (arg_locals.len != arg_layouts.len) {
-            llvmInvariantFmt(
-                "erased call passed {d} arguments but {d} runtime layouts",
-                .{ arg_locals.len, arg_layouts.len },
-            );
-        }
-        if (arg_desc_locals.len != arg_desc_keys.len) {
-            llvmInvariantFmt(
-                "erased call passed {d} descriptors but {d} descriptor keys",
-                .{ arg_desc_locals.len, arg_desc_keys.len },
-            );
-        }
         try self.materializeLocalSpanIfDeferred(arg_locals);
-        try self.materializeLocalSpanIfDeferred(arg_desc_locals);
         const source_layouts = try self.allocator.alloc(layout.Idx, arg_locals.len);
         defer self.allocator.free(source_layouts);
         for (0..arg_locals.len) |i| {
@@ -5284,77 +5358,27 @@ pub const MonoLlvmCodeGen = struct {
             try self.packErasedArgsFromLocals(buf, arg_locals, source_layouts, offsets);
             break :blk buf;
         };
-        const arg_descs_ptr = if (arg_desc_locals.len == 0)
-            builder.nullValue(ptr_ty) catch return error.OutOfMemory
-        else blk: {
-            const desc_buf = try self.allocEntryBlockSlot(ptr_ty, @intCast(arg_desc_locals.len), self.targetPointerAlignment(), "erased_arg_descs");
-            for (0..arg_desc_locals.len) |i| {
-                const desc_local = GuardedList.at(arg_desc_locals, i);
-                try self.storePointer(
-                    try self.offsetPtr(desc_buf, @intCast(i * self.targetWordSize())),
-                    try self.loadPointer(self.slot(desc_local).ptr),
-                );
-            }
-            break :blk desc_buf;
-        };
         if (deferred) {
-            // The runtime records the call; whoever awaits this procedure's
-            // result makes it, so the target holds no value yet.
-            const usize_ty: LlvmBuilder.Type = if (self.targetWordSize() == 8) .i64 else .i32;
-            const args_len: u32 = if (arg_locals.len == 0) 0 else self.store.getErasedCallArgsPlan(arg_plan).size;
-            try self.callBoxyVoid(
-                "roc_boxy_defer_erased",
-                &.{ ptr_ty, ptr_ty, ptr_ty, ptr_ty, usize_ty, ptr_ty, .i32, .i32, .i32, .i32, ptr_ty, .i32 },
-                &.{
-                    fn_ptr,
-                    closure_ptr,
-                    capture_ptr,
-                    args_buf,
-                    try self.boxyInt(usize_ty, args_len),
-                    arg_descs_ptr,
-                    try self.boxyInt(.i32, arg_desc_keys.start),
-                    try self.boxyInt(.i32, arg_desc_keys.len),
-                    try self.boxyInt(.i32, arg_layouts.start),
-                    try self.boxyInt(.i32, arg_layouts.len),
-                    if (result_desc) |desc| try self.resolveBoxyDesc(desc) else try self.boxyNullPtr(),
-                    try self.boxyInt(.i32, @backingInt(self.layouts().runtimeRepresentationLayoutIdx(self.localLayout(target)))),
-                },
-            );
-            if (out_desc) |desc_local| {
-                try self.prepareLocalWrite(desc_local);
-                try self.storePointer(self.slot(desc_local).ptr, try self.boxyNullPtr());
-            }
-            return;
+            try self.callBuiltinVoid(.native_callable_defer, &.{ ptr_ty, ptr_ty, ptr_ty, ptr_ty, self.ptrSizedIntType(), .i8 }, &.{ try self.pendingCell(), fn_ptr, closure_ptr, args_buf, try self.intValue(self.ptrSizedIntType(), self.store.getErasedCallArgsPlan(arg_plan).size), try self.intValue(.i8, @intFromBool(reuse_closure)) });
+        } else {
+            const ret_ptr = if (self.slot(target).size == 0) try self.nullPtr() else self.slot(target).ptr;
+            try self.callBuiltinVoid(.native_callable_call, &.{ ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty }, &.{ fn_ptr, ret_ptr, args_buf, capture_ptr, reuse_ptr });
         }
-        const ret_ptr = if (self.slot(target).size == 0)
-            builder.nullValue(ptr_ty) catch return error.OutOfMemory
-        else
-            self.slot(target).ptr;
-        const result_desc_ptr = if (result_desc) |desc| try self.resolveBoxyDesc(desc) else try self.boxyNullPtr();
-        const out_desc_ptr = try self.boxyOutDescPtr("boxy_erased_result_desc");
-        try self.callBoxyVoid(
-            "roc_boxy_call_erased",
-            &.{ ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, .i32, ptr_ty, .i32, .i32, .i32, .i32 },
-            &.{
-                fn_ptr,
-                ret_ptr,
-                args_buf,
-                capture_ptr,
-                reuse_ptr,
-                out_desc_ptr,
-                result_desc_ptr,
-                try self.boxyInt(.i32, @backingInt(self.layouts().runtimeRepresentationLayoutIdx(self.localLayout(target)))),
-                arg_descs_ptr,
-                try self.boxyInt(.i32, arg_desc_keys.start),
-                try self.boxyInt(.i32, arg_desc_keys.len),
-                try self.boxyInt(.i32, arg_layouts.start),
-                try self.boxyInt(.i32, arg_layouts.len),
-            },
-        );
-        if (out_desc) |desc_local| {
-            try self.prepareLocalWrite(desc_local);
-            try self.storePointer(self.slot(desc_local).ptr, try self.loadPointer(out_desc_ptr));
+    }
+
+    /// An empty pending cell in this frame.
+    fn allocPendingCell(self: *MonoLlvmCodeGen) Error!LlvmBuilder.Value {
+        const word_size = self.targetWordSize();
+        const cell = try self.allocEntryBlockSlot(.i8, builtins.native_callable.pendingByteSize(word_size), LlvmBuilder.Alignment.fromByteUnits(builtins.native_callable.pendingAlignment(word_size)), "pending_cell");
+        for (0..builtins.native_callable.zeroed_words) |i| {
+            try self.storePointer(try self.offsetPtr(cell, @intCast(i * word_size)), try self.nullPtr());
         }
+        return cell;
+    }
+
+    /// The pending cell of the procedure being compiled.
+    fn pendingCell(self: *const MonoLlvmCodeGen) Error!LlvmBuilder.Value {
+        return self.pending_cell orelse llvmInvariantFmt("a statement that can leave an erased call pending in a procedure without a pending cell", .{});
     }
 
     /// Run the erased calls a callee left pending, as the tail-drive pass
@@ -5364,46 +5388,28 @@ pub const MonoLlvmCodeGen = struct {
         self: *MonoLlvmCodeGen,
         drive: lir.LIR.PendingDrive,
         target: LocalId,
-        result_desc: ?lir.LIR.BoxyDescRef,
-        out_desc: ?LocalId,
     ) Error!void {
         if (!drive.canDriveHere()) return;
         const builder = self.builder orelse return error.CompilationFailed;
         const wip = self.wip orelse return error.CompilationFailed;
         const ptr_ty = try self.ptrType();
-        const result_desc_ptr = if (result_desc) |desc| try self.resolveBoxyDesc(desc) else try self.boxyNullPtr();
-        // The descriptor a pending call returns replaces the statement's
-        // own, which stays in place when nothing is pending.
-        const out_desc_ptr = if (out_desc) |desc_local|
-            self.slot(desc_local).ptr
-        else
-            try self.boxyOutDescPtr("boxy_driven_result_desc");
-
         var done_block: ?LlvmBuilder.Function.Block.Index = null;
         if (drive == .unless_caller_drives) {
             const flag_ptr = self.caller_drives_flag orelse
                 llvmInvariantFmt("procedure reads a caller-drives flag it never recorded", .{});
-            const flag = wip.load(.normal, .i8, flag_ptr, LlvmBuilder.Alignment.fromByteUnits(1), "") catch return error.OutOfMemory;
-            const caller_drives = wip.icmp(.ne, flag, try self.boxyInt(.i8, 0), "") catch return error.OutOfMemory;
+            const caller_drives = wip.load(.normal, .i1, flag_ptr, LlvmBuilder.Alignment.fromByteUnits(1), "") catch return error.OutOfMemory;
             const drive_block = wip.block(0, "drive_pending") catch return error.OutOfMemory;
             done_block = wip.block(0, "pending_done") catch return error.OutOfMemory;
             _ = wip.brCond(caller_drives, done_block.?, drive_block, .none) catch return error.OutOfMemory;
             wip.cursor = .{ .block = drive_block };
         }
-        const ret_ptr = if (self.slot(target).size == 0)
+        const ret_ptr = if (self.localDyn(target) != null)
+            try self.targetAddress(target)
+        else if (self.slot(target).size == 0)
             builder.nullValue(ptr_ty) catch return error.OutOfMemory
         else
             self.slot(target).ptr;
-        try self.callBoxyVoid(
-            "roc_boxy_drive_pending",
-            &.{ ptr_ty, ptr_ty, ptr_ty, .i32 },
-            &.{
-                ret_ptr,
-                out_desc_ptr,
-                result_desc_ptr,
-                try self.boxyInt(.i32, @backingInt(self.layouts().runtimeRepresentationLayoutIdx(self.localLayout(target)))),
-            },
-        );
+        try self.callBuiltinVoid(.native_callable_drive, &.{ ptr_ty, ptr_ty }, &.{ try self.pendingCell(), ret_ptr });
         if (done_block) |block| {
             _ = wip.br(block) catch return error.OutOfMemory;
             wip.cursor = .{ .block = block };
@@ -5417,9 +5423,10 @@ pub const MonoLlvmCodeGen = struct {
         capture: ?LocalId,
         capture_layout: ?layout.Idx,
         on_drop: lir.LIR.ErasedCallableOnDrop,
-        result_desc: ?lir.LIR.BoxyDescRef,
+        on_copy: lir.LIR.ErasedCallableOnDrop,
         reuse: ?LocalId,
         reuse_unique: bool,
+        frame: bool,
     ) Error!void {
         try self.prepareLocalWrite(target);
         if (capture) |capture_local| try self.materializeLocalIfDeferred(capture_local);
@@ -5427,8 +5434,6 @@ pub const MonoLlvmCodeGen = struct {
         const builder = self.builder orelse return error.CompilationFailed;
         const ptr_ty = try self.ptrType();
         const capture_size = if (capture_layout) |idx| self.layoutByteSize(idx) else 0;
-        const metadata_offset: u32 = @intCast(builtins.erased_callable.compilerMetadataOffset(capture_size));
-        const total_capture_size: u32 = metadata_offset + @sizeOf(builtins.erased_callable.CompilerMetadata);
         const proc_fn = self.proc_registry.get(@backingInt(proc_id)) orelse return error.CompilationFailed;
         const null_ptr = builder.nullValue(ptr_ty) catch return error.OutOfMemory;
         const on_drop_value = switch (on_drop) {
@@ -5442,17 +5447,19 @@ pub const MonoLlvmCodeGen = struct {
                 else
                     null_ptr;
             },
-            .boxy_capture => |drop| blk: {
-                const helper = try self.declareBoxyCaptureDropHelper(drop.capture_layout, drop.desc_field_offset);
-                break :blk helper.toValue(builder);
-            },
         };
-        const metadata_desc = if (result_desc) |desc| try self.resolveBoxyDesc(desc) else try self.boxyNullPtr();
 
+        const on_copy_value = switch (on_copy) {
+            .none => null_ptr,
+            .rc_helper => |key| if (try self.declareRcHelper(key, .atomic)) |helper|
+                helper.toValue(builder)
+            else
+                null_ptr,
+        };
         const data_ptr = if (reuse) |reuse_local| blk: {
             const capture_src = try self.allocEntryBlockSlot(
                 .i8,
-                total_capture_size,
+                capture_size,
                 LlvmBuilder.Alignment.fromByteUnits(builtins.erased_callable.capture_alignment),
                 "erased_repack_capture",
             );
@@ -5461,10 +5468,6 @@ pub const MonoLlvmCodeGen = struct {
                     try self.copyBytes(capture_src, self.slot(capture_local).ptr, capture_size, self.alignmentForLayout(capture_layout.?));
                 }
             }
-            try self.storePointer(
-                try self.offsetPtr(capture_src, metadata_offset + @offsetOf(builtins.erased_callable.CompilerMetadata, "result_desc")),
-                metadata_desc,
-            );
             const update_mode = if (reuse_unique) builtins.utils.UpdateMode.InPlace else builtins.utils.UpdateMode.Immutable;
             break :blk try self.callBuiltin(
                 .erased_callable_repack,
@@ -5475,13 +5478,32 @@ pub const MonoLlvmCodeGen = struct {
                     proc_fn.toValue(builder),
                     on_drop_value,
                     capture_src,
-                    builder.intValue(self.ptrSizedIntType(), total_capture_size) catch return error.OutOfMemory,
+                    builder.intValue(self.ptrSizedIntType(), capture_size) catch return error.OutOfMemory,
                     builder.intValue(.i8, @backingInt(update_mode)) catch return error.OutOfMemory,
                 },
             );
         } else blk: {
-            const payload_size: u64 = builtins.erased_callable.compilerPayloadSize(capture_size);
-            const fresh_ptr = try self.callBuiltin(
+            const payload_size: u64 = builtins.erased_callable.payloadSizeFor(self.targetWordSize(), capture_size);
+            const fresh_ptr = if (frame) frame_blk: {
+                // The callable lives in an entry-block slot of this
+                // statement's own, whose refcount word is the frame marker.
+                const prefix: u32 = builtins.erased_callable.payload_alignment;
+                const storage = try self.allocEntryBlockSlot(
+                    .i8,
+                    @intCast(prefix + payload_size),
+                    LlvmBuilder.Alignment.fromByteUnits(builtins.erased_callable.payload_alignment),
+                    "frame_callable",
+                );
+                const word = self.targetWordSize();
+                const wip = self.wip orelse return error.CompilationFailed;
+                _ = wip.store(
+                    .normal,
+                    builder.intValue(self.ptrSizedIntType(), builtins.utils.targetRefcountFrame(word)) catch return error.OutOfMemory,
+                    try self.offsetPtr(storage, prefix - word),
+                    LlvmBuilder.Alignment.fromByteUnits(word),
+                ) catch return error.OutOfMemory;
+                break :frame_blk try self.offsetPtr(storage, prefix);
+            } else try self.callBuiltin(
                 .allocate_with_refcount,
                 ptr_ty,
                 &.{ self.ptrSizedIntType(), .i32, .i1 },
@@ -5495,142 +5517,15 @@ pub const MonoLlvmCodeGen = struct {
             try self.storePointer(try self.offsetPtr(fresh_ptr, self.targetWordSize()), on_drop_value);
             if (capture) |capture_local| {
                 if (capture_size > 0) {
-                    const capture_dst = try self.offsetPtr(fresh_ptr, builtins.erased_callable.capture_offset);
+                    const capture_dst = try self.offsetPtr(fresh_ptr, builtins.erased_callable.captureOffset(self.targetWordSize()));
                     try self.copyBytes(capture_dst, self.slot(capture_local).ptr, capture_size, self.alignmentForLayout(capture_layout.?));
                 }
             }
-            try self.storePointer(
-                try self.offsetPtr(fresh_ptr, builtins.erased_callable.capture_offset + metadata_offset + @offsetOf(builtins.erased_callable.CompilerMetadata, "result_desc")),
-                metadata_desc,
-            );
             break :blk fresh_ptr;
         };
-        try self.emitErasedProcRegistration(proc_id, proc_fn, metadata_offset);
+        try self.storePointer(try self.offsetPtr(data_ptr, 2 * self.targetWordSize()), on_copy_value);
+        try self.storeRawInt(data_ptr, 3 * self.targetWordSize(), self.ptrSizedIntType(), capture_size, self.targetWordSize());
         try self.storePointer(self.slot(target).ptr, data_ptr);
-    }
-
-    /// Record an erased worker's return layout, argument layouts, and capture
-    /// metadata with the Boxy runtime under its code address, the value stored
-    /// at an erased callable's function-pointer field.
-    fn emitErasedProcRegistration(self: *MonoLlvmCodeGen, proc_id: LirProcSpecId, proc_fn: LlvmBuilder.Function.Index, metadata_offset: u32) Error!void {
-        const builder = self.builder orelse return error.CompilationFailed;
-        const proc_spec = self.store.getProcSpec(proc_id);
-        try self.callBoxyVoid(
-            "roc_boxy_register_erased_proc",
-            &.{ try self.ptrType(), .i32, .i32, .i32, .i32, .i32, .i32, .i32 },
-            &.{
-                proc_fn.toValue(builder),
-                try self.boxyInt(.i32, @backingInt(self.layouts().runtimeRepresentationLayoutIdx(proc_spec.ret_layout))),
-                try self.boxyInt(.i32, metadata_offset),
-                try self.boxyInt(.i32, proc_spec.erased_arg_layouts.start),
-                try self.boxyInt(.i32, proc_spec.erased_arg_layouts.len),
-                try self.boxyInt(.i32, proc_spec.erased_arg_desc_offsets.start),
-                try self.boxyInt(.i32, proc_spec.erased_arg_desc_offsets.len),
-                try self.boxyInt(.i32, 0),
-            },
-        );
-    }
-
-    fn boxyCaptureDropKey(capture_layout: layout.Idx, desc_field_offset: u32) u64 {
-        return (@as(u64, @backingInt(capture_layout)) << 32) | desc_field_offset;
-    }
-
-    fn declareBoxyCaptureDropHelper(
-        self: *MonoLlvmCodeGen,
-        capture_layout: layout.Idx,
-        desc_field_offset: u32,
-    ) Error!LlvmBuilder.Function.Index {
-        const key = boxyCaptureDropKey(capture_layout, desc_field_offset);
-        if (self.boxy_capture_drop_helpers.get(key)) |entry| return entry.function;
-
-        const builder = self.builder orelse return error.CompilationFailed;
-        // A Boxy capture drop helper fills the published `Payload.on_drop` slot,
-        // so it carries the host-shaped adapter signature.
-        var param_buf: [builtins.rc_callback_abi.max_params]LlvmBuilder.Type = undefined;
-        const params = try self.rcHelperParamTypes(.host_drop, &param_buf);
-        const fn_ty = builder.fnType(.void, params, .normal) catch return error.OutOfMemory;
-        const name = builder.strtabStringFmt("roc_boxy_capture_drop_{x}", .{key}) catch return error.OutOfMemory;
-        const func = builder.addFunction(fn_ty, name, .default) catch return error.OutOfMemory;
-        func.setLinkage(.internal, builder);
-        var attrs: LlvmBuilder.FunctionAttributes.Wip = .{};
-        defer attrs.deinit(builder);
-        try self.addGeneratedFunctionStackProbeAttrs(&attrs);
-        func.setAttributes(attrs.finish(builder) catch return error.OutOfMemory, builder);
-        try self.boxy_capture_drop_helpers.put(key, .{
-            .capture_layout = capture_layout,
-            .desc_field_offset = desc_field_offset,
-            .function = func,
-        });
-        return func;
-    }
-
-    fn compilePendingBoxyCaptureDropHelpers(self: *MonoLlvmCodeGen) Error!void {
-        const builder = self.builder orelse return error.CompilationFailed;
-        var it = self.boxy_capture_drop_helpers.iterator();
-        while (it.next()) |map_entry| {
-            if (map_entry.value_ptr.compiled) continue;
-            const entry = map_entry.value_ptr.*;
-
-            const outer_wip = self.wip;
-            const outer_ret = self.ret_ptr_arg;
-            const outer_args = self.args_ptr_arg;
-            const outer_capture = self.capture_ptr_arg;
-            const outer_ret_desc_ptr = self.ret_desc_ptr_arg;
-            const outer_runtime_ret_desc = self.current_runtime_ret_desc;
-            const outer_ret_layout = self.current_ret_layout;
-            const outer_slots = self.local_slots;
-            defer {
-                self.wip = outer_wip;
-                self.ret_ptr_arg = outer_ret;
-                self.args_ptr_arg = outer_args;
-                self.capture_ptr_arg = outer_capture;
-                self.ret_desc_ptr_arg = outer_ret_desc_ptr;
-                self.current_runtime_ret_desc = outer_runtime_ret_desc;
-                self.current_ret_layout = outer_ret_layout;
-                self.local_slots = outer_slots;
-            }
-
-            var wip = LlvmBuilder.WipFunction.init(builder, .{ .function = entry.function, .strip = true }) catch return error.OutOfMemory;
-            defer wip.deinit();
-            self.wip = &wip;
-            self.ret_ptr_arg = null;
-            self.args_ptr_arg = null;
-            self.capture_ptr_arg = wip.arg(0);
-            self.ret_desc_ptr_arg = null;
-            self.current_runtime_ret_desc = null;
-            self.current_ret_layout = .zst;
-            self.local_slots = &.{};
-
-            const start = wip.block(0, "entry") catch return error.OutOfMemory;
-            const drop = wip.block(0, "drop") catch return error.OutOfMemory;
-            const done = wip.block(0, "done") catch return error.OutOfMemory;
-            wip.cursor = .{ .block = start };
-            const capture = wip.arg(0);
-            const is_null = wip.icmp(.eq, capture, try self.boxyNullPtr(), "") catch return error.OutOfMemory;
-            _ = wip.brCond(is_null, done, drop, .none) catch return error.OutOfMemory;
-
-            wip.cursor = .{ .block = drop };
-            const desc = try self.loadPointer(try self.offsetPtr(capture, entry.desc_field_offset));
-            const ptr_ty = try self.ptrType();
-            try self.callBoxyVoid(
-                "roc_boxy_drop",
-                &.{ ptr_ty, .i32, ptr_ty, .i8, .i32, .i8 },
-                &.{
-                    capture,
-                    try self.boxyInt(.i32, @backingInt(entry.capture_layout)),
-                    desc,
-                    try self.boxyInt(.i8, @backingInt(layout.RcOp.decref)),
-                    try self.boxyInt(.i32, 1),
-                    try self.boxyInt(.i8, @backingInt(RcAtomicity.atomic)),
-                },
-            );
-            _ = wip.br(done) catch return error.OutOfMemory;
-
-            wip.cursor = .{ .block = done };
-            _ = wip.retVoid() catch return error.OutOfMemory;
-            try self.finishCurrentWipFunction();
-            map_entry.value_ptr.compiled = true;
-        }
     }
 
     fn emitListLiteral(self: *MonoLlvmCodeGen, target: LocalId, elems: LocalSpan) Error!void {
@@ -5639,14 +5534,14 @@ pub const MonoLlvmCodeGen = struct {
         const elem_locals = self.store.getLocalSpan(elems);
         try self.materializeLocalSpanIfDeferred(elem_locals);
         const target_layout = self.localLayout(target);
-        const abi = self.boxyAwareBuiltinListAbi(target_layout);
+        const abi = self.layouts().builtinListAbi(target_layout);
         const target_ptr = self.slot(target).ptr;
         if (elem_locals.len == 0) {
             try self.zeroBytes(target_ptr, self.layoutByteSize(target_layout));
             return;
         }
         if (abi.elem_size == 0) {
-            try self.storeListFields(target_ptr, builder.nullValue(try self.ptrType()) catch return error.OutOfMemory, elem_locals.len, 0);
+            try self.storeListFields(target_ptr, builder.nullValue(try self.ptrType()) catch return error.OutOfMemory, elem_locals.len, RocList.encodeCapacityForWidth(elem_locals.len));
             return;
         }
         try self.callBuiltinVoid(
@@ -5673,33 +5568,120 @@ pub const MonoLlvmCodeGen = struct {
         try self.prepareLocalWrite(target);
         const field_locals = self.store.getLocalSpan(fields);
         try self.materializeLocalSpanIfDeferred(field_locals);
-        const allocated = try self.allocAggregateTarget(target);
-        const base_layout = self.layoutValue(allocated.layout_idx);
-        if (base_layout.tag != .struct_) return;
+        const storage = try self.allocAggregateStorage(target);
+        const base_layout = self.layoutValue(storage.layout_idx);
+        if (base_layout.tag != .struct_) return self.zeroBytes(storage.ptr, storage.size);
+        const written = try self.allocator.alloc(ByteRange, field_locals.len);
+        defer self.allocator.free(written);
+        var written_len: usize = 0;
         for (0..field_locals.len) |i| {
             const field_local = GuardedList.at(field_locals, i);
             const field_layout = self.layouts().getStructFieldLayoutByOriginalIndex(base_layout.getStruct().idx, @intCast(i));
             const field_size = self.layoutDataSize(field_layout);
             if (field_size == 0) continue;
             const offset = self.layouts().getStructFieldOffsetByOriginalIndex(base_layout.getStruct().idx, @intCast(i));
-            const dst = try self.offsetPtr(allocated.ptr, offset);
-            try self.storeLocalToMemory(dst, field_local, field_size, self.alignmentForLayout(field_layout));
+            if (!self.definedInPlace(field_local, target, offset)) {
+                const dst = try self.offsetPtr(storage.ptr, offset);
+                try self.storeLocalToMemory(dst, field_local, field_size, self.alignmentForLayout(field_layout));
+            }
+            written[written_len] = .{ .start = offset, .end = offset + field_size };
+            written_len += 1;
         }
+        try self.zeroUnwritten(storage, written[0..written_len]);
     }
 
     fn emitTagLiteral(self: *MonoLlvmCodeGen, target: LocalId, discriminant: u32, payload: ?LocalId) Error!void {
         try self.prepareLocalWrite(target);
         if (payload) |payload_local| try self.materializeLocalIfDeferred(payload_local);
-        const allocated = try self.allocAggregateTarget(target);
-        if (self.layoutByteSize(allocated.layout_idx) > 0) {
-            try self.writeTagDiscriminant(allocated.ptr, allocated.layout_idx, discriminant);
-        }
+        const storage = try self.allocAggregateStorage(target);
+        var written: [2]ByteRange = undefined;
+        var written_len: usize = 0;
         if (payload) |payload_local| {
-            const payload_layout = self.tagPayloadLayout(allocated.layout_idx, discriminant);
+            const payload_layout = self.tagPayloadLayout(storage.layout_idx, discriminant);
             const payload_size = self.layoutByteSize(payload_layout);
             if (payload_size > 0) {
-                try self.storeLocalToMemory(allocated.ptr, payload_local, payload_size, self.alignmentForLayout(payload_layout));
+                if (!self.definedInPlace(payload_local, target, 0)) {
+                    try self.storeLocalToMemory(storage.ptr, payload_local, payload_size, self.alignmentForLayout(payload_layout));
+                }
+                written[written_len] = .{ .start = 0, .end = payload_size };
+                written_len += 1;
             }
+        }
+        const layout_val = self.layoutValue(storage.layout_idx);
+        if (layout_val.tag == .tag_union and self.layoutByteSize(storage.layout_idx) > 0) {
+            const data = self.layouts().getTagUnionData(layout_val.getTagUnion().idx);
+            if (data.discriminant_size != 0) {
+                try self.writeTagDiscriminant(storage.ptr, storage.layout_idx, discriminant);
+                const offset = data.discriminant_offset.get(self.layouts().targetUsize());
+                written[written_len] = .{ .start = offset, .end = offset + data.discriminant_size };
+                written_len += 1;
+            }
+        }
+        try self.zeroUnwritten(storage, written[0..written_len]);
+    }
+
+    /// Whether the value plan defined `operand` in place at `offset` in the
+    /// storage of the construction `target` (`ValuePlan.Place.part`), so its
+    /// bytes are already there. The bytes of its layout's padding are not
+    /// part of its value, and the construction zeroes them like any gap.
+    fn definedInPlace(self: *const MonoLlvmCodeGen, operand: LocalId, target: LocalId, offset: u32) bool {
+        const part = switch (self.value_plan.place(operand)) {
+            .part => |part| part,
+            .slot, .parameter, .view => return false,
+        };
+        return part.source == self.value_plan.storageRoot(target) and part.offset == self.value_plan.storageOffset(target) + offset;
+    }
+
+    /// A byte range `[start, end)` of an aggregate a constructor writes.
+    const ByteRange = struct { start: u32, end: u32 };
+
+    /// Zero the bytes of `storage` that no range of `written` covers. A
+    /// constructor writes each byte of its storage exactly once: its fields,
+    /// payload, and discriminant, then zeroes only what is left. Zeroing the
+    /// whole storage first puts an `llvm.memset` on every byte the fields
+    /// then overwrite. SROA rewrites a memset that lands on a part of a slot
+    /// it promotes as a vector by loading that part's old value first, and
+    /// the load makes the slot live into the block, so every join inside a
+    /// loop around the construction gets a phi of the slot's previous
+    /// iteration that nothing reads (design.md "LLVM Value Representation").
+    fn zeroUnwritten(self: *MonoLlvmCodeGen, storage: AggregateStorage, written: []ByteRange) Error!void {
+        const size = storage.size;
+        const storage_alignment: u32 = @intCast(self.alignmentForLayout(storage.layout_idx).toByteUnits() orelse 1);
+        std.mem.sortUnstable(ByteRange, written, {}, struct {
+            fn lessThan(_: void, a: ByteRange, b: ByteRange) bool {
+                return a.start < b.start;
+            }
+        }.lessThan);
+        var cursor: u32 = 0;
+        for (written) |range| {
+            if (builtin.mode == .debug and (range.start < cursor or range.end > size)) {
+                invariant("LLVM codegen invariant violated: aggregate write [{d}, {d}) overlaps another or leaves its {d}-byte storage", .{ range.start, range.end, size });
+            }
+            if (range.start > cursor) try self.zeroGap(storage.ptr, cursor, range.start - cursor, storage_alignment);
+            cursor = range.end;
+        }
+        if (size > cursor) try self.zeroGap(storage.ptr, cursor, size - cursor, storage_alignment);
+    }
+
+    /// Zero `len` bytes at `start` in aggregate storage aligned to
+    /// `storage_alignment`. A gap shorter than that alignment is padding
+    /// (between fields, or after a discriminant), and is zeroed by aligned
+    /// integer stores, at most one per power of two below the alignment. A
+    /// constructed aggregate is often copied whole right after (into a list
+    /// element, a box, or a parent), and LLVM's MemCpyOpt rewrites a
+    /// `memset` followed by a copy of the bytes around it by updating its
+    /// memory SSA, which costs time proportional to the block for every such
+    /// pair. A longer gap is a short variant's unused payload bytes, which a
+    /// `memset` zeroes.
+    fn zeroGap(self: *MonoLlvmCodeGen, base: LlvmBuilder.Value, start: u32, len: u32, storage_alignment: u32) Error!void {
+        if (len >= storage_alignment) return self.zeroBytes(try self.offsetPtr(base, start), len);
+        var at = start;
+        const end = start + len;
+        while (at < end) {
+            var width: u32 = 1;
+            while (width * 2 <= end - at and at % (width * 2) == 0) width *= 2;
+            try self.storeRawInt(base, at, intTypeForBytes(@intCast(width)), 0, width);
+            at += width;
         }
     }
 
@@ -5741,7 +5723,16 @@ pub const MonoLlvmCodeGen = struct {
         try self.writeTagDiscriminant(dst, tag_layout, discriminant);
     }
 
-    fn allocAggregateTarget(self: *MonoLlvmCodeGen, target: LocalId) Error!ResolvedBase {
+    /// Where an aggregate target's bytes go, and how many there are: a fresh
+    /// heap cell for a box, the target's own slot otherwise.
+    const AggregateStorage = struct {
+        ptr: LlvmBuilder.Value,
+        layout_idx: layout.Idx,
+        size: u32,
+    };
+
+    /// Allocate an aggregate target's storage without writing it.
+    fn allocAggregateStorage(self: *MonoLlvmCodeGen, target: LocalId) Error!AggregateStorage {
         const builder = self.builder orelse return error.CompilationFailed;
         const target_layout = self.localLayout(target);
         const layout_val = self.layoutValue(target_layout);
@@ -5758,16 +5749,22 @@ pub const MonoLlvmCodeGen = struct {
                     builder.intValue(.i1, @intFromBool(abi.contains_refcounted)) catch return error.OutOfMemory,
                 },
             );
-            try self.zeroBytes(data_ptr, abi.elem_size);
             try self.storePointer(target_ptr, data_ptr);
-            return .{ .ptr = data_ptr, .layout_idx = abi.elem_layout_idx orelse .zst };
+            return .{ .ptr = data_ptr, .layout_idx = abi.elem_layout_idx orelse .zst, .size = @intCast(abi.elem_size) };
         } else if (layout_val.tag == .box_of_zst) {
             try self.storePointer(target_ptr, builder.nullValue(try self.ptrType()) catch return error.OutOfMemory);
-            return .{ .ptr = target_ptr, .layout_idx = .zst };
+            return .{ .ptr = target_ptr, .layout_idx = .zst, .size = 0 };
         } else {
-            if (self.slot(target).size > 0) try self.zeroBytes(target_ptr, self.slot(target).size);
-            return .{ .ptr = target_ptr, .layout_idx = target_layout };
+            return .{ .ptr = target_ptr, .layout_idx = target_layout, .size = self.slot(target).size };
         }
+    }
+
+    /// Allocate an aggregate target's storage and zero it, for a builtin or
+    /// conversion that writes only some of its bytes.
+    fn allocAggregateTarget(self: *MonoLlvmCodeGen, target: LocalId) Error!ResolvedBase {
+        const storage = try self.allocAggregateStorage(target);
+        try self.zeroBytes(storage.ptr, storage.size);
+        return .{ .ptr = storage.ptr, .layout_idx = storage.layout_idx };
     }
 
     fn emitLowLevel(self: *MonoLlvmCodeGen, target: LocalId, op: lir.LowLevel, args: LocalSpan, unique_args: u64, interchangeable: layout.WidthValues(bool), simd_concat_count: ?u5) Error!void {
@@ -5883,6 +5880,12 @@ pub const MonoLlvmCodeGen = struct {
             .num_negate, .num_negate_checked => try self.emitNumericNegate(target, op, GuardedList.at(arg_locals, 0)),
             .num_abs, .num_abs_checked => try self.emitNumericAbs(target, op, GuardedList.at(arg_locals, 0)),
             .num_abs_diff => try self.emitNumericAbsDiff(target, arg_locals),
+            .dec_mul_saturated => {
+                const lhs = try self.loadLocalScalar(GuardedList.at(arg_locals, 0), .dec);
+                const rhs = try self.loadLocalScalar(GuardedList.at(arg_locals, 1), .dec);
+                const result = try self.callI128BinaryBuiltin(LowLevelBuiltins.decBinaryArith(op), lhs, rhs);
+                try self.storeLocalScalar(target, .dec, result);
+            },
             .num_pow => if (self.localLayout(target) == .dec)
                 try self.emitDecPow(target, arg_locals)
             else
@@ -5916,7 +5919,7 @@ pub const MonoLlvmCodeGen = struct {
             .list_slack_unique => try self.emitListSlackUnique(target, arg_locals),
             .list_owned_unique => try self.emitListOwnedUnique(target, arg_locals, unique_args),
             .list_prepend => try self.emitListPrepend(target, arg_locals, unique_args),
-            .list_sublist, .list_sublist_borrowed, .list_take_first, .list_take_last, .list_clear => try self.emitListSublist(target, op, arg_locals, unique_args),
+            .list_sublist, .list_sublist_borrowed, .list_clear => try self.emitListSublist(target, op, arg_locals, unique_args),
             .list_drop_at => try self.emitListDropAt(target, arg_locals, unique_args),
             .list_swap => try self.emitListSwap(target, arg_locals, unique_args),
             .list_set => try self.emitListSet(target, arg_locals, unique_args),
@@ -5928,11 +5931,11 @@ pub const MonoLlvmCodeGen = struct {
             .list_map_can_reuse => try self.emitListMapCanReuse(target, arg_locals, interchangeable),
             .list_item_size_at_most => try self.emitListItemSizeAtMost(target, arg_locals),
             .list_map_cast_unsafe => try self.copyBytes(self.slot(target).ptr, self.slot(GuardedList.at(arg_locals, 0)).ptr, self.slot(target).size, self.slot(target).alignment),
-            .list_map_extract_unsafe => try self.emitListMapExtractUnsafe(target, arg_locals),
+            .list_map_extract_unsafe, .list_move_out_unsafe => try self.emitListMapExtractUnsafe(target, arg_locals),
             .list_map_write_unsafe => try self.emitListMapWriteUnsafe(target, arg_locals),
             .list_reverse => try self.emitListReverse(target, arg_locals, unique_args),
-            .list_reserve => try self.emitListReserve(target, "roc_boxy_list_reserve", LowLevelBuiltins.listOp(.list_reserve), arg_locals, unique_args),
-            .list_reserve_for_append => try self.emitListReserve(target, "roc_boxy_list_reserve_for_append", LowLevelBuiltins.listOp(.list_reserve_for_append), arg_locals, unique_args),
+            .list_reserve => try self.emitListReserve(target, LowLevelBuiltins.listOp(.list_reserve), arg_locals, unique_args),
+            .list_reserve_for_append => try self.emitListReserve(target, LowLevelBuiltins.listOp(.list_reserve_for_append), arg_locals, unique_args),
             .list_release_excess_capacity => try self.emitListReleaseExcess(target, arg_locals, unique_args),
             .str_is_eq => try self.emitStrIsEq(target, arg_locals),
             .str_is_eq_static_small => try self.emitStrEqStaticSmall(target, arg_locals),
@@ -5949,6 +5952,7 @@ pub const MonoLlvmCodeGen = struct {
             .str_split_last => try self.emitStrSplit(target, arg_locals, .str_split_last, builtins.dev_wrappers.StrSplitLastLayout),
             .str_drop_prefix_caseless_ascii => try self.emitStrDropPrefixCaselessAscii(target, arg_locals),
             .str_concat => try self.emitStrRetBuiltin(target, LowLevelBuiltins.strOp(.str_concat), arg_locals, unique_args),
+            .str_append => try self.emitStrRetBuiltin(target, LowLevelBuiltins.strOp(.str_append), arg_locals, unique_args),
             .str_trim => try self.emitStrUnaryRetBuiltin(target, LowLevelBuiltins.strOp(.str_trim), GuardedList.at(arg_locals, 0), unique_args),
             .str_trim_start => try self.emitStrUnaryRetBuiltin(target, LowLevelBuiltins.strOp(.str_trim_start), GuardedList.at(arg_locals, 0), unique_args),
             .str_trim_end => try self.emitStrUnaryRetBuiltin(target, LowLevelBuiltins.strOp(.str_trim_end), GuardedList.at(arg_locals, 0), unique_args),
@@ -5958,6 +5962,7 @@ pub const MonoLlvmCodeGen = struct {
             .str_drop_suffix => try self.emitStrDropEdge(target, arg_locals, .suffix),
             .str_split_on => try self.emitStrRetBuiltin(target, LowLevelBuiltins.strOp(.str_split_on), arg_locals, null),
             .str_join_with => try self.emitStrJoinWith(target, arg_locals),
+            .str_from_parts => try self.emitStrFromParts(target, arg_locals),
             .str_repeat => try self.emitStrRepeat(target, arg_locals),
             .str_with_capacity => try self.emitStrWithCapacity(target, GuardedList.at(arg_locals, 0)),
             .str_reserve => try self.emitStrReserve(target, arg_locals, unique_args),
@@ -6048,7 +6053,19 @@ pub const MonoLlvmCodeGen = struct {
             .box_unbox => unreachable, // ARC normalizes consuming Box.unbox into box_unbox_borrowed plus explicit payload incref and box decref
             .box_unbox_borrowed => try self.emitBoxUnbox(target, GuardedList.at(arg_locals, 0)),
             .box_prepare_update => try self.emitBoxPrepareUpdate(target, GuardedList.at(arg_locals, 0), unique_args),
-            .erased_capture_load => try self.emitErasedCaptureLoad(target, GuardedList.at(arg_locals, 0)),
+            .erased_capture_load => unreachable, // ARC normalizes a consuming capture load into the borrowed load plus explicit RC statements
+            .erased_capture_load_borrowed => try self.emitErasedCaptureLoad(target, GuardedList.at(arg_locals, 0)),
+            .erased_capture_take => {
+                const ptr_ty = try self.ptrType();
+                const retain = try self.declareRefcountedRcHelper(.{ .op = .incref, .layout_idx = self.localLayout(target) }, .atomic);
+                const capture = try self.callBuiltin(.erased_capture_take, ptr_ty, &.{ ptr_ty, ptr_ty, ptr_ty, .i8 }, &.{
+                    try self.loadPointer(self.slot(GuardedList.at(arg_locals, 0)).ptr),
+                    try self.loadPointer(self.slot(GuardedList.at(arg_locals, 1)).ptr),
+                    retain.toValue(self.builder.?),
+                    try self.intValue(.i8, 0),
+                });
+                try self.copyBytes(self.slot(target).ptr, capture, self.slot(target).size, self.slot(target).alignment);
+            },
             .ptr_alloca => try self.emitPtrAlloca(target),
             .box_alloc_zeroed => try self.emitBoxAllocZeroed(target),
             .ptr_store => try self.emitPtrStore(GuardedList.at(arg_locals, 0), GuardedList.at(arg_locals, 1)),
@@ -7090,6 +7107,13 @@ pub const MonoLlvmCodeGen = struct {
         return self.target.cpu.arch == .aarch64 or self.target.cpu.arch == .aarch64_be;
     }
 
+    /// Whether this is a wasm32 target that lowers SIMD through simd128.
+    ///
+    /// `wasm32v1` targets WebAssembly 1.0, which has no vector instructions.
+    fn isWasmSimd(self: *const MonoLlvmCodeGen) bool {
+        return self.target.cpu.arch == .wasm32 and std.Target.wasm.featureSetHas(self.target.cpu.features, .simd128);
+    }
+
     fn simdVectorForLayout(self: *MonoLlvmCodeGen, layout_idx: layout.Idx) ?layout.Vector {
         const value_layout = self.layoutValue(layout_idx);
         if (value_layout.tag != .scalar or value_layout.getScalar().tag != .vector) return null;
@@ -7706,6 +7730,12 @@ pub const MonoLlvmCodeGen = struct {
         // TBL is part of NEON, which Armv8.0-A makes mandatory.
         if (self.isAarch64Simd()) {
             try self.storeSimdLocal(target, try self.callIntrinsic("llvm.aarch64.neon.tbl1.v16i8", vector_ty, &.{ vector_ty, vector_ty }, &.{ table, indices }));
+            return;
+        }
+        // simd128's swizzle zeroes a lane whose index is 16 or more, which is
+        // exactly the semantics this op promises.
+        if (self.isWasmSimd()) {
+            try self.storeSimdLocal(target, try self.callIntrinsic("llvm.wasm.swizzle", vector_ty, &.{ vector_ty, vector_ty }, &.{ table, indices }));
             return;
         }
         var result = builder.zeroInitValue(vector_ty) catch return error.OutOfMemory;
@@ -8406,7 +8436,11 @@ pub const MonoLlvmCodeGen = struct {
         _ = wip.brCond(is_initialized, release_block, next_block, .then_likely) catch return error.OutOfMemory;
 
         wip.cursor = .{ .block = release_block };
-        try self.emitExplicitRcStmt(helper, .decref, value, 1, atomicity);
+        if (self.localDyn(value) != null) {
+            try self.emitDynDecref(value);
+        } else {
+            try self.emitExplicitRcStmt(helper, value, 1, atomicity);
+        }
         if (!self.currentBlockHasTerminator()) {
             _ = wip.br(next_block) catch return error.OutOfMemory;
         }
@@ -8481,37 +8515,35 @@ pub const MonoLlvmCodeGen = struct {
         const bodies_start = work.items.len;
         try work.append(wa, .{ .str_match_body = .{ .block = final_miss_block, .stmt = str_match_set.on_miss } });
 
+        var segment = std.ArrayList(u32).empty;
+        defer segment.deinit(self.allocator);
+
         var index: usize = 0;
         while (index < arms.len) {
-            const arm = GuardedList.at(arms, index);
-            const prefix = self.store.getStringLiteral(arm.prefix);
-            if (prefix.len == 0) {
-                const next_miss_block = if (index + 1 == arms.len)
-                    final_miss_block
-                else
-                    wip.block(0, "str_match_set_next") catch return error.OutOfMemory;
-                try work.append(wa, .{ .str_match_body = try self.emitStrMatchArmTest(str_match_set.source, source, arm, next_miss_block) });
-                if (index + 1 < arms.len) {
-                    wip.cursor = .{ .block = next_miss_block };
-                }
-                index += 1;
-                continue;
+            var exact_end = index;
+            while (exact_end < arms.len and self.strMatchArmIsExact(GuardedList.at(arms, exact_end))) {
+                exact_end += 1;
             }
-
-            var segment_end = index + 1;
-            while (segment_end < arms.len and self.store.getStringLiteral(GuardedList.at(arms, segment_end).prefix).len > 0) {
-                segment_end += 1;
+            var prefixed_end = index;
+            while (prefixed_end < arms.len and self.store.getStringLiteral(GuardedList.at(arms, prefixed_end).prefix).len > 0) {
+                prefixed_end += 1;
             }
+            // An arm that is neither exact nor prefixed is a segment of its own.
+            const segment_end = @max(exact_end, prefixed_end, index + 1);
 
             const segment_miss_block = if (segment_end == arms.len)
                 final_miss_block
             else
                 wip.block(0, "str_match_set_next") catch return error.OutOfMemory;
 
-            if (self.strMatchSetDistinctFirstByteCount(arms, index, segment_end) > 1) {
+            // Exact arms alone dispatch on the source's length, so only a
+            // segment with other prefixed arms dispatches on its first byte.
+            if (exact_end < segment_end and self.strMatchSetDistinctFirstByteCount(arms, index, segment_end) > 1) {
                 try self.emitStrMatchSetFirstByteDispatch(str_match_set.source, source, arms, index, segment_end, segment_miss_block, wa, work);
             } else {
-                try self.emitStrMatchSetLinearRange(str_match_set.source, source, arms, index, segment_end, segment_miss_block, wa, work);
+                segment.clearRetainingCapacity();
+                for (index..segment_end) |arm_index| try segment.append(self.allocator, @intCast(arm_index));
+                try self.emitStrMatchArmsInOrder(str_match_set.source, source, arms, segment.items, segment_miss_block, wa, work);
             }
 
             if (segment_end < arms.len) {
@@ -8524,6 +8556,11 @@ pub const MonoLlvmCodeGen = struct {
         // emitted.
         const mark = self.valueMark();
         for (work.items[bodies_start..]) |*item| item.str_match_body.mark = mark;
+    }
+
+    /// Whether `arm` matches exactly one string, its prefix.
+    fn strMatchArmIsExact(self: *MonoLlvmCodeGen, arm: anytype) bool {
+        return arm.end == .exact and self.store.getStrMatchSteps(arm.steps).len == 0;
     }
 
     fn strMatchSetDistinctFirstByteCount(self: *MonoLlvmCodeGen, arms: anytype, start: usize, end: usize) usize {
@@ -8542,29 +8579,43 @@ pub const MonoLlvmCodeGen = struct {
         return count;
     }
 
-    fn emitStrMatchSetLinearRange(
+    /// Try the arms `arm_indices` names, in that order, from the cursor;
+    /// `miss_block` is where a source none of them matches continues. Each
+    /// maximal run of exact arms is decided by one dispatch
+    /// (`emitStrMatchExactRun`), and every other arm by its own test.
+    fn emitStrMatchArmsInOrder(
         self: *MonoLlvmCodeGen,
         source_local: LocalId,
         source: StrMatchSource,
         arms: anytype,
-        start: usize,
-        end: usize,
+        arm_indices: []const u32,
         miss_block: LlvmBuilder.Function.Block.Index,
         wa: Allocator,
         work: *std.ArrayList(StmtWork),
     ) Error!void {
         const wip = self.wip orelse return error.CompilationFailed;
 
-        for (start..end) |index| {
-            const arm = GuardedList.at(arms, index);
-            const next_miss_block = if (index + 1 == end)
+        var start: usize = 0;
+        while (start < arm_indices.len) {
+            var exact_end = start;
+            while (exact_end < arm_indices.len and self.strMatchArmIsExact(GuardedList.at(arms, arm_indices[exact_end]))) {
+                exact_end += 1;
+            }
+            const end = @max(exact_end, start + 1);
+            const next_miss_block = if (end == arm_indices.len)
                 miss_block
             else
                 wip.block(0, "str_match_set_next") catch return error.OutOfMemory;
-            try work.append(wa, .{ .str_match_body = try self.emitStrMatchArmTest(source_local, source, arm, next_miss_block) });
-            if (index + 1 < end) {
+            if (exact_end > start) {
+                try self.emitStrMatchExactRun(source, arms, arm_indices[start..end], next_miss_block, wa, work);
+            } else {
+                const arm = GuardedList.at(arms, arm_indices[start]);
+                try work.append(wa, .{ .str_match_body = try self.emitStrMatchArmTest(source_local, source, arm, next_miss_block) });
+            }
+            if (end < arm_indices.len) {
                 wip.cursor = .{ .block = next_miss_block };
             }
+            start = end;
         }
     }
 
@@ -8610,30 +8661,181 @@ pub const MonoLlvmCodeGen = struct {
         }
         switch_inst.finish(wip);
 
+        var bucket = std.ArrayList(u32).empty;
+        defer bucket.deinit(self.allocator);
         for (bucket_bytes.items) |byte| {
             const bucket_block = bucket_blocks[byte] orelse return error.CompilationFailed;
             wip.cursor = .{ .block = bucket_block };
-            var remaining_in_bucket: usize = 0;
+            bucket.clearRetainingCapacity();
             for (start..end) |i| {
                 const arm = GuardedList.at(arms, i);
-                if (self.store.getStringLiteral(arm.prefix)[0] == byte) remaining_in_bucket += 1;
+                if (self.store.getStringLiteral(arm.prefix)[0] == byte) try bucket.append(self.allocator, @intCast(i));
+            }
+            try self.emitStrMatchArmsInOrder(source_local, source, arms, bucket.items, miss_block, wa, work);
+        }
+    }
+
+    /// One arm of an exact run while the run is dispatched. `key` is what
+    /// the current dispatch tells the arms apart by: the literal's length
+    /// first, then its bytes a chunk at a time.
+    const StrMatchExactEntry = struct {
+        key: u64,
+        /// The arm's position in the run, which is its place in arm order.
+        position: u32,
+
+        fn lessThan(_: void, a: StrMatchExactEntry, b: StrMatchExactEntry) bool {
+            if (a.key != b.key) return a.key < b.key;
+            return a.position < b.position;
+        }
+    };
+
+    /// The arms of one exact run that agree on everything dispatched so far:
+    /// `entries[start..end]`, whose literals have one length and the same
+    /// first `covered` bytes, tested from `block`.
+    const StrMatchExactGroup = struct {
+        block: LlvmBuilder.Function.Block.Index,
+        start: u32,
+        end: u32,
+        covered: u32,
+    };
+
+    /// Decide a run of exact arms, each of which matches only its own
+    /// literal, from the cursor; `miss_block` is where a source equal to none
+    /// of the literals continues. The source's length selects the literals
+    /// of that length, and its bytes then select among those a chunk at a
+    /// time, so a source is compared with one literal however many arms the
+    /// run has. Arms with equal literals keep arm order: the first matches.
+    fn emitStrMatchExactRun(
+        self: *MonoLlvmCodeGen,
+        source: StrMatchSource,
+        arms: anytype,
+        arm_indices: []const u32,
+        miss_block: LlvmBuilder.Function.Block.Index,
+        wa: Allocator,
+        work: *std.ArrayList(StmtWork),
+    ) Error!void {
+        const wip = self.wip orelse return error.CompilationFailed;
+
+        const literals = try self.allocator.alloc([]const u8, arm_indices.len);
+        defer self.allocator.free(literals);
+        const match_blocks = try self.allocator.alloc(LlvmBuilder.Function.Block.Index, arm_indices.len);
+        defer self.allocator.free(match_blocks);
+        const entries = try self.allocator.alloc(StrMatchExactEntry, arm_indices.len);
+        defer self.allocator.free(entries);
+        for (arm_indices, literals, match_blocks, entries, 0..) |arm_index, *literal, *match_block, *entry, position| {
+            const arm = GuardedList.at(arms, arm_index);
+            literal.* = self.store.getStringLiteral(arm.prefix);
+            match_block.* = wip.block(0, "str_match_success") catch return error.OutOfMemory;
+            try work.append(wa, .{ .str_match_body = .{ .block = match_block.*, .stmt = arm.on_match } });
+            entry.* = .{ .key = literal.len, .position = @intCast(position) };
+        }
+
+        var groups = std.ArrayList(StrMatchExactGroup).empty;
+        defer groups.deinit(self.allocator);
+        var targets = std.ArrayList(LlvmBuilder.Function.Block.Index).empty;
+        defer targets.deinit(self.allocator);
+
+        try self.emitStrMatchExactDispatch(source.len, entries, 0, 0, literals, match_blocks, miss_block, &groups, &targets);
+
+        while (groups.pop()) |group| {
+            wip.cursor = .{ .block = group.block };
+            const group_entries = entries[group.start..group.end];
+            const literal = literals[group_entries[0].position];
+
+            if (group_entries.len == 1) {
+                const rest_ptr = try self.offsetPtr(source.bytes, group.covered);
+                const mismatch = (try self.emitStrMatchLiteralMismatch(rest_ptr, literal[group.covered..])) orelse
+                    unreachable; // a group is pushed only while bytes of its literals remain undecided
+                _ = wip.brCond(mismatch, miss_block, match_blocks[group_entries[0].position], .none) catch return error.OutOfMemory;
+                continue;
             }
 
-            var emitted_in_bucket: usize = 0;
-            for (start..end) |i| {
-                const arm = GuardedList.at(arms, i);
-                if (self.store.getStringLiteral(arm.prefix)[0] != byte) continue;
-                emitted_in_bucket += 1;
-                const next_miss_block = if (emitted_in_bucket == remaining_in_bucket)
-                    miss_block
-                else
-                    wip.block(0, "str_match_set_next") catch return error.OutOfMemory;
-                try work.append(wa, .{ .str_match_body = try self.emitStrMatchArmTest(source_local, source, arm, next_miss_block) });
-                if (emitted_in_bucket < remaining_in_bucket) {
-                    wip.cursor = .{ .block = next_miss_block };
-                }
+            const chunk = strMatchExactChunk(literal.len, group.covered);
+            for (group_entries) |*entry| {
+                entry.key = @intCast(littleEndianInt(literals[entry.position][chunk.offset..][0..chunk.width]));
             }
+            const chunk_ptr = try self.offsetPtr(source.bytes, chunk.offset);
+            const chunk_value = wip.load(.normal, intTypeForBytes(chunk.width), chunk_ptr, LlvmBuilder.Alignment.fromByteUnits(1), "") catch return error.OutOfMemory;
+            try self.emitStrMatchExactDispatch(chunk_value, group_entries, group.start, chunk.offset + chunk.width, literals, match_blocks, miss_block, &groups, &targets);
         }
+    }
+
+    /// The bytes one dispatch of an exact run reads from a source whose
+    /// length is `len` and whose first `covered` bytes are already decided:
+    /// `width` bytes at `offset`, which is `covered` unless fewer than
+    /// `width` bytes remain, where the chunk ends at the source's end and
+    /// re-reads decided bytes.
+    fn strMatchExactChunk(len: usize, covered: u32) struct { offset: u32, width: u8 } {
+        std.debug.assert(covered < len);
+        const width: u8 = if (len >= 8) 8 else if (len >= 4) 4 else if (len >= 2) 2 else 1;
+        const remaining = len - covered;
+        return .{
+            .offset = if (remaining >= width) covered else @intCast(len - width),
+            .width = width,
+        };
+    }
+
+    /// Branch from the cursor on `value`, which tells `entries` apart once
+    /// their keys are the values it takes for their literals. Entries with
+    /// one key continue together: at the first one's match block when
+    /// `covered` bytes are its whole literal, and otherwise as a group
+    /// pushed onto `groups`. A value that is no entry's key goes to
+    /// `miss_block`. `first` is the index of `entries[0]` in the run's
+    /// entries, and `targets` is scratch.
+    fn emitStrMatchExactDispatch(
+        self: *MonoLlvmCodeGen,
+        value: LlvmBuilder.Value,
+        entries: []StrMatchExactEntry,
+        first: u32,
+        covered: u32,
+        literals: []const []const u8,
+        match_blocks: []const LlvmBuilder.Function.Block.Index,
+        miss_block: LlvmBuilder.Function.Block.Index,
+        groups: *std.ArrayList(StrMatchExactGroup),
+        targets: *std.ArrayList(LlvmBuilder.Function.Block.Index),
+    ) Error!void {
+        const builder, const wip = try self.builderAndWip();
+        const value_ty = value.typeOfWip(wip);
+
+        std.mem.sortUnstable(StrMatchExactEntry, entries, {}, StrMatchExactEntry.lessThan);
+
+        targets.clearRetainingCapacity();
+        var start: usize = 0;
+        while (start < entries.len) {
+            var end = start + 1;
+            while (end < entries.len and entries[end].key == entries[start].key) end += 1;
+            const position = entries[start].position;
+            if (literals[position].len == covered) {
+                try targets.append(self.allocator, match_blocks[position]);
+            } else {
+                const block = wip.block(0, "str_match_set_bytes") catch return error.OutOfMemory;
+                try targets.append(self.allocator, block);
+                try groups.append(self.allocator, .{
+                    .block = block,
+                    .start = first + @as(u32, @intCast(start)),
+                    .end = first + @as(u32, @intCast(end)),
+                    .covered = covered,
+                });
+            }
+            start = end;
+        }
+
+        if (targets.items.len == 1) {
+            const key = builder.intValue(value_ty, entries[0].key) catch return error.OutOfMemory;
+            const matches = wip.icmp(.eq, value, key, "") catch return error.OutOfMemory;
+            _ = wip.brCond(matches, targets.items[0], miss_block, .none) catch return error.OutOfMemory;
+            return;
+        }
+
+        var switch_inst = wip.@"switch"(value, miss_block, @intCast(targets.items.len), .none) catch return error.OutOfMemory;
+        var target_index: usize = 0;
+        start = 0;
+        while (start < entries.len) : (target_index += 1) {
+            const key = entries[start].key;
+            switch_inst.addCase(builder.intConst(value_ty, key) catch return error.OutOfMemory, targets.items[target_index], wip) catch return error.OutOfMemory;
+            while (start < entries.len and entries[start].key == key) start += 1;
+        }
+        switch_inst.finish(wip);
     }
 
     fn emitStrMatchArmTest(
@@ -8790,11 +8992,27 @@ pub const MonoLlvmCodeGen = struct {
         const small_mask = wip.bin(.@"and", raw_len, builder.intValue(usize_ty, small_bit) catch return error.OutOfMemory, "") catch return error.OutOfMemory;
         const is_small = wip.icmp(.ne, small_mask, builder.intValue(usize_ty, 0) catch return error.OutOfMemory, "") catch return error.OutOfMemory;
 
+        return self.rocStrLenFromWord(str_ptr, raw_len, is_small);
+    }
+
+    /// The length of the RocStr at `str_ptr` whose length word is `raw_len`:
+    /// the small length in its last byte when `is_small`, otherwise the word
+    /// with the small-string bit cleared. That bit is already clear whenever
+    /// the heap arm is taken (it is the word's top bit, so the mask is every
+    /// bit below it), so clearing it changes no value; it states in
+    /// the arm itself that the bit is zero. Otherwise LLVM learns that only
+    /// from the select's condition, and before using it InstCombine proves
+    /// the loaded word is not undef by walking the dominator chain to the
+    /// function entry, once per checked arithmetic operation the length
+    /// reaches, which is quadratic in a long function of such operations.
+    fn rocStrLenFromWord(self: *MonoLlvmCodeGen, str_ptr: LlvmBuilder.Value, raw_len: LlvmBuilder.Value, is_small: LlvmBuilder.Value) Error!LlvmBuilder.Value {
+        const builder, const wip = try self.builderAndWip();
+        const usize_ty = self.ptrSizedIntType();
         const small_len_byte = wip.load(.normal, .i8, try self.offsetPtr(str_ptr, self.rocStrFlagByteOffset()), LlvmBuilder.Alignment.fromByteUnits(1), "") catch return error.OutOfMemory;
         const small_len_masked = wip.bin(.@"and", small_len_byte, builder.intValue(.i8, RocStr.small_str_len_mask) catch return error.OutOfMemory, "") catch return error.OutOfMemory;
         const small_len = try self.coerceScalar(small_len_masked, usize_ty, false);
-
-        return wip.select(.normal, is_small, small_len, raw_len, "") catch return error.OutOfMemory;
+        const heap_len = wip.bin(.@"and", raw_len, builder.intValue(usize_ty, self.rocStrSmallBit() - 1) catch return error.OutOfMemory, "") catch return error.OutOfMemory;
+        return wip.select(.normal, is_small, small_len, heap_len, "") catch return error.OutOfMemory;
     }
 
     fn emitStrMatchFailIf(self: *MonoLlvmCodeGen, cond: LlvmBuilder.Value, fail_block: LlvmBuilder.Function.Block.Index) Error!void {
@@ -8826,7 +9044,19 @@ pub const MonoLlvmCodeGen = struct {
         literal: []const u8,
         fail_block: LlvmBuilder.Function.Block.Index,
     ) Error!void {
-        if (literal.len == 0) return;
+        if (try self.emitStrMatchLiteralMismatch(ptr, literal)) |mismatch| {
+            try self.emitStrMatchFailIf(mismatch, fail_block);
+        }
+    }
+
+    /// Whether the `literal.len` bytes at `ptr` differ from `literal`, or
+    /// null for an empty literal, which no bytes differ from.
+    fn emitStrMatchLiteralMismatch(
+        self: *MonoLlvmCodeGen,
+        ptr: LlvmBuilder.Value,
+        literal: []const u8,
+    ) Error!?LlvmBuilder.Value {
+        if (literal.len == 0) return null;
 
         var mismatch: ?LlvmBuilder.Value = null;
         var offset: usize = 0;
@@ -8857,9 +9087,7 @@ pub const MonoLlvmCodeGen = struct {
             }
         }
 
-        if (mismatch) |value| {
-            try self.emitStrMatchFailIf(value, fail_block);
-        }
+        return mismatch;
     }
 
     fn emitStrMatchAccumulateLiteralMismatch(
@@ -9082,8 +9310,8 @@ pub const MonoLlvmCodeGen = struct {
         if (delimiter.len == 0) return;
         const builder, const wip = try self.builderAndWip();
         const usize_ty = self.ptrSizedIntType();
-        const width = self.strMatchScanWidth();
         const delimiter_len = builder.intValue(usize_ty, delimiter.len) catch return error.OutOfMemory;
+        const width = self.strMatchScanWidth();
         try self.emitStrMatchFailIf(wip.icmp(.ult, len, delimiter_len, "") catch return error.OutOfMemory, miss_block);
         const limit = wip.bin(.sub, len, delimiter_len, "") catch return error.OutOfMemory;
 
@@ -9127,11 +9355,36 @@ pub const MonoLlvmCodeGen = struct {
         tail_cursor_phi.finish(&.{ initial_cursor, next_word_cursor, next_tail_cursor }, &.{ initial_tail_pred, word_tail_pred, tail_after_probe_block }, wip);
 
         wip.cursor = .{ .block = found_block };
+        if (delimiter.len > builtins.delimiter.max_inline_len) {
+            // Keep the target-width first-byte probe on the common path.
+            // After its first candidate the shared search guarantees linear
+            // work even when many candidate prefixes overlap.
+            const plan = builtins.delimiter.Plan.init(delimiter);
+            const ptr = try self.ptrType();
+            const pos = try self.callBuiltin(.str_find_delimiter, usize_ty, &.{ ptr, usize_ty, usize_ty, ptr, usize_ty, usize_ty, usize_ty }, &.{
+                bytes,
+                len,
+                try self.loadUsize(cursor_ptr),
+                try self.staticBytes(delimiter),
+                delimiter_len,
+                builder.intValue(usize_ty, plan.cut) catch return error.OutOfMemory,
+                builder.intValue(usize_ty, plan.period) catch return error.OutOfMemory,
+            });
+            try self.emitStrMatchFailIf(wip.icmp(.eq, pos, len, "") catch return error.OutOfMemory, miss_block);
+            return self.storeUsize(cursor_ptr, pos);
+        }
         if (delimiter.len > 1) {
+            const retry_block = wip.block(0, "str_match_scan_retry") catch return error.OutOfMemory;
             const found_cursor = try self.loadUsize(cursor_ptr);
             const found_candidate = try self.offsetPtrValue(bytes, found_cursor);
             const tail_ptr = try self.offsetPtrValue(found_candidate, builder.intValue(usize_ty, 1) catch return error.OutOfMemory);
-            try self.emitStrMatchCompareLiteral(tail_ptr, delimiter[1..], miss_block);
+            try self.emitStrMatchCompareLiteral(tail_ptr, delimiter[1..], retry_block);
+            const matched = wip.cursor;
+            wip.cursor = .{ .block = retry_block };
+            const next = wip.bin(.add, found_cursor, builder.intValue(usize_ty, 1) catch return error.OutOfMemory, "") catch return error.OutOfMemory;
+            try self.storeUsize(cursor_ptr, next);
+            _ = wip.br(decide_block) catch return error.OutOfMemory;
+            wip.cursor = matched;
         }
     }
 
@@ -9327,9 +9580,7 @@ pub const MonoLlvmCodeGen = struct {
         var capture = self.deferredStrCapture(local) orelse return error.CompilationFailed;
         if (count == 0) return;
         if (capture.pending_rc_count != 0 and capture.pending_rc_atomicity != atomicity) return error.CompilationFailed;
-        const total: u64 = @as(u64, capture.pending_rc_count) + count;
-        if (total > std.math.maxInt(u32)) return error.OutOfMemory;
-        capture.pending_rc_count = @intCast(total);
+        capture.pending_rc_count = std.math.add(u32, capture.pending_rc_count, count) catch return error.OutOfMemory;
         capture.pending_rc_atomicity = atomicity;
         self.deferred_str_captures.putAssumeCapacity(local, capture);
     }
@@ -9345,7 +9596,7 @@ pub const MonoLlvmCodeGen = struct {
     fn emitJoin(self: *MonoLlvmCodeGen, join_stmt: anytype, wa: Allocator, work: *std.ArrayList(StmtWork)) Error!void {
         const wip = self.wip orelse return error.CompilationFailed;
         const key = @backingInt(join_stmt.id);
-        const join_block = wip.block(0, "join_body") catch return error.OutOfMemory;
+        const join_block = try self.joinBodyBlock(key, join_stmt.body);
         const after_block = wip.block(0, "join_after") catch return error.OutOfMemory;
         try self.join_points.put(key, .{ .block = join_block, .params = join_stmt.params, .body = join_stmt.body });
 
@@ -9359,6 +9610,24 @@ pub const MonoLlvmCodeGen = struct {
         try work.append(wa, .{ .node = join_stmt.remainder });
     }
 
+    /// The block a join's jumps enter. A body other paths also arrive at
+    /// without a jump has one block for all of them, so that every edge reaches
+    /// the same merge. A body such a path already emitted is not emitted again.
+    fn joinBodyBlock(self: *MonoLlvmCodeGen, key: u32, body: CFStmtId) Error!LlvmBuilder.Function.Block.Index {
+        const wip = self.wip orelse return error.CompilationFailed;
+        const body_key = @backingInt(body);
+        if ((self.stmt_incoming_counts.get(body_key) orelse 0) <= 1) {
+            return wip.block(0, "join_body") catch return error.OutOfMemory;
+        }
+        if (self.stmt_entry_blocks.get(body_key)) |block| {
+            try self.compiled_joins.put(key, {});
+            return block;
+        }
+        const block = wip.block(0, "join_body") catch return error.OutOfMemory;
+        try self.stmt_entry_blocks.put(body_key, block);
+        return block;
+    }
+
     fn emitJump(self: *MonoLlvmCodeGen, jump_stmt: anytype) Error!void {
         const wip = self.wip orelse return error.CompilationFailed;
         const info = self.join_points.get(@backingInt(jump_stmt.target)) orelse return error.CompilationFailed;
@@ -9369,6 +9638,15 @@ pub const MonoLlvmCodeGen = struct {
 
     fn emitReturn(self: *MonoLlvmCodeGen, value: LocalId) Error!void {
         try self.materializeLocalIfDeferred(value);
+        if (self.current_dyn_result) |result| {
+            // A dynamic result is written to the caller's result storage,
+            // unless the procedure built it there.
+            if (value != result) try self.emitDescCopy(self.localDyn(result).?.desc, try self.dynAddress(result), try self.bytesAddress(value));
+            try self.emitFreeCarry();
+            const wip = self.wip orelse return error.CompilationFailed;
+            _ = wip.retVoid() catch return error.OutOfMemory;
+            return;
+        }
         // A by-value result is read straight from the returned local; any
         // other result is written through the result pointer.
         if (self.fast_ret_registers == null) {
@@ -9378,21 +9656,15 @@ pub const MonoLlvmCodeGen = struct {
                 try self.storeLocalToMemory(ret_ptr, value, size, self.alignmentForLayout(self.current_ret_layout));
             }
         }
-        if (self.ret_desc_ptr_arg) |out_desc| {
-            const runtime_desc: ?lir.LIR.BoxyDescRef = if (self.current_runtime_ret_desc) |desc_local|
-                .{ .local = desc_local }
-            else
-                self.store.getLocal(value).boxy_desc;
-            if (runtime_desc) |desc_ref| {
-                try self.storePointer(out_desc, try self.resolveBoxyDesc(desc_ref));
-            }
-        }
         const wip = self.wip orelse return error.CompilationFailed;
         if (self.fast_ret_registers) |registers| {
             const builder = self.builder orelse return error.CompilationFailed;
-            _ = wip.ret(try self.loadCAbiRegisterResult(builder, registers, try self.localPieceSource(value), self.current_ret_layout)) catch return error.OutOfMemory;
+            const returned = try self.loadCAbiRegisterResult(builder, registers, try self.localPieceSource(value), self.current_ret_layout);
+            try self.emitFreeCarry();
+            _ = wip.ret(returned) catch return error.OutOfMemory;
             return;
         }
+        try self.emitFreeCarry();
         _ = wip.retVoid() catch return error.OutOfMemory;
     }
 
@@ -9429,14 +9701,70 @@ pub const MonoLlvmCodeGen = struct {
         }, "") catch return error.OutOfMemory;
     }
 
+    /// Crash with `msg` when `condition` holds. Every checked operation of a
+    /// function that fails with one message branches to one shared crash
+    /// block; a site's source frames reach it as phi operands. A crash block
+    /// per operation would give each its own call site, and LLVM's live-range
+    /// analysis is quadratic in such a chain of blocks.
     fn emitCrashIf(self: *MonoLlvmCodeGen, condition: LlvmBuilder.Value, msg: []const u8) Error!void {
         const wip = self.wip orelse return error.CompilationFailed;
+        const frames = try self.defaultPlatformCrashFrames();
+        const shared_index = try self.sharedCrash(msg, frames != null);
         const ok_block = wip.block(0, "checked_ok") catch return error.OutOfMemory;
-        const crash_block = wip.block(0, "checked_crash") catch return error.OutOfMemory;
-        _ = wip.brCond(condition, crash_block, ok_block, .else_likely) catch return error.OutOfMemory;
-        wip.cursor = .{ .block = crash_block };
-        try self.emitCrashBytes(msg);
+        const from_block = wip.cursor.block;
+        _ = wip.brCond(condition, self.shared_crashes.items[shared_index].block, ok_block, .else_likely) catch return error.OutOfMemory;
+        if (frames) |site_frames| {
+            const shared = &self.shared_crashes.items[shared_index];
+            try shared.frames_ptrs.append(self.allocator, site_frames.ptr);
+            try shared.frames_lens.append(self.allocator, site_frames.len);
+            try shared.from_blocks.append(self.allocator, from_block);
+        }
         wip.cursor = .{ .block = ok_block };
+    }
+
+    /// The index in `shared_crashes` of the current function's crash block for
+    /// `msg`, built on first use. A framed block reads its frames from phis
+    /// that `finishSharedCrashes` completes once every branch into it exists.
+    fn sharedCrash(self: *MonoLlvmCodeGen, msg: []const u8, framed: bool) Error!usize {
+        const builder, const wip = try self.builderAndWip();
+        for (self.shared_crashes.items, 0..) |shared, index| {
+            if (shared.wip == wip and shared.framed == framed and std.mem.eql(u8, shared.msg, msg)) return index;
+        }
+        const saved_cursor = wip.cursor;
+        defer wip.cursor = saved_cursor;
+        const block = wip.block(0, "checked_crash") catch return error.OutOfMemory;
+        wip.cursor = .{ .block = block };
+        var entry: SharedCrash = .{ .wip = wip, .msg = msg, .framed = framed, .block = block };
+        const msg_bytes = try self.staticBytes(msg);
+        const msg_len = builder.intValue(self.ptrSizedIntType(), msg.len) catch return error.OutOfMemory;
+        if (framed) {
+            entry.frames_ptr_phi = wip.openPhi(try self.ptrType(), "") catch return error.OutOfMemory;
+            entry.frames_len_phi = wip.openPhi(self.ptrSizedIntType(), "") catch return error.OutOfMemory;
+            try self.emitDefaultPlatformCrashCall(msg_bytes, msg_len, entry.frames_ptr_phi.?.toValue(), entry.frames_len_phi.?.toValue());
+        } else {
+            try self.emitStaticRocOpsMessageCall(.crashed, msg);
+        }
+        try self.emitCrashTerminator();
+        try self.shared_crashes.append(self.allocator, entry);
+        return self.shared_crashes.items.len - 1;
+    }
+
+    /// Complete the frames phis of the current function's shared crash
+    /// blocks and forget them.
+    fn finishSharedCrashes(self: *MonoLlvmCodeGen) Error!void {
+        const wip = self.wip orelse return error.CompilationFailed;
+        var index: usize = 0;
+        while (index < self.shared_crashes.items.len) {
+            var shared = &self.shared_crashes.items[index];
+            if (shared.wip != wip) {
+                index += 1;
+                continue;
+            }
+            if (shared.frames_ptr_phi) |phi| phi.finishOpen(shared.frames_ptrs.items, shared.from_blocks.items, wip) catch return error.OutOfMemory;
+            if (shared.frames_len_phi) |phi| phi.finishOpen(shared.frames_lens.items, shared.from_blocks.items, wip) catch return error.OutOfMemory;
+            shared.deinit(self.allocator);
+            _ = self.shared_crashes.swapRemove(index);
+        }
     }
 
     /// End the block after a call that hands a crash to the host. The host
@@ -9501,12 +9829,42 @@ pub const MonoLlvmCodeGen = struct {
         msg_bytes: LlvmBuilder.Value,
         msg_len: LlvmBuilder.Value,
     ) Error!bool {
-        if (!self.enable_default_platform_diagnostics) return false;
-        const stmt_id = self.current_source_stmt orelse return false;
-        var scope_id = self.store.stmtInlineScope(stmt_id);
-        if (scope_id == lir.LIR.InlineScopeId.none) return false;
+        const frames = try self.defaultPlatformCrashFrames() orelse return false;
+        try self.emitDefaultPlatformCrashCall(msg_bytes, msg_len, frames.ptr, frames.len);
+        return true;
+    }
 
+    /// Hand a crash and its source frames to the default platform.
+    fn emitDefaultPlatformCrashCall(
+        self: *MonoLlvmCodeGen,
+        msg_bytes: LlvmBuilder.Value,
+        msg_len: LlvmBuilder.Value,
+        frames_ptr: LlvmBuilder.Value,
+        frames_len: LlvmBuilder.Value,
+    ) Error!void {
         const builder, const wip = try self.builderAndWip();
+        const ptr_ty = try self.ptrType();
+        const usize_ty = self.ptrSizedIntType();
+        const fn_ty = builder.fnType(.void, &.{ ptr_ty, usize_ty, ptr_ty, usize_ty }, .normal) catch return error.OutOfMemory;
+        const callback = try self.declareExternSymbol(shim_symbols.roc_default_crashed_with_frames, fn_ty);
+        _ = wip.call(.normal, .ccc, .none, fn_ty, callback.toValue(builder), &.{
+            msg_bytes,
+            msg_len,
+            frames_ptr,
+            frames_len,
+        }, "") catch return error.OutOfMemory;
+    }
+
+    /// The source frames the default platform reports for a crash at the
+    /// current statement: a constant global and its length, or null when the
+    /// statement carries no inline scope or diagnostics are off.
+    fn defaultPlatformCrashFrames(self: *MonoLlvmCodeGen) Error!?struct { ptr: LlvmBuilder.Value, len: LlvmBuilder.Value } {
+        if (!self.enable_default_platform_diagnostics) return null;
+        const stmt_id = self.current_source_stmt orelse return null;
+        var scope_id = self.store.stmtInlineScope(stmt_id);
+        if (scope_id == lir.LIR.InlineScopeId.none) return null;
+
+        const builder = self.builder orelse return error.CompilationFailed;
         const ptr_ty = try self.ptrType();
         const usize_ty = self.ptrSizedIntType();
         const frame_ty = builder.structType(.normal, &.{ ptr_ty, usize_ty, ptr_ty, usize_ty, .i32, .i32 }) catch return error.OutOfMemory;
@@ -9529,15 +9887,10 @@ pub const MonoLlvmCodeGen = struct {
         frames_var.setMutability(.constant, builder);
         frames_var.setInitializer(builder.arrayConst(frames_ty, frames.items) catch return error.OutOfMemory, builder) catch return error.OutOfMemory;
 
-        const fn_ty = builder.fnType(.void, &.{ ptr_ty, usize_ty, ptr_ty, usize_ty }, .normal) catch return error.OutOfMemory;
-        const callback = try self.declareExternSymbol(shim_symbols.roc_default_crashed_with_frames, fn_ty);
-        _ = wip.call(.normal, .ccc, .none, fn_ty, callback.toValue(builder), &.{
-            msg_bytes,
-            msg_len,
-            frames_var.toValue(builder),
-            builder.intValue(usize_ty, frames.items.len) catch return error.OutOfMemory,
-        }, "") catch return error.OutOfMemory;
-        return true;
+        return .{
+            .ptr = frames_var.toValue(builder),
+            .len = builder.intValue(usize_ty, frames.items.len) catch return error.OutOfMemory,
+        };
     }
 
     fn defaultPlatformSourceFrameConst(
@@ -9552,10 +9905,10 @@ pub const MonoLlvmCodeGen = struct {
             scope.source_identity.writeSymbolName(&symbol_name)
         else
             self.store.getString(scope.source_name);
-        const file = if (loc.file == SourceLoc.no_file or loc.file >= self.store.sourceFileCount())
+        const file = if (loc.file.get()) |file_index| (if (file_index >= self.store.sourceFileCount())
             ""
         else
-            self.store.sourceFileName(loc.file);
+            self.store.sourceFileName(file_index)) else "";
 
         return builder.structConst(frame_ty, &.{
             (try self.staticBytes(name)).toConst().?,
@@ -9630,15 +9983,29 @@ pub const MonoLlvmCodeGen = struct {
             _ = wip.store(.normal, value.toValue(), out, self.targetPointerAlignment()) catch return error.OutOfMemory;
             return;
         }
-        try self.callBuiltinVoid(
-            .str_from_literal,
-            &.{ try self.ptrType(), try self.ptrType(), self.ptrSizedIntType() },
-            &.{
-                out,
-                try self.staticBytes(bytes),
-                builder.intValue(self.ptrSizedIntType(), bytes.len) catch return error.OutOfMemory,
-            },
+        // A longer literal reads its backing in the image, behind a static
+        // refcount word, as a slice of that backing when it is only part of it.
+        const backing_bytes = self.store.getStringLiteralBacking(literal);
+        const whole_backing = literal.offset == 0 and @as(usize, literal.len) == backing_bytes.len;
+        const backing_ptr = try self.staticRefcountedBytes(literal.backing);
+        const bytes_ptr = try self.offsetPtrValue(
+            backing_ptr,
+            builder.intValue(self.ptrSizedIntType(), literal.offset) catch return error.OutOfMemory,
         );
+        try self.storePointer(out, bytes_ptr);
+        try self.storeUsize(
+            try self.offsetPtr(out, self.rocStrLenOffset()),
+            builder.intValue(self.ptrSizedIntType(), bytes.len) catch return error.OutOfMemory,
+        );
+        const capacity_ptr = try self.offsetPtr(out, self.rocStrCapacityOffset());
+        if (whole_backing) {
+            try self.storeUsize(capacity_ptr, builder.intValue(self.ptrSizedIntType(), @as(u64, bytes.len) << RocStr.capacity_shift) catch return error.OutOfMemory);
+        } else {
+            const wip = self.wip orelse return error.CompilationFailed;
+            const backing_int = wip.cast(.ptrtoint, backing_ptr, self.ptrSizedIntType(), "") catch return error.OutOfMemory;
+            const alloc_ptr = wip.bin(.add, backing_int, builder.intValue(self.ptrSizedIntType(), SEAMLESS_SLICE_TAG) catch return error.OutOfMemory, "") catch return error.OutOfMemory;
+            try self.storeUsize(capacity_ptr, alloc_ptr);
+        }
     }
 
     fn emitStaticDataLiteral(self: *MonoLlvmCodeGen, out: LocalSlot, id: lir.LIR.StaticDataId) Error!void {
@@ -9646,15 +10013,49 @@ pub const MonoLlvmCodeGen = struct {
         try self.copyBytes(out.ptr, try self.staticDataGlobal(id, out.size), out.size, out.alignment);
     }
 
-    /// Records the readonly object's exports so relocation-free value slots
-    /// can be defined as constants in this module.
-    pub fn setStaticDataExports(self: *MonoLlvmCodeGen, exports: []const lir.Program.StaticDataExport) Error!void {
+    /// Records frozen exports for standalone emission, or constant folding
+    /// from the separate readonly object of a linked program.
+    pub fn setStaticDataExports(self: *MonoLlvmCodeGen, exports: []const lir.Program.StaticDataExport) Allocator.Error!void {
         self.static_data_exports = exports;
         self.static_data_export_rows.clearRetainingCapacity();
         for (exports, 0..) |data_export, row| {
             const value_id = data_export.value_id orelse continue;
             try self.static_data_export_rows.put(@backingInt(value_id), @intCast(row));
         }
+    }
+
+    /// Declare the whole graph before its edges: shared and cyclic nodes must
+    /// name the same storage, including symbols pointing inside allocations.
+    fn declareFrozenData(self: *MonoLlvmCodeGen) Error![]LlvmBuilder.Variable.Index {
+        const builder = self.builder orelse return error.CompilationFailed;
+        const variables = try self.allocator.alloc(LlvmBuilder.Variable.Index, self.static_data_exports.len);
+        errdefer self.allocator.free(variables);
+        for (self.static_data_exports, variables) |data_export, *variable| {
+            const image = (try self.frozenExportImage(data_export, false)) orelse
+                llvmInvariantFmt("materialized frozen data must have an LLVM constant representation", .{});
+            variable.* = builder.addVariable(
+                builder.strtabStringFmt(".roc.frozen.{s}", .{data_export.symbol_name}) catch return error.OutOfMemory,
+                image.ty,
+                .default,
+            ) catch return error.OutOfMemory;
+            variable.ptrConst(builder).global.setLinkage(.internal, builder);
+            // LLVM places constant zero arrays in rodata, storing every byte.
+            // Frozen zero-fill allocations are semantically immutable but use
+            // ordinary global storage so object emission can reserve BSS.
+            const zero_fill = data_export.relocations.len == 0 and std.mem.allEqual(u8, data_export.bytes, 0);
+            variable.setMutability(if (zero_fill) .global else .constant, builder);
+            variable.setAlignment(LlvmBuilder.Alignment.fromByteUnits(data_export.alignment), builder);
+            std.debug.assert(data_export.symbol_offset <= data_export.bytes.len);
+            const offset = builder.intConst(self.ptrSizedIntType(), data_export.symbol_offset) catch return error.OutOfMemory;
+            const address = builder.gepConst(.normal, .i8, variable.toConst(builder), null, &.{offset}) catch return error.OutOfMemory;
+            const key = try self.allocator.dupe(u8, data_export.symbol_name);
+            self.static_data_symbols.put(key, address) catch |err| {
+                self.allocator.free(key);
+                return err;
+            };
+            if (data_export.value_id) |id| try self.static_data_globals.put(@backingInt(id), address.toValue());
+        }
+        return variables;
     }
 
     fn staticDataGlobal(self: *MonoLlvmCodeGen, id: lir.LIR.StaticDataId, size: u32) Error!LlvmBuilder.Value {
@@ -9666,10 +10067,11 @@ pub const MonoLlvmCodeGen = struct {
             return builder.castValue(.inttoptr, address, try self.ptrType()) catch return error.OutOfMemory;
         }
         if (self.static_data_globals.get(raw_id)) |value| return value;
+        if (self.embed_static_data) llvmInvariantFmt("every retained static-data slot must be materialized", .{});
 
         const builder = self.builder orelse return error.CompilationFailed;
         // A pack's object reads its own definition of every export.
-        const export_row = if (self.object_cache_pack) null else self.static_data_export_rows.get(raw_id);
+        const export_row = self.static_data_export_rows.get(raw_id);
         if (export_row) |row| {
             const data_export = self.static_data_exports[row];
             if (data_export.symbol_offset == 0 and data_export.bytes.len >= size) {
@@ -9687,19 +10089,25 @@ pub const MonoLlvmCodeGen = struct {
             }
         }
 
-        const symbol_name = try lir.Program.staticDataSymbolName(self.allocator, id);
-        defer self.allocator.free(symbol_name);
-        const value = (try self.staticDataSymbol(symbol_name)).toValue();
+        // The export defines the symbol under its own name; a slot without
+        // an export row (one the static data object defines by slot) is
+        // named by its slot.
+        const value = if (export_row) |row|
+            (try self.staticDataSymbol(self.static_data_exports[row].symbol_name)).toValue()
+        else blk: {
+            const symbol_name = try lir.Program.staticDataSymbolName(self.allocator, id);
+            defer self.allocator.free(symbol_name);
+            break :blk (try self.staticDataSymbol(symbol_name)).toValue();
+        };
         try self.static_data_globals.put(raw_id, value);
         return value;
     }
 
     /// The image of a frozen export as a constant: its bytes, with each
     /// relocation replaced by the target's address plus the addend. Null when
-    /// a relocation has no constant expression here: a function pointer
-    /// outside an object-cache pack, whose object defines every function its
-    /// constants point at, or a pointer field the target's word alignment
-    /// cannot place in a packed struct.
+    /// a separately linked slot cannot be embedded here. Self-contained
+    /// emission also resolves callable identities and unaligned pointer fields;
+    /// every materialized node must have a constant representation in that mode.
     fn frozenExportConstant(self: *MonoLlvmCodeGen, data_export: lir.Program.StaticDataExport) Error!?LlvmBuilder.Constant {
         const image = (try self.frozenExportImage(data_export, true)) orelse return null;
         return image.value;
@@ -9716,13 +10124,17 @@ pub const MonoLlvmCodeGen = struct {
     ) Error!?struct { ty: LlvmBuilder.Type, value: if (with_value) LlvmBuilder.Constant else void } {
         const builder = self.builder orelse return error.CompilationFailed;
         if (data_export.relocations.len == 0) {
+            if (self.embed_static_data and std.mem.allEqual(u8, data_export.bytes, 0)) {
+                const ty = builder.arrayType(data_export.bytes.len, .i8) catch return error.OutOfMemory;
+                return .{ .ty = ty, .value = if (with_value) builder.zeroInitConst(ty) catch return error.OutOfMemory else {} };
+            }
             const bytes = builder.stringConst(builder.string(data_export.bytes) catch return error.OutOfMemory) catch return error.OutOfMemory;
             return .{ .ty = bytes.typeOf(builder), .value = if (with_value) bytes else {} };
         }
         const word: usize = self.targetWordSize();
         for (data_export.relocations) |relocation| {
-            if (relocation.kind == .function_pointer and !self.object_cache_pack) return null;
-            if (relocation.offset % word != 0 or relocation.offset > data_export.bytes.len or word > data_export.bytes.len - relocation.offset) return null;
+            if (!self.embed_static_data and (relocation.kind == .function_pointer or relocation.offset % word != 0)) return null;
+            if (relocation.offset > data_export.bytes.len or word > data_export.bytes.len - relocation.offset) return null;
         }
         const sorted = self.allocator.dupe(lir.Program.StaticDataRelocation, data_export.relocations) catch return error.OutOfMemory;
         defer self.allocator.free(sorted);
@@ -9749,7 +10161,20 @@ pub const MonoLlvmCodeGen = struct {
             if (with_value) {
                 const target = switch (relocation.kind) {
                     .address => try self.staticDataSymbol(relocation.target_symbol_name),
-                    .function_pointer => try self.packFunctionPointer(relocation),
+                    .function_pointer => target: {
+                        // The data producer supplies callable identities; never
+                        // recover an ABI or helper from a symbol's spelling.
+                        if (relocation.rc_helper) |helper| {
+                            const function = (try self.declareRcHelper(helper, .atomic)) orelse
+                                llvmInvariantFmt("a frozen callback relocation must name a non-noop helper", .{});
+                            break :target function.toConst(builder);
+                        }
+                        const proc = relocation.procedure.get() orelse
+                            llvmInvariantFmt("a frozen function relocation must name its LIR procedure", .{});
+                        const function = self.proc_registry.get(@backingInt(proc)) orelse
+                            llvmInvariantFmt("a frozen function must be retained and declared", .{});
+                        break :target function.toConst(builder);
+                    },
                 };
                 const addend = builder.intConst(.i64, relocation.addend) catch return error.OutOfMemory;
                 const address = builder.gepConst(.normal, .i8, target, null, &.{addend}) catch return error.OutOfMemory;
@@ -9770,88 +10195,10 @@ pub const MonoLlvmCodeGen = struct {
         };
     }
 
-    /// Declare every static-data export inside an object-cache pack's object
-    /// as a constant, so the object carries the data its code reads. Each
-    /// export its program named for itself is weak data under its content
-    /// name, which every pack that carries the same constant defines alike,
-    /// so the link keeps one; its symbol marks the datum's first byte, and
-    /// the object addresses the export `symbol_offset` bytes in. A
-    /// host-visible export is internal to the object. Exports with the same
-    /// content share one definition. Every export is declared before any is
-    /// initialized, so constants that point at one another resolve. An
-    /// export whose image has no constant form here (a pointer field off
-    /// word alignment) fails the pack, which is then not written.
-    fn declarePackStaticData(self: *MonoLlvmCodeGen) Error!void {
-        const builder = self.builder orelse return error.CompilationFailed;
-        if (self.pack_data_names.len != self.static_data_exports.len) {
-            llvmInvariantFmt("an object-cache pack named {d} of its {d} static-data exports", .{ self.pack_data_names.len, self.static_data_exports.len });
-        }
-        self.pack_data_variables.clearRetainingCapacity();
-        try self.pack_data_variables.ensureTotalCapacity(self.allocator, self.static_data_exports.len);
-        var by_content = std.StringHashMap(LlvmBuilder.Variable.Index).init(self.allocator);
-        defer by_content.deinit();
-        for (self.static_data_exports, self.pack_data_names, 0..) |data_export, content_name, row| {
-            const image = (try self.frozenExportImage(data_export, false)) orelse return error.CompilationFailed;
-            const shared = if (data_export.is_exported) null else try by_content.getOrPut(content_name);
-            const variable = if (shared != null and shared.?.found_existing) shared.?.value_ptr.* else declare: {
-                const name = if (data_export.is_exported)
-                    builder.strtabStringFmt(".roc.pack_data.{d}", .{row}) catch return error.OutOfMemory
-                else
-                    builder.strtabString(content_name) catch return error.OutOfMemory;
-                const variable = builder.addVariable(name, image.ty, .default) catch return error.OutOfMemory;
-                if (data_export.is_exported) {
-                    variable.ptrConst(builder).global.setLinkage(.internal, builder);
-                } else {
-                    variable.ptrConst(builder).global.setLinkage(.weak_odr, builder);
-                    variable.setComdat(try self.packComdat(builder, variable.ptrConst(builder).global.name(builder)), builder);
-                }
-                variable.setMutability(.constant, builder);
-                variable.setAlignment(LlvmBuilder.Alignment.fromByteUnits(@max(data_export.alignment, 1)), builder);
-                if (shared) |entry| entry.value_ptr.* = variable;
-                break :declare variable;
-            };
-            self.pack_data_variables.appendAssumeCapacity(variable);
-            const offset = builder.intConst(.i64, data_export.symbol_offset) catch return error.OutOfMemory;
-            const address = builder.gepConst(.normal, .i8, variable.toConst(builder), null, &.{offset}) catch return error.OutOfMemory;
-            const key = self.allocator.dupe(u8, data_export.symbol_name) catch return error.OutOfMemory;
-            errdefer self.allocator.free(key);
-            try self.static_data_symbols.put(key, address);
-        }
-    }
-
-    /// Initialize the exports `declarePackStaticData` declared, once every
-    /// procedure their code pointers name is declared.
-    fn initializePackStaticData(self: *MonoLlvmCodeGen) Error!void {
-        const builder = self.builder orelse return error.CompilationFailed;
-        for (self.static_data_exports, self.pack_data_variables.items) |data_export, variable| {
-            if (variable.ptrConst(builder).init != .no_init) continue;
-            const initializer = (try self.frozenExportConstant(data_export)) orelse return error.CompilationFailed;
-            variable.setInitializer(initializer, builder) catch return error.OutOfMemory;
-        }
-    }
-
-    /// The function a code pointer in an object-cache pack's constant names,
-    /// which the pack's object defines: the procedure of an erased callable
-    /// or procedure reference, or the refcount helper an erased callable
-    /// drops its capture with.
-    fn packFunctionPointer(self: *MonoLlvmCodeGen, relocation: lir.Program.StaticDataRelocation) Error!LlvmBuilder.Constant {
-        const builder = self.builder orelse return error.CompilationFailed;
-        if (relocation.rc_helper) |helper| {
-            const function = (try self.declareRcHelper(helper, .atomic)) orelse
-                llvmInvariantFmt("a static code pointer named the no-op refcount helper {x}", .{helper.encode()});
-            return function.toConst(builder);
-        }
-        const proc_id = relocation.procedure orelse
-            llvmInvariantFmt("static code pointer {s} names no procedure", .{relocation.target_symbol_name});
-        const function = self.proc_registry.get(@backingInt(proc_id)) orelse return error.CompilationFailed;
-        return function.toConst(builder);
-    }
-
     /// Declares a readonly-object symbol once and returns its address.
     fn staticDataSymbol(self: *MonoLlvmCodeGen, symbol_name: []const u8) Error!LlvmBuilder.Constant {
         if (self.static_data_symbols.get(symbol_name)) |existing| return existing;
-        // A pack's object defines all of its data itself.
-        if (self.object_cache_pack) return error.CompilationFailed;
+        if (self.embed_static_data) llvmInvariantFmt("every frozen data edge must name a declared node", .{});
         const builder = self.builder orelse return error.CompilationFailed;
         const key = self.allocator.dupe(u8, symbol_name) catch return error.OutOfMemory;
         errdefer self.allocator.free(key);
@@ -9926,10 +10273,12 @@ pub const MonoLlvmCodeGen = struct {
     }
 
     fn staticRefcountedBytes(self: *MonoLlvmCodeGen, backing: Base.StringLiteral.Idx) Error!LlvmBuilder.Value {
-        const key: u32 = @backingInt(backing);
+        if (self.output_backings == null) self.output_backings = try Base.StringLiteral.OutputBackings.init(self.allocator, &self.store.strings, &self.store.string_builder);
+        const literal = self.output_backings.?.resolve(&self.store.strings, backing);
+        const key: u32 = @backingInt(literal.id);
         const builder = self.builder orelse return error.CompilationFailed;
         const word_size: usize = self.targetWordSize();
-        const backing_alignment = @max(word_size, @as(usize, self.store.strings.alignment(backing)));
+        const backing_alignment = @max(word_size, @as(usize, literal.alignment));
         const data_offset = std.mem.alignForward(usize, word_size, backing_alignment);
         // Only the backing global may be cached across proc bodies: the GEP to
         // its data offset is an instruction in whichever WipFunction is being
@@ -10085,6 +10434,14 @@ pub const MonoLlvmCodeGen = struct {
 
     fn emitStrIsEq(self: *MonoLlvmCodeGen, target: LocalId, args: anytype) Error!void {
         const wip = self.wip orelse return error.CompilationFailed;
+        inline for (.{ 1, 0 }) |literal_arg| {
+            if (self.value_plan.strLiteral(GuardedList.at(args, literal_arg))) |literal| {
+                const bytes = self.store.getStringLiteral(literal);
+                if (bytes.len <= max_inline_literal_eq_bytes) {
+                    return self.emitStrIsEqLiteral(target, GuardedList.at(args, 1 - literal_arg), bytes);
+                }
+            }
+        }
         const lhs = try self.emitStrByteSliceForLocal(GuardedList.at(args, 0));
         const rhs = try self.emitStrByteSliceForLocal(GuardedList.at(args, 1));
         const true_block = wip.block(0, "str_eq_true") catch return error.OutOfMemory;
@@ -10102,6 +10459,43 @@ pub const MonoLlvmCodeGen = struct {
 
         wip.cursor = .{ .block = compare_block };
         try self.emitByteSlicesEqualBranch(lhs.bytes, rhs.bytes, lhs.len, true_block, false_block);
+        try self.emitStrBoolJoin(target, true_block, false_block, after_block);
+    }
+
+    /// Whether the string in `local` equals `literal`: its length is the
+    /// literal's and its bytes are the literal's, compared a chunk at a time
+    /// against constants.
+    fn emitStrIsEqLiteral(self: *MonoLlvmCodeGen, target: LocalId, local: LocalId, literal: []const u8) Error!void {
+        const builder, const wip = try self.builderAndWip();
+        const source: StrByteSlice = if (self.deferredStrCapture(local) != null)
+            try self.emitStrByteSliceForLocal(local)
+        else selected: {
+            // Both representations' fields are readable whichever one the
+            // string has, so the bytes and length are selected, not branched to.
+            const str_ptr = self.slot(local).ptr;
+            const raw_len = try self.loadUsize(try self.offsetPtr(str_ptr, self.rocStrLenOffset()));
+            const is_small = try self.emitRocStrLenIsSmall(raw_len);
+            const heap_bytes = try self.loadPointer(str_ptr);
+            break :selected .{
+                .bytes = wip.select(.normal, is_small, str_ptr, heap_bytes, "") catch return error.OutOfMemory,
+                .len = try self.rocStrLenFromWord(str_ptr, raw_len, is_small),
+            };
+        };
+        const true_block = wip.block(0, "str_eq_true") catch return error.OutOfMemory;
+        const false_block = wip.block(0, "str_eq_false") catch return error.OutOfMemory;
+        const after_block = wip.block(0, "str_eq_after") catch return error.OutOfMemory;
+        const literal_len = builder.intValue(self.ptrSizedIntType(), literal.len) catch return error.OutOfMemory;
+        const same_len = wip.icmp(.eq, source.len, literal_len, "") catch return error.OutOfMemory;
+        if (literal.len == 0) {
+            _ = wip.brCond(same_len, true_block, false_block, .none) catch return error.OutOfMemory;
+        } else {
+            const compare_block = wip.block(0, "str_eq_compare") catch return error.OutOfMemory;
+            _ = wip.brCond(same_len, compare_block, false_block, .none) catch return error.OutOfMemory;
+            wip.cursor = .{ .block = compare_block };
+            const mismatch = (try self.emitStrMatchLiteralMismatch(source.bytes, literal)) orelse
+                unreachable; // the literal has at least one byte in this branch
+            _ = wip.brCond(mismatch, false_block, true_block, .none) catch return error.OutOfMemory;
+        }
         try self.emitStrBoolJoin(target, true_block, false_block, after_block);
     }
 
@@ -10299,16 +10693,7 @@ pub const MonoLlvmCodeGen = struct {
 
         const raw_len = try self.loadUsize(try self.offsetPtr(str_ptr, self.rocStrLenOffset()));
         const is_small = try self.emitRocStrLenIsSmall(raw_len);
-        const last_byte = wip.load(
-            .normal,
-            .i8,
-            try self.offsetPtr(str_ptr, self.rocStrFlagByteOffset()),
-            LlvmBuilder.Alignment.fromByteUnits(1),
-            "",
-        ) catch return error.OutOfMemory;
-        const small_len_byte = wip.bin(.@"and", last_byte, builder.intValue(.i8, RocStr.small_str_len_mask) catch return error.OutOfMemory, "") catch return error.OutOfMemory;
-        const small_len = try self.coerceScalar(small_len_byte, usize_ty, false);
-        const runtime_len = wip.select(.normal, is_small, small_len, raw_len, "") catch return error.OutOfMemory;
+        const runtime_len = try self.rocStrLenFromWord(str_ptr, raw_len, is_small);
 
         const heap_ptr = try self.loadPointer(str_ptr);
         const data_ptr = wip.select(.normal, is_small, str_ptr, heap_ptr, "") catch return error.OutOfMemory;
@@ -10391,16 +10776,7 @@ pub const MonoLlvmCodeGen = struct {
 
         const raw_len = try self.loadUsize(try self.offsetPtr(str_ptr, self.rocStrLenOffset()));
         const is_small = try self.emitRocStrLenIsSmall(raw_len);
-        const last_byte = wip.load(
-            .normal,
-            .i8,
-            try self.offsetPtr(str_ptr, self.rocStrFlagByteOffset()),
-            LlvmBuilder.Alignment.fromByteUnits(1),
-            "",
-        ) catch return error.OutOfMemory;
-        const small_len_byte = wip.bin(.@"and", last_byte, builder.intValue(.i8, RocStr.small_str_len_mask) catch return error.OutOfMemory, "") catch return error.OutOfMemory;
-        const small_len = try self.coerceScalar(small_len_byte, usize_ty, false);
-        const runtime_len = wip.select(.normal, is_small, small_len, raw_len, "") catch return error.OutOfMemory;
+        const runtime_len = try self.rocStrLenFromWord(str_ptr, raw_len, is_small);
 
         const heap_ptr = try self.loadPointer(str_ptr);
         const data_ptr = wip.select(.normal, is_small, str_ptr, heap_ptr, "") catch return error.OutOfMemory;
@@ -10742,6 +11118,33 @@ pub const MonoLlvmCodeGen = struct {
         try call_args.prepend(self.allocator, try self.ptrType(), target_slot.ptr);
         try call_args.append(self.allocator, try self.ptrType(), layout_ptr);
         try self.callBuiltinVoid(LowLevelBuiltins.strOp(.str_drop_prefix_caseless_ascii), call_args.types.items, call_args.values.items);
+    }
+
+    /// `str_from_parts(parts...)`: the parts copied into a stack array (an
+    /// entry-block slot of the procedure) for the builtin, which writes
+    /// them once into `target`.
+    fn emitStrFromParts(self: *MonoLlvmCodeGen, target: LocalId, args: anytype) Error!void {
+        const count: u32 = @intCast(args.len);
+        const str_size: u32 = 3 * self.targetWordSize();
+        const alignment = LlvmBuilder.Alignment.fromByteUnits(self.targetWordSize());
+        if (builtin.mode == .debug and count > self.value_plan.max_str_parts) {
+            invariant("LLVM codegen invariant violated: a concatenation of {d} parts exceeds the planned {d}", .{ count, self.value_plan.max_str_parts });
+        }
+        const array = self.str_parts_slot orelse blk: {
+            const slot_ptr = try self.allocEntryBlockSlot(.i8, self.value_plan.max_str_parts * str_size, alignment, "parts");
+            self.str_parts_slot = slot_ptr;
+            break :blk slot_ptr;
+        };
+        for (0..count) |i| {
+            const arg = GuardedList.at(args, i);
+            try self.materializeLocalIfDeferred(arg);
+            try self.copyBytes(try self.offsetPtr(array, @intCast(i * str_size)), self.slot(arg).ptr, str_size, alignment);
+        }
+        try self.callBuiltinVoid(
+            LowLevelBuiltins.strOp(.str_from_parts),
+            &.{ try self.ptrType(), try self.ptrType(), self.ptrSizedIntType() },
+            &.{ self.slot(target).ptr, array, try self.intValue(self.ptrSizedIntType(), count) },
+        );
     }
 
     fn emitStrJoinWith(self: *MonoLlvmCodeGen, target: LocalId, args: anytype) Error!void {
@@ -11150,73 +11553,6 @@ pub const MonoLlvmCodeGen = struct {
         return result;
     }
 
-    fn boxyListElementDescForLocals(
-        self: *MonoLlvmCodeGen,
-        abi: layout.Store.BuiltinListAbi,
-        list_locals: []const LocalId,
-        target_local: ?LocalId,
-    ) ?BoxyListElementDesc {
-        const elem_layout = abi.elem_layout_idx orelse return null;
-        const elem_layout_value = self.layoutValue(elem_layout);
-        const elem_is_erased_box = elem_layout_value.tag == .erased_box;
-        if (!self.layouts().layoutTakesBoxyStructuralDesc(elem_layout)) return null;
-
-        for (list_locals) |local| {
-            if (self.store.getLocal(local).boxy_desc) |desc| {
-                return .{ .elem_layout = elem_layout, .desc = desc };
-            }
-        }
-        if (target_local) |local| {
-            if (self.store.getLocal(local).boxy_desc) |desc| {
-                return .{ .elem_layout = elem_layout, .desc = desc };
-            }
-        }
-        if (elem_is_erased_box) {
-            llvmInvariantFmt(
-                "erased-box list element layout {d} reached a refcounted list builtin without a Boxy list descriptor",
-                .{@backingInt(elem_layout)},
-            );
-        }
-        return null;
-    }
-
-    /// Appends the element refcount arguments of a list op: the Boxy element
-    /// layout and descriptor when `boxy_elem` governs the elements, the
-    /// element callbacks otherwise.
-    fn appendListElemDescOrRcArgs(
-        self: *MonoLlvmCodeGen,
-        call_args: *CallArgs,
-        abi: layout.Store.BuiltinListAbi,
-        boxy_elem: ?BoxyListElementDesc,
-        needs_incref: bool,
-        needs_decref: bool,
-    ) Error!void {
-        if (boxy_elem) |elem| return self.appendBoxyListElementDescArgs(call_args, elem);
-        try self.appendListElementRcArgs(call_args, abi, needs_incref, needs_decref);
-    }
-
-    /// Calls the Boxy wrapper `boxy_symbol` when `boxy_elem` governs the
-    /// elements, the out-parameter builtin `builtin_symbol` otherwise.
-    fn callListBoxyOrBuiltin(
-        self: *MonoLlvmCodeGen,
-        boxy_elem: ?BoxyListElementDesc,
-        boxy_symbol: []const u8,
-        builtin_fn: BuiltinSymbol,
-        call_args: *const CallArgs,
-    ) Error!void {
-        if (boxy_elem != null) return self.callBoxyVoid(boxy_symbol, call_args.types.items, call_args.values.items);
-        try self.callBuiltinVoid(builtin_fn, call_args.types.items, call_args.values.items);
-    }
-
-    fn appendBoxyListElementDescArgs(
-        self: *MonoLlvmCodeGen,
-        call_args: *CallArgs,
-        boxy_elem: BoxyListElementDesc,
-    ) Error!void {
-        try call_args.append(self.allocator, .i32, try self.boxyInt(.i32, @backingInt(boxy_elem.elem_layout)));
-        try call_args.append(self.allocator, try self.ptrType(), try self.resolveBoxyDesc(boxy_elem.desc));
-    }
-
     /// Appends element incref/decref callbacks for a runtime-checked list op.
     /// That RC is internal to the op, which serves both modes and makes no
     /// thread-confinement claim, so the callbacks are always the atomic
@@ -11282,7 +11618,7 @@ pub const MonoLlvmCodeGen = struct {
     /// address is computed without an in-bounds claim, since the index need
     /// not lie inside the list and the hint never touches memory.
     fn emitListPrefetch(self: *MonoLlvmCodeGen, args: anytype) Error!void {
-        const abi = self.boxyAwareBuiltinListAbi(self.localLayout(GuardedList.at(args, 0)));
+        const abi = self.layouts().builtinListAbi(self.localLayout(GuardedList.at(args, 0)));
         if (abi.elem_size == 0) return;
         const wip = self.wip orelse return error.CompilationFailed;
         const builder = self.builder orelse return error.CompilationFailed;
@@ -11309,7 +11645,7 @@ pub const MonoLlvmCodeGen = struct {
 
     fn emitListGetUnsafe(self: *MonoLlvmCodeGen, target: LocalId, args: anytype) Error!void {
         const list_layout = self.localLayout(GuardedList.at(args, 0));
-        const abi = self.boxyAwareBuiltinListAbi(list_layout);
+        const abi = self.layouts().builtinListAbi(list_layout);
         if (abi.elem_size == 0) return;
         const bytes = try self.loadPointer(self.slot(GuardedList.at(args, 0)).ptr);
         const idx = try self.coerceScalar(try self.loadLocalScalar(GuardedList.at(args, 1), self.localLayout(GuardedList.at(args, 1))), self.ptrSizedIntType(), false);
@@ -11325,7 +11661,7 @@ pub const MonoLlvmCodeGen = struct {
     /// layout fits the bound.
     fn emitListItemSizeAtMost(self: *MonoLlvmCodeGen, target: LocalId, args: anytype) Error!void {
         const builder, const wip = try self.builderAndWip();
-        const abi = self.boxyAwareBuiltinListAbi(self.localLayout(GuardedList.at(args, 0)));
+        const abi = self.layouts().builtinListAbi(self.localLayout(GuardedList.at(args, 0)));
         const bound = try self.coerceScalar(try self.loadLocalScalar(GuardedList.at(args, 1), self.localLayout(GuardedList.at(args, 1))), .i64, false);
         const elem_size = builder.intValue(.i64, abi.elem_size) catch return error.OutOfMemory;
         const fits = wip.icmp(.ule, elem_size, bound, "") catch return error.OutOfMemory;
@@ -11379,19 +11715,15 @@ pub const MonoLlvmCodeGen = struct {
 
     fn emitListWithCapacity(self: *MonoLlvmCodeGen, target: LocalId, args: anytype) Error!void {
         const builder = self.builder orelse return error.CompilationFailed;
-        const abi = self.boxyAwareBuiltinListAbi(self.localLayout(target));
-        // Reserving room for zero-sized elements needs no memory, and every
-        // other zero-sized branch in this backend represents such a list as a
-        // null pointer with zero capacity. Going to the builtin here would
-        // hand back a refcounted zero-byte allocation instead, which those
-        // branches then drop on the floor.
+        const abi = self.layouts().builtinListAbi(self.localLayout(target));
+        // Reserving room for zero-sized elements needs no memory: the list
+        // holds no allocation and its capacity alone records the reservation.
+        // Going to the builtin here would hand back a refcounted zero-byte
+        // allocation instead.
         if (abi.elem_size == 0) {
-            const out_ptr = self.slot(target).ptr;
+            const requested = try self.coerceScalar(try self.loadLocalScalar(GuardedList.at(args, 0), self.localLayout(GuardedList.at(args, 0))), .i64, false);
             const zero = builder.intValue(self.ptrSizedIntType(), 0) catch return error.OutOfMemory;
-            try self.storePointer(out_ptr, builder.nullValue(try self.ptrType()) catch return error.OutOfMemory);
-            try self.storeListLen(out_ptr, zero);
-            try self.storeListCapacity(out_ptr, zero);
-            return;
+            return self.storeZstListWithCapacity(target, zero, try self.boundZstCapacity(requested));
         }
         const cap = try self.coerceScalar(try self.loadLocalScalar(GuardedList.at(args, 0), self.localLayout(GuardedList.at(args, 0))), .i64, false);
         try self.callBuiltinVoid(LowLevelBuiltins.listOp(.list_with_capacity), &.{ try self.ptrType(), .i64, .i32, self.ptrSizedIntType(), .i1 }, &.{
@@ -11420,27 +11752,16 @@ pub const MonoLlvmCodeGen = struct {
     }
 
     fn emitListAppendUnsafe(self: *MonoLlvmCodeGen, target: LocalId, args: anytype) Error!void {
-        const abi = self.boxyAwareBuiltinListAbi(self.localLayout(GuardedList.at(args, 0)));
+        const abi = self.layouts().builtinListAbi(self.localLayout(GuardedList.at(args, 0)));
         // A zero-sized element has no bytes to copy, so appending one only
         // bumps the length. Handled here for the same reason emitListConcat
-        // handles it here: there is no data pointer to walk. The pointer and
-        // capacity still travel across, so this stays correct for a list that
-        // does hold an allocation rather than depending on the zero-sized
-        // representation being unallocated.
+        // handles it here: there is no data pointer to walk.
         if (abi.elem_size == 0) {
             const builder, const wip = try self.builderAndWip();
-            const src_ptr = self.slot(GuardedList.at(args, 0)).ptr;
-            const out_ptr = self.slot(target).ptr;
-            const len = try self.loadUsize(try self.offsetPtr(src_ptr, self.rocListLenOffset()));
+            const len = try self.loadUsize(try self.offsetPtr(self.slot(GuardedList.at(args, 0)).ptr, self.rocListLenOffset()));
             const one = builder.intValue(self.ptrSizedIntType(), 1) catch return error.OutOfMemory;
             const new_len = wip.bin(.add, len, one, "") catch return error.OutOfMemory;
-            // listAppendUnsafe hands the incoming list's allocation to its
-            // result, so carry the pointer and capacity across rather than
-            // dropping them, which would leak whatever the source owned.
-            try self.storePointer(out_ptr, try self.loadPointer(src_ptr));
-            try self.storeListLen(out_ptr, new_len);
-            try self.storeListCapacity(out_ptr, try self.loadUsize(try self.offsetPtr(src_ptr, self.rocListCapacityOffset())));
-            return;
+            return self.storeZstListKeeping(target, GuardedList.at(args, 0), new_len);
         }
         // The caller has discharged every check: the list uniquely owns an
         // allocation with a spare slot. The append is then a copy of the
@@ -11466,11 +11787,11 @@ pub const MonoLlvmCodeGen = struct {
         const builder = self.builder orelse return error.CompilationFailed;
         const lhs_local = GuardedList.at(args, 0);
         const rhs_local = GuardedList.at(args, 1);
-        const abi = self.boxyAwareBuiltinListAbi(self.localLayout(target));
+        const abi = self.layouts().builtinListAbi(self.localLayout(target));
         if (abi.elem_size == 0) {
             const lhs_len = try self.loadUsize(try self.offsetPtr(self.slot(lhs_local).ptr, self.rocListLenOffset()));
             const rhs_len = try self.loadUsize(try self.offsetPtr(self.slot(rhs_local).ptr, self.rocListLenOffset()));
-            return self.storeZstList(target, (self.wip orelse return error.CompilationFailed).bin(.add, lhs_len, rhs_len, "") catch return error.OutOfMemory);
+            return self.storeZstListKeeping(target, lhs_local, (self.wip orelse return error.CompilationFailed).bin(.add, lhs_len, rhs_len, "") catch return error.OutOfMemory);
         }
         var call_args = try self.rocListArgs1(lhs_local);
         defer call_args.deinit(self.allocator);
@@ -11484,12 +11805,11 @@ pub const MonoLlvmCodeGen = struct {
         try call_args.values.appendSlice(self.allocator, rhs.values.items);
         try call_args.append(self.allocator, .i32, builder.intValue(.i32, abi.elem_alignment) catch return error.OutOfMemory);
         try call_args.append(self.allocator, self.ptrSizedIntType(), builder.intValue(self.ptrSizedIntType(), abi.elem_size) catch return error.OutOfMemory);
-        const boxy_elem = self.boxyListElementDescForLocals(abi, &.{ lhs_local, rhs_local }, target);
-        try self.appendListElemDescOrRcArgs(&call_args, abi, boxy_elem, true, true);
+        try self.appendListElementRcArgs(&call_args, abi, true, true);
         // One bit per list argument (bit 0 = lhs, bit 1 = rhs), as one 8-byte
         // parameter so no two sub-8-byte parameters land adjacent on the stack.
         try call_args.append(self.allocator, .i64, builder.intValue(.i64, unique_args & 0b11) catch return error.OutOfMemory);
-        try self.callListBoxyOrBuiltin(boxy_elem, "roc_boxy_list_concat", LowLevelBuiltins.listOp(.list_concat), &call_args);
+        try self.callBuiltinVoid(LowLevelBuiltins.listOp(.list_concat), call_args.types.items, call_args.values.items);
     }
 
     fn emitListAppendRangeWithin(self: *MonoLlvmCodeGen, target: LocalId, args: anytype, unique_args: u64) Error!void {
@@ -11499,7 +11819,7 @@ pub const MonoLlvmCodeGen = struct {
             // Zero-width elements: only the length grows.
             const count = try self.coerceScalar(try self.loadLocalScalar(GuardedList.at(args, 2), self.localLayout(GuardedList.at(args, 2))), self.ptrSizedIntType(), false);
             const len = try self.loadUsize(try self.offsetPtr(self.slot(GuardedList.at(args, 0)).ptr, self.rocListLenOffset()));
-            return self.storeZstList(target, (self.wip orelse return error.CompilationFailed).bin(.add, len, count, "") catch return error.OutOfMemory);
+            return self.storeZstListKeeping(target, GuardedList.at(args, 0), (self.wip orelse return error.CompilationFailed).bin(.add, len, count, "") catch return error.OutOfMemory);
         }
         var call_args = try self.rocListArgs1(GuardedList.at(args, 0));
         defer call_args.deinit(self.allocator);
@@ -11540,7 +11860,7 @@ pub const MonoLlvmCodeGen = struct {
             // Zero-width elements: only the length grows.
             const count = try self.coerceScalar(try self.loadLocalScalar(GuardedList.at(args, 2), self.localLayout(GuardedList.at(args, 2))), self.ptrSizedIntType(), false);
             const len = try self.loadUsize(try self.offsetPtr(self.slot(GuardedList.at(args, 0)).ptr, self.rocListLenOffset()));
-            return self.storeZstList(target, (self.wip orelse return error.CompilationFailed).bin(.add, len, count, "") catch return error.OutOfMemory);
+            return self.storeZstListKeeping(target, GuardedList.at(args, 0), (self.wip orelse return error.CompilationFailed).bin(.add, len, count, "") catch return error.OutOfMemory);
         }
         var call_args = try self.rocListArgs1(GuardedList.at(args, 0));
         defer call_args.deinit(self.allocator);
@@ -11657,12 +11977,12 @@ pub const MonoLlvmCodeGen = struct {
 
     fn emitListAppendSublist(self: *MonoLlvmCodeGen, target: LocalId, args: anytype, unique_args: u64) Error!void {
         const builder = self.builder orelse return error.CompilationFailed;
-        const abi = self.boxyAwareBuiltinListAbi(self.localLayout(target));
+        const abi = self.layouts().builtinListAbi(self.localLayout(target));
         if (abi.elem_size == 0) {
             // Zero-width elements: only the length grows.
             const count = try self.coerceScalar(try self.loadLocalScalar(GuardedList.at(args, 3), self.localLayout(GuardedList.at(args, 3))), self.ptrSizedIntType(), false);
             const len = try self.loadUsize(try self.offsetPtr(self.slot(GuardedList.at(args, 0)).ptr, self.rocListLenOffset()));
-            return self.storeZstList(target, (self.wip orelse return error.CompilationFailed).bin(.add, len, count, "") catch return error.OutOfMemory);
+            return self.storeZstListKeeping(target, GuardedList.at(args, 0), (self.wip orelse return error.CompilationFailed).bin(.add, len, count, "") catch return error.OutOfMemory);
         }
         var call_args = try self.rocListArgs1(GuardedList.at(args, 0));
         defer call_args.deinit(self.allocator);
@@ -11678,34 +11998,69 @@ pub const MonoLlvmCodeGen = struct {
         try call_args.append(self.allocator, .i64, try self.coerceScalar(try self.loadLocalScalar(GuardedList.at(args, 3), self.localLayout(GuardedList.at(args, 3))), .i64, false));
         try call_args.append(self.allocator, .i32, builder.intValue(.i32, abi.elem_alignment) catch return error.OutOfMemory);
         try call_args.append(self.allocator, self.ptrSizedIntType(), builder.intValue(self.ptrSizedIntType(), abi.elem_size) catch return error.OutOfMemory);
-        const boxy_elem = self.boxyListElementDescForLocals(abi, &.{ GuardedList.at(args, 0), GuardedList.at(args, 1) }, target);
-        try self.appendListElemDescOrRcArgs(&call_args, abi, boxy_elem, true, true);
+        try self.appendListElementRcArgs(&call_args, abi, true, true);
         try self.appendUpdateModeArg(&call_args, unique_args);
-        try self.callListBoxyOrBuiltin(boxy_elem, "roc_boxy_list_append_sublist", LowLevelBuiltins.listOp(.list_append_sublist), &call_args);
+        try self.callBuiltinVoid(LowLevelBuiltins.listOp(.list_append_sublist), call_args.types.items, call_args.values.items);
     }
 
-    /// Store the canonical value for a list of zero-width elements into
-    /// `target`: such a list owns no allocation, so its data pointer is null
-    /// and its stored capacity is zero, and it carries nothing but `len`.
+    /// Store a list of `len` zero-sized items and no spare capacity. A list
+    /// of zero-sized items holds no allocation, so its data pointer is null
+    /// and its capacity is a count alone.
     fn storeZstList(self: *MonoLlvmCodeGen, target: LocalId, len: LlvmBuilder.Value) Error!void {
-        const builder = self.builder orelse return error.CompilationFailed;
+        return self.storeZstListWithCapacity(target, len, len);
+    }
+
+    /// Store a list of `len` zero-sized items whose capacity is `count`, or
+    /// `len` when that is larger. `count` never exceeds the most a capacity
+    /// word encodes.
+    fn storeZstListWithCapacity(self: *MonoLlvmCodeGen, target: LocalId, len: LlvmBuilder.Value, count: LlvmBuilder.Value) Error!void {
+        const builder, const wip = try self.builderAndWip();
         const out_ptr = self.slot(target).ptr;
+        const shorter = wip.icmp(.ult, count, len, "") catch return error.OutOfMemory;
+        const capacity = wip.select(.normal, shorter, len, count, "") catch return error.OutOfMemory;
+        const shift = builder.intValue(self.ptrSizedIntType(), RocList.capacity_shift) catch return error.OutOfMemory;
+        const encoded = wip.bin(.shl, capacity, shift, "") catch return error.OutOfMemory;
         try self.storePointer(out_ptr, builder.nullValue(try self.ptrType()) catch return error.OutOfMemory);
         try self.storeListLen(out_ptr, len);
-        try self.storeListCapacity(out_ptr, builder.intValue(self.ptrSizedIntType(), 0) catch return error.OutOfMemory);
+        try self.storeListCapacity(out_ptr, encoded);
+    }
+
+    /// The capacity the list of zero-sized items in `list_local` records.
+    fn loadZstListCapacity(self: *MonoLlvmCodeGen, list_local: LocalId) Error!LlvmBuilder.Value {
+        const builder, const wip = try self.builderAndWip();
+        const encoded = try self.loadUsize(try self.offsetPtr(self.slot(list_local).ptr, self.rocListCapacityOffset()));
+        const shift = builder.intValue(self.ptrSizedIntType(), RocList.capacity_shift) catch return error.OutOfMemory;
+        return wip.bin(.lshr, encoded, shift, "") catch return error.OutOfMemory;
+    }
+
+    /// Store the list of `len` zero-sized items an operation makes of
+    /// `source` in place, which keeps the capacity `source` has.
+    fn storeZstListKeeping(self: *MonoLlvmCodeGen, target: LocalId, source: LocalId, len: LlvmBuilder.Value) Error!void {
+        return self.storeZstListWithCapacity(target, len, try self.loadZstListCapacity(source));
+    }
+
+    /// `count`, a `U64` number of zero-sized items, as a target word bounded
+    /// by the most a capacity word encodes.
+    fn boundZstCapacity(self: *MonoLlvmCodeGen, count: LlvmBuilder.Value) Error!LlvmBuilder.Value {
+        const builder, const wip = try self.builderAndWip();
+        const most: u64 = (@as(u64, 1) << @intCast(self.target.ptrBitWidth() - RocList.capacity_shift)) - 1;
+        const most_value = builder.intValue(.i64, most) catch return error.OutOfMemory;
+        const over = wip.icmp(.ugt, count, most_value, "") catch return error.OutOfMemory;
+        const bounded = wip.select(.normal, over, most_value, count, "") catch return error.OutOfMemory;
+        return self.coerceScalar(bounded, self.ptrSizedIntType(), false);
     }
 
     fn emitListPrepend(self: *MonoLlvmCodeGen, target: LocalId, args: anytype, unique_args: u64) Error!void {
         const builder = self.builder orelse return error.CompilationFailed;
         const list_local = GuardedList.at(args, 0);
-        const abi = self.boxyAwareBuiltinListAbi(self.localLayout(list_local));
+        const abi = self.layouts().builtinListAbi(self.localLayout(list_local));
         // A zero-width element has no bytes to place at the front, so
         // prepending one only bumps the length.
         if (abi.elem_size == 0) {
             const len = try self.loadUsize(try self.offsetPtr(self.slot(list_local).ptr, self.rocListLenOffset()));
             const one = builder.intValue(self.ptrSizedIntType(), 1) catch return error.OutOfMemory;
             const grown = (self.wip orelse return error.CompilationFailed).bin(.add, len, one, "") catch return error.OutOfMemory;
-            return self.storeZstList(target, grown);
+            return self.storeZstListKeeping(target, list_local, grown);
         }
         var call_args = try self.rocListArgs1(list_local);
         defer call_args.deinit(self.allocator);
@@ -11713,27 +12068,18 @@ pub const MonoLlvmCodeGen = struct {
         try call_args.append(self.allocator, .i32, builder.intValue(.i32, abi.elem_alignment) catch return error.OutOfMemory);
         try call_args.append(self.allocator, try self.ptrType(), self.slot(GuardedList.at(args, 1)).ptr);
         try call_args.append(self.allocator, self.ptrSizedIntType(), builder.intValue(self.ptrSizedIntType(), abi.elem_size) catch return error.OutOfMemory);
-        const boxy_elem = self.boxyListElementDescForLocals(abi, &.{list_local}, target);
-        try self.appendListElemDescOrRcArgs(&call_args, abi, boxy_elem, true, true);
+        try self.appendListElementRcArgs(&call_args, abi, true, true);
         try self.appendUpdateModeArg(&call_args, unique_args);
-        try self.callListBoxyOrBuiltin(boxy_elem, "roc_boxy_list_prepend", LowLevelBuiltins.listOp(.list_prepend), &call_args);
+        try self.callBuiltinVoid(LowLevelBuiltins.listOp(.list_prepend), call_args.types.items, call_args.values.items);
     }
 
     fn emitListSublist(self: *MonoLlvmCodeGen, target: LocalId, op: lir.LowLevel, args: anytype, unique_args: u64) Error!void {
         const builder = self.builder orelse return error.CompilationFailed;
         const list_local = GuardedList.at(args, 0);
-        const abi = self.boxyAwareBuiltinListAbi(self.localLayout(list_local));
+        const abi = self.layouts().builtinListAbi(self.localLayout(list_local));
         const len = try self.loadUsize(try self.offsetPtr(self.slot(list_local).ptr, self.rocListLenOffset()));
         const zero = builder.intValue(self.ptrSizedIntType(), 0) catch return error.OutOfMemory;
-        const slice = if (op == .list_take_first)
-            ListSlice{ .start = zero, .len = try self.loadIntegerLocalAsUsize(GuardedList.at(args, 1)) }
-        else if (op == .list_take_last) blk: {
-            const count = try self.loadIntegerLocalAsUsize(GuardedList.at(args, 1));
-            const takes_all = (self.wip orelse return error.CompilationFailed).icmp(.uge, count, len, "") catch return error.OutOfMemory;
-            const suffix_start = (self.wip orelse return error.CompilationFailed).bin(.sub, len, count, "") catch return error.OutOfMemory;
-            const safe_start = (self.wip orelse return error.CompilationFailed).select(.normal, takes_all, zero, suffix_start, "") catch return error.OutOfMemory;
-            break :blk ListSlice{ .start = safe_start, .len = count };
-        } else if (op == .list_sublist or op == .list_sublist_borrowed)
+        const slice = if (op == .list_sublist or op == .list_sublist_borrowed)
             try self.loadSublistStartLen(GuardedList.at(args, 1))
         else if (op == .list_clear)
             ListSlice{ .start = zero, .len = zero }
@@ -11749,6 +12095,9 @@ pub const MonoLlvmCodeGen = struct {
             const avail = wip.select(.normal, past_end, zero, remaining, "") catch return error.OutOfMemory;
             const wants_more = wip.icmp(.ugt, slice.len, avail, "") catch return error.OutOfMemory;
             const kept = wip.select(.normal, wants_more, avail, slice.len, "") catch return error.OutOfMemory;
+            // Clearing empties the list in place, so it keeps its capacity;
+            // a window of the list has no spare capacity.
+            if (op == .list_clear) return self.storeZstListKeeping(target, GuardedList.at(args, 0), kept);
             return self.storeZstList(target, kept);
         }
 
@@ -11764,16 +12113,14 @@ pub const MonoLlvmCodeGen = struct {
         } else {
             try call_args.append(self.allocator, .i32, builder.intValue(.i32, abi.elem_alignment) catch return error.OutOfMemory);
             try call_args.append(self.allocator, self.ptrSizedIntType(), builder.intValue(self.ptrSizedIntType(), abi.elem_size) catch return error.OutOfMemory);
-            try call_args.append(self.allocator, .i64, try self.coerceScalar(slice.start, .i64, false));
-            try call_args.append(self.allocator, .i64, try self.coerceScalar(slice.len, .i64, false));
-            const boxy_elem = self.boxyListElementDescForLocals(abi, &.{list_local}, target);
-            try self.appendListElemDescOrRcArgs(&call_args, abi, boxy_elem, false, true);
-            try self.appendUpdateModeArg(&call_args, unique_args);
-            if (boxy_elem != null) {
-                try self.callBoxyVoid("roc_boxy_list_sublist", call_args.types.items, call_args.values.items);
-            } else {
-                try self.callBuiltinVoid(LowLevelBuiltins.listOp(op), call_args.types.items, call_args.values.items);
+            // `list_clear` has its own builtin, which takes no window.
+            if (op != .list_clear) {
+                try call_args.append(self.allocator, .i64, try self.coerceScalar(slice.start, .i64, false));
+                try call_args.append(self.allocator, .i64, try self.coerceScalar(slice.len, .i64, false));
             }
+            try self.appendListElementRcArgs(&call_args, abi, false, true);
+            try self.appendUpdateModeArg(&call_args, unique_args);
+            try self.callBuiltinVoid(LowLevelBuiltins.listOp(op), call_args.types.items, call_args.values.items);
         }
     }
 
@@ -11823,7 +12170,7 @@ pub const MonoLlvmCodeGen = struct {
     fn emitListDropAt(self: *MonoLlvmCodeGen, target: LocalId, args: anytype, unique_args: u64) Error!void {
         const builder = self.builder orelse return error.CompilationFailed;
         const list_local = GuardedList.at(args, 0);
-        const abi = self.boxyAwareBuiltinListAbi(self.localLayout(list_local));
+        const abi = self.layouts().builtinListAbi(self.localLayout(list_local));
         // Zero-width elements have no bytes to move, so dropping one only
         // shortens the length, and only when the index is in bounds.
         if (abi.elem_size == 0) {
@@ -11834,7 +12181,7 @@ pub const MonoLlvmCodeGen = struct {
             const out_of_bounds = wip.icmp(.uge, index, len, "") catch return error.OutOfMemory;
             const shortened = wip.bin(.sub, len, one, "") catch return error.OutOfMemory;
             const kept = wip.select(.normal, out_of_bounds, len, shortened, "") catch return error.OutOfMemory;
-            return self.storeZstList(target, kept);
+            return self.storeZstListKeeping(target, list_local, kept);
         }
         var call_args = try self.rocListArgs1(list_local);
         defer call_args.deinit(self.allocator);
@@ -11842,16 +12189,15 @@ pub const MonoLlvmCodeGen = struct {
         try call_args.append(self.allocator, .i32, builder.intValue(.i32, abi.elem_alignment) catch return error.OutOfMemory);
         try call_args.append(self.allocator, self.ptrSizedIntType(), builder.intValue(self.ptrSizedIntType(), abi.elem_size) catch return error.OutOfMemory);
         try call_args.append(self.allocator, .i64, try self.coerceScalar(try self.loadLocalScalar(GuardedList.at(args, 1), self.localLayout(GuardedList.at(args, 1))), .i64, false));
-        const boxy_elem = self.boxyListElementDescForLocals(abi, &.{list_local}, target);
-        try self.appendListElemDescOrRcArgs(&call_args, abi, boxy_elem, true, true);
+        try self.appendListElementRcArgs(&call_args, abi, true, true);
         try self.appendUpdateModeArg(&call_args, unique_args);
-        try self.callListBoxyOrBuiltin(boxy_elem, "roc_boxy_list_drop_at", LowLevelBuiltins.listOp(.list_drop_at), &call_args);
+        try self.callBuiltinVoid(LowLevelBuiltins.listOp(.list_drop_at), call_args.types.items, call_args.values.items);
     }
 
     fn emitListSwap(self: *MonoLlvmCodeGen, target: LocalId, args: anytype, unique_args: u64) Error!void {
         const builder = self.builder orelse return error.CompilationFailed;
         const list_local = GuardedList.at(args, 0);
-        const abi = self.boxyAwareBuiltinListAbi(self.localLayout(list_local));
+        const abi = self.layouts().builtinListAbi(self.localLayout(list_local));
         var call_args = try self.rocListArgs1(list_local);
         defer call_args.deinit(self.allocator);
         try call_args.prepend(self.allocator, try self.ptrType(), self.slot(target).ptr);
@@ -11859,16 +12205,15 @@ pub const MonoLlvmCodeGen = struct {
         try call_args.append(self.allocator, self.ptrSizedIntType(), builder.intValue(self.ptrSizedIntType(), abi.elem_size) catch return error.OutOfMemory);
         try call_args.append(self.allocator, .i64, try self.coerceScalar(try self.loadLocalScalar(GuardedList.at(args, 1), self.localLayout(GuardedList.at(args, 1))), .i64, false));
         try call_args.append(self.allocator, .i64, try self.coerceScalar(try self.loadLocalScalar(GuardedList.at(args, 2), self.localLayout(GuardedList.at(args, 2))), .i64, false));
-        const boxy_elem = self.boxyListElementDescForLocals(abi, &.{list_local}, target);
-        try self.appendListElemDescOrRcArgs(&call_args, abi, boxy_elem, true, true);
+        try self.appendListElementRcArgs(&call_args, abi, true, true);
         try self.appendUpdateModeArg(&call_args, unique_args);
-        try self.callListBoxyOrBuiltin(boxy_elem, "roc_boxy_list_swap", LowLevelBuiltins.listOp(.list_swap), &call_args);
+        try self.callBuiltinVoid(LowLevelBuiltins.listOp(.list_swap), call_args.types.items, call_args.values.items);
     }
 
     fn emitListSet(self: *MonoLlvmCodeGen, target: LocalId, args: anytype, unique_args: u64) Error!void {
         const builder = self.builder orelse return error.CompilationFailed;
         const list_local = GuardedList.at(args, 0);
-        const abi = self.boxyAwareBuiltinListAbi(self.localLayout(list_local));
+        const abi = self.layouts().builtinListAbi(self.localLayout(list_local));
         if (abi.elem_size == 0) {
             try self.copyBytes(self.slot(target).ptr, self.slot(list_local).ptr, self.slot(target).size, self.slot(target).alignment);
             return;
@@ -11882,13 +12227,12 @@ pub const MonoLlvmCodeGen = struct {
         try call_args.append(self.allocator, .i64, try self.coerceScalar(try self.loadLocalScalar(GuardedList.at(args, 1), self.localLayout(GuardedList.at(args, 1))), .i64, false));
         try call_args.append(self.allocator, try self.ptrType(), self.slot(GuardedList.at(args, 2)).ptr);
         try call_args.append(self.allocator, self.ptrSizedIntType(), builder.intValue(self.ptrSizedIntType(), abi.elem_size) catch return error.OutOfMemory);
-        const boxy_elem = self.boxyListElementDescForLocals(abi, &.{list_local}, target);
         // `listSet` decrefs the element it displaces before overwriting it,
         // so unlike `list_replace` it has no out_element parameter and the
         // caller owes no drop afterwards.
-        try self.appendListElemDescOrRcArgs(&call_args, abi, boxy_elem, true, true);
+        try self.appendListElementRcArgs(&call_args, abi, true, true);
         try self.appendUpdateModeArg(&call_args, unique_args);
-        try self.callListBoxyOrBuiltin(boxy_elem, "roc_boxy_list_set", LowLevelBuiltins.listOp(.list_set), &call_args);
+        try self.callBuiltinVoid(LowLevelBuiltins.listOp(.list_set), call_args.types.items, call_args.values.items);
     }
 
     fn emitListReplaceUnsafe(self: *MonoLlvmCodeGen, target: LocalId, args: anytype, unique_args: u64) Error!void {
@@ -11907,7 +12251,7 @@ pub const MonoLlvmCodeGen = struct {
         const list_out_ptr = try self.offsetPtr(self.slot(target).ptr, if (f0_is_list) f0_offset else f1_offset);
         const value_out_ptr = try self.offsetPtr(self.slot(target).ptr, if (f0_is_list) f1_offset else f0_offset);
 
-        const abi = self.boxyAwareBuiltinListAbi(self.localLayout(list_local));
+        const abi = self.layouts().builtinListAbi(self.localLayout(list_local));
         if (abi.elem_size == 0) {
             // listReplace would dereference a NULL element pointer for ZST
             // elements; the result list is the input unchanged and the prev
@@ -11924,10 +12268,9 @@ pub const MonoLlvmCodeGen = struct {
         try call_args.append(self.allocator, try self.ptrType(), self.slot(GuardedList.at(args, 2)).ptr);
         try call_args.append(self.allocator, self.ptrSizedIntType(), builder.intValue(self.ptrSizedIntType(), abi.elem_size) catch return error.OutOfMemory);
         try call_args.append(self.allocator, try self.ptrType(), value_out_ptr);
-        const boxy_elem = self.boxyListElementDescForLocals(abi, &.{list_local}, null);
-        try self.appendListElemDescOrRcArgs(&call_args, abi, boxy_elem, true, true);
+        try self.appendListElementRcArgs(&call_args, abi, true, true);
         try self.appendUpdateModeArg(&call_args, unique_args);
-        try self.callListBoxyOrBuiltin(boxy_elem, "roc_boxy_list_replace", LowLevelBuiltins.listOp(.list_replace_unsafe), &call_args);
+        try self.callBuiltinVoid(LowLevelBuiltins.listOp(.list_replace_unsafe), call_args.types.items, call_args.values.items);
     }
 
     fn emitListSlackUnique(self: *MonoLlvmCodeGen, target: LocalId, args: anytype) Error!void {
@@ -11954,22 +12297,28 @@ pub const MonoLlvmCodeGen = struct {
 
     /// Emit `list_reserve` or `list_reserve_for_append`. Both leave a list that
     /// already has the requested spare untouched; they differ only in the
-    /// capacity their builtin (`boxy_symbol` or `builtin_symbol`) picks when
+    /// capacity their builtin picks when
     /// the list has to grow.
-    fn emitListReserve(self: *MonoLlvmCodeGen, target: LocalId, comptime boxy_symbol: []const u8, comptime builtin_fn: BuiltinSymbol, args: anytype, unique_args: u64) Error!void {
+    fn emitListReserve(self: *MonoLlvmCodeGen, target: LocalId, comptime builtin_fn: BuiltinSymbol, args: anytype, unique_args: u64) Error!void {
         const abi = self.layouts().builtinListAbi(self.localLayout(GuardedList.at(args, 0)));
-        // A list of zero-sized elements owns no allocation, so it carries a
-        // length and nothing else and a reserve cannot change anything
-        // observable. Passing it to the builtin instead goes through capacity
-        // bookkeeping that a zero-width element makes degenerate, which loses
-        // the length, so copy the list across here.
+        // A list of zero-sized elements owns no allocation, so a reservation
+        // allocates nothing and the capacity alone records it: room for
+        // `spare` more items, or the capacity the list already has when that
+        // is larger. Passing it to the builtin instead would hand back a
+        // refcounted zero-byte allocation.
         if (abi.elem_size == 0) {
-            const src_ptr = self.slot(GuardedList.at(args, 0)).ptr;
-            const out_ptr = self.slot(target).ptr;
-            try self.storePointer(out_ptr, try self.loadPointer(src_ptr));
-            try self.storeListLen(out_ptr, try self.loadUsize(try self.offsetPtr(src_ptr, self.rocListLenOffset())));
-            try self.storeListCapacity(out_ptr, try self.loadUsize(try self.offsetPtr(src_ptr, self.rocListCapacityOffset())));
-            return;
+            const zst_builder, const zst_wip = try self.builderAndWip();
+            const list_local = GuardedList.at(args, 0);
+            const len = try self.loadUsize(try self.offsetPtr(self.slot(list_local).ptr, self.rocListLenOffset()));
+            const len_u64 = try self.coerceScalar(len, .i64, false);
+            const spare = try self.coerceScalar(try self.loadLocalScalar(GuardedList.at(args, 1), self.localLayout(GuardedList.at(args, 1))), .i64, false);
+            const sum = zst_wip.bin(.add, len_u64, spare, "") catch return error.OutOfMemory;
+            const wrapped = zst_wip.icmp(.ult, sum, len_u64, "") catch return error.OutOfMemory;
+            const all_ones = zst_builder.intValue(.i64, std.math.maxInt(u64)) catch return error.OutOfMemory;
+            const wanted = try self.boundZstCapacity(zst_wip.select(.normal, wrapped, all_ones, sum, "") catch return error.OutOfMemory);
+            const held = try self.loadZstListCapacity(list_local);
+            const smaller = zst_wip.icmp(.ult, wanted, held, "") catch return error.OutOfMemory;
+            return self.storeZstListWithCapacity(target, len, zst_wip.select(.normal, smaller, held, wanted, "") catch return error.OutOfMemory);
         }
 
         const builder, const wip = try self.builderAndWip();
@@ -12030,7 +12379,9 @@ pub const MonoLlvmCodeGen = struct {
             const alloc_ptr = wip.cast(.inttoptr, alloc_int, try self.ptrType(), "") catch return error.OutOfMemory;
             const rc_offset = builtins.utils.targetRefcountOffset(self.targetWordSize());
             const rc_ptr = try self.offsetPtrValue(alloc_ptr, builder.intValue(usize_ty, rc_offset) catch return error.OutOfMemory);
-            const rc = try self.loadUsize(rc_ptr);
+            // Atomic like the builtins' uniqueness read: another thread
+            // holding a reference may be decrementing this count.
+            const rc = wip.loadAtomic(.normal, usize_ty, rc_ptr, .system, .monotonic, self.targetPointerAlignment(), "") catch return error.OutOfMemory;
             const rc_is_one = wip.icmp(.eq, rc, one, "") catch return error.OutOfMemory;
             _ = wip.brCond(rc_is_one, fast_block, slow_block, .then_likely) catch return error.OutOfMemory;
         }
@@ -12044,33 +12395,32 @@ pub const MonoLlvmCodeGen = struct {
 
         wip.cursor = .{ .block = slow_block };
         self.enterInlineSlowArm();
-        try self.emitListReserveCall(target, boxy_symbol, builtin_fn, args, unique_args);
+        try self.emitListReserveCall(target, builtin_fn, args, unique_args);
         self.leaveInlineSlowArm();
         _ = wip.br(merge_block) catch return error.OutOfMemory;
 
         wip.cursor = .{ .block = merge_block };
     }
 
-    fn emitListReserveCall(self: *MonoLlvmCodeGen, target: LocalId, comptime boxy_symbol: []const u8, comptime builtin_fn: BuiltinSymbol, args: anytype, unique_args: u64) Error!void {
+    fn emitListReserveCall(self: *MonoLlvmCodeGen, target: LocalId, comptime builtin_fn: BuiltinSymbol, args: anytype, unique_args: u64) Error!void {
         const builder = self.builder orelse return error.CompilationFailed;
         const list_local = GuardedList.at(args, 0);
-        const abi = self.boxyAwareBuiltinListAbi(self.localLayout(list_local));
+        const abi = self.layouts().builtinListAbi(self.localLayout(list_local));
         var call_args = try self.rocListArgs1(list_local);
         defer call_args.deinit(self.allocator);
         try call_args.prepend(self.allocator, try self.ptrType(), self.slot(target).ptr);
         try call_args.append(self.allocator, .i32, builder.intValue(.i32, abi.elem_alignment) catch return error.OutOfMemory);
         try call_args.append(self.allocator, .i64, try self.coerceScalar(try self.loadLocalScalar(GuardedList.at(args, 1), self.localLayout(GuardedList.at(args, 1))), .i64, false));
         try call_args.append(self.allocator, self.ptrSizedIntType(), builder.intValue(self.ptrSizedIntType(), abi.elem_size) catch return error.OutOfMemory);
-        const boxy_elem = self.boxyListElementDescForLocals(abi, &.{list_local}, target);
-        try self.appendListElemDescOrRcArgs(&call_args, abi, boxy_elem, true, true);
+        try self.appendListElementRcArgs(&call_args, abi, true, true);
         try self.appendUpdateModeArg(&call_args, unique_args);
-        try self.callListBoxyOrBuiltin(boxy_elem, boxy_symbol, builtin_fn, &call_args);
+        try self.callBuiltinVoid(builtin_fn, call_args.types.items, call_args.values.items);
     }
 
     fn emitListReleaseExcess(self: *MonoLlvmCodeGen, target: LocalId, args: anytype, unique_args: u64) Error!void {
         const builder = self.builder orelse return error.CompilationFailed;
         const list_local = GuardedList.at(args, 0);
-        const abi = self.boxyAwareBuiltinListAbi(self.localLayout(list_local));
+        const abi = self.layouts().builtinListAbi(self.localLayout(list_local));
         // A zero-width list holds no allocation, so it has no excess to release
         // and passes through unchanged.
         if (abi.elem_size == 0) {
@@ -12082,16 +12432,15 @@ pub const MonoLlvmCodeGen = struct {
         try call_args.prepend(self.allocator, try self.ptrType(), self.slot(target).ptr);
         try call_args.append(self.allocator, .i32, builder.intValue(.i32, abi.elem_alignment) catch return error.OutOfMemory);
         try call_args.append(self.allocator, self.ptrSizedIntType(), builder.intValue(self.ptrSizedIntType(), abi.elem_size) catch return error.OutOfMemory);
-        const boxy_elem = self.boxyListElementDescForLocals(abi, &.{list_local}, target);
-        try self.appendListElemDescOrRcArgs(&call_args, abi, boxy_elem, true, true);
+        try self.appendListElementRcArgs(&call_args, abi, true, true);
         try self.appendUpdateModeArg(&call_args, unique_args);
-        try self.callListBoxyOrBuiltin(boxy_elem, "roc_boxy_list_release_excess_capacity", LowLevelBuiltins.listOp(.list_release_excess_capacity), &call_args);
+        try self.callBuiltinVoid(LowLevelBuiltins.listOp(.list_release_excess_capacity), call_args.types.items, call_args.values.items);
     }
 
     fn emitListReverse(self: *MonoLlvmCodeGen, target: LocalId, args: anytype, unique_args: u64) Error!void {
         const builder = self.builder orelse return error.CompilationFailed;
         const list_local = GuardedList.at(args, 0);
-        const abi = self.boxyAwareBuiltinListAbi(self.localLayout(list_local));
+        const abi = self.layouts().builtinListAbi(self.localLayout(list_local));
         if (abi.elem_size == 0) {
             try self.copyBytes(self.slot(target).ptr, self.slot(list_local).ptr, self.slot(target).size, self.slot(target).alignment);
             return;
@@ -12102,10 +12451,9 @@ pub const MonoLlvmCodeGen = struct {
         try call_args.prepend(self.allocator, try self.ptrType(), self.slot(target).ptr);
         try call_args.append(self.allocator, .i32, builder.intValue(.i32, abi.elem_alignment) catch return error.OutOfMemory);
         try call_args.append(self.allocator, self.ptrSizedIntType(), builder.intValue(self.ptrSizedIntType(), abi.elem_size) catch return error.OutOfMemory);
-        const boxy_elem = self.boxyListElementDescForLocals(abi, &.{list_local}, target);
-        try self.appendListElemDescOrRcArgs(&call_args, abi, boxy_elem, true, true);
+        try self.appendListElementRcArgs(&call_args, abi, true, true);
         try self.appendUpdateModeArg(&call_args, unique_args);
-        try self.callListBoxyOrBuiltin(boxy_elem, "roc_boxy_list_reverse", LowLevelBuiltins.listOp(.list_reverse), &call_args);
+        try self.callBuiltinVoid(LowLevelBuiltins.listOp(.list_reverse), call_args.types.items, call_args.values.items);
     }
 
     fn emitBoxBox(self: *MonoLlvmCodeGen, target: LocalId, arg: LocalId) Error!void {
@@ -12155,7 +12503,7 @@ pub const MonoLlvmCodeGen = struct {
                 );
                 try self.storePointer(self.slot(target).ptr, result);
             },
-            .scalar, .erased_box, .list, .list_of_zst, .struct_, .closure, .erased_callable, .zst, .hole, .tag_union, .ptr => return error.CompilationFailed,
+            .scalar, .list, .list_of_zst, .struct_, .closure, .erased_callable, .zst, .hole, .tag_union, .ptr, .dynamic => return error.CompilationFailed,
         }
     }
 
@@ -12202,37 +12550,740 @@ pub const MonoLlvmCodeGen = struct {
         try self.storePointer(self.slot(target).ptr, ptr_value);
     }
 
+    // ── `.boxy` dynamic values (design.md "Dynamic Values In LIR") ──
+    //
+    // A dynamic local's slot holds the address of its bytes, which its
+    // descriptor describes. Descriptor, name, and type table locals hold one
+    // pointer-sized word. Every operation the descriptor decides is a call to
+    // a Boxy runtime `roc_desc_*` entry point, declared with its C signature:
+    // a `u32` is an `i32`, a `bool` argument is widened to an `i32`, and a
+    // `bool` result is read as an `i8`. The runtime's `extern` input and
+    // request structs are laid out for the target's word (`BoxyAbi`).
+
+    const BoxyTypeDesc = boxy_runtime.TypeDesc;
+    const BoxyListOp = boxy_runtime.compiled.ListOp;
+    const desc_size_offset: u32 = @offsetOf(BoxyTypeDesc, "size");
+
+    /// The layout of the Boxy runtime's `compiled.ListOpRequest` on a target
+    /// whose words are `word` bytes.
+    const BoxyAbi = struct {
+        word: u32,
+
+        /// A request's `op` and `unique_args` are at 0 and 4, and its
+        /// pointer fields follow from 8, in this order.
+        const RequestPointer = enum(u32) { elem, out, out_value, ret_desc, list, list2, element };
+
+        fn requestPointer(self: BoxyAbi, field: RequestPointer) u32 {
+            return 8 + @backingInt(field) * self.word;
+        }
+        fn requestN(self: BoxyAbi) u32 {
+            return std.mem.alignForward(u32, 8 + 7 * self.word, 8);
+        }
+        fn requestSize(self: BoxyAbi) u32 {
+            return self.requestN() + 3 * 8;
+        }
+
+        comptime {
+            const host: BoxyAbi = .{ .word = @sizeOf(usize) };
+            const Request = boxy_runtime.compiled.ListOpRequest;
+            std.debug.assert(@offsetOf(Request, "op") == 0 and @offsetOf(Request, "unique_args") == 4);
+            for (@typeInfo(RequestPointer).@"enum".field_names) |name| {
+                std.debug.assert(host.requestPointer(@field(RequestPointer, name)) == @offsetOf(Request, name));
+            }
+            std.debug.assert(host.requestN() == @offsetOf(Request, "n") and host.requestSize() == @sizeOf(Request) and @alignOf(Request) == 8);
+        }
+    };
+
+    fn boxyAbi(self: *const MonoLlvmCodeGen) BoxyAbi {
+        return .{ .word = self.targetWordSize() };
+    }
+
+    fn localDyn(self: *const MonoLlvmCodeGen, local: LocalId) ?lir.LIR.DynLocal {
+        return self.store.getLocal(local).dyn;
+    }
+
+    fn anyDynamic(self: *const MonoLlvmCodeGen, locals: anytype) bool {
+        for (0..locals.len) |i| {
+            if (self.localDyn(GuardedList.at(locals, i)) != null) return true;
+        }
+        return false;
+    }
+
+    /// The word an `opaque_ptr` local holds.
+    fn wordValue(self: *MonoLlvmCodeGen, local: LocalId) Error!LlvmBuilder.Value {
+        return self.loadPointer(self.slot(local).ptr);
+    }
+
+    /// The address of a dynamic local's bytes.
+    fn dynAddress(self: *MonoLlvmCodeGen, local: LocalId) Error!LlvmBuilder.Value {
+        return self.loadPointer(self.slot(local).ptr);
+    }
+
+    /// The address of a local's bytes: a dynamic local's address, or a
+    /// closed local's slot.
+    fn bytesAddress(self: *MonoLlvmCodeGen, local: LocalId) Error!LlvmBuilder.Value {
+        if (self.localDyn(local) != null) return self.dynAddress(local);
+        try self.materializeLocalIfDeferred(local);
+        return self.slot(local).ptr;
+    }
+
+    /// Where a statement writes a target's bytes: a dynamic local's storage,
+    /// or a closed local's slot.
+    fn targetAddress(self: *MonoLlvmCodeGen, target: LocalId) Error!LlvmBuilder.Value {
+        if (self.localDyn(target)) |dyn| {
+            if (dyn.storage == .view) llvmInvariantFmt("a statement wrote the bytes of view local {d}", .{@backingInt(target)});
+            return self.dynAddress(target);
+        }
+        try self.prepareLocalWrite(target);
+        return self.slot(target).ptr;
+    }
+
+    /// The register pieces of an address passed to a dynamic parameter.
+    fn addressPieceSource(self: *MonoLlvmCodeGen, address: LlvmBuilder.Value) Error!PieceSource {
+        const wip = self.wip orelse return error.CompilationFailed;
+        return .{ .bits = wip.cast(.ptrtoint, address, self.ptrSizedIntType(), "") catch return error.OutOfMemory };
+    }
+
+    /// Write the address a dynamic parameter receives to its place in the
+    /// tail group's storage.
+    fn writeTailArgAddress(self: *MonoLlvmCodeGen, scratch: LlvmBuilder.Value, sig: *const FastSignature, index: usize, address: LlvmBuilder.Value) Error!LlvmBuilder.Value {
+        const dst = try self.offsetPtr(scratch, sig.tail_args.offsets[index]);
+        try self.storePointer(dst, address);
+        return dst;
+    }
+
+    fn callBoxyRuntime(
+        self: *MonoLlvmCodeGen,
+        comptime name: []const u8,
+        ret_ty: LlvmBuilder.Type,
+        param_types: []const LlvmBuilder.Type,
+        args: []const LlvmBuilder.Value,
+    ) Error!LlvmBuilder.Value {
+        comptime std.debug.assert(@hasDecl(boxy_runtime.exports, name));
+        const builder, const wip = try self.builderAndWip();
+        const fn_ty = builder.fnType(ret_ty, param_types, .normal) catch return error.OutOfMemory;
+        const func = try self.declareExternSymbol(name, fn_ty);
+        return wip.call(.normal, .ccc, .none, fn_ty, func.toValue(builder), args, "") catch return error.OutOfMemory;
+    }
+
+    /// A `u32` field of the descriptor at `desc`, widened to a word.
+    fn loadDescField(self: *MonoLlvmCodeGen, desc: LlvmBuilder.Value, offset: u32) Error!LlvmBuilder.Value {
+        const wip = self.wip orelse return error.CompilationFailed;
+        const field = wip.load(.normal, .i32, try self.offsetPtr(desc, offset), LlvmBuilder.Alignment.fromByteUnits(4), "") catch return error.OutOfMemory;
+        return wip.conv(.unsigned, field, self.ptrSizedIntType(), "") catch return error.OutOfMemory;
+    }
+
+    /// Store a word to `local`'s slot.
+    fn bindWord(self: *MonoLlvmCodeGen, local: LocalId, value: LlvmBuilder.Value) Error!void {
+        if (builtin.mode == .debug and self.localDyn(local) != null) invariant("LLVM codegen invariant violated: dynamic local {d} received a word", .{@backingInt(local)});
+        try self.prepareLocalWrite(local);
+        try self.storePointer(self.slot(local).ptr, value);
+    }
+
+    /// A component address: a `view` target takes it, a closed target loads
+    /// the component's bytes.
+    fn bindComponentAddress(self: *MonoLlvmCodeGen, target: LocalId, address: LlvmBuilder.Value) Error!void {
+        if (self.localDyn(target)) |dyn| {
+            if (dyn.storage == .view) return self.storePointer(self.slot(target).ptr, address);
+            return self.emitDescCopy(dyn.desc, try self.targetAddress(target), address);
+        }
+        try self.prepareLocalWrite(target);
+        const target_layout = self.localLayout(target);
+        try self.defineLocalFromMemory(target, address, self.layoutDataSize(target_layout), self.alignmentForLayout(target_layout));
+    }
+
+    /// Copy a value's bytes from `src` to `dst` through the descriptor
+    /// `desc` holds. Reference counts are untouched.
+    fn emitDescCopy(self: *MonoLlvmCodeGen, desc: LocalId, dst: LlvmBuilder.Value, src: LlvmBuilder.Value) Error!void {
+        const ptr_ty = try self.ptrType();
+        _ = try self.callBoxyRuntime("roc_desc_copy", .void, &.{ ptr_ty, ptr_ty, ptr_ty }, &.{ try self.wordValue(desc), dst, src });
+    }
+
+    /// `set_local`, or a join parameter's initialization, where either side
+    /// is dynamic: the value's bytes are copied.
+    fn emitDynSetLocal(self: *MonoLlvmCodeGen, target: LocalId, value: LocalId) Error!void {
+        const desc = if (self.localDyn(target)) |dyn| dyn.desc else self.localDyn(value).?.desc;
+        const src = try self.bytesAddress(value);
+        try self.emitDescCopy(desc, try self.targetAddress(target), src);
+    }
+
+    fn emitDynIncref(self: *MonoLlvmCodeGen, local: LocalId, count: u32) Error!void {
+        const ptr_ty = try self.ptrType();
+        const usize_ty = self.ptrSizedIntType();
+        _ = try self.callBoxyRuntime("roc_desc_incref", .void, &.{ ptr_ty, ptr_ty, usize_ty }, &.{
+            try self.wordValue(self.localDyn(local).?.desc),
+            try self.dynAddress(local),
+            try self.intValue(usize_ty, count),
+        });
+    }
+
+    fn emitDynDecref(self: *MonoLlvmCodeGen, local: LocalId) Error!void {
+        const ptr_ty = try self.ptrType();
+        _ = try self.callBoxyRuntime("roc_desc_decref", .void, &.{ ptr_ty, ptr_ty }, &.{
+            try self.wordValue(self.localDyn(local).?.desc),
+            try self.dynAddress(local),
+        });
+    }
+
+    /// Release this procedure's tail carry, if it takes one.
+    fn emitFreeCarry(self: *MonoLlvmCodeGen) Error!void {
+        const carry = self.current_carry orelse return;
+        _ = try self.callBoxyRuntime("roc_desc_carry_free", .void, &.{try self.ptrType()}, &.{carry});
+    }
+
+    /// Both musttail and the pending driver pass exactly the addresses and
+    /// storage owner ARC selected.
+    fn tailCallStorage(self: *MonoLlvmCodeGen, plan: lir.LIR.FrameCall, callee: LirProcSpec, args: anytype, addresses: []LlvmBuilder.Value) Error!?LlvmBuilder.Value {
+        if (plan == .relocate) return try self.emitTailCarry(callee, args, addresses);
+        const params = self.store.getLocalSpan(callee.args);
+        for (0..args.len) |i| {
+            if (self.localDyn(GuardedList.at(params, i)) != null) addresses[i] = try self.dynAddress(GuardedList.at(args, i));
+        }
+        if (plan == .transfer) return self.current_carry.?;
+        std.debug.assert(plan == .forward);
+        return null;
+    }
+
+    /// Copy the bytes of every argument a frame-replacing call to `callee`
+    /// passes to a dynamic parameter into one fresh carry, each at a 16-byte
+    /// aligned offset, and record each copy's address in `moved`. Returns
+    /// the carry.
+    fn emitTailCarry(self: *MonoLlvmCodeGen, callee: LirProcSpec, arg_locals: anytype, moved: []LlvmBuilder.Value) Error!LlvmBuilder.Value {
+        const wip = self.wip orelse return error.CompilationFailed;
+        const usize_ty = self.ptrSizedIntType();
+        const params = self.store.getLocalSpan(callee.args);
+        const offsets = try self.allocator.alloc(LlvmBuilder.Value, arg_locals.len);
+        defer self.allocator.free(offsets);
+        var cursor = try self.intValue(usize_ty, 0);
+        for (0..arg_locals.len) |i| {
+            if (self.localDyn(GuardedList.at(params, i)) == null) continue;
+            const arg = GuardedList.at(arg_locals, i);
+            const size = if (self.localDyn(arg)) |dyn|
+                try self.loadDescField(try self.wordValue(dyn.desc), desc_size_offset)
+            else
+                try self.intValue(usize_ty, self.layoutByteSize(self.localLayout(arg)));
+            offsets[i] = cursor;
+            const padded = wip.bin(.add, size, try self.intValue(usize_ty, 15), "") catch return error.OutOfMemory;
+            const rounded = wip.bin(.@"and", padded, try self.intValue(usize_ty, -16), "") catch return error.OutOfMemory;
+            cursor = wip.bin(.add, cursor, rounded, "") catch return error.OutOfMemory;
+        }
+        const carry = try self.callBoxyRuntime("roc_desc_carry_alloc", try self.ptrType(), &.{usize_ty}, &.{cursor});
+        for (0..arg_locals.len) |i| {
+            if (self.localDyn(GuardedList.at(params, i)) == null) continue;
+            const arg = GuardedList.at(arg_locals, i);
+            const address = try self.offsetPtrValue(carry, offsets[i]);
+            if (self.localDyn(arg)) |dyn| {
+                try self.emitDescCopy(dyn.desc, address, try self.dynAddress(arg));
+            } else {
+                const arg_layout = self.localLayout(arg);
+                try self.copyBytes(address, self.slot(arg).ptr, self.layoutByteSize(arg_layout), self.alignmentForLayout(arg_layout));
+            }
+            moved[i] = address;
+        }
+        return carry;
+    }
+
+    /// Reserve the procedure's dynamic frame region and set the address of
+    /// every `frame` dynamic local. The region's size is the sum of the
+    /// locals' aligned descriptor sizes; the procedure's return releases it.
+    /// Allocate the procedure's frame of dynamic locals: one region, placed
+    /// by the Boxy runtime one run at a time (`allocFrameSlots`), which
+    /// writes each local's address into its slot. The addresses live in
+    /// memory the procedure reads at each use; computing them here would hold
+    /// one per local in a register across the body, which LLVM's register
+    /// allocator handles quadratically in a large generic body.
+    fn emitDynFrameAlloc(self: *MonoLlvmCodeGen) Error!void {
+        const wip = self.wip orelse return error.CompilationFailed;
+        if (self.frame_runs.items.len == 0) return;
+        const ptr_ty = try self.ptrType();
+        const usize_ty = self.ptrSizedIntType();
+        const word = self.targetWordSize();
+        var total = try self.intValue(usize_ty, 0);
+        for (self.frame_runs.items) |run| {
+            total = try self.callBoxyRuntime("roc_desc_frame_run_size", usize_ty, &.{ ptr_ty, .i32, usize_ty }, &.{ try self.wordValue(run.desc), try self.intValue(.i32, run.count), total });
+        }
+        // Each frame callable's storage: 16-byte aligned, its data pointer
+        // after the 16-byte prefix ending in its refcount word, then the
+        // header and the capture record its descriptor sizes.
+        const callable_offsets = try self.allocator.alloc(LlvmBuilder.Value, self.frame_callable_locals.items.len);
+        defer self.allocator.free(callable_offsets);
+        const prefix: u32 = builtins.erased_callable.payload_alignment;
+        for (self.frame_callable_locals.items, callable_offsets) |local, *offset_value| {
+            const aligned = wip.bin(.@"and", wip.bin(.add, total, try self.intValue(usize_ty, prefix - 1), "") catch return error.OutOfMemory, try self.intValue(usize_ty, -@as(i64, prefix)), "") catch return error.OutOfMemory;
+            offset_value.* = wip.bin(.add, aligned, try self.intValue(usize_ty, prefix), "") catch return error.OutOfMemory;
+            const record_size = try self.loadDescField(try self.wordValue(self.localDyn(local).?.desc), desc_size_offset);
+            const header_end = wip.bin(.add, offset_value.*, try self.intValue(usize_ty, builtins.erased_callable.captureOffset(word)), "") catch return error.OutOfMemory;
+            total = wip.bin(.add, header_end, record_size, "") catch return error.OutOfMemory;
+        }
+        const region = wip.alloca(.normal, .i8, total, LlvmBuilder.Alignment.fromByteUnits(collections.max_roc_alignment.toByteUnits()), .default, "dyn_region") catch return error.OutOfMemory;
+        for (self.frame_callable_locals.items, callable_offsets) |local, offset_value| {
+            const address = wip.gep(.inbounds, .i8, region, &.{offset_value}, "") catch return error.OutOfMemory;
+            try self.storePointer(self.slot(local).ptr, address);
+        }
+        var offset = try self.intValue(usize_ty, 0);
+        for (self.frame_runs.items) |run| {
+            offset = try self.callBoxyRuntime("roc_desc_frame_place_run", usize_ty, &.{ ptr_ty, .i32, ptr_ty, usize_ty, ptr_ty }, &.{
+                try self.wordValue(run.desc),
+                try self.intValue(.i32, run.count),
+                region,
+                offset,
+                try self.offsetPtr(self.frame_slots, run.start * word),
+            });
+        }
+    }
+
+    const DynArrayKind = enum {
+        /// Each element is the word the local holds.
+        words,
+        /// Each element is the address of the local's bytes.
+        bytes,
+    };
+
+    /// Entry-block storage for `count` runtime input entries of `entry_size`
+    /// bytes.
+    fn dynInputArray(self: *MonoLlvmCodeGen, entry_size: u32, count: usize) Error!LlvmBuilder.Value {
+        return self.allocEntryBlockSlot(.i8, @intCast(@max(count, 1) * entry_size), self.targetPointerAlignment(), "dyn_inputs");
+    }
+
+    /// One word per local of `span`, in an array.
+    fn dynLocalArray(self: *MonoLlvmCodeGen, span: LocalSpan, kind: DynArrayKind) Error!LlvmBuilder.Value {
+        const locals = self.store.getLocalSpan(span);
+        const word = self.targetWordSize();
+        const array = try self.dynInputArray(word, locals.len);
+        for (0..locals.len) |i| {
+            const local = GuardedList.at(locals, i);
+            const value = switch (kind) {
+                .words => try self.wordValue(local),
+                .bytes => try self.bytesAddress(local),
+            };
+            try self.storePointer(try self.offsetPtr(array, @intCast(i * word)), value);
+        }
+        return array;
+    }
+
+    fn materializeDynOperand(self: *MonoLlvmCodeGen, local: LocalId) Error!void {
+        try self.materializeLocalIfDeferred(local);
+    }
+
+    /// An index operand's `i32` value: the immediate, or the `u32` local
+    /// holding it.
+    fn dynIndexValue(self: *MonoLlvmCodeGen, index: lir.LIR.DynIndex) Error!LlvmBuilder.Value {
+        return switch (index) {
+            .immediate => |value| try self.intValue(.i32, value),
+            .local => |local| try self.loadLocalScalar(local, .u32),
+        };
+    }
+
+    fn emitDyn(self: *MonoLlvmCodeGen, target_or_null: ?LocalId, op: lir.LIR.DynOp) Error!void {
+        try lir.DynOps.Operands.of(op).each(self.store, self, materializeDynOperand);
+        if (op == .frame_alloc) return self.emitDynFrameAlloc();
+        const target = target_or_null orelse llvmInvariantFmt("dyn {s} has no target", .{@tagName(op)});
+        const builder, const wip = try self.builderAndWip();
+        const ptr_ty = try self.ptrType();
+        switch (op) {
+            .frame_alloc => unreachable, // handled above
+            .table_entry => |entry| {
+                const table = try self.wordValue(entry.table);
+                const word_ptr = try self.offsetPtr(table, lir.LIR.tableEntryOffset(entry.index, self.targetWordSize()));
+                if (self.localLayout(target) == .u32) {
+                    // A field's or variant's position: the word's low 32 bits.
+                    const position = wip.load(.normal, .i32, word_ptr, LlvmBuilder.Alignment.fromByteUnits(4), "") catch return error.OutOfMemory;
+                    try self.prepareLocalWrite(target);
+                    try self.storeLocalInt(target, position, .u32);
+                } else {
+                    try self.bindWord(target, try self.loadPointer(word_ptr));
+                }
+            },
+            .copy => |c| try self.emitDescCopy(c.desc, try self.targetAddress(target), try self.bytesAddress(c.src)),
+            .field_addr => |f| try self.bindComponentAddress(target, try self.callBoxyRuntime("roc_desc_field_addr", ptr_ty, &.{ ptr_ty, ptr_ty, .i32 }, &.{
+                try self.wordValue(f.desc),
+                try self.bytesAddress(f.base),
+                try self.dynIndexValue(f.field_index),
+            })),
+            .list_item_addr => |e| try self.bindComponentAddress(target, try self.callBoxyRuntime("roc_desc_list_item_addr", ptr_ty, &.{ ptr_ty, ptr_ty, .i64 }, &.{
+                try self.wordValue(e.elem_desc),
+                try self.bytesAddress(e.list),
+                try self.loadLocalScalar(e.index, .u64),
+            })),
+            .box_payload_addr => |b| try self.bindComponentAddress(target, try self.callBoxyRuntime("roc_desc_box_payload_addr", ptr_ty, &.{ ptr_ty, ptr_ty }, &.{
+                try self.wordValue(b.desc),
+                try self.bytesAddress(b.box),
+            })),
+            .tag_discriminant => |t| {
+                const discriminant = try self.callBoxyRuntime("roc_desc_tag_discriminant", .i32, &.{ ptr_ty, ptr_ty }, &.{ try self.wordValue(t.desc), try self.bytesAddress(t.base) });
+                try self.prepareLocalWrite(target);
+                try self.storeLocalInt(target, discriminant, self.localLayout(target));
+            },
+            .tag_payload_addr => |t| try self.bindComponentAddress(target, try self.callBoxyRuntime("roc_desc_tag_payload_addr", ptr_ty, &.{ ptr_ty, ptr_ty, .i32 }, &.{
+                try self.wordValue(t.desc),
+                try self.bytesAddress(t.base),
+                try self.intValue(.i32, t.payload_index),
+            })),
+            .record => |r| {
+                const fields = try self.dynLocalArray(r.fields, .bytes);
+                _ = try self.callBoxyRuntime("roc_desc_build_record", .void, &.{ ptr_ty, ptr_ty, .i32, ptr_ty }, &.{
+                    try self.wordValue(r.desc),
+                    try self.targetAddress(target),
+                    try self.intValue(.i32, r.fields.len),
+                    fields,
+                });
+            },
+            .record_update => |u| {
+                const values = try self.dynLocalArray(u.values, .bytes);
+                _ = try self.callBoxyRuntime("roc_desc_update_record", .void, &.{ ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, .i32, ptr_ty }, &.{
+                    try self.wordValue(u.base_desc),
+                    try self.bytesAddress(u.base),
+                    try self.wordValue(u.desc),
+                    try self.targetAddress(target),
+                    try self.wordValue(u.plan),
+                    try self.intValue(.i32, u.values.len),
+                    values,
+                });
+            },
+            .tag => |t| {
+                const payloads = try self.dynLocalArray(t.payloads, .bytes);
+                _ = try self.callBoxyRuntime("roc_desc_build_tag", .void, &.{ ptr_ty, .i32, ptr_ty, .i32, ptr_ty }, &.{
+                    try self.wordValue(t.desc),
+                    try self.dynIndexValue(t.discriminant),
+                    try self.targetAddress(target),
+                    try self.intValue(.i32, t.payloads.len),
+                    payloads,
+                });
+            },
+            .list => |l| {
+                const elems = try self.dynLocalArray(l.elems, .bytes);
+                _ = try self.callBoxyRuntime("roc_desc_build_list", .void, &.{ ptr_ty, ptr_ty, .i32, ptr_ty }, &.{
+                    try self.wordValue(l.elem_desc),
+                    try self.targetAddress(target),
+                    try self.intValue(.i32, l.elems.len),
+                    elems,
+                });
+            },
+            .slot_alloc => |s| _ = try self.callBoxyRuntime("roc_desc_slot_alloc", .void, &.{ ptr_ty, ptr_ty }, &.{
+                try self.wordValue(s.desc),
+                try self.targetAddress(target),
+            }),
+            .slot_store => |s| _ = try self.callBoxyRuntime("roc_desc_slot_store", .void, &.{ ptr_ty, ptr_ty, ptr_ty, ptr_ty }, &.{
+                try self.wordValue(s.desc),
+                try self.bytesAddress(s.slot),
+                try self.bytesAddress(s.value),
+                try self.targetAddress(target),
+            }),
+            .box => |b| _ = try self.callBoxyRuntime("roc_desc_build_box", .void, &.{ ptr_ty, ptr_ty, ptr_ty }, &.{
+                try self.wordValue(b.desc),
+                try self.targetAddress(target),
+                try self.bytesAddress(b.payload),
+            }),
+            .eq => |e| {
+                const equal = try self.callBoxyRuntime("roc_desc_eq", .i8, &.{ ptr_ty, ptr_ty, ptr_ty }, &.{
+                    try self.wordValue(e.desc),
+                    try self.bytesAddress(e.lhs),
+                    try self.bytesAddress(e.rhs),
+                });
+                try self.prepareLocalWrite(target);
+                try self.storeLocalBool(target, wip.icmp(.ne, equal, try self.intValue(.i8, 0), "") catch return error.OutOfMemory);
+            },
+            .hash => |h| {
+                // The hasher's state is its first word.
+                const seed = wip.load(.normal, .i64, try self.bytesAddress(h.hasher), LlvmBuilder.Alignment.fromByteUnits(8), "") catch return error.OutOfMemory;
+                const hashed = try self.callBoxyRuntime("roc_desc_hash", .i64, &.{ ptr_ty, .i64, ptr_ty }, &.{
+                    try self.wordValue(h.desc),
+                    seed,
+                    try self.bytesAddress(h.value),
+                });
+                _ = wip.store(.normal, hashed, try self.targetAddress(target), LlvmBuilder.Alignment.fromByteUnits(8)) catch return error.OutOfMemory;
+            },
+            .inspect => |i| _ = try self.callBoxyRuntime("roc_desc_inspect", .void, &.{ ptr_ty, ptr_ty, ptr_ty, ptr_ty }, &.{
+                try self.targetAddress(target),
+                try self.wordValue(i.desc),
+                try self.wordValue(i.names),
+                try self.bytesAddress(i.value),
+            }),
+            .call_erased => |c| {
+                const closure_ptr = try self.loadPointer(try self.bytesAddress(c.closure));
+                const fn_ptr = try self.loadPointer(closure_ptr);
+                const capture_ptr = try self.offsetPtr(closure_ptr, builtins.erased_callable.captureOffset(self.targetWordSize()));
+                const args_ptr = if (c.args) |args| try self.bytesAddress(args) else try self.nullPtr();
+                if (c.deferred) {
+                    // The pending call owns the closure reference ARC
+                    // moved or retained for it and a copy of the argument
+                    // record; an owned call's reference is passed on to the
+                    // callee as its reuse input.
+                    const usize_ty = self.ptrSizedIntType();
+                    const args_len = if (c.args) |args|
+                        if (self.localDyn(args)) |dyn|
+                            try self.loadDescField(try self.wordValue(dyn.desc), desc_size_offset)
+                        else
+                            try self.intValue(usize_ty, self.layoutByteSize(self.localLayout(args)))
+                    else
+                        try self.intValue(usize_ty, 0);
+                    try self.callBuiltinVoid(.native_callable_defer, &.{ ptr_ty, ptr_ty, ptr_ty, ptr_ty, usize_ty, .i8 }, &.{ try self.pendingCell(), fn_ptr, closure_ptr, args_ptr, args_len, try self.intValue(.i8, @intFromBool(c.reuse_closure)) });
+                } else {
+                    const ret_ptr = if (self.localDyn(target) == null and self.layoutByteSize(self.localLayout(target)) == 0)
+                        try self.nullPtr()
+                    else
+                        try self.targetAddress(target);
+                    // The runtime makes every call the callee leaves pending
+                    // before it returns. An owned call transfers the closure
+                    // allocation as the callee's reuse input.
+                    const reuse_ptr = if (c.reuse_closure) closure_ptr else try self.nullPtr();
+                    try self.callBuiltinVoid(.native_callable_call, &.{ ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty }, &.{ fn_ptr, ret_ptr, args_ptr, capture_ptr, reuse_ptr });
+                }
+                try self.emitDrivePending(c.drive, target);
+            },
+            .closure => |c| {
+                const worker = self.proc_registry.get(@backingInt(c.proc)) orelse return error.CompilationFailed;
+                // Generated code reserves no hot-reload header before an
+                // erased callable's captures.
+                if (c.reuse) |reuse| {
+                    try self.bindWord(target, try self.callBoxyRuntime("roc_desc_closure_reuse", ptr_ty, &.{ ptr_ty, ptr_ty, ptr_ty, .i8, ptr_ty, ptr_ty, ptr_ty }, &.{
+                        worker.toValue(builder),
+                        try self.bytesAddress(c.capture),
+                        try self.wordValue(reuse),
+                        try self.intValue(.i8, @intFromBool(c.reuse_unique)),
+                        try self.nullPtr(),
+                        try self.nullPtr(),
+                        try self.nullPtr(),
+                    }));
+                } else if (c.frame) |frame| {
+                    try self.bindWord(target, try self.callBoxyRuntime("roc_desc_closure_frame", ptr_ty, &.{ ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty }, &.{
+                        worker.toValue(builder),
+                        try self.bytesAddress(c.capture),
+                        try self.dynAddress(frame),
+                        try self.nullPtr(),
+                        try self.nullPtr(),
+                    }));
+                } else {
+                    try self.bindWord(target, try self.callBoxyRuntime("roc_desc_closure", ptr_ty, &.{ ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty }, &.{
+                        worker.toValue(builder),
+                        try self.bytesAddress(c.capture),
+                        try self.nullPtr(),
+                        try self.nullPtr(),
+                        try self.nullPtr(),
+                    }));
+                }
+            },
+            .view => |v| try self.bindComponentAddress(target, try self.wordValue(v.address)),
+            .adapt => |a| _ = try self.callBoxyRuntime("roc_desc_adapt", .void, &.{ ptr_ty, ptr_ty, ptr_ty }, &.{
+                try self.wordValue(a.plan),
+                try self.targetAddress(target),
+                try self.bytesAddress(a.src),
+            }),
+        }
+    }
+
+    /// The runtime list operation a list low-level a `.boxy` generic body
+    /// emits maps to.
+    fn boxyListOp(op: lir.LowLevel) ?BoxyListOp {
+        return switch (op) {
+            .dec_mul_saturated => null,
+            .list_capacity => .capacity,
+            .list_slack_unique => .slack_unique,
+            .list_owned_unique => .owned_unique,
+            .list_get_unsafe => .get_unsafe,
+            .list_append_unsafe => .append_unsafe,
+            .list_concat => .concat,
+            .list_append_range_within => .append_range_within,
+            .list_copy_range_within => .copy_range_within,
+            .list_append_range_within_unsafe => .append_range_within_unsafe,
+            .list_append_sublist => .append_sublist,
+            .list_prepend => .prepend,
+            .list_swap => .swap,
+            .list_map_can_reuse => .map_can_reuse,
+            .list_item_size_at_most => .item_size_at_most,
+            .list_map_cast_unsafe => .map_cast_unsafe,
+            .list_map_extract_unsafe, .list_move_out_unsafe => .map_extract_unsafe,
+            .list_map_write_unsafe => .map_write_unsafe,
+            .list_sublist => .sublist,
+            .list_sublist_borrowed => .sublist_borrowed,
+            .list_drop_at => .drop_at,
+            .list_replace_unsafe => .replace_unsafe,
+            .list_set => .set,
+            .list_set_in_place_unsafe => .set_in_place_unsafe,
+            .list_with_capacity => .with_capacity,
+            .list_reserve => .reserve,
+            .list_reserve_for_append => .reserve_for_append,
+            .list_clear => .clear,
+            .list_release_excess_capacity => .release_excess_capacity,
+            .list_reverse => .reverse,
+            .str_is_eq, .str_is_eq_static_small, .str_static_small_word_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_len, .list_prefetched, .list_prefetch, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_map_prepare_reuse, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => null,
+        };
+    }
+
+    /// A list operation a `.boxy` generic body emits: its last argument is
+    /// the element descriptor, and its list, element, and result operands
+    /// may be dynamic locals, read and written through their addresses.
+    fn emitDynElemLowLevel(self: *MonoLlvmCodeGen, target: LocalId, op: lir.LowLevel, args: LocalSpan, extra: lir.LIR.LowLevelExtra) Error!void {
+        const wip = self.wip orelse return error.CompilationFailed;
+        const all_args = self.store.getLocalSpan(args);
+        if (all_args.len == 0) llvmInvariantFmt("{s} with an element descriptor has no arguments", .{@tagName(op)});
+        try self.materializeLocalSpanIfDeferred(all_args);
+        const elem_desc = GuardedList.at(all_args, all_args.len - 1);
+        const list_size = RocList.word_count * self.targetWordSize();
+
+        switch (op) {
+            .dec_mul_saturated => {},
+            .list_prefetch => return,
+            .list_len => {
+                const len = try self.loadUsize(try self.offsetPtr(try self.bytesAddress(GuardedList.at(all_args, 0)), self.rocListLenOffset()));
+                try self.prepareLocalWrite(target);
+                return self.storeLocalScalar(target, self.localLayout(target), len);
+            },
+            .list_map_prepare_reuse => {
+                const src = try self.bytesAddress(GuardedList.at(all_args, 0));
+                return self.copyBytes(try self.targetAddress(target), src, list_size, self.targetPointerAlignment());
+            },
+            .str_is_eq, .str_is_eq_static_small, .str_static_small_word_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_capacity, .list_get_unsafe, .list_prefetched, .list_append_unsafe, .list_concat, .list_append_range_within, .list_copy_range_within, .list_append_range_within_unsafe, .list_append_sublist, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_slack_unique, .list_owned_unique, .list_set_in_place_unsafe, .list_with_capacity, .list_drop_at, .list_sublist, .list_sublist_borrowed, .list_set, .list_replace_unsafe, .list_swap, .list_prepend, .list_reverse, .list_reserve, .list_reserve_for_append, .list_release_excess_capacity, .list_clear, .list_map_can_reuse, .list_map_cast_unsafe, .list_map_extract_unsafe, .list_move_out_unsafe, .list_map_write_unsafe, .list_item_size_at_most, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => {},
+        }
+        const list_op = boxyListOp(op) orelse llvmInvariantFmt("low-level {s} has no element-descriptor form", .{@tagName(op)});
+        if (list_op == .map_can_reuse and !extra.interchangeable.get(self.layouts().targetUsize())) {
+            // The in-place branch is statically dead on this width.
+            try self.prepareLocalWrite(target);
+            return self.storeLocalInt(target, try self.intValue(.i8, 0), self.localLayout(target));
+        }
+
+        const abi = self.boxyAbi();
+        const req = try self.allocEntryBlockSlot(.i8, abi.requestSize(), LlvmBuilder.Alignment.fromByteUnits(8), "list_op");
+        const i32_align = LlvmBuilder.Alignment.fromByteUnits(4);
+        _ = wip.store(.normal, try self.intValue(.i32, @backingInt(list_op)), req, i32_align) catch return error.OutOfMemory;
+        _ = wip.store(.normal, try self.intValue(.i32, extra.unique_args & 3), try self.offsetPtr(req, 4), i32_align) catch return error.OutOfMemory;
+        try self.storePointer(try self.offsetPtr(req, abi.requestPointer(.elem)), try self.wordValue(elem_desc));
+        inline for (.{ .out_value, .ret_desc, .list, .list2, .element }) |field| {
+            try self.storePointer(try self.offsetPtr(req, abi.requestPointer(field)), try self.nullPtr());
+        }
+
+        const Operands = struct { list: ?u32 = 0, list2: ?u32 = null, element: ?u32 = null, n: [3]?u32 = .{ null, null, null } };
+        const operands: Operands = switch (list_op) {
+            .capacity, .slack_unique, .owned_unique, .map_can_reuse, .map_cast_unsafe, .clear, .release_excess_capacity, .reverse => .{},
+            .get_unsafe, .map_extract_unsafe, .item_size_at_most, .drop_at, .reserve, .reserve_for_append => .{ .n = .{ 1, null, null } },
+            .append_unsafe, .prepend => .{ .element = 1 },
+            .concat => .{ .list2 = 1 },
+            .append_range_within, .append_range_within_unsafe, .swap => .{ .n = .{ 1, 2, null } },
+            .copy_range_within => .{ .n = .{ 1, 2, 3 } },
+            .append_sublist => .{ .list2 = 1, .n = .{ 2, 3, null } },
+            .map_write_unsafe, .replace_unsafe, .set, .set_in_place_unsafe => .{ .element = 2, .n = .{ 1, null, null } },
+            .with_capacity => .{ .list = null, .n = .{ 0, null, null } },
+            // The `{ len, start }` record argument is read below.
+            .sublist, .sublist_borrowed => .{},
+        };
+        inline for (.{ "list", "list2", "element" }) |field| {
+            if (@field(operands, field)) |index| {
+                try self.storePointer(try self.offsetPtr(req, abi.requestPointer(@field(BoxyAbi.RequestPointer, field))), try self.bytesAddress(GuardedList.at(all_args, index)));
+            }
+        }
+        const n_align = LlvmBuilder.Alignment.fromByteUnits(8);
+        for (operands.n, 0..) |maybe_index, n| {
+            const index = maybe_index orelse continue;
+            const value = try self.loadLocalScalar(GuardedList.at(all_args, index), .u64);
+            _ = wip.store(.normal, value, try self.offsetPtr(req, abi.requestN() + @as(u32, @intCast(n * 8))), n_align) catch return error.OutOfMemory;
+        }
+        if (list_op == .sublist or list_op == .sublist_borrowed) {
+            const record = GuardedList.at(all_args, 1);
+            const record_layout = self.layoutValue(self.localLayout(record));
+            if (record_layout.tag != .struct_) llvmInvariantFmt("list_sublist's second argument is not a {{ len, start }} record", .{});
+            const record_idx = record_layout.getStruct().idx;
+            const record_ptr = try self.bytesAddress(record);
+            const len_ptr = try self.offsetPtr(record_ptr, self.layouts().getStructFieldOffsetByOriginalIndex(record_idx, 0));
+            const start_ptr = try self.offsetPtr(record_ptr, self.layouts().getStructFieldOffsetByOriginalIndex(record_idx, 1));
+            const start = wip.load(.normal, .i64, start_ptr, n_align, "") catch return error.OutOfMemory;
+            const len = wip.load(.normal, .i64, len_ptr, n_align, "") catch return error.OutOfMemory;
+            _ = wip.store(.normal, start, try self.offsetPtr(req, abi.requestN()), n_align) catch return error.OutOfMemory;
+            _ = wip.store(.normal, len, try self.offsetPtr(req, abi.requestN() + 8), n_align) catch return error.OutOfMemory;
+        }
+
+        // An element, or a dynamic record, is written straight to its target;
+        // every other result to fresh storage first.
+        const dynamic_target = self.localDyn(target) != null;
+        const direct = list_op == .get_unsafe or list_op == .map_extract_unsafe or (list_op == .replace_unsafe and dynamic_target);
+        const staged: ?LlvmBuilder.Value = if (direct) null else blk: {
+            const size: u32 = if (dynamic_target) list_size else self.layoutByteSize(self.localLayout(target));
+            break :blk try self.allocEntryBlockSlot(.i8, @max(size, 1), LlvmBuilder.Alignment.fromByteUnits(collections.max_roc_alignment.toByteUnits()), "list_op_out");
+        };
+        const out = staged orelse try self.targetAddress(target);
+        try self.storePointer(try self.offsetPtr(req, abi.requestPointer(.out)), out);
+        if (list_op == .replace_unsafe) {
+            if (dynamic_target) {
+                try self.storePointer(try self.offsetPtr(req, abi.requestPointer(.ret_desc)), try self.wordValue(self.localDyn(target).?.desc));
+            } else {
+                const record_layout = self.layoutValue(self.localLayout(target));
+                if (record_layout.tag != .struct_) llvmInvariantFmt("list_replace_unsafe result is not a record", .{});
+                const record_idx = record_layout.getStruct().idx;
+                const first = self.layoutValue(self.layouts().getStructFieldLayoutByOriginalIndex(record_idx, 0));
+                const first_is_list = first.tag == .list or first.tag == .list_of_zst;
+                const first_offset = self.layouts().getStructFieldOffsetByOriginalIndex(record_idx, 0);
+                const second_offset = self.layouts().getStructFieldOffsetByOriginalIndex(record_idx, 1);
+                try self.storePointer(try self.offsetPtr(req, abi.requestPointer(.out)), try self.offsetPtr(out, if (first_is_list) first_offset else second_offset));
+                try self.storePointer(try self.offsetPtr(req, abi.requestPointer(.out_value)), try self.offsetPtr(out, if (first_is_list) second_offset else first_offset));
+            }
+        }
+
+        _ = try self.callBoxyRuntime("roc_desc_list_op", .void, &.{try self.ptrType()}, &.{req});
+
+        const result = staged orelse return;
+        if (dynamic_target) {
+            // A list result of a dynamic target: move the list's words into
+            // its storage.
+            return self.copyBytes(try self.targetAddress(target), result, list_size, self.targetPointerAlignment());
+        }
+        try self.prepareLocalWrite(target);
+        const target_layout = self.localLayout(target);
+        try self.defineLocalFromMemory(target, result, self.layoutDataSize(target_layout), self.alignmentForLayout(target_layout));
+    }
+
+    /// Bind the parameters of a procedure entered through the uniform
+    /// erased-callable ABI as a `.boxy` worker receives it
+    /// (`ProcAbi.erased_record`): its dynamic result is the result pointer,
+    /// its one explicit parameter is the argument record (a dynamic
+    /// parameter is that record's address), its capture parameter holds
+    /// the capture pointer, and its reuse parameter the transferred
+    /// allocation.
+    fn bindErasedRecordParams(self: *MonoLlvmCodeGen, proc: LirProcSpec) Error!void {
+        const ret_ptr = self.ret_ptr_arg orelse return error.CompilationFailed;
+        const args_ptr = self.args_ptr_arg orelse return error.CompilationFailed;
+        const capture_ptr = self.capture_ptr_arg orelse return error.CompilationFailed;
+        if (proc.dyn_result.get()) |result| try self.storePointer(self.slot(result).ptr, ret_ptr);
+        const capture_param = proc.erased_capture_arg.get() orelse llvmInvariantFmt("erased_record proc has no capture parameter", .{});
+        const params = self.store.getLocalSpan(proc.args);
+        var explicit_count: usize = 0;
+        for (0..params.len) |i| {
+            const param = GuardedList.at(params, i);
+            if (param == capture_param) {
+                try self.storePointer(self.slot(param).ptr, capture_ptr);
+                continue;
+            }
+            if (proc.erased_reuse_arg != .none and param == proc.erased_reuse_arg.get().?) {
+                try self.storePointer(self.slot(param).ptr, self.reuse_ptr_arg orelse return error.CompilationFailed);
+                continue;
+            }
+            explicit_count += 1;
+            if (self.localDyn(param) != null) {
+                try self.storePointer(self.slot(param).ptr, args_ptr);
+                continue;
+            }
+            const param_layout = self.localLayout(param);
+            if (self.layoutByteSize(param_layout) == 0) continue;
+            try self.defineLocalFromMemory(param, args_ptr, self.layoutDataSize(param_layout), self.alignmentForLayout(param_layout));
+        }
+        if (explicit_count > 1) llvmInvariantFmt("erased_record proc has {d} explicit parameters", .{explicit_count});
+    }
+
     fn emitExplicitRcStmt(
         self: *MonoLlvmCodeGen,
         helper: lir.LIR.RcHelper,
-        op: layout.RcOp,
         local: LocalId,
         count: u32,
         atomicity: RcAtomicity,
     ) Error!void {
-        switch (helper) {
-            .concrete => |helper_key| try self.emitConcreteRcForLocal(helper_key, local, count, atomicity),
-            .boxy => |desc| {
-                const ptr_ty = try self.ptrType();
-                try self.callBoxyVoid(
-                    "roc_boxy_drop",
-                    &.{ ptr_ty, .i32, ptr_ty, .i8, .i32, .i8 },
-                    &.{
-                        try self.boxyValuePtr(local),
-                        try self.boxyInt(.i32, @backingInt(self.localLayout(local))),
-                        try self.resolveBoxyDesc(desc),
-                        try self.boxyInt(.i8, @backingInt(op)),
-                        try self.boxyInt(.i32, count),
-                        try self.boxyInt(.i8, @backingInt(atomicity)),
-                    },
-                );
-            },
-        }
+        try self.emitConcreteRcForLocal(helper.concrete, local, count, atomicity);
     }
 
     /// Byte size of the shared scratch slot for RC-helper arguments; values
     /// wider than this pass their own slot pointer as before.
     const rc_arg_scratch_size = 64;
+
+    fn rcUsesLocalSlot(size: u32) bool {
+        return size > rc_arg_scratch_size;
+    }
 
     fn emitRcForLocal(self: *MonoLlvmCodeGen, op: layout.RcOp, local: LocalId, count: u32, atomicity: RcAtomicity) Error!void {
         const slot_v = self.slot(local);
@@ -12261,6 +13312,7 @@ pub const MonoLlvmCodeGen = struct {
                 .free,
                 => self.clearDeferredStrCapture(local),
                 .host_drop => llvmInvariantFmt("RC statement used a host-shaped drop adapter", .{}),
+                .decref_queued => llvmInvariantFmt("RC statement used a queued drop helper", .{}),
             }
             return;
         }
@@ -12271,7 +13323,7 @@ pub const MonoLlvmCodeGen = struct {
         // hot iteration. Copying into a shared per-function scratch slot at
         // the call site keeps those stores next to the (usually cold) call,
         // and the helpers only read through the pointer.
-        const rc_ptr = if (slot_v.size <= rc_arg_scratch_size) blk: {
+        const rc_ptr = if (!rcUsesLocalSlot(slot_v.size)) blk: {
             if (self.rc_arg_scratch == null) {
                 self.rc_arg_scratch = try self.allocEntryBlockSlot(
                     .i8,
@@ -12293,10 +13345,10 @@ pub const MonoLlvmCodeGen = struct {
         try self.emitRcHelperCall(helper_key, atomicity, rc_ptr, count_value);
     }
 
-    /// Backend cache key for one generated RC helper. `HelperKey.encode` packs
-    /// the op into bits 32..33, so the atomicity bit goes above it.
+    /// Backend cache key for one generated RC helper. `HelperKey.encode` uses
+    /// its low `encoded_bits` bits, so the atomicity bit goes above them.
     fn rcHelperCacheKey(helper_key: layout.RcHelperKey, atomicity: RcAtomicity) u64 {
-        return helper_key.encode() | (@as(u64, @backingInt(atomicity)) << 34);
+        return helper_key.encode() | (@as(u64, @backingInt(atomicity)) << layout.RcHelperKey.encoded_bits);
     }
 
     fn staticDataRequiresRcHelper(
@@ -12323,7 +13375,7 @@ pub const MonoLlvmCodeGen = struct {
         const roles = layout.rc_helper.abiParams(op);
         for (roles, 0..) |role, i| {
             buf[i] = switch (role) {
-                .value_ptr, .ops_ptr => ptr_ty,
+                .value_ptr, .ops_ptr, .drop_queue => ptr_ty,
                 .count => self.ptrSizedIntType(),
             };
         }
@@ -12352,15 +13404,6 @@ pub const MonoLlvmCodeGen = struct {
             const symbol = layout.rc_helper.symbolName(self.allocator, self.layout_store.?, helper_key, .atomic) catch return error.OutOfMemory;
             defer self.allocator.free(symbol);
             break :blk builder.strtabStringFmt("{s}{s}", .{ self.static_symbol_prefix, symbol }) catch return error.OutOfMemory;
-        } else if (self.object_cache_pack) blk: {
-            // A pack's object is the same however the program lowering its
-            // code numbered its layouts, so its helpers are named by content.
-            const symbol = layout.rc_helper.symbolName(self.allocator, self.layout_store.?, helper_key, switch (atomicity) {
-                .atomic => .atomic,
-                .single_thread => .single_thread,
-            }) catch return error.OutOfMemory;
-            defer self.allocator.free(symbol);
-            break :blk builder.strtabStringFmt("roc_llvm_{s}", .{symbol}) catch return error.OutOfMemory;
         } else builder.strtabStringFmt("roc_llvm_rc_{s}_{d}{s}", .{
             @tagName(helper_key.op),
             @backingInt(helper_key.layout_idx),
@@ -12370,7 +13413,7 @@ pub const MonoLlvmCodeGen = struct {
             },
         }) catch return error.OutOfMemory;
         const func = builder.addFunction(fn_ty, fn_name, .default) catch return error.OutOfMemory;
-        const helper_exported = is_static_data_helper and !self.object_cache_pack;
+        const helper_exported = is_static_data_helper;
         func.setLinkage(if (helper_exported) .external else .internal, builder);
         if (helper_exported and self.target.os.tag == .windows) {
             func.ptrConst(builder).global.setDllStorageClass(.dllexport, builder);
@@ -12380,7 +13423,7 @@ pub const MonoLlvmCodeGen = struct {
         try self.addGeneratedFunctionStackProbeAttrs(&attrs);
         switch (helper_key.op) {
             .incref => {},
-            .decref, .free, .host_drop => {
+            .decref, .free, .host_drop, .decref_queued => {
                 // Drop/free helpers include the recursive teardown code for a layout.
                 // Keeping them out of line prevents LLVM from cloning large cleanup
                 // trees into hot callers such as generated parsers. This does not
@@ -12430,23 +13473,21 @@ pub const MonoLlvmCodeGen = struct {
 
         const outer_wip = self.wip;
         const outer_rc_scratch = self.rc_arg_scratch;
+        const outer_rc_queue = self.rc_queue_arg;
         const outer_ret = self.ret_ptr_arg;
         const outer_args = self.args_ptr_arg;
         const outer_capture = self.capture_ptr_arg;
         const outer_reuse = self.reuse_ptr_arg;
-        const outer_ret_desc_ptr = self.ret_desc_ptr_arg;
-        const outer_runtime_ret_desc = self.current_runtime_ret_desc;
         const outer_ret_layout = self.current_ret_layout;
         const outer_slots = self.local_slots;
         defer {
             self.wip = outer_wip;
             self.rc_arg_scratch = outer_rc_scratch;
+            self.rc_queue_arg = outer_rc_queue;
             self.ret_ptr_arg = outer_ret;
             self.args_ptr_arg = outer_args;
             self.capture_ptr_arg = outer_capture;
             self.reuse_ptr_arg = outer_reuse;
-            self.ret_desc_ptr_arg = outer_ret_desc_ptr;
-            self.current_runtime_ret_desc = outer_runtime_ret_desc;
             self.current_ret_layout = outer_ret_layout;
             self.local_slots = outer_slots;
         }
@@ -12455,12 +13496,11 @@ pub const MonoLlvmCodeGen = struct {
         defer wip.deinit();
         self.wip = &wip;
         self.rc_arg_scratch = null;
+        self.rc_queue_arg = if (helper_key.op == .decref_queued) wip.arg(1) else null;
         self.ret_ptr_arg = null;
         self.args_ptr_arg = null;
         self.capture_ptr_arg = null;
         self.reuse_ptr_arg = null;
-        self.ret_desc_ptr_arg = null;
-        self.current_runtime_ret_desc = null;
         self.current_ret_layout = .zst;
         self.local_slots = &.{};
 
@@ -12468,13 +13508,18 @@ pub const MonoLlvmCodeGen = struct {
         const body = wip.block(0, "rc_body") catch return error.OutOfMemory;
         const done = wip.block(0, "rc_done") catch return error.OutOfMemory;
         wip.cursor = .{ .block = entry };
+        // Teardown recurses through the structure it frees; an increment
+        // only reaches the refcounts the value holds directly, so it never
+        // lies on a cycle.
+        if (self.stack_checks and helper_key.op != .incref) try self.emitStackCheck(func);
 
         const value_ptr = wip.arg(0);
         const count_value: ?LlvmBuilder.Value = switch (helper_key.op) {
             .incref => wip.arg(1),
             // A `host_drop` adapter's second argument is the published on-drop
-            // ABI's ops slot, which the generated body ignores.
-            .decref, .free, .host_drop => null,
+            // ABI's ops slot, which the generated body ignores, and a
+            // `decref_queued` helper's is its drop queue (`rc_queue_arg`).
+            .decref, .free, .host_drop, .decref_queued => null,
         };
         const is_null = wip.icmp(.eq, value_ptr, builder.nullValue(try self.ptrType()) catch return error.OutOfMemory, "") catch return error.OutOfMemory;
         _ = wip.brCond(is_null, done, body, .else_likely) catch return error.OutOfMemory;
@@ -12509,6 +13554,10 @@ pub const MonoLlvmCodeGen = struct {
             .box_incref => try self.emitRcHelperBoxIncref(value_ptr, count_value.?, atomicity),
             .box_decref => |box_plan| try self.emitRcHelperBoxDrop(box_plan, value_ptr, atomicity, LowLevelBuiltins.rcHelper(.box_decref, tableAtomicity(atomicity))),
             .box_free => |box_plan| try self.emitRcHelperBoxDrop(box_plan, value_ptr, atomicity, LowLevelBuiltins.rcHelper(.box_free, .atomic)),
+            .list_decref_queued => |list_plan| try self.emitRcHelperQueuedListDrop(list_plan, value_ptr, atomicity, queuedDropMode(atomicity)),
+            .list_free_queued => |list_plan| try self.emitRcHelperQueuedListDrop(list_plan, value_ptr, atomicity, .free),
+            .box_decref_queued => |box_plan| try self.emitRcHelperQueuedBoxDrop(box_plan, value_ptr, atomicity, queuedDropMode(atomicity)),
+            .box_free_queued => |box_plan| try self.emitRcHelperQueuedBoxDrop(box_plan, value_ptr, atomicity, .free),
             .erased_callable_incref => try self.emitRcHelperErasedCallableIncref(value_ptr, count_value.?, atomicity),
             .erased_callable_decref => try self.emitRcHelperErasedCallableDrop(value_ptr, LowLevelBuiltins.rcHelper(.erased_callable_decref, tableAtomicity(atomicity))),
             .erased_callable_free => try self.emitRcHelperErasedCallableDrop(value_ptr, LowLevelBuiltins.rcHelper(.erased_callable_free, .atomic)),
@@ -12526,8 +13575,63 @@ pub const MonoLlvmCodeGen = struct {
         switch (helper_key.op) {
             .incref => _ = try self.callFunctionIndex(func, &.{ value_ptr, count_value.? }, false),
             .decref, .free => _ = try self.callFunctionIndex(func, &.{value_ptr}, false),
+            .decref_queued => _ = try self.callFunctionIndex(func, &.{ value_ptr, try self.rcQueueValue() }, false),
             .host_drop => llvmInvariantFmt("RC statement used a host-shaped drop adapter", .{}),
         }
+    }
+
+    /// The queue a helper passes to a `decref_queued` child or a queued
+    /// teardown: the one it received, or null in a helper that received none.
+    fn rcQueueValue(self: *MonoLlvmCodeGen) Error!LlvmBuilder.Value {
+        if (self.rc_queue_arg) |queue| return queue;
+        const builder = self.builder orelse return error.CompilationFailed;
+        return builder.nullValue(try self.ptrType()) catch return error.OutOfMemory;
+    }
+
+    fn queuedDropMode(atomicity: RcAtomicity) builtins.utils.DropMode {
+        return switch (atomicity) {
+            .atomic => .decref_atomic,
+            .single_thread => .decref_single_thread,
+        };
+    }
+
+    /// Drop a list on a cycle of its type through the queued teardown
+    /// builtin (`builtins.utils.DropQueue`). The builtin takes the list by
+    /// address, which is the helper's value pointer.
+    fn emitRcHelperQueuedListDrop(self: *MonoLlvmCodeGen, list_plan: layout.RcQueuedListPlan, value_ptr: LlvmBuilder.Value, atomicity: RcAtomicity, mode: builtins.utils.DropMode) Error!void {
+        const builder = self.builder orelse return error.CompilationFailed;
+        const child_fn = try self.declareRefcountedRcHelper(list_plan.child, atomicity);
+        try self.callBuiltinVoid(
+            .list_drop_queued,
+            &.{ try self.ptrType(), .i32, self.ptrSizedIntType(), try self.ptrType(), try self.ptrType(), .i32 },
+            &.{
+                value_ptr,
+                builder.intValue(.i32, list_plan.elem_alignment) catch return error.OutOfMemory,
+                builder.intValue(self.ptrSizedIntType(), list_plan.elem_width) catch return error.OutOfMemory,
+                child_fn.toValue(builder),
+                try self.rcQueueValue(),
+                builder.intValue(.i32, @backingInt(mode)) catch return error.OutOfMemory,
+            },
+        );
+    }
+
+    /// Drop a box on a cycle of its type through the queued teardown
+    /// builtin (`builtins.utils.DropQueue`).
+    fn emitRcHelperQueuedBoxDrop(self: *MonoLlvmCodeGen, box_plan: layout.RcQueuedBoxPlan, value_ptr: LlvmBuilder.Value, atomicity: RcAtomicity, mode: builtins.utils.DropMode) Error!void {
+        const builder = self.builder orelse return error.CompilationFailed;
+        const payload_ptr = try self.loadPointer(value_ptr);
+        const child_fn = try self.declareRefcountedRcHelper(box_plan.child, atomicity);
+        try self.callBuiltinVoid(
+            .box_drop_queued,
+            &.{ try self.ptrType(), .i32, try self.ptrType(), try self.ptrType(), .i32 },
+            &.{
+                payload_ptr,
+                builder.intValue(.i32, box_plan.elem_alignment) catch return error.OutOfMemory,
+                child_fn.toValue(builder),
+                try self.rcQueueValue(),
+                builder.intValue(.i32, @backingInt(mode)) catch return error.OutOfMemory,
+            },
+        );
     }
 
     fn loadStrDataPtrForRc(self: *MonoLlvmCodeGen, value_ptr: LlvmBuilder.Value) Error!LlvmBuilder.Value {
@@ -12664,9 +13768,6 @@ pub const MonoLlvmCodeGen = struct {
 
     fn emitRcHelperErasedCallableIncref(self: *MonoLlvmCodeGen, value_ptr: LlvmBuilder.Value, count_value: LlvmBuilder.Value, atomicity: RcAtomicity) Error!void {
         const payload_ptr = try self.loadPointer(value_ptr);
-        // An erased-callable incref is a plain data-pointer incref on the
-        // payload allocation, so the single-thread mode uses the data-pointer
-        // entry directly.
         try self.callBuiltinVoid(
             LowLevelBuiltins.rcHelper(.erased_callable_incref, tableAtomicity(atomicity)),
             &.{ try self.ptrType(), self.ptrSizedIntType() },
@@ -12810,10 +13911,6 @@ pub const MonoLlvmCodeGen = struct {
 
     fn layouts(self: *MonoLlvmCodeGen) *const layout.Store {
         return self.layout_store orelse invariant("{s}", .{"LLVM codegen missing layout_store"});
-    }
-
-    fn boxyAwareBuiltinListAbi(self: *MonoLlvmCodeGen, list_layout: layout.Idx) layout.Store.BuiltinListAbi {
-        return self.layouts().builtinListAbi(list_layout);
     }
 
     fn layoutValue(self: *MonoLlvmCodeGen, layout_idx: layout.Idx) layout.Layout {
@@ -13036,11 +14133,12 @@ pub const MonoLlvmCodeGen = struct {
         if (wip.strip) return;
         const scope = self.current_subprogram.unwrap() orelse return;
         // The variable belongs to the physical procedure, so its location
-        // does too, whatever inline scope the defining statement is in.
+        // does too, whatever inline scope or other file's block the defining
+        // statement is in.
         const previous_debug_location = wip.debug_location;
         defer wip.debug_location = previous_debug_location;
         const line = switch (previous_debug_location) {
-            .location => |location| if (location.inlined_at.unwrap() == null) location.line else self.current_proc_line,
+            .location => |location| if (location.inlined_at.unwrap() == null and location.scope == scope.toOptional()) location.line else self.current_proc_line,
             .no_location => self.current_proc_line,
         };
         wip.debug_location = .{ .location = .{
@@ -13540,35 +14638,21 @@ pub const MonoLlvmCodeGen = struct {
         try self.storeListCapacity(ptr, builder.intValue(self.ptrSizedIntType(), cap) catch return error.OutOfMemory);
     }
 
-    fn entrypointParamSlotSize(self: *MonoLlvmCodeGen, layout_idx: layout.Idx) u32 {
-        const runtime_layout_idx = self.layouts().runtimeRepresentationLayoutIdx(layout_idx);
-        if (runtime_layout_idx == .str) return self.rocStrSize();
-        if (runtime_layout_idx == .i128 or runtime_layout_idx == .u128 or runtime_layout_idx == .dec) return 16;
-        const layout_val = self.layoutValue(runtime_layout_idx);
-        const size = self.layoutByteSize(runtime_layout_idx);
-        if (layout_val.tag == .zst or size == 0) return 0;
-        // Internal Roc procedure arguments use fixed-size slots in a shared
-        // byte buffer. A vector occupies its full 16-byte value; rounding it
-        // down to the ordinary scalar slot size makes the following argument
-        // overlap the vector's upper half.
-        if (layout_val.tag == .scalar and layout_val.getScalar().tag == .vector) return 16;
-        if (layout_val.tag == .list or layout_val.tag == .list_of_zst) return RocList.word_count * @sizeOf(u64);
-        if (layout_val.tag == .struct_ or layout_val.tag == .tag_union) {
-            if (size > 8) return @intCast(std.mem.alignForward(u32, size, 8));
-        }
-        return 8;
-    }
-
     fn computeArgOffsets(self: *MonoLlvmCodeGen, arg_layouts: []const layout.Idx, rounded_slots: bool) Error![]u32 {
+        const offsets = try self.allocator.alloc(u32, arg_layouts.len);
+        errdefer self.allocator.free(offsets);
+        if (rounded_slots) {
+            layout.entrypoint_args.computeOffsets(self.layouts(), arg_layouts, offsets);
+            return offsets;
+        }
         const ordered = try self.allocator.alloc(ArgOrder, arg_layouts.len);
         defer self.allocator.free(ordered);
-        const offsets = try self.allocator.alloc(u32, arg_layouts.len);
         for (arg_layouts, 0..) |arg_layout, i| {
             const sa = self.sizeAlignOf(arg_layout);
             ordered[i] = .{
                 .index = i,
                 .alignment = @intCast(@max(sa.alignment.toByteUnits(), 1)),
-                .size = if (rounded_slots) self.entrypointParamSlotSize(arg_layout) else sa.size,
+                .size = sa.size,
             };
         }
         const SortCtx = struct {
@@ -13593,7 +14677,7 @@ pub const MonoLlvmCodeGen = struct {
         defer self.allocator.free(offsets);
         var total: u32 = 0;
         for (arg_layouts, offsets) |arg_layout, offset| {
-            const slot_size = if (rounded_slots) self.entrypointParamSlotSize(arg_layout) else self.layoutByteSize(arg_layout);
+            const slot_size = if (rounded_slots) layout.entrypoint_args.slotSize(self.layouts(), arg_layout) else self.layoutByteSize(arg_layout);
             total = @max(total, offset + slot_size);
         }
         return @max(total, 8);
@@ -13658,7 +14742,7 @@ pub const MonoLlvmCodeGen = struct {
         } else if (arch == .wasm32) {
             // WebAssembly 1.0 has no vector values, so a target without
             // simd128 passes vectors by lane, as the other backends do.
-            return if (std.Target.wasm.featureSetHas(self.target.cpu.features, .simd128)) .wasm32 else .wasm32v1;
+            return if (self.isWasmSimd()) .wasm32 else .wasm32v1;
         } else if (arch == .wasm64) {
             return .wasm64;
         } else {
@@ -13715,7 +14799,7 @@ pub const MonoLlvmCodeGen = struct {
                 .frac => direct_idx == .dec,
                 .vector, .opaque_ptr, .str => false,
             },
-            .tag_union, .box, .box_of_zst, .erased_box, .ptr => false,
+            .tag_union, .box, .box_of_zst, .ptr, .dynamic => false,
             .list, .list_of_zst, .struct_, .closure, .erased_callable, .zst, .hole => direct_idx.isSigned(),
         };
     }
@@ -13865,9 +14949,10 @@ pub const MonoLlvmCodeGen = struct {
         }
     }
 
-    /// The most register pieces a scalar splits into: a 16-byte value in
-    /// 8-byte pieces.
-    const max_scalar_pieces = 2;
+    /// The most register pieces a scalar splits into: a 16-byte vector of
+    /// 1-byte lanes, which the WebAssembly 1.0 C ABI passes one lane per
+    /// parameter.
+    const max_scalar_pieces = 16;
 
     /// The memory-typed scalar a register-passed parameter arrives as,
     /// consuming its parameters from `param_cursor`.
@@ -14091,7 +15176,10 @@ pub const MonoLlvmCodeGen = struct {
         if (!std.mem.eql(u8, self.store.getString(hosted.symbol), shim_symbols.roc_default_echo_line)) return false;
 
         switch (self.target.os.tag) {
-            .linux, .macos, .windows, .freebsd, .netbsd => {},
+            .linux, .freebsd, .netbsd => {},
+            // Without a system call ABI to inline, the line goes through the
+            // `roc_default_echo_line` the default platform's runtime exports.
+            .macos, .windows => return false,
             .freestanding, .wiiu, .@"switch", .gba, .psx, .tios, .ashetos, .other, .contiki, .fuchsia, .hermit, .managarm, .haiku, .hurd, .illumos, .plan9, .rtems, .serenity, .dragonfly, .openbsd, .driverkit, .ios, .maccatalyst, .tvos, .visionos, .watchos, .uefi, .@"3ds", .ps3, .ps4, .ps5, .psp, .vita, .emscripten, .wasi, .amdhsa, .amdpal, .cuda, .mesa3d, .nvcl, .opencl, .opengl, .vulkan => return error.CompilationFailed,
         }
         if (arg_ptrs.len != 1 or arg_layouts.len != 1 or arg_layouts[0] != .str or ret_layout != .zst) {
@@ -14133,33 +15221,9 @@ pub const MonoLlvmCodeGen = struct {
         switch (self.target.os.tag) {
             .linux => try self.emitLinuxWriteStdout(ptr, len),
             .freebsd, .netbsd => try self.emitX86_64WriteStdout(ptr, len, 4),
-            .macos, .windows => try self.emitCWriteStdout(ptr, len),
+            .macos, .windows => unreachable, // emitDefaultPlatformHostedCall leaves these to the hosted call
             .freestanding, .wiiu, .@"switch", .gba, .psx, .tios, .ashetos, .other, .contiki, .fuchsia, .hermit, .managarm, .haiku, .hurd, .illumos, .plan9, .rtems, .serenity, .dragonfly, .openbsd, .driverkit, .ios, .maccatalyst, .tvos, .visionos, .watchos, .uefi, .@"3ds", .ps3, .ps4, .ps5, .psp, .vita, .emscripten, .wasi, .amdhsa, .amdpal, .cuda, .mesa3d, .nvcl, .opencl, .opengl, .vulkan => return error.CompilationFailed,
         }
-    }
-
-    fn emitCWriteStdout(self: *MonoLlvmCodeGen, ptr: LlvmBuilder.Value, len: LlvmBuilder.Value) Error!void {
-        const builder, const wip = try self.builderAndWip();
-        const ptr_ty = try self.ptrType();
-        const len_ty: LlvmBuilder.Type = if (self.target.os.tag == .windows) .i32 else self.ptrSizedIntType();
-        const ret_ty: LlvmBuilder.Type = if (self.target.os.tag == .windows) .i32 else self.ptrSizedIntType();
-        const symbol = if (self.target.os.tag == .windows) "_write" else "write";
-        const fn_ty = builder.fnType(ret_ty, &.{ .i32, ptr_ty, len_ty }, .normal) catch return error.OutOfMemory;
-        const write_fn = try self.declareExternSymbol(symbol, fn_ty);
-
-        _ = wip.call(
-            .normal,
-            .ccc,
-            .none,
-            fn_ty,
-            write_fn.toValue(builder),
-            &.{
-                builder.intValue(.i32, 1) catch return error.OutOfMemory,
-                ptr,
-                try self.coerceScalar(len, len_ty, false),
-            },
-            "",
-        ) catch return error.OutOfMemory;
     }
 
     fn emitLinuxWriteStdout(self: *MonoLlvmCodeGen, ptr: LlvmBuilder.Value, len: LlvmBuilder.Value) Error!void {
@@ -14519,15 +15583,6 @@ pub const MonoLlvmCodeGen = struct {
         return func;
     }
 
-    /// The COMDAT for a weak definition an object-cache pack shares with other
-    /// packs: one `any` group under the definition's own name, so the link
-    /// keeps one copy and discards the others whole. Mach-O has no COMDATs; its
-    /// linker coalesces weak definitions without one.
-    fn packComdat(self: *const MonoLlvmCodeGen, builder: *LlvmBuilder, name: LlvmBuilder.StrtabString) Error!LlvmBuilder.Comdat.Index {
-        if (self.target.ofmt == .macho) return .none;
-        return builder.addComdat(name, .any) catch return error.OutOfMemory;
-    }
-
     /// The linkage of a reference to a host-provided function. Weak linkage
     /// breaks the app/host reference cycle: the symbol resolves at the end of
     /// the link against whichever host object defines it. COFF has no
@@ -14582,6 +15637,7 @@ pub const MonoLlvmCodeGen = struct {
 
     fn finishCurrentWipFunction(self: *MonoLlvmCodeGen) Error!void {
         const wip = self.wip orelse return error.CompilationFailed;
+        try self.finishSharedCrashes();
 
         for (wip.blocks.items, 0..) |*block, block_idx| {
             if (block.instructions.items.len == 0 or !block.instructions.items[block.instructions.items.len - 1].isTerminatorWip(wip)) {
@@ -14592,9 +15648,15 @@ pub const MonoLlvmCodeGen = struct {
 
         for (wip.blocks.items, 0..) |*block, block_idx| {
             for (block.instructions.items) |instruction| {
-                const tag = wip.instructions.get(@backingInt(instruction)).tag;
+                const inst = wip.instructions.get(@backingInt(instruction));
+                const tag = inst.tag;
                 if (builtin.mode == .debug and block_idx != 0) {
-                    if (tag == .alloca or tag == .@"alloca inalloca") {
+                    // A procedure's dynamic frame region is sized by its
+                    // descriptors, so its alloca follows their reads; a
+                    // fixed-size alloca belongs in the entry block.
+                    const fixed_size = (tag == .alloca or tag == .@"alloca inalloca") and
+                        wip.extraData(LlvmBuilder.Function.Instruction.Alloca, inst.data).len.toConst() != null;
+                    if (fixed_size) {
                         const builder = self.builder orelse return error.CompilationFailed;
                         const instruction_index = @backingInt(instruction);
                         const instruction_name = if (wip.strip)
@@ -14743,7 +15805,7 @@ test "LLVM erased capture and reuse parameters may alias" {
         .ret_layout = .zst,
         .abi = .erased_callable,
     }, .none);
-    var codegen = MonoLlvmCodeGen.init(allocator, &store, &.{}, &.{}, &.{});
+    var codegen = MonoLlvmCodeGen.init(allocator, &store);
     defer codegen.deinit();
     codegen.proc_symbol_mode = .lir_symbol;
     var builder = try codegen.createBuilder("erased_aliasing");
@@ -14780,7 +15842,7 @@ test "LLVM crash exits trap on every target and result type" {
     defer store.deinit();
     inline for (.{ std.Target.Cpu.Arch.aarch64, .x86_64 }) |arch| {
         const target = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = arch, .os_tag = .linux });
-        var codegen = MonoLlvmCodeGen.initForLinkedObject(allocator, &store, &.{}, &.{}, &.{}, target);
+        var codegen = MonoLlvmCodeGen.initForLinkedObject(allocator, &store, target);
         defer codegen.deinit();
         var builder = try codegen.createBuilder("crash_exits");
         defer builder.deinit();
@@ -14837,7 +15899,7 @@ test "LLVM fixed stack slots dominate entry and loop uses" {
     const byte_alignment = LlvmBuilder.Alignment.fromByteUnits(@alignOf(u8));
     var store = lir.LirStore.init(allocator);
     defer store.deinit();
-    var codegen = MonoLlvmCodeGen.init(allocator, &store, &.{}, &.{}, &.{});
+    var codegen = MonoLlvmCodeGen.init(allocator, &store);
     defer codegen.deinit();
     var builder = try codegen.createBuilder("stack_slots");
     defer builder.deinit();
@@ -14893,11 +15955,11 @@ test "issue 11132: scratch clearing follows proc inventories and survives module
             .identity = lir.LIR.ProcIdentity.forTest(2),
             .args = args,
             .frame_locals = args,
-            .body = body,
+            .body = .some(body),
             .ret_layout = .i64,
         }, .none);
     }
-    var codegen = MonoLlvmCodeGen.initForLinkedObject(gpa, &store, &.{}, &.{}, &.{}, builtin.target);
+    var codegen = MonoLlvmCodeGen.initForLinkedObject(gpa, &store, builtin.target);
     defer codegen.deinit();
     codegen.layout_store = &layouts;
 
@@ -14936,7 +15998,7 @@ test "issue 11132: scratch allocation failure and store growth initialize only n
     _ = try store.addLocal(.{ .layout_idx = .str });
     // Fail the slot table allocation.
     var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
-    var codegen = MonoLlvmCodeGen.init(failing.allocator(), &store, &.{}, &.{}, &.{});
+    var codegen = MonoLlvmCodeGen.init(failing.allocator(), &store);
     defer codegen.deinit();
     try std.testing.expectError(error.OutOfMemory, codegen.ensureLocalScratch());
     try std.testing.expectEqual(@as(usize, 0), codegen.local_scratch_rows_visited);
@@ -14958,7 +16020,7 @@ test "issue 11132: installed and propagated deferred captures are counted and cl
     const source = try store.addLocal(.{ .layout_idx = .str });
     const first = try store.addLocal(.{ .layout_idx = .str });
     const second = try store.addLocal(.{ .layout_idx = .str });
-    var codegen = MonoLlvmCodeGen.init(gpa, &store, &.{}, &.{}, &.{});
+    var codegen = MonoLlvmCodeGen.init(gpa, &store);
     defer codegen.deinit();
     codegen.layout_store = &layouts;
     try codegen.ensureLocalScratch();
@@ -14998,7 +16060,7 @@ test "static-data slots with constant images are internal constants and function
     var layouts = try layout.Store.init(allocator, .u64);
     defer layouts.deinit();
     const target = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .macos });
-    var codegen = MonoLlvmCodeGen.initForLinkedObject(allocator, &store, &.{}, &.{}, &.{}, target);
+    var codegen = MonoLlvmCodeGen.initForLinkedObject(allocator, &store, target);
     defer codegen.deinit();
     codegen.layout_store = &layouts;
     const address = [_]lir.Program.StaticDataRelocation{.{ .offset = 8, .target_symbol_name = "roc__d1_1", .addend = 16 }};
@@ -15041,127 +16103,186 @@ test "static-data slots with constant images are internal constants and function
     try std.testing.expect(callable.init == .no_init);
 }
 
-test "object-cache pack constants are weak data under their content names and point at the object's own functions" {
+test "embedded frozen data declares cycles offsets and callable edges at both widths" {
     const allocator = std.testing.allocator;
-    var store = lir.LirStore.init(allocator);
-    defer store.deinit();
-    var layouts = try layout.Store.init(allocator, .u64);
-    defer layouts.deinit();
-    const proc = try store.addProcSpec(.{ .name = .fromRaw(1), .identity = lir.LIR.ProcIdentity.forTest(1), .args = .empty(), .ret_layout = .bool }, .none);
-    const helper: layout.RcHelperKey = .{ .op = .decref, .layout_idx = .str };
-    const target = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .macos });
-    var codegen = MonoLlvmCodeGen.initForLinkedObject(allocator, &store, &.{}, &.{}, &.{}, target);
-    defer codegen.deinit();
-    codegen.layout_store = &layouts;
-    codegen.object_cache_pack = true;
-    const node = [_]lir.Program.StaticDataRelocation{.{ .offset = 8, .target_symbol_name = "roc__d0_1", .target = .{ .data_symbol = @fromBackingInt(1) } }};
-    const callable = [_]lir.Program.StaticDataRelocation{
-        .{ .offset = 0, .target_symbol_name = "roc__p1", .kind = .function_pointer, .procedure = proc },
-        .{ .offset = 8, .target_symbol_name = "roc__rc_decref_str", .kind = .function_pointer, .rc_helper = helper },
-    };
-    var exports = [_]lir.Program.StaticDataExport{
-        .{ .symbol_name = "roc__d0", .value_id = @fromBackingInt(2), .bytes = &(@as([16]u8, @splat(0))), .alignment = 8, .is_exported = false, .relocations = &node },
-        .{ .symbol_name = "roc__d0_1", .bytes = &(@as([16]u8, @splat(1))), .symbol_offset = 8, .alignment = 8, .is_exported = false },
-        .{ .symbol_name = "roc__d1", .value_id = @fromBackingInt(1), .bytes = &(@as([16]u8, @splat(0))), .alignment = 8, .is_exported = false, .relocations = &callable },
-        .{ .symbol_name = "roc__answer", .bytes = &(@as([8]u8, @splat(2))), .alignment = 8 },
-        .{ .symbol_name = "roc__d2", .bytes = &(@as([16]u8, @splat(1))), .symbol_offset = 8, .alignment = 8, .is_exported = false },
-    };
-    const names = [_][]const u8{ "roc__hnode_parent", "roc__hnode", "roc__hcallable", "roc__answer", "roc__hnode" };
-    codegen.pack_data_names = &names;
-    try codegen.setStaticDataExports(&exports);
-    var builder = try codegen.createBuilder("pack_constants");
-    defer builder.deinit();
-    codegen.builder = &builder;
-    defer codegen.builder = null;
-
-    try codegen.declarePackStaticData();
-    try codegen.declareProcSpec(proc, store.getProcSpec(proc));
-    try codegen.initializePackStaticData();
-    const variables = codegen.pack_data_variables.items;
-    try std.testing.expectEqual(exports.len, variables.len);
-    for (variables, names, exports) |variable, name, data_export| {
-        const global = variable.ptrConst(&builder).global;
-        if (!data_export.is_exported) try std.testing.expectEqualStrings(name, global.name(&builder).slice(&builder).?);
-        try std.testing.expectEqual(if (data_export.is_exported) LlvmBuilder.Linkage.internal else .weak_odr, global.ptrConst(&builder).linkage);
-        // Mach-O has no COMDATs; its linker coalesces the weak definitions.
-        try std.testing.expectEqual(LlvmBuilder.Comdat.Index.none, variable.ptrConst(&builder).comdat);
-        try std.testing.expectEqual(.constant, variable.ptrConst(&builder).mutability);
-        try std.testing.expect(variable.ptrConst(&builder).init != .no_init);
+    inline for (.{ std.Target.Cpu.Arch.wasm32, std.Target.Cpu.Arch.x86_64 }) |arch| {
+        const target = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = arch, .os_tag = if (arch == .wasm32) .freestanding else .linux });
+        var store = lir.LirStore.init(allocator);
+        defer store.deinit();
+        var layouts = try layout.Store.init(allocator, if (arch == .wasm32) .u32 else .u64);
+        defer layouts.deinit();
+        const proc = try store.addProcSpec(.{ .name = .fromRaw(1), .identity = lir.LIR.ProcIdentity.forTest(1), .args = .empty(), .ret_layout = .bool }, .none);
+        var codegen = MonoLlvmCodeGen.initForLinkedObject(allocator, &store, target);
+        defer codegen.deinit();
+        codegen.layout_store = &layouts;
+        codegen.embed_static_data = true;
+        const word = codegen.targetWordSize();
+        const edges = [_]lir.Program.StaticDataRelocation{
+            .{ .offset = 0, .target_symbol_name = "backing", .addend = -1 },
+            .{ .offset = word, .target_symbol_name = "unused-proc-spelling", .kind = .function_pointer, .procedure = .some(proc) },
+            .{ .offset = 2 * word, .target_symbol_name = "unused-helper-spelling", .kind = .function_pointer, .rc_helper = .{ .op = .decref, .layout_idx = .str } },
+        };
+        const cycle = [_]lir.Program.StaticDataRelocation{.{ .offset = 1, .target_symbol_name = "root", .addend = 1 }};
+        var exports = [_]lir.Program.StaticDataExport{
+            .{ .symbol_name = "root", .bytes = &@as([24]u8, @splat(0)), .alignment = word, .relocations = &edges },
+            .{ .symbol_name = "backing", .bytes = &@as([16]u8, @splat(0)), .symbol_offset = 1, .alignment = word, .relocations = &cycle },
+            .{ .symbol_name = "zero", .bytes = &@as([4096]u8, @splat(0)), .alignment = 16 },
+        };
+        // The root is this program's only static value, and static values are
+        // exported densely in root order, so its id is its export position.
+        const root_index: u32 = 0;
+        exports[root_index].value_id = @fromBackingInt(root_index);
+        try codegen.setStaticDataExports(&exports);
+        var builder = try codegen.createBuilder("embedded_frozen_data");
+        defer builder.deinit();
+        codegen.builder = &builder;
+        defer codegen.builder = null;
+        const variables = try codegen.declareFrozenData();
+        defer allocator.free(variables);
+        try codegen.declareProcSpec(proc, store.getProcSpec(proc));
+        for (variables, exports) |variable, data_export| {
+            const value = (try codegen.frozenExportConstant(data_export)).?;
+            try variable.setInitializer(value, &builder);
+        }
+        const slot = try codegen.staticDataGlobal(exports[root_index].value_id.?, 24);
+        try std.testing.expectEqual((try codegen.staticDataSymbol("root")).toValue(), slot);
+        try std.testing.expectEqual(@as(usize, 3), builder.variables.items.len);
+        for (builder.variables.items) |variable| {
+            try std.testing.expectEqual(.internal, variable.global.ptrConst(&builder).linkage);
+            try std.testing.expect(variable.init != .no_init);
+        }
+        try std.testing.expectEqual(.global, builder.variables.items[2].mutability);
+        var printed = std.Io.Writer.Allocating.init(allocator);
+        defer printed.deinit();
+        try builder.print(&printed.writer);
+        try std.testing.expect(std.mem.find(u8, printed.written(), "zeroinitializer") != null);
+        try std.testing.expect(std.mem.find(u8, printed.written(), "external global") == null);
+        try std.testing.expect(std.mem.find(u8, printed.written(), "unused-proc-spelling") == null);
+        try std.testing.expect(std.mem.find(u8, printed.written(), "unused-helper-spelling") == null);
     }
-    // Exports with the same content share one definition.
-    try std.testing.expectEqual(variables[1], variables[4]);
-    // The code pointers name the procedure and the helper the object defines.
-    try std.testing.expect(codegen.rc_helpers.count() == 1);
-
-    // Code reads a slot through the pack's own definition, never a copy.
-    const variable_count = builder.variables.items.len;
-    _ = try codegen.staticDataGlobal(@fromBackingInt(2), 16);
-    _ = try codegen.staticDataGlobal(@fromBackingInt(1), 16);
-    try std.testing.expectEqual(variable_count, builder.variables.items.len);
 }
 
-// repro for https://github.com/roc-lang/roc/issues/12433
-// Distinct packs legitimately define the same entry, and on COFF only a
-// COMDAT with `any` selection lets lld-link keep one copy. COFF also needs no
-// weak externals for host references, and a weak external there lowers to a
-// strong default symbol that collides across packs.
-test "issue 12433: Windows pack entries are COMDAT any and host references are not weak externals" {
+test "standalone LLVM modules define cyclic frozen data and procedure pointers" {
     const allocator = std.testing.allocator;
     var store = lir.LirStore.init(allocator);
     defer store.deinit();
     var layouts = try layout.Store.init(allocator, .u64);
     defer layouts.deinit();
-    const ret = try store.addLocal(.{ .layout_idx = .i64 });
+    const result = try store.addLocal(.{ .layout_idx = .u64 });
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
     const body = try store.addCFStmt(.{ .assign_literal = .{
-        .target = ret,
-        .value = .{ .i64_literal = .{ .value = 1, .layout_idx = .i64 } },
-        .next = try store.addCFStmt(.{ .ret = .{ .value = ret } }, .test_fixture),
+        .target = result,
+        .value = .{ .i64_literal = .{ .value = 42, .layout_idx = .u64 } },
+        .next = ret,
     } }, .test_fixture);
     const proc = try store.addProcSpec(.{
-        .name = .fromRaw(1),
-        .identity = lir.LIR.ProcIdentity.forTest(1),
+        .name = store.freshSyntheticSymbol(),
+        .identity = lir.LIR.ProcIdentity.forTest(0),
         .args = .empty(),
-        .frame_locals = try store.addLocalSpan(&.{ret}),
-        .body = body,
-        .ret_layout = .i64,
+        .body = .some(body),
+        .ret_layout = .u64,
+        .frame_locals = try store.addLocalSpan(&.{result}),
     }, .none);
-    const target = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .msvc });
-    var codegen = MonoLlvmCodeGen.initForLinkedObject(allocator, &store, &.{}, &.{}, &.{}, target);
+    const target = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .macos });
+    var codegen = MonoLlvmCodeGen.initWithTarget(allocator, &store, target);
     defer codegen.deinit();
     codegen.layout_store = &layouts;
-    codegen.object_cache_pack = true;
-    var builder = try codegen.createBuilder("windows_pack");
+    codegen.embed_static_data = true;
+    const exports = [_]lir.Program.StaticDataExport{
+        .{
+            .symbol_name = "first",
+            .bytes = &(@as([16]u8, @splat(0))),
+            .symbol_offset = 8,
+            .alignment = 8,
+            .relocations = &.{.{ .offset = 8, .target_symbol_name = "second" }},
+        },
+        .{
+            .symbol_name = "second",
+            .bytes = &(@as([8]u8, @splat(0))),
+            .alignment = 8,
+            .relocations = &.{.{ .offset = 0, .target_symbol_name = "first" }},
+        },
+        .{
+            .symbol_name = "callable",
+            .bytes = &(@as([8]u8, @splat(0))),
+            .alignment = 8,
+            .relocations = &.{.{ .offset = 0, .target_symbol_name = "unused_symbol_spelling", .kind = .function_pointer, .procedure = .some(proc) }},
+        },
+    };
+    try codegen.setStaticDataExports(&exports);
+    var builder = try codegen.createBuilder("standalone_static_data");
     defer builder.deinit();
     codegen.builder = &builder;
     defer codegen.builder = null;
+    try codegen.buildEntrypointModule(&builder, "standalone_static_data", &.{});
+    try std.testing.expectEqual(@as(usize, 3), codegen.static_data_symbols.count());
+    for (builder.variables.items[0..exports.len], exports, 0..) |variable, data_export, index| {
+        try std.testing.expectEqual(.internal, variable.global.ptrConst(&builder).linkage);
+        try std.testing.expectEqual(.constant, variable.mutability);
+        try std.testing.expect(variable.init != .no_init);
+        const variable_id: LlvmBuilder.Variable.Index = @fromBackingInt(@intCast(index));
+        const expected = try builder.gepConst(.normal, .i8, variable_id.toConst(&builder), null, &.{try builder.intConst(.i64, data_export.symbol_offset)});
+        try std.testing.expectEqual(expected, codegen.static_data_symbols.get(data_export.symbol_name).?);
+    }
+}
 
-    try codegen.compileAllProcSpecs(store.getProcSpecs());
-    try codegen.generateCAbiEntrypointWrapper("roc__cshared", proc, &.{}, .i64, null);
-    _ = try codegen.declareHostSymbol("hosted_monotonic_now", try builder.fnType(.void, &.{}, .normal));
-
+test "issue 12943: debug info names a procedure by its source name on every platform" {
+    const allocator = std.testing.allocator;
+    var store = lir.LirStore.init(allocator);
+    defer store.deinit();
+    var layouts = try layout.Store.init(allocator, .u64);
+    defer layouts.deinit();
+    const result = try store.addLocal(.{ .layout_idx = .u64 });
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
+    const body = try store.addCFStmt(.{ .assign_literal = .{
+        .target = result,
+        .value = .{ .i64_literal = .{ .value = 42, .layout_idx = .u64 } },
+        .next = ret,
+    } }, .test_fixture);
+    const named = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = lir.LIR.ProcIdentity.forTest(0),
+        .args = .empty(),
+        .body = .some(body),
+        .ret_layout = .u64,
+        .frame_locals = try store.addLocalSpan(&.{result}),
+    }, .none);
+    try store.setProcDebugName(named, "App.answer");
+    const generated = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = lir.LIR.ProcIdentity.forTest(1),
+        .args = .empty(),
+        .body = .some(body),
+        .ret_layout = .u64,
+        .frame_locals = try store.addLocalSpan(&.{result}),
+    }, .none);
+    const target = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .x86_64, .os_tag = .linux });
+    // A real platform's object: no default-platform runtime or diagnostics.
+    var codegen = MonoLlvmCodeGen.initForLinkedObject(allocator, &store, target);
+    defer codegen.deinit();
+    codegen.layout_store = &layouts;
+    codegen.emit_debug_info = true;
+    var builder = try codegen.createBuilder("issue_12943");
+    defer builder.deinit();
+    codegen.builder = &builder;
+    defer codegen.builder = null;
+    try codegen.buildEntrypointModule(&builder, "issue_12943", &.{});
     var ir: std.Io.Writer.Allocating = .init(allocator);
     defer ir.deinit();
     try builder.print(&ir.writer);
-    const text = ir.written();
 
-    var found_entry = false;
-    var found_host = false;
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    while (lines.next()) |line| {
-        if (std.mem.startsWith(u8, line, "define ") and std.mem.find(u8, line, "@roc__cshared(") != null) {
-            found_entry = true;
-            if (std.mem.find(u8, line, " comdat") == null) std.debug.print("pack entry is not in a COMDAT: {s}\n", .{line});
-            try std.testing.expect(std.mem.find(u8, line, " comdat") != null);
-        }
-        if (std.mem.startsWith(u8, line, "declare ") and std.mem.find(u8, line, "@hosted_monotonic_now(") != null) {
-            found_host = true;
-            if (std.mem.find(u8, line, "extern_weak") != null) std.debug.print("host reference is a weak external: {s}\n", .{line});
-            try std.testing.expect(std.mem.find(u8, line, "extern_weak") == null);
-        }
-    }
-    try std.testing.expect(found_entry);
-    try std.testing.expect(found_host);
-    try std.testing.expect(std.mem.find(u8, text, "$roc__cshared = comdat any") != null);
+    var named_symbol: [lir.ProcIdentity.symbol_name_len]u8 = undefined;
+    _ = store.getProcSpec(named).identity.writeSymbolName(&named_symbol);
+    var generated_symbol: [lir.ProcIdentity.symbol_name_len]u8 = undefined;
+    _ = store.getProcSpec(generated).identity.writeSymbolName(&generated_symbol);
+    var expected: std.Io.Writer.Allocating = .init(allocator);
+    defer expected.deinit();
+    try expected.writer.print("name: \"App.answer\", linkageName: \"{s}\"", .{named_symbol});
+    try std.testing.expect(std.mem.find(u8, ir.written(), expected.written()) != null);
+    // A procedure with no source name is shown by its symbol.
+    expected.clearRetainingCapacity();
+    try expected.writer.print("name: \"{s}\", linkageName: \"{s}\"", .{ generated_symbol, generated_symbol });
+    try std.testing.expect(std.mem.find(u8, ir.written(), expected.written()) != null);
 }
 
 test "frozen relocation offsets are bounded before host indexing for either target width" {
@@ -15170,7 +16291,7 @@ test "frozen relocation offsets are bounded before host indexing for either targ
         var store = lir.LirStore.init(allocator);
         defer store.deinit();
         const target = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = arch, .os_tag = if (arch == .wasm32) .freestanding else .linux });
-        var codegen = MonoLlvmCodeGen.initForLinkedObject(allocator, &store, &.{}, &.{}, &.{}, target);
+        var codegen = MonoLlvmCodeGen.initForLinkedObject(allocator, &store, target);
         defer codegen.deinit();
         var builder = try codegen.createBuilder("frozen_relocation_bounds");
         defer builder.deinit();
@@ -15208,7 +16329,7 @@ test "frozen callable procedures and explicit drop helpers are DLL exports on Wi
     const helper: layout.RcHelperKey = .{ .op = .decref, .layout_idx = .str };
     inline for (.{ std.Target.Os.Tag.windows, .linux }) |os| {
         const target = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .x86_64, .os_tag = os });
-        var codegen = MonoLlvmCodeGen.initForLinkedObject(allocator, &store, &.{}, &.{}, &.{}, target);
+        var codegen = MonoLlvmCodeGen.initForLinkedObject(allocator, &store, target);
         defer codegen.deinit();
         codegen.layout_store = &layouts;
         codegen.proc_symbol_mode = .lir_symbol;
@@ -15262,6 +16383,172 @@ fn printedFunction(ir: []const u8, name: []const u8) ?[]const u8 {
     return null;
 }
 
+test "issue 13146: debug locations name the file of their statement" {
+    const gpa = std.testing.allocator;
+    var store = lir.LirStore.init(gpa);
+    defer store.deinit();
+    var layouts = try layout.Store.init(gpa, .u64);
+    defer layouts.deinit();
+    try store.setSourceFiles(&.{
+        .{ .name = "main", .qualified_name = "main", .module_identity = @splat(0) },
+        .{ .name = "Platform", .qualified_name = "pf.Platform", .module_identity = @splat(1) },
+    });
+    // An inlined callee with no location of its own (a compiler-generated
+    // wrapper), whose code carries its call site's location.
+    const generated_scope = try store.addInlineScope(.{
+        .source_identity = lir.LIR.ProcIdentity.forTest(2),
+        .copies_site_code = false,
+        .source_name = .none,
+        .source_loc = .none,
+        .call_site = .{ .file = .some(0), .line = 4, .column = 5 },
+        .parent = .none,
+    });
+    // An inlined callee from another module.
+    const platform_scope = try store.addInlineScope(.{
+        .source_identity = lir.LIR.ProcIdentity.forTest(3),
+        .copies_site_code = false,
+        .source_name = .none,
+        .source_loc = .{ .file = .some(1), .line = 40, .column = 1 },
+        .call_site = .{ .file = .some(0), .line = 5, .column = 5 },
+        .parent = .none,
+    });
+    const origin = struct {
+        fn at(file: u32, line: u32, scope: lir.LIR.InlineScopeId) lir.LIR.StmtOrigin {
+            return .{ .loc = .{ .file = .some(file), .line = line, .column = 2 }, .region = Base.Region.zero(), .inline_scope = scope, .kind = .source };
+        }
+    }.at;
+    const a = try store.addLocal(.{ .layout_idx = .i64 });
+    const b = try store.addLocal(.{ .layout_idx = .i64 });
+    const s1 = try store.addLocal(.{ .layout_idx = .i64 });
+    const s2 = try store.addLocal(.{ .layout_idx = .i64 });
+    const s3 = try store.addLocal(.{ .layout_idx = .i64 });
+    var body = try store.addCFStmt(.{ .ret = .{ .value = s3 } }, origin(0, 6, .none));
+    body = try store.addLowLevelStmt(s3, .num_int_add_wrap, &.{ s2, b }, body, origin(1, 9, .none));
+    body = try store.addLowLevelStmt(s2, .num_int_add_wrap, &.{ s1, a }, body, origin(1, 41, platform_scope));
+    body = try store.addLowLevelStmt(s1, .num_int_add_wrap, &.{ a, b }, body, origin(0, 7, generated_scope));
+    const proc = try store.addProcSpec(.{
+        .name = .fromRaw(1),
+        .identity = lir.LIR.ProcIdentity.forTest(1),
+        .args = try store.addLocalSpan(&.{ a, b }),
+        .frame_locals = try store.addLocalSpan(&.{ s1, s2, s3 }),
+        .body = .some(body),
+        .ret_layout = .i64,
+    }, .{ .file = .some(0), .line = 3, .column = 1 });
+
+    const target = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .x86_64, .os_tag = .linux });
+    var codegen = MonoLlvmCodeGen.initForLinkedObject(gpa, &store, target);
+    defer codegen.deinit();
+    codegen.layout_store = &layouts;
+    codegen.emit_debug_info = true;
+    var ir: std.Io.Writer.Allocating = .init(gpa);
+    defer ir.deinit();
+    try codegen.printEntrypointModule("issue_13146", &.{.{
+        .symbol_name = "roc_main",
+        .proc = proc,
+        .arg_layouts = &.{ .i64, .i64 },
+        .ret_layout = .i64,
+    }}, &ir.writer);
+
+    // Statement lines (7, 41, 9, 6) and call-site lines (4, 5).
+    const expected = [_]struct { line: u32, file: []const u8 }{
+        .{ .line = 7, .file = "main" },
+        .{ .line = 4, .file = "main" },
+        .{ .line = 41, .file = "Platform" },
+        .{ .line = 5, .file = "main" },
+        .{ .line = 9, .file = "Platform" },
+        .{ .line = 6, .file = "main" },
+    };
+    for (expected) |entry| {
+        const file = printedDebugLocationFile(ir.written(), entry.line) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(entry.file, file);
+    }
+}
+
+/// The file of the scope of the first printed `DILocation` on `line`.
+fn printedDebugLocationFile(ir: []const u8, line: u32) ?[]const u8 {
+    var needle_buf: [40]u8 = undefined;
+    const needle = std.fmt.bufPrint(&needle_buf, "!DILocation(line: {d},", .{line}) catch return null;
+    const location = ir[(std.mem.find(u8, ir, needle) orelse return null)..];
+    const scope = printedMetadataDef(ir, printedMetadataRef(location, "scope: ") orelse return null) orelse return null;
+    const file = printedMetadataDef(ir, printedMetadataRef(scope, "file: ") orelse return null) orelse return null;
+    const key = "filename: \"";
+    const name = file[(std.mem.find(u8, file, key) orelse return null) + key.len ..];
+    return name[0 .. std.mem.findScalar(u8, name, '"') orelse return null];
+}
+
+/// The `!N` reference that follows `key` on the first line of `text`.
+fn printedMetadataRef(text: []const u8, key: []const u8) ?[]const u8 {
+    const line = text[0 .. std.mem.findScalar(u8, text, '\n') orelse text.len];
+    const start = (std.mem.find(u8, line, key) orelse return null) + key.len;
+    var end = start + 1;
+    while (end < line.len and std.ascii.isDigit(line[end])) end += 1;
+    return line[start..end];
+}
+
+/// The printed definition line of metadata node `id` (`!N`).
+fn printedMetadataDef(ir: []const u8, id: []const u8) ?[]const u8 {
+    var needle_buf: [24]u8 = undefined;
+    const needle = std.fmt.bufPrint(&needle_buf, "\n{s} = ", .{id}) catch return null;
+    const def = ir[(std.mem.find(u8, ir, needle) orelse return null) + 1 ..];
+    return def[0 .. std.mem.findScalar(u8, def, '\n') orelse def.len];
+}
+
+test "issue 13125: generated functions that call procs have debug subprograms" {
+    // Wrappers and adapters around a proc need a subprogram, or LLVM drops the
+    // locations of the proc code it inlines into them; the verifier then also
+    // requires a location on each of their calls.
+    const gpa = std.testing.allocator;
+    var store = lir.LirStore.init(gpa);
+    defer store.deinit();
+    var layouts = try layout.Store.init(gpa, .u64);
+    defer layouts.deinit();
+    try store.setSourceFiles(&.{.{ .name = "main", .qualified_name = "main", .module_identity = @splat(0) }});
+    const arg = try store.addLocal(.{ .layout_idx = .i64 });
+    const args = try store.addLocalSpan(&.{arg});
+    const body = try store.addCFStmt(.{ .ret = .{ .value = arg } }, .test_fixture);
+    const proc = try store.addProcSpec(.{
+        .name = lir.LIR.Symbol.fromRaw(0),
+        .identity = lir.LIR.ProcIdentity.forTest(1),
+        .args = args,
+        .frame_locals = args,
+        .body = .some(body),
+        .ret_layout = .i64,
+    }, .{ .file = .some(0), .line = 3, .column = 1 });
+    var symbol_buf: [lir.LIR.ProcIdentity.symbol_name_len]u8 = undefined;
+    const adapter_name = store.getProcSpec(proc).identity.writeSymbolName(&symbol_buf);
+
+    const target = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .x86_64, .os_tag = .linux });
+    inline for (.{ MonoLlvmCodeGen.ProgramKind.platform, MonoLlvmCodeGen.ProgramKind.in_process }) |program_kind| {
+        var codegen = MonoLlvmCodeGen.initForLinkedObject(gpa, &store, target);
+        defer codegen.deinit();
+        codegen.layout_store = &layouts;
+        codegen.program_kind = program_kind;
+        codegen.emit_debug_info = true;
+        var ir: std.Io.Writer.Allocating = .init(gpa);
+        defer ir.deinit();
+        try codegen.printEntrypointModule("issue_13125", &.{.{
+            .symbol_name = "roc_main",
+            .proc = proc,
+            .arg_layouts = &.{.i64},
+            .ret_layout = .i64,
+        }}, &ir.writer);
+
+        for ([_][]const u8{ "roc_main", adapter_name }) |name| {
+            const function = printedFunction(ir.written(), name) orelse return error.TestUnexpectedResult;
+            var lines = std.mem.splitScalar(u8, function, '\n');
+            const define_line = lines.first();
+            try std.testing.expect(std.mem.find(u8, define_line, " !dbg !") != null);
+            var calls: usize = 0;
+            while (lines.next()) |line| {
+                if (std.mem.find(u8, line, "call ") == null) continue;
+                calls += 1;
+                try std.testing.expect(std.mem.find(u8, line, ", !dbg !") != null);
+            }
+            try std.testing.expect(calls > 0);
+        }
+    }
+}
+
 test "issue 12505: addressed Bool alias materializes its SSA source" {
     const gpa = std.testing.allocator;
     var store = lir.LirStore.init(gpa);
@@ -15279,10 +16566,10 @@ test "issue 12505: addressed Bool alias materializes its SSA source" {
         .identity = lir.LIR.ProcIdentity.forTest(1),
         .args = try store.addLocalSpan(&.{input}),
         .frame_locals = try store.addLocalSpan(&.{ alias, result }),
-        .body = body,
+        .body = .some(body),
         .ret_layout = .u32,
     }, .none);
-    var codegen = MonoLlvmCodeGen.init(gpa, &store, &.{}, &.{}, &.{});
+    var codegen = MonoLlvmCodeGen.init(gpa, &store);
     defer codegen.deinit();
     codegen.layout_store = &layouts;
     var builder = try codegen.createBuilder("addressed_bool_alias");
@@ -15343,11 +16630,11 @@ test "issue 12505: large record tuple and tag payload projections borrow storage
                 .identity = lir.LIR.ProcIdentity.forTest(1),
                 .args = try store.addLocalSpan(&.{input}),
                 .frame_locals = try store.addLocalSpan(if (shape == .tag_payload_struct) &.{ alias, payload, projected, copied, result } else &.{ alias, projected, copied, result }),
-                .body = body,
+                .body = .some(body),
                 .ret_layout = .u64,
             }, .none);
             const target = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = arch, .os_tag = .linux });
-            var codegen = MonoLlvmCodeGen.initForLinkedObject(gpa, &store, &.{}, &.{}, &.{}, target);
+            var codegen = MonoLlvmCodeGen.initForLinkedObject(gpa, &store, target);
             defer codegen.deinit();
             codegen.layout_store = &layouts;
             codegen.proc_symbol_mode = .local_index;
@@ -15366,6 +16653,213 @@ test "issue 12505: large record tuple and tag payload projections borrow storage
             // are offsets, and only the requested scalar is loaded.
             try std.testing.expect(std.mem.find(u8, function, ".fast(ptr ") != null);
             for ([_][]const u8{ "alloca", "memcpy", "store " }) |op| try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, function, op));
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, function, "load i64"));
+        }
+    }
+}
+
+test "issue 12819: RC helper arguments have bounded slot lifetimes" {
+    const gpa = std.testing.allocator;
+    inline for (.{ .incref, .decref, .decref_if_initialized, .free }) |kind| {
+        var store = lir.LirStore.init(gpa);
+        defer store.deinit();
+        var layouts = try layout.Store.init(gpa, .u64);
+        defer layouts.deinit();
+        var fields: [8]layout.StructField = undefined;
+        for (&fields, 0..) |*field, i| field.* = .{ .index = @intCast(i), .layout = .str };
+        const wide = try layouts.putStructFields(&fields);
+        const input = try store.addLocal(.{ .layout_idx = wide });
+        const value = try store.addLocal(.{ .layout_idx = wide });
+        const result = try store.addLocal(.{ .layout_idx = .u64 });
+        const ret = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
+        const helper: lir.LIR.RcHelper = .{ .concrete = .{
+            .op = if (kind == .decref_if_initialized) .decref else kind,
+            .layout_idx = wide,
+        } };
+        const release = try store.addCFStmt(if (kind == .decref_if_initialized)
+            .{ .decref_if_initialized = .{ .cond = result, .value = value, .data = try store.addStmtRow(lir.LIR.DecrefIfInitializedData, .{ .rc = helper }), .next = ret } }
+        else
+            @unionInit(lir.LIR.CFStmt, @tagName(kind), .{ .value = value, .rc = try store.addRcHelperRef(helper), .next = ret }), .test_fixture);
+        const body = try store.addCFStmt(.{ .set_local = .{
+            .target = value,
+            .value = input,
+            .mode = .initialize_join_param,
+            .next = release,
+        } }, .test_fixture);
+        _ = try store.addProcSpec(.{
+            .name = .fromRaw(1),
+            .identity = lir.LIR.ProcIdentity.forTest(1),
+            .args = try store.addLocalSpan(&.{ input, result }),
+            .frame_locals = try store.addLocalSpan(&.{value}),
+            .body = .some(body),
+            .ret_layout = .u64,
+        }, .none);
+        var codegen = MonoLlvmCodeGen.init(gpa, &store);
+        defer codegen.deinit();
+        codegen.layout_store = &layouts;
+        var builder = try codegen.createBuilder("rc_slot_lifetime");
+        defer builder.deinit();
+        codegen.builder = &builder;
+        defer codegen.builder = null;
+        try codegen.compileAllProcSpecs(store.getProcSpecs());
+        var ir: std.Io.Writer.Allocating = .init(gpa);
+        defer ir.deinit();
+        try builder.print(&ir.writer);
+        const function = printedFunction(ir.written(), "roc_proc_0.fast") orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, function, "call void @llvm.lifetime.start"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, function, "call void @llvm.lifetime.end"));
+    }
+}
+
+test "aggregate constructors write each byte of their slot once" {
+    const gpa = std.testing.allocator;
+    var store = lir.LirStore.init(gpa);
+    defer store.deinit();
+    var layouts = try layout.Store.init(gpa, .u64);
+    defer layouts.deinit();
+    // A Str payload, its discriminant at byte 24, and a 7-byte tail.
+    const union_layout = try layouts.putTagUnion(&.{ .zst, .str });
+    // A U64 at byte 0, a U8 at byte 8, and 7 bytes of padding.
+    const record_layout = try layouts.putStructFields(&.{ .{ .index = 0, .layout = .u8 }, .{ .index = 1, .layout = .u64 } });
+    const text = try store.addLocal(.{ .layout_idx = .str });
+    const small = try store.addLocal(.{ .layout_idx = .u8 });
+    const wide = try store.addLocal(.{ .layout_idx = .u64 });
+    const tagged = try store.addLocal(.{ .layout_idx = union_layout });
+    const record = try store.addLocal(.{ .layout_idx = record_layout });
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = wide } }, .test_fixture);
+    const release = try store.addCFStmt(.{ .decref = .{
+        .value = tagged,
+        .rc = try store.addRcHelperRef(.{ .concrete = .{ .op = .decref, .layout_idx = union_layout } }),
+        .next = ret,
+    } }, .test_fixture);
+    const build_record = try store.addCFStmt(.{ .assign_struct = .{
+        .target = record,
+        .fields = try store.addLocalSpan(&.{ small, wide }),
+        .next = release,
+    } }, .test_fixture);
+    const body = try store.addCFStmt(.{ .assign_tag = .{
+        .target = tagged,
+        .variant_index = 1,
+        .discriminant = 1,
+        .payload = text,
+        .next = build_record,
+    } }, .test_fixture);
+    _ = try store.addProcSpec(.{
+        .name = .fromRaw(1),
+        .identity = lir.LIR.ProcIdentity.forTest(1),
+        .args = try store.addLocalSpan(&.{ text, small, wide }),
+        .frame_locals = try store.addLocalSpan(&.{ tagged, record }),
+        .body = .some(body),
+        .ret_layout = .u64,
+    }, .none);
+    var codegen = MonoLlvmCodeGen.init(gpa, &store);
+    defer codegen.deinit();
+    codegen.layout_store = &layouts;
+    try std.testing.expectEqual(@as(u32, 32), codegen.layoutByteSize(union_layout));
+    try std.testing.expectEqual(@as(u32, 16), codegen.layoutByteSize(record_layout));
+    var builder = try codegen.createBuilder("aggregate_write_once");
+    defer builder.deinit();
+    codegen.builder = &builder;
+    defer codegen.builder = null;
+    try codegen.compileAllProcSpecs(store.getProcSpecs());
+    var ir: std.Io.Writer.Allocating = .init(gpa);
+    defer ir.deinit();
+    try builder.print(&ir.writer);
+    const function = printedFunction(ir.written(), "roc_proc_0.fast") orelse return error.TestUnexpectedResult;
+    // Each constructor zeroes only the 7 bytes its fields, payload, and
+    // discriminant leave unwritten, never its whole slot. That padding is
+    // shorter than the aggregate's alignment, so aligned 1-, 2-, and 4-byte
+    // stores zero it.
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, function, "call void @llvm.memset"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, function, "store i8 0, ptr"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, function, "store i16 0, ptr"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, function, "store i32 0, ptr"));
+}
+
+test "issue 12819: large join parameter reads share storage" {
+    const gpa = std.testing.allocator;
+    const Shape = enum { record, tuple, tag_payload, tag_payload_struct };
+    inline for (.{ std.Target.Cpu.Arch.x86_64, .aarch64 }) |arch| {
+        inline for ([_]Shape{ .record, .tuple, .tag_payload, .tag_payload_struct }) |shape| {
+            var store = lir.LirStore.init(gpa);
+            defer store.deinit();
+            var layouts = try layout.Store.init(gpa, .u64);
+            defer layouts.deinit();
+            var fields: [64]layout.StructField = undefined;
+            for (&fields, 0..) |*field, i| field.* = .{ .index = @intCast(i), .layout = .u64 };
+            const wide = try layouts.putStructFields(&fields);
+            const wrapper = try layouts.putStructFields(&.{ .{ .index = 0, .layout = .u64 }, .{ .index = 1, .layout = wide } });
+            const outer = switch (shape) {
+                .record => wrapper,
+                .tuple => try layouts.putTuple(&.{ layouts.getLayout(.u64), layouts.getLayout(wide) }),
+                .tag_payload, .tag_payload_struct => try layouts.putTagUnion(&.{ .zst, wrapper }),
+            };
+            const input = try store.addLocal(.{ .layout_idx = outer });
+            const joined = try store.addLocal(.{ .layout_idx = outer });
+            const alias = try store.addLocal(.{ .layout_idx = outer });
+            const payload = try store.addLocal(.{ .layout_idx = wrapper });
+            const projected = try store.addLocal(.{ .layout_idx = wide });
+            const copied = try store.addLocal(.{ .layout_idx = wide });
+            const result = try store.addLocal(.{ .layout_idx = .u64 });
+            var body = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
+            body = try store.addCFStmt(.{ .assign_ref = .{ .target = result, .op = lir.LIR.RefOp.field(copied, 63), .next = body } }, .test_fixture);
+            body = try store.addCFStmt(.{ .assign_ref = .{ .target = copied, .op = lir.LIR.RefOp.local(projected), .next = body } }, .test_fixture);
+            body = try store.addCFStmt(.{
+                .assign_ref = .{
+                    .target = projected,
+                    .op = switch (shape) {
+                        .record, .tuple => lir.LIR.RefOp.field(alias, 1),
+                        .tag_payload => lir.LIR.RefOp.tagPayload(alias, 1, 1, 1),
+                        .tag_payload_struct => lir.LIR.RefOp.field(payload, 1),
+                    },
+                    .next = body,
+                },
+            }, .test_fixture);
+            if (shape == .tag_payload_struct) body = try store.addCFStmt(.{ .assign_ref = .{ .target = payload, .op = lir.LIR.RefOp.tagPayloadStruct(alias, 1, 1), .next = body } }, .test_fixture);
+            body = try store.addCFStmt(.{ .assign_ref = .{ .target = alias, .op = lir.LIR.RefOp.local(joined), .next = body } }, .test_fixture);
+            var join_points = ValuePlan.JoinPointIds{};
+            const join_id = join_points.fresh();
+            const jump = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+            const initialize = try store.addCFStmt(.{ .set_local = .{
+                .target = joined,
+                .value = input,
+                .mode = .initialize_join_param,
+                .next = jump,
+            } }, .test_fixture);
+            body = try store.addCFStmt(.{ .join = .{
+                .id = join_id,
+                .params = try store.addLocalSpan(&.{joined}),
+                .body = body,
+                .remainder = initialize,
+            } }, .test_fixture);
+            const proc = try store.addProcSpec(.{
+                .name = .fromRaw(1),
+                .identity = lir.LIR.ProcIdentity.forTest(1),
+                .args = try store.addLocalSpan(&.{input}),
+                .frame_locals = try store.addLocalSpan(if (shape == .tag_payload_struct) &.{ joined, alias, payload, projected, copied, result } else &.{ joined, alias, projected, copied, result }),
+                .body = .some(body),
+                .ret_layout = .u64,
+            }, .none);
+            const target = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = arch, .os_tag = .linux });
+            var codegen = MonoLlvmCodeGen.initForLinkedObject(gpa, &store, target);
+            defer codegen.deinit();
+            codegen.layout_store = &layouts;
+            codegen.proc_symbol_mode = .local_index;
+            var builder = try codegen.createBuilder("aggregate_views");
+            defer builder.deinit();
+            codegen.builder = &builder;
+            defer codegen.builder = null;
+            try codegen.compileAllProcSpecs(store.getProcSpecs());
+            var ir: std.Io.Writer.Allocating = .init(gpa);
+            defer ir.deinit();
+            try builder.print(&ir.writer);
+            const name = try std.fmt.allocPrint(gpa, "roc_proc_{d}.fast", .{@backingInt(proc)});
+            defer gpa.free(name);
+            const function = printedFunction(ir.written(), name) orelse return error.TestUnexpectedResult;
+            // The join owns one snapshot. Reading it, including through chains
+            // of aggregate projections, needs no additional slots or copies.
+            try std.testing.expect(std.mem.find(u8, function, ".fast(ptr ") != null);
+            for ([_][]const u8{ "alloca", "call void @llvm.memcpy" }) |op| try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, function, op));
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, function, "load i64"));
         }
     }
@@ -15390,7 +16884,7 @@ test "issue 11500: an out-of-line scalar helper passes and returns values withou
         .identity = lir.LIR.ProcIdentity.forTest(1),
         .args = try store.addLocalSpan(&.{x}),
         .frame_locals = try store.addLocalSpan(&.{ one, sum }),
-        .body = helper_body,
+        .body = .some(helper_body),
         .ret_layout = .i64,
     }, .none);
 
@@ -15405,11 +16899,11 @@ test "issue 11500: an out-of-line scalar helper passes and returns values withou
         .identity = lir.LIR.ProcIdentity.forTest(2),
         .args = try store.addLocalSpan(&.{a}),
         .frame_locals = try store.addLocalSpan(&.{result}),
-        .body = caller_body,
+        .body = .some(caller_body),
         .ret_layout = .i64,
     }, .none);
 
-    var codegen = MonoLlvmCodeGen.init(gpa, &store, &.{}, &.{}, &.{});
+    var codegen = MonoLlvmCodeGen.init(gpa, &store);
     defer codegen.deinit();
     codegen.layout_store = &layouts;
     var builder = try codegen.createBuilder("scalar_helper");
@@ -15453,11 +16947,11 @@ test "issue 11500: loop-carried scalars become phis at the loop header" {
         .identity = lir.LIR.ProcIdentity.forTest(1),
         .args = program.params,
         .frame_locals = program.frame,
-        .body = program.body,
+        .body = .some(program.body),
         .ret_layout = .i64,
     }, .none);
 
-    var codegen = MonoLlvmCodeGen.init(gpa, &store, &.{}, &.{}, &.{});
+    var codegen = MonoLlvmCodeGen.init(gpa, &store);
     defer codegen.deinit();
     codegen.layout_store = &layouts;
     var builder = try codegen.createBuilder("swap_loop");
@@ -15548,7 +17042,7 @@ test "issue 11451: forced inlining at deep call sites is capped per caller" {
         .identity = lir.LIR.ProcIdentity.forTest(1),
         .args = callee_args,
         .frame_locals = try store.addLocalSpan(callee_locals.items),
-        .body = callee_body,
+        .body = .some(callee_body),
         .ret_layout = .i64,
     }, .none);
 
@@ -15593,11 +17087,11 @@ test "issue 11451: forced inlining at deep call sites is capped per caller" {
         .identity = lir.LIR.ProcIdentity.forTest(2),
         .args = .empty(),
         .frame_locals = try store.addLocalSpan(caller_locals.items),
-        .body = caller_body,
+        .body = .some(caller_body),
         .ret_layout = .i64,
     }, .none);
 
-    var codegen = MonoLlvmCodeGen.init(gpa, &store, &.{}, &.{}, &.{});
+    var codegen = MonoLlvmCodeGen.init(gpa, &store);
     defer codegen.deinit();
     codegen.layout_store = &layouts;
     var builder = try codegen.createBuilder("inline_budget");
@@ -15625,6 +17119,130 @@ test "issue 11451: forced inlining at deep call sites is capped per caller" {
     try std.testing.expect(forced_sites <= max_forced_sites);
 }
 
+test "a looping helper whose only callees are inlined everywhere is a leaf" {
+    const gpa = std.testing.allocator;
+    var store = lir.LirStore.init(gpa);
+    defer store.deinit();
+    var layouts = try layout.Store.init(gpa, .u64);
+    defer layouts.deinit();
+
+    const Fixture = struct {
+        store: *lir.LirStore,
+        next_join: u32 = 0,
+        next_proc: u32 = 0,
+
+        /// `|x| x`: a wrapper.
+        fn identity(self: *@This()) Allocator.Error!LirProcSpecId {
+            const arg = try self.store.addLocal(.{ .layout_idx = .i64 });
+            const body = try self.store.addCFStmt(.{ .ret = .{ .value = arg } }, .test_fixture);
+            return self.proc(arg, body, &.{});
+        }
+
+        fn directLeaf(self: *@This()) Allocator.Error!LirProcSpecId {
+            const arg = try self.store.addLocal(.{ .layout_idx = .i64 });
+            const join: lir.LIR.JoinPointId = @fromBackingInt(self.next_join);
+            self.next_join += 1;
+            const repeat = try self.store.addCFStmt(.{ .jump = .{ .target = join } }, .test_fixture);
+            const enter = try self.store.addCFStmt(.{ .jump = .{ .target = join } }, .test_fixture);
+            const body = try self.store.addCFStmt(.{ .join = .{
+                .id = join,
+                .params = .empty(),
+                .body = repeat,
+                .remainder = enter,
+            } }, .test_fixture);
+            return self.proc(arg, body, &.{});
+        }
+
+        /// A loop calling `callee` on every pass, or calling itself when
+        /// `callee` is null.
+        fn looping(self: *@This(), callee: ?LirProcSpecId) Allocator.Error!LirProcSpecId {
+            const arg = try self.store.addLocal(.{ .layout_idx = .i64 });
+            const result = try self.store.addLocal(.{ .layout_idx = .i64 });
+            const join: lir.LIR.JoinPointId = @fromBackingInt(self.next_join);
+            self.next_join += 1;
+            const id: LirProcSpecId = @fromBackingInt(self.next_proc);
+            const repeat = try self.store.addCFStmt(.{ .jump = .{ .target = join } }, .test_fixture);
+            const call = try self.store.addCFStmt(.{ .assign_call = .{
+                .target = result,
+                .proc = callee orelse id,
+                .args = try self.store.addLocalSpan(&.{arg}),
+                .next = repeat,
+            } }, .test_fixture);
+            const enter = try self.store.addCFStmt(.{ .jump = .{ .target = join } }, .test_fixture);
+            const body = try self.store.addCFStmt(.{ .join = .{
+                .id = join,
+                .params = .empty(),
+                .body = call,
+                .remainder = enter,
+            } }, .test_fixture);
+            return self.proc(arg, body, &.{result});
+        }
+
+        fn proc(self: *@This(), arg: LocalId, body: CFStmtId, extra_locals: []const LocalId) Allocator.Error!LirProcSpecId {
+            var locals: [2]LocalId = undefined;
+            locals[0] = arg;
+            for (extra_locals, 1..) |local, i| locals[i] = local;
+            self.next_proc += 1;
+            return self.store.addProcSpec(.{
+                .name = .fromRaw(self.next_proc),
+                .identity = lir.LIR.ProcIdentity.forTest(self.next_proc),
+                .args = try self.store.addLocalSpan(&.{arg}),
+                .frame_locals = try self.store.addLocalSpan(locals[0 .. extra_locals.len + 1]),
+                .body = .some(body),
+                .ret_layout = .i64,
+            }, .none);
+        }
+    };
+    var fixture: Fixture = .{ .store = &store };
+    const wrapper = try fixture.identity();
+    // Calls only the wrapper: once it is expanded, a loop that calls nothing.
+    const over_wrapper = try fixture.looping(wrapper);
+    // Calls only that leaf, which expands to a loop calling nothing.
+    const over_leaf = try fixture.looping(over_wrapper);
+    // Calls itself, which no expansion removes.
+    const recursive = try fixture.looping(null);
+    // Calls a proc that stays a call.
+    const over_recursive = try fixture.looping(recursive);
+    const direct_leaf = try fixture.directLeaf();
+
+    var codegen = MonoLlvmCodeGen.init(gpa, &store);
+    defer codegen.deinit();
+    codegen.layout_store = &layouts;
+    try codegen.computeInlineEverywhere(store.getProcSpecs(), &.{});
+
+    try std.testing.expect(codegen.inlineEverywhere(wrapper));
+    try std.testing.expect(codegen.inlineEverywhere(over_wrapper));
+    try std.testing.expect(codegen.inlineEverywhere(over_leaf));
+    try std.testing.expect(!codegen.inlineEverywhere(recursive));
+    try std.testing.expect(!codegen.inlineEverywhere(over_recursive));
+
+    const entrypoints = [_]MonoLlvmCodeGen.Entrypoint{
+        .{ .symbol_name = "arbitrary_export", .proc = over_leaf, .arg_layouts = &.{.i64}, .ret_layout = .i64 },
+        .{ .symbol_name = "direct_export", .proc = direct_leaf, .arg_layouts = &.{.i64}, .ret_layout = .i64 },
+        .{ .symbol_name = "wrapper_export", .proc = wrapper, .arg_layouts = &.{.i64}, .ret_layout = .i64 },
+    };
+    codegen.program_kind = .platform;
+    try codegen.computeInlineEverywhere(store.getProcSpecs(), &entrypoints);
+    try std.testing.expect(!codegen.inlineEverywhere(over_leaf));
+    try std.testing.expect(codegen.inlineEverywhere(over_wrapper));
+    try std.testing.expect(codegen.inlineEverywhere(wrapper));
+    try std.testing.expect(codegen.inlineEverywhere(direct_leaf));
+
+    // Interpreter/CTFE entrypoints are not application entries.
+    codegen.program_kind = .in_process;
+    try codegen.computeInlineEverywhere(store.getProcSpecs(), &entrypoints);
+    try std.testing.expect(codegen.inlineEverywhere(over_leaf));
+
+    // Only a speed build selects anything.
+    for ([_]MonoLlvmCodeGen.Optimization{ .none, .size }) |optimization| {
+        codegen.optimization = optimization;
+        try codegen.computeInlineEverywhere(store.getProcSpecs(), &.{});
+        for (0..store.getProcSpecs().len) |proc_index| {
+            try std.testing.expect(!codegen.inlineEverywhere(@fromBackingInt(@intCast(proc_index))));
+        }
+    }
+}
+
 test "wasm C-ABI classification follows the target's SIMD support" {
     const allocator = std.testing.allocator;
     const cases = [_]struct { target: roc_target.RocTarget, abi: layout.abi.Target }{
@@ -15635,7 +17253,7 @@ test "wasm C-ABI classification follows the target's SIMD support" {
         var store = lir.LirStore.init(allocator);
         defer store.deinit();
         const target = try std.zig.system.resolveTargetQuery(std.testing.io, case.target.llvmTargetQuery());
-        var codegen = MonoLlvmCodeGen.initForLinkedObject(allocator, &store, &.{}, &.{}, &.{}, target);
+        var codegen = MonoLlvmCodeGen.initForLinkedObject(allocator, &store, target);
         defer codegen.deinit();
         try std.testing.expectEqual(case.abi, codegen.abiTarget());
     }

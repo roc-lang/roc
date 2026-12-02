@@ -52,7 +52,10 @@ other modules can flatten out the nesting using `import` with the [`as` keyword]
 
 ### Alias modules
 
-If you want to make these nested modules easier to import, you can make an "alias module" whose
+⚠️ Alias modules are planned for after 0.1.0 and have not been implemented yet. Currently, the compiler requires a type
+module's type to be nominal, and reports an error if it's a type alias.
+
+The proposed design would let you make these nested modules easier to import by creating an "alias module" whose
 type is an alias of another type. For example, you could make `ParseErr.roc` and have its
 type be a type alias of `Url.ParseErr` like so:
 
@@ -69,9 +72,6 @@ though, because having it qualified as `Url.ParseErr` is useful; it tells you th
 specifically a URL parsing error, which is more informative than a generic name like `ParseErr`.
 
 Alias modules are more useful when exporting [mutually recursive types](#importing-mutually-recursive-types).
-
-(Note: alias modules have not been implemented yet. Currently, the compiler requires a type
-module's type to be nominal, and reports an error if it's a type alias.)
 
 ### "Void" modules
 
@@ -354,7 +354,7 @@ At this point you can `import FooBar` and then reference `FooBar.Foo` and `FooBa
 or you could `import FooBar.Foo` and `import FooBar.Bar` to bring `Foo` and `Bar` into
 scope unqualified.
 
-You could also make separate [alias modules](#alias-modules) for `Foo` and `Bar`:
+⚠️ Once [alias modules](#alias-modules) are implemented (after 0.1.0), you could also make separate modules for `Foo` and `Bar`:
 
 ```roc
 # Foo.roc
@@ -497,9 +497,14 @@ requires {
 }
 ```
 
-Here, the application defines a type named `Model`, and the platform refers to it as the type
-variable `model`. That way, each application can choose its own `Model` type, and the platform
-code works with all of them without knowing what's inside.
+Here, `model` names the application's chosen type within this requirement, and `Model`
+names the same type throughout the platform module. Roc infers that type from the
+application's `main` value, so the application doesn't need to declare or expose a
+type named `Model`. The platform code works without knowing what's inside that type.
+
+Every use of the platform's `Model`, including uses in other requirements, refers
+to that same type. An application can name its own types however it likes; an
+application type also named `Model` has no special connection to the platform's alias.
 
 ### exposes
 
@@ -535,7 +540,7 @@ each one, and what kind of file each one produces:
 ```roc
 targets: {
     inputs_dir: "targets/",
-    x64linux: { inputs: ["crt1.o", "host.o", app] },
+    x64musl: { inputs: ["rcrt1.o", "libhost.a", app, "libc.a"] },
     arm64mac: { inputs: ["host.o", app] },
     wasm32: { inputs: ["host.wasm", app], output: Shared, exports: ["run"] },
 }
@@ -548,6 +553,55 @@ targets: {
   a platform you downloaded could make `roc build` link in any file on your computer.
 - WebAssembly targets that get linked must list the functions the final module exports to the
   outside world, using `exports`. (`exports: []` exports none.)
+- WebAssembly targets can also set how the module's memory is laid out: `import_memory`,
+  `minimum_memory`, `maximum_memory`, `initial_stack_size`, and `global_base`.
+  The two memory sizes are in bytes and have to be a multiple of 65536 (that's the size of a
+  WebAssembly page), from 65536 up to 4294967296. `initial_stack_size` is in bytes too, and has to be
+  a multiple of 16, from 16 up to 4294967280. Anything else is an "Invalid Target Configuration"
+  error, because there's no module `roc build` could produce that has, say, half a page of memory.
+- A target can't have any other fields, and the WebAssembly ones only go on WebAssembly targets.
+  A misspelled or misplaced field is an "Invalid Target Configuration" error rather than something
+  `roc build` quietly ignores.
+
+Roc hosts must support relocatable code and data. Native executables always enable
+position-independent execution and address-space layout randomization (ASLR),
+on Linux, macOS, and Windows. There's no declaration or opt-out for this policy.
+It lets the OS randomize code addresses, which Roc's dictionary hash seed uses.
+
+Your host objects need position-independent code or the target format's equivalent
+relocation support. For example, ELF and Mach-O hosts can be compiled with `-fPIC`;
+Windows PE images carry base relocations for the loader.
+
+For a static Linux executable, your platform's startup code has to apply relocations
+before using stored pointers. Musl's `rcrt1.o` does this, but its ordinary `crt1.o`
+doesn't. macOS and Windows loaders perform relocation before startup. Roc doesn't
+inspect arbitrary startup code or substitute startup inputs: incompatible inputs
+can fail to link, and startup that skips required relocation can link and then crash.
+
+`global_base` is the first memory address the Roc program may use. Every address below it belongs
+to the host, which is what consoles like [WASM-4](https://wasm4.org) need: their hardware registers
+and framebuffer sit at fixed addresses at the bottom of memory. It has to be greater than 0; a
+platform whose host doesn't reserve any memory leaves it out.
+
+Where the stack goes depends on it:
+
+- Without `global_base`, the stack sits at the very bottom of memory and grows down toward address
+  0. A stack overflow runs off the bottom, and the very first write past it traps, so detecting
+  an overflow costs nothing at runtime. The module's maximum memory stays below 4 GiB minus the
+  stack's size, so that write always lands outside memory.
+- With `global_base`, the stack has to sit above the program's static data, where an overflow
+  wouldn't trap by itself. So the compiled program checks the stack's bounds wherever the stack can
+  grow without limit (in functions that can recurse, and wherever the host calls in), and traps
+  instead of overwriting anything.
+
+Either way, a stack overflow stops the program before it writes anything outside the stack. Every
+module exports `__stack_pointer`, `__stack_low`, and `__stack_high`, so after a trap the host can
+tell whether the stack overflowed: if `__stack_pointer` is outside the range from `__stack_low`
+plus 128 to `__stack_high`, it did. (WebAssembly 1.0 can't export a mutable value like
+`__stack_pointer`, so a `wasm32v1` module exports `roc_wasm_stack_pointer` and
+`roc_wasm_set_stack_pointer` functions to read and reset it instead.) A host that keeps running
+after the overflow resets `__stack_pointer` to `__stack_high` before it calls into the module
+again.
 
 The `output` field says what kind of file the target produces:
 

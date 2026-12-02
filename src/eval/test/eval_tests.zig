@@ -693,6 +693,19 @@ const core_tests = [_]TestCase{
         .name = "optional record field: generalized constructor adopts optional slot layout",
         .source_kind = .module,
         .source =
+        \\make = |x, y| { a: x, b: y }
+        \\
+        \\record : { a ?: U8, b ?: U8 }
+        \\record = make(5, 20)
+        \\
+        \\main = (record.?a ?? 0) + (record.?b ?? 0)
+        ,
+        .expected = .{ .inspect_str = "25" },
+    },
+    .{
+        .name = "optional record field: a use of a generalized constructor gains no optional slot",
+        .source_kind = .module,
+        .source =
         \\make = |value| { a: value }
         \\
         \\record : { a ?: U8, b ?: U8 }
@@ -700,10 +713,31 @@ const core_tests = [_]TestCase{
         \\
         \\main = (record.?a ?? 0) + (record.?b ?? 20)
         ,
-        .expected = .{ .inspect_str = "25" },
+        .expected = .{ .problem = {} },
     },
     .{
         .name = "optional record field: construction width preserves nested iterator values",
+        .source_kind = .module,
+        .source =
+        \\wrap = |items, extra| { it: items.iter(), extra }
+        \\
+        \\sum_it : List(U64) -> U64
+        \\sum_it = |items| {
+        \\    wrapped : { it : Iter(U64), extra ?: U64 }
+        \\    wrapped = wrap(items, 4)
+        \\    var $sum = 0
+        \\    for x in wrapped.it {
+        \\        $sum = $sum + x
+        \\    }
+        \\    $sum + (wrapped.?extra ?? 0)
+        \\}
+        \\
+        \\main = sum_it([1, 2, 3])
+        ,
+        .expected = .{ .inspect_str = "10" },
+    },
+    .{
+        .name = "optional record field: a use of a constructor holding an iterator gains no optional slot",
         .source_kind = .module,
         .source =
         \\wrap = |items| { it: items.iter() }
@@ -721,7 +755,7 @@ const core_tests = [_]TestCase{
         \\
         \\main = sum_it([1, 2, 3])
         ,
-        .expected = .{ .inspect_str = "6" },
+        .expected = .{ .problem = {} },
     },
     .{
         .name = "optional record field: generalized update cannot change a committed optional slot",
@@ -1714,6 +1748,250 @@ const core_tests = [_]TestCase{
         .expected = .{ .crash = {} },
     },
 
+    // List.keep_if compacts a unique list in place. Kept items move down in
+    // their original order and the final truncation releases the dropped ones.
+    .{
+        .name = "inspect: List.keep_if in place keeps order",
+        .source = "List.keep_if(List.concat([1, 2, 3], [4, 5, 6]), |x| x != 2 and x != 5)",
+        .expected = .{ .inspect_str = "[1.0, 3.0, 4.0, 6.0]" },
+    },
+    .{
+        .name = "inspect: List.keep_if in place keeps every item",
+        .source = "List.keep_if(List.concat([1, 2], [3]), |_| True)",
+        .expected = .{ .inspect_str = "[1.0, 2.0, 3.0]" },
+    },
+    .{
+        .name = "inspect: List.keep_if in place keeps no item",
+        .source = "List.keep_if(List.concat([1, 2], [3]), |_| False)",
+        .expected = .{ .inspect_str = "[]" },
+    },
+    .{
+        .name = "inspect: List.keep_if over emptied unique list",
+        .source = "List.keep_if(List.drop_first(List.concat([1], [2]), 2), |_| True)",
+        .expected = .{ .inspect_str = "[]" },
+    },
+    // list_owned_unique answers 0 for a seamless slice at runtime, so this
+    // usually takes the copy path; either path must give the same result.
+    .{
+        .name = "inspect: List.keep_if over unique seamless slice",
+        .source = "List.keep_if(List.sublist(List.concat([1, 2], [3, 4]), { start: 1, len: 3 }), |x| x != 3)",
+        .expected = .{ .inspect_str = "[2.0, 4.0]" },
+    },
+    .{
+        .name = "inspect: List.keep_if leaves shared list unchanged",
+        .source =
+        \\{
+        \\    a = List.concat([1, 2], [3, 4])
+        \\    b = List.keep_if(a, |x| x != 2)
+        \\    (a, b)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "([1.0, 2.0, 3.0, 4.0], [1.0, 3.0, 4.0])" },
+    },
+    // The predicate captures the list, which holds its refcount above 1. An
+    // in-place compaction here would let the predicate see moved items.
+    .{
+        .name = "inspect: List.keep_if predicate capturing the filtered list",
+        .source =
+        \\{
+        \\    a = List.concat([5, 7], [5, 9])
+        \\    List.keep_if(a, |x| x != (a.get(0) ?? 0) and a.len() == 4)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "[7.0, 9.0]" },
+    },
+    .{
+        .name = "inspect: List.keep_if in place over unique list of heap strings",
+        .source = "List.keep_if(List.concat([Str.repeat(\"x\", 30), Str.repeat(\"y\", 30)], [Str.repeat(\"z\", 30)]), |s| !Str.starts_with(s, \"y\"))",
+        .expected = .{ .inspect_str = "[\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\", \"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\"]" },
+    },
+    .{
+        .name = "inspect: List.keep_if leaves shared string list unchanged",
+        .source =
+        \\{
+        \\    a = List.concat([Str.repeat("x", 30)], [Str.repeat("y", 30)])
+        \\    b = List.keep_if(a, |s| Str.starts_with(s, "y"))
+        \\    (a, b)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "([\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\", \"yyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\"], [\"yyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\"])" },
+    },
+    // A shared list is returned as it is while every item is kept. Once an
+    // item is dropped, the kept prefix and the kept items after it are copied.
+    .{
+        .name = "inspect: List.keep_if over shared list drops first, middle and last items",
+        .source =
+        \\{
+        \\    a = List.concat([1, 2, 3], [4, 5, 6])
+        \\    (
+        \\        a,
+        \\        List.keep_if(a, |x| x != 1),
+        \\        List.keep_if(a, |x| x != 3 and x != 4),
+        \\        List.keep_if(a, |x| x != 6),
+        \\        List.keep_if(a, |_| True),
+        \\        List.keep_if(a, |_| False),
+        \\    )
+        \\}
+        ,
+        .expected = .{ .inspect_str = "([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2.0, 3.0, 4.0, 5.0, 6.0], [1.0, 2.0, 5.0, 6.0], [1.0, 2.0, 3.0, 4.0, 5.0], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [])" },
+    },
+    // List.keep_while and List.keep_until return a prefix of their input, so an
+    // item after the first rejected one is dropped even if it would be kept.
+    .{
+        .name = "inspect: List.keep_while and List.keep_until stop at the first rejected item",
+        .source =
+        \\{
+        \\    a = List.concat([1, 5], [2, 3])
+        \\    (
+        \\        a,
+        \\        List.keep_while(a, |x| x < 3),
+        \\        List.keep_until(a, |x| x > 3),
+        \\        List.keep_while(a, |_| True),
+        \\        List.keep_until(a, |_| False),
+        \\        List.keep_while(a, |_| False),
+        \\        List.keep_until(a, |_| True),
+        \\    )
+        \\}
+        ,
+        .expected = .{ .inspect_str = "([1.0, 5.0, 2.0, 3.0], [1.0], [1.0], [1.0, 5.0, 2.0, 3.0], [1.0, 5.0, 2.0, 3.0], [], [])" },
+    },
+    .{
+        .name = "inspect: List.keep_while and List.keep_until over emptied unique lists",
+        .source = "(List.keep_while(List.drop_first(List.concat([1], [2]), 2), |_| True), List.keep_until(List.drop_first(List.concat([1], [2]), 2), |_| False))",
+        .expected = .{ .inspect_str = "([], [])" },
+    },
+    .{
+        .name = "inspect: List.keep_while over unique seamless slice",
+        .source = "List.keep_while(List.sublist(List.concat([1, 2], [3, 4]), { start: 1, len: 3 }), |x| x != 4)",
+        .expected = .{ .inspect_str = "[2.0, 3.0]" },
+    },
+    .{
+        .name = "inspect: List.keep_while predicate capturing the list",
+        .source =
+        \\{
+        \\    a = List.concat([5, 5], [7, 5])
+        \\    List.keep_while(a, |x| x == (a.get(0) ?? 0) and a.len() == 4)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "[5.0, 5.0]" },
+    },
+    .{
+        .name = "inspect: List.keep_while over unique list of heap strings",
+        .source = "List.keep_while(List.concat([Str.repeat(\"x\", 30), Str.repeat(\"y\", 30)], [Str.repeat(\"z\", 30)]), |s| !Str.starts_with(s, \"y\"))",
+        .expected = .{ .inspect_str = "[\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"]" },
+    },
+    .{
+        .name = "inspect: List.keep_until keeps every item of a unique list of heap strings",
+        .source = "List.keep_until(List.concat([Str.repeat(\"x\", 30), Str.repeat(\"y\", 30)], [Str.repeat(\"z\", 30)]), |_| False)",
+        .expected = .{ .inspect_str = "[\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\", \"yyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\", \"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\"]" },
+    },
+    .{
+        .name = "inspect: List.keep_while and List.keep_until leave shared string list unchanged",
+        .source =
+        \\{
+        \\    a = List.concat([Str.repeat("x", 30)], [Str.repeat("y", 30)])
+        \\    b = List.keep_while(a, |s| Str.starts_with(s, "x"))
+        \\    c = List.keep_until(a, |_| True)
+        \\    (a, b, c)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "([\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\", \"yyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\"], [\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"], [])" },
+    },
+    .{
+        .name = "inspect: List.keep_while over zero-sized items",
+        .source = "List.len(List.keep_while([{}, {}, {}], |_| True)).to_str()",
+        .expected = .{ .inspect_str = "\"3\"" },
+    },
+    .{
+        .name = "inspect: List.keep_oks and List.keep_errs with nothing to keep",
+        .source =
+        \\{
+        \\    a = List.concat([Str.repeat("x", 30)], [Str.repeat("y", 30)])
+        \\    no_oks : List(Str)
+        \\    no_oks = List.keep_oks(a, |s| Err(s))
+        \\    no_errs : List(Str)
+        \\    no_errs = List.keep_errs(a, |s| Ok(s))
+        \\    (a, no_oks, no_errs)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "([\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\", \"yyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\"], [], [])" },
+    },
+    // Two list literals and the concat allocate. Keeping every item of the
+    // shared list returns it, and keeping none copies into one allocation.
+    .{
+        .name = "allocation - List.keep_if over shared list keeping all or none",
+        .source =
+        \\{
+        \\    a = List.concat([1, 2, 3], [4, 5, 6])
+        \\    all = List.keep_if(a, |_| True)
+        \\    none = List.keep_if(a, |_| False)
+        \\    if all.len() == 6 and none.len() == 0 and a.len() == 6 {
+        \\        "ok"
+        \\    } else {
+        \\        "bad"
+        \\    }
+        \\}
+        ,
+        .expected = .{ .allocations_at_most = .{
+            .output = "ok",
+            .max_allocations = 4,
+        } },
+    },
+    .{
+        .name = "inspect: List.drop_if in place keeps order",
+        .source = "List.drop_if(List.concat([1, 2, 3], [4, 5, 6]), |x| x == 2 or x == 5)",
+        .expected = .{ .inspect_str = "[1.0, 3.0, 4.0, 6.0]" },
+    },
+    .{
+        .name = "inspect: List.keep_oks and List.keep_errs keep order",
+        .source =
+        \\{
+        \\    a = List.concat([Str.repeat("x", 30), Str.repeat("y", 30)], [Str.repeat("z", 30)])
+        \\    oks = List.keep_oks(a, |s| if Str.starts_with(s, "y") { Err(s) } else { Ok(s) })
+        \\    errs = List.keep_errs(a, |s| if Str.starts_with(s, "y") { Err(s) } else { Ok(s) })
+        \\    (oks, errs)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "([\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\", \"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\"], [\"yyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\"])" },
+    },
+    // Two list literals and the concat allocate; the in-place keep_if adds
+    // nothing. The copy path would allocate one more and fail this ceiling.
+    .{
+        .name = "allocation - List.keep_if compacts unique list in place",
+        .source =
+        \\{
+        \\    kept = List.keep_if(List.concat([1, 2, 3], [4, 5, 6]), |x| x != 2 and x != 5)
+        \\    if kept.len() == 4 and kept.first() == Ok(1) and kept.last() == Ok(6) {
+        \\        "ok"
+        \\    } else {
+        \\        "bad"
+        \\    }
+        \\}
+        ,
+        .expected = .{ .allocations_at_most = .{
+            .output = "ok",
+            .max_allocations = 3,
+        } },
+    },
+    .{
+        .name = "allocation - List.keep_if compacts unique list in place, optimized",
+        .source =
+        \\{
+        \\    kept = List.keep_if(List.concat([1, 2, 3], [4, 5, 6]), |x| x != 2 and x != 5)
+        \\    if kept.len() == 4 and kept.first() == Ok(1) and kept.last() == Ok(6) {
+        \\        "ok"
+        \\    } else {
+        \\        "bad"
+        \\    }
+        \\}
+        ,
+        .expected = .{ .allocations_at_most = .{
+            .output = "ok",
+            .max_allocations = 3,
+            .optimized = true,
+        } },
+    },
+
     // Basic expressions and control flow
     .{ .name = "inspect: integer literal", .source = "42", .expected = .{ .inspect_str = "42.0" } },
     .{ .name = "inspect: negative integer literal", .source = "-1234", .expected = .{ .inspect_str = "-1234.0" } },
@@ -2356,7 +2634,7 @@ const core_tests = [_]TestCase{
         .expected = .{ .inspect_str = "\"miss\"" },
     },
     .{
-        .name = "inspect: string interpolation pattern stops at first delimiter byte",
+        .name = "inspect: string interpolation pattern stops at first complete delimiter",
         .source_kind = .module,
         .source =
         \\describe : Str -> Str
@@ -2367,7 +2645,21 @@ const core_tests = [_]TestCase{
         \\
         \\main = (describe("fooleftbaz"), describe("fooleftbzzbaz"))
         ,
-        .expected = .{ .inspect_str = "(\"left\", \"miss\")" },
+        .expected = .{ .inspect_str = "(\"left\", \"leftbzz\")" },
+    },
+    .{
+        .name = "inspect: string interpolation pattern misses without a complete delimiter",
+        .source_kind = .module,
+        .source =
+        \\describe : Str -> Str
+        \\describe = |s| match s {
+        \\    "foo${bar}baz" => bar
+        \\    _ => "miss"
+        \\}
+        \\
+        \\main = describe("fooleftbzz")
+        ,
+        .expected = .{ .inspect_str = "\"miss\"" },
     },
     .{
         .name = "inspect: string interpolation pattern discard matches suffix",
@@ -2552,7 +2844,7 @@ const core_tests = [_]TestCase{
         \\Url := [Url(Str)].{
         \\    from_quote : Str -> Try(Url, [BadQuotedBytes(Str)])
         \\    from_quote = |str| Ok(Url(str))
-        \\    from_interpolation : List(Str) -> Try((List(Str) -> Url), [InvalidInterpolation(Str)])
+        \\    from_interpolation : List(Str) -> Try((Iter(Str) -> Url), [InvalidInterpolation(Str)])
         \\    from_interpolation = |segments| Str.from_interpolation(segments).map_ok(|assemble| |values| Url.Url(assemble(values)))
         \\    inner : Url -> Str
         \\    inner = |Url.Url(str)| str
@@ -2572,8 +2864,8 @@ const core_tests = [_]TestCase{
         .source_kind = .module,
         .source =
         \\Shape := [Shape(U64, List(Str))].{
-        \\    from_interpolation : List(Str) -> Try((List(Str) -> Shape), [InvalidInterpolation(Str)])
-        \\    from_interpolation = |segments| Ok(|values| Shape.Shape(List.len(segments), values))
+        \\    from_interpolation : List(Str) -> Try((Iter(Str) -> Shape), [InvalidInterpolation(Str)])
+        \\    from_interpolation = |segments| Ok(|values| Shape.Shape(List.len(segments), List.from_iter(values)))
         \\}
         \\
         \\main = {
@@ -2591,7 +2883,7 @@ const core_tests = [_]TestCase{
         .source_kind = .module,
         .source =
         \\Wrapped := [Wrapped(Str)].{
-        \\    from_interpolation : List(Str) -> Try((List(Str) -> Wrapped), [InvalidInterpolation(Str)])
+        \\    from_interpolation : List(Str) -> Try((Iter(Str) -> Wrapped), [InvalidInterpolation(Str)])
         \\    from_interpolation = |segments| Str.from_interpolation(segments).map_ok(|assemble| |values| Wrapped.Wrapped(assemble(values)))
         \\}
         \\
@@ -2615,8 +2907,8 @@ const core_tests = [_]TestCase{
         .source_kind = .module,
         .source =
         \\Count := [Count(U64)].{
-        \\    from_interpolation : List(Str) -> Try((List(item) -> Count), [InvalidInterpolation(Str)])
-        \\    from_interpolation = |_segments| Ok(|values| Count.Count(List.len(values)))
+        \\    from_interpolation : List(Str) -> Try((Iter(item) -> Count), [InvalidInterpolation(Str)])
+        \\    from_interpolation = |_segments| Ok(|values| Count.Count(values.fold(0, |count, _| count + 1)))
         \\}
         \\
         \\around = |f, x| f("a${x}b${x}c")
@@ -2633,7 +2925,7 @@ const core_tests = [_]TestCase{
         .source_kind = .module,
         .source =
         \\Count := [Count(Str)].{
-        \\    from_interpolation : List(Str) -> Try((List(item) -> Count), [InvalidInterpolation(Str)])
+        \\    from_interpolation : List(Str) -> Try((Iter(item) -> Count), [InvalidInterpolation(Str)])
         \\    from_interpolation = |_segments| Ok(|_| Count.Count("none"))
         \\}
         \\
@@ -2651,8 +2943,8 @@ const core_tests = [_]TestCase{
         .source_kind = .module,
         .source =
         \\Count := [Count(Str)].{
-        \\    from_interpolation : List(Str) -> Try((List(item) -> Count), [InvalidInterpolation(Str)])
-        \\    from_interpolation = |_segments| Ok(|values| Count.Count(Str.inspect(values)))
+        \\    from_interpolation : List(Str) -> Try((Iter(item) -> Count), [InvalidInterpolation(Str)])
+        \\    from_interpolation = |_segments| Ok(|values| Count.Count(Str.inspect(List.from_iter(values))))
         \\}
         \\
         \\main = {
@@ -2669,7 +2961,7 @@ const core_tests = [_]TestCase{
         .source_kind = .module,
         .source =
         \\Count := [Count(Str)].{
-        \\    from_interpolation : List(Str) -> Try((List(item) -> Count), [InvalidInterpolation(Str)])
+        \\    from_interpolation : List(Str) -> Try((Iter(item) -> Count), [InvalidInterpolation(Str)])
         \\    from_interpolation = |_segments| Ok(|_| Count.Count("none"))
         \\}
         \\
@@ -2689,8 +2981,8 @@ const core_tests = [_]TestCase{
         .source_kind = .module,
         .source =
         \\Count := [Count(Str)].{
-        \\    from_interpolation : List(Str) -> Try((List(item) -> Count), [InvalidInterpolation(Str)])
-        \\    from_interpolation = |_segments| Ok(|values| Count.Count(Str.inspect(values)))
+        \\    from_interpolation : List(Str) -> Try((Iter(item) -> Count), [InvalidInterpolation(Str)])
+        \\    from_interpolation = |_segments| Ok(|values| Count.Count(Str.inspect(List.from_iter(values))))
         \\}
         \\
         \\main = {
@@ -2709,7 +3001,7 @@ const core_tests = [_]TestCase{
         .source_kind = .module,
         .source =
         \\Url := [Url(Str)].{
-        \\    from_interpolation : List(Str) -> Try((List(Str) -> Url), [InvalidInterpolation(Str)])
+        \\    from_interpolation : List(Str) -> Try((Iter(Str) -> Url), [InvalidInterpolation(Str)])
         \\    from_interpolation = |segments| Str.from_interpolation(segments).map_ok(|assemble| |values| Url.Url(assemble(values)))
         \\}
         \\
@@ -2745,7 +3037,7 @@ const core_tests = [_]TestCase{
         .source_kind = .module,
         .source =
         \\Url := [Url(Str)].{
-        \\    from_interpolation : List(Str) -> Try((List(Str) -> Url), [InvalidUrl])
+        \\    from_interpolation : List(Str) -> Try((Iter(Str) -> Url), [InvalidUrl])
         \\    from_interpolation = |_segments| Ok(|values| Url.Url(Str.join_with(values, "")))
         \\}
         \\
@@ -2763,7 +3055,7 @@ const core_tests = [_]TestCase{
         .source_kind = .module,
         .source =
         \\Url := [Url(Str)].{
-        \\    from_interpolation : List(Str) -> Try((List(Str) -> Url), [InvalidInterpolation(Str)])
+        \\    from_interpolation : List(Str) -> Try((Iter(Str) -> Url), [InvalidInterpolation(Str)])
         \\    from_interpolation = |segments| Str.from_interpolation(segments).map_ok(|assemble| |values| Url.Url(assemble(values)))
         \\}
         \\
@@ -2807,7 +3099,7 @@ const core_tests = [_]TestCase{
         .source_kind = .module,
         .source =
         \\Strict := [Strict].{
-        \\    from_interpolation : List(Str) -> Try((List(Str) -> Strict), [InvalidInterpolation(Str)])
+        \\    from_interpolation : List(Str) -> Try((Iter(Str) -> Strict), [InvalidInterpolation(Str)])
         \\    from_interpolation = |_segments| Err(InvalidInterpolation("Strict rejects every interpolation"))
         \\}
         \\
@@ -2825,7 +3117,7 @@ const core_tests = [_]TestCase{
         .source_kind = .module,
         .source =
         \\Html := [Html(Str)].{
-        \\    from_interpolation : List(Str) -> Try((List(Str) -> Html), [InvalidInterpolation(Str)])
+        \\    from_interpolation : List(Str) -> Try((Iter(Str) -> Html), [InvalidInterpolation(Str)])
         \\    from_interpolation = |segments|
         \\        if segments.any(|segment| segment.contains("<script")) {
         \\            Err(InvalidInterpolation("Html literals can't contain script tags"))
@@ -5533,6 +5825,50 @@ const core_tests = [_]TestCase{
         ,
         .expected = .{ .inspect_str = "4.0" },
     },
+    .{
+        .name = "inspect: match branch alternatives bind several names from payloads of different layouts",
+        .source_kind = .module,
+        .source =
+        \\Shape : [Pair(Str, U64), Swapped(U64, Str), Boxed({ name : Str, n : U64 }), Single(Str), Nested(Try(Str, Str))]
+        \\describe : Shape -> Str
+        \\describe = |shape| match shape {
+        \\    Pair(name, n) | Swapped(n, name) | Boxed({ name, n }) => "${name}:${n.to_str()}"
+        \\    Single(name) | Nested(Ok(name)) | Nested(Err(name)) => name
+        \\}
+        \\main = [describe(Pair("a", 1)), describe(Swapped(2, "b")), describe(Boxed({ name: "c", n: 3 })), describe(Single("d")), describe(Nested(Err("e")))]
+        ,
+        .expected = .{ .inspect_str = "[\"a:1\", \"b:2\", \"c:3\", \"d\", \"e\"]" },
+    },
+    .{
+        .name = "inspect: match branch alternatives with guards and list rests",
+        .source_kind = .module,
+        .source =
+        \\guarded : [Pair(Str, U64), Swapped(U64, Str), Other] -> Str
+        \\guarded = |shape| match shape {
+        \\    Pair(name, n) | Swapped(n, name) if n > 5 => "big ${name}"
+        \\    Pair(name, _) | Swapped(_, name) => "small ${name}"
+        \\    Other => "other"
+        \\}
+        \\rest_sum : [A(List(U64)), B(Str, List(U64))] -> U64
+        \\rest_sum = |value| match value {
+        \\    A([first, .. as rest]) | B(_, [first, .. as rest]) => first + List.len(rest)
+        \\    A([]) | B(_, []) => 0
+        \\}
+        \\main = (guarded(Swapped(9, "e")), guarded(Pair("f", 1)), rest_sum(B("x", [10, 20, 30])), rest_sum(A([])))
+        ,
+        .expected = .{ .inspect_str = "(\"big e\", \"small f\", 12, 0)" },
+    },
+    .{
+        .name = "inspect: match branch alternatives in a generic function",
+        .source_kind = .module,
+        .source =
+        \\either = |result| match result {
+        \\    Ok(v) | Err(v) => v
+        \\}
+        \\main = (either(if False Ok("g") else Err("h")), either(if True Ok({ n: 1.U8, s: "i" }) else Err({ n: 2.U8, s: "j" })))
+        ,
+        .expected = .{ .inspect_str = "(\"h\", { n: 1, s: \"i\" })" },
+    },
     .{ .name = "inspect: match record destructures fields", .source = "match { x: 1, y: 2 } { { x, y } => x + y }", .expected = .{ .inspect_str = "3.0" } },
     .{ .name = "inspect: render Try.Ok literal", .source = "match True { True => Ok(42), False => Err(\"boom\") }", .expected = .{ .inspect_str = "Ok(42.0)" } },
     .{ .name = "inspect: render Try.Err string", .source = "match True { True => Err(\"boom\"), False => Ok(42) }", .expected = .{ .inspect_str = "Err(\"boom\")" } },
@@ -5640,8 +5976,8 @@ const core_tests = [_]TestCase{
     },
     .{
         .name = "inspect: Iter.single reports known length one",
-        .source = "Iter.size_hint(Iter.single(42.I64))",
-        .expected = .{ .inspect_str = "Known(1)" },
+        .source = "Iter.len_if_known(Iter.single(42.I64))",
+        .expected = .{ .inspect_str = "Ok(1)" },
     },
     .{
         .name = "inspect: Iter.concat yields first then second",
@@ -5676,13 +6012,13 @@ const core_tests = [_]TestCase{
     },
     .{
         .name = "inspect: Iter.concat reports summed known length",
-        .source = "Iter.size_hint([1.I64, 2].iter().concat([3, 4, 5].iter()))",
-        .expected = .{ .inspect_str = "Known(5)" },
+        .source = "Iter.len_if_known([1.I64, 2].iter().concat([3, 4, 5].iter()))",
+        .expected = .{ .inspect_str = "Ok(5)" },
     },
     .{
         .name = "inspect: Iter.concat reports unknown length when either side is unknown",
-        .source = "Iter.size_hint([1.I64, 2, 3].iter().keep_if(|item| item > 1).concat([4].iter()))",
-        .expected = .{ .inspect_str = "Unknown" },
+        .source = "Iter.len_if_known([1.I64, 2, 3].iter().keep_if(|item| item > 1).concat([4].iter()))",
+        .expected = .{ .inspect_str = "Err(Unknown)" },
     },
     .{
         .name = "inspect: Iter.append yields item after iterator",
@@ -5696,8 +6032,8 @@ const core_tests = [_]TestCase{
     },
     .{
         .name = "inspect: Iter.append reports incremented known length",
-        .source = "Iter.size_hint([1.I64, 2, 3].iter().append(4))",
-        .expected = .{ .inspect_str = "Known(4)" },
+        .source = "Iter.len_if_known([1.I64, 2, 3].iter().append(4))",
+        .expected = .{ .inspect_str = "Ok(4)" },
     },
     .{
         .name = "inspect: Iter.with_index pairs items with their position",
@@ -5723,13 +6059,13 @@ const core_tests = [_]TestCase{
     },
     .{
         .name = "inspect: Iter.with_index forwards the source's known length",
-        .source = "Iter.size_hint([1.I64, 2, 3].iter().with_index())",
-        .expected = .{ .inspect_str = "Known(3)" },
+        .source = "Iter.len_if_known([1.I64, 2, 3].iter().with_index())",
+        .expected = .{ .inspect_str = "Ok(3)" },
     },
     .{
         .name = "inspect: Iter.with_index reports unknown length over a skipping source",
-        .source = "Iter.size_hint([1.I64, 2, 3].iter().keep_if(|n| n > 1).with_index())",
-        .expected = .{ .inspect_str = "Unknown" },
+        .source = "Iter.len_if_known([1.I64, 2, 3].iter().keep_if(|n| n > 1).with_index())",
+        .expected = .{ .inspect_str = "Err(Unknown)" },
     },
     .{
         .name = "inspect: Iter.next steps appended iterator in order",
@@ -5905,7 +6241,7 @@ const core_tests = [_]TestCase{
         .source =
         \\gen_range : num, num -> Iter(num)
         \\    where [num.is_lt : num, num -> Bool, num.succ : num -> num]
-        \\gen_range = |lo, hi| Iter.custom(lo, Unknown, |c| if c < hi Ok((c, c.succ())) else Err(NoMore))
+        \\gen_range = |lo, hi| Iter.custom(lo, Err(Unknown), |c| if c < hi Ok((c, c.succ())) else Err(NoMore))
         \\
         \\Step :: { v : U64 }.{
         \\    is_lt : Step, Step -> Bool
@@ -6007,8 +6343,8 @@ const core_tests = [_]TestCase{
         .source =
         \\Span(num) :: { lower : num, upper : num, step : num }.{
         \\    make : Span(num) -> Iter(num)
-        \\        where [num.range_iter : num, num, num, [Exclusive, Inclusive], [To, From], [Known(U64), Unknown] -> Iter(num)]
-        \\    make = |span| span.lower.range_iter(span.upper, span.step, Exclusive, To, Unknown)
+        \\        where [num.range_iter : num, num, num, [Exclusive, Inclusive], [To, From], Try(U64, [Unknown]) -> Iter(num)]
+        \\    make = |span| span.lower.range_iter(span.upper, span.step, Exclusive, To, Err(Unknown))
         \\}
         \\
         \\pick : List(U64), U64, Bool -> Iter(U64)
@@ -6486,7 +6822,7 @@ const core_tests = [_]TestCase{
         \\
         \\    Iter.custom(
         \\        (0.U64, 1.U64),
-        \\        Unknown,
+        \\        Err(Unknown),
         \\        adv,
         \\    )
         \\}
@@ -6502,23 +6838,23 @@ const core_tests = [_]TestCase{
         .expected = .{ .inspect_str = "[0, 1, 1, 2, 3]" },
     },
     .{
-        .name = "inspect: Iter.custom overcounted Known hint collects every item",
+        .name = "inspect: Iter.custom overcounted Ok hint collects every item",
         .source =
         \\{
         \\    adv : U64 -> Try((U64, U64), [NoMore])
         \\    adv = |n| if n < 4 Try.Ok((n, n + 1)) else Try.Err(NoMore)
-        \\    List.from_iter(Iter.custom(0, Known(10), adv))
+        \\    List.from_iter(Iter.custom(0, Ok(10), adv))
         \\}
         ,
         .expected = .{ .inspect_str = "[0, 1, 2, 3]" },
     },
     .{
-        .name = "Iter.custom crashes when the source outlives its Known size hint",
+        .name = "Iter.custom crashes when the source outlives its Ok len_if_known",
         .source =
         \\{
         \\    adv : U64 -> Try((U64, U64), [NoMore])
         \\    adv = |n| if n < 4 Try.Ok((n, n + 1)) else Try.Err(NoMore)
-        \\    List.from_iter(Iter.custom(0, Known(2), adv))
+        \\    List.from_iter(Iter.custom(0, Ok(2), adv))
         \\}
         ,
         .expected = .{ .crash = {} },
@@ -6605,23 +6941,23 @@ const core_tests = [_]TestCase{
     },
     .{
         .name = "inspect: Iter.step_by preserves known length as ceil",
-        .source = "Iter.size_hint([1.I64, 2, 3, 4, 5].iter().step_by(2))",
-        .expected = .{ .inspect_str = "Known(3)" },
+        .source = "Iter.len_if_known([1.I64, 2, 3, 4, 5].iter().step_by(2))",
+        .expected = .{ .inspect_str = "Ok(3)" },
     },
     .{
-        .name = "inspect: Range.step_by recomputes its exact size hint",
-        .source = "Range.size_hint((1.U64..=10).step_by(3))",
-        .expected = .{ .inspect_str = "Known(4)" },
+        .name = "inspect: Range.step_by recomputes its exact len_if_known",
+        .source = "Range.len_if_known((1.U64..=10).step_by(3))",
+        .expected = .{ .inspect_str = "Ok(4)" },
     },
     .{
         .name = "inspect: Iter.step_by of 0 has known length zero",
-        .source = "Iter.size_hint([1.I64, 2, 3].iter().step_by(0))",
-        .expected = .{ .inspect_str = "Known(0)" },
+        .source = "Iter.len_if_known([1.I64, 2, 3].iter().step_by(0))",
+        .expected = .{ .inspect_str = "Ok(0)" },
     },
     .{
         .name = "inspect: Iter.step_by reports unknown length for unknown source",
-        .source = "Iter.size_hint([1.I64, 2, 3, 4].iter().keep_if(|x| x > 1).step_by(2))",
-        .expected = .{ .inspect_str = "Unknown" },
+        .source = "Iter.len_if_known([1.I64, 2, 3, 4].iter().keep_if(|x| x > 1).step_by(2))",
+        .expected = .{ .inspect_str = "Err(Unknown)" },
     },
     .{
         .name = "inspect: List.iter_rev yields items back to front",
@@ -6685,13 +7021,13 @@ const core_tests = [_]TestCase{
     },
     .{
         .name = "inspect: List.iter_rev reports known length",
-        .source = "Iter.size_hint([1.I64, 2, 3].iter_rev())",
-        .expected = .{ .inspect_str = "Known(3)" },
+        .source = "Iter.len_if_known([1.I64, 2, 3].iter_rev())",
+        .expected = .{ .inspect_str = "Ok(3)" },
     },
     .{
         .name = "inspect: List.iter_rev on empty list reports zero length",
-        .source = "Iter.size_hint([].iter_rev())",
-        .expected = .{ .inspect_str = "Known(0)" },
+        .source = "Iter.len_if_known([].iter_rev())",
+        .expected = .{ .inspect_str = "Ok(0)" },
     },
     .{
         .name = "inspect: non-list iterator can be collected before reversing",
@@ -6900,7 +7236,7 @@ const core_tests = [_]TestCase{
         .source_kind = .module,
         .source =
         \\Distance := [Meters(U64)].{
-        \\    range_iter : Distance, Distance, Distance, [Exclusive, Inclusive], [To, From], [Known(U64), Unknown] -> Iter(Distance)
+        \\    range_iter : Distance, Distance, Distance, [Exclusive, Inclusive], [To, From], Try(U64, [Unknown]) -> Iter(Distance)
         \\    range_iter = |Meters(lower), Meters(upper), Meters(step), upper_bound, direction, len_if_known| {
         \\        initial = match direction {
         \\            To => At(lower)
@@ -6932,7 +7268,7 @@ const core_tests = [_]TestCase{
         \\        step: Meters(3),
         \\        upper_bound: Exclusive,
         \\        direction: To,
-        \\        len_if_known: Known(3),
+        \\        len_if_known: Ok(3),
         \\    })
         \\    Iter.fold(range.iter(), [], |items, Meters(value)| items.append(value))
         \\}
@@ -7036,16 +7372,30 @@ const core_tests = [_]TestCase{
         \\    u128 = |a, b| (a.plus_overflows(b), a.minus_overflows(b), a.times_overflows(b))
         \\    i128 = |a, b| (a.plus_overflows(b), a.minus_overflows(b), a.times_overflows(b))
         \\    (
-        \\        u8(U8.highest, 2), u8(3, 2),
+        \\        u8(U8.highest, 2), u8(3.U8, 2),
         \\        i8(I8.highest, 2), i8(I8.lowest, 1), i8(I8.lowest, -1),
-        \\        u64(U64.highest, 2), u64(3, 2),
+        \\        u64(U64.highest, 2), u64(3.U64, 2),
         \\        i64(I64.highest, 2), i64(I64.lowest, 1), i64(I64.lowest, -1),
-        \\        u128(U128.highest, 2), u128(3, 2),
+        \\        u128(U128.highest, 2), u128(3.U128, 2),
         \\        i128(I128.highest, 2), i128(I128.lowest, 1), i128(I128.lowest, -1),
         \\    )
         \\}
         ,
         .expected = .{ .inspect_str = "((True, False, True), (False, False, False), (True, False, True), (False, True, False), (True, False, True), (True, False, True), (False, False, False), (True, False, True), (False, True, False), (True, False, True), (True, False, True), (False, False, False), (True, False, True), (False, True, False), (True, False, True))" },
+    },
+    .{
+        // A number literal passed to a generalized function whose only use of
+        // it is a method call has no type to convert at, which is reported.
+        // The rejected call is a checked runtime error, so the program still
+        // lowers and crashes when it reaches the call.
+        .name = "inspect: method call on an undetermined number literal reports a problem and crashes at runtime",
+        .source =
+        \\{
+        \\    overflows = |a, b| (a.plus_overflows(b), a.minus_overflows(b), a.times_overflows(b))
+        \\    (overflows(U8.highest, 2), overflows(3, 2))
+        \\}
+        ,
+        .expected = .{ .problem_and_crash = {} },
     },
     .{
         .name = "inspect: integer saturating arithmetic covers every width and direction",
@@ -7079,6 +7429,76 @@ const core_tests = [_]TestCase{
         \\)
         ,
         .expected = .{ .inspect_str = "(True, True, True, True, True, True, True)" },
+    },
+    .{
+        // https://github.com/roc-lang/roc/issues/12516
+        .name = "inspect: Dec saturated multiplication accepts fractional factors",
+        .source =
+        \\(
+        \\    Dec.times_saturated(1.0, 0.5), Dec.times_saturated(0.5, 1.0),
+        \\    Dec.times_saturated(-1.0, 0.5), Dec.times_saturated(0.5, -1.0),
+        \\    Dec.times_saturated(1.0, -0.5), Dec.times_saturated(-0.5, 1.0),
+        \\    Dec.times_saturated(-1.0, -0.5), Dec.times_saturated(-0.5, -1.0),
+        \\)
+        ,
+        .expected = .{ .inspect_str = "(0.5, 0.5, -0.5, -0.5, -0.5, -0.5, 0.5, 0.5)" },
+    },
+    .{
+        .name = "inspect: Dec saturated multiplication preserves representable near-bound products",
+        .source =
+        \\(
+        \\    Dec.times_saturated(68056473384187692692.5, 2.5),
+        \\    Dec.times_saturated(2.5, 68056473384187692692.5),
+        \\    Dec.times_saturated(-68056473384187692692.5, 2.5),
+        \\    Dec.times_saturated(2.5, -68056473384187692692.5),
+        \\    Dec.times_saturated(68056473384187692692.5, -2.5),
+        \\    Dec.times_saturated(-2.5, 68056473384187692692.5),
+        \\    Dec.times_saturated(-68056473384187692692.5, -2.5),
+        \\    Dec.times_saturated(-2.5, -68056473384187692692.5),
+        \\)
+        ,
+        .expected = .{ .inspect_str = "(170141183460469231731.25, 170141183460469231731.25, -170141183460469231731.25, -170141183460469231731.25, -170141183460469231731.25, -170141183460469231731.25, 170141183460469231731.25, 170141183460469231731.25)" },
+    },
+    .{
+        .name = "inspect: Dec saturated multiplication handles exact bounds and truncation",
+        .source =
+        \\{
+        \\    check = |a, b, expected| Dec.times_saturated(a, b) == expected and Dec.times_saturated(b, a) == expected
+        \\    (
+        \\        check(Dec.lowest, 0.5, -85070591730234615865.843651857942052864),
+        \\        check(Dec.lowest, -0.5, 85070591730234615865.843651857942052864),
+        \\        check(Dec.highest, 0.5, 85070591730234615865.843651857942052863),
+        \\        check(Dec.highest, -0.5, -85070591730234615865.843651857942052863),
+        \\        check(Dec.lowest, 0.0, 0.0),
+        \\        check(Dec.lowest, 1.0, Dec.lowest),
+        \\        check(Dec.lowest, -1.0, Dec.highest),
+        \\        check(Dec.highest, 1.0, Dec.highest),
+        \\        check(Dec.highest, -1.0, -170141183460469231731.687303715884105727),
+        \\        check(Dec.highest, 2.0, Dec.highest),
+        \\        check(Dec.highest, -2.0, Dec.lowest),
+        \\        check(Dec.lowest, 2.0, Dec.lowest),
+        \\        check(Dec.lowest, -2.0, Dec.highest),
+        \\        check(-85070591730234615865.843651857942052864, 2.0, Dec.lowest),
+        \\        check(85070591730234615865.843651857942052864, 2.0, Dec.highest),
+        \\        check(0.000000000000000001, 0.5, 0.0),
+        \\        check(-0.000000000000000001, 0.5, 0.0),
+        \\        check(0.000000000000000003, -0.5, -0.000000000000000001),
+        \\    )
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(True, True, True, True, True, True, True, True, True, True, True, True, True, True, True, True, True, True)" },
+    },
+    .{
+        .name = "inspect: Dec multiplication preserves the full negative range",
+        .source =
+        \\(
+        \\    Dec.lowest * 0.5 == -85070591730234615865.843651857942052864,
+        \\    -0.5 * Dec.lowest == 85070591730234615865.843651857942052864,
+        \\    -85070591730234615865.843651857942052864 * 2.0 == Dec.lowest,
+        \\    Dec.lowest * 1.0 == Dec.lowest,
+        \\)
+        ,
+        .expected = .{ .inspect_str = "(True, True, True, True)" },
     },
     .{
         .name = "inspect: Dec try arithmetic returns overflow without crashing or wrapping",
@@ -7549,27 +7969,27 @@ const core_tests = [_]TestCase{
     },
     .{
         // Directly exercises the stored range length computation: ascending ->
-        // Known(count); descending and empty -> Known(0); inclusive singleton
-        // -> Known(1); and counts wider than U64 -> Unknown.
-        .name = "inspect: range size_hint reports Known counts, Known(0) descending, Unknown on overflow",
+        // Ok(count); descending and empty -> Ok(0); inclusive singleton
+        // -> Ok(1); and counts wider than U64 -> Err(Unknown).
+        .name = "inspect: range len_if_known reports Ok counts, Ok(0) descending, Err(Unknown) on overflow",
         .source =
         \\{
         \\    (
-        \\        Range.size_hint(U8.range_exclusive_to(5, 10)),
-        \\        Range.size_hint(U8.range_exclusive_to(10, 5)),
-        \\        Range.size_hint(U8.range_exclusive_to(5, 5)),
-        \\        Range.size_hint(U8.range_inclusive_to(5, 5)),
-        \\        Range.size_hint(I8.range_exclusive_to(-3, 2)),
-        \\        Range.size_hint(I8.range_exclusive_to(2, -3)),
-        \\        Range.size_hint(U128.range_exclusive_to(0, 100)),
-        \\        Range.size_hint(U128.range_exclusive_to(0, U128.highest)),
-        \\        Range.size_hint(I128.range_exclusive_to(0, I128.highest)),
-        \\        Range.size_hint(U64.range_inclusive_to(0, U64.highest)),
-        \\        Range.size_hint(Dec.range_exclusive_to(1.0, 5.0)),
+        \\        Range.len_if_known(U8.range_exclusive_to(5, 10)),
+        \\        Range.len_if_known(U8.range_exclusive_to(10, 5)),
+        \\        Range.len_if_known(U8.range_exclusive_to(5, 5)),
+        \\        Range.len_if_known(U8.range_inclusive_to(5, 5)),
+        \\        Range.len_if_known(I8.range_exclusive_to(-3, 2)),
+        \\        Range.len_if_known(I8.range_exclusive_to(2, -3)),
+        \\        Range.len_if_known(U128.range_exclusive_to(0, 100)),
+        \\        Range.len_if_known(U128.range_exclusive_to(0, U128.highest)),
+        \\        Range.len_if_known(I128.range_exclusive_to(0, I128.highest)),
+        \\        Range.len_if_known(U64.range_inclusive_to(0, U64.highest)),
+        \\        Range.len_if_known(Dec.range_exclusive_to(1.0, 5.0)),
         \\    )
         \\}
         ,
-        .expected = .{ .inspect_str = "(Known(5), Known(0), Known(0), Known(1), Known(5), Known(0), Known(100), Unknown, Unknown, Unknown, Known(4))" },
+        .expected = .{ .inspect_str = "(Ok(5), Ok(0), Ok(0), Ok(1), Ok(5), Ok(0), Ok(100), Err(Unknown), Err(Unknown), Err(Unknown), Ok(4))" },
     },
     .{
         .name = "inspect: collect over a Dec range uses its exact hint",

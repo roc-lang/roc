@@ -2,7 +2,7 @@ platform ""
     requires {
         main! : () => {}
     }
-    exposes [Stdout, Stderr, Stdin, Builder, Host, NodeA, NodeB, Element, Padded, Rb]
+    exposes [Stdout, Stderr, Stdin, Builder, Host, NodeA, NodeB, Element, Padded, Proc, Rb]
     packages {}
     provides { "roc_main": main_for_host! }
     hosted {
@@ -24,19 +24,29 @@ platform ""
         "roc_host_take_seed": Host.take_seed!,
         "roc_host_stored_boxed_call": Host.stored_boxed_call!,
         "roc_host_sum_str_bytes": Host.sum_str_bytes!,
+        "roc_proc_handle_new": Proc.handle_new!,
+        "roc_proc_handle_poll": Proc.handle_poll!,
+        "roc_proc_handle_close": Proc.handle_close!,
+        "roc_proc_handle_read_exactly": Proc.handle_read_exactly!,
         "roc_padded_check": Padded.check!,
+        "roc_padded_check_held": Padded.check_held!,
+        "roc_padded_check_mixed": Padded.check_mixed!,
+        "roc_padded_check_slot": Padded.check_slot!,
+        "roc_padded_check_spaced": Padded.check_spaced!,
         "roc_stderr_line": Stderr.line!,
         "roc_stdin_line": Stdin.line!,
         "roc_stdout_line": Stdout.line!,
+        "roc_host_release_boxed_iter": Host.release_boxed_iter!,
+        "roc_host_release_boxed_stream": Host.release_boxed_stream!,
     }
     targets: {
         inputs_dir: "targets/",
         x64mac: { inputs: ["libhost.a", app] },
         arm64mac: { inputs: ["libhost.a", app] },
-        x64musl: { inputs: ["crt1.o", "libhost.a", app, "libc.a"] },
-        x64v1musl: { inputs: ["crt1.o", "libhost.a", app, "libc.a"] },
-        arm64musl: { inputs: ["crt1.o", "libhost.a", app, "libc.a"] },
-        arm64v1musl: { inputs: ["crt1.o", "libhost.a", app, "libc.a"] },
+        x64musl: { inputs: ["rcrt1.o", "libhost.a", app, "libc.a"] },
+        x64v1musl: { inputs: ["rcrt1.o", "libhost.a", app, "libc.a"] },
+        arm64musl: { inputs: ["rcrt1.o", "libhost.a", app, "libc.a"] },
+        arm64v1musl: { inputs: ["rcrt1.o", "libhost.a", app, "libc.a"] },
         x64win: { inputs: ["host.lib", app, "msvc_runtime.lib", "api-ms-win-crt-conio-l1-1-0.lib", "api-ms-win-crt-convert-l1-1-0.lib", "api-ms-win-crt-environment-l1-1-0.lib", "api-ms-win-crt-filesystem-l1-1-0.lib", "api-ms-win-crt-heap-l1-1-0.lib", "api-ms-win-crt-locale-l1-1-0.lib", "api-ms-win-crt-math-l1-1-0.lib", "api-ms-win-crt-multibyte-l1-1-0.lib", "api-ms-win-crt-private-l1-1-0.lib", "api-ms-win-crt-process-l1-1-0.lib", "api-ms-win-crt-runtime-l1-1-0.lib", "api-ms-win-crt-stdio-l1-1-0.lib", "api-ms-win-crt-string-l1-1-0.lib", "api-ms-win-crt-time-l1-1-0.lib", "api-ms-win-crt-utility-l1-1-0.lib", "advapi32.lib", "kernel32.lib", "ntdll.lib", "shell32.lib", "user32.lib", "ws2_32.lib"] },
         arm64win: { inputs: ["host.lib", app, "msvc_runtime.lib", "api-ms-win-crt-conio-l1-1-0.lib", "api-ms-win-crt-convert-l1-1-0.lib", "api-ms-win-crt-environment-l1-1-0.lib", "api-ms-win-crt-filesystem-l1-1-0.lib", "api-ms-win-crt-heap-l1-1-0.lib", "api-ms-win-crt-locale-l1-1-0.lib", "api-ms-win-crt-math-l1-1-0.lib", "api-ms-win-crt-multibyte-l1-1-0.lib", "api-ms-win-crt-private-l1-1-0.lib", "api-ms-win-crt-process-l1-1-0.lib", "api-ms-win-crt-runtime-l1-1-0.lib", "api-ms-win-crt-stdio-l1-1-0.lib", "api-ms-win-crt-string-l1-1-0.lib", "api-ms-win-crt-time-l1-1-0.lib", "api-ms-win-crt-utility-l1-1-0.lib", "advapi32.lib", "kernel32.lib", "ntdll.lib", "shell32.lib", "user32.lib", "ws2_32.lib"] },
         x64mingw: { inputs: ["crt2.obj", "host.lib", app, "libmingw32.lib", "zigc.lib", "compiler_rt.lib", "api-ms-win-crt-conio-l1-1-0.lib", "api-ms-win-crt-convert-l1-1-0.lib", "api-ms-win-crt-environment-l1-1-0.lib", "api-ms-win-crt-filesystem-l1-1-0.lib", "api-ms-win-crt-heap-l1-1-0.lib", "api-ms-win-crt-locale-l1-1-0.lib", "api-ms-win-crt-math-l1-1-0.lib", "api-ms-win-crt-multibyte-l1-1-0.lib", "api-ms-win-crt-private-l1-1-0.lib", "api-ms-win-crt-process-l1-1-0.lib", "api-ms-win-crt-runtime-l1-1-0.lib", "api-ms-win-crt-stdio-l1-1-0.lib", "api-ms-win-crt-string-l1-1-0.lib", "api-ms-win-crt-time-l1-1-0.lib", "api-ms-win-crt-utility-l1-1-0.lib", "advapi32.lib", "kernel32.lib", "ntdll.lib", "shell32.lib", "user32.lib"] },
@@ -52,6 +62,7 @@ import NodeA
 import NodeB
 import Element
 import Padded
+import Proc
 import Rb
 
 main_for_host! : () => {}

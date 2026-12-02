@@ -21,7 +21,7 @@ fn expectHostAbiCallablesUseErasedRepresentation(
         const proc_id: lir.LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
         const args = store.getLocalSpan(proc.args);
 
-        if (proc.hosted != null and args.len == 1) {
+        if (proc.hosted.get() != null and args.len == 1) {
             const arg = collections.GuardedList.at(args, 0);
             const arg_layout = store.getLocal(arg).layout_idx;
             const arg_tag = layouts.getLayout(arg_layout).tag;
@@ -68,7 +68,6 @@ fn expectHostAbiCallablesUseErasedRepresentation(
                     try std.testing.expectEqual(lir.LIR.RcAtomicity.atomic, release.atomicity);
                     found_release = true;
                 },
-                .boxy => {},
             }
         }
         try std.testing.expect(found_release);
@@ -85,7 +84,7 @@ fn expectHostAbiCallablesUseErasedRepresentation(
 test "host ABI callable positions commit erased layouts without collapsing outer boxes" {
     try harness.runAppPathLirInspection(
         "test/postcheck/provided_callable_boundary/app.roc",
-        .{ .proc_debug_names = true },
+        .{},
         expectHostAbiCallablesUseErasedRepresentation,
     );
 }
@@ -100,7 +99,7 @@ fn expectContextOutcomeContainsErasedCallable(
     for (store.getProcSpecs()) |proc| {
         const args = store.getLocalSpan(proc.args);
 
-        if (proc.abi == .erased_callable and proc.body != null and proc.ret_layout == .u64 and args.len >= 1) {
+        if (proc.abi == .erased_callable and proc.body != .none and proc.ret_layout == .u64 and args.len >= 1) {
             const first_arg = collections.GuardedList.at(args, 0);
             if (store.getLocal(first_arg).layout_idx == .u64) found_step = true;
         }
@@ -158,7 +157,7 @@ fn expectContextOutcomeContainsErasedCallable(
 test "provided context may return an erased callable nested in an outcome" {
     try harness.runAppPathLirInspection(
         "test/postcheck/provided_callable_context_union/app.roc",
-        .{ .proc_debug_names = true },
+        .{},
         expectContextOutcomeContainsErasedCallable,
     );
 }
@@ -171,24 +170,24 @@ fn expectRecursiveBoxedCallableForwardsReuseThroughLet(
     var matching_repack_count: usize = 0;
 
     for (store.getProcSpecs(), 0..) |proc, index| {
-        if (proc.abi != .roc or proc.body == null or proc.erased_reuse_arg == null) continue;
+        if (proc.abi != .roc or proc.body == .none or proc.erased_reuse_arg == .none) continue;
         const proc_id: lir.LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
         const name = store.procDebugName(proc_id) orelse continue;
         if (!std.mem.eql(u8, name, "from_state")) continue;
 
         specialized_count += 1;
-        const reuse_arg = proc.erased_reuse_arg.?;
+        const reuse_arg = proc.erased_reuse_arg.get().?;
         var work = std.ArrayList(lir.LIR.CFStmtId).empty;
         defer work.deinit(store.allocator);
         var visited = collections.DenseMap(lir.LIR.CFStmtId, void).init(store.allocator);
         defer visited.deinit();
-        try work.append(store.allocator, proc.body.?);
+        try work.append(store.allocator, proc.body.get().?);
         while (work.pop()) |stmt_id| {
             const entry = try visited.getOrPut(stmt_id);
             if (entry.found_existing) continue;
             const stmt = store.getCFStmt(stmt_id);
             if (stmt == .assign_packed_erased_fn) {
-                if (store.stmtRow(stmt.assign_packed_erased_fn.data).reuse == reuse_arg) matching_repack_count += 1;
+                if (store.stmtRow(stmt.assign_packed_erased_fn.data).reuse.get() == reuse_arg) matching_repack_count += 1;
             }
             try lir.BodyClone.appendSuccessors(store, &work, stmt_id, store.allocator);
         }
@@ -201,7 +200,7 @@ fn expectRecursiveBoxedCallableForwardsReuseThroughLet(
 test "recursive boxed callable forwards reuse through Box, let, and alias boundaries" {
     try harness.runAppPathLirInspection(
         "test/postcheck/erased_callable_return_forwarding/app.roc",
-        .{ .inline_mode = .wrappers, .proc_debug_names = true },
+        .{ .inline_mode = .wrappers },
         expectRecursiveBoxedCallableForwardsReuseThroughLet,
     );
 }
@@ -214,7 +213,7 @@ fn expectParallelRecursiveBoxedCallablesForwardReuse(
     var matching_repack_count: usize = 0;
 
     for (store.getProcSpecs(), 0..) |proc, index| {
-        if (proc.abi != .roc or proc.body == null or proc.erased_reuse_arg == null) continue;
+        if (proc.abi != .roc or proc.body == .none or proc.erased_reuse_arg == .none) continue;
         const proc_id: lir.LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
         const name = store.procDebugName(proc_id) orelse continue;
         if (!std.mem.eql(u8, name, "from_first_state") and
@@ -224,17 +223,17 @@ fn expectParallelRecursiveBoxedCallablesForwardReuse(
         }
 
         specialized_count += 1;
-        const reuse_arg = proc.erased_reuse_arg.?;
+        const reuse_arg = proc.erased_reuse_arg.get().?;
         var work = std.ArrayList(lir.LIR.CFStmtId).empty;
         defer work.deinit(store.allocator);
         var visited = collections.DenseMap(lir.LIR.CFStmtId, void).init(store.allocator);
         defer visited.deinit();
-        try work.append(store.allocator, proc.body.?);
+        try work.append(store.allocator, proc.body.get().?);
         while (work.pop()) |stmt_id| {
             const entry = try visited.getOrPut(stmt_id);
             if (entry.found_existing) continue;
             const stmt = store.getCFStmt(stmt_id);
-            if (stmt == .assign_packed_erased_fn and store.stmtRow(stmt.assign_packed_erased_fn.data).reuse == reuse_arg) {
+            if (stmt == .assign_packed_erased_fn and store.stmtRow(stmt.assign_packed_erased_fn.data).reuse.get() == reuse_arg) {
                 matching_repack_count += 1;
             }
             try lir.BodyClone.appendSuccessors(store, &work, stmt_id, store.allocator);
@@ -250,7 +249,6 @@ test "recursive boxed callable return reuse lowers on workers" {
         .{ .app_path = "test/postcheck/erased_callable_return_forwarding/parallel.roc" },
         .{
             .inline_mode = .wrappers,
-            .proc_debug_names = true,
         },
         &.{ .erased, .indirect_call, .match, .return_reuse },
         expectParallelRecursiveBoxedCallablesForwardReuse,
@@ -260,7 +258,7 @@ test "recursive boxed callable return reuse lowers on workers" {
 test "alternative callable producers may share one runtime-selected reuse owner" {
     try harness.runAppPathLirInspection(
         "test/postcheck/erased_callable_return_forwarding/alternatives.roc",
-        .{ .inline_mode = .wrappers, .proc_debug_names = true },
+        .{ .inline_mode = .wrappers },
         expectRecursiveBoxedCallableForwardsReuseThroughLet,
     );
 }
@@ -271,7 +269,7 @@ fn expectNoDestinationSpecializedFromState(
 ) harness.LowerToLirHarnessError!void {
     var specialized_count: usize = 0;
     for (store.getProcSpecs(), 0..) |proc, index| {
-        if (proc.abi != .roc or proc.erased_reuse_arg == null) continue;
+        if (proc.abi != .roc or proc.erased_reuse_arg == .none) continue;
         const proc_id: lir.LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
         const name = store.procDebugName(proc_id) orelse continue;
         if (std.mem.eql(u8, name, "from_state")) specialized_count += 1;
@@ -285,7 +283,7 @@ fn expectNoDestinationSpecializedFromState(
 test "competing eager callable producers cannot both consume one reuse owner" {
     try harness.runAppPathLirInspection(
         "test/postcheck/erased_callable_return_forwarding/competitors.roc",
-        .{ .inline_mode = .wrappers, .proc_debug_names = true },
+        .{ .inline_mode = .wrappers },
         expectNoDestinationSpecializedFromState,
     );
 }
@@ -293,7 +291,7 @@ test "competing eager callable producers cannot both consume one reuse owner" {
 test "repeatable callable producers cannot consume one reuse owner per iteration" {
     try harness.runAppPathLirInspection(
         "test/postcheck/erased_callable_return_forwarding/loop.roc",
-        .{ .inline_mode = .wrappers, .proc_debug_names = true },
+        .{ .inline_mode = .wrappers },
         expectNoDestinationSpecializedFromState,
     );
 }

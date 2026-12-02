@@ -7,7 +7,7 @@
 //!
 //! Run with `--test <spec>` to simulate IO and verify behavior:
 //! ```
-//! ./zig-out/bin/roc app.roc -- --test "1>Hello, world!"
+//! ./zig-out/bin/roc app.roc --test "1>Hello, world!"
 //! ```
 //!
 //! Spec format uses pipe-separated operations:
@@ -776,6 +776,47 @@ fn hostedPaddedCheck(padded: PaddedArgs) callconv(.c) RocStr {
     return RocStr.fromSlice(result_str, ops);
 }
 
+/// Hosted function: Padded.check_slot!—the generic `Slot(U32)` at the offsets
+/// of its declaration: z@0, _pad@4, value@8.
+const PaddedSlotArgs = extern struct { z: u32, _pad: u32, value: u32 };
+
+fn hostedPaddedCheckSlot(slot: PaddedSlotArgs) callconv(.c) RocStr {
+    const ops = g_roc_ops.?;
+    const result: u64 = @as(u64, slot.z) * 100 + slot.value;
+    var buf: [32]u8 = undefined;
+    const result_str = std.fmt.bufPrint(&buf, "{d}", .{result}) catch "err";
+    return RocStr.fromSlice(result_str, ops);
+}
+
+/// Hosted function: Padded.check_spaced!—`Spaced(U64)`, whose padding takes the
+/// size of a U64 with alignment one: first@0, _pad@4, second@12.
+const PaddedSpacedArgs = extern struct { first: u32, _pad: [2]u32, second: u32 };
+
+fn hostedPaddedCheckSpaced(spaced: PaddedSpacedArgs) callconv(.c) RocStr {
+    const ops = g_roc_ops.?;
+    const result: u64 = @as(u64, spaced.first) * 100 + spaced.second;
+    var buf: [32]u8 = undefined;
+    const result_str = std.fmt.bufPrint(&buf, "{d}", .{result}) catch "err";
+    return RocStr.fromSlice(result_str, ops);
+}
+
+/// Hosted function: Padded.check_held!—`Held(v)` at the offsets of its
+/// declaration: z@0, _pad@4, held@8. The box goes back as it came.
+const PaddedHeldArgs = extern struct { z: u32, _pad: u32, held: ?[*]u8 };
+
+fn hostedPaddedCheckHeld(held: PaddedHeldArgs) callconv(.c) PaddedHeldArgs {
+    return .{ .z = held.z * 2, ._pad = 0, .held = held.held };
+}
+
+/// Hosted function: Padded.check_mixed!—`Mixed(v)` at the offsets of its
+/// declaration: z@0, held@8. Its fields are of different C ABI classes, so the
+/// order of the Roc struct decides which register each one travels in.
+const PaddedMixedArgs = extern struct { z: f32, held: ?[*]u8 };
+
+fn hostedPaddedCheckMixed(mixed: PaddedMixedArgs) callconv(.c) PaddedMixedArgs {
+    return .{ .z = mixed.z * 2, .held = mixed.held };
+}
+
 const BoxedHostDropCounts = struct {
     primitive: usize = 0,
     nested_record: usize = 0,
@@ -941,10 +982,20 @@ fn callBoxedTransitionWithoutReuse(ops: *builtins.host_abi.RocOps, boxed: ?[*]u8
     return result;
 }
 
-fn hostAddCallable(_: *builtins.host_abi.RocOps, ret: ?[*]u8, args: ?[*]const u8, capture_ptr: ?[*]u8, _: ?[*]u8, ret_desc: *?*const anyopaque) callconv(.c) void {
+/// Release the callable allocation a caller transferred through the erased
+/// ABI's reuse argument. A caller passes it non-null when its own reference
+/// to the callable ends at the call, and the callee then owns that reference:
+/// a callable whose result cannot repack the allocation releases it once it
+/// has finished reading its captures. A null argument is a borrowed call.
+fn releaseTransferredCallable(reuse: ?[*]u8, ops: *builtins.host_abi.RocOps) void {
+    if (reuse) |allocation| builtins.erased_callable.decref(allocation, ops);
+}
+
+fn hostAddCallable(ops: *builtins.host_abi.RocOps, ret: ?[*]u8, args: ?[*]const u8, capture_ptr: ?[*]u8, reuse: ?[*]u8, ret_desc: *?*const anyopaque) callconv(.c) void {
     const capture = capturePtrAs(AddCapture, capture_ptr);
     writeI64Result(ret, readI64ToI64Arg(args) + capture.amount);
     ret_desc.* = null;
+    releaseTransferredCallable(reuse, ops);
 }
 
 fn hostAddCaptureOnDrop(_: ?[*]u8, _: *builtins.host_abi.RocOps) callconv(.c) void {
@@ -965,11 +1016,12 @@ fn hostedHostBoxedAdd(amount: i64) callconv(.c) ?[*]u8 {
     return ret;
 }
 
-fn hostNestedRecordCallable(_: *builtins.host_abi.RocOps, ret: ?[*]u8, args: ?[*]const u8, capture_ptr: ?[*]u8, _: ?[*]u8, ret_desc: *?*const anyopaque) callconv(.c) void {
+fn hostNestedRecordCallable(ops: *builtins.host_abi.RocOps, ret: ?[*]u8, args: ?[*]const u8, capture_ptr: ?[*]u8, reuse: ?[*]u8, ret_desc: *?*const anyopaque) callconv(.c) void {
     const capture = capturePtrAs(NestedRecordCapture, capture_ptr);
     const x = readI64ToI64Arg(args);
     writeI64Result(ret, x + capture.inner.base + capture.adjustment + @as(i64, @intCast(capture.inner.label.asSlice().len)));
     ret_desc.* = null;
+    releaseTransferredCallable(reuse, ops);
 }
 
 fn hostNestedRecordCaptureOnDrop(capture_ptr: ?[*]u8, _: *builtins.host_abi.RocOps) callconv(.c) void {
@@ -1069,10 +1121,11 @@ fn hostTreeSum(tree: *const HostTree) i64 {
     };
 }
 
-fn hostTreeCallable(_: *builtins.host_abi.RocOps, ret: ?[*]u8, args: ?[*]const u8, capture_ptr: ?[*]u8, _: ?[*]u8, ret_desc: *?*const anyopaque) callconv(.c) void {
+fn hostTreeCallable(ops: *builtins.host_abi.RocOps, ret: ?[*]u8, args: ?[*]const u8, capture_ptr: ?[*]u8, reuse: ?[*]u8, ret_desc: *?*const anyopaque) callconv(.c) void {
     const capture = capturePtrAs(TreeCapture, capture_ptr);
     writeI64Result(ret, readI64ToI64Arg(args) + hostTreeSum(&capture.tree));
     ret_desc.* = null;
+    releaseTransferredCallable(reuse, ops);
 }
 
 fn hostTreeCaptureOnDrop(capture_ptr: ?[*]u8, _: *builtins.host_abi.RocOps) callconv(.c) void {
@@ -1097,11 +1150,12 @@ fn hostedHostBoxedRecursiveTree(tree: HostTree) callconv(.c) ?[*]u8 {
     return ret;
 }
 
-fn hostBoxedCaptureCallable(ops: *builtins.host_abi.RocOps, ret: ?[*]u8, args: ?[*]const u8, capture_ptr: ?[*]u8, _: ?[*]u8, ret_desc: *?*const anyopaque) callconv(.c) void {
+fn hostBoxedCaptureCallable(ops: *builtins.host_abi.RocOps, ret: ?[*]u8, args: ?[*]const u8, capture_ptr: ?[*]u8, reuse: ?[*]u8, ret_desc: *?*const anyopaque) callconv(.c) void {
     const capture = capturePtrAs(BoxedCallableCapture, capture_ptr);
     const x = readI64ToI64Arg(args);
     writeI64Result(ret, callBoxedI64ToI64(ops, capture.inner, x) + capture.bonus);
     ret_desc.* = null;
+    releaseTransferredCallable(reuse, ops);
 }
 
 fn hostBoxedCaptureOnDrop(capture_ptr: ?[*]u8, _: *builtins.host_abi.RocOps) callconv(.c) void {
@@ -1139,12 +1193,63 @@ fn hostedHostCallBoxed(boxed: ?[*]u8, value: i64) callconv(.c) i64 {
     return consumeBoxedI64ToI64(g_roc_ops.?, boxed, value);
 }
 
+const TryU64Result = extern struct {
+    payload: extern union {
+        err: RocStr,
+        ok: u64,
+    },
+    tag: u8,
+};
+
+fn assertLiveHandle(handle: ?[*]u8) *u64 {
+    const ops = g_roc_ops.?;
+    const host: *HostEnv = @ptrCast(@alignCast(ops.env));
+    const ptr = handle orelse ops.crash("null handle");
+    const base = host_alloc.basePtr(@ptrCast(ptr - @sizeOf(usize)), @alignOf(u64));
+    for (host.roc_allocations.items) |alloc| {
+        if (alloc.ptr == base) return @ptrCast(@alignCast(ptr));
+    }
+    ops.crash("handle is not live: it has already been freed");
+}
+
+fn hostedHostHandleNew(value: u64) callconv(.c) ?[*]u8 {
+    const ptr = builtins.utils.allocateWithRefcount(@sizeOf(u64), @alignOf(u64), false, g_roc_ops.?);
+    @as(*u64, @ptrCast(@alignCast(ptr))).* = value;
+    return ptr;
+}
+
+fn hostedHostHandlePoll(handle: ?[*]u8) callconv(.c) TryU64Result {
+    const value = assertLiveHandle(handle).*;
+    builtins.utils.decrefDataPtrC(handle, @alignOf(u64), false, g_roc_ops.?);
+    return .{ .payload = .{ .ok = value }, .tag = 1 };
+}
+
+fn hostedHostHandleReadExactly(handle: ?[*]u8, count: u64, timeout_nanos: u64) callconv(.c) TryU64Result {
+    const value = assertLiveHandle(handle).*;
+    builtins.utils.decrefDataPtrC(handle, @alignOf(u64), false, g_roc_ops.?);
+    return .{ .payload = .{ .ok = value + count + timeout_nanos }, .tag = 1 };
+}
+
+const TryUnitResult = extern struct {
+    payload: extern union {
+        err: RocStr,
+    },
+    tag: u8,
+};
+
+fn hostedHostHandleClose(handle: ?[*]u8) callconv(.c) TryUnitResult {
+    _ = assertLiveHandle(handle);
+    builtins.utils.decrefDataPtrC(handle, @alignOf(u64), false, g_roc_ops.?);
+    return .{ .payload = undefined, .tag = 1 };
+}
+
 fn hostedHostCallBoxedTransition(boxed: ?[*]u8) callconv(.c) i64 {
     return callBoxedTransitionWithoutReuse(g_roc_ops.?, boxed);
 }
 
-fn hostTransitionInnerCallable(_: *builtins.host_abi.RocOps, ret: ?[*]u8, _: ?[*]const u8, capture_ptr: ?[*]u8, _: ?[*]u8) callconv(.c) void {
+fn hostTransitionInnerCallable(ops: *builtins.host_abi.RocOps, ret: ?[*]u8, _: ?[*]const u8, capture_ptr: ?[*]u8, reuse: ?[*]u8) callconv(.c) void {
     writeI64Result(ret, capturePtrAs(TransitionCapture, capture_ptr).value);
+    releaseTransferredCallable(reuse, ops);
 }
 
 fn hostTransitionInnerOnDrop(_: ?[*]u8, _: *builtins.host_abi.RocOps) callconv(.c) void {
@@ -1197,6 +1302,21 @@ fn hostedHostReleaseStoredBoxed() callconv(.c) void {
         builtins.erased_callable.decref(boxed, ops);
         stored_boxed_callable = null;
     }
+}
+
+/// The backing record of `Iter(U8)` and `Stream(U8)`: the length hint
+/// `Try(U64, [Unknown])`, then the erased step callable.
+const HostIterRecord = extern struct {
+    len_if_known: extern struct { payload: u64, discriminant: u8 },
+    step: ?[*]u8,
+};
+
+fn hostIterRecordDropPayload(payload: ?[*]u8) callconv(.c) void {
+    builtins.erased_callable.decref(capturePtrAs(HostIterRecord, payload).step, builtins.in_process_host.ops());
+}
+
+fn hostedHostReleaseBoxedIterOrStream(boxed: ?[*]u8) callconv(.c) void {
+    builtins.dev_wrappers.roc_builtins_box_decref_with(boxed, @alignOf(HostIterRecord), &hostIterRecordDropPayload);
 }
 
 fn hostedHostRoundtripBoxed(boxed: ?[*]u8) callconv(.c) ?[*]u8 {
@@ -1320,6 +1440,8 @@ comptime {
     @export(&hostedHostCallBoxedTransition, .{ .name = "roc_host_call_boxed_transition", .visibility = .hidden });
     @export(&hostedHostGetGreeting, .{ .name = "roc_host_get_greeting", .visibility = .hidden });
     @export(&hostedHostReleaseStoredBoxed, .{ .name = "roc_host_release_stored_boxed", .visibility = .hidden });
+    @export(&hostedHostReleaseBoxedIterOrStream, .{ .name = "roc_host_release_boxed_iter", .visibility = .hidden });
+    @export(&hostedHostReleaseBoxedIterOrStream, .{ .name = "roc_host_release_boxed_stream", .visibility = .hidden });
     @export(&hostedHostResetBoxedDropReport, .{ .name = "roc_host_reset_boxed_drop_report", .visibility = .hidden });
     @export(&hostedHostRoundtripBoxed, .{ .name = "roc_host_roundtrip_boxed", .visibility = .hidden });
     @export(&hostedHostBoxedTransition, .{ .name = "roc_host_boxed_transition", .visibility = .hidden });
@@ -1328,7 +1450,15 @@ comptime {
     @export(&hostedHostTakeSeed, .{ .name = "roc_host_take_seed", .visibility = .hidden });
     @export(&hostedHostStoredBoxedCall, .{ .name = "roc_host_stored_boxed_call", .visibility = .hidden });
     @export(&hostedHostSumStrBytes, .{ .name = "roc_host_sum_str_bytes", .visibility = .hidden });
+    @export(&hostedHostHandleNew, .{ .name = "roc_proc_handle_new", .visibility = .hidden });
+    @export(&hostedHostHandlePoll, .{ .name = "roc_proc_handle_poll", .visibility = .hidden });
+    @export(&hostedHostHandleClose, .{ .name = "roc_proc_handle_close", .visibility = .hidden });
+    @export(&hostedHostHandleReadExactly, .{ .name = "roc_proc_handle_read_exactly", .visibility = .hidden });
     @export(&hostedPaddedCheck, .{ .name = "roc_padded_check", .visibility = .hidden });
+    @export(&hostedPaddedCheckHeld, .{ .name = "roc_padded_check_held", .visibility = .hidden });
+    @export(&hostedPaddedCheckMixed, .{ .name = "roc_padded_check_mixed", .visibility = .hidden });
+    @export(&hostedPaddedCheckSlot, .{ .name = "roc_padded_check_slot", .visibility = .hidden });
+    @export(&hostedPaddedCheckSpaced, .{ .name = "roc_padded_check_spaced", .visibility = .hidden });
     @export(&hostedStderrLine, .{ .name = "roc_stderr_line", .visibility = .hidden });
     @export(&hostedStdinLine, .{ .name = "roc_stdin_line", .visibility = .hidden });
     @export(&hostedStdoutLine, .{ .name = "roc_stdout_line", .visibility = .hidden });
