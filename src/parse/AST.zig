@@ -3224,6 +3224,10 @@ pub const Expr = union(enum) {
             },
             .arrow_call => |a| {
                 const begin = try ast.beginSexprNodeAt(env, tree, "e-arrow-call", a.region);
+                // A method-call target receives the piped value as its
+                // receiver's first argument, which is not visible in the
+                // target's own tree.
+                if (a.target_kind == .method_call) try tree.pushStringPair("target", "method-call");
                 const attrs = tree.beginNode();
 
                 // Push left expression
