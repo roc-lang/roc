@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const roc_target = @import("roc_target");
 const testing = std.testing;
 const util = @import("util.zig");
 const fx_test_specs = @import("fx_test_specs.zig");
@@ -45,7 +46,7 @@ fn runNativeBackendHostSelfTest(
     output_basename: []const u8,
     self_test_flag: []const u8,
 ) FxPlatformTestError!std.process.RunResult {
-    var tmp_dir = testing.tmpDir(.{});
+    var tmp_dir = util.tmpDir(testing.io);
     defer tmp_dir.cleanup();
 
     const tmp_path = try tmp_dir.dir.realPathFileAlloc(std.testing.io, ".", allocator);
@@ -120,8 +121,10 @@ fn buildAndRunDevBackendApp(
     roc_file: []const u8,
     output_basename: []const u8,
     inspect_output: ?*const fn (std.mem.Allocator, []const u8) FxPlatformTestError!void,
+    /// Arguments `roc build` takes after `--opt=dev`.
+    extra_args: []const []const u8,
 ) FxPlatformTestError!std.process.RunResult {
-    var tmp_dir = testing.tmpDir(.{});
+    var tmp_dir = util.tmpDir(testing.io);
     defer tmp_dir.cleanup();
 
     const tmp_path = try tmp_dir.dir.realPathFileAlloc(std.testing.io, ".", allocator);
@@ -153,13 +156,12 @@ fn buildAndRunDevBackendApp(
     try env_map.put("ROC_CACHE_DIR", cache_path);
     try env_map.put("ZIG_LOCAL_CACHE_DIR", zig_local_cache_path);
 
-    const build_result = try util.runChildWithTimeout(std.testing.io, allocator, &[_][]const u8{
-        util.roc_binary_path,
-        "build",
-        "--opt=dev",
-        output_arg,
-        roc_file,
-    }, .{
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(allocator);
+    try argv.appendSlice(allocator, &.{ util.roc_binary_path, "build", "--opt=dev" });
+    try argv.appendSlice(allocator, extra_args);
+    try argv.appendSlice(allocator, &.{ output_arg, roc_file });
+    const build_result = try util.runChildWithTimeout(std.testing.io, allocator, argv.items, .{
         .env_map = &env_map,
         .max_output_bytes = 10 * 1024 * 1024,
     });
@@ -289,6 +291,7 @@ fn expectDevRuntimeDivisionByZero() FxPlatformTestError!void {
         "test/fx/division_by_zero.roc",
         "fx_dev_division_by_zero",
         null,
+        &.{},
     );
     defer allocator.free(run_result.stdout);
     defer allocator.free(run_result.stderr);
@@ -447,6 +450,18 @@ test "fx platform cold-path list literal and List.with_capacity (speed backend)"
     try runIoSpecTest("--opt=speed", fx_test_specs.issue_12196_cold_list_builds_test);
 }
 
+test "fx platform shared tag-independent prefix keeps results and effect order (dev backend)" {
+    try runIoSpecTest("--opt=dev", fx_test_specs.issue_13026_shared_prefix_test);
+}
+
+test "fx platform shared tag-independent prefix keeps results and effect order (size backend)" {
+    try runIoSpecTest("--opt=size", fx_test_specs.issue_13026_shared_prefix_test);
+}
+
+test "fx platform shared tag-independent prefix keeps results and effect order (speed backend)" {
+    try runIoSpecTest("--opt=speed", fx_test_specs.issue_13026_shared_prefix_test);
+}
+
 test "fx platform taken field passed to an owned variant is released once (interpreter)" {
     try runIoSpecTest("--opt=interpreter", fx_test_specs.take_binding_alias_owned_variant_test);
 }
@@ -560,6 +575,201 @@ test "fx platform direct run preserves RocOps after F32.abs before list allocati
 }
 
 test "provided static data exports are host-linkable readonly constants" {
+    try expectStaticDataHostConstants(&.{});
+}
+
+test "boxy provided static data exports are host-linkable readonly constants" {
+    try expectStaticDataHostConstants(&.{"--specialize=no"});
+}
+
+test "Linux executable builds use static PIE with platform-owned and default startup" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const target = switch (roc_target.classifyCpuArch(builtin.cpu.arch)) {
+        .x86_64 => "--target=x64musl",
+        .aarch64 => "--target=arm64musl",
+        .aarch64_be, .arm, .wasm32, .other => return error.SkipZigTest,
+    };
+    const allocator = testing.allocator;
+    const io = testing.io;
+    var tmp = util.tmpDir(testing.io);
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "default.roc", .data =
+        \\main! = |_args| {
+        \\    echo!("PIE")
+        \\    Ok({})
+        \\}
+    });
+    const default_source = try tmp.dir.realPathFileAlloc(io, "default.roc", allocator);
+    defer allocator.free(default_source);
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(dir);
+    const output = try std.fs.path.join(allocator, &.{ dir, "program" });
+    defer allocator.free(output);
+    const output_arg = try std.fmt.allocPrint(allocator, "--output={s}", .{output});
+    defer allocator.free(output_arg);
+
+    const Case = struct { opt: []const u8, strategy: []const u8 };
+    for ([_]Case{
+        .{ .opt = "--opt=speed", .strategy = "--specialize=yes" },
+        .{ .opt = "--opt=size", .strategy = "--specialize=yes" },
+        .{ .opt = "--opt=dev", .strategy = "--specialize=yes" },
+        .{ .opt = "--opt=dev", .strategy = "--specialize=no" },
+        .{ .opt = "--opt=interpreter", .strategy = "--specialize=yes" },
+    }) |case| {
+        for ([_]bool{ false, true }) |default_platform| {
+            const source = if (default_platform) default_source else "test/fx/dict_pseudo_seed_repro.roc";
+            const build = try util.runChildWithTimeout(io, allocator, &.{
+                util.roc_binary_path, "build", target, case.opt, case.strategy, output_arg, source,
+            }, .{ .max_output_bytes = 10 * 1024 * 1024 });
+            defer allocator.free(build.stdout);
+            defer allocator.free(build.stderr);
+            if (build.term != .exited or build.term.exited != 0) {
+                std.debug.print("PIE build {s} {s}, default={}: {any}\n{s}\n{s}\n", .{ case.opt, case.strategy, default_platform, build.term, build.stdout, build.stderr });
+                return error.TestUnexpectedResult;
+            }
+            const bytes = try tmp.dir.readFileAlloc(io, "program", allocator, .unlimited);
+            defer allocator.free(bytes);
+            try testing.expectEqualStrings("\x7fELF", bytes[0..4]);
+            try testing.expectEqual(@as(u8, 2), bytes[4]); // ELF64
+            try testing.expectEqual(@as(u16, 3), std.mem.readInt(u16, bytes[16..18], .little)); // ET_DYN
+            const phoff: usize = @intCast(std.mem.readInt(u64, bytes[32..40], .little));
+            const phsize = std.mem.readInt(u16, bytes[54..56], .little);
+            const phnum = std.mem.readInt(u16, bytes[56..58], .little);
+            var has_pie_flag = false;
+            for (0..phnum) |index| {
+                const at = phoff + index * phsize;
+                const kind = std.mem.readInt(u32, bytes[at..][0..4], .little);
+                try testing.expect(kind != 3); // No PT_INTERP
+                if (kind == 2) { // PT_DYNAMIC
+                    const offset: usize = @intCast(std.mem.readInt(u64, bytes[at + 8 ..][0..8], .little));
+                    const size: usize = @intCast(std.mem.readInt(u64, bytes[at + 32 ..][0..8], .little));
+                    var pos = offset;
+                    while (pos < offset + size) : (pos += 16) {
+                        const tag = std.mem.readInt(u64, bytes[pos..][0..8], .little);
+                        if (tag == 0) break;
+                        try testing.expect(tag != 1 and tag != 22); // No DT_NEEDED or DT_TEXTREL
+                        if (tag == 0x6ffffffb) has_pie_flag = std.mem.readInt(u64, bytes[pos + 8 ..][0..8], .little) & 0x08000000 != 0;
+                    }
+                }
+            }
+            try testing.expect(has_pie_flag);
+            const run = try util.runChildWithTimeout(io, allocator, &.{output}, .{ .max_output_bytes = 1024 * 1024 });
+            defer allocator.free(run.stdout);
+            defer allocator.free(run.stderr);
+            try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, run.term);
+            try testing.expectEqualStrings(if (default_platform) "PIE" else "b\n", run.stdout);
+            try testing.expectEqualStrings("", run.stderr);
+        }
+    }
+}
+
+test "macOS and Windows executable builds retain ASLR flags and pointer fixups" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    var tmp = util.tmpDir(testing.io);
+    defer tmp.cleanup();
+    // Runtime indexing keeps absolute pointers to long strings in the image:
+    // testing only a header flag would miss a broken relocation table.
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.roc", .data =
+        \\words = ["relocatable first long string", "relocatable second long string"]
+        \\main! = |args| {
+        \\    word = match words.get(List.len(args) % 2) {
+        \\        Ok(value) => value
+        \\        Err(_) => crash "invalid index"
+        \\    }
+        \\    echo!(word)
+        \\    Ok({})
+        \\}
+    });
+    const source = try tmp.dir.realPathFileAlloc(io, "main.roc", allocator);
+    defer allocator.free(source);
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(dir);
+    const output = try std.fs.path.join(allocator, &.{ dir, "program.exe" });
+    defer allocator.free(output);
+    const output_arg = try std.fmt.allocPrint(allocator, "--output={s}", .{output});
+    defer allocator.free(output_arg);
+    const TargetCase = struct { arg: []const u8, os: std.Target.Os.Tag, arch: std.Target.Cpu.Arch };
+    const Mode = struct { opt: []const u8, strategy: []const u8 };
+    for ([_]TargetCase{
+        .{ .arg = "--target=x64mac", .os = .macos, .arch = .x86_64 },
+        .{ .arg = "--target=arm64mac", .os = .macos, .arch = .aarch64 },
+        .{ .arg = "--target=x64win", .os = .windows, .arch = .x86_64 },
+        .{ .arg = "--target=arm64win", .os = .windows, .arch = .aarch64 },
+        .{ .arg = "--target=x64mingw", .os = .windows, .arch = .x86_64 },
+        .{ .arg = "--target=arm64mingw", .os = .windows, .arch = .aarch64 },
+    }) |target| {
+        for ([_]Mode{
+            .{ .opt = "--opt=speed", .strategy = "--specialize=yes" },
+            .{ .opt = "--opt=size", .strategy = "--specialize=yes" },
+            .{ .opt = "--opt=dev", .strategy = "--specialize=yes" },
+            .{ .opt = "--opt=dev", .strategy = "--specialize=no" },
+        }) |mode| {
+            const build = try util.runChildWithTimeout(io, allocator, &.{
+                util.roc_binary_path, "build", target.arg, mode.opt, mode.strategy, output_arg, source,
+            }, .{ .max_output_bytes = 10 * 1024 * 1024 });
+            defer allocator.free(build.stdout);
+            defer allocator.free(build.stderr);
+            if (build.term != .exited or build.term.exited != 0) {
+                std.debug.print("ASLR build {s} {s} {s}: {any}\n{s}\n{s}\n", .{ target.arg, mode.opt, mode.strategy, build.term, build.stdout, build.stderr });
+                return error.TestUnexpectedResult;
+            }
+            const bytes = try tmp.dir.readFileAlloc(io, "program.exe", allocator, .unlimited);
+            defer allocator.free(bytes);
+            try expectNativeAddressRandomization(bytes, target.os);
+            if (builtin.os.tag == target.os and builtin.cpu.arch == target.arch) {
+                const run = try util.runChildWithTimeout(io, allocator, &.{output}, .{ .max_output_bytes = 1024 * 1024 });
+                defer allocator.free(run.stdout);
+                defer allocator.free(run.stderr);
+                try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, run.term);
+                try testing.expect(std.mem.eql(u8, run.stdout, "relocatable first long string") or
+                    std.mem.eql(u8, run.stdout, "relocatable second long string"));
+                try testing.expectEqualStrings("", run.stderr);
+            }
+        }
+    }
+}
+
+fn expectNativeAddressRandomization(bytes: []const u8, os: std.Target.Os.Tag) error{ TestUnexpectedResult, TestExpectedEqual }!void {
+    try testing.expect(bytes.len >= 128);
+    if (os == .windows) {
+        const pe: usize = std.mem.readInt(u32, bytes[60..64], .little);
+        try testing.expect(pe + 24 + 160 <= bytes.len);
+        try testing.expectEqualStrings("PE\x00\x00", bytes[pe..][0..4]);
+        const characteristics = std.mem.readInt(u16, bytes[pe + 22 ..][0..2], .little);
+        try testing.expect(characteristics & 1 == 0); // IMAGE_FILE_RELOCS_STRIPPED
+        const optional = bytes[pe + 24 ..];
+        try testing.expectEqual(@as(u16, 0x20b), std.mem.readInt(u16, optional[0..2], .little));
+        const dll_flags = std.mem.readInt(u16, optional[70..72], .little);
+        try testing.expect(dll_flags & 0x60 == 0x60); // DYNAMIC_BASE | HIGH_ENTROPY_VA
+        const relocations = optional[112 + 5 * 8 ..][0..8];
+        try testing.expect(std.mem.readInt(u32, relocations[0..4], .little) != 0);
+        try testing.expect(std.mem.readInt(u32, relocations[4..8], .little) != 0);
+    } else {
+        try testing.expectEqual(std.Target.Os.Tag.macos, os);
+        try testing.expectEqual(@as(u32, 0xfeedfacf), std.mem.readInt(u32, bytes[0..4], .little));
+        try testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, bytes[12..16], .little)); // MH_EXECUTE
+        try testing.expect(std.mem.readInt(u32, bytes[24..28], .little) & 0x200000 != 0); // MH_PIE
+        const ncmds = std.mem.readInt(u32, bytes[16..20], .little);
+        var at: usize = 32;
+        var has_rebases = false;
+        for (0..ncmds) |_| {
+            try testing.expect(at + 8 <= bytes.len);
+            const cmd = std.mem.readInt(u32, bytes[at..][0..4], .little);
+            const size = std.mem.readInt(u32, bytes[at + 4 ..][0..4], .little);
+            try testing.expect(size >= 8 and at + size <= bytes.len);
+            // LC_DYLD_INFO[_ONLY] or LC_DYLD_CHAINED_FIXUPS.
+            if (cmd == 0x22 or cmd == 0x80000022 or cmd == 0x80000034) {
+                try testing.expect(size >= 16);
+                has_rebases = has_rebases or std.mem.readInt(u32, bytes[at + 12 ..][0..4], .little) != 0;
+            }
+            at += size;
+        }
+        try testing.expect(has_rebases);
+    }
+}
+
+fn expectStaticDataHostConstants(extra_args: []const []const u8) FxPlatformTestError!void {
     const allocator = testing.allocator;
 
     const run_result = try buildAndRunDevBackendApp(
@@ -567,6 +777,7 @@ test "provided static data exports are host-linkable readonly constants" {
         "test/static-data-host/app.roc",
         "static_data_host_test",
         inspectStaticDataHostBinary,
+        extra_args,
     );
     defer allocator.free(run_result.stdout);
     defer allocator.free(run_result.stderr);
@@ -1058,7 +1269,7 @@ fn runWithReplacedUrlPlatform(opt_args: []const []const u8) FxPlatformTestError!
     // bundle fails with a download error.
     const platform_url = "http://127.0.0.1:9/fx/0.0.1/AEjfyaMFFbh8FJrkkHJy68riVNPr3Qp6c6PawWQjBwMH.tar.zst";
 
-    var tmp_dir = testing.tmpDir(.{});
+    var tmp_dir = util.tmpDir(testing.io);
     defer tmp_dir.cleanup();
     try tmp_dir.dir.writeFile(std.testing.io, .{
         .sub_path = "main.roc",
@@ -1556,6 +1767,7 @@ test "package consumes its app's exact platform API" {
         "test/fx/package_platform_dependency.roc",
         "package-platform-dependency",
         null,
+        &.{},
     );
     defer allocator.free(run_result.stdout);
     defer allocator.free(run_result.stderr);
@@ -1694,14 +1906,23 @@ test "fx platform inline expect fails in dev backend binary" {
     // backend to silently skip the assertion.
     const allocator = testing.allocator;
 
+    var tmp_dir = util.tmpDir(testing.io);
+    defer tmp_dir.cleanup();
+    const tmp_path = try tmp_dir.dir.realPathFileAlloc(testing.io, ".", allocator);
+    defer allocator.free(tmp_path);
+    const output_path = try std.fs.path.join(allocator, &.{ tmp_path, "issue8517" });
+    defer allocator.free(output_path);
+    const output_arg = try std.fmt.allocPrint(allocator, "--output={s}", .{output_path});
+    defer allocator.free(output_arg);
+
     // Build with dev backend to produce a native binary
-    const build_result = try util.runRoc(std.testing.io, allocator, &.{ "build", "--opt=dev" }, "test/fx/issue8517.roc");
+    const build_result = try util.runRoc(std.testing.io, allocator, &.{ "build", "--opt=dev", output_arg }, "test/fx/issue8517.roc");
     defer allocator.free(build_result.stdout);
     defer allocator.free(build_result.stderr);
     try util.checkSuccess(build_result);
 
     // Run the built binary
-    const run_result = try util.runChildWithTimeout(std.testing.io, allocator, &[_][]const u8{"./issue8517"}, .{
+    const run_result = try util.runChildWithTimeout(std.testing.io, allocator, &[_][]const u8{output_path}, .{
         .max_output_bytes = 10 * 1024 * 1024,
     });
     defer allocator.free(run_result.stdout);
@@ -1832,7 +2053,7 @@ test "fx platform valid nested where-clause static dispatch builds" {
     // checked where-clause dispatch evidence to build when the contract is valid.
     const allocator = testing.allocator;
 
-    var tmp_dir = testing.tmpDir(.{});
+    var tmp_dir = util.tmpDir(testing.io);
     defer tmp_dir.cleanup();
 
     const tmp_path = try tmp_dir.dir.realPathFileAlloc(std.testing.io, ".", allocator);
@@ -2175,7 +2396,7 @@ test "default app resolves a sibling type module imported with exposing" {
     // while sibling imports resolve against the file's original directory. Here
     // the sibling `FooBar.roc` is a type module whose associated value `square`
     // is brought into scope via `exposing` and then called.
-    var tmp_dir = testing.tmpDir(.{});
+    var tmp_dir = util.tmpDir(testing.io);
     defer tmp_dir.cleanup();
 
     try tmp_dir.dir.writeFile(std.testing.io, .{
@@ -2232,7 +2453,7 @@ test "default app resolves a sibling type module imported with exposing" {
 test "slash-qualified imports resolve local, root, parent, nested, and package targets" {
     const allocator = testing.allocator;
 
-    var tmp_dir = testing.tmpDir(.{});
+    var tmp_dir = util.tmpDir(testing.io);
     defer tmp_dir.cleanup();
     const cache_path = try tmp_dir.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(cache_path);
@@ -2318,7 +2539,7 @@ test "imports reject package-root escape and physical source aliases" {
     try util.checkFailure(private_result);
     try testing.expect(std.mem.find(u8, private_result.stderr, "package module is private") != null);
 
-    var escape_tmp = testing.tmpDir(.{});
+    var escape_tmp = util.tmpDir(testing.io);
     defer escape_tmp.cleanup();
     try escape_tmp.dir.createDir(std.testing.io, "pkg", .default_dir);
     try escape_tmp.dir.writeFile(std.testing.io, .{
@@ -2339,7 +2560,7 @@ test "imports reject package-root escape and physical source aliases" {
     try util.checkFailure(escape_result);
     try testing.expect(std.mem.find(u8, escape_result.stderr, "import escapes package root") != null);
 
-    var case_tmp = testing.tmpDir(.{});
+    var case_tmp = util.tmpDir(testing.io);
     defer case_tmp.cleanup();
     try case_tmp.dir.createDir(std.testing.io, "Dir", .default_dir);
     try case_tmp.dir.writeFile(std.testing.io, .{
@@ -2365,7 +2586,7 @@ test "imports reject package-root escape and physical source aliases" {
 
     if (comptime @import("builtin").os.tag == .windows) return;
 
-    var outside_tmp = testing.tmpDir(.{});
+    var outside_tmp = util.tmpDir(testing.io);
     defer outside_tmp.cleanup();
     try outside_tmp.dir.createDir(std.testing.io, "pkg", .default_dir);
     try outside_tmp.dir.writeFile(std.testing.io, .{
@@ -2391,7 +2612,7 @@ test "imports reject package-root escape and physical source aliases" {
     try util.checkFailure(outside_result);
     try testing.expect(std.mem.find(u8, outside_result.stderr, "resolves outside") != null);
 
-    var alias_tmp = testing.tmpDir(.{});
+    var alias_tmp = util.tmpDir(testing.io);
     defer alias_tmp.cleanup();
     try alias_tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "main.roc",
@@ -2418,7 +2639,7 @@ test "imports reject package-root escape and physical source aliases" {
     try testing.expect(std.mem.find(u8, alias_result.stderr, "import source alias") != null);
     try testing.expect(std.mem.find(u8, alias_result.stderr, "same source file") != null);
 
-    var root_alias_tmp = testing.tmpDir(.{});
+    var root_alias_tmp = util.tmpDir(testing.io);
     defer root_alias_tmp.cleanup();
     try root_alias_tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "main.roc",
@@ -2472,10 +2693,10 @@ fn runComptimeDemandApp(
     };
 }
 
-test "a build evaluates only the package constants its program reads, with or without a cache" {
+test "a build evaluates every package constant, with or without a cache" {
     const allocator = testing.allocator;
 
-    var tmp_dir = testing.tmpDir(.{});
+    var tmp_dir = util.tmpDir(testing.io);
     defer tmp_dir.cleanup();
     const cache_path = try tmp_dir.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(cache_path);
@@ -2484,24 +2705,23 @@ test "a build evaluates only the package constants its program reads, with or wi
     try cache_env.put("ROC_CACHE_DIR", cache_path);
 
     // Uncached, then a cold cache, then a warm one: every run evaluates (or
-    // replays the observations of) exactly the roots the program reads. App
-    // A reads `read_by_app_a`, whose value reads `base`; nothing reads the
-    // other two constants.
+    // replays the observations of) every root, though app A reads only
+    // `read_by_app_a`, whose value reads `base`.
     const invocations = [_][]const []const u8{ &.{"--no-cache"}, &.{}, &.{} };
     for (invocations) |args| {
         const run = try runComptimeDemandApp(allocator, args, "test/fx/comptime_demand_app_a.roc", &cache_env);
         defer run.deinit(allocator);
         try testing.expectEqualStrings("a: 42\n", run.stdout);
         try testing.expect(run.base);
-        try testing.expect(!run.read_by_app_b);
-        try testing.expect(!run.never_read);
+        try testing.expect(run.read_by_app_b);
+        try testing.expect(run.never_read);
     }
 }
 
-test "a build evaluates a root that an earlier build's cached module left unevaluated" {
+test "builds of different apps observe every constant of a package they share a cache for" {
     const allocator = testing.allocator;
 
-    var tmp_dir = testing.tmpDir(.{});
+    var tmp_dir = util.tmpDir(testing.io);
     defer tmp_dir.cleanup();
     const cache_path = try tmp_dir.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(cache_path);
@@ -2509,33 +2729,31 @@ test "a build evaluates a root that an earlier build's cached module left uneval
     defer cache_env.deinit();
     try cache_env.put("ROC_CACHE_DIR", cache_path);
 
-    // App A caches the package with only its own roots evaluated.
+    // App A caches the package with every root evaluated.
     {
         const run = try runComptimeDemandApp(allocator, &.{}, "test/fx/comptime_demand_app_a.roc", &cache_env);
         defer run.deinit(allocator);
         try testing.expectEqualStrings("a: 42\n", run.stdout);
     }
-    // App B reads a root that cache entry left unevaluated, so B evaluates
-    // it against the same checked module, and nothing else.
+    // App B reads a different root of that cache entry, and replays them all.
     for (0..2) |_| {
         const run = try runComptimeDemandApp(allocator, &.{}, "test/fx/comptime_demand_app_b.roc", &cache_env);
         defer run.deinit(allocator);
         try testing.expectEqualStrings("b: 7\n", run.stdout);
         try testing.expect(run.read_by_app_b);
-        try testing.expect(!run.base);
-        try testing.expect(!run.never_read);
+        try testing.expect(run.base);
+        try testing.expect(run.never_read);
     }
-    // App A still observes only its own roots, though the cache now holds
-    // B's evaluated root too.
+    // App A replays them all as well.
     {
         const run = try runComptimeDemandApp(allocator, &.{}, "test/fx/comptime_demand_app_a.roc", &cache_env);
         defer run.deinit(allocator);
         try testing.expectEqualStrings("a: 42\n", run.stdout);
         try testing.expect(run.base);
-        try testing.expect(!run.read_by_app_b);
-        try testing.expect(!run.never_read);
+        try testing.expect(run.read_by_app_b);
+        try testing.expect(run.never_read);
     }
-    // Checking evaluates every root, including the one no build demanded.
+    // Checking observes the same roots.
     {
         const run = try runComptimeDemandApp(allocator, &.{"check"}, "test/fx/comptime_demand_app_a.roc", &cache_env);
         defer run.deinit(allocator);
@@ -2549,7 +2767,7 @@ test "a build evaluates a root that an earlier build's cached module left uneval
 test "roc test passes against the object cache a roc check wrote" {
     const allocator = testing.allocator;
 
-    var tmp_dir = testing.tmpDir(.{});
+    var tmp_dir = util.tmpDir(testing.io);
     defer tmp_dir.cleanup();
     const cache_path = try tmp_dir.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(cache_path);
@@ -2588,7 +2806,7 @@ test "roc test passes against the object cache a roc check wrote" {
 test "roc build of an app succeeds against the cache a roc check of another app sharing its package wrote" {
     const allocator = testing.allocator;
 
-    var tmp_dir = testing.tmpDir(.{});
+    var tmp_dir = util.tmpDir(testing.io);
     defer tmp_dir.cleanup();
     const tmp_path = try tmp_dir.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(tmp_path);
@@ -2678,10 +2896,10 @@ fn buildAndRunComptimeDemandPackApp(
     };
 }
 
-test "an app linking an object-cache entry still evaluates the compile-time roots that entry reads" {
+test "an app linking an object-cache entry observes every compile-time root" {
     const allocator = testing.allocator;
 
-    var tmp_dir = testing.tmpDir(.{});
+    var tmp_dir = util.tmpDir(testing.io);
     defer tmp_dir.cleanup();
     const tmp_path = try tmp_dir.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(tmp_path);
@@ -2692,23 +2910,23 @@ test "an app linking an object-cache entry still evaluates the compile-time root
     defer cache_env.deinit();
     try cache_env.put("ROC_CACHE_DIR", cache_path);
 
-    const Step = struct { app: []const u8, no_cache: bool, stdout: []const u8, observes_table: bool };
+    const Step = struct { app: []const u8, no_cache: bool, stdout: []const u8 };
     // `table` is read directly by one app and only through `Lib.sum_table`
     // by another, whose build may link `sum_table` from a pack an earlier
-    // build wrote: either way that build evaluates or replays `table`. An
-    // app reading neither never observes it, whatever the cache holds.
+    // build wrote, and by neither in a third: every build evaluates or
+    // replays it, whatever the cache holds.
     const steps = [_]Step{
-        .{ .app = "test/fx/comptime_demand_pack_none.roc", .no_cache = false, .stdout = "a: 42\n", .observes_table = false },
-        .{ .app = "test/fx/comptime_demand_pack_via_fn.roc", .no_cache = false, .stdout = "b: 16\n", .observes_table = true },
-        .{ .app = "test/fx/comptime_demand_pack_direct.roc", .no_cache = false, .stdout = "c: 6\n", .observes_table = true },
-        .{ .app = "test/fx/comptime_demand_pack_via_fn.roc", .no_cache = false, .stdout = "b: 16\n", .observes_table = true },
-        .{ .app = "test/fx/comptime_demand_pack_via_fn.roc", .no_cache = true, .stdout = "b: 16\n", .observes_table = true },
-        .{ .app = "test/fx/comptime_demand_pack_none.roc", .no_cache = false, .stdout = "a: 42\n", .observes_table = false },
+        .{ .app = "test/fx/comptime_demand_pack_none.roc", .no_cache = false, .stdout = "a: 42\n" },
+        .{ .app = "test/fx/comptime_demand_pack_via_fn.roc", .no_cache = false, .stdout = "b: 16\n" },
+        .{ .app = "test/fx/comptime_demand_pack_direct.roc", .no_cache = false, .stdout = "c: 6\n" },
+        .{ .app = "test/fx/comptime_demand_pack_via_fn.roc", .no_cache = false, .stdout = "b: 16\n" },
+        .{ .app = "test/fx/comptime_demand_pack_via_fn.roc", .no_cache = true, .stdout = "b: 16\n" },
+        .{ .app = "test/fx/comptime_demand_pack_none.roc", .no_cache = false, .stdout = "a: 42\n" },
     };
     for (steps) |step| {
         const run = try buildAndRunComptimeDemandPackApp(allocator, tmp_path, step.app, step.no_cache, &cache_env);
         defer run.deinit(allocator);
         try testing.expectEqualStrings(step.stdout, run.stdout);
-        try testing.expectEqual(step.observes_table, run.base);
+        try testing.expect(run.base);
     }
 }

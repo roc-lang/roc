@@ -67,6 +67,10 @@ fn retainReachesPrepare(
                 if (assign.target == retained_alias) return false;
                 current = assign.next;
             },
+            .dyn => |assign| {
+                if (assign.target == retained_alias) return false;
+                current = assign.next;
+            },
             inline .store_struct,
             .store_tag,
             .debug,
@@ -76,19 +80,6 @@ fn retainReachesPrepare(
             .expect_err,
             .runtime_error,
             .comptime_exhaustiveness_failed,
-            .assign_boxy_desc_ref,
-            .assign_boxy_dict_ref,
-            .assign_boxy_box,
-            .assign_boxy_record_update,
-            .assign_boxy_unbox,
-            .assign_boxy_adapt,
-            .assign_boxy_inspect,
-            .assign_boxy_eq,
-            .assign_boxy_hash,
-            .assign_boxy_tag,
-            .assign_boxy_tag_payload,
-            .boxy_tag_match,
-            .assign_call_dict,
             .switch_stmt,
             .switch_initialized_payload,
             .str_match,
@@ -128,7 +119,7 @@ test "issue 10368: shared List.map input is retained before reuse preparation" {
     // Repro for https://github.com/roc-lang/roc/issues/10368.
     try harness.runAppPathLirInspection(
         "test/fx/issue_10368_list_map_reuse.roc",
-        .{ .list_in_place_map = true, .inline_mode = .wrappers, .proc_debug_names = true },
+        .{ .list_in_place_map = true, .inline_mode = .wrappers },
         inspect,
     );
 }

@@ -57,7 +57,7 @@ pub fn prepareLayouts(store: *const LirStore, layouts: *layout_mod.Store) Resour
     for (0..store.procSpecCount()) |index| {
         const proc_id: LIR.LirProcSpecId = @fromBackingInt(@intCast(index));
         const proc = store.getProcSpecImmediate(proc_id);
-        if (proc.body == null or proc.hosted != null or proc.abi != .roc) continue;
+        if (proc.body == .none or proc.hosted.get() != null or proc.abi != .roc) continue;
         const ret = layouts.getLayout(proc.ret_layout);
         if (ret.tag == .box and !payloadNeedsOwnedUnbox(layouts, ret.getIdx())) {
             _ = try layouts.insertPtr(ret.getIdx());
@@ -448,16 +448,16 @@ const Transform = struct {
         if (old_node.* != .assign_packed_erased_fn) return false;
         const old_stmt = old_node.assign_packed_erased_fn;
         const old_data = self.store.stmtRow(old_stmt.data);
-        if (old_data.reuse != null) return false;
+        if (old_data.reuse != .none) return false;
 
         const new_stmt_id = self.skipLocalAliasesAndZsts(old_stmt.next);
         const new_node = self.store.getCFStmtImmediate(new_stmt_id);
         if (new_node.* != .assign_packed_erased_fn) return false;
         const new_stmt = new_node.assign_packed_erased_fn;
         const new_data = self.store.stmtRow(new_stmt.data);
-        if (new_data.reuse != null) return false;
+        if (new_data.reuse != .none) return false;
         if (old_stmt.target == new_stmt.target) return false;
-        if (new_data.capture != null and new_data.capture.? == old_stmt.target) return false;
+        if (new_data.capture != .none and new_data.capture.get().? == old_stmt.target) return false;
 
         var return_chain = std.ArrayList(LocalId).empty;
         defer return_chain.deinit(self.scratch_allocator);
@@ -478,7 +478,7 @@ const Transform = struct {
         if (self.store.getProcSpecImmediate(self.proc_id).ret_layout != erased_layout) return false;
         if (self.layouts.getLayout(erased_layout).tag != .erased_callable) return false;
 
-        if (!self.samePackedErasedPayloadShape(old_data.capture_layout, new_data.capture_layout)) return false;
+        if (!self.samePackedErasedPayloadShape(old_data.capture_layout.get(), new_data.capture_layout.get())) return false;
 
         // The first pack's allocation becomes the reuse target, so its result
         // must have no other consumer: any read would still be live after the
@@ -497,7 +497,9 @@ const Transform = struct {
             .capture = new_data.capture,
             .capture_layout = new_data.capture_layout,
             .on_drop = new_data.on_drop,
-            .reuse = old_stmt.target,
+            .on_copy = new_data.on_copy,
+            .frozen_capture_layout = new_data.frozen_capture_layout,
+            .reuse = .some(old_stmt.target),
         });
         self.store.getCFStmtPtr(new_stmt_id).* = .{ .assign_packed_erased_fn = .{
             .target = new_stmt.target,
@@ -565,7 +567,7 @@ const Transform = struct {
 
     fn jumpCountToJoin(self: *Transform, join_id: LIR.JoinPointId) ResourceError!usize {
         const proc = self.store.getProcSpecImmediate(self.proc_id);
-        const body = proc.body orelse return 0;
+        const body = proc.body.get() orelse return 0;
 
         var work = std.ArrayList(CFStmtId).empty;
         defer work.deinit(self.scratch_allocator);
@@ -609,57 +611,9 @@ const Transform = struct {
         self.store.getProcSpecPtr(self.proc_id).frame_locals = frame_locals;
     }
 
-    /// The straight-line successor this pass scans through; boxy-dispatch
-    /// statements end the scan like branches and terminals do.
+    /// The straight-line successor this pass scans through.
     fn nextOf(self: *const Transform, stmt_id: CFStmtId) ?CFStmtId {
-        const stmt = self.store.getCFStmtImmediate(stmt_id);
-        return switch (stmt.*) {
-            .assign_boxy_desc_ref,
-            .assign_boxy_dict_ref,
-            .assign_boxy_box,
-            .assign_boxy_record_update,
-            .assign_boxy_unbox,
-            .assign_boxy_adapt,
-            .assign_boxy_inspect,
-            .assign_boxy_eq,
-            .assign_boxy_hash,
-            .assign_boxy_tag,
-            .assign_boxy_tag_payload,
-            .assign_call_dict,
-            => null,
-            .init_uninitialized,
-            .assign_ref,
-            .assign_literal,
-            .assign_call,
-            .assign_call_erased,
-            .assign_packed_erased_fn,
-            .boxy_tag_match,
-            .assign_low_level,
-            .assign_list,
-            .assign_struct,
-            .assign_tag,
-            .store_struct,
-            .store_tag,
-            .set_local,
-            .debug,
-            .expect,
-            .expect_err,
-            .runtime_error,
-            .comptime_exhaustiveness_failed,
-            .incref,
-            .decref,
-            .decref_if_initialized,
-            .free,
-            .switch_stmt,
-            .switch_initialized_payload,
-            .str_match,
-            .str_match_set,
-            .join,
-            .jump,
-            .ret,
-            .crash,
-            => body_clone.linearNextOrNull(stmt.*),
-        };
+        return body_clone.linearNextOrNull(self.store.getCFStmtImmediate(stmt_id).*);
     }
 };
 
@@ -675,7 +629,7 @@ fn payloadNeedsOwnedUnbox(layouts: *const layout_mod.Store, payload_layout: layo
     if (!layouts.layoutContainsRefcounted(payload)) return false;
     return switch (payload.tag) {
         .list, .struct_, .tag_union, .closure, .erased_callable => true,
-        .scalar, .list_of_zst, .box, .box_of_zst, .erased_box, .zst, .hole, .ptr => false,
+        .scalar, .list_of_zst, .box, .box_of_zst, .zst, .hole, .ptr, .dynamic => false,
     };
 }
 
@@ -734,8 +688,8 @@ fn testPackedErased(
         .target = target,
         .data = try store.addStmtRow(LIR.PackedErasedFnData, .{
             .proc = proc,
-            .capture = capture,
-            .capture_layout = capture_layout,
+            .capture = .of(capture),
+            .capture_layout = .of(capture_layout),
             .on_drop = .none,
         }),
         .next = next,
@@ -784,7 +738,7 @@ fn testDirectBoxReuse(per_proc: bool) (Allocator.Error || error{ TestExpectedEqu
         .identity = LIR.ProcIdentity.forTest(2),
         .args = try store.addLocalSpan(&.{boxed_arg}),
         .frame_locals = try store.addLocalSpan(&.{ boxed_arg, old_payload, new_payload, result_box }),
-        .body = unbox,
+        .body = .some(unbox),
         .ret_layout = box_u64,
     }, .none);
 
@@ -795,7 +749,7 @@ fn testDirectBoxReuse(per_proc: bool) (Allocator.Error || error{ TestExpectedEqu
         defer scratch.deinit();
         try runProc(&store, &layouts, caller, scratch.allocator());
         try std.testing.expectEqual(layout_count, layouts.layoutCount());
-        try std.testing.expect(store.getProcSpecImmediate(callee).body == null);
+        try std.testing.expect(store.getProcSpecImmediate(callee).body == .none);
     } else {
         try run(&store, &layouts);
     }
@@ -856,7 +810,7 @@ test "box reuse rewrites an inlined straight-line payload producer" {
         .identity = LIR.ProcIdentity.forTest(3),
         .args = try store.addLocalSpan(&.{boxed_arg}),
         .frame_locals = try store.addLocalSpan(&.{ boxed_arg, old_payload, one, new_payload, result_box }),
-        .body = unbox,
+        .body = .some(unbox),
         .ret_layout = box_u64,
     }, .none);
 
@@ -906,7 +860,7 @@ fn testRejectedBoxReuse(per_proc: bool) (Allocator.Error || error{ TestExpectedE
         .identity = LIR.ProcIdentity.forTest(4),
         .args = try store.addLocalSpan(&.{boxed_arg}),
         .frame_locals = try store.addLocalSpan(&.{ boxed_arg, boxed_copy, old_payload, result_box }),
-        .body = unbox,
+        .body = .some(unbox),
         .ret_layout = box_u64,
     }, .none);
 
@@ -998,7 +952,7 @@ test "box reuse rewrites joined update wrappers" {
             prelude_zst,
             remainder_zst,
         }),
-        .body = unbox,
+        .body = .some(unbox),
         .ret_layout = box_u64,
     }, .none);
 
@@ -1100,7 +1054,7 @@ test "box reuse rewrites platform-style join remainder update wrappers" {
             proc_zst,
             remainder_zst,
         }),
-        .body = proc_zst_stmt,
+        .body = .some(proc_zst_stmt),
         .ret_layout = box_u64,
     }, .none);
 
@@ -1174,8 +1128,8 @@ test "erased callable reuse rewrites adjacent same-shape repack" {
         .target = new_callable,
         .data = try store.addStmtRow(LIR.PackedErasedFnData, .{
             .proc = new_proc,
-            .capture = new_capture,
-            .capture_layout = .u64,
+            .capture = .some(new_capture),
+            .capture_layout = .some(.u64),
             .on_drop = .none,
         }),
         .next = ret,
@@ -1184,8 +1138,8 @@ test "erased callable reuse rewrites adjacent same-shape repack" {
         .target = old_callable,
         .data = try store.addStmtRow(LIR.PackedErasedFnData, .{
             .proc = old_proc,
-            .capture = old_capture,
-            .capture_layout = .u64,
+            .capture = .some(old_capture),
+            .capture_layout = .some(.u64),
             .on_drop = .none,
         }),
         .next = new_pack,
@@ -1195,14 +1149,14 @@ test "erased callable reuse rewrites adjacent same-shape repack" {
         .identity = LIR.ProcIdentity.forTest(11),
         .args = try store.addLocalSpan(&.{}),
         .frame_locals = try store.addLocalSpan(&.{ old_capture, new_capture, old_callable, new_callable }),
-        .body = old_pack,
+        .body = .some(old_pack),
         .ret_layout = erased_callable,
     }, .none);
 
     try run(&store, &layouts);
 
     const rewritten = store.stmtRow(store.getCFStmtImmediate(new_pack).assign_packed_erased_fn.data);
-    try std.testing.expectEqual(old_callable, rewritten.reuse.?);
+    try std.testing.expectEqual(old_callable, rewritten.reuse.get().?);
     try std.testing.expect(!rewritten.reuse_unique);
 
     const frame_locals = store.getLocalSpan(store.getProcSpecImmediate(caller).frame_locals);
@@ -1262,14 +1216,14 @@ test "erased callable reuse forwards through aliases between the packs" {
             old_callable,
             new_callable,
         }),
-        .body = old_pack,
+        .body = .some(old_pack),
         .ret_layout = erased_callable,
     }, .none);
 
     try run(&store, &layouts);
 
     const rewritten = store.stmtRow(store.getCFStmtImmediate(new_pack).assign_packed_erased_fn.data);
-    try std.testing.expectEqual(old_callable, rewritten.reuse.?);
+    try std.testing.expectEqual(old_callable, rewritten.reuse.get().?);
     try std.testing.expect(!rewritten.reuse_unique);
 }
 
@@ -1324,14 +1278,14 @@ test "erased callable reuse declines when an alias of the old pack is read elsew
             old_callable_alias2,
             new_callable,
         }),
-        .body = old_pack,
+        .body = .some(old_pack),
         .ret_layout = erased_callable,
     }, .none);
 
     try run(&store, &layouts);
 
     const unchanged = store.stmtRow(store.getCFStmtImmediate(new_pack).assign_packed_erased_fn.data);
-    try std.testing.expectEqual(@as(?LocalId, null), unchanged.reuse);
+    try std.testing.expect(unchanged.reuse == .none);
 }
 
 test "erased callable reuse forwards through the aliased return path" {
@@ -1382,13 +1336,13 @@ test "erased callable reuse forwards through the aliased return path" {
             return_alias_a,
             return_alias_b,
         }),
-        .body = old_pack,
+        .body = .some(old_pack),
         .ret_layout = erased_callable,
     }, .none);
 
     try run(&store, &layouts);
 
     const rewritten = store.stmtRow(store.getCFStmtImmediate(new_pack).assign_packed_erased_fn.data);
-    try std.testing.expectEqual(old_callable, rewritten.reuse.?);
+    try std.testing.expectEqual(old_callable, rewritten.reuse.get().?);
     try std.testing.expect(!rewritten.reuse_unique);
 }

@@ -17,30 +17,30 @@ const type_roles = .{ "source_constructor_ty", "source_runtime_ty", "source_shap
 /// select candidates; exact comparison of the proof graph is the equality
 /// authority. A nested contract interned earlier in the order is reached
 /// through its identity, so a comparison never walks a nested chain again.
-pub fn intern(allocator: Allocator, types: checked.CheckedTypeStoreView, table: *dispatch.StaticDispatchPlanTable) Allocator.Error!void {
+pub fn intern(allocator: Allocator, types: *const checked.CheckedTypeStoreView, table: *dispatch.StaticDispatchPlanTable) Allocator.Error!void {
     var buckets = std.AutoHashMap(u64, u32).init(allocator);
     defer buckets.deinit();
-    const next = try allocator.alloc(?u32, table.generated_codec_derivations.len);
+    const next = try allocator.alloc(?u32, table.generated_codec_derivations.items().len);
     defer allocator.free(next);
     var comparer = Comparer{ .allocator = allocator, .types = types, .table = table, .type_scratch = .init(allocator) };
     defer comparer.deinit();
-    for (table.generated_codec_derivations, 0..) |*derivation, index| {
+    for (table.generated_codec_derivations.items(), 0..) |*derivation, index| {
         const raw: u32 = @intCast(index);
         comparer.interned_len = raw;
         // Bucket selector only: the derivation's own types and method names
         // are package-controlled, but a Wyhash collision just adds a chain
         // step, because a candidate is accepted solely by `comparer.equal`.
         var hash = std.hash.Wyhash.init(@backingInt(derivation.kind));
-        inline for (type_roles) |role| hash.update(&types.rootKey(@field(derivation, role)).bytes);
+        inline for (type_roles) |role| hash.update(&(try types.rootKey(@field(derivation, role))).bytes);
         hash.update(std.mem.asBytes(&derivation.calls.len));
         for (derivation.callsSlice(table)) |call| {
             std.hash.autoHash(&hash, call.method);
             std.hash.autoHash(&hash, call.method_role);
             std.hash.autoHash(&hash, std.meta.activeTag(call.resolution));
-            hash.update(&types.rootKey(call.dispatcher_ty).bytes);
-            hash.update(&types.rootKey(call.callable_ty).bytes);
-            std.hash.autoHash(&hash, call.subject_ty != null);
-            if (call.subject_ty) |subject| hash.update(&types.rootKey(subject).bytes);
+            hash.update(&(try types.rootKey(call.dispatcher_ty)).bytes);
+            hash.update(&(try types.rootKey(call.callable_ty)).bytes);
+            std.hash.autoHash(&hash, call.subject_ty != .none);
+            if (call.subject_ty.get()) |subject| hash.update(&(try types.rootKey(subject)).bytes);
         }
         const key = hash.final();
         var candidate = buckets.get(key);
@@ -66,7 +66,7 @@ pub fn digestContents(
     names: *const canonical.CanonicalNameStore,
     table: *dispatch.StaticDispatchPlanTable,
 ) Allocator.Error!void {
-    const derivations = table.generated_codec_derivations;
+    const derivations = table.generated_codec_derivations.items();
     const own = try allocator.alloc(dispatch.GeneratedCodecContentDigest, derivations.len);
     defer allocator.free(own);
     const component = try allocator.alloc(u32, derivations.len);
@@ -88,8 +88,9 @@ pub fn digestContents(
     for (derivations) |*derivation| derivation.content = own[@backingInt(derivation.identity)];
 }
 
-/// No component assigned yet.
-const unassigned = std.math.maxInt(u32);
+/// No component or visit index assigned yet. Both are issued from one, so
+/// their tables start cleared to zero.
+const unassigned: u32 = 0;
 
 /// A depth-first canonical encoding of one contract's proof graph. Contracts
 /// and evidence nodes are numbered by first visit, so shared and recursive
@@ -167,8 +168,8 @@ const ContentDigester = struct {
         self.visit_index = try self.allocator.alloc(u32, count);
         @memset(self.visit_index, unassigned);
         self.low_link = try self.allocator.alloc(u32, count);
-        var next_index: u32 = 0;
-        var next_component: u32 = 0;
+        var next_index: u32 = 1;
+        var next_component: u32 = 1;
         for (0..count) |start| {
             if (self.visit_index[start] != unassigned) continue;
             try self.enterComponentFrame(@intCast(start), &next_index);
@@ -220,24 +221,25 @@ const ContentDigester = struct {
         self.nested_seen.clearRetainingCapacity();
         self.evidence_ordinals.clearRetainingCapacity();
         self.tasks.clearRetainingCapacity();
-        for (self.table.generated_codec_derivations[codec].callsSlice(self.table)) |call| switch (call.resolution) {
+        for (self.table.generated_codec_derivations.items()[codec].callsSlice(self.table)) |call| switch (call.resolution) {
             .pending => unreachable, // every codec call is resolved before identities are digested
             .checked_error => {},
             .callable => |node| try self.tasks.append(self.allocator, .{ .evidence = @backingInt(node) }),
             .structural => |nested| try self.appendNestedCodec(@backingInt(nested)),
+            .forwarded => {},
         };
         while (self.tasks.pop()) |task| switch (task) {
             .codec => unreachable, // this walk queues only evidence and refs tasks; nested codecs go through appendNestedCodec
             .evidence => |id| {
                 if ((try self.evidence_ordinals.getOrPut(self.allocator, id)).found_existing) continue;
-                const node = self.table.evidence_nodes[id];
-                if (node.generated_codec_derivation) |nested| try self.appendNestedCodec(@backingInt(nested));
+                const node = self.table.evidence_nodes.items()[id];
+                if (node.generated_codec_derivation.get()) |nested| try self.appendNestedCodec(@backingInt(nested));
                 switch (node.nested) {
                     .from_callable => {},
                     .resolved, .through_alias => |span| try self.tasks.append(self.allocator, .{ .refs = span }),
                 }
             },
-            .refs => |span| for (self.table.evidence_refs[span.start..][0..span.len]) |ref| {
+            .refs => |span| for (self.table.evidence_refs.items()[span.start..][0..span.len]) |ref| {
                 switch (ref.resolution) {
                     .direct => |node| try self.tasks.append(self.allocator, .{ .evidence = @backingInt(node) }),
                     .structural => |structural| if (structural.generated_codec_derivation) |nested| try self.appendNestedCodec(@backingInt(nested)),
@@ -299,7 +301,7 @@ const ContentDigester = struct {
 
     fn writeCodec(self: *ContentDigester, id: u32) Allocator.Error!void {
         if (!try self.firstVisit(&self.codec_ordinals, id)) return;
-        const derivation = self.table.generated_codec_derivations[id];
+        const derivation = self.table.generated_codec_derivations.items()[id];
         self.writeU8(@backingInt(derivation.kind));
         inline for (type_roles) |role| try self.writeType(@field(derivation, role));
         const calls = derivation.callsSlice(self.table);
@@ -309,32 +311,33 @@ const ContentDigester = struct {
             self.writeU32(call.method_role);
             try self.writeType(call.dispatcher_ty);
             try self.writeType(call.callable_ty);
-            try self.writeOptionalType(call.subject_ty);
+            try self.writeOptionalType(call.subject_ty.get());
             self.writeU8(@backingInt(std.meta.activeTag(call.resolution)));
             switch (call.resolution) {
                 .pending => unreachable, // EvidencePass.linkGeneratedCodecCalls resolves every call before codec identities are computed
                 .checked_error => {},
                 .callable => |node| try self.children.append(self.allocator, .{ .evidence = @backingInt(node) }),
                 .structural => |nested| try self.children.append(self.allocator, .{ .codec = @backingInt(nested) }),
+                .forwarded => |ref_index| try self.children.append(self.allocator, .{ .refs = .{ .start = ref_index, .len = 1 } }),
             }
         }
     }
 
     fn writeEvidence(self: *ContentDigester, id: u32) Allocator.Error!void {
         if (!try self.firstVisit(&self.evidence_ordinals, id)) return;
-        const node = self.table.evidence_nodes[id];
+        const node = self.table.evidence_nodes.items()[id];
         self.writeTarget(node.target);
-        try self.writeOptionalType(node.dispatcher_ty);
+        try self.writeOptionalType(node.dispatcher_ty.get());
         self.writeU8(@backingInt(std.meta.activeTag(node.instantiation)));
         switch (node.instantiation) {
             .monomorphic => {},
             .callable, .alias, .derived_from_callable => |ty| try self.writeType(ty),
         }
-        const subst = self.table.site_substitutions[node.subst.start..][0..node.subst.len];
+        const subst = self.table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
         self.writeU32(@intCast(subst.len));
         for (subst) |ty| try self.writeType(ty);
-        self.writeU8(@intFromBool(node.generated_codec_derivation != null));
-        if (node.generated_codec_derivation) |nested| try self.children.append(self.allocator, .{ .codec = @backingInt(nested) });
+        self.writeU8(@intFromBool(node.generated_codec_derivation != .none));
+        if (node.generated_codec_derivation.get()) |nested| try self.children.append(self.allocator, .{ .codec = @backingInt(nested) });
         self.writeU8(@backingInt(std.meta.activeTag(node.nested)));
         switch (node.nested) {
             .from_callable => {},
@@ -367,26 +370,32 @@ const ContentDigester = struct {
                 self.writeU8(@intFromBool(local.dispatch_scope != null));
                 if (local.dispatch_scope) |scope| self.writeU32(@backingInt(scope));
             },
+            .callable_binding => |binding| {
+                self.hasher.update(&binding.module.bytes);
+                self.writeU32(@backingInt(binding.template));
+            },
             .structural => |kind| self.writeU8(@backingInt(kind)),
         }
         self.writeU8(@intFromBool(target.alias != null));
-        if (target.alias) |alias| switch (alias) {
-            .top_level => |pattern| {
-                self.writeU8(0);
-                self.writeU32(@backingInt(pattern));
-            },
-            .local => |local| {
-                self.writeU8(1);
-                self.writeU32(@backingInt(local.lookup));
-            },
-        };
+        if (target.alias) |alias| {
+            self.hasher.update(&alias.module.bytes);
+            switch (alias.binding) {
+                .top_level => |pattern| {
+                    self.writeU8(0);
+                    self.writeU32(@backingInt(pattern));
+                },
+                .local => |local| {
+                    self.writeU8(1);
+                    self.writeU32(@backingInt(local.lookup));
+                },
+            }
+        }
     }
 
     fn writeRefs(self: *ContentDigester, span: Span) Allocator.Error!void {
-        const refs = self.table.evidence_refs[span.start..][0..span.len];
+        const refs = self.table.evidence_refs.items()[span.start..][0..span.len];
         self.writeU32(@intCast(refs.len));
         for (refs) |ref| {
-            self.writeU8(@intFromBool(ref.runtime_dictionary));
             try self.writeType(ref.dispatcher_ty);
             self.writeU8(@backingInt(std.meta.activeTag(ref.resolution)));
             switch (ref.resolution) {
@@ -476,7 +485,7 @@ const ContentDigester = struct {
 /// allocations with the same content.
 pub fn callsEquivalent(
     allocator: Allocator,
-    types: checked.CheckedTypeStoreView,
+    types: *const checked.CheckedTypeStoreView,
     table: *const dispatch.StaticDispatchPlanTable,
     left: dispatch.GeneratedCodecCall,
     right: dispatch.GeneratedCodecCall,
@@ -486,12 +495,13 @@ pub fn callsEquivalent(
     if (left.method != right.method or std.meta.activeTag(left.resolution) != std.meta.activeTag(right.resolution)) return false;
     try comparer.typesPair(left.dispatcher_ty, right.dispatcher_ty);
     try comparer.typesPair(left.callable_ty, right.callable_ty);
-    if (!try comparer.optionalTypes(left.subject_ty, right.subject_ty)) return false;
+    if (!try comparer.optionalTypes(left.subject_ty.get(), right.subject_ty.get())) return false;
     switch (left.resolution) {
         .pending => unreachable, // EvidencePass.linkGeneratedCodecCalls resolves every call before calls are compared
         .checked_error => {},
         .callable => |id| try comparer.work.append(allocator, .{ .kind = .evidence, .left = @backingInt(id), .right = @backingInt(right.resolution.callable) }),
         .structural => |id| if (!try comparer.codecs(id, right.resolution.structural)) return false,
+        .forwarded => |index| if (!comparer.forwardedEql(index, right.resolution.forwarded)) return false,
     }
     return try comparer.run();
 }
@@ -499,7 +509,7 @@ pub fn callsEquivalent(
 const Pair = struct { kind: enum { codec, evidence }, left: u32, right: u32 };
 const Comparer = struct {
     allocator: Allocator,
-    types: checked.CheckedTypeStoreView,
+    types: *const checked.CheckedTypeStoreView,
     table: *const dispatch.StaticDispatchPlanTable,
     /// Specialization identity is exact; agreement between repeated
     /// occurrences of one role is modulo transparent aliases, like the role.
@@ -539,7 +549,7 @@ const Comparer = struct {
         const right_index = @backingInt(right.?);
         const left_index = @backingInt(left_id);
         if (left_index < self.interned_len and right_index < self.interned_len) {
-            const derivations = self.table.generated_codec_derivations;
+            const derivations = self.table.generated_codec_derivations.items();
             return derivations[left_index].identity == derivations[right_index].identity;
         }
         try self.work.append(self.allocator, .{ .kind = .codec, .left = left_index, .right = right_index });
@@ -562,11 +572,11 @@ const Comparer = struct {
     /// each reference carries are queued.
     fn refsSpan(self: *Comparer, left: Span, right: Span, pending: *std.ArrayList([2]Span)) Allocator.Error!bool {
         if (left.len != right.len) return false;
-        const left_refs = self.table.evidence_refs[left.start..][0..left.len];
-        const right_refs = self.table.evidence_refs[right.start..][0..right.len];
+        const left_refs = self.table.evidence_refs.items()[left.start..][0..left.len];
+        const right_refs = self.table.evidence_refs.items()[right.start..][0..right.len];
         for (left_refs, right_refs) |a, b| {
             try pending.append(self.allocator, .{ a.callable_contracts, b.callable_contracts });
-            if (a.runtime_dictionary != b.runtime_dictionary or std.meta.activeTag(a.resolution) != std.meta.activeTag(b.resolution)) return false;
+            if (std.meta.activeTag(a.resolution) != std.meta.activeTag(b.resolution)) return false;
             try self.typesPair(a.dispatcher_ty, b.dispatcher_ty);
             switch (a.resolution) {
                 .direct => |id| try self.work.append(self.allocator, .{ .kind = .evidence, .left = @backingInt(id), .right = @backingInt(b.resolution.direct) }),
@@ -591,6 +601,15 @@ const Comparer = struct {
         self.right_types.clearRetainingCapacity();
     }
 
+    /// Two forwarded calls are equal when they name the same enclosing
+    /// evidence parameter the same way.
+    fn forwardedEql(self: *const Comparer, left: u32, right: u32) bool {
+        return std.meta.eql(
+            self.table.evidence_refs.items()[left].resolution.constraint,
+            self.table.evidence_refs.items()[right].resolution.constraint,
+        );
+    }
+
     fn equal(self: *Comparer, left: u32, right: u32) Allocator.Error!bool {
         self.reset();
         try self.work.append(self.allocator, .{ .kind = .codec, .left = left, .right = right });
@@ -603,8 +622,8 @@ const Comparer = struct {
             if (visited.found_existing) continue;
             switch (pair.kind) {
                 .codec => {
-                    const a = self.table.generated_codec_derivations[pair.left];
-                    const b = self.table.generated_codec_derivations[pair.right];
+                    const a = self.table.generated_codec_derivations.items()[pair.left];
+                    const b = self.table.generated_codec_derivations.items()[pair.right];
                     if (a.kind != b.kind or a.calls.len != b.calls.len) return false;
                     inline for (type_roles) |field| {
                         try self.typesPair(@field(a, field), @field(b, field));
@@ -613,29 +632,30 @@ const Comparer = struct {
                         if (ac.method != bc.method or ac.method_role != bc.method_role or std.meta.activeTag(ac.resolution) != std.meta.activeTag(bc.resolution)) return false;
                         try self.typesPair(ac.dispatcher_ty, bc.dispatcher_ty);
                         try self.typesPair(ac.callable_ty, bc.callable_ty);
-                        if (!try self.optionalTypes(ac.subject_ty, bc.subject_ty)) return false;
+                        if (!try self.optionalTypes(ac.subject_ty.get(), bc.subject_ty.get())) return false;
                         switch (ac.resolution) {
                             .pending => unreachable, // EvidencePass.linkGeneratedCodecCalls resolves every call before codec identities are computed
                             .checked_error => {},
                             .callable => |id| try self.work.append(self.allocator, .{ .kind = .evidence, .left = @backingInt(id), .right = @backingInt(bc.resolution.callable) }),
                             .structural => |id| if (!try self.codecs(id, bc.resolution.structural)) return false,
+                            .forwarded => |index| if (!self.forwardedEql(index, bc.resolution.forwarded)) return false,
                         }
                     }
                 },
                 .evidence => {
-                    const a = self.table.evidence_nodes[pair.left];
-                    const b = self.table.evidence_nodes[pair.right];
+                    const a = self.table.evidence_nodes.items()[pair.left];
+                    const b = self.table.evidence_nodes.items()[pair.right];
                     if (!std.meta.eql(a.target, b.target) or std.meta.activeTag(a.instantiation) != std.meta.activeTag(b.instantiation) or std.meta.activeTag(a.nested) != std.meta.activeTag(b.nested) or a.subst.len != b.subst.len) return false;
-                    if (!try self.optionalTypes(a.dispatcher_ty, b.dispatcher_ty)) return false;
-                    if (!try self.codecs(a.generated_codec_derivation, b.generated_codec_derivation)) return false;
+                    if (!try self.optionalTypes(a.dispatcher_ty.get(), b.dispatcher_ty.get())) return false;
+                    if (!try self.codecs(a.generated_codec_derivation.get(), b.generated_codec_derivation.get())) return false;
                     switch (a.instantiation) {
                         .monomorphic => {},
                         .callable => |ty| try self.typesPair(ty, b.instantiation.callable),
                         .alias => |ty| try self.typesPair(ty, b.instantiation.alias),
                         .derived_from_callable => |ty| try self.typesPair(ty, b.instantiation.derived_from_callable),
                     }
-                    const left_subst = self.table.site_substitutions[a.subst.start..][0..a.subst.len];
-                    const right_subst = self.table.site_substitutions[b.subst.start..][0..b.subst.len];
+                    const left_subst = self.table.site_substitutions.items()[a.subst.start..][0..a.subst.len];
+                    const right_subst = self.table.site_substitutions.items()[b.subst.start..][0..b.subst.len];
                     for (left_subst, right_subst) |at, bt| try self.typesPair(at, bt);
                     switch (a.nested) {
                         .from_callable => {},
@@ -658,13 +678,15 @@ test "codec identity preserves cross-root sharing, method roles, and recursive s
     const gpa = std.testing.allocator;
     var types = checked.CheckedTypeStore{};
     defer types.deinit(gpa);
+    types.attachSynthesizedKeys(try checked.SynthesizedTypeKeys.create(gpa, std.testing.io, 0));
     var variables: [3]TypeId = undefined;
     for (&variables) |*variable| {
-        variable.* = try types.reserveSyntheticTypeRoot(gpa, .{ .bytes = @as([32]u8, @splat(7)) }, true);
+        variable.* = try types.reserveSyntheticTypeRoot(gpa);
         try types.fillSyntheticTypeRoot(gpa, variable.*, .{ .flex = .{} });
     }
     var names = @import("canonical_names.zig").CanonicalNameStore.init(gpa);
     defer names.deinit();
+    types.key_names = &names;
     const method = try names.internMethodName("to_encoder");
     var derivations: [5]dispatch.GeneratedCodecDerivation = undefined;
     var calls: [5]dispatch.GeneratedCodecCall = undefined;
@@ -701,10 +723,10 @@ test "codec identity preserves cross-root sharing, method roles, and recursive s
     calls[3].method_role = 1;
     calls[4].resolution = .checked_error;
     var table = dispatch.StaticDispatchPlanTable{
-        .generated_codec_derivations = &derivations,
-        .generated_codec_calls = &calls,
+        .generated_codec_derivations = .fromBorrowedSlice(&derivations),
+        .generated_codec_calls = .fromBorrowedSlice(&calls),
     };
-    try intern(gpa, types.view(), &table);
+    try intern(gpa, &types.view(), &table);
     try std.testing.expectEqual(derivations[0].identity, derivations[1].identity);
     for (derivations[2..], 2..) |derivation, i| try std.testing.expectEqual(@as(CodecId, @fromBackingInt(@intCast(@as(u32, @intCast(i))))), derivation.identity);
 }
@@ -717,14 +739,16 @@ fn digestTestContract(padding: usize, shared: bool) (Allocator.Error || error{No
     const gpa = std.testing.allocator;
     var types = checked.CheckedTypeStore{};
     defer types.deinit(gpa);
+    types.attachSynthesizedKeys(try checked.SynthesizedTypeKeys.create(gpa, std.testing.io, 0));
     var variables: [2]TypeId = undefined;
     for (0..padding + variables.len) |index| {
-        const variable = try types.reserveSyntheticTypeRoot(gpa, .{ .bytes = @as([32]u8, @splat(7)) }, true);
+        const variable = try types.reserveSyntheticTypeRoot(gpa);
         try types.fillSyntheticTypeRoot(gpa, variable, .{ .flex = .{} });
         if (index >= padding) variables[index - padding] = variable;
     }
     var names = canonical.CanonicalNameStore.init(gpa);
     defer names.deinit();
+    types.key_names = &names;
     for (0..padding) |index| {
         var text: [16]u8 = undefined;
         _ = try names.internMethodName(try std.fmt.bufPrint(&text, "padding_{d}", .{index}));
@@ -757,10 +781,10 @@ fn digestTestContract(padding: usize, shared: bool) (Allocator.Error || error{No
         .resolution = .checked_error,
     }};
     var table = dispatch.StaticDispatchPlanTable{
-        .generated_codec_derivations = &derivations,
-        .generated_codec_calls = &calls,
+        .generated_codec_derivations = .fromBorrowedSlice(&derivations),
+        .generated_codec_calls = .fromBorrowedSlice(&calls),
     };
-    try intern(gpa, types.view(), &table);
+    try intern(gpa, &types.view(), &table);
     try digestContents(gpa, .{}, &types, &names, &table);
     return derivations[0].content;
 }
@@ -782,10 +806,12 @@ fn digestTestChain(order: []const u32, comptime method: []const u8, cyclic: bool
     const gpa = std.testing.allocator;
     var types = checked.CheckedTypeStore{};
     defer types.deinit(gpa);
-    const ty = try types.reserveSyntheticTypeRoot(gpa, .{ .bytes = @as([32]u8, @splat(7)) }, true);
+    types.attachSynthesizedKeys(try checked.SynthesizedTypeKeys.create(gpa, std.testing.io, 0));
+    const ty = try types.reserveSyntheticTypeRoot(gpa);
     try types.fillSyntheticTypeRoot(gpa, ty, .{ .flex = .{} });
     var names = canonical.CanonicalNameStore.init(gpa);
     defer names.deinit();
+    types.key_names = &names;
     const outer_method = try names.internMethodName("to_encoder");
     const inner_method = try names.internMethodName(method);
     var derivations: [4]dispatch.GeneratedCodecDerivation = undefined;
@@ -826,8 +852,8 @@ fn digestTestChain(order: []const u32, comptime method: []const u8, cyclic: bool
         };
     }
     var table = dispatch.StaticDispatchPlanTable{
-        .generated_codec_derivations = &derivations,
-        .generated_codec_calls = &calls,
+        .generated_codec_derivations = .fromBorrowedSlice(&derivations),
+        .generated_codec_calls = .fromBorrowedSlice(&calls),
     };
     try digestContents(gpa, .{}, &types, &names, &table);
     return derivations[order[0]].content;

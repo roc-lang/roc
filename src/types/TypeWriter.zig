@@ -43,6 +43,7 @@ const TypeContext = enum {
 const TypeWriter = @This();
 
 types: *const TypesStore,
+effects: @import("effect_solver.zig").Solver,
 idents: *const Ident.Store,
 buf: std.array_list.Managed(u8),
 /// The vars enclosing the node being rendered, innermost last. A var already
@@ -73,6 +74,10 @@ count_pending: std.array_list.Managed(Var),
 /// static-dispatch constraints (see `countVarOccurrencesOutsideOwnConstraints`).
 count_skips_own_constraints: ?Var = null,
 occurrence_counts_skipped_constraints: ?Var = null,
+/// While a requirement a row variable holds is written, the record or tag
+/// union it is about, written as the row variable's name (design.md "Methods
+/// On Open Rows").
+row_value_display: ?struct { value: Var, row: Var } = null,
 /// Extension vars already reached by the row collection currently running.
 /// Row collection runs to completion without rendering anything, so one
 /// buffer serves every row node.
@@ -81,8 +86,18 @@ next_name_index: u32,
 name_counters: std.EnumMap(TypeContext, u32),
 flex_var_names_map: collections_mod.DenseMap(Var, FlexVarNameRange),
 flex_var_names: std.array_list.Managed(u8),
+used_names: std.HashMapUnmanaged(FlexVarNameRange, void, NameContext, 80) = .empty,
 static_dispatch_constraints: std.array_list.Managed(ConstraintWithDispatcher),
 static_dispatch_constraints_tmp: std.array_list.Managed(StaticDispatchTmp),
+/// A receiver contributes its complete requirement list once per rendering,
+/// even when every method signature refers back to that receiver.
+collected_dispatchers: collections_mod.DenseMap(Var, void),
+/// The variables in this rendering that are the type of a literal whose
+/// conversion requirement no constraint records yet (`Flex.literal`). Each
+/// prints the requirement its constraint will state.
+literal_dispatchers: std.array_list.Managed(LiteralDispatcher),
+constraint_keys: std.HashMapUnmanaged(u64, void, ConstraintKeyContext, 80) = .empty,
+constraint_texts: std.StringHashMapUnmanaged(void) = .empty,
 buf_tmp: std.array_list.Managed(u8),
 name_tmp: std.array_list.Managed(u8),
 scratch_record_fields: std.array_list.Managed(types_mod.RecordField),
@@ -111,6 +126,14 @@ omit_literal_conversion_constraints: bool = false,
 /// while writing one of its method types, whose conflict with another of its
 /// requirements is what is being shown.
 omitted_dispatcher: ?Var = null,
+/// Diagnostic captures retain the naming scope in which they were taken.
+/// Identifiers introduced afterward must not rename their anonymous variables.
+visible_identifier_count: ?u32 = null,
+/// Cumulative duplicate-constraint comparisons, for deterministic work bounds
+/// in checker regression tests. Absent from production writers.
+test_constraint_comparisons: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
+/// Rendering and occurrence-counting visits, including requirement collection.
+test_work: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
 /// The allocator used to create owned fields
 gpa: std.mem.Allocator,
 
@@ -126,6 +149,18 @@ pub fn setDefaultSourceResolver(self: *TypeWriter, ctx: *const anyopaque, resolv
 const ByteWrite = std.Io.Writer;
 
 const FlexVarNameRange = struct { start: usize, end: usize };
+
+// Keys are offsets, not slices: appending the next spelling can relocate
+// the backing buffer while names from earlier in this render remain live.
+const NameContext = struct {
+    bytes: []const u8,
+    pub fn hash(ctx: NameContext, range: FlexVarNameRange) u64 {
+        return std.hash.Wyhash.hash(0, ctx.bytes[range.start..range.end]);
+    }
+    pub fn eql(ctx: NameContext, a: FlexVarNameRange, b: FlexVarNameRange) bool {
+        return std.mem.eql(u8, ctx.bytes[a.start..a.end], ctx.bytes[b.start..b.end]);
+    }
+};
 
 const StaticDispatchTmp = struct {
     fn_name: Ident.Idx,
@@ -160,10 +195,29 @@ const StaticDispatchTmp = struct {
     }
 };
 
+/// A deferred literal's type and which literals it is the type of.
+const LiteralDispatcher = struct {
+    var_: Var,
+    literal: types_mod.Flex.Literal,
+};
+
 /// A constraint paired with its dispatcher variable (the type that has the constraint)
 const ConstraintWithDispatcher = struct {
     dispatcher_var: Var,
     constraint: types_mod.StaticDispatchConstraint,
+};
+
+const ConstraintKeyContext = struct {
+    writer: *TypeWriter,
+
+    pub fn hash(_: @This(), key: u64) u64 {
+        return std.hash.Wyhash.hash(0, std.mem.asBytes(&key));
+    }
+
+    pub fn eql(ctx: @This(), a: u64, b: u64) bool {
+        if (@import("builtin").is_test) ctx.writer.test_constraint_comparisons += 1;
+        return a == b;
+    }
 };
 
 /// The tail a record row ends on, once every field its extension chain
@@ -281,6 +335,7 @@ pub fn initFromParts(
 ) std.mem.Allocator.Error!TypeWriter {
     return .{
         .types = types_store,
+        .effects = .init(gpa),
         .idents = idents,
         .buf = try std.array_list.Managed(u8).initCapacity(gpa, 32),
         .seen = try std.array_list.Managed(Var).initCapacity(gpa, 16),
@@ -298,6 +353,8 @@ pub fn initFromParts(
         .flex_var_names = try std.array_list.Managed(u8).initCapacity(gpa, 32),
         .static_dispatch_constraints = try std.array_list.Managed(ConstraintWithDispatcher).initCapacity(gpa, 32),
         .static_dispatch_constraints_tmp = try std.array_list.Managed(StaticDispatchTmp).initCapacity(gpa, 32),
+        .collected_dispatchers = .init(gpa),
+        .literal_dispatchers = std.array_list.Managed(LiteralDispatcher).init(gpa),
         .buf_tmp = try std.array_list.Managed(u8).initCapacity(gpa, 32),
         .name_tmp = try std.array_list.Managed(u8).initCapacity(gpa, 32),
         .scratch_record_fields = try std.array_list.Managed(types_mod.RecordField).initCapacity(gpa, 32),
@@ -312,6 +369,7 @@ pub fn initFromParts(
 
 /// Deinit type writer
 pub fn deinit(self: *TypeWriter) void {
+    self.effects.deinit();
     self.buf.deinit();
     self.seen.deinit();
     self.seen_set.deinit();
@@ -324,8 +382,13 @@ pub fn deinit(self: *TypeWriter) void {
     self.ext_seen.deinit();
     self.flex_var_names_map.deinit();
     self.flex_var_names.deinit();
+    self.used_names.deinit(self.gpa);
     self.static_dispatch_constraints.deinit();
     self.static_dispatch_constraints_tmp.deinit();
+    self.collected_dispatchers.deinit();
+    self.literal_dispatchers.deinit();
+    self.constraint_keys.deinit(self.gpa);
+    self.constraint_texts.deinit(self.gpa);
     self.buf_tmp.deinit();
     self.name_tmp.deinit();
     self.scratch_record_fields.deinit();
@@ -341,6 +404,7 @@ pub fn setImportMapping(self: *TypeWriter, import_mapping: ?*const import_mappin
 
 /// Reset type writer state
 pub fn reset(self: *TypeWriter) void {
+    self.effects.reset();
     self.polarity = .pos;
     self.buf.clearRetainingCapacity();
     self.seen.clearRetainingCapacity();
@@ -355,8 +419,13 @@ pub fn reset(self: *TypeWriter) void {
     self.ext_seen.clearRetainingCapacity();
     self.flex_var_names_map.clearRetainingCapacity();
     self.flex_var_names.clearRetainingCapacity();
+    self.used_names.clearRetainingCapacity();
     self.static_dispatch_constraints.clearRetainingCapacity();
     self.static_dispatch_constraints_tmp.clearRetainingCapacity();
+    self.collected_dispatchers.clearRetainingCapacity();
+    self.literal_dispatchers.clearRetainingCapacity();
+    self.constraint_keys.clearRetainingCapacity();
+    self.constraint_texts.clearRetainingCapacity();
     self.buf_tmp.clearRetainingCapacity();
     self.name_tmp.clearRetainingCapacity();
     self.scratch_record_fields.clearRetainingCapacity();
@@ -414,7 +483,7 @@ pub fn write(self: *TypeWriter, var_: Var, format: Format) error{ OutOfMemory, W
     var aw = collections_mod.managedWriter(&self.buf);
     try self.writeVar(&aw.writer, var_, var_);
 
-    if (self.static_dispatch_constraints.items.len > 0) {
+    if (self.hasWhereClause()) {
         collections_mod.managedWriterFinish(&aw, &self.buf);
         aw = collections_mod.managedWriter(&self.buf);
         try self.writeWhereClause(&aw.writer, var_, self.buf.items.len, format);
@@ -436,7 +505,7 @@ pub fn writeIntoAtPolarity(self: *TypeWriter, into: *std.array_list.Managed(u8),
     collections_mod.managedWriterFinish(&aw, into);
     const into_end = into.items.len;
 
-    if (self.static_dispatch_constraints.items.len > 0) {
+    if (self.hasWhereClause()) {
         aw = collections_mod.managedWriter(into);
         try self.writeWhereClause(&aw.writer, var_, into_end - into_start, format);
         collections_mod.managedWriterFinish(&aw, into);
@@ -471,14 +540,14 @@ pub fn writeWithoutConstraints(self: *TypeWriter, var_: Var) error{ OutOfMemory,
 fn writeWhereClause(self: *TypeWriter, writer: *ByteWrite, root_var: Var, var_len: usize, format: Format) error{ OutOfMemory, WriteFailed }!void {
     // Ensure we have enough temp storage to collect dispatch constraints
     try self.static_dispatch_constraints_tmp.ensureUnusedCapacity(
-        self.static_dispatch_constraints.items.len + 2,
+        self.static_dispatch_constraints.items.len + 2 * self.literal_dispatchers.items.len + 2,
     );
 
     // Pre-allocate buffer space for constraint strings BEFORE creating the
     // managedWriter, because ensureUnusedCapacity on buf_tmp can reallocate,
     // invalidating the writer's buffer pointer.
     try self.buf_tmp.ensureUnusedCapacity(
-        60 + (self.static_dispatch_constraints.items.len - 1) * 30,
+        60 + (self.static_dispatch_constraints.items.len + 2 * self.literal_dispatchers.items.len) * 30,
     );
 
     // Iterate over static dispatch constraints, generating their string representations
@@ -505,7 +574,11 @@ fn writeWhereClause(self: *TypeWriter, writer: *ByteWrite, root_var: Var, var_le
             const item = self.static_dispatch_constraints.items[i];
 
             const start = tmp_aw.writer.end;
-            try self.writeVar(tmp_writer, item.dispatcher_var, root_var);
+            if (item.constraint.receiver == .open_row_value) {
+                try self.writeRowName(tmp_writer, item.dispatcher_var, root_var);
+            } else {
+                try self.writeVar(tmp_writer, item.dispatcher_var, root_var);
+            }
             const type_name_end = tmp_aw.writer.end;
 
             try tmp_writer.writeAll(".");
@@ -517,7 +590,13 @@ fn writeWhereClause(self: *TypeWriter, writer: *ByteWrite, root_var: Var, var_le
             // an output, whatever position the constrained variable occupies.
             const saved_polarity = self.polarity;
             self.polarity = .pos;
+            const saved_display = self.row_value_display;
+            self.row_value_display = if (item.constraint.receiver == .open_row_value) if (self.openRowValueOf(item.constraint)) |value| .{
+                .value = value,
+                .row = self.types.resolveVar(item.dispatcher_var).var_,
+            } else null else null;
             try self.writeVar(tmp_writer, item.constraint.fn_var, root_var);
+            self.row_value_display = saved_display;
             self.polarity = saved_polarity;
 
             const constraint_len = tmp_aw.writer.end - start;
@@ -531,7 +610,42 @@ fn writeWhereClause(self: *TypeWriter, writer: *ByteWrite, root_var: Var, var_le
                 .len = constraint_len,
             });
         }
+
+        // A literal's type whose conversion is not a constraint yet prints
+        // the requirement that constraint states. One that also has the
+        // constraint prints the same text, which shows once.
+        for (self.literal_dispatchers.items) |dispatcher| {
+            const requirements = [_]struct { present: bool, method: []const u8, before: []const u8, after: []const u8 }{
+                .{ .present = dispatcher.literal.hasNumeral(), .method = "from_numeral", .before = " : Numeral -> Try(", .after = ", [InvalidNumeral(Str)])" },
+                .{ .present = dispatcher.literal.hasQuote(), .method = "from_quote", .before = " : Str -> Try(", .after = ", [BadQuotedBytes(Str)])" },
+            };
+            for (requirements) |requirement| {
+                if (!requirement.present) continue;
+                const fn_name = self.idents.findByString(requirement.method) orelse continue;
+                const start = tmp_aw.writer.end;
+                try self.writeVar(tmp_writer, dispatcher.var_, root_var);
+                const type_name_end = tmp_aw.writer.end;
+
+                try tmp_writer.writeAll(".");
+                try tmp_writer.writeAll(requirement.method);
+                try tmp_writer.writeAll(requirement.before);
+                try self.writeVar(tmp_writer, dispatcher.var_, root_var);
+                try tmp_writer.writeAll(requirement.after);
+
+                const constraint_len = tmp_aw.writer.end - start;
+                total_constraint_len += constraint_len;
+
+                try self.static_dispatch_constraints_tmp.append(.{
+                    .fn_name = fn_name,
+                    .type_name_start = start,
+                    .type_name_end = type_name_end,
+                    .start = start,
+                    .len = constraint_len,
+                });
+            }
+        }
     }
+    if (self.static_dispatch_constraints_tmp.items.len == 0) return;
 
     // Sort constraints alphabetically by type name first, then by function name
     std.mem.sort(
@@ -549,10 +663,7 @@ fn writeWhereClause(self: *TypeWriter, writer: *ByteWrite, root_var: Var, var_le
     var kept: usize = 0;
     for (self.static_dispatch_constraints_tmp.items) |constraint| {
         const text = self.buf_tmp.items[constraint.start..][0..constraint.len];
-        const repeated = for (self.static_dispatch_constraints_tmp.items[0..kept]) |earlier| {
-            if (std.mem.eql(u8, text, self.buf_tmp.items[earlier.start..][0..earlier.len])) break true;
-        } else false;
-        if (repeated) {
+        if ((try self.constraint_texts.getOrPut(self.gpa, text)).found_existing) {
             total_constraint_len -= constraint.len;
             continue;
         }
@@ -656,6 +767,7 @@ fn driveFrames(self: *TypeWriter, writer: *ByteWrite, frames_base: usize, root_v
 /// either finish it outright (returning true) or push the frame that will
 /// render its children (returning false).
 fn requestVar(self: *TypeWriter, writer: *ByteWrite, var_: Var, context: TypeContext, root_var: Var) error{ OutOfMemory, WriteFailed }!bool {
+    if (@import("builtin").is_test) self.test_work += 1;
     if (@backingInt(var_) >= self.types.len()) {
         // Variable is out of bounds - this can happen with corrupted type data
         try writer.writeAll("Error");
@@ -674,6 +786,13 @@ fn requestVar(self: *TypeWriter, writer: *ByteWrite, var_: Var, context: TypeCon
     if (resolved.desc.content == .err) {
         try writer.writeAll("Error");
         return true;
+    }
+
+    if (self.row_value_display) |display| {
+        if (display.value == resolved.var_) {
+            try self.writeRowName(writer, display.row, root_var);
+            return true;
+        }
     }
 
     if (self.hasSeenVar(resolved.var_)) {
@@ -705,26 +824,19 @@ fn writeContentHead(
         .flex => |flex| {
             const constraints = self.types.sliceStaticDispatchConstraints(flex.constraints);
 
-            if (flex.name) |ident_idx| {
-                try writer.writeAll(self.getIdent(ident_idx));
-            } else {
-                try self.writeFlexVarName(writer, var_, context, root_var);
-            }
+            try self.writeFlexVarName(writer, var_, context, root_var);
 
-            for (constraints) |constraint| {
-                try self.appendStaticDispatchConstraint(var_, constraint);
-            }
+            try self.collectDispatchConstraints(var_, resolved_var, constraints);
+            if (flex.literal != .none) try self.collectLiteralDispatcher(resolved_var, flex.literal);
             return false;
         },
         .rigid => |rigid| {
-            try writer.writeAll(self.getIdent(rigid.name));
+            try self.writeFlexVarName(writer, var_, context, root_var);
 
             // Useful in debugging to see if a var is rigid or not
             // _ = try writer.print("[r-{}]", .{var_});
 
-            for (self.types.sliceStaticDispatchConstraints(rigid.constraints)) |constraint| {
-                try self.appendStaticDispatchConstraint(var_, constraint);
-            }
+            try self.collectDispatchConstraints(var_, resolved_var, self.types.sliceStaticDispatchConstraints(rigid.constraints));
             return false;
         },
         .alias => |alias| return try self.startAlias(writer, alias),
@@ -788,7 +900,10 @@ fn startFlatType(
         .nominal_type => |nominal_type| return try self.startNominalType(writer, nominal_type),
         .fn_pure => |func| return try self.startFunc(writer, func, " -> ", wrap_in_parens),
         .fn_effectful => |func| return try self.startFunc(writer, func, " => ", wrap_in_parens),
-        .fn_unbound => |func| return try self.startFunc(writer, func, " -> ", wrap_in_parens),
+        .fn_unbound => |func| {
+            const state = try self.effects.resolve(self.types, flat_type_var);
+            return self.startFunc(writer, func, if (state == .effectful) " => " else " -> ", wrap_in_parens);
+        },
         .record => |record| return try self.startRecord(writer, record, flat_type_var, root_var),
         .empty_record => {
             try writer.writeAll("{}");
@@ -813,11 +928,20 @@ fn startTuple(self: *TypeWriter, writer: *ByteWrite, tuple: Tuple) error{ OutOfM
 /// has any.
 fn startNominalType(self: *TypeWriter, writer: *ByteWrite, nominal_type: NominalType) error{ OutOfMemory, WriteFailed }!bool {
     try writer.writeAll(self.getDisplayName(nominal_type.ident.ident_idx));
-    const args = nominal_type.args;
+    const args = self.displayedNominalArgs(nominal_type);
     if (args.len() == 0) return false;
     try writer.writeAll("(");
     try self.frames.append(.{ .args = .{ .vars = args, .context = .General } });
     return true;
+}
+
+/// The arguments a nominal application shows: its declared ones. A
+/// declaration in a function body's trailing context arguments (design.md
+/// "Body-Local Type Context") are never written.
+fn displayedNominalArgs(self: *const TypeWriter, nominal_type: NominalType) Var.SafeList.Range {
+    var args = nominal_type.args;
+    args.count = @intCast(self.types.nominalDeclaredArgs(nominal_type).len);
+    return args;
 }
 
 /// Write a function type's leading bytes and push the frame that renders its
@@ -902,10 +1026,11 @@ fn startTagUnion(
     tag_union: TagUnion,
     row_var: Var,
 ) error{ OutOfMemory, WriteFailed }!bool {
-    // Bounds check the tags range before iterating
+    // Bounds check the tags range before iterating. A range holding no tags
+    // addresses no row, so only a range with tags can reach past the column.
     const tags_start_idx = @backingInt(tag_union.tags.start);
     const tags_len = self.types.tags.len();
-    if (tags_start_idx >= tags_len or tags_start_idx + tag_union.tags.count > tags_len) {
+    if (tag_union.tags.count != 0 and (tags_start_idx >= tags_len or tags_start_idx + tag_union.tags.count > tags_len)) {
         try writer.writeAll("[Error]");
         return false;
     }
@@ -1055,11 +1180,13 @@ fn stepRecord(self: *TypeWriter, writer: *ByteWrite, frame: *RecordFrame, root_v
                         if (frame.fields_count > 0) try writer.writeAll(", ");
                         try writer.writeAll("..");
 
-                        if (flex.payload.name) |ident_idx| {
+                        if (self.holdsOpenRowValue(flex.var_)) {
+                            try self.writeRowName(writer, flex.var_, root_var);
+                        } else if (flex.payload.name) |ident_idx| {
                             const name = self.getIdent(ident_idx);
                             // Suppress internal names (e.g. #open_ext_0 from anonymous `..`)
                             if (name.len > 0 and name[0] != '#') {
-                                try writer.writeAll(name);
+                                try self.writeFlexVarName(writer, flex.var_, .RecordExtension, root_var);
                             }
                         } else {
                             if (frame.flex_ext_occurrences > 1) {
@@ -1069,9 +1196,7 @@ fn stepRecord(self: *TypeWriter, writer: *ByteWrite, frame: *RecordFrame, root_v
 
                         // Since don't recurse above, we must capture the static dispatch
                         // constraints directly
-                        for (self.types.sliceStaticDispatchConstraints(flex.payload.constraints)) |constraint| {
-                            try self.appendStaticDispatchConstraint(flex.var_, constraint);
-                        }
+                        try self.collectDispatchConstraints(flex.var_, flex.var_, self.types.sliceStaticDispatchConstraints(flex.payload.constraints));
                     },
                     .rigid => |rigid| {
                         if (frame.fields_count > 0) try writer.writeAll(", ");
@@ -1079,14 +1204,12 @@ fn stepRecord(self: *TypeWriter, writer: *ByteWrite, frame: *RecordFrame, root_v
                         const name = self.getIdent(rigid.name);
                         // Suppress internal names (e.g. #open_ext_0 from anonymous `..`)
                         if (name.len == 0 or name[0] != '#') {
-                            try writer.writeAll(name);
+                            try self.writeFlexVarName(writer, frame.ext_var, .RecordExtension, root_var);
                         }
 
                         // Since don't recurse above, we must capture the static dispatch
                         // constraints directly
-                        for (self.types.sliceStaticDispatchConstraints(rigid.constraints)) |constraint| {
-                            try self.appendStaticDispatchConstraint(frame.ext_var, constraint);
-                        }
+                        try self.collectDispatchConstraints(frame.ext_var, self.types.resolveVar(frame.ext_var).var_, self.types.sliceStaticDispatchConstraints(rigid.constraints));
                     },
                     .invalid, .empty_record => {},
                 }
@@ -1127,12 +1250,9 @@ fn stepTagUnion(self: *TypeWriter, writer: *ByteWrite, frame: *TagUnionFrame, ro
                         // still shown in input positions, and when the ext var is
                         // shared or constrained elsewhere in the type (where it
                         // carries real information).
-                        const display: enum { hidden, anonymous, source_name, generated_name } = blk: {
-                            // A tail constrained only by the `is_eq` and
-                            // `to_hash` an open row's derivation gives it is
-                            // satisfied by the closed row an output stands
-                            // for, so it is implicit openness too.
-                            const implicit_openness = self.polarity == .pos and self.constraintsAreRowDerivations(flex.payload.constraints);
+                        const display: enum { hidden, anonymous, source_name, generated_name, row_name } = blk: {
+                            if (self.holdsOpenRowValue(flex.var_)) break :blk .row_name;
+                            const implicit_openness = self.polarity == .pos and flex.payload.constraints.len() == 0;
                             if (flex.payload.name) |ident_idx| {
                                 const name = self.getIdent(ident_idx);
                                 if (name.len > 0 and name[0] != '#') {
@@ -1159,15 +1279,13 @@ fn stepTagUnion(self: *TypeWriter, writer: *ByteWrite, frame: *TagUnionFrame, ro
                             try writer.writeAll("..");
                             switch (display) {
                                 .hidden, .anonymous => {},
-                                .source_name => try writer.writeAll(self.getIdent(flex.payload.name.?)),
-                                .generated_name => try self.writeFlexVarName(writer, flex.var_, .TagUnionExtension, root_var),
+                                .row_name => try self.writeRowName(writer, flex.var_, root_var),
+                                .source_name, .generated_name => try self.writeFlexVarName(writer, flex.var_, .TagUnionExtension, root_var),
                             }
                         }
 
                         if (display != .hidden) {
-                            for (self.types.sliceStaticDispatchConstraints(flex.payload.constraints)) |constraint| {
-                                try self.appendStaticDispatchConstraint(flex.var_, constraint);
-                            }
+                            try self.collectDispatchConstraints(flex.var_, flex.var_, self.types.sliceStaticDispatchConstraints(flex.payload.constraints));
                         }
                     },
                     .rigid => |rigid| {
@@ -1181,11 +1299,9 @@ fn stepTagUnion(self: *TypeWriter, writer: *ByteWrite, frame: *TagUnionFrame, ro
                         if (!std.mem.eql(u8, name, types_mod.polarity_var_text)) {
                             if (frame.tags_count > 0) try writer.writeAll(", ");
                             try writer.writeAll("..");
-                            if (name.len > 0 and name[0] != '#') try writer.writeAll(name);
+                            if (name.len > 0 and name[0] != '#') try self.writeFlexVarName(writer, frame.ext_var, .TagUnionExtension, root_var);
 
-                            for (self.types.sliceStaticDispatchConstraints(rigid.constraints)) |constraint| {
-                                try self.appendStaticDispatchConstraint(frame.ext_var, constraint);
-                            }
+                            try self.collectDispatchConstraints(frame.ext_var, self.types.resolveVar(frame.ext_var).var_, self.types.sliceStaticDispatchConstraints(rigid.constraints));
                         }
                     },
                     .empty_tag_union, .err, .invalid => {},
@@ -1285,7 +1401,13 @@ fn gatherRow(
         // for a cyclic row; a row that terminates on its own never revisits.
         if ((try self.ext_seen.getOrPut(resolved.var_)).found_existing) return .invalid;
         switch (resolved.desc.content) {
-            .flex => |flex| return .{ .flex = .{ .var_ = resolved.var_, .payload = flex } },
+            .flex => |flex| {
+                // An uncommitted record tail stands for no field a program
+                // can read, so it renders as the closed row it reads as
+                // (design.md "Uncommitted Record Tails").
+                if (kind == .record and resolved.desc.flags.uncommitted_record_tail) return .empty_record;
+                return .{ .flex = .{ .var_ = resolved.var_, .payload = flex } };
+            },
             .rigid => |rigid| return .{ .rigid = rigid },
             .alias => |alias| ext = self.types.getAliasBackingVar(alias),
             .structure => |flat_type| switch (kind) {
@@ -1359,17 +1481,36 @@ pub fn writeTagGet(self: *TypeWriter, tag: Tag, root_var: Var) error{ OutOfMemor
     return self.get();
 }
 
+/// Record a literal's type whose conversion requirement is not a constraint
+/// yet, once per rendering.
+fn collectLiteralDispatcher(self: *TypeWriter, root: Var, literal: types_mod.Flex.Literal) error{OutOfMemory}!void {
+    if (self.omit_literal_conversion_constraints or self.omitted_dispatcher == root) return;
+    for (self.literal_dispatchers.items) |existing| {
+        if (existing.var_ == root) return;
+    }
+    try self.literal_dispatchers.append(.{ .var_ = root, .literal = literal });
+}
+
+/// Whether this rendering has requirements to print after the type.
+fn hasWhereClause(self: *const TypeWriter) bool {
+    return self.static_dispatch_constraints.items.len > 0 or self.literal_dispatchers.items.len > 0;
+}
+
 /// Append a constraint with its dispatcher var to the list, if it doesn't already exist
+fn collectDispatchConstraints(self: *TypeWriter, dispatcher_var: Var, root: Var, constraints: []const types_mod.StaticDispatchConstraint) error{ OutOfMemory, WriteFailed }!void {
+    if (constraints.len == 0 or self.omitted_dispatcher == root) return;
+    if ((try self.collected_dispatchers.getOrPut(root)).found_existing) return;
+    for (constraints) |constraint| try self.appendStaticDispatchConstraint(dispatcher_var, constraint);
+}
+
 fn appendStaticDispatchConstraint(self: *TypeWriter, dispatcher_var: Var, constraint_to_add: types_mod.StaticDispatchConstraint) error{ OutOfMemory, WriteFailed }!void {
+    if (@import("builtin").is_test) self.test_work += 1;
     if (self.omit_literal_conversion_constraints and constraint_to_add.origin == .from_literal) return;
     if (self.omitted_dispatcher) |omitted| {
         if (self.types.resolveVar(dispatcher_var).var_ == omitted) return;
     }
-    for (self.static_dispatch_constraints.items) |item| {
-        if (item.constraint.fn_name == constraint_to_add.fn_name and item.constraint.fn_var == constraint_to_add.fn_var) {
-            return;
-        }
-    }
+    const key = (@as(u64, @as(u32, @bitCast(constraint_to_add.fn_name))) << 32) | @backingInt(constraint_to_add.fn_var);
+    if ((try self.constraint_keys.getOrPutContext(self.gpa, key, .{ .writer = self })).found_existing) return;
     try self.static_dispatch_constraints.append(.{
         .dispatcher_var = dispatcher_var,
         .constraint = constraint_to_add,
@@ -1378,7 +1519,8 @@ fn appendStaticDispatchConstraint(self: *TypeWriter, dispatcher_var: Var, constr
 
 /// Generate a name for a flex var that may appear multiple times in the type
 pub fn writeFlexVarName(self: *TypeWriter, writer: *ByteWrite, var_: Var, context: TypeContext, root_var: Var) error{ OutOfMemory, WriteFailed }!void {
-    const resolved_var = self.types.resolveVar(var_).var_;
+    const resolved = self.types.resolveVar(var_);
+    const resolved_var = resolved.var_;
 
     // If resolved var is out of bounds, it's corrupted - just write a simple name
     if (@backingInt(resolved_var) >= self.types.len()) {
@@ -1392,36 +1534,33 @@ pub fn writeFlexVarName(self: *TypeWriter, writer: *ByteWrite, var_: Var, contex
         try writer.writeAll(
             self.flex_var_names.items[range.start..range.end],
         );
-    } else {
-        // Check if this variable appears multiple times
-        // Note: counting can fail with corrupted data, so we treat it as appearing once
-        const occurrences = try self.countVarOccurrences(resolved_var, root_var);
-        if (occurrences <= 1) {
-            // If it appears once, then generate and write the name
-            try writer.writeAll("_");
-            try self.generateContextualName(writer, context);
+        return;
+    }
+    const singleton = resolved.desc.content == .flex and
+        (try self.countVarOccurrences(resolved_var, root_var)) <= 1 and !self.holdsOpenRowValue(resolved_var);
+    const source_id: ?Ident.Idx = switch (resolved.desc.content) {
+        .flex => |flex| flex.name,
+        .rigid => |rigid| rigid.name,
+        .alias, .field_presence, .structure, .err => null,
+    };
+    const start = self.flex_var_names.items.len;
+    var preferred = if (source_id) |id| self.getIdent(id) else "";
+    while (true) {
+        var aw = collections_mod.managedWriter(&self.flex_var_names);
+        if (singleton and !std.mem.startsWith(u8, preferred, "_")) try aw.writer.writeAll("_");
+        if (preferred.len != 0 and preferred[0] != '#') {
+            try aw.writer.writeAll(preferred);
         } else {
-            // If it appears more than once, then we have to track the name we
-            // assign it so it appears consistently across the type str
-
-            // Generate a new general var name directly to the output writer.
-            // We do not use the context here because that may be the current
-            // context the var appears in, but the var may later appear in a
-            // different context
-            const name_start = self.flex_var_names.items.len;
-            var flex_aw = collections_mod.managedWriter(&self.flex_var_names);
-            try self.generateContextualName(&flex_aw.writer, .General);
-            collections_mod.managedWriterFinish(&flex_aw, &self.flex_var_names);
-            const name_end = self.flex_var_names.items.len;
-
-            const contextual_name = self.flex_var_names.items[name_start..name_end];
-
-            // Write the name to the output
-            try writer.writeAll(contextual_name);
-
-            // Record the name range for this var
-            try self.flex_var_names_map.put(resolved_var, .{ .start = name_start, .end = name_end });
+            try self.generateContextualName(&aw.writer, if (singleton) context else .General);
         }
+        collections_mod.managedWriterFinish(&aw, &self.flex_var_names);
+        const range: FlexVarNameRange = .{ .start = start, .end = self.flex_var_names.items.len };
+        if (!(try self.used_names.getOrPutContext(self.gpa, range, .{ .bytes = self.flex_var_names.items })).found_existing) {
+            try self.flex_var_names_map.put(resolved_var, range);
+            return writer.writeAll(self.flex_var_names.items[start..]);
+        }
+        self.flex_var_names.shrinkRetainingCapacity(start);
+        preferred = "";
     }
 }
 
@@ -1491,6 +1630,7 @@ fn countVarOccurrencesOutsideOwnConstraints(self: *TypeWriter, search_var: Var, 
 /// outright (returning true) or push the frame that will visit its children
 /// (returning false).
 fn countRequest(self: *TypeWriter, current_var: Var) std.mem.Allocator.Error!bool {
+    if (@import("builtin").is_test) self.test_work += 1;
     if (@backingInt(current_var) >= self.types.len()) return true;
 
     const resolved = self.types.resolveVar(current_var);
@@ -1502,6 +1642,14 @@ fn countRequest(self: *TypeWriter, current_var: Var) std.mem.Allocator.Error!boo
 
     const occurrences = try self.occurrence_counts.getOrPut(resolved.var_);
     occurrences.value_ptr.* = if (occurrences.found_existing) occurrences.value_ptr.* + 1 else 1;
+    // A deferred literal's type also occurs in the conversion requirement it
+    // prints with, so it is named like any variable that occurs twice.
+    switch (resolved.desc.content) {
+        .flex => |flex| if (flex.literal != .none and !occurrences.found_existing) {
+            occurrences.value_ptr.* += 1;
+        },
+        .rigid, .alias, .structure, .field_presence, .err => {},
+    }
 
     // Check if we've already seen this var on the path we are on
     // This avoids infinite recursion
@@ -1566,10 +1714,7 @@ fn collectCountChildrenInFlatType(self: *TypeWriter, flat_type: FlatType) std.me
             try self.count_pending.appendSlice(self.types.sliceVars(tuple.elems));
         },
         .nominal_type => |nominal_type| {
-            var args_iter = self.types.iterNominalArgs(nominal_type);
-            while (args_iter.next()) |arg_var| {
-                try self.count_pending.append(arg_var);
-            }
+            try self.count_pending.appendSlice(self.types.sliceVars(self.displayedNominalArgs(nominal_type)));
         },
         .fn_pure, .fn_effectful, .fn_unbound => |func| {
             try self.count_pending.appendSlice(self.types.sliceVars(func.args));
@@ -1587,7 +1732,7 @@ fn collectCountChildrenInFlatType(self: *TypeWriter, flat_type: FlatType) std.me
             // Bounds check the tags range before iterating
             const tags_start_idx = @backingInt(tag_union.tags.start);
             const tags_len = self.types.tags.len();
-            if (tags_start_idx >= tags_len or tags_start_idx + tag_union.tags.count > tags_len) {
+            if (tag_union.tags.count != 0 and (tags_start_idx >= tags_len or tags_start_idx + tag_union.tags.count > tags_len)) {
                 // Tags range is out of bounds - skip counting in corrupted data
                 return;
             }
@@ -1602,14 +1747,34 @@ fn collectCountChildrenInFlatType(self: *TypeWriter, flat_type: FlatType) std.me
     }
 }
 
-/// Whether every constraint in `range` is an `is_eq` or `to_hash`, the
-/// obligations deriving those methods over an open row gives its tail.
-fn constraintsAreRowDerivations(self: *const TypeWriter, range: types_mod.StaticDispatchConstraint.SafeList.Range) bool {
+/// Whether `var_` is a row variable holding a requirement for the record or
+/// tag union it ends (design.md "Methods On Open Rows").
+fn holdsOpenRowValue(self: *const TypeWriter, var_: Var) bool {
+    const resolved = self.types.resolveVar(var_);
+    const range = switch (resolved.desc.content) {
+        .flex => |flex| flex.constraints,
+        .rigid => |rigid| rigid.constraints,
+        .alias, .structure, .err, .field_presence => return false,
+    };
     for (self.types.sliceStaticDispatchConstraints(range)) |constraint| {
-        const name = self.idents.getText(constraint.fn_name);
-        if (!std.mem.eql(u8, name, "is_eq") and !std.mem.eql(u8, name, "to_hash")) return false;
+        if (constraint.receiver == .open_row_value) return true;
     }
-    return true;
+    return false;
+}
+
+/// The record or tag union a requirement a row variable holds is about: its
+/// method's first argument.
+fn openRowValueOf(self: *const TypeWriter, constraint: types_mod.StaticDispatchConstraint) ?Var {
+    const func = self.types.resolveThroughAliases(constraint.fn_var).desc.content.unwrapFunc() orelse return null;
+    const args = self.types.sliceVars(func.args);
+    if (args.len == 0) return null;
+    return self.types.resolveVar(args[0]).var_;
+}
+
+/// Write the name of a row variable that holds requirements: the name an
+/// annotation gave it, or one generated for it, never an anonymous `..`.
+fn writeRowName(self: *TypeWriter, writer: *ByteWrite, row: Var, root_var: Var) error{ OutOfMemory, WriteFailed }!void {
+    try self.writeFlexVarName(writer, row, .General, root_var);
 }
 
 /// Retrieves the text representation of an identifier by its index.
@@ -1668,7 +1833,7 @@ fn generateContextualName(self: *TypeWriter, writer: *ByteWrite, context: TypeCo
     var found = false;
 
     // We need at most as many attempts as there are existing identifiers
-    const max_attempts = self.idents.interner.entry_count;
+    const max_attempts = self.visible_identifier_count orelse self.idents.interner.entry_count;
     var attempts: usize = 0;
     while (!found and attempts < max_attempts) : (attempts += 1) {
         const candidate_name = if (counter == 0)
@@ -1682,7 +1847,7 @@ fn generateContextualName(self: *TypeWriter, writer: *ByteWrite, context: TypeCo
         };
 
         // Check if this name already exists in the identifier store
-        const exists = self.idents.interner.contains(candidate_name);
+        const exists = self.nameAlreadyExists(candidate_name);
 
         if (!exists) {
             // This name is available, write it to the buffer
@@ -1707,7 +1872,7 @@ fn generateNextName(self: *TypeWriter, writer: *ByteWrite) error{ OutOfMemory, W
     // Generate name: a, b, ..., z, aa, ab, ..., az, ba, ...
     // Skip any names that already exist in the identifier store
     // We need at most one more name than the number of existing identifiers
-    const max_attempts = self.idents.interner.entry_count + 1;
+    const max_attempts = (self.visible_identifier_count orelse self.idents.interner.entry_count) + 1;
     var attempts: usize = 0;
     while (attempts < max_attempts) : (attempts += 1) {
         var n = self.next_name_index;
@@ -1728,7 +1893,7 @@ fn generateNextName(self: *TypeWriter, writer: *ByteWrite) error{ OutOfMemory, W
 
         // Check if this name already exists in the identifier store
         const candidate_name = self.name_tmp.items;
-        const exists = self.idents.interner.contains(candidate_name);
+        const exists = self.nameAlreadyExists(candidate_name);
 
         if (!exists) {
             // This name is available, use it
@@ -1743,6 +1908,11 @@ fn generateNextName(self: *TypeWriter, writer: *ByteWrite) error{ OutOfMemory, W
         try writer.writeAll("var");
         try writer.print("{}", .{self.next_name_index});
     }
+}
+
+fn nameAlreadyExists(self: *const TypeWriter, name: []const u8) bool {
+    const id = self.idents.interner.lookup(name) orelse return false;
+    return @backingInt(id) <= (self.visible_identifier_count orelse self.idents.interner.entry_count);
 }
 
 const testing = std.testing;
@@ -1875,6 +2045,16 @@ test "TypeWriter renders zero-argument functions distinctly from empty-record ar
     );
 }
 
+test "TypeWriter renders a function with a known effectful dependency as effectful" {
+    var env = try TestEnv.init(testing.allocator, 16);
+    defer env.deinit();
+
+    const result = try env.types.freshFromContent(.{ .structure = .empty_record });
+    const callee = try env.types.freshFromContent(try env.types.mkFuncEffectful(&.{}, result));
+    const caller = try env.types.freshFromContent(try env.types.mkFuncUnboundWithEffectDeps(&.{}, result, &.{callee}));
+    try env.expectRender(caller, "() => {}");
+}
+
 test "TypeWriter renders every shape the walk descends through" {
     var env = try TestEnv.init(testing.allocator, 128);
     defer env.deinit();
@@ -1884,6 +2064,9 @@ test "TypeWriter renders every shape the walk descends through" {
 
     try env.expectRender(empty_record, "{}");
     try env.expectRender(empty_tag_union, "[]");
+    // A row with no tags of its own is written the same as its extension,
+    // even when the store holds no tag rows past the range's start.
+    try env.expectRender(try env.types.freshFromContent(try env.types.mkTagUnion(&.{}, empty_tag_union)), "[]");
     try env.expectRender(try env.types.freshFromContent(.err), "Error");
 
     // Tuples keep their element order; nesting parenthesises.
@@ -1941,7 +2124,7 @@ test "TypeWriter renders every shape the walk descends through" {
         .{ .ident_idx = alias_name },
         closed,
         &.{ empty_record, empty_tag_union },
-        base.ModuleIdentity.Idx.NONE,
+        @as(base.ModuleIdentity.Idx, @fromBackingInt(1)),
     ));
     try env.expectRender(alias, "Al({}, [])");
     const nominal_name = try env.ident("Builtin.Str");
@@ -1949,7 +2132,7 @@ test "TypeWriter renders every shape the walk descends through" {
         try env.types.freshFromContent(try env.types.mkNominal(
             .{ .ident_idx = nominal_name },
             &.{},
-            base.ModuleIdentity.Idx.NONE,
+            @as(base.ModuleIdentity.Idx, @fromBackingInt(1)),
             false,
         )),
         "Str",
@@ -1978,6 +2161,26 @@ test "TypeWriter names a flex var consistently once it occurs more than once" {
     try env.expectRender(try env.tuple(&.{ shared, shared, solo }), "(a, a, _field)");
 }
 
+test "TypeWriter distinguishes flex variables with the same source name" {
+    var env = try TestEnv.init(testing.allocator, 16);
+    defer env.deinit();
+
+    const named: types_mod.Content = .{ .flex = .{ .name = try env.ident("ok"), .constraints = .empty() } };
+    const shared = try env.types.freshFromContent(named);
+    const solo = try env.types.freshFromContent(named);
+    const rendered = try env.writer.writeGet(try env.tuple(&.{ shared, solo, shared }), .one_line);
+    errdefer std.debug.print("rendered tuple: {s}\n", .{rendered});
+
+    // The spelling of a fresh name is not significant; the sharing is.
+    var names = std.mem.tokenizeAny(u8, rendered, "(), ");
+    const first = names.next() orelse return error.TestExpectedEqual;
+    const second = names.next() orelse return error.TestExpectedEqual;
+    try testing.expectEqualStrings(first, names.next() orelse return error.TestExpectedEqual);
+    try testing.expect(names.next() == null);
+    try testing.expect(!std.mem.eql(u8, first, second));
+    try testing.expect(!std.mem.startsWith(u8, first, "_") and std.mem.startsWith(u8, second, "_"));
+}
+
 test "TypeWriter renders a where clause for the constraints it collects" {
     var env = try TestEnv.init(testing.allocator, 32);
     defer env.deinit();
@@ -1994,7 +2197,7 @@ test "TypeWriter renders a where clause for the constraints it collects" {
         .flex = types_mod.Flex.init().withConstraints(constraints),
     });
 
-    try env.expectRender(constrained, "_a where [_b.plus : {} -> {}]");
+    try env.expectRender(constrained, "_a where [_a.plus : {} -> {}]");
 }
 
 // A row whose extension chain returns to a row it already collected has

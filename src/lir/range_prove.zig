@@ -50,7 +50,35 @@
 //! entry edge when it comes from outside the loop's body, and a jump from a
 //! join nested inside that body is a back edge like any other. The pass runs proof rounds to a fixpoint
 //! because folding a branch can leave a join body with a single remaining
-//! jump, which lets facts flow through it on the next round.
+//! jump, which lets facts flow through it on the next round. What a round
+//! persists for later rounds only ever weakens once admitted (see "Persisted
+//! state lattice"), so the rounds reach that fixpoint without a cap.
+//!
+//! A loop rebinds a value only by assigning it something else: a parameter
+//! every back edge passes along as it arrived keeps its entry value, and the
+//! entry edges' facts about it hold throughout the loop like those about any
+//! local the loop leaves alone.
+//!
+//! Some checks no branch in the procedure implies. A loop that walks a list
+//! by an index it stops at a literal, a local, or another list's length
+//! tests that index against the list's own length on every pass. When the
+//! proof rounds reach their fixpoint with such a comparison undecided, and
+//! one length test made where the loop is entered would decide it, the pass
+//! makes that test there: the loop's entries go through a guard that runs a
+//! copy of the loop when the test holds and the loop itself when it does
+//! not (see "Hoisted length tests"). That step removes nothing. It adds a
+//! branch, and the rounds that follow prove the copy's checks from that
+//! branch's edge exactly as they prove any other, so the failure mode of a
+//! guard that proves nothing is a copy with its checks intact, never
+//! unsoundness. Checked unsigned arithmetic on a loop's cycle asks the same
+//! way: an addition or a multiplication for one test of a loop-invariant
+//! operand against a literal limit, a subtraction for one test that a
+//! loop-invariant value at or above its right operand is at most one at or
+//! below its left, and the copy's operation is then proved exact. A loop is
+//! guarded only when the facts at its undecided check compose with the test
+//! into a proof, only when it encloses no other loop, and at most once, so
+//! the pass copies a statement at most once and only where the copy loses a
+//! check.
 //!
 //! Only fixed-width unsigned integers up to 64 bits participate. List lengths
 //! are modeled as opaque terms keyed by the list value they measure, so
@@ -77,7 +105,9 @@
 //! and the comparison's facts flow there without any merge in between.
 
 const std = @import("std");
-const invariant = @import("base").invariant;
+const base_mod = @import("base");
+const invariant = base_mod.invariant;
+const dev_diagnostics = base_mod.dev_diagnostics;
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const collections = @import("collections");
@@ -96,12 +126,6 @@ const JoinPointId = LIR.JoinPointId;
 /// Allocation failure raised while proving and rewriting.
 pub const ResourceError = Allocator.Error;
 
-/// Bound on proof rounds per proc. Each round can only fold branches that
-/// exist, so rounds converge; this bound is a backstop, not a tuning knob.
-/// A loop lowered as several joins that jump among one another (a search
-/// with a restart state, say) carries a persisted fact one join further per
-/// round, so the backstop must cover a chain of a couple of dozen joins.
-const max_rounds: u32 = 48;
 /// Bound on collected facts along one path.
 const max_facts: usize = 1024;
 /// Bound on nodes touched by one inequality query.
@@ -130,13 +154,20 @@ const statement_nodes: usize = 5;
 const loop_param_seed_nodes: usize = 2 + 2 * 3 * meet_bound_cap;
 
 /// The most nodes seeding one region allocates besides its loop parameters:
-/// each persisted environment entry's met value and two per stored bound,
+/// each persisted environment entry's met value, its local's value if not
+/// yet materialized, and two per stored bound,
 /// two per in-round met entry, and two per term of each of the at most three
 /// persisted fact lists a region seeds.
-const region_seed_nodes: usize = merge_env_persist_cap * (1 + 2 * 2 * meet_bound_cap) + merge_env_cap * 2 + 3 * loop_fact_cap * 2 * 2;
+const region_seed_nodes: usize = merge_env_persist_cap * (2 + 2 * 2 * meet_bound_cap) + merge_env_cap * 2 + 3 * loop_fact_cap * 2 * 2;
 
 /// Prove and rewrite qualifying checks in every proc.
 pub fn run(store: *LirStore, layouts: *const layout_mod.Store) ResourceError!void {
+    _ = try runWithStats(store, layouts);
+}
+
+/// `run`, reporting the deterministic work every procedure cost together.
+pub fn runWithStats(store: *LirStore, layouts: *const layout_mod.Store) ResourceError!WorkStats {
+    var total: WorkStats = .{};
     var analysis = BodyClone.AnalysisScratch.init(store.allocator);
     defer analysis.deinit();
     var joins = BodyClone.JoinParamIndex.init(store.allocator);
@@ -149,8 +180,12 @@ pub fn run(store: *LirStore, layouts: *const layout_mod.Store) ResourceError!voi
     const proc_count = store.procSpecCount();
     var proc_index: usize = 0;
     while (proc_index < proc_count) : (proc_index += 1) {
-        try pass.transformProc(@fromBackingInt(@intCast(proc_index)));
+        const proc_id: LIR.LirProcSpecId = @fromBackingInt(@intCast(proc_index));
+        try pass.transformProc(proc_id);
+        reportWork(store, proc_id, pass.work);
+        total.add(pass.work);
     }
+    return total;
 }
 
 /// Prove one procedure with task-local scratch; rewritten LIR stays in the store.
@@ -162,7 +197,7 @@ pub fn runProc(store: *LirStore, layouts: *const layout_mod.Store, proc_id: LIR.
     joins.next_join_point = BodyClone.firstFreshJoinPoint(store);
     var lane = LaneScratch.init(scratch_allocator);
     defer lane.deinit();
-    try runProcWithScratch(store, layouts, proc_id, &lane, &analysis, &joins);
+    _ = try runProcWithScratch(store, layouts, proc_id, &lane, &analysis, &joins);
 }
 
 /// Proof storage one executor lane retains across procedures: every map,
@@ -183,12 +218,76 @@ pub const LaneScratch = struct {
 /// Retain counting and traversal capacity across procedures and proof rounds.
 /// Joins split by Bool-flag threading take their identities from `joins`,
 /// which the caller starts above every join id in the store: a join nested in
-/// a body the prover never enters still occupies its id.
-pub fn runProcWithScratch(store: *LirStore, layouts: *const layout_mod.Store, proc_id: LIR.LirProcSpecId, lane: *LaneScratch, analysis: *BodyClone.AnalysisScratch, joins: *BodyClone.JoinParamIndex) ResourceError!void {
+/// a body the prover never enters still occupies its id. Returns the
+/// deterministic work the procedure cost.
+pub fn runProcWithScratch(store: *LirStore, layouts: *const layout_mod.Store, proc_id: LIR.LirProcSpecId, lane: *LaneScratch, analysis: *BodyClone.AnalysisScratch, joins: *BodyClone.JoinParamIndex) ResourceError!WorkStats {
     const pass = &lane.pass;
     pass.attach(store, layouts, analysis, joins);
     defer pass.release();
     try pass.transformProc(proc_id);
+    return pass.work;
+}
+
+/// Deterministic work counts for one procedure, or summed over several:
+/// what the proof cost and what it did, independent of elapsed time. Tests
+/// read them, and `ROC_RANGE_PROVE_STATS` prints them per procedure.
+pub const WorkStats = struct {
+    /// Proof rounds, and the rounds among them that threaded Bool joins
+    /// instead of walking.
+    rounds: usize = 0,
+    thread_rounds: usize = 0,
+    /// Times the proof started over after guarding a loop or withdrawing a
+    /// guard.
+    restarts: usize = 0,
+    /// Loop guards made, and the ones among them withdrawn.
+    guards: usize = 0,
+    guards_withdrawn: usize = 0,
+    /// Undecided checks examined for a hoisted test, and the fact-graph
+    /// walks made looking for one.
+    demand_queries: usize = 0,
+    demand_walks: usize = 0,
+    /// Loop-invariant candidates admitted as pending assumptions, and the
+    /// assumptions that verified and that died.
+    invariant_candidates: usize = 0,
+    invariants_verified: usize = 0,
+    invariants_died: usize = 0,
+    /// Regions walked and statements modeled.
+    regions: usize = 0,
+    statements: usize = 0,
+    /// Slack walks, and the roots they took off their worklists.
+    walks: usize = 0,
+    walk_roots: usize = 0,
+    /// Sum refreshes, the sums they stated, the roots and facts their
+    /// closures gathered, the passes they ran, and the fact and sum
+    /// relaxations in those passes.
+    refreshes: usize = 0,
+    refresh_sums: usize = 0,
+    closure_roots: usize = 0,
+    closure_facts: usize = 0,
+    closure_passes: usize = 0,
+    closure_relaxations: usize = 0,
+    /// Sum refreshes that stopped at the pass cap with bounds still moving.
+    capped_refreshes: usize = 0,
+
+    /// Add another procedure's counts to these.
+    pub fn add(self: *WorkStats, other: WorkStats) void {
+        inline for (@typeInfo(WorkStats).@"struct".field_names) |name| {
+            @field(self, name) += @field(other, name);
+        }
+    }
+};
+
+/// Print what proving procedure `proc_id` cost when `ROC_RANGE_PROVE_STATS`
+/// is set. `store` is the program's store, which holds the debug names the
+/// lowering recorded: the store a procedure is proved in is a rewrite shard
+/// that carries none. A procedure the compiler generated has no source name.
+pub fn reportWork(store: *const LirStore, proc_id: LIR.LirProcSpecId, work: WorkStats) void {
+    if (!dev_diagnostics.isSet(.range_prove_stats)) return;
+    std.debug.print("range-prove-stats: p{d} {s}", .{ @backingInt(proc_id), store.procDebugName(proc_id) orelse "<unnamed>" });
+    inline for (@typeInfo(WorkStats).@"struct".field_names) |name| {
+        std.debug.print(" {s}={d}", .{ name, @field(work, name) });
+    }
+    std.debug.print("\n", .{});
 }
 
 /// One pending statement of `scanJoinNesting`, with the join whose body
@@ -210,8 +309,7 @@ const FieldValue = struct { node: NodeId, int: bool };
 fn PairMap(comptime Primary: type, comptime V: type) type {
     return struct {
         const Self = @This();
-        const end: u32 = std.math.maxInt(u32);
-        const Entry = struct { primary: Primary, second: u32, value: V, next: u32 };
+        const Entry = struct { primary: Primary, second: u32, value: V, next: collections.OptionalU32 };
 
         heads: collections.DenseMap(Primary, u32),
         nodes: std.ArrayList(Entry) = .empty,
@@ -233,11 +331,11 @@ fn PairMap(comptime Primary: type, comptime V: type) type {
         }
 
         fn find(self: *const Self, primary: Primary, second: u32) ?u32 {
-            var index = self.heads.get(primary) orelse return null;
-            while (index != end) {
+            var next = self.heads.get(primary);
+            while (next) |index| {
                 const node = &self.nodes.items[index];
                 if (node.second == second) return index;
-                index = node.next;
+                next = node.next.get();
             }
             return null;
         }
@@ -260,7 +358,8 @@ fn PairMap(comptime Primary: type, comptime V: type) type {
         /// when absent. The pointer is valid until the next insertion.
         fn getOrPut(self: *Self, primary: Primary, second: u32) ResourceError!GetOrPutResult {
             if (self.find(primary, second)) |index| return .{ .value_ptr = &self.nodes.items[index].value, .found_existing = true };
-            if (self.nodes.items.len >= end) return error.OutOfMemory;
+            // A later entry's `next` stores this index plus one.
+            if (std.math.cast(u32, self.nodes.items.len + 1) == null) return error.OutOfMemory;
             try self.nodes.ensureUnusedCapacity(self.heads.allocator, 1);
             const head = try self.heads.getOrPut(primary);
             const index: u32 = @intCast(self.nodes.items.len);
@@ -268,7 +367,7 @@ fn PairMap(comptime Primary: type, comptime V: type) type {
                 .primary = primary,
                 .second = second,
                 .value = undefined,
-                .next = if (head.found_existing) head.value_ptr.* else end,
+                .next = if (head.found_existing) .some(head.value_ptr.*) else .none,
             });
             head.value_ptr.* = index;
             return .{ .value_ptr = &self.nodes.items[index].value, .found_existing = false };
@@ -331,7 +430,7 @@ test "range prove ordered procedure runs match whole-store constant arithmetic a
             .identity = LIR.ProcIdentity.forTest(@intCast(store.procSpecCount())),
             .name = store.freshSyntheticSymbol(),
             .args = .empty(),
-            .body = body,
+            .body = .some(body),
             .ret_layout = .u64,
         }, .none);
         const arg = try store.addLocal(.{ .layout_idx = .u64 });
@@ -340,7 +439,7 @@ test "range prove ordered procedure runs match whole-store constant arithmetic a
             .identity = LIR.ProcIdentity.forTest(@intCast(store.procSpecCount())),
             .name = store.freshSyntheticSymbol(),
             .args = try store.addLocalSpan(&.{arg}),
-            .body = noop_body,
+            .body = .some(noop_body),
             .ret_layout = .u64,
         }, .none);
         if (procedure_local) {
@@ -353,7 +452,7 @@ test "range prove ordered procedure runs match whole-store constant arithmetic a
             try run(&store, &layouts);
         }
         try testing.expectEqual(.num_int_add_proven_cannot_overflow, store.getCFStmtImmediate(add).assign_low_level.op);
-        try testing.expectEqual(noop_body, store.getProcSpecImmediate(noop).body.?);
+        try testing.expectEqual(noop_body, store.getProcSpecImmediate(noop).body.get().?);
         try testing.expectEqual(arg, store.getCFStmtImmediate(noop_body).ret.value);
     }
 }
@@ -403,7 +502,7 @@ test "range prove retargets jumps inside unreached join bodies when threading a 
         .identity = LIR.ProcIdentity.forTest(0),
         .name = store.freshSyntheticSymbol(),
         .args = try store.addLocalSpan(&.{flag}),
-        .body = body,
+        .body = .some(body),
         .ret_layout = .u64,
     }, .none);
 
@@ -415,7 +514,7 @@ test "range prove retargets jumps inside unreached join bodies when threading a 
     defer join_ids.deinit();
     var jump_targets = std.ArrayList(LIR.JoinPointId).empty;
     defer jump_targets.deinit(testing.allocator);
-    var walk = try BodyClone.ReachableStmts.initWithAllocator(&store, store.getProcSpecImmediate(proc).body.?, testing.allocator);
+    var walk = try BodyClone.ReachableStmts.initWithAllocator(&store, store.getProcSpecImmediate(proc).body.get().?, testing.allocator);
     defer walk.deinit();
     while (try walk.next()) |stmt| {
         const cf = store.getCFStmt(stmt);
@@ -481,7 +580,7 @@ test "range prove gives threaded Bool joins identities unused by joins in unreac
         .identity = LIR.ProcIdentity.forTest(0),
         .name = store.freshSyntheticSymbol(),
         .args = try store.addLocalSpan(&.{flag}),
-        .body = body,
+        .body = .some(body),
         .ret_layout = .u64,
     }, .none);
 
@@ -493,7 +592,7 @@ test "range prove gives threaded Bool joins identities unused by joins in unreac
     // not, has its own identity.
     var join_ids = collections.DenseMap(LIR.JoinPointId, CFStmtId).init(testing.allocator);
     defer join_ids.deinit();
-    var walk = try BodyClone.ReachableStmts.initWithAllocator(&store, store.getProcSpec(proc).body.?, testing.allocator);
+    var walk = try BodyClone.ReachableStmts.initWithAllocator(&store, store.getProcSpecImmediate(proc).body.get().?, testing.allocator);
     defer walk.deinit();
     while (try walk.next()) |stmt| {
         const cf = store.getCFStmt(stmt);
@@ -566,7 +665,7 @@ test "range prove folds a threaded Bool join site that wrote the parameter as a 
         .identity = LIR.ProcIdentity.forTest(0),
         .name = store.freshSyntheticSymbol(),
         .args = try store.addLocalSpan(&.{}),
-        .body = body,
+        .body = .some(body),
         .ret_layout = .u64,
     }, .none);
 
@@ -581,7 +680,7 @@ test "range prove folds a threaded Bool join site that wrote the parameter as a 
     defer jump_targets.deinit(testing.allocator);
     var join_bodies = collections.DenseMap(LIR.JoinPointId, CFStmtId).init(testing.allocator);
     defer join_bodies.deinit();
-    var walk = try BodyClone.ReachableStmts.initWithAllocator(&store, store.getProcSpecImmediate(proc).body.?, testing.allocator);
+    var walk = try BodyClone.ReachableStmts.initWithAllocator(&store, store.getProcSpecImmediate(proc).body.get().?, testing.allocator);
     defer walk.deinit();
     while (try walk.next()) |stmt| {
         const cf = store.getCFStmt(stmt);
@@ -596,9 +695,9 @@ test "range prove folds a threaded Bool join site that wrote the parameter as a 
     try testing.expectEqual(one, chosen.ret.value);
 }
 
-// Lowering shares a value's consumer between a join declared for the result
-// and a path that writes the result and arrives at the consumer directly. A
-// literal written on that path says nothing about the join's own jump.
+// A loop's `break`s share the statement after the loop, so a join declared for
+// one `break`'s value and another `break` that writes the result both enter it.
+// A literal written on that path says nothing about the join's own jump.
 test "range prove keeps a join body's arms when another path arrives at it with a literal" {
     const testing = std.testing;
     var store = LirStore.init(testing.allocator);
@@ -674,7 +773,7 @@ test "range prove keeps a join body's arms when another path arrives at it with 
         .identity = LIR.ProcIdentity.forTest(0),
         .name = store.freshSyntheticSymbol(),
         .args = try store.addLocalSpan(&.{input}),
-        .body = set_one,
+        .body = .some(set_one),
         .ret_layout = .u64,
     }, .none);
 
@@ -684,7 +783,7 @@ test "range prove keeps a join body's arms when another path arrives at it with 
 
     var returns_one = false;
     var returns_zero = false;
-    var walk = try BodyClone.ReachableStmts.initWithAllocator(&store, store.getProcSpecImmediate(proc).body.?, testing.allocator);
+    var walk = try BodyClone.ReachableStmts.initWithAllocator(&store, store.getProcSpecImmediate(proc).body.get().?, testing.allocator);
     defer walk.deinit();
     while (try walk.next()) |stmt| {
         const cf = store.getCFStmt(stmt);
@@ -696,8 +795,9 @@ test "range prove keeps a join body's arms when another path arrives at it with 
     try testing.expect(returns_zero);
 }
 
-// Lowering gives a value's consumer to every join declared for that result. A
-// literal one join's only jump writes says nothing about the other join's.
+// A loop's `break`s share the statement after the loop, so the joins declared
+// for two `break`s' values share a body. A literal one join's only jump writes
+// says nothing about the other join's.
 test "range prove keeps a body's arms when two joins share it" {
     const testing = std.testing;
     var store = LirStore.init(testing.allocator);
@@ -773,7 +873,7 @@ test "range prove keeps a body's arms when two joins share it" {
         .identity = LIR.ProcIdentity.forTest(0),
         .name = store.freshSyntheticSymbol(),
         .args = try store.addLocalSpan(&.{ input, unknown }),
-        .body = set_one,
+        .body = .some(set_one),
         .ret_layout = .u64,
     }, .none);
 
@@ -783,7 +883,7 @@ test "range prove keeps a body's arms when two joins share it" {
 
     var returns_one = false;
     var returns_zero = false;
-    var walk = try BodyClone.ReachableStmts.initWithAllocator(&store, store.getProcSpecImmediate(proc).body.?, testing.allocator);
+    var walk = try BodyClone.ReachableStmts.initWithAllocator(&store, store.getProcSpecImmediate(proc).body.get().?, testing.allocator);
     defer walk.deinit();
     while (try walk.next()) |stmt| {
         const cf = store.getCFStmt(stmt);
@@ -864,7 +964,7 @@ test "range prove reads a static list of copies' stated item count as its length
             .identity = LIR.ProcIdentity.forTest(0),
             .name = store.freshSyntheticSymbol(),
             .args = try store.addLocalSpan(&.{}),
-            .body = body,
+            .body = .some(body),
             .ret_layout = .u64,
         }, .none);
 
@@ -875,7 +975,7 @@ test "range prove reads a static list of copies' stated item count as its length
         var switches: usize = 0;
         var rets = std.ArrayList(LocalId).empty;
         defer rets.deinit(testing.allocator);
-        var walk = try BodyClone.ReachableStmts.initWithAllocator(&store, store.getProcSpecImmediate(proc).body.?, testing.allocator);
+        var walk = try BodyClone.ReachableStmts.initWithAllocator(&store, store.getProcSpecImmediate(proc).body.get().?, testing.allocator);
         defer walk.deinit();
         while (try walk.next()) |stmt| {
             const cf = store.getCFStmt(stmt);
@@ -971,7 +1071,7 @@ test "range prove keeps a loop test whose body allocates many value nodes" {
         .identity = LIR.ProcIdentity.forTest(0),
         .name = store.freshSyntheticSymbol(),
         .args = try store.addLocalSpan(&.{}),
-        .body = body,
+        .body = .some(body),
         .ret_layout = .u64,
     }, .none);
 
@@ -983,6 +1083,241 @@ test "range prove keeps a loop test whose body allocates many value nodes" {
     try testing.expect(tested.* == .assign_low_level);
     try testing.expectEqual(.num_is_lte, tested.assign_low_level.op);
     try testing.expect(store.getCFStmtImmediate(loop_switch).* == .switch_stmt);
+}
+
+/// A merge environment meet for `local` carrying the given upper bounds.
+fn testEnvMeet(local: LocalId, bounds: []const MeetBound) EnvMeet {
+    var meet: EnvMeet = .{
+        .local = local,
+        .root = 0,
+        .off_lo = 0,
+        .off_hi = 0,
+        .valid = false,
+        .bounds = .{},
+        .lower = .{},
+        .lower_any = .{},
+        .len_bounds = .{},
+        .len_bounds_any = .{},
+    };
+    for (bounds) |bound| meet.bounds.append(bound);
+    return meet;
+}
+
+test "range prove keeps a persisted byte refinement inside its region after a definition folds away" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var pass = Pass.init(allocator);
+    defer pass.deinit();
+    pass.store = &store;
+    const byte = try store.addLocal(.{ .layout_idx = .u8 });
+    const alias = try store.addLocal(.{ .layout_idx = .u8 });
+    const cr = try store.addLocal(.{ .layout_idx = .u8 });
+    const head: CFStmtId = @fromBackingInt(7);
+
+    // The guarded list read still has two arms. Both paths into a later
+    // merge inside the carriage-return branch carry the bound byte == 13.
+    pass.resetRound();
+    try pass.bumpAssign(byte);
+    try pass.bumpAssign(byte);
+    const zero = try pass.constNode(0);
+    var state = MergeState{ .live = true, .captures = 2, .facts = .empty, .stable = .{}, .env = .empty, .entry_captures = 0, .entry_stable = .{} };
+    defer state.env.deinit(allocator);
+    var meet = testEnvMeet(byte, &.{.{ .root = zero, .c = 13 }});
+    meet.lower.append(.{ .root = zero, .c = -13 });
+    try state.env.append(allocator, meet);
+    try pass.persistMergeEnv(head, &state);
+
+    // The bounds check folded: byte now has one definition. A copy made
+    // before the merge denotes that same byte, including inside the arm.
+    pass.resetRound();
+    pass.grantRegionSeedNodes(head);
+    try pass.bumpAssign(byte);
+    try pass.bindCopy(alias, byte);
+    try pass.bind(cr, .{ .node = try pass.constNode(13) });
+    try pass.seedMergeEnv(head);
+
+    for ([_]LocalId{ alias, byte }, 0..) |operand, i| {
+        if (i == 1) try pass.rewindTo(0, 0, 0); // the continuation outside the CR arm
+        const result = try store.addLocal(.{ .layout_idx = .bool });
+        const done = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
+        const cmp = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = result,
+            .op = .num_is_eq,
+            .rc_effect = try store.addRcEffect(.none()),
+            .args = try store.addLocalSpan(&.{ operand, cr }),
+            .next = done,
+        } }, .test_fixture);
+        try pass.modelLowLevel(cmp, store.getCFStmt(cmp).assign_low_level);
+        const stmt = store.getCFStmt(cmp);
+        if (i == 0) {
+            try std.testing.expect(stmt == .assign_tag and stmt.assign_tag.discriminant == 1);
+        } else {
+            try std.testing.expect(stmt == .assign_low_level and stmt.assign_low_level.op == .num_is_eq);
+        }
+    }
+}
+
+test "range prove reaches a fixpoint when a merge's bound drops out and reappears" {
+    const testing = std.testing;
+    var pass = Pass.init(testing.allocator);
+    defer pass.deinit();
+    // A merged local bounded by two list lengths, as a merge in a large
+    // procedure is when a capped query reaches the second length only on
+    // every other round.
+    const list_a: LocalId = @fromBackingInt(1);
+    const list_b: LocalId = @fromBackingInt(2);
+    const merged: LocalId = @fromBackingInt(3);
+    const len_a: NodeId = 0;
+    const len_b: NodeId = 1;
+    try pass.nodes.append(testing.allocator, .{ .root = len_a, .off_lo = 0, .off_hi = 0, .lo = 0, .hi = std.math.maxInt(i64) });
+    try pass.nodes.append(testing.allocator, .{ .root = len_b, .off_lo = 0, .off_hi = 0, .lo = 0, .hi = std.math.maxInt(i64) });
+    try pass.len_roots.put(len_a, list_a);
+    try pass.len_roots.put(len_b, list_b);
+    const head: CFStmtId = @fromBackingInt(7);
+
+    var state = MergeState{ .live = true, .captures = 2, .facts = .empty, .stable = .{}, .env = .empty, .entry_captures = 0, .entry_stable = .{} };
+    defer state.env.deinit(testing.allocator);
+    try state.env.append(testing.allocator, testEnvMeet(merged, &.{}));
+
+    var rounds: usize = 0;
+    var round: usize = 0;
+    while (round < 40) : (round += 1) {
+        // The first length's slack weakens on odd rounds and tightens on
+        // even ones; the second length's bound is derived on even rounds
+        // only.
+        const slack_a: i128 = if (round % 2 == 0) -4 else -2;
+        state.env.items[0] = if (round % 2 == 0)
+            testEnvMeet(merged, &.{ .{ .root = len_a, .c = slack_a }, .{ .root = len_b, .c = -1 } })
+        else
+            testEnvMeet(merged, &.{.{ .root = len_a, .c = slack_a }});
+        pass.seeds_grew = false;
+        try pass.persistMergeEnv(head, &state);
+        if (pass.seeds_grew) rounds = round + 1;
+    }
+    // Only the first round admits anything; every later round, whatever it
+    // derives, only weakens what is persisted.
+    try testing.expectEqual(@as(usize, 1), rounds);
+
+    const stored = pass.merge_env.getPtr(head).?;
+    try testing.expectEqual(@as(usize, 1), stored.len);
+    const entry = stored.items[0];
+    try testing.expectEqual(merged, entry.local);
+    try testing.expectEqual(@as(usize, 2), entry.len);
+    for (entry.bounds[0..entry.len]) |bound| {
+        switch (bound.base) {
+            // The slack only grew, to the loosest any round derived.
+            .len_of => |list| if (list == list_a) {
+                try testing.expectEqual(@as(i128, -2), bound.c);
+            } else {
+                // Dropped on the first round that missed it, and never
+                // admitted again.
+                try testing.expectEqual(list_b, list);
+                try testing.expect(bound.c >= Pass.dropped_slack);
+            },
+            .value_of, .constant => return error.TestUnexpectedResult,
+        }
+    }
+}
+
+test "range prove persisted merge facts only weaken and admit endpoints once" {
+    const testing = std.testing;
+    var pass = Pass.init(testing.allocator);
+    defer pass.deinit();
+    const list: LocalId = @fromBackingInt(1);
+    const cursor: LocalId = @fromBackingInt(2);
+    const limit: LocalId = @fromBackingInt(3);
+    const head: CFStmtId = @fromBackingInt(7);
+    const cursor_in_list = StableFact{ .a = .{ .value_of = cursor }, .b = .{ .len_of = list }, .c = -8 };
+    const cursor_under_limit = StableFact{ .a = .{ .value_of = cursor }, .b = .{ .value_of = limit }, .c = 0 };
+
+    var state = MergeState{ .live = true, .captures = 2, .facts = .empty, .stable = .{}, .env = .empty, .entry_captures = 0, .entry_stable = .{} };
+    defer state.stable.deinit(testing.allocator);
+    try state.stable.ensureCapacity(testing.allocator, 4);
+
+    var admitting_rounds: usize = 0;
+    var round: usize = 0;
+    while (round < 40) : (round += 1) {
+        // The first fact's slack grows by one every round; the second holds
+        // on every third round only, and twice over at different slacks
+        // when it does.
+        var first = cursor_in_list;
+        first.c += @intCast(round);
+        state.stable.items[0] = first;
+        state.stable.len = 1;
+        if (round % 3 == 0) {
+            state.stable.items[1] = cursor_under_limit;
+            state.stable.items[2] = .{ .a = cursor_under_limit.a, .b = cursor_under_limit.b, .c = 5 };
+            state.stable.len = 3;
+        }
+        pass.seeds_grew = false;
+        try pass.persistMergeFacts(head, &state);
+        if (pass.seeds_grew) admitting_rounds += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), admitting_rounds);
+
+    const stored = pass.merge_facts.getPtr(head).?;
+    try testing.expectEqual(@as(usize, 2), stored.len);
+    for (stored.items[0..stored.len]) |fact| {
+        if (std.meta.eql(fact.b, cursor_in_list.b)) {
+            // Its slack followed the loosest derivation.
+            try testing.expectEqual(cursor_in_list.c + 39, fact.c);
+        } else {
+            // One entry for the pair, though rounds derive it twice at
+            // different slacks; dropped on the first round without it.
+            try testing.expect(std.meta.eql(fact.b, cursor_under_limit.b));
+            try testing.expect(fact.c >= Pass.dropped_slack);
+        }
+    }
+}
+
+test "range prove boundSumRoots deduplicates gathered facts across refreshes, truncations, and stamp wraparound" {
+    const testing = std.testing;
+    var pass = Pass.init(testing.allocator);
+    defer pass.deinit();
+
+    const a: NodeId = 0;
+    const b: NodeId = 1;
+    const sum_root: NodeId = 2;
+    try pass.nodes.append(testing.allocator, .{ .root = a, .off_lo = 0, .off_hi = 0, .lo = 0, .hi = 100 });
+    try pass.nodes.append(testing.allocator, .{ .root = b, .off_lo = 0, .off_hi = 0, .lo = 0, .hi = 10 });
+    try pass.nodes.append(testing.allocator, .{ .root = sum_root, .off_lo = 0, .off_hi = 0, .lo = 0, .hi = 200 });
+    try pass.sums.append(testing.allocator, .{ .root = sum_root, .a = a, .b = b });
+    try pass.refresh_set.append(testing.allocator, 0);
+
+    // First refresh: a fact between two closure roots is visited from both ends
+    // and gathered once.
+    try pass.pushFact(.{ .a = a, .b = b, .c = 5, .origin = .meet });
+    try pass.boundSumRoots();
+    try testing.expectEqual(@as(u32, 1), pass.edge_gather_stamp);
+    try testing.expectEqual(@as(usize, 1), pass.closure_facts.items.len);
+    try testing.expectEqual(@as(i128, 15), pass.closure_bounds.items[pass.closure_positions.get(a).?].hi);
+    try testing.expectEqual(@as(i128, 25), pass.closure_bounds.items[pass.closure_positions.get(sum_root).?].hi);
+    try testing.expectEqual(@as(u32, 1), pass.edge_gather_marks.items[0]);
+
+    // Truncate and replace fact 0, then grow past the previous mark length.
+    pass.truncateFacts(0);
+    try pass.pushFact(.{ .a = a, .b = b, .c = 2, .origin = .meet });
+    try pass.pushFact(.{ .a = sum_root, .b = a, .c = 4, .origin = .meet });
+    try pass.boundSumRoots();
+    try testing.expectEqual(@as(u32, 2), pass.edge_gather_stamp);
+    try testing.expectEqual(@as(usize, 2), pass.closure_facts.items.len);
+    try testing.expectEqual(@as(i128, 12), pass.closure_bounds.items[pass.closure_positions.get(a).?].hi);
+    try testing.expectEqual(@as(i128, 16), pass.closure_bounds.items[pass.closure_positions.get(sum_root).?].hi);
+
+    // Stamp wraparound clears stale marks (including slots beyond current facts)
+    // before restarting at stamp 1 so live facts are still gathered.
+    pass.truncateFacts(1);
+    pass.edge_gather_marks.items[0] = 1;
+    pass.edge_gather_marks.items[1] = 1;
+    pass.edge_gather_stamp = std.math.maxInt(u32);
+    try pass.boundSumRoots();
+    try testing.expectEqual(@as(u32, 1), pass.edge_gather_stamp);
+    try testing.expectEqual(@as(usize, 1), pass.closure_facts.items.len);
+    try testing.expectEqual(@as(u32, 1), pass.edge_gather_marks.items[0]);
+    try testing.expectEqual(@as(u32, 0), pass.edge_gather_marks.items[1]);
+    try testing.expectEqual(@as(i128, 12), pass.closure_bounds.items[pass.closure_positions.get(a).?].hi);
+    try testing.expectEqual(@as(i128, 22), pass.closure_bounds.items[pass.closure_positions.get(sum_root).?].hi);
 }
 
 /// One symbolic value. A node is either a root (its own `root`, carrying
@@ -1126,13 +1461,13 @@ const SumRoot = struct {
     a: NodeId,
     b: NodeId,
     /// The previous sum touching this sum's root, `a`, and `b`, in that
-    /// order, under `Pass.sum_heads`; `no_sum` ends each chain.
-    prev: [3]u32 = .{ no_sum, no_sum, no_sum },
+    /// order, under `Pass.sum_heads`; absent ends each chain.
+    prev: [3]OptionalU32 = @splat(.none),
     /// `Pass.fact_epoch` when this sum's facts were last stated on the
     /// path; another value means they may be missing or stale.
     fresh: u32 = 0,
 };
-const no_sum: u32 = std.math.maxInt(u32);
+const OptionalU32 = collections.OptionalU32;
 
 /// Constant bounds of a root under the path facts, with the assumptions
 /// each bound's derivation touched.
@@ -1141,6 +1476,30 @@ const RootBounds = struct {
     hi: i128,
     lo_assumed: u64,
     hi_assumed: u64,
+    /// The relaxation step of `boundSumRoots` that last moved each bound.
+    lo_moved: u32 = 0,
+    hi_moved: u32 = 0,
+};
+
+/// A path fact `a <= b + c` between two roots of a sum closure, each named
+/// by its position in the closure.
+const ClosureFact = struct {
+    a: u32,
+    b: u32,
+    c: i128,
+    assumed: u64,
+    /// The relaxation step that last relaxed this fact.
+    relaxed: u32 = 0,
+};
+
+/// A sum being refreshed, its root and operands named by their positions in
+/// the closure.
+const ClosureSum = struct {
+    root: u32,
+    a: u32,
+    b: u32,
+    /// The relaxation step that last relaxed this sum.
+    relaxed: u32 = 0,
 };
 
 /// Saved path-environment entry for backtracking.
@@ -1200,13 +1559,75 @@ const QueryBest = struct {
 
 /// Index links of one path fact, see `Pass.fact_links`.
 const FactLink = struct {
-    fwd_prev: u32,
-    bwd_prev: u32,
+    fwd_prev: OptionalU32,
+    bwd_prev: OptionalU32,
 };
-const no_fact: u32 = std.math.maxInt(u32);
 
 /// Bound on synthesized upper bounds per met local.
 const meet_bound_cap: usize = 6;
+
+/// What a hoisted length test compares a list's length against.
+const HoistBase = union(enum) {
+    /// A literal, folded into the test's slack.
+    constant,
+    /// An integer local that holds one value from the loop's entry to its
+    /// exit.
+    local: LocalId,
+    /// The length of the list a local holds from the loop's entry to its
+    /// exit.
+    length: LocalId,
+};
+
+/// A test that, made once where a loop is entered, decides a comparison or
+/// a checked operation the loop makes on every pass: `base <= against + c`,
+/// where a constant base stands for zero. See "Hoisted length tests".
+const HoistDemand = struct {
+    join: JoinPointId,
+    against: HoistAgainst,
+    base: HoistBase,
+    c: i128,
+};
+
+/// What a hoisted test compares its base against.
+const HoistAgainst = union(enum) {
+    /// The literal `c` alone: `base <= c`, a limit test.
+    limit,
+    /// The length of the list a local holds where the loop is entered:
+    /// `base <= len(list) + c`. A carried list is a parameter the loop
+    /// rebinds, so the test holds on every pass only when no back edge
+    /// passes a shorter list.
+    length: struct { list: LocalId, carried: bool },
+    /// An integer local that holds one value from the loop's entry to its
+    /// exit: `base <= value + c`, with `c` at most zero.
+    value: LocalId,
+};
+
+/// A guard the proof rounds have yet to confirm: see "Hoisted length tests".
+const GuardTrial = struct {
+    loop_id: JoinPointId,
+    guard_id: JoinPointId,
+    /// The join statements of the loop and of its copy.
+    loop_stmt: CFStmtId,
+    copy_stmt: CFStmtId,
+    /// The loop's remainder before the guard wrapped it.
+    remainder: CFStmtId,
+};
+
+/// Bound on the length tests one proof round collects.
+const hoist_demand_cap: usize = 64;
+/// Bound on the lists or the bases one comparison's demands pair up.
+const hoist_term_cap: usize = 8;
+/// The largest distance between a local base and the length it is tested
+/// against: the test adds or subtracts it, and a length is below `2^63`.
+const hoist_offset_cap: i128 = 1 << 32;
+
+/// A length, an integer local or a literal at or below one side of an
+/// undecided claim: `value(root) <= side + c`. For a literal, `root` is the
+/// value whose least value is the literal.
+const HoistFloor = struct { against: HoistAgainst, root: NodeId, c: i128 };
+/// A value that bounds the other side: `side <= value(root) + c`, where
+/// `root` is the base's value.
+const HoistValue = struct { base: HoistBase, root: NodeId, c: i128 };
 
 /// A merge bound in round-stable form: node ids die at every round reset,
 /// so bounds that must cross rounds are keyed by what the roots denote.
@@ -1222,8 +1643,6 @@ const StableBase = union(enum) {
 const StableBound = struct {
     base: StableBase,
     c: i128,
-    /// Rounds in a row this bound came back weaker than it was persisted.
-    grew: u8 = 0,
 };
 
 /// A round-stable lower bound on the length of a list-valued loop parameter:
@@ -1293,17 +1712,6 @@ const LoopBounds = struct {
         allocator.free(self.items);
         allocator.free(self.lower_items);
         allocator.free(self.len_items);
-    }
-
-    /// Copy the live prefixes.
-    fn assign(dst: *LoopBounds, allocator: Allocator, src: *const LoopBounds) ResourceError!void {
-        try dst.ensureCapacity(allocator, src.len, src.lower_len, src.len_count);
-        @memcpy(dst.items[0..src.len], src.items[0..src.len]);
-        dst.len = src.len;
-        @memcpy(dst.lower_items[0..src.lower_len], src.lower_items[0..src.lower_len]);
-        dst.lower_len = src.lower_len;
-        @memcpy(dst.len_items[0..src.len_count], src.len_items[0..src.len_count]);
-        dst.len_count = src.len_count;
     }
 };
 
@@ -1461,8 +1869,13 @@ const StableFact = struct {
     b: StableTerm,
     c: i128,
     assumed: u64 = 0,
-    /// Rounds in a row this fact came back weaker than it was persisted.
-    grew: u8 = 0,
+};
+
+/// The endpoints of a stable fact, which identify it in a persisted list:
+/// a list holds one fact per pair of endpoints (see `Pass.weakenFacts`).
+const FactEndpoints = struct {
+    a: StableTerm,
+    b: StableTerm,
 };
 
 /// Bound on persisted facts per loop join.
@@ -1539,52 +1952,7 @@ const MergeEnvBounds = struct {
     fn deinit(self: *MergeEnvBounds, allocator: Allocator) void {
         allocator.free(self.items);
     }
-
-    /// Copy the live prefix.
-    fn assign(dst: *MergeEnvBounds, allocator: Allocator, src: *const MergeEnvBounds) ResourceError!void {
-        try dst.ensureCapacity(allocator, src.len);
-        @memcpy(dst.items[0..src.len], src.items[0..src.len]);
-        dst.len = src.len;
-    }
-
-    /// Whether two meets persist the same bounds for the same locals. The
-    /// entries and the bounds within one are compared as sets: their order
-    /// follows the walk that produced them, which a seeded fact's position
-    /// can shift from round to round without any bound changing.
-    fn sameBounds(previous: *const MergeEnvBounds, current: *const MergeEnvBounds) bool {
-        if (previous.len != current.len) return false;
-        for (current.items[0..current.len]) |new| {
-            var matched = false;
-            for (previous.items[0..previous.len]) |old| {
-                if (old.local != new.local) continue;
-                matched = sameBoundSet(old.bounds[0..old.len], new.bounds[0..new.len]) and
-                    sameBoundSet(old.lower[0..old.lower_len], new.lower[0..new.lower_len]);
-                break;
-            }
-            if (!matched) return false;
-        }
-        return true;
-    }
 };
-
-/// Whether two short bound lists hold the same bounds in any order.
-fn sameBoundSet(previous: []const StableBound, current: []const StableBound) bool {
-    return previous.len == current.len and boundsWithin(current, previous) and boundsWithin(previous, current);
-}
-
-fn boundsWithin(inner: []const StableBound, outer: []const StableBound) bool {
-    for (inner) |bound| {
-        var found = false;
-        for (outer) |other| {
-            if (std.meta.eql(bound, other)) {
-                found = true;
-                break;
-            }
-        }
-        if (!found) return false;
-    }
-    return true;
-}
 
 const Pass = struct {
     store: *LirStore,
@@ -1657,10 +2025,11 @@ const Pass = struct {
     sum_roots: PairMap(NodeId, NodeId),
     sums: std.ArrayList(SumRoot),
     /// Per root, the most recent sum whose root or operand it is this
-    /// round, or `no_sum`: the sums' derived facts touch only these roots,
-    /// so a query reaching none of them cannot be changed by deriving
-    /// them. Indexed by root; grown as sums appear.
-    sum_heads: std.ArrayList(u32),
+    /// round, if any: the sums' derived facts touch only these roots, so a
+    /// query reaching none of them cannot be changed by deriving them.
+    /// Indexed by root; grown as sums appear. Emptied every round, so it
+    /// empties by advancing an epoch.
+    sum_heads: collections.EpochColumn(NodeId, u32, .internal),
     /// Sums whose facts the current query needs stated, by index.
     refresh_set: std.ArrayList(u32),
     /// Per sum, the `refresh_stamp` under which it joined `refresh_set`.
@@ -1669,10 +2038,22 @@ const Pass = struct {
     /// Counts the changes to the path's facts (a fact added outside a
     /// refresh, or the path rewound) that can date a sum's stated facts.
     fact_epoch: u32 = 1,
-    /// Per root in the sums' closure, its bounds from `boundSumRoots`.
-    root_bounds: collections.DenseMap(NodeId, RootBounds),
-    /// Per path fact, whether `boundSumRoots` has gathered it.
-    edge_gathered: std.ArrayList(bool),
+    /// Per root in the sums' closure, its position in the closure, which
+    /// indexes `query_queue` and `closure_bounds`.
+    closure_positions: collections.DenseMap(NodeId, u32),
+    /// Per closure position, the root's bounds from `boundSumRoots`.
+    closure_bounds: std.ArrayList(RootBounds) = .empty,
+    /// The path facts between closure roots, in the order gathered, and the
+    /// sums of `refresh_set`, in its order.
+    closure_facts: std.ArrayList(ClosureFact) = .empty,
+    closure_sums: std.ArrayList(ClosureSum) = .empty,
+    /// Debug builds only: the closure's bounds relaxed without skipping, to
+    /// check `closure_bounds` against.
+    closure_check: std.ArrayList(RootBounds) = .empty,
+    /// Per path fact, the `edge_gather_stamp` under which `boundSumRoots`
+    /// gathered it.
+    edge_gather_marks: std.ArrayList(u32),
+    edge_gather_stamp: u32 = 0,
     /// Whether the last `relaxFrom` reached a root `sum_heads` lists.
     reached_sum_end: bool = false,
     refreshing_sums: bool = false,
@@ -1691,6 +2072,51 @@ const Pass = struct {
     /// The merge head whose region is currently being walked; captures into
     /// it from within are its own back or interior edges.
     current_region: ?CFStmtId,
+    /// The statement that defines each `ref.local` alias `alias_of` lists.
+    alias_defs: collections.DenseMap(LocalId, CFStmtId),
+    /// A statement that defines each local the procedure's statements
+    /// define: the one that does, for a single-assignment local.
+    def_stmts: collections.DenseMap(LocalId, CFStmtId),
+    /// Locals some `init_uninitialized` statement defines: reading one is
+    /// only valid where its initialization condition holds.
+    uninit_locals: collections.DenseMap(LocalId, void),
+    /// The innermost loop whose cycle each statement lies on.
+    cycle_of: collections.DenseMap(CFStmtId, JoinPointId),
+    /// Joins whose body encloses a loop.
+    enclosing_loops: collections.DenseMap(JoinPointId, void),
+    /// (local, loop join) pairs where a statement in the join's body defines
+    /// the local, and the pairs where a statement on the join's cycle reads
+    /// it, computed for the joins in `body_locals_ready`.
+    body_defined: PairMap(LocalId, void),
+    cycle_read: PairMap(LocalId, void),
+    body_locals_ready: collections.DenseMap(JoinPointId, void),
+    /// Per root, the integer local most recently bound to exactly that
+    /// root's value, and per length term, the list local a `list_len` most
+    /// recently read it from. A root's value or a term's length may have
+    /// many names; these are the ones nearest the statement being walked,
+    /// re-checked against the path's bindings wherever they are used.
+    exact_ints: collections.DenseMap(NodeId, LocalId),
+    len_readers: collections.DenseMap(NodeId, LocalId),
+    /// (loop join, list parameter) pairs where some back edge this round
+    /// passed a list not proved at least as long as the one the pass began
+    /// with.
+    shrinking_params: PairMap(JoinPointId, void),
+    /// Length terms some `list_len` read through an element descriptor.
+    dyn_len_terms: collections.DenseMap(NodeId, void),
+    /// The length tests this round's undecided comparisons ask for.
+    hoist_demands: std.ArrayList(HoistDemand) = .empty,
+    /// Loops a length test already guards, and the copies it guards: each is
+    /// versioned at most once per procedure.
+    hoisted_joins: collections.DenseMap(JoinPointId, void),
+    /// Locals the procedure's hoisted tests and loop copies made.
+    new_locals: std.ArrayList(LocalId) = .empty,
+    /// The switches of the procedure's hoisted tests. Their failing edge
+    /// states nothing.
+    guard_switches: collections.DenseMap(CFStmtId, void),
+    /// Guards made at the last fixpoint, to be confirmed at the next.
+    guard_trials: std.ArrayList(GuardTrial) = .empty,
+    /// What the procedure being proved has cost so far.
+    work: WorkStats = .{},
     /// Innermost join whose body lexically contains each statement. A jump to
     /// a loop head from a region inside that loop's body is a back edge even
     /// when a nested join's region lies between; only jumps from outside the
@@ -1698,7 +2124,16 @@ const Pass = struct {
     enclosing_join: collections.DenseMap(CFStmtId, JoinPointId),
     /// For each join declared inside another join's body, that outer join.
     join_parent: collections.DenseMap(JoinPointId, JoinPointId),
-    new_loop_bounds: bool,
+    /// The round seeds_grew what later rounds are seeded with: it
+    /// admitted a persisted bound, fact, or environment entry (see
+    /// "Persisted state lattice"), admitted or revived an invariant to
+    /// assume, or resolved assumed ones. Only such a round, a round that
+    /// rewrote, or one that deferred a rewrite asks for another round.
+    seeds_grew: bool,
+    /// Assumed invariants whose status this round changed (admission as
+    /// pending aside, which grows the persisted lists): debug builds hold
+    /// every round that asks for another to some one-way progress.
+    invariant_moves: u32 = 0,
     /// An unverified invariant was seeded this round: nothing is persisted
     /// from the round, and a rewrite whose proof rests on an assumption
     /// (see `proof_assumed`) waits until the assumption is promoted or
@@ -1734,10 +2169,10 @@ const Pass = struct {
     /// touching the roots it reaches. Parallel to `facts`.
     fact_links: std.ArrayList(FactLink),
     /// Per root, the most recent path fact whose left root (`fwd_heads`)
-    /// or right root (`bwd_heads`) it is, or `no_fact`. Indexed by root;
-    /// grown as roots appear.
-    fwd_heads: std.ArrayList(u32),
-    bwd_heads: std.ArrayList(u32),
+    /// or right root (`bwd_heads`) it is, if any. Indexed by root; grown
+    /// absent (zero) as roots appear.
+    fwd_heads: std.ArrayList(OptionalU32),
+    bwd_heads: std.ArrayList(OptionalU32),
     /// The facts seeded into the region so far, while `seeding`.
     fact_seen: std.AutoHashMap(FactKey, void),
     seeding: bool = false,
@@ -1756,15 +2191,13 @@ const Pass = struct {
     /// endpoints and constant, and which candidates another implies.
     candidate_order: std.ArrayList(u32),
     candidate_implied: std.ArrayList(bool),
-    /// Stable-form scratch for a captured edge's facts, its entry facts,
-    /// and a persisted meet under construction; heap-allocated once, as
-    /// each is sized for its cap.
+    /// Stable-form scratch for a captured edge's facts and its entry
+    /// facts; heap-allocated once, as each is sized for its cap.
     stable_scratch: LoopFacts = .{},
     entry_scratch: LoopFacts = .{},
-    persist_scratch: LoopFacts = .{},
-    env_scratch: MergeEnvBounds = .{},
-    /// A loop parameter's bounds under construction, sized for the caps.
-    bounds_scratch: LoopBounds = .{},
+    /// `weakenFacts` scratch: the tightest slack a round derived for each
+    /// pair of endpoints it has not yet joined into the persisted list.
+    fact_slack: std.AutoHashMap(FactEndpoints, i128),
     /// Assumption bits of the facts the current fact-graph query relaxed
     /// through; reset by each top-level query.
     query_used: u64 = 0,
@@ -1824,20 +2257,34 @@ const Pass = struct {
             .seeded_param_roots = PairMap(JoinPointId, NodeId).init(allocator),
             .seeded_param_root_set = collections.DenseMap(NodeId, void).init(allocator),
             .sum_roots = PairMap(NodeId, NodeId).init(allocator),
-            .sum_heads = .empty,
+            .sum_heads = .{},
             .refresh_set = .empty,
             .refresh_marks = .empty,
-            .root_bounds = collections.DenseMap(NodeId, RootBounds).init(allocator),
-            .edge_gathered = .empty,
+            .closure_positions = collections.DenseMap(NodeId, u32).init(allocator),
+            .edge_gather_marks = .empty,
             .sums = .empty,
             .path_value_roots = collections.DenseMap(NodeId, LocalId).init(allocator),
             .path_len_roots = collections.DenseMap(NodeId, LocalId).init(allocator),
             .join_assigned = PairMap(LocalId, void).init(allocator),
             .back_jumps = collections.DenseMap(JoinPointId, u32).init(allocator),
             .current_region = null,
+            .alias_defs = collections.DenseMap(LocalId, CFStmtId).init(allocator),
+            .def_stmts = collections.DenseMap(LocalId, CFStmtId).init(allocator),
+            .uninit_locals = collections.DenseMap(LocalId, void).init(allocator),
+            .cycle_of = collections.DenseMap(CFStmtId, JoinPointId).init(allocator),
+            .enclosing_loops = collections.DenseMap(JoinPointId, void).init(allocator),
+            .body_defined = PairMap(LocalId, void).init(allocator),
+            .cycle_read = PairMap(LocalId, void).init(allocator),
+            .exact_ints = collections.DenseMap(NodeId, LocalId).init(allocator),
+            .len_readers = collections.DenseMap(NodeId, LocalId).init(allocator),
+            .body_locals_ready = collections.DenseMap(JoinPointId, void).init(allocator),
+            .shrinking_params = PairMap(JoinPointId, void).init(allocator),
+            .dyn_len_terms = collections.DenseMap(NodeId, void).init(allocator),
+            .hoisted_joins = collections.DenseMap(JoinPointId, void).init(allocator),
+            .guard_switches = collections.DenseMap(CFStmtId, void).init(allocator),
             .enclosing_join = collections.DenseMap(CFStmtId, JoinPointId).init(allocator),
             .join_parent = collections.DenseMap(JoinPointId, JoinPointId).init(allocator),
-            .new_loop_bounds = false,
+            .seeds_grew = false,
             .live_pending = false,
             .deferred_rewrites = false,
             .progress_epoch = 0,
@@ -1856,6 +2303,7 @@ const Pass = struct {
             .stable_index = std.AutoHashMap(StableFactKey, u32).init(allocator),
             .stable_candidates = .empty,
             .previous_keys = std.AutoHashMap(StableFactKey, void).init(allocator),
+            .fact_slack = std.AutoHashMap(FactEndpoints, i128).init(allocator),
             .candidate_order = .empty,
             .candidate_implied = .empty,
             .rewrites = 0,
@@ -1882,9 +2330,6 @@ const Pass = struct {
     fn reserveScratch(self: *Pass) ResourceError!void {
         try self.stable_scratch.ensureCapacity(self.allocator, loop_fact_cap);
         try self.entry_scratch.ensureCapacity(self.allocator, loop_fact_cap);
-        try self.persist_scratch.ensureCapacity(self.allocator, loop_fact_cap);
-        try self.env_scratch.ensureCapacity(self.allocator, merge_env_persist_cap);
-        try self.bounds_scratch.ensureCapacity(self.allocator, meet_bound_cap, meet_bound_cap, meet_bound_cap);
     }
 
     /// Return the prover to the state `init` left it in, keeping capacity,
@@ -1898,17 +2343,25 @@ const Pass = struct {
         self.merge_facts.clearRetainingCapacity();
         self.merge_env.clearRetainingCapacity();
         self.freeMergeStates();
-        self.sum_heads.clearRetainingCapacity();
+        self.sum_heads.reset();
         self.refresh_set.clearRetainingCapacity();
         self.refresh_stamp = 0;
         self.fact_epoch = 1;
-        self.root_bounds.clearRetainingCapacity();
-        self.edge_gathered.clearRetainingCapacity();
+        self.closure_positions.clearRetainingCapacity();
+        self.closure_bounds.clearRetainingCapacity();
+        self.closure_facts.clearRetainingCapacity();
+        self.closure_sums.clearRetainingCapacity();
+        self.edge_gather_marks.clearRetainingCapacity();
+        self.edge_gather_stamp = 0;
         self.reached_sum_end = false;
         self.refreshing_sums = false;
         self.current_region = null;
-        self.new_loop_bounds = false;
+        self.seeds_grew = false;
         self.progress_epoch = 0;
+        self.hoisted_joins.clearRetainingCapacity();
+        self.new_locals.clearRetainingCapacity();
+        self.guard_switches.clearRetainingCapacity();
+        self.guard_trials.clearRetainingCapacity();
         self.loop_scan.release(self.allocator);
         self.query_best.clearRetainingCapacity();
         self.query_queue.clearRetainingCapacity();
@@ -1925,11 +2378,7 @@ const Pass = struct {
         self.candidate_implied.clearRetainingCapacity();
         self.stable_scratch.len = 0;
         self.entry_scratch.len = 0;
-        self.persist_scratch.len = 0;
-        self.env_scratch.len = 0;
-        self.bounds_scratch.len = 0;
-        self.bounds_scratch.lower_len = 0;
-        self.bounds_scratch.len_count = 0;
+        self.fact_slack.clearRetainingCapacity();
         self.query_used = 0;
         self.proof_assumed = 0;
         self.prescan_seen.clearRetainingCapacity();
@@ -1983,13 +2432,34 @@ const Pass = struct {
         self.sum_heads.deinit(self.allocator);
         self.refresh_set.deinit(self.allocator);
         self.refresh_marks.deinit(self.allocator);
-        self.root_bounds.deinit();
-        self.edge_gathered.deinit(self.allocator);
+        self.closure_positions.deinit();
+        self.closure_bounds.deinit(self.allocator);
+        self.closure_facts.deinit(self.allocator);
+        self.closure_sums.deinit(self.allocator);
+        self.closure_check.deinit(self.allocator);
+        self.edge_gather_marks.deinit(self.allocator);
         self.sums.deinit(self.allocator);
         self.path_value_roots.deinit();
         self.path_len_roots.deinit();
         self.join_assigned.deinit();
         self.back_jumps.deinit();
+        self.alias_defs.deinit();
+        self.def_stmts.deinit();
+        self.uninit_locals.deinit();
+        self.cycle_of.deinit();
+        self.enclosing_loops.deinit();
+        self.body_defined.deinit();
+        self.cycle_read.deinit();
+        self.exact_ints.deinit();
+        self.len_readers.deinit();
+        self.body_locals_ready.deinit();
+        self.shrinking_params.deinit();
+        self.dyn_len_terms.deinit();
+        self.hoist_demands.deinit(self.allocator);
+        self.hoisted_joins.deinit();
+        self.new_locals.deinit(self.allocator);
+        self.guard_switches.deinit();
+        self.guard_trials.deinit(self.allocator);
         self.enclosing_join.deinit();
         self.join_parent.deinit();
         self.scratch.deinit(self.allocator);
@@ -2009,9 +2479,7 @@ const Pass = struct {
         self.candidate_implied.deinit(self.allocator);
         self.stable_scratch.deinit(self.allocator);
         self.entry_scratch.deinit(self.allocator);
-        self.persist_scratch.deinit(self.allocator);
-        self.env_scratch.deinit(self.allocator);
-        self.bounds_scratch.deinit(self.allocator);
+        self.fact_slack.deinit();
         self.prescan_seen.deinit();
         self.nesting_stack.deinit(self.allocator);
         self.nesting_seen.deinit();
@@ -2038,7 +2506,8 @@ const Pass = struct {
         self.sum_roots.clearRetainingCapacity();
         self.sums.clearRetainingCapacity();
         self.refresh_marks.clearRetainingCapacity();
-        @memset(self.sum_heads.items, no_sum);
+        self.edge_gather_marks.clearRetainingCapacity();
+        self.sum_heads.reset();
         self.path_value_roots.clearRetainingCapacity();
         self.path_len_roots.clearRetainingCapacity();
         self.global_env.clearRetainingCapacity();
@@ -2063,6 +2532,19 @@ const Pass = struct {
         self.join_parent.clearRetainingCapacity();
         self.join_assigned.clearRetainingCapacity();
         self.back_jumps.clearRetainingCapacity();
+        self.alias_defs.clearRetainingCapacity();
+        self.def_stmts.clearRetainingCapacity();
+        self.uninit_locals.clearRetainingCapacity();
+        self.cycle_of.clearRetainingCapacity();
+        self.enclosing_loops.clearRetainingCapacity();
+        self.body_defined.clearRetainingCapacity();
+        self.cycle_read.clearRetainingCapacity();
+        self.exact_ints.clearRetainingCapacity();
+        self.len_readers.clearRetainingCapacity();
+        self.body_locals_ready.clearRetainingCapacity();
+        self.shrinking_params.clearRetainingCapacity();
+        self.dyn_len_terms.clearRetainingCapacity();
+        self.hoist_demands.clearRetainingCapacity();
         self.len_roots.clearRetainingCapacity();
         self.value_roots.clearRetainingCapacity();
         self.scratch.clearRetainingCapacity();
@@ -2072,6 +2554,18 @@ const Pass = struct {
         self.rewrites = 0;
         self.live_pending = false;
         self.deferred_rewrites = false;
+        self.invariant_moves = 0;
+        // An invariant's assumption bit and re-derivation marks belong to
+        // the round that seeds it; one this round does not seed (its join
+        // went unwalked, or it is dead) carries none into resolution.
+        var bounds_it = self.loop_bounds.values();
+        while (bounds_it.next()) |stored| {
+            for (stored.len_items[0..stored.len_count]) |*item| {
+                item.hit = false;
+                item.assume_bit = 0;
+                item.hit_deps = 0;
+            }
+        }
     }
 
     // Layout helpers
@@ -2234,11 +2728,13 @@ const Pass = struct {
     fn refreshSums(self: *Pass) ResourceError!void {
         self.refreshing_sums = true;
         defer self.refreshing_sums = false;
+        self.work.refreshes += 1;
+        self.work.refresh_sums += self.refresh_set.items.len;
         try self.boundSumRoots();
-        for (self.refresh_set.items) |index| {
+        for (self.refresh_set.items, self.closure_sums.items) |index, in_closure| {
             const sum = &self.sums.items[index];
-            const a = self.root_bounds.get(sum.a).?;
-            const b = self.root_bounds.get(sum.b).?;
+            const a = self.closure_bounds.items[in_closure.a];
+            const b = self.closure_bounds.items[in_closure.b];
             _ = try self.addFactOnce(.{ .a = sum.a, .b = sum.root, .c = -b.lo, .origin = .meet, .assumed = b.lo_assumed });
             _ = try self.addFactOnce(.{ .a = sum.b, .b = sum.root, .c = -a.lo, .origin = .meet, .assumed = a.lo_assumed });
             _ = try self.addFactOnce(.{ .a = sum.root, .b = sum.a, .c = b.hi, .origin = .meet, .assumed = b.hi_assumed });
@@ -2258,15 +2754,15 @@ const Pass = struct {
 
     /// Gather the sums touching `root` whose facts are not current.
     fn gatherStaleSums(self: *Pass, root: NodeId) ResourceError!void {
-        if (root >= self.sum_heads.items.len) return;
-        var index = self.sum_heads.items[root];
-        while (index != no_sum) {
+        if (root >= self.sum_heads.len()) return;
+        var cursor = self.sum_heads.get(root);
+        while (cursor) |index| {
             const sum = self.sums.items[index];
             if (sum.fresh != self.fact_epoch and self.refresh_marks.items[index] != self.refresh_stamp) {
                 self.refresh_marks.items[index] = self.refresh_stamp;
                 try self.refresh_set.append(self.allocator, index);
             }
-            index = sum.prev[sumSlot(sum, root)];
+            cursor = sum.prev[sumSlot(sum, root)].get();
         }
     }
 
@@ -2285,8 +2781,8 @@ const Pass = struct {
     }
 
     /// Tightest constant bounds of the `refresh_set` sums' roots, their
-    /// operands, and the roots those rest on, into `root_bounds`. The roots
-    /// are the closure of the sums' roots over the fact links in both
+    /// operands, and the roots those rest on, into `closure_bounds`. The
+    /// roots are the closure of the sums' roots over the fact links in both
     /// directions, each
     /// fact relaxed both ways: from `a <= b + c`, `a`'s ceiling is at most
     /// `b`'s plus `c` and `b`'s floor at least `a`'s less `c`. A constant
@@ -2296,140 +2792,227 @@ const Pass = struct {
     /// nothing moves, at most `query_visit_cap` times, which ends it on a
     /// negative cycle. Each bound carries the assumptions of the facts
     /// that produced it.
+    ///
+    /// The closure's roots are numbered as they are gathered, and its facts
+    /// and sums name their roots by those numbers, so a relaxation reads and
+    /// writes rows of `closure_bounds` directly. Every relaxation is a
+    /// numbered step, and each bound records the step that last moved it. A
+    /// fact or sum none of whose inputs moved since its own last step would
+    /// find the bounds it left and move nothing, so a pass relaxes only the
+    /// others, in the same order as a pass that relaxed them all.
     fn boundSumRoots(self: *Pass) ResourceError!void {
-        self.root_bounds.clearRetainingCapacity();
+        self.closure_positions.clearRetainingCapacity();
+        self.closure_bounds.clearRetainingCapacity();
+        self.closure_facts.clearRetainingCapacity();
+        self.closure_sums.clearRetainingCapacity();
         self.query_queue.clearRetainingCapacity();
-        self.query_edges.clearRetainingCapacity();
-        self.edge_gathered.clearRetainingCapacity();
-        try self.edge_gathered.appendNTimes(self.allocator, false, self.facts.items.len);
+        self.edge_gather_stamp +%= 1;
+        if (self.edge_gather_stamp == 0) {
+            @memset(self.edge_gather_marks.items, 0);
+            self.edge_gather_stamp = 1;
+        }
+        if (self.edge_gather_marks.items.len < self.facts.items.len) {
+            try self.edge_gather_marks.appendNTimes(self.allocator, 0, self.facts.items.len - self.edge_gather_marks.items.len);
+        }
         for (self.refresh_set.items) |index| {
             const sum = self.sums.items[index];
-            for ([_]NodeId{ sum.root, sum.a, sum.b }) |root| {
-                if (try self.ensureRootBounds(root)) try self.query_queue.append(self.allocator, root);
-            }
+            const root = try self.closurePosition(sum.root);
+            const a = try self.closurePosition(sum.a);
+            const b = try self.closurePosition(sum.b);
+            try self.closure_sums.append(self.allocator, .{ .root = root, .a = a, .b = b });
         }
-        var next: usize = 0;
+        var next: u32 = 0;
         while (next < self.query_queue.items.len) : (next += 1) {
             const node = self.query_queue.items[next];
             const own = self.nodes.items[node];
             if (own.lo == own.hi) continue;
             if (node >= self.fwd_heads.items.len) continue;
             for ([_]Direction{ .forward, .backward }) |direction| {
-                var index = switch (direction) {
+                var cursor = switch (direction) {
                     .forward => self.fwd_heads.items[node],
                     .backward => self.bwd_heads.items[node],
                 };
-                while (index != no_fact) {
-                    const fact_index = index;
+                while (cursor.get()) |fact_index| {
                     const fact = self.facts.items[fact_index];
                     const link = self.fact_links.items[fact_index];
-                    const other = switch (direction) {
+                    const other = try self.closurePosition(switch (direction) {
                         .forward => fact.b,
                         .backward => fact.a,
-                    };
-                    index = switch (direction) {
+                    });
+                    cursor = switch (direction) {
                         .forward => link.fwd_prev,
                         .backward => link.bwd_prev,
                     };
-                    if (try self.ensureRootBounds(other)) try self.query_queue.append(self.allocator, other);
                     // A fact between two closure roots is met from both
                     // ends and gathered once.
-                    if (!self.edge_gathered.items[fact_index]) {
-                        self.edge_gathered.items[fact_index] = true;
-                        try self.query_edges.append(self.allocator, fact_index);
+                    if (self.edge_gather_marks.items[fact_index] != self.edge_gather_stamp) {
+                        self.edge_gather_marks.items[fact_index] = self.edge_gather_stamp;
+                        try self.closure_facts.append(self.allocator, switch (direction) {
+                            .forward => .{ .a = next, .b = other, .c = fact.c, .assumed = fact.assumed },
+                            .backward => .{ .a = other, .b = next, .c = fact.c, .assumed = fact.assumed },
+                        });
                     }
                 }
             }
         }
+        self.work.closure_roots += self.query_queue.items.len;
+        self.work.closure_facts += self.closure_facts.items.len;
+        if (builtin.mode == .debug) {
+            self.closure_check.clearRetainingCapacity();
+            try self.closure_check.appendSlice(self.allocator, self.closure_bounds.items);
+        }
+        const bounds = self.closure_bounds.items;
+        var step: u32 = 0;
         var passes: usize = 0;
         var changed = true;
         while (changed and passes < query_visit_cap) : (passes += 1) {
             changed = false;
-            for (self.query_edges.items) |index| {
-                const fact = self.facts.items[index];
-                const b_bounds = self.root_bounds.get(fact.b).?;
-                const a_bounds = self.root_bounds.get(fact.a).?;
+            for (self.closure_facts.items) |*fact| {
+                // The ceiling step writes only `a`'s ceiling and the floor
+                // step reads only floors, so both read the rows in place.
+                const a = &bounds[fact.a];
+                const b = &bounds[fact.b];
+                if (b.hi_moved < fact.relaxed and a.lo_moved < fact.relaxed) continue;
+                step += 1;
+                fact.relaxed = step;
+                self.work.closure_relaxations += 1;
+                const hi_through = clampSlack(b.hi + fact.c);
+                if (hi_through < a.hi) {
+                    a.hi = hi_through;
+                    a.hi_assumed = b.hi_assumed | fact.assumed;
+                    a.hi_moved = step;
+                    changed = true;
+                }
+                const lo_through = clampSlack(a.lo - fact.c);
+                if (lo_through > b.lo) {
+                    b.lo = lo_through;
+                    b.lo_assumed = a.lo_assumed | fact.assumed;
+                    b.lo_moved = step;
+                    changed = true;
+                }
+            }
+            for (self.closure_sums.items) |*sum| {
+                var inputs_moved = false;
+                for ([_]u32{ sum.root, sum.a, sum.b }) |position| {
+                    if (bounds[position].hi_moved >= sum.relaxed or bounds[position].lo_moved >= sum.relaxed) inputs_moved = true;
+                }
+                if (!inputs_moved) continue;
+                step += 1;
+                sum.relaxed = step;
+                self.work.closure_relaxations += 1;
+                if (relaxSum(bounds, sum.*, step)) changed = true;
+            }
+        }
+        self.work.closure_passes += passes;
+        if (changed) self.work.capped_refreshes += 1;
+        if (builtin.mode == .debug) self.assertClosureBounds();
+    }
+
+    /// Debug builds only: relaxing every fact and every sum on every pass
+    /// reaches the bounds, and the assumptions behind them, that skipping
+    /// the settled ones reached.
+    fn assertClosureBounds(self: *Pass) void {
+        const bounds = self.closure_check.items;
+        var passes: usize = 0;
+        var changed = true;
+        while (changed and passes < query_visit_cap) : (passes += 1) {
+            changed = false;
+            for (self.closure_facts.items) |fact| {
+                const a_bounds = bounds[fact.a];
+                const b_bounds = bounds[fact.b];
                 const hi_through = clampSlack(b_bounds.hi + fact.c);
                 if (hi_through < a_bounds.hi) {
-                    const a = self.root_bounds.getPtr(fact.a).?;
-                    a.hi = hi_through;
-                    a.hi_assumed = b_bounds.hi_assumed | fact.assumed;
+                    bounds[fact.a].hi = hi_through;
+                    bounds[fact.a].hi_assumed = b_bounds.hi_assumed | fact.assumed;
                     changed = true;
                 }
                 const lo_through = clampSlack(a_bounds.lo - fact.c);
                 if (lo_through > b_bounds.lo) {
-                    const b = self.root_bounds.getPtr(fact.b).?;
-                    b.lo = lo_through;
-                    b.lo_assumed = a_bounds.lo_assumed | fact.assumed;
+                    bounds[fact.b].lo = lo_through;
+                    bounds[fact.b].lo_assumed = a_bounds.lo_assumed | fact.assumed;
                     changed = true;
                 }
             }
-            for (self.refresh_set.items) |index| {
-                if (try self.relaxSum(self.sums.items[index])) changed = true;
+            for (self.closure_sums.items) |sum| {
+                if (relaxSum(bounds, sum, 0)) changed = true;
             }
+        }
+        for (bounds, self.closure_bounds.items) |expected, actual| {
+            std.debug.assert(expected.lo == actual.lo and expected.hi == actual.hi);
+            std.debug.assert(expected.lo_assumed == actual.lo_assumed and expected.hi_assumed == actual.hi_assumed);
         }
     }
 
-    /// Relax one sum's relations between its root and operands; whether a
-    /// bound moved.
-    fn relaxSum(self: *Pass, sum: SumRoot) ResourceError!bool {
-        const a = self.root_bounds.get(sum.a).?;
-        const b = self.root_bounds.get(sum.b).?;
-        const root = self.root_bounds.get(sum.root).?;
+    /// Relax one sum's relations between its root and operands at
+    /// relaxation step `step`; whether a bound moved.
+    fn relaxSum(bounds: []RootBounds, sum: ClosureSum, step: u32) bool {
+        const a = bounds[sum.a];
+        const b = bounds[sum.b];
+        const root = bounds[sum.root];
         var moved = false;
         const root_hi = clampSlack(a.hi + b.hi);
         if (root_hi < root.hi) {
-            const r = self.root_bounds.getPtr(sum.root).?;
+            const r = &bounds[sum.root];
             r.hi = root_hi;
             r.hi_assumed = a.hi_assumed | b.hi_assumed;
+            r.hi_moved = step;
             moved = true;
         }
         const root_lo = clampSlack(a.lo + b.lo);
         if (root_lo > root.lo) {
-            const r = self.root_bounds.getPtr(sum.root).?;
+            const r = &bounds[sum.root];
             r.lo = root_lo;
             r.lo_assumed = a.lo_assumed | b.lo_assumed;
+            r.lo_moved = step;
             moved = true;
         }
-        const after = self.root_bounds.get(sum.root).?;
+        const after = bounds[sum.root];
         const a_hi = clampSlack(after.hi - b.lo);
         if (a_hi < a.hi) {
-            const p = self.root_bounds.getPtr(sum.a).?;
+            const p = &bounds[sum.a];
             p.hi = a_hi;
             p.hi_assumed = after.hi_assumed | b.lo_assumed;
+            p.hi_moved = step;
             moved = true;
         }
         const b_hi = clampSlack(after.hi - a.lo);
         if (b_hi < b.hi) {
-            const p = self.root_bounds.getPtr(sum.b).?;
+            const p = &bounds[sum.b];
             p.hi = b_hi;
             p.hi_assumed = after.hi_assumed | a.lo_assumed;
+            p.hi_moved = step;
             moved = true;
         }
         const a_lo = clampSlack(after.lo - b.hi);
         if (a_lo > a.lo) {
-            const p = self.root_bounds.getPtr(sum.a).?;
+            const p = &bounds[sum.a];
             p.lo = a_lo;
             p.lo_assumed = after.lo_assumed | b.hi_assumed;
+            p.lo_moved = step;
             moved = true;
         }
         const b_lo = clampSlack(after.lo - a.hi);
         if (b_lo > b.lo) {
-            const p = self.root_bounds.getPtr(sum.b).?;
+            const p = &bounds[sum.b];
             p.lo = b_lo;
             p.lo_assumed = after.lo_assumed | a.hi_assumed;
+            p.lo_moved = step;
             moved = true;
         }
         return moved;
     }
 
-    /// Enter a root into the closure at its own window; whether it was new.
-    fn ensureRootBounds(self: *Pass, root: NodeId) ResourceError!bool {
-        const gop = try self.root_bounds.getOrPut(root);
-        if (gop.found_existing) return false;
-        const node = self.nodes.items[root];
-        gop.value_ptr.* = .{ .lo = node.lo, .hi = node.hi, .lo_assumed = 0, .hi_assumed = 0 };
-        return true;
+    /// A root's position in the sum closure, entering it at its own window
+    /// when it is new.
+    fn closurePosition(self: *Pass, root: NodeId) ResourceError!u32 {
+        const gop = try self.closure_positions.getOrPut(root);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = @intCast(self.query_queue.items.len);
+            try self.query_queue.append(self.allocator, root);
+            const node = self.nodes.items[root];
+            try self.closure_bounds.append(self.allocator, .{ .lo = node.lo, .hi = node.hi, .lo_assumed = 0, .hi_assumed = 0 });
+        }
+        return gop.value_ptr.*;
     }
 
     /// Fact form of `value(a) <= value(b) + k`, normalized to roots. The
@@ -2472,16 +3055,16 @@ const Pass = struct {
         const index: u32 = @intCast(self.facts.items.len);
         const top = @max(fact.a, fact.b);
         if (top >= self.fwd_heads.items.len) {
-            try self.fwd_heads.appendNTimes(self.allocator, no_fact, top + 1 - self.fwd_heads.items.len);
-            try self.bwd_heads.appendNTimes(self.allocator, no_fact, top + 1 - self.bwd_heads.items.len);
+            try self.fwd_heads.appendNTimes(self.allocator, .none, top + 1 - self.fwd_heads.items.len);
+            try self.bwd_heads.appendNTimes(self.allocator, .none, top + 1 - self.bwd_heads.items.len);
         }
         try self.facts.append(self.allocator, fact);
         try self.fact_links.append(self.allocator, .{
             .fwd_prev = self.fwd_heads.items[fact.a],
             .bwd_prev = self.bwd_heads.items[fact.b],
         });
-        self.fwd_heads.items[fact.a] = index;
-        self.bwd_heads.items[fact.b] = index;
+        self.fwd_heads.items[fact.a] = .some(index);
+        self.bwd_heads.items[fact.b] = .some(index);
     }
 
     /// Drop the facts above `len`, unlinking each from its roots.
@@ -2498,7 +3081,7 @@ const Pass = struct {
     /// Whether any path fact mentions a root.
     fn rootHasFacts(self: *const Pass, root: NodeId) bool {
         if (root >= self.fwd_heads.items.len) return false;
-        return self.fwd_heads.items[root] != no_fact or self.bwd_heads.items[root] != no_fact;
+        return self.fwd_heads.items[root] != .none or self.bwd_heads.items[root] != .none;
     }
 
     const Direction = enum { forward, backward };
@@ -2522,7 +3105,9 @@ const Pass = struct {
         try self.query_best.put(start, .{ .c = 0, .queued = true });
         try self.query_queue.append(self.allocator, start);
         self.reached_sum_end = self.isSumEnd(start);
+        self.work.walks += 1;
         var next: usize = 0;
+        defer self.work.walk_roots += next;
         while (next < self.query_queue.items.len) : (next += 1) {
             const node = self.query_queue.items[next];
             const acc = self.query_best.getPtr(node).?;
@@ -2534,14 +3119,14 @@ const Pass = struct {
             if (node >= self.fwd_heads.items.len) continue;
             // The links run newest first; gather them to walk oldest first.
             self.query_edges.clearRetainingCapacity();
-            var index = switch (direction) {
+            var cursor = switch (direction) {
                 .forward => self.fwd_heads.items[node],
                 .backward => self.bwd_heads.items[node],
             };
-            while (index != no_fact) {
+            while (cursor.get()) |index| {
                 try self.query_edges.append(self.allocator, index);
                 const link = self.fact_links.items[index];
-                index = switch (direction) {
+                cursor = switch (direction) {
                     .forward => link.fwd_prev,
                     .backward => link.bwd_prev,
                 };
@@ -2651,11 +3236,11 @@ const Pass = struct {
     /// it was added.
     fn addFactOnce(self: *Pass, fact: Fact) ResourceError!bool {
         if (fact.a < self.fwd_heads.items.len) {
-            var index = self.fwd_heads.items[fact.a];
-            while (index != no_fact) {
+            var cursor = self.fwd_heads.items[fact.a];
+            while (cursor.get()) |index| {
                 const have = self.facts.items[index];
                 if (have.b == fact.b and have.c <= fact.c) return false;
-                index = self.fact_links.items[index].fwd_prev;
+                cursor = self.fact_links.items[index].fwd_prev;
             }
         }
         const before = self.facts.items.len;
@@ -2678,15 +3263,13 @@ const Pass = struct {
 
     /// Link the sum at `index` under one of its roots.
     fn linkSum(self: *Pass, index: u32, slot: usize, root: NodeId) ResourceError!void {
-        if (root >= self.sum_heads.items.len) {
-            try self.sum_heads.appendNTimes(self.allocator, no_sum, root + 1 - self.sum_heads.items.len);
-        }
-        self.sums.items[index].prev[slot] = self.sum_heads.items[root];
-        self.sum_heads.items[root] = index;
+        if (root >= self.sum_heads.len()) try self.sum_heads.ensureLen(self.allocator, root + 1);
+        self.sums.items[index].prev[slot] = .of(self.sum_heads.get(root));
+        self.sum_heads.set(root, index);
     }
 
     fn isSumEnd(self: *const Pass, root: NodeId) bool {
-        return root < self.sum_heads.items.len and self.sum_heads.items[root] != no_sum;
+        return root < self.sum_heads.len() and self.sum_heads.contains(root);
     }
 
     /// Relate the sum `root` of the roots `ra` and `rb` to every other sum
@@ -2708,11 +3291,11 @@ const Pass = struct {
             var from_a = self.operand_slack.iterator();
             while (from_a.next()) |entry| {
                 const p = entry.key_ptr.*;
-                if (p >= self.sum_heads.items.len) continue;
-                var index = self.sum_heads.items[p];
-                while (index != no_sum) {
+                if (p >= self.sum_heads.len()) continue;
+                var cursor = self.sum_heads.get(p);
+                while (cursor) |index| {
                     const other = self.sums.items[index];
-                    index = other.prev[sumSlot(other, p)];
+                    cursor = other.prev[sumSlot(other, p)].get();
                     // Under `p` as the sum's own root, not one of its operands.
                     if (other.root == root or other.root == p) continue;
                     const q = if (other.a == p) other.b else other.a;
@@ -2756,10 +3339,10 @@ const Pass = struct {
         // The sums sharing an operand are the ones chained under `ra` or
         // `rb` as an operand; one chained under both is this sum itself.
         for ([_]NodeId{ ra, rb }) |shared| {
-            var index = self.sum_heads.items[shared];
-            while (index != no_sum) {
+            var cursor = self.sum_heads.get(shared);
+            while (cursor) |index| {
                 const other = self.sums.items[index];
-                index = other.prev[sumSlot(other, shared)];
+                cursor = other.prev[sumSlot(other, shared)].get();
                 if (other.root == root or other.root == shared) continue;
                 const pair: [2]NodeId = if (other.a == ra)
                     .{ rb, other.b }
@@ -2810,6 +3393,10 @@ const Pass = struct {
     }
 
     fn bind(self: *Pass, local: LocalId, binding: Binding) ResourceError!void {
+        if (trackedIntMax(self.localLayout(local)) != null) {
+            const node = self.nodes.items[binding.node];
+            if (node.off_lo == 0 and node.off_hi == 0) try self.exact_ints.put(node.root, local);
+        }
         if (self.isSingleAssign(local)) {
             // A single-assignment integer local bound to a root names that
             // root's value in round-stable form, wherever the root came
@@ -2963,7 +3550,7 @@ const Pass = struct {
     fn prescanProc(self: *Pass, proc: LIR.LirProcSpec) ResourceError!void {
         if (self.read_counts) |*counts| counts.deinit();
         self.read_counts = null;
-        self.read_counts = if (proc.body) |body| try BodyClone.countReachableReadsWithScratch(self.store, body, self.analysis) else null;
+        self.read_counts = if (proc.body.get()) |body| try BodyClone.countReachableReadsWithScratch(self.store, body, self.analysis) else null;
         const args = self.store.getLocalSpan(proc.args);
         for (0..GuardedList.borrowLen(args)) |i| {
             try self.bumpAssign(GuardedList.at(args, i));
@@ -2973,14 +3560,18 @@ const Pass = struct {
         const seen = &self.prescan_seen;
         seen.clearRetainingCapacity();
 
-        try self.scratch.append(self.allocator, proc.body.?);
-        try self.bumpPred(proc.body.?);
+        try self.scratch.append(self.allocator, proc.body.get().?);
+        try self.bumpPred(proc.body.get().?);
         while (self.scratch.pop()) |current| {
             if (seen.contains(current)) continue;
             try seen.put(current, {});
             const stmt = self.store.getCFStmt(current);
             switch (stmt) {
-                .assign_ref => |s| if (s.op.kind == .local) try self.alias_of.put(s.target, s.op.source),
+                .assign_ref => |s| if (s.op.kind == .local) {
+                    try self.alias_of.put(s.target, s.op.source);
+                    try self.alias_defs.put(s.target, current);
+                },
+                .init_uninitialized => |s| try self.uninit_locals.put(s.target, {}),
                 inline .store_struct, .store_tag => |s| try self.bumpAssign(s.dest),
                 .join => |s| {
                     try self.join_stmts.put(s.id, current);
@@ -3006,29 +3597,16 @@ const Pass = struct {
                         }
                     }
                 },
-                .init_uninitialized,
                 .assign_literal,
                 .assign_call,
                 .assign_call_erased,
                 .assign_packed_erased_fn,
-                .assign_boxy_desc_ref,
-                .assign_boxy_dict_ref,
-                .assign_boxy_box,
-                .assign_boxy_record_update,
-                .assign_boxy_unbox,
-                .assign_boxy_adapt,
-                .assign_boxy_inspect,
-                .assign_boxy_eq,
-                .assign_boxy_hash,
-                .assign_boxy_tag,
-                .assign_boxy_tag_payload,
-                .boxy_tag_match,
-                .assign_call_dict,
                 .assign_low_level,
                 .assign_list,
                 .assign_struct,
                 .assign_tag,
                 .set_local,
+                .dyn,
                 .debug,
                 .expect,
                 .expect_err,
@@ -3046,14 +3624,26 @@ const Pass = struct {
                 .crash,
                 => {},
             }
-            if (BodyClone.definedTarget(stmt)) |target| try self.bumpAssign(target);
+            if (BodyClone.definedTarget(stmt)) |target| {
+                try self.bumpAssign(target);
+                try self.def_stmts.put(target, current);
+            }
             try BodyClone.forEachFlowSuccessor(self.store, stmt, self, edgeTo);
         }
         try self.collectSharedJoinBodies();
-        try self.scanJoinNesting(proc.body.?);
-        if (self.body_joins.count() != 0) try self.buildLoopScan(proc.body.?);
+        try self.scanJoinNesting(proc.body.get().?);
+        if (self.body_joins.count() != 0) try self.buildLoopScan(proc.body.get().?);
         var loop_it = self.body_joins.iterator();
         while (loop_it.next()) |kv| try self.scanLoopAssigned(kv.value_ptr.*, kv.key_ptr.*);
+        var back_it = self.back_jumps.iterator();
+        while (back_it.next()) |kv| {
+            if (kv.value_ptr.* == 0) continue;
+            var outer = self.join_parent.get(kv.key_ptr.*);
+            while (outer) |join_id| {
+                if ((try self.enclosing_loops.getOrPut(join_id)).found_existing) break;
+                outer = self.join_parent.get(join_id);
+            }
+        }
     }
 
     /// Lowering may let a join body be a statement another path also arrives
@@ -3191,19 +3781,6 @@ const Pass = struct {
                 .assign_call,
                 .assign_call_erased,
                 .assign_packed_erased_fn,
-                .assign_boxy_desc_ref,
-                .assign_boxy_dict_ref,
-                .assign_boxy_box,
-                .assign_boxy_record_update,
-                .assign_boxy_unbox,
-                .assign_boxy_adapt,
-                .assign_boxy_inspect,
-                .assign_boxy_eq,
-                .assign_boxy_hash,
-                .assign_boxy_tag,
-                .assign_boxy_tag_payload,
-                .boxy_tag_match,
-                .assign_call_dict,
                 .assign_low_level,
                 .assign_list,
                 .assign_struct,
@@ -3211,6 +3788,7 @@ const Pass = struct {
                 .store_struct,
                 .store_tag,
                 .set_local,
+                .dyn,
                 .debug,
                 .expect,
                 .expect_err,
@@ -3250,9 +3828,8 @@ const Pass = struct {
         preds: std.ArrayList(u32) = .empty,
         jumps_to: collections.DenseMap(JoinPointId, std.ArrayList(u32)),
         join_order: collections.DenseMap(JoinPointId, JoinOrder),
-        /// `mark[i] == generation` when node `i` is on the current loop's cycle.
-        mark: std.ArrayList(u32) = .empty,
-        generation: u32 = 0,
+        /// The nodes on the current loop's cycle.
+        mark: collections.EpochSet(u32, .stamps, .internal) = .{},
         pending: std.ArrayList(u32) = .empty,
         cycle: std.ArrayList(u32) = .empty,
 
@@ -3278,7 +3855,6 @@ const Pass = struct {
             var jumps = self.jumps_to.iterator();
             while (jumps.next()) |entry| entry.value_ptr.clearRetainingCapacity();
             self.join_order.clearRetainingCapacity();
-            self.mark.clearRetainingCapacity();
             self.pending.clearRetainingCapacity();
             self.cycle.clearRetainingCapacity();
         }
@@ -3290,7 +3866,6 @@ const Pass = struct {
             while (jumps.next()) |entry| entry.value_ptr.deinit(allocator);
             self.jumps_to.clearRetainingCapacity();
             self.clear();
-            self.generation = 0;
         }
 
         fn deinit(self: *LoopScan, allocator: Allocator) void {
@@ -3352,19 +3927,6 @@ const Pass = struct {
                 .assign_call,
                 .assign_call_erased,
                 .assign_packed_erased_fn,
-                .assign_boxy_desc_ref,
-                .assign_boxy_dict_ref,
-                .assign_boxy_box,
-                .assign_boxy_record_update,
-                .assign_boxy_unbox,
-                .assign_boxy_adapt,
-                .assign_boxy_inspect,
-                .assign_boxy_eq,
-                .assign_boxy_hash,
-                .assign_boxy_tag,
-                .assign_boxy_tag_payload,
-                .boxy_tag_match,
-                .assign_call_dict,
                 .assign_low_level,
                 .assign_list,
                 .assign_struct,
@@ -3372,6 +3934,7 @@ const Pass = struct {
                 .store_struct,
                 .store_tag,
                 .set_local,
+                .dyn,
                 .debug,
                 .expect,
                 .expect_err,
@@ -3409,8 +3972,7 @@ const Pass = struct {
             fill[edge.to] += 1;
         }
         scan.pending.clearRetainingCapacity();
-        try scan.mark.resize(gpa, count);
-        @memset(scan.mark.items, 0);
+        try scan.mark.ensureLen(gpa, count);
 
         // Number the join-nesting tree in depth-first order: a join's body
         // encloses exactly the joins numbered within its interval.
@@ -3471,8 +4033,7 @@ const Pass = struct {
     /// when it is reachable from the body.
     fn scanLoopAssigned(self: *Pass, join_id: JoinPointId, body: CFStmtId) ResourceError!void {
         const scan = &self.loop_scan;
-        scan.generation += 1;
-        const generation = scan.generation;
+        scan.mark.reset();
         scan.pending.clearRetainingCapacity();
         scan.cycle.clearRetainingCapacity();
         const header = self.join_stmts.get(join_id);
@@ -3481,8 +4042,7 @@ const Pass = struct {
             for (jumps.items) |jump| {
                 const owner = self.enclosing_join.get(scan.stmts.items[jump]) orelse continue;
                 if (owner != join_id and !scan.encloses(join_id, owner)) continue;
-                if (scan.mark.items[jump] == generation) continue;
-                scan.mark.items[jump] = generation;
+                if (scan.mark.testAndInsert(jump)) continue;
                 try scan.pending.append(self.allocator, jump);
             }
         }
@@ -3490,9 +4050,9 @@ const Pass = struct {
             try scan.cycle.append(self.allocator, current);
             if (body_node != null and current == body_node.?) continue;
             for (scan.preds.items[scan.pred_start.items[current]..scan.pred_start.items[current + 1]]) |pred| {
-                if (scan.mark.items[pred] == generation) continue;
+                if (scan.mark.contains(pred)) continue;
                 if (header != null and scan.stmts.items[pred] == header.?) continue;
-                scan.mark.items[pred] = generation;
+                scan.mark.insert(pred);
                 try scan.pending.append(self.allocator, pred);
             }
         }
@@ -3509,19 +4069,6 @@ const Pass = struct {
                 .assign_call,
                 .assign_call_erased,
                 .assign_packed_erased_fn,
-                .assign_boxy_desc_ref,
-                .assign_boxy_dict_ref,
-                .assign_boxy_box,
-                .assign_boxy_record_update,
-                .assign_boxy_unbox,
-                .assign_boxy_adapt,
-                .assign_boxy_inspect,
-                .assign_boxy_eq,
-                .assign_boxy_hash,
-                .assign_boxy_tag,
-                .assign_boxy_tag_payload,
-                .boxy_tag_match,
-                .assign_call_dict,
                 .assign_low_level,
                 .assign_list,
                 .assign_struct,
@@ -3529,6 +4076,7 @@ const Pass = struct {
                 .store_struct,
                 .store_tag,
                 .set_local,
+                .dyn,
                 .debug,
                 .expect,
                 .expect_err,
@@ -3547,11 +4095,36 @@ const Pass = struct {
                 .crash,
                 => {},
             }
+            const innermost = try self.cycle_of.getOrPut(scan.stmts.items[node]);
+            if (!innermost.found_existing or scan.encloses(innermost.value_ptr.*, join_id)) innermost.value_ptr.* = join_id;
             if (BodyClone.definedTarget(stmt.*)) |local| {
+                if (stmt.* == .set_local and self.copiesOnCycle(local, stmt.set_local.value)) continue;
                 try self.join_assigned.put(local, @backingInt(join_id), {});
             }
         }
         try self.back_jumps.put(join_id, back);
+    }
+
+    /// Whether `value` holds what `local` held earlier in the pass through
+    /// the loop being scanned: it is `local`, or reaches it through
+    /// single-assignment `ref.local` aliases defined on the loop's cycle.
+    /// Setting a local to such a value leaves it as it was, and a local
+    /// whose every definition on the cycle is such a set holds its entry
+    /// value on every pass: each alias reads it after the pass began, when
+    /// by induction it still held that value.
+    fn copiesOnCycle(self: *const Pass, local: LocalId, value: LocalId) bool {
+        const scan = &self.loop_scan;
+        var current = value;
+        var steps: usize = 0;
+        while (current != local) : (steps += 1) {
+            if (steps == scan.stmts.items.len) return false;
+            if (!self.isSingleAssign(current)) return false;
+            const def = self.alias_defs.get(current) orelse return false;
+            const def_node = scan.index_of.get(def) orelse return false;
+            if (!scan.mark.contains(def_node)) return false;
+            current = self.alias_of.get(current) orelse return false;
+        }
+        return true;
     }
 
     /// Jumps into a loop join from outside its cycle.
@@ -3727,25 +4300,6 @@ const Pass = struct {
         };
     }
 
-    /// Whether two persisted fact lists hold the same facts, with the same
-    /// assumptions and growth, in any order. A list's order follows the
-    /// walk that captured it, and a merge seeded from another merge's
-    /// persisted facts inherits that order a round late, so along a chain
-    /// of joins the order keeps shifting while the facts stand still.
-    fn sameStableFacts(self: *Pass, previous: *const LoopFacts, current: *const LoopFacts) ResourceError!bool {
-        if (previous.len != current.len) return false;
-        self.stable_index.clearRetainingCapacity();
-        for (previous.items[0..previous.len], 0..) |fact, i| {
-            const gop = try self.stable_index.getOrPut(stableFactKey(fact));
-            if (!gop.found_existing) gop.value_ptr.* = @intCast(i);
-        }
-        for (current.items[0..current.len]) |fact| {
-            const at = self.stable_index.get(stableFactKey(fact)) orelse return false;
-            if (!std.meta.eql(previous.items[at], fact)) return false;
-        }
-        return true;
-    }
-
     /// Keep in `kept` only the facts `other` also holds, each with both
     /// sides' assumptions.
     fn intersectStableFacts(self: *Pass, kept: *LoopFacts, other: *const LoopFacts) ResourceError!void {
@@ -3769,6 +4323,9 @@ const Pass = struct {
     /// keeps a common root with a widened offset window.
     fn captureMergeEdge(self: *Pass, head: CFStmtId) ResourceError!void {
         if (self.shared_join_bodies.contains(head)) return;
+        if (self.body_joins.get(head)) |join_id| {
+            if (!self.edgeEntersLoop(head)) try self.noteCarriedLengths(join_id);
+        }
         const entry = try self.merge_states.getOrPut(head);
         if (!entry.found_existing) {
             entry.value_ptr.* = .{ .live = true, .captures = 0, .facts = .empty, .stable = .{}, .env = .empty, .entry_captures = 0, .entry_stable = .{} };
@@ -3864,10 +4421,10 @@ const Pass = struct {
                 var present = false;
                 var same_origin = false;
                 // The earliest matching path fact decides the origin.
-                var index = if (fact.a < self.fwd_heads.items.len) self.fwd_heads.items[fact.a] else no_fact;
-                while (index != no_fact) {
+                var cursor: OptionalU32 = if (fact.a < self.fwd_heads.items.len) self.fwd_heads.items[fact.a] else .none;
+                while (cursor.get()) |index| {
                     const mine = self.facts.items[index];
-                    index = self.fact_links.items[index].fwd_prev;
+                    cursor = self.fact_links.items[index].fwd_prev;
                     if (mine.b == fact.b and mine.c == fact.c) {
                         present = true;
                         same_origin = std.meta.eql(mine.origin, fact.origin);
@@ -4150,6 +4707,18 @@ const Pass = struct {
                     if (self.entryEdgesComplete(join_id, st)) {
                         try self.seedEnvFromMeet(st, join_id);
                         try self.seedStableFacts(&st.entry_stable);
+                        // A parameter the loop never assigns was just bound
+                        // to its entry value.
+                        if (self.join_stmts.get(join_id)) |join_stmt| {
+                            const params = self.store.getLocalSpan(self.store.getCFStmtImmediate(join_stmt).join.params);
+                            for (0..GuardedList.borrowLen(params)) |i| {
+                                const param = GuardedList.at(params, i);
+                                if (self.joinAssigns(join_id, param)) continue;
+                                const binding = self.lookup(param) orelse continue;
+                                try self.seeded_param_roots.put(join_id, @backingInt(param), binding.node);
+                                try self.seeded_param_root_set.put(self.rootOf(binding.node), {});
+                            }
+                        }
                     }
                 }
                 return;
@@ -4227,6 +4796,8 @@ const Pass = struct {
     /// path around that loop assigns are bound: the meet is over the loop's
     /// entry edges, so it describes their values throughout the loop.
     fn seedEnvFromMeet(self: *Pass, state: *const MergeState, loop_join: ?JoinPointId) ResourceError!void {
+        // This round's env meet captures only path_env, hence only locals
+        // with multiple definitions this round. Its bindings are path-scoped.
         for (state.env.items) |meet| {
             if (loop_join) |join_id| {
                 if (self.joinAssigns(join_id, meet.local)) continue;
@@ -4290,9 +4861,6 @@ const Pass = struct {
         return null;
     }
 
-    /// Persist the completed merges' parameter bounds in round-stable form so
-    /// the next round can seed loop bodies, whose own walk always precedes
-    /// their back-edge captures.
     /// Round-stable form of one captured length lower bound, or null when
     /// its root denotes nothing stable. The result means
     /// `stable_value(base) <= len + c`, where a constant base denotes zero
@@ -4309,33 +4877,94 @@ const Pass = struct {
         return null;
     }
 
-    /// The form in which a bound on `base` with slack `c` persists, given
-    /// the bounds persisted for the same value last round. A bound that
-    /// comes back weaker round after round is being pushed along by the loop
-    /// it describes and would never settle; after `widen_after` such rounds
-    /// it is widened away rather than iterated. A bound that weakens once
-    /// or twice while its loop's edges are still being discovered settles.
-    fn persistedBound(old: []const StableBound, base: StableBase, c: i128) StableBound {
-        for (old) |prev| {
-            if (!sameLenBase(prev.base, base)) continue;
-            if (prev.c >= widened_slack) return .{ .base = base, .c = widened_slack };
-            if (c > prev.c) {
-                const grew = prev.grew + 1;
-                if (grew >= widen_after) return .{ .base = base, .c = widened_slack };
-                return .{ .base = base, .c = c, .grew = grew };
-            }
-            return .{ .base = base, .c = c };
+    // Persisted state lattice
+    //
+    // Everything a round persists for later rounds (merge environments,
+    // merge facts, loop entry facts, loop parameter bounds) is a list of
+    // bounds or facts, each identified by what it bounds: a bound by its
+    // base, a fact by its endpoints. A round joins what it derived into
+    // each list it persists, and every item only ever weakens:
+    //
+    // - an item this round derived again keeps the larger of its stored
+    //   and derived slack;
+    // - an item this round did not derive is dropped (`dropped_slack`)
+    //   and stays in its list, so it is never admitted again;
+    // - an item no round has derived before is admitted while its list
+    //   has room.
+    //
+    // Every persisted item is therefore implied by what the latest round
+    // that persisted its list derived, so seeding it is exactly as sound as
+    // that round's own derivation. Only admissions add to what the next
+    // round is seeded with, so only an admission asks for another round;
+    // weakening cannot let a later round prove anything this one could not.
+    // Each list admits a base or a pair of endpoints at most once and has a
+    // fixed capacity, so the admissions, and with them the rounds, are
+    // bounded by the procedure.
+
+    /// A persisted bound or fact with this slack has been dropped: it stays
+    /// in its list so it is never admitted again, and every consumer skips
+    /// it.
+    const dropped_slack: i128 = 1 << 62;
+
+    /// Join one round's bounds on a value (`this_round`, in round-stable form)
+    /// into the bounds persisted for it in `stored[0..stored_len.*]`, whose
+    /// storage is the list's capacity. Returns whether a base was admitted.
+    fn weakenBounds(stored: []StableBound, stored_len: *usize, this_round: []const StableBound) bool {
+        for (stored[0..stored_len.*]) |*bound| {
+            bound.c = if (tightestFor(this_round, bound.base)) |c| @max(bound.c, c) else dropped_slack;
         }
-        return .{ .base = base, .c = c };
+        var admitted = false;
+        for (this_round) |bound| {
+            if (stored_len.* == stored.len) break;
+            if (tightestFor(stored[0..stored_len.*], bound.base) != null) continue;
+            const c = tightestFor(this_round, bound.base).?;
+            if (c >= dropped_slack) continue;
+            stored[stored_len.*] = .{ .base = bound.base, .c = c };
+            stored_len.* += 1;
+            admitted = true;
+        }
+        return admitted;
     }
 
-    /// Consecutive weakenings after which a persisted bound is widened away.
-    const widen_after: u8 = 3;
+    /// The smallest slack `bounds` holds for `base`, or null when it holds
+    /// none.
+    fn tightestFor(bounds: []const StableBound, base: StableBase) ?i128 {
+        var best: ?i128 = null;
+        for (bounds) |bound| {
+            if (!sameLenBase(bound.base, base)) continue;
+            best = if (best) |c| @min(c, bound.c) else bound.c;
+        }
+        return best;
+    }
 
-    /// A bound persisted with this slack has been widened away: it stays in
-    /// the list so the widening is remembered from round to round, and
-    /// every consumer skips it.
-    const widened_slack: i128 = 1 << 62;
+    /// Join one round's facts into a persisted fact list, as `weakenBounds`
+    /// does for bounds, identifying a fact by its endpoints. Returns whether
+    /// a pair of endpoints was admitted.
+    fn weakenFacts(self: *Pass, stored: *LoopFacts, this_round: []const StableFact) ResourceError!bool {
+        self.fact_slack.clearRetainingCapacity();
+        for (this_round) |fact| {
+            // Facts persist only from rounds that seeded no assumption.
+            if (builtin.mode == .debug and fact.assumed != 0) {
+                invariant("range_prove persisted a fact resting on an unverified assumption", .{});
+            }
+            const gop = try self.fact_slack.getOrPut(.{ .a = fact.a, .b = fact.b });
+            if (!gop.found_existing or fact.c < gop.value_ptr.*) gop.value_ptr.* = fact.c;
+        }
+        for (stored.items[0..stored.len]) |*fact| {
+            fact.c = if (self.fact_slack.fetchRemove(.{ .a = fact.a, .b = fact.b })) |kv| @max(fact.c, kv.value) else dropped_slack;
+        }
+        var admitted = false;
+        for (this_round) |fact| {
+            if (stored.len == loop_fact_cap) break;
+            const kv = self.fact_slack.fetchRemove(.{ .a = fact.a, .b = fact.b }) orelse continue;
+            if (kv.value >= dropped_slack) continue;
+            try stored.ensureCapacity(self.allocator, stored.len + 1);
+            stored.items[stored.len] = .{ .a = fact.a, .b = fact.b, .c = kv.value };
+            stored.len += 1;
+            admitted = true;
+        }
+        return admitted;
+    }
 
     fn sameLenBase(a: StableBase, b: StableBase) bool {
         return switch (a) {
@@ -4393,12 +5022,9 @@ const Pass = struct {
     /// every entry edge makes it hold throughout the loop.
     fn persistLoopFacts(self: *Pass, join_id: JoinPointId, state: *const MergeState) ResourceError!void {
         if (state.entry_captures == 0) return;
-        const stable = &state.entry_stable;
-        if (stable.len == 0) return;
         const entry = try self.loop_facts.getOrPut(join_id);
         if (!entry.found_existing) entry.value_ptr.* = .{};
-        if (!entry.found_existing or entry.value_ptr.len != stable.len) self.new_loop_bounds = true;
-        try entry.value_ptr.assign(self.allocator, stable);
+        if (try self.weakenFacts(entry.value_ptr, state.entry_stable.items[0..state.entry_stable.len])) self.seeds_grew = true;
     }
 
     /// Seed a loop body region with its persisted entry-invariant facts,
@@ -4439,34 +5065,10 @@ const Pass = struct {
     /// Persist a fully-captured merge's all-edge fact intersection for
     /// seeding when a later round must walk it before capture completes.
     fn persistMergeFacts(self: *Pass, head: CFStmtId, state: *const MergeState) ResourceError!void {
-        const stable = &self.persist_scratch;
-        try stable.assign(self.allocator, &state.stable);
-        if (self.merge_facts.getPtr(head)) |previous| {
-            // A fact that comes back weaker round after round is widened
-            // away rather than iterated, like a persisted bound.
-            for (stable.items[0..stable.len]) |*fact| {
-                for (previous.items[0..previous.len]) |old| {
-                    if (std.meta.eql(old.a, fact.a) and std.meta.eql(old.b, fact.b)) {
-                        if (old.c >= widened_slack) {
-                            fact.c = widened_slack;
-                        } else if (fact.c > old.c) {
-                            fact.grew = old.grew + 1;
-                            if (fact.grew >= widen_after) fact.c = widened_slack;
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-        if (stable.len == 0) return;
+        const this_round = state.stable.items[0..state.stable.len];
         const entry = try self.merge_facts.getOrPut(head);
-        if (entry.found_existing) {
-            if (!try self.sameStableFacts(entry.value_ptr, stable)) self.new_loop_bounds = true;
-        } else {
-            entry.value_ptr.* = .{};
-            self.new_loop_bounds = true;
-        }
-        try entry.value_ptr.assign(self.allocator, stable);
+        if (!entry.found_existing) entry.value_ptr.* = .{};
+        if (try self.weakenFacts(entry.value_ptr, this_round)) self.seeds_grew = true;
     }
 
     /// Seed a region walked before its captures complete with the facts
@@ -4482,7 +5084,7 @@ const Pass = struct {
     /// value_b <= root_b + off_hi_b.
     fn seedStableFacts(self: *Pass, stored: *const LoopFacts) ResourceError!void {
         for (stored.items[0..stored.len]) |fact| {
-            if (fact.c >= widened_slack) continue;
+            if (fact.c >= dropped_slack) continue;
             const a = try self.materializeTerm(fact.a);
             const b = try self.materializeTerm(fact.b);
             const c = fact.c + self.offHiOf(b) - self.offLoOf(a);
@@ -4492,52 +5094,68 @@ const Pass = struct {
 
     /// Persist a fully-captured merge's env meet in round-stable form.
     fn persistMergeEnv(self: *Pass, head: CFStmtId, state: *const MergeState) ResourceError!void {
-        const stable = &self.env_scratch;
-        stable.len = 0;
-        const previous_env = self.merge_env.getPtr(head);
-        for (state.env.items) |meet| {
+        const entry = try self.merge_env.getOrPut(head);
+        if (!entry.found_existing) entry.value_ptr.* = .{};
+        const stored = entry.value_ptr;
+        for (stored.items[0..stored.len]) |*have| {
+            const this_round = if (findLocalMeet(state, have.local)) |meet| self.derivedBounds(meet) else DerivedBounds{};
+            if (weakenBounds(&have.bounds, &have.len, this_round.upper[0..this_round.upper_len])) self.seeds_grew = true;
+            if (weakenBounds(&have.lower, &have.lower_len, this_round.lower[0..this_round.lower_len])) self.seeds_grew = true;
+        }
+        for (state.env.items) |*meet| {
             if (meet.field != null) continue;
-            if (stable.len >= merge_env_persist_cap) break;
-            var entry = StoredEnvBound{ .local = meet.local, .bounds = undefined, .len = 0, .lower = undefined, .lower_len = 0 };
-            var old_bounds: []const StableBound = &.{};
-            var old_lower: []const StableBound = &.{};
-            if (previous_env) |prev| {
-                for (prev.items[0..prev.len]) |old| {
-                    if (old.local != meet.local) continue;
-                    old_bounds = old.bounds[0..old.len];
-                    old_lower = old.lower[0..old.lower_len];
+            if (stored.len == merge_env_persist_cap) break;
+            var known = false;
+            for (stored.items[0..stored.len]) |have| {
+                if (have.local == meet.local) {
+                    known = true;
                     break;
                 }
             }
-            for (meet.bounds.slice()) |bound| {
-                if (self.stableBase(bound.root)) |base| {
-                    if (entry.len < meet_bound_cap) {
-                        entry.bounds[entry.len] = persistedBound(old_bounds, base.base, base.c + bound.c);
-                        entry.len += 1;
-                    }
-                }
-            }
-            for (meet.lower.slice()) |bound| {
-                if (self.lenStable(bound)) |stable_lower| {
-                    if (entry.lower_len < meet_bound_cap) {
-                        entry.lower[entry.lower_len] = persistedBound(old_lower, stable_lower.base, stable_lower.c);
-                        entry.lower_len += 1;
-                    }
-                }
-            }
-            if (entry.len == 0 and entry.lower_len == 0) continue;
-            stable.items[stable.len] = entry;
-            stable.len += 1;
+            if (known) continue;
+            const this_round = self.derivedBounds(meet);
+            var admitted = StoredEnvBound{ .local = meet.local, .bounds = undefined, .len = 0, .lower = undefined, .lower_len = 0 };
+            _ = weakenBounds(&admitted.bounds, &admitted.len, this_round.upper[0..this_round.upper_len]);
+            _ = weakenBounds(&admitted.lower, &admitted.lower_len, this_round.lower[0..this_round.lower_len]);
+            if (admitted.len == 0 and admitted.lower_len == 0) continue;
+            try stored.ensureCapacity(self.allocator, stored.len + 1);
+            stored.items[stored.len] = admitted;
+            stored.len += 1;
+            self.seeds_grew = true;
         }
-        if (stable.len == 0) return;
-        const entry = try self.merge_env.getOrPut(head);
-        if (entry.found_existing) {
-            if (!entry.value_ptr.sameBounds(stable)) self.new_loop_bounds = true;
-        } else {
-            entry.value_ptr.* = .{};
-            self.new_loop_bounds = true;
+    }
+
+    /// The meet of a merge's environment for a local itself (not one of its
+    /// fields), or null when the merge carried none.
+    fn findLocalMeet(state: *const MergeState, local: LocalId) ?*const EnvMeet {
+        for (state.env.items) |*meet| {
+            if (meet.field == null and meet.local == local) return meet;
         }
-        try entry.value_ptr.assign(self.allocator, stable);
+        return null;
+    }
+
+    /// The upper and lower bounds a meet derived this round for its local,
+    /// in round-stable form.
+    const DerivedBounds = struct {
+        upper: [meet_bound_cap]StableBound = undefined,
+        upper_len: usize = 0,
+        lower: [meet_bound_cap]StableBound = undefined,
+        lower_len: usize = 0,
+    };
+
+    fn derivedBounds(self: *const Pass, meet: *const EnvMeet) DerivedBounds {
+        var bounds: DerivedBounds = .{};
+        for (meet.bounds.slice()) |bound| {
+            const base = self.stableBase(bound.root) orelse continue;
+            bounds.upper[bounds.upper_len] = .{ .base = base.base, .c = base.c + bound.c };
+            bounds.upper_len += 1;
+        }
+        for (meet.lower.slice()) |bound| {
+            const stable_lower = self.lenStable(bound) orelse continue;
+            bounds.lower[bounds.lower_len] = .{ .base = stable_lower.base, .c = stable_lower.c };
+            bounds.lower_len += 1;
+        }
+        return bounds;
     }
 
     /// Seed the env of a region walked before its captures complete from
@@ -4550,7 +5168,7 @@ const Pass = struct {
             var used = false;
             used = try self.seedLowerBounds(node, entry.lower[0..entry.lower_len]) or used;
             for (entry.bounds[0..entry.len]) |bound| {
-                if (bound.c >= widened_slack) continue;
+                if (bound.c >= dropped_slack) continue;
                 switch (bound.base) {
                     .len_of => |list_local| {
                         const term = try self.materializeTerm(.{ .len_of = list_local });
@@ -4566,8 +5184,20 @@ const Pass = struct {
                     .constant => used = true,
                 }
             }
-            if (used) try self.bind(entry.local, .{ .node = node });
+            if (used) try self.seedMetValue(entry.local, node);
         }
+    }
+
+    /// A persisted meet describes the local in this region, not at its
+    /// definition. Folding a branch between rounds can leave the local with
+    /// a single definition. In that case its binding (also used by aliases)
+    /// is global: relate it to the met value in the path's fact graph
+    /// instead of replacing it. Leaving the region drops both inequalities.
+    fn seedMetValue(self: *Pass, local: LocalId, met: NodeId) ResourceError!void {
+        if (!self.isSingleAssign(local)) return self.bind(local, .{ .node = met });
+        const value = try self.valueOf(local);
+        try self.addFact(self.orderingFact(value, met, 0, .meet));
+        try self.addFact(self.orderingFact(met, value, 0, .meet));
     }
 
     /// A fresh value for a met local: its layout's range narrowed by the
@@ -4576,12 +5206,12 @@ const Pass = struct {
     fn metValueNode(self: *Pass, local: LocalId, bounds: []const StableBound, lower: []const StableBound) ResourceError!NodeId {
         var hi = trackedIntMax(self.localLayout(local)) orelse std.math.maxInt(u64);
         for (bounds) |bound| {
-            if (bound.c >= widened_slack) continue;
+            if (bound.c >= dropped_slack) continue;
             if (bound.base == .constant) hi = @min(hi, bound.c);
         }
         var lo: i128 = 0;
         for (lower) |bound| {
-            if (bound.c >= widened_slack) continue;
+            if (bound.c >= dropped_slack) continue;
             // `0 <= value + c` is `value >= -c`.
             if (bound.base == .constant) lo = @max(lo, -bound.c);
         }
@@ -4595,7 +5225,7 @@ const Pass = struct {
     fn seedLowerBounds(self: *Pass, node: NodeId, lower: []const StableBound) ResourceError!bool {
         var used = false;
         for (lower) |bound| {
-            if (bound.c >= widened_slack) continue;
+            if (bound.c >= dropped_slack) continue;
             switch (bound.base) {
                 .len_of => |list_local| {
                     const term = try self.materializeTerm(.{ .len_of = list_local });
@@ -4614,6 +5244,10 @@ const Pass = struct {
         return used;
     }
 
+    /// Persist the completed merges' facts and environments, and their
+    /// loops' entry facts and parameter bounds, in round-stable form so the
+    /// next round can seed loop bodies, whose own walk always precedes their
+    /// back-edge captures.
     fn persistLoopBounds(self: *Pass) ResourceError!void {
         var it = self.merge_states.iterator();
         while (it.next()) |entry| {
@@ -4633,25 +5267,19 @@ const Pass = struct {
             // ask for another round for nothing.
             const join_stmt = self.join_stmts.get(join_id) orelse continue;
             const params = self.store.getLocalSpan(self.store.getCFStmtImmediate(join_stmt).join.params);
-            for (state.env.items) |meet| {
-                if (meet.field != null) continue;
-                var is_param = false;
-                for (0..GuardedList.borrowLen(params)) |i| {
-                    if (GuardedList.at(params, i) == meet.local) {
-                        is_param = true;
-                        break;
-                    }
-                }
-                if (!is_param) continue;
-                const key = @backingInt(meet.local);
+            for (0..GuardedList.borrowLen(params)) |param_index| {
+                const param = GuardedList.at(params, param_index);
+                const key = @backingInt(param);
+                const meet = findLocalMeet(state, param);
                 if (self.live_pending) {
                     // Assumption round: the walk ran under unverified seeds,
                     // so nothing new is persisted; pending invariants that
                     // this round re-derived on every edge are marked.
+                    const met = meet orelse continue;
                     const stored = self.loop_bounds.getPtr(join_id, key) orelse continue;
                     for (stored.len_items[0..stored.len_count]) |*item| {
                         if (item.status != .pending) continue;
-                        const bounds = if (item.kind == .length) meet.len_bounds.slice() else meet.lower.slice();
+                        const bounds = if (item.kind == .length) met.len_bounds.slice() else met.lower.slice();
                         for (bounds) |bound| {
                             if (self.lenStable(bound)) |candidate| {
                                 if (sameLenBase(candidate.base, item.base) and candidate.c <= item.c) {
@@ -4665,60 +5293,51 @@ const Pass = struct {
                     continue;
                 }
 
-                const stable = &self.bounds_scratch;
-                stable.len = 0;
-                stable.lower_len = 0;
-                stable.len_count = 0;
-                const previous_bounds = self.loop_bounds.getPtr(join_id, key);
-                const old_items: []const StableBound = if (previous_bounds) |prev| prev.items[0..prev.len] else &.{};
-                const old_lower: []const StableBound = if (previous_bounds) |prev| prev.lower_items[0..prev.lower_len] else &.{};
-                for (meet.bounds.slice()) |bound| {
-                    if (self.stableBase(bound.root)) |base| {
-                        if (stable.len < meet_bound_cap) {
-                            stable.items[stable.len] = persistedBound(old_items, base.base, base.c + bound.c);
-                            stable.len += 1;
-                        }
-                    }
-                }
-                for (meet.lower.slice()) |bound| {
-                    if (self.lenStable(bound)) |stable_lower| {
-                        if (stable.lower_len < meet_bound_cap) {
-                            stable.lower_items[stable.lower_len] = persistedBound(old_lower, stable_lower.base, stable_lower.c);
-                            stable.lower_len += 1;
-                        }
-                    }
-                }
-                // Carry the invariant list forward, admitting new length
+                const this_round = if (meet) |met| self.derivedBounds(met) else DerivedBounds{};
+                const stored = self.loop_bounds.getPtr(join_id, key) orelse blk: {
+                    // A parameter nothing bounds yet persists nothing.
+                    const met = meet orelse continue;
+                    if (this_round.upper_len == 0 and this_round.lower_len == 0 and !self.hasLenCandidates(join_id, met)) continue;
+                    const slot = try self.loop_bounds.getOrPut(join_id, key);
+                    slot.value_ptr.* = .{};
+                    break :blk slot.value_ptr;
+                };
+                try stored.ensureCapacity(self.allocator, meet_bound_cap, meet_bound_cap, meet_bound_cap);
+                if (weakenBounds(stored.items[0..meet_bound_cap], &stored.len, this_round.upper[0..this_round.upper_len])) self.seeds_grew = true;
+                if (weakenBounds(stored.lower_items[0..meet_bound_cap], &stored.lower_len, this_round.lower[0..this_round.lower_len])) self.seeds_grew = true;
+                // The invariant list carries forward, admitting new length
                 // candidates as pending. A base that already failed
-                // verification is listed as dead rather than re-admitted.
-                if (previous_bounds) |previous| {
-                    @memcpy(stable.len_items[0..previous.len_count], previous.len_items[0..previous.len_count]);
-                    stable.len_count = previous.len_count;
-                }
-                self.admitLenCandidates(&meet, stable);
-                if (stable.len == 0 and stable.lower_len == 0 and stable.len_count == 0) continue;
-                if (previous_bounds == null or previous_bounds.?.len != stable.len or previous_bounds.?.lower_len != stable.lower_len) self.new_loop_bounds = true;
-                const slot = try self.loop_bounds.getOrPut(join_id, key);
-                if (!slot.found_existing) slot.value_ptr.* = .{};
-                try slot.value_ptr.assign(self.allocator, stable);
+                // verification stays listed as dead rather than re-admitted.
+                if (meet) |met| self.admitLenCandidates(join_id, met, stored);
             }
         }
     }
 
-    /// Admit the bounds some captured edge proves for a parameter as pending
-    /// invariants of its loop, into `stored`, whose invariant list has room
-    /// for `meet_bound_cap`; back edges have not re-derived a candidate
-    /// yet, so the bounds every edge proves would miss it. A constant bound
-    /// below one is what any length already satisfies, as is a bound slack
-    /// enough to hold for any pair of values; assuming either would cost a
-    /// round for nothing.
-    fn admitLenCandidates(self: *Pass, meet: *const EnvMeet, stored: *LoopBounds) void {
+    /// Admit the bounds some captured edge proves for a parameter of loop
+    /// `join_id` as pending invariants of that loop, into `stored`, whose
+    /// invariant list has room for `meet_bound_cap`; back edges have not
+    /// re-derived a candidate yet, so the bounds every edge proves would
+    /// miss it. A constant bound below one is what any length already
+    /// satisfies, as is a bound slack enough to hold for any pair of values;
+    /// assuming either would cost a round for nothing.
+    ///
+    /// So would a bound against a local that a statement in the loop's
+    /// body defines. A bound is against a literal or a single-assignment
+    /// local (`lenStable`), and such a local the body defines has no value
+    /// where a pass begins: the pass has not reached its definition, and
+    /// no entry edge has. A back edge proves bounds against these all the
+    /// same, because the local names a value of the pass that is ending: a
+    /// length read at the top of the pass, or the loop's own list read
+    /// through an alias on the arm that leaves the loop. Stated at the
+    /// head, the bound would be against a value the head made up, it could
+    /// not verify, and once the pass reached the definition the local would
+    /// name two values with the bound restated between them, which says a
+    /// value is below itself. A parameter of the loop is assigned by every
+    /// jump to it, so it is never the local a bound is against.
+    fn admitLenCandidates(self: *Pass, join_id: JoinPointId, meet: *const EnvMeet, stored: *LoopBounds) void {
         const is_int = trackedIntMax(self.localLayout(meet.local)) != null;
-        const bounds = if (is_int) meet.lower_any.slice() else meet.len_bounds_any.slice();
-        for (bounds) |bound| {
-            const candidate = self.lenStable(bound) orelse continue;
-            if (candidate.base == .constant and candidate.c >= 0) continue;
-            if (candidate.c >= std.math.maxInt(i64)) continue;
+        for (self.candidateBounds(meet)) |bound| {
+            const candidate = self.lenCandidate(join_id, bound) orelse continue;
             var known = false;
             for (stored.len_items[0..stored.len_count]) |item| {
                 if (sameLenBase(candidate.base, item.base)) {
@@ -4735,9 +5354,49 @@ const Pass = struct {
                     .hit = false,
                 };
                 stored.len_count += 1;
-                self.new_loop_bounds = true;
+                self.work.invariant_candidates += 1;
+                self.seeds_grew = true;
             }
         }
+    }
+
+    /// The bounds some captured edge proves for a parameter, from which its
+    /// invariant candidates come.
+    fn candidateBounds(self: *const Pass, meet: *const EnvMeet) []const MeetBound {
+        return if (trackedIntMax(self.localLayout(meet.local)) != null) meet.lower_any.slice() else meet.len_bounds_any.slice();
+    }
+
+    /// One of `candidateBounds` in round-stable form, or null when it is
+    /// not worth assuming of a parameter of loop `join_id`.
+    fn lenCandidate(self: *const Pass, join_id: JoinPointId, bound: MeetBound) ?struct { base: StableBase, c: i128 } {
+        const candidate = self.lenStable(bound) orelse return null;
+        switch (candidate.base) {
+            .constant => if (candidate.c >= 0) return null,
+            .len_of, .value_of => |local| if (self.definedInBody(join_id, local)) return null,
+        }
+        if (candidate.c >= std.math.maxInt(i64)) return null;
+        return .{ .base = candidate.base, .c = candidate.c };
+    }
+
+    /// Whether the statement that defines single-assignment `local` lies in
+    /// join `join_id`'s body, however deep in the joins that body declares.
+    fn definedInBody(self: *const Pass, join_id: JoinPointId, local: LocalId) bool {
+        const def = self.def_stmts.get(local) orelse return false;
+        var inside = self.enclosing_join.get(def);
+        while (inside) |id| {
+            if (id == join_id) return true;
+            inside = self.join_parent.get(id);
+        }
+        return false;
+    }
+
+    /// Whether `admitLenCandidates` would admit an invariant for a parameter
+    /// that has none yet.
+    fn hasLenCandidates(self: *const Pass, join_id: JoinPointId, meet: *const EnvMeet) bool {
+        for (self.candidateBounds(meet)) |bound| {
+            if (self.lenCandidate(join_id, bound) != null) return true;
+        }
+        return false;
     }
 
     /// Resolution of the assumed invariants at round end. In an assumption
@@ -4749,9 +5408,10 @@ const Pass = struct {
     /// again, since a failure only means unprovable under those facts.
     fn resolvePendingInvariants(self: *Pass) void {
         if (!self.live_pending) {
-            // A round that rewrote statements or persisted new bounds opens a
-            // new epoch; the rounds after it run to their fixpoint first.
-            if (self.rewrites > 0 or self.new_loop_bounds) {
+            // A round that rewrote statements or seeds_grew the persisted
+            // state opens a new epoch; the rounds after it run to their
+            // fixpoint first.
+            if (self.rewrites > 0 or self.seeds_grew) {
                 self.progress_epoch += 1;
                 return;
             }
@@ -4763,7 +5423,8 @@ const Pass = struct {
                 for (stored.len_items[0..stored.len_count]) |*item| {
                     if (item.status != .dead or item.died_epoch >= self.progress_epoch) continue;
                     item.status = .pending;
-                    self.new_loop_bounds = true;
+                    self.invariant_moves += 1;
+                    self.seeds_grew = true;
                 }
             }
             return;
@@ -4777,6 +5438,8 @@ const Pass = struct {
                 if (!item.hit) {
                     item.status = .dead;
                     item.died_epoch = self.progress_epoch;
+                    self.invariant_moves += 1;
+                    self.work.invariants_died += 1;
                 }
             }
         }
@@ -4823,7 +5486,11 @@ const Pass = struct {
         it = self.loop_bounds.values();
         while (it.next()) |stored| {
             for (stored.len_items[0..stored.len_count]) |*item| {
-                if (item.status == .pending and item.hit) item.status = .verified;
+                if (item.status == .pending and item.hit) {
+                    item.status = .verified;
+                    self.invariant_moves += 1;
+                    self.work.invariants_verified += 1;
+                }
             }
         }
         // A survivor that rested on a fallen assumption retries next round:
@@ -4831,7 +5498,7 @@ const Pass = struct {
         // through, so it may name an assumption the bound never needed. A
         // dead one waits for a round that makes progress before it is
         // seeded again.
-        self.new_loop_bounds = true;
+        self.seeds_grew = true;
     }
 
     /// Seed a loop parameter from bounds persisted by an earlier round,
@@ -4873,7 +5540,7 @@ const Pass = struct {
         }
         used = try self.seedLowerBounds(node, stored.lower_items[0..stored.lower_len]) or used;
         for (stored.items[0..stored.len]) |bound| {
-            if (bound.c >= widened_slack) continue;
+            if (bound.c >= dropped_slack) continue;
             switch (bound.base) {
                 .len_of => |list_local| {
                     const list_node = try self.valueOf(list_local);
@@ -4896,7 +5563,7 @@ const Pass = struct {
                 },
             }
         }
-        if (used) try self.bind(local, .{ .node = node });
+        if (used) try self.seedMetValue(local, node);
     }
 
     /// Seed a list-valued loop parameter's length invariants: an opaque value
@@ -4904,8 +5571,13 @@ const Pass = struct {
     /// fact. Pending bounds are assumptions—seeding one makes this an
     /// assumption round, so no rewrite can rest on them before they verify.
     fn seedLenInvariants(self: *Pass, stored: *LoopBounds, local: LocalId) ResourceError!void {
-        const list_node = try self.unknownFor(self.localLayout(local));
-        const len_term = try self.freshRoot(0, std.math.maxInt(i64));
+        // For a single-definition list, refine its existing length term only
+        // on this path. A loop-carried list instead gets a new path binding.
+        const single = self.isSingleAssign(local);
+        const len_term = if (single)
+            try self.materializeTerm(.{ .len_of = local })
+        else
+            try self.freshRoot(0, std.math.maxInt(i64));
         var seeded = false;
         for (stored.len_items[0..stored.len_count]) |*item| {
             item.hit = false;
@@ -4934,7 +5606,8 @@ const Pass = struct {
             try self.addFact(.{ .a = resolved.root, .b = len_term, .c = resolved.c, .origin = .meet, .assumed = item.assume_bit });
             seeded = true;
         }
-        if (seeded) {
+        if (seeded and !single) {
+            const list_node = try self.unknownFor(self.localLayout(local));
             try self.len_terms.put(list_node, len_term);
             try self.path_len_roots.put(len_term, local);
             try self.bind(local, .{ .node = list_node });
@@ -5109,19 +5782,6 @@ const Pass = struct {
                 .assign_call,
                 .assign_call_erased,
                 .assign_packed_erased_fn,
-                .assign_boxy_desc_ref,
-                .assign_boxy_dict_ref,
-                .assign_boxy_box,
-                .assign_boxy_record_update,
-                .assign_boxy_unbox,
-                .assign_boxy_adapt,
-                .assign_boxy_inspect,
-                .assign_boxy_eq,
-                .assign_boxy_hash,
-                .assign_boxy_tag,
-                .assign_boxy_tag_payload,
-                .boxy_tag_match,
-                .assign_call_dict,
                 .assign_low_level,
                 .assign_list,
                 .assign_struct,
@@ -5129,6 +5789,7 @@ const Pass = struct {
                 .store_struct,
                 .store_tag,
                 .set_local,
+                .dyn,
                 .debug,
                 .expect,
                 .expect_err,
@@ -5161,19 +5822,6 @@ const Pass = struct {
                 .assign_call,
                 .assign_call_erased,
                 .assign_packed_erased_fn,
-                .assign_boxy_desc_ref,
-                .assign_boxy_dict_ref,
-                .assign_boxy_box,
-                .assign_boxy_record_update,
-                .assign_boxy_unbox,
-                .assign_boxy_adapt,
-                .assign_boxy_inspect,
-                .assign_boxy_eq,
-                .assign_boxy_hash,
-                .assign_boxy_tag,
-                .assign_boxy_tag_payload,
-                .boxy_tag_match,
-                .assign_call_dict,
                 .assign_low_level,
                 .assign_list,
                 .assign_struct,
@@ -5181,6 +5829,7 @@ const Pass = struct {
                 .store_struct,
                 .store_tag,
                 .set_local,
+                .dyn,
                 .debug,
                 .expect,
                 .expect_err,
@@ -5264,19 +5913,6 @@ const Pass = struct {
                     .assign_call,
                     .assign_call_erased,
                     .assign_packed_erased_fn,
-                    .assign_boxy_desc_ref,
-                    .assign_boxy_dict_ref,
-                    .assign_boxy_box,
-                    .assign_boxy_record_update,
-                    .assign_boxy_unbox,
-                    .assign_boxy_adapt,
-                    .assign_boxy_inspect,
-                    .assign_boxy_eq,
-                    .assign_boxy_hash,
-                    .assign_boxy_tag,
-                    .assign_boxy_tag_payload,
-                    .boxy_tag_match,
-                    .assign_call_dict,
                     .assign_low_level,
                     .assign_list,
                     .assign_struct,
@@ -5284,6 +5920,7 @@ const Pass = struct {
                     .store_struct,
                     .store_tag,
                     .set_local,
+                    .dyn,
                     .debug,
                     .expect,
                     .expect_err,
@@ -5396,8 +6033,9 @@ const Pass = struct {
     // Proc driver
 
     fn transformProc(self: *Pass, proc_id: LIR.LirProcSpecId) ResourceError!void {
+        self.work = .{};
         const proc = self.store.getProcSpec(proc_id);
-        if (proc.body == null or proc.hosted != null) return;
+        if (proc.body == .none or proc.hosted.get() != null) return;
 
         self.freePersisted();
         self.loop_bounds.clearRetainingCapacity();
@@ -5405,23 +6043,1040 @@ const Pass = struct {
         self.loop_facts.clearRetainingCapacity();
         self.merge_facts.clearRetainingCapacity();
         self.merge_env.clearRetainingCapacity();
+        self.hoisted_joins.clearRetainingCapacity();
+        self.new_locals.clearRetainingCapacity();
+        self.guard_switches.clearRetainingCapacity();
+        self.guard_trials.clearRetainingCapacity();
         try self.reserveScratch();
-        var round: u32 = 0;
-        while (round < max_rounds) : (round += 1) {
+        // Rounds run until one neither rewrites, adds to the persisted
+        // state, nor defers a rewrite. Each of those is a one-way step the
+        // procedure bounds: a rewrite removes a check or a Bool join, the
+        // persisted lists only admit what they never held (see "Persisted
+        // state lattice"), and an assumed invariant only verifies, dies, or
+        // is revived once per epoch, which only those steps open.
+        var persisted_size: usize = 0;
+        var first = true;
+        while (true) {
+            self.work.rounds += 1;
             self.resetRound();
             try self.prescanProc(proc);
-            if (round == 0) try self.reserveMergeStorage();
+            if (first) try self.reserveMergeStorage();
+            first = false;
             // Threading restructures control flow, so a round that threads
             // stops there and the next round re-derives the graph facts.
-            self.new_loop_bounds = false;
-            if (try self.threadBoolJoins(proc.body.?) == 0) {
-                try self.walkRegions(proc.body.?);
-                try self.certifyRound(proc.body.?);
+            self.seeds_grew = false;
+            if (try self.threadBoolJoins(proc.body.get().?) != 0) {
+                self.work.thread_rounds += 1;
+            } else {
+                try self.walkRegions(proc.body.get().?);
+                try self.certifyRound(proc.body.get().?);
                 try self.persistLoopBounds();
                 self.resolvePendingInvariants();
             }
-            if (self.rewrites == 0 and !self.new_loop_bounds and !self.deferred_rewrites) return;
+            if (self.rewrites == 0 and !self.seeds_grew and !self.deferred_rewrites) {
+                // The fixpoint's undecided comparisons are the ones no fact
+                // in the procedure decides; guarding a loop adds a fact, so
+                // the proof starts over on the guarded procedure.
+                const withdrew = try self.settleGuards();
+                const guarded = try self.hoistLengthTests(proc.body.get().?);
+                if (!withdrew and !guarded) break;
+                self.work.restarts += 1;
+                self.freePersisted();
+                self.loop_bounds.clearRetainingCapacity();
+                self.loop_facts.clearRetainingCapacity();
+                self.merge_facts.clearRetainingCapacity();
+                self.merge_env.clearRetainingCapacity();
+                self.progress_epoch = 0;
+                persisted_size = 0;
+                continue;
+            }
+            self.assertRoundProgress(&persisted_size);
         }
+        if (self.new_locals.items.len == 0) return;
+        const frame = self.store.getLocalSpan(self.store.getProcSpecImmediate(proc_id).frame_locals);
+        var combined = std.ArrayList(LocalId).empty;
+        defer combined.deinit(self.allocator);
+        try combined.ensureTotalCapacityPrecise(self.allocator, GuardedList.borrowLen(frame) + self.new_locals.items.len);
+        for (0..GuardedList.borrowLen(frame)) |i| combined.appendAssumeCapacity(GuardedList.at(frame, i));
+        combined.appendSliceAssumeCapacity(self.new_locals.items);
+        const frame_span = try self.store.addLocalSpan(combined.items);
+        self.store.getProcSpecPtr(proc_id).frame_locals = frame_span;
+    }
+
+    // Hoisted length tests
+    //
+    // A loop that walks a list by an index it stops at some bound other
+    // than the list's own length checks the index against the length on
+    // every pass, because no branch in the procedure relates the bound to
+    // the length. Asking once, where the loop is entered, whether the bound
+    // fits the length gives the prover the branch it lacks: the loop's
+    // remainder becomes a guard that makes the test and enters a copy of
+    // the loop when it holds and the loop itself when it does not.
+    //
+    // ```text
+    // join loop(params) { body }                join loop(params) { body }
+    // in remainder                      =>      in join guard() {
+    //                                                 if base <= len(list) + c {
+    //                                                     join copy(params) { body' } in jump copy
+    //                                                 } else {
+    //                                                     jump loop
+    //                                                 }
+    //                                              } in remainder[jump loop := jump guard]
+    // ```
+    //
+    // Before the body is copied, the statements a pass runs only after it
+    // has decided to leave the loop are moved out of it into joins declared
+    // around the loop and its guard (`BodyClone.shareLoopExits`), so the
+    // copy is of the loop alone and both versions continue into one copy
+    // of what follows it.
+    //
+    // The guard only branches, on a length it reads and a value it reads,
+    // and the copy is the loop's body statement for statement, so the
+    // procedure computes what it computed before whichever arm runs. No
+    // check is removed here: the next proof rounds find the test's holding
+    // edge on the copy's entry like any other branch, and remove from the
+    // copy exactly the checks that edge proves.
+    //
+    // A loop is guarded only when the test decides a comparison on its
+    // cycle that the procedure's facts leave undecided at the fixpoint:
+    //
+    // - The comparison needs `x <= y + m`. The facts where it stands give
+    //   `x <= base + c1` and `len(list) <= y + c2`, so `base <= len(list) +
+    //   (m - c1 - c2)` decides it. Difference constraints compose only
+    //   along such a chain, so this is the weakest test of that base
+    //   against that list which decides the comparison.
+    // - `base` is a literal, or an integer local holding one value from the
+    //   loop's entry to its exit. It bounds `x` through the facts of the
+    //   path, which come from branches and definitions; the range of `x`'s
+    //   type alone is not a base.
+    // - `list` is a local holding one list from the loop's entry to its
+    //   exit, or a parameter of the loop none of whose back edges passes a
+    //   list the prover cannot show to be at least as long as the one the
+    //   pass began with. A length that never drops keeps a lower bound it
+    //   once had, which is the induction the prover's length invariants run
+    //   on the copy.
+    // - Both are read where the loop is entered: each is a local no
+    //   statement in the loop's body defines, or a parameter of the loop,
+    //   which every entry edge has written. Each is also a local the loop's
+    //   cycle reads, so it is initialized and live where the guard reads
+    //   it: a list a fact merely relates to the comparison, which the
+    //   procedure is finished with by then, is not measured.
+    // - The loop encloses no other loop and is neither a guarded loop nor a
+    //   guard's copy, so the pass copies a statement at most once.
+    //
+    // A comparison asks for one test. Where several pairings of a base
+    // with a list would each decide it, it asks for the weakest for the
+    // first list that has one: a test that implies another passes for
+    // fewer lists than the one it implies, and conjoining alternatives
+    // would make the guard pass only when all of them do.
+    //
+    // A checked addition asks too. `a + b` crashes, or reports overflow,
+    // on every pass because nothing bounds the sum. Where the path's facts
+    // put one operand at most a literal `ceiling` (the loop's own test of
+    // its counter against a literal or a length, say; a bound by a value
+    // that may itself be the type's highest is no ceiling) and the other
+    // at most `value + c` for a value held
+    // from the loop's entry to its exit, the limit test
+    // `value <= max - ceiling - c` bounds the sum by the type's highest
+    // value. The guard only branches on it: the copy runs when no pass can
+    // overflow, where the next rounds prove the addition exact from the
+    // test's edge, and the loop as written, with its checked addition,
+    // runs otherwise. An execution that overflows therefore fails the
+    // test and crashes in the loop as written, at the pass and statement
+    // it always did.
+    //
+    // A checked multiplication asks like an addition. With one operand at
+    // most a literal `ceiling` of two or more and the other at most
+    // `value + c`, the limit test `value <= max / ceiling - c` bounds the
+    // product, and the copy's multiplication is proved from the two
+    // literal bounds the facts then hold (`proveFamilyNoOverflow`). A
+    // ceiling of zero or one needs no test: the product is at most the
+    // other operand.
+    //
+    // A checked subtraction `a - b` is exact when `b <= a`, a claim like a
+    // comparison's, and asks like one: for `base <= floor + c`, where
+    // `base` is at or above `b` and `floor` at or below `a`. The floor may
+    // be a list's length, an integer local held from the loop's entry to
+    // its exit, or a literal: the least value the facts leave `a`, when
+    // that is above zero. A test against a local is asked without a slack
+    // above zero, since `floor + c` could pass the type's highest value;
+    // the test asked then implies the one wanted.
+    //
+    // Tests for one loop are conjoined: the copy runs only when all hold.
+    // Two checks asking for the same base against the same right side ask
+    // for the tighter of their tests, which decides both.
+    //
+    // The rule above predicts that the copy loses a comparison; the proof
+    // rounds decide. The prover's walks are bounded, so a fact the rule
+    // counted on can fail to reach the comparison in a large procedure. At
+    // the next fixpoint a guard whose copy holds as many ordering
+    // comparisons as its loop is withdrawn (`settleGuards`), and the loop
+    // is not guarded again. A hoisted test's failing edge states nothing,
+    // so the loop itself is proved exactly as it was before the guard, and
+    // withdrawing the guard leaves a procedure every remaining rewrite was
+    // proved for.
+
+    /// The loop a comparison at `stmt` may ask a length test of: the
+    /// innermost loop whose cycle holds the statement, when that loop can
+    /// be guarded.
+    fn hoistLoopOf(self: *const Pass, stmt: CFStmtId) ?JoinPointId {
+        const join_id = self.cycle_of.get(stmt) orelse return null;
+        if (self.hoisted_joins.contains(join_id)) return null;
+        if (self.enclosing_loops.contains(join_id)) return null;
+        if (self.entryJumpCount(join_id) == 0) return null;
+        const join_stmt = self.join_stmts.get(join_id) orelse return null;
+        const join = self.store.getCFStmtImmediate(join_stmt).join;
+        if (self.shared_join_bodies.contains(join.body)) return null;
+        // The copy declares the loop's parameters again and nothing else.
+        const extra = self.store.stmtRowOrDefault(join.extra);
+        if (!extra.retained.isEmpty() or !extra.maybe_uninitialized_params.isEmpty()) return null;
+        return join_id;
+    }
+
+    fn isListLocal(self: *const Pass, local: LocalId) bool {
+        return self.layouts.getLayout(self.localLayout(local)).tag == .list;
+    }
+
+    fn isJoinParam(self: *const Pass, join_id: JoinPointId, local: LocalId) bool {
+        const join_stmt = self.join_stmts.get(join_id) orelse return false;
+        const params = self.store.getLocalSpan(self.store.getCFStmtImmediate(join_stmt).join.params);
+        for (0..GuardedList.borrowLen(params)) |i| {
+            if (GuardedList.at(params, i) == local) return true;
+        }
+        return false;
+    }
+
+    /// A back edge is being captured into loop `join_id`: note each list
+    /// parameter it passes a list not proved at least as long as the one
+    /// this pass through the body began with.
+    fn noteCarriedLengths(self: *Pass, join_id: JoinPointId) ResourceError!void {
+        if (self.hoisted_joins.contains(join_id) or self.enclosing_loops.contains(join_id)) return;
+        const join_stmt = self.join_stmts.get(join_id) orelse return;
+        const params = self.store.getLocalSpan(self.store.getCFStmtImmediate(join_stmt).join.params);
+        for (0..GuardedList.borrowLen(params)) |i| {
+            const param = GuardedList.at(params, i);
+            if (!self.isListLocal(param)) continue;
+            if (self.shrinking_params.contains(join_id, @backingInt(param))) continue;
+            if (!try self.carriesLength(join_id, param)) try self.shrinking_params.put(join_id, @backingInt(param), {});
+        }
+    }
+
+    fn carriesLength(self: *Pass, join_id: JoinPointId, param: LocalId) ResourceError!bool {
+        const began = self.seeded_param_roots.get(join_id, @backingInt(param)) orelse return false;
+        const arriving = self.lookup(param) orelse return false;
+        if (self.rootOf(arriving.node) == self.rootOf(began)) return true;
+        const began_len = self.len_terms.get(self.rootOf(began)) orelse return false;
+        const arriving_len = self.len_terms.get(self.rootOf(arriving.node)) orelse return false;
+        const assumed = self.proof_assumed;
+        defer self.proof_assumed = assumed;
+        return try self.proveLe(began_len, arriving_len, 0) and self.query_used == 0;
+    }
+
+    /// Record which locals the statements in loop `join_id`'s body define,
+    /// and which the statements on its cycle read. The loop encloses no
+    /// other loop, so its cycle is the statements whose innermost cycle is
+    /// its own.
+    fn ensureBodyLocals(self: *Pass, join_id: JoinPointId) ResourceError!void {
+        if ((try self.body_locals_ready.getOrPut(join_id)).found_existing) return;
+        const join_stmt = self.join_stmts.get(join_id) orelse return;
+        const body = self.store.getCFStmtImmediate(join_stmt).join.body;
+        {
+            var defs = try BodyClone.countReachableDefsWithScratch(self.store, body, self.analysis);
+            defer defs.deinit();
+            var it = defs.counts.iterator();
+            while (it.next()) |entry| {
+                if (entry.value_ptr.* != 0) try self.body_defined.put(entry.key_ptr.*, @backingInt(join_id), {});
+            }
+        }
+        const CycleReads = struct {
+            pass: *Pass,
+            join: u32,
+            failure: ?ResourceError = null,
+
+            fn note(reads: *@This(), local: LocalId) void {
+                reads.pass.cycle_read.put(local, reads.join, {}) catch |err| {
+                    reads.failure = err;
+                };
+            }
+        };
+        var reads = CycleReads{ .pass = self, .join = @backingInt(join_id) };
+        var walk = try BodyClone.ReachableStmts.initWithScratch(self.store, body, self.analysis);
+        defer walk.deinit();
+        while (try walk.next()) |stmt| {
+            const innermost = self.cycle_of.get(stmt) orelse continue;
+            if (innermost != join_id) continue;
+            BodyClone.forEachStmtRead(self.store, self.store.getCFStmt(stmt), &reads, CycleReads.note);
+            if (reads.failure) |err| return err;
+        }
+    }
+
+    /// A local that, read where loop `join_id` is entered, holds the value
+    /// `local` holds wherever the loop's cycle reads it; null when there is
+    /// none. A local nothing in the body defines is its own answer, as is a
+    /// parameter the loop never assigns. A single-assignment alias defined
+    /// in the body reads its source during the pass, so the source answers
+    /// for it.
+    ///
+    /// The answer is a local the loop's cycle reads. LIR initializes a
+    /// local on every path to a read, and every entry reaches the cycle, so
+    /// the local is initialized at every entry. It is also live there, so a
+    /// read at the entry does not keep its value alive past a use that
+    /// would otherwise have been its last.
+    fn loopEntryLocal(self: *Pass, join_id: JoinPointId, local: LocalId) ResourceError!?LocalId {
+        try self.ensureBodyLocals(join_id);
+        var current = local;
+        var steps: usize = 0;
+        while (self.body_defined.contains(current, @backingInt(join_id))) : (steps += 1) {
+            if (self.isJoinParam(join_id, current)) {
+                if (self.joinAssigns(join_id, current)) return null;
+                break;
+            }
+            if (steps == self.alias_of.count() or !self.isSingleAssign(current)) return null;
+            current = self.alias_of.get(current) orelse return null;
+        }
+        if (!self.cycle_read.contains(current, @backingInt(join_id))) return null;
+        // A local behind an initialization condition, or one whose value
+        // needs a descriptor, is not the guard's to read.
+        if (self.uninit_locals.contains(current)) return null;
+        if (self.store.getLocal(current).dyn != null) return null;
+        return current;
+    }
+
+    /// Whether the list `local` holds on the current path has length term
+    /// `term`.
+    fn measures(self: *const Pass, local: LocalId, term: NodeId) bool {
+        const binding = self.lookup(local) orelse return false;
+        const have = self.len_terms.get(self.rootOf(binding.node)) orelse return false;
+        return have == term;
+    }
+
+    /// Whether `local` holds exactly `root`'s value on the current path.
+    fn holdsExactly(self: *const Pass, local: LocalId, root: NodeId) bool {
+        const binding = self.lookup(local) orelse return false;
+        const node = self.nodes.items[binding.node];
+        return node.root == root and node.off_lo == 0 and node.off_hi == 0;
+    }
+
+    /// The list whose length `root` is throughout loop `join_id`, when the
+    /// loop's entry can measure it.
+    fn hoistLengthOf(self: *Pass, join_id: JoinPointId, root: NodeId) ResourceError!?struct { list: LocalId, carried: bool } {
+        if (self.dyn_len_terms.contains(root)) return null;
+        // The names the term goes by: the local it was last read from, and
+        // the local it was first read from.
+        const names = [_]?LocalId{ self.len_readers.get(root), self.len_roots.get(root), self.path_len_roots.get(root) };
+        for (names) |name| {
+            const local = name orelse continue;
+            if (!self.measures(local, root)) continue;
+            if (try self.loopEntryLocal(join_id, local)) |entry| return .{ .list = entry, .carried = false };
+        }
+        // The length of the list a parameter held when this pass began.
+        const join_stmt = self.join_stmts.get(join_id) orelse return null;
+        const params = self.store.getLocalSpan(self.store.getCFStmtImmediate(join_stmt).join.params);
+        for (0..GuardedList.borrowLen(params)) |i| {
+            const param = GuardedList.at(params, i);
+            if (!self.isListLocal(param)) continue;
+            const began = self.seeded_param_roots.get(join_id, @backingInt(param)) orelse continue;
+            const term = self.len_terms.get(self.rootOf(began)) orelse continue;
+            if (term != root) continue;
+            try self.ensureBodyLocals(join_id);
+            if (!self.cycle_read.contains(param, @backingInt(join_id))) return null;
+            if (self.uninit_locals.contains(param) or self.store.getLocal(param).dyn != null) return null;
+            return .{ .list = param, .carried = self.joinAssigns(join_id, param) };
+        }
+        return null;
+    }
+
+    /// The integer local whose value `root` is throughout loop `join_id`,
+    /// when the loop's entry can read it.
+    fn hoistValueOf(self: *Pass, join_id: JoinPointId, root: NodeId) ResourceError!?LocalId {
+        const names = [_]?LocalId{ self.exact_ints.get(root), self.value_roots.get(root), self.path_value_roots.get(root) };
+        for (names) |name| {
+            const local = name orelse continue;
+            if (!self.holdsExactly(local, root)) continue;
+            if (try self.loopEntryLocal(join_id, local)) |entry| return entry;
+        }
+        const join_stmt = self.join_stmts.get(join_id) orelse return null;
+        const params = self.store.getLocalSpan(self.store.getCFStmtImmediate(join_stmt).join.params);
+        for (0..GuardedList.borrowLen(params)) |i| {
+            const param = GuardedList.at(params, i);
+            if (!self.holdsExactly(param, root)) continue;
+            if (try self.loopEntryLocal(join_id, param)) |entry| return entry;
+        }
+        return null;
+    }
+
+    /// Whether this round can still be the one whose demands are used.
+    /// Demands are read only at the fixpoint, which is a round that
+    /// rewrites nothing, defers nothing and seeds no assumption, so a round
+    /// that has already done one of those need not look for tests.
+    fn roundMayBeFixpoint(self: *const Pass) bool {
+        return self.rewrites == 0 and !self.deferred_rewrites and !self.live_pending;
+    }
+
+    /// Checked arithmetic no fact proves exact: ask for the test that
+    /// would. `a + b` fits its type when `a` is at most a literal `ceiling`
+    /// and `b` at most `max - ceiling`, so with a literal bound on one
+    /// operand from the path's facts, the test bounds a loop-invariant
+    /// value at or above the other.
+    ///
+    /// A checked multiplication asks the same way: `a * b` fits when `a`
+    /// is at most `ceiling` and `b` at most `max / ceiling`. A ceiling of
+    /// zero or one needs no test, since the product is then at most `b`.
+    ///
+    /// A checked subtraction `a - b` is exact when `b <= a`, which is a
+    /// claim like a comparison's. It asks for the test of a loop-invariant
+    /// value at or above `b` against one at or below `a`.
+    fn noteOverflowDemand(self: *Pass, stmt: CFStmtId, operation: CheckedArithmetic.Operation, lhs: NodeId, rhs: NodeId, max: i128) ResourceError!void {
+        if (!self.roundMayBeFixpoint()) return;
+        const join_id = self.hoistLoopOf(stmt) orelse return;
+        const used = self.query_used;
+        defer self.query_used = used;
+        switch (operation) {
+            .add, .mul => {
+                if (try self.noteCeilingDemand(join_id, operation, lhs, rhs, max)) return;
+                _ = try self.noteCeilingDemand(join_id, operation, rhs, lhs, max);
+            },
+            .sub => _ = try self.noteClaimDemand(join_id, rhs, lhs, 0, .values),
+        }
+    }
+
+    /// Ask for the limit test that keeps `bounded + other` or
+    /// `bounded * other` within `max`, with `bounded` the operand the facts
+    /// give a literal ceiling. Returns whether one was asked for.
+    fn noteCeilingDemand(self: *Pass, join_id: JoinPointId, operation: CheckedArithmetic.Operation, bounded_id: NodeId, other_id: NodeId, max: i128) ResourceError!bool {
+        const bounded = self.nodes.items[bounded_id];
+        self.work.demand_walks += 1;
+        try self.relaxFresh(bounded.root, .forward);
+        // The ceiling comes from a value whose own range ends below the
+        // type's highest value: a literal, a length, a masked or narrower
+        // value. A bound by a value that can itself be the highest value
+        // says only that the operand is not, which leaves a limit almost
+        // no step passes.
+        var ceiling: i128 = max;
+        {
+            var it = self.query_best.iterator();
+            while (it.next()) |entry| {
+                const hi = self.nodes.items[entry.key_ptr.*].hi;
+                if (hi >= max) continue;
+                ceiling = @min(ceiling, clampSlack(hi + entry.value_ptr.c + bounded.off_hi));
+            }
+        }
+        if (ceiling < 0 or ceiling >= max) return false;
+        const room: i128 = switch (operation) {
+            .add => max - ceiling,
+            .mul => if (ceiling < 2) return false else @divFloor(max, ceiling),
+            .sub => unreachable, // noteOverflowDemand asks a ceiling demand only of sums and products
+        };
+
+        // Loop-invariant values at or above the other operand:
+        // `other <= value(root) + c`.
+        const other = self.nodes.items[other_id];
+        var values: [hoist_term_cap]HoistValue = undefined;
+        var values_len: usize = 0;
+        self.work.demand_walks += 1;
+        try self.relaxFresh(other.root, .forward);
+        {
+            var it = self.query_best.iterator();
+            while (it.next()) |entry| {
+                const root = self.nodes.items[entry.key_ptr.*];
+                if (root.lo == root.hi) continue;
+                const value_base: HoistBase = value_base: {
+                    if (try self.hoistValueOf(join_id, entry.key_ptr.*)) |local| break :value_base .{ .local = local };
+                    const term = (try self.hoistLengthOf(join_id, entry.key_ptr.*)) orelse continue;
+                    if (term.carried) continue;
+                    break :value_base .{ .length = term.list };
+                };
+                const found: HoistValue = .{ .base = value_base, .root = entry.key_ptr.*, .c = entry.value_ptr.c + other.off_hi };
+                for (values[0..values_len]) |*have| {
+                    if (std.meta.eql(have.base, found.base)) {
+                        if (found.c < have.c) have.* = found;
+                        break;
+                    }
+                } else if (values_len < hoist_term_cap) {
+                    values[values_len] = found;
+                    values_len += 1;
+                }
+            }
+        }
+        std.mem.sortUnstable(HoistValue, values[0..values_len], {}, hoistValueBefore);
+        // A value's test is `value + c <= room`. One test implies
+        // another when the other's value and slack are at most its own;
+        // the operation asks for the weakest, the first of those that
+        // imply each other.
+        for (values[0..values_len], 0..) |candidate, index| {
+            var weakest = true;
+            for (values[0..values_len], 0..) |alternative, alternative_index| {
+                if (alternative_index == index) continue;
+                if (!try self.proveLeQuery(alternative.root, candidate.root, candidate.c - alternative.c)) continue;
+                if (alternative_index < index or !try self.proveLeQuery(candidate.root, alternative.root, alternative.c - candidate.c)) {
+                    weakest = false;
+                    break;
+                }
+            }
+            if (!weakest) continue;
+            const limit = room - candidate.c;
+            // A limit the value's own range already exceeds admits no
+            // entry.
+            if (self.nodes.items[candidate.root].lo > limit) continue;
+            if (try self.addHoistDemand(.{
+                .join = join_id,
+                .against = .limit,
+                .base = candidate.base,
+                .c = limit,
+            })) return true;
+        }
+        return false;
+    }
+
+    /// An ordering comparison no fact decides: collect the length tests
+    /// that would decide it either way.
+    fn noteHoistDemands(self: *Pass, stmt: CFStmtId, op: PredOp, a: NodeId, b: NodeId) ResourceError!void {
+        // A comparison's test compares against a length, and a procedure
+        // that has measured none has none to compare against.
+        if (!self.roundMayBeFixpoint() or self.len_terms.count() == 0) return;
+        const join_id = self.hoistLoopOf(stmt) orelse return;
+        self.work.demand_queries += 1;
+        // The claim that makes the comparison hold, then the one that makes
+        // it fail, each as `x <= y + m`.
+        const claims: [2]struct { x: NodeId, y: NodeId, m: i128 } = switch (op) {
+            .lt => .{ .{ .x = a, .y = b, .m = -1 }, .{ .x = b, .y = a, .m = 0 } },
+            .lte => .{ .{ .x = a, .y = b, .m = 0 }, .{ .x = b, .y = a, .m = -1 } },
+            .gt => .{ .{ .x = b, .y = a, .m = -1 }, .{ .x = a, .y = b, .m = 0 } },
+            .gte => .{ .{ .x = b, .y = a, .m = 0 }, .{ .x = a, .y = b, .m = -1 } },
+            .eq, .ne => return,
+        };
+        const used = self.query_used;
+        defer self.query_used = used;
+        // One test per comparison: either outcome decides it.
+        for (claims) |claim| {
+            if (try self.noteClaimDemand(join_id, claim.x, claim.y, claim.m, .lengths)) break;
+        }
+    }
+
+    /// What may stand on the right of a claim's test: only a list's length,
+    /// or any value the path's facts put at or below the claim's right
+    /// side (a length, an integer local, a literal).
+    const ClaimFloors = enum { lengths, values };
+
+    /// Keep `found` among `floors`, one per thing compared against: the
+    /// one that puts the claim's right side highest.
+    fn keepFloor(self: *const Pass, floors: *[hoist_term_cap]HoistFloor, len: *usize, found: HoistFloor) void {
+        for (floors[0..len.*]) |*have| {
+            if (!std.meta.eql(have.against, found.against)) continue;
+            const closer = switch (found.against) {
+                .limit => found.c - self.nodes.items[found.root].lo < have.c - self.nodes.items[have.root].lo,
+                .length, .value => found.c < have.c,
+            };
+            if (closer) have.* = found;
+            return;
+        }
+        if (len.* == hoist_term_cap) return;
+        floors[len.*] = found;
+        len.* += 1;
+    }
+
+    /// Ask for the one test that makes `x <= y + m` hold, if a test of
+    /// `floors` can. Returns whether one was asked for.
+    fn noteClaimDemand(self: *Pass, join_id: JoinPointId, x_id: NodeId, y_id: NodeId, m: i128, floors: ClaimFloors) ResourceError!bool {
+        // Floors at or below `y`: `root <= y.root + c` puts the root at
+        // most `c - y.off_lo` above `y`.
+        self.work.demand_walks += 1;
+        const y = self.nodes.items[y_id];
+        var lengths: [hoist_term_cap]HoistFloor = undefined;
+        var lengths_len: usize = 0;
+        try self.relaxFresh(y.root, .backward);
+        {
+            var it = self.query_best.iterator();
+            while (it.next()) |entry| {
+                const root = entry.key_ptr.*;
+                const c = entry.value_ptr.c - y.off_lo;
+                switch (floors) {
+                    .lengths => {},
+                    .values => {
+                        // A value's least value, less its distance above
+                        // `y`, is a literal at or below `y`, which folds
+                        // into the slack. Zero is at or below everything
+                        // and says nothing.
+                        if (self.nodes.items[root].lo - c > 0) self.keepFloor(&lengths, &lengths_len, .{ .against = .limit, .root = root, .c = c });
+                        if (self.nodes.items[root].lo == self.nodes.items[root].hi) continue;
+                        if (try self.hoistValueOf(join_id, root)) |local| {
+                            self.keepFloor(&lengths, &lengths_len, .{ .against = .{ .value = local }, .root = root, .c = c });
+                            continue;
+                        }
+                    },
+                }
+                const term = (try self.hoistLengthOf(join_id, root)) orelse continue;
+                self.keepFloor(&lengths, &lengths_len, .{ .against = .{ .length = .{ .list = term.list, .carried = term.carried } }, .root = root, .c = c });
+            }
+        }
+        if (lengths_len == 0) return false;
+
+        // Values at or above `x`: `x.root <= root + c` puts `x` at most
+        // `c + x.off_hi` above the value. A literal's value folds into the
+        // slack, so every literal is the one constant base.
+        const x = self.nodes.items[x_id];
+        var values: [hoist_term_cap]HoistValue = undefined;
+        var values_len: usize = 0;
+        self.work.demand_walks += 1;
+        try self.relaxFresh(x.root, .forward);
+        {
+            var it = self.query_best.iterator();
+            while (it.next()) |entry| {
+                const root = self.nodes.items[entry.key_ptr.*];
+                const c = entry.value_ptr.c + x.off_hi;
+                const base: HoistBase = base: {
+                    if (root.lo == root.hi) break :base .constant;
+                    if (try self.hoistValueOf(join_id, entry.key_ptr.*)) |local| break :base .{ .local = local };
+                    const term = (try self.hoistLengthOf(join_id, entry.key_ptr.*)) orelse continue;
+                    if (term.carried) continue;
+                    break :base .{ .length = term.list };
+                };
+                const found: HoistValue = .{ .base = base, .root = entry.key_ptr.*, .c = c };
+                for (values[0..values_len]) |*have| {
+                    if (std.meta.eql(have.base, found.base)) {
+                        if (self.nodes.items[found.root].lo + found.c < self.nodes.items[have.root].lo + have.c) have.* = found;
+                        break;
+                    }
+                } else if (values_len < hoist_term_cap) {
+                    values[values_len] = found;
+                    values_len += 1;
+                }
+            }
+        }
+
+        // Any one pairing of a floor with a value decides the claim, so
+        // the claim asks for one: the first floor, in the order of
+        // `hoistFloorBefore`, that has a test worth asking, and for that
+        // floor the weakest test, since a test that implies another holds
+        // for fewer entries than the one it implies.
+        std.mem.sortUnstable(HoistFloor, lengths[0..lengths_len], {}, hoistFloorBefore);
+        std.mem.sortUnstable(HoistValue, values[0..values_len], {}, hoistValueBefore);
+        for (lengths[0..lengths_len]) |length| {
+            // `value(value.root) <= value(length.root) + c` is a value's
+            // test. One both of whose sides are the same value is decided
+            // already, as is one the path's facts refute: a pass that
+            // reaches this comparison then never runs in the copy.
+            var tests: [hoist_term_cap]HoistValue = undefined;
+            var tests_len: usize = 0;
+            for (values[0..values_len]) |value| {
+                if (value.root == length.root) continue;
+                // Two literals have nothing to test.
+                if (value.base == .constant and length.against == .limit) continue;
+                const c = clampSlack(m - value.c - length.c);
+                if (try self.proveLeQuery(length.root, value.root, -c - 1)) continue;
+                // A limit the value's own range already exceeds admits no
+                // entry.
+                if (length.against == .limit and self.nodes.items[value.root].lo > c + self.nodes.items[length.root].lo) continue;
+                tests[tests_len] = .{ .base = value.base, .root = value.root, .c = c };
+                tests_len += 1;
+            }
+            // A test `i` implies a test `j` when `j`'s value is at most
+            // `i`'s shifted by the difference of their slacks. Among tests
+            // that imply each other the first stands.
+            for (tests[0..tests_len], 0..) |candidate, index| {
+                var weakest = true;
+                for (tests[0..tests_len], 0..) |other, other_index| {
+                    if (other_index == index) continue;
+                    if (!try self.proveLeQuery(other.root, candidate.root, other.c - candidate.c)) continue;
+                    if (other_index < index or !try self.proveLeQuery(candidate.root, other.root, candidate.c - other.c)) {
+                        weakest = false;
+                        break;
+                    }
+                }
+                if (!weakest) continue;
+                // A literal on either side folds its value into the slack.
+                var slack = candidate.c;
+                if (candidate.base == .constant) slack -= self.nodes.items[candidate.root].lo;
+                if (length.against == .limit) slack += self.nodes.items[length.root].lo;
+                if (try self.addHoistDemand(.{
+                    .join = join_id,
+                    .against = length.against,
+                    .base = candidate.base,
+                    .c = slack,
+                })) return true;
+            }
+        }
+        return false;
+    }
+
+    fn hoistFloorBefore(_: void, a: HoistFloor, b: HoistFloor) bool {
+        return hoistAgainstOrder(a.against) < hoistAgainstOrder(b.against);
+    }
+
+    /// Integer locals, then lengths the loop leaves alone, then lengths it
+    /// carries, each by local, then a literal: a comparison the program
+    /// wrote against a value says more than the least that value can be.
+    fn hoistAgainstOrder(against: HoistAgainst) u64 {
+        return switch (against) {
+            .value => |local| @backingInt(local),
+            .length => |length| (@as(u64, if (length.carried) 2 else 1) << 32) + @backingInt(length.list),
+            .limit => @as(u64, 3) << 32,
+        };
+    }
+
+    fn hoistValueBefore(_: void, a: HoistValue, b: HoistValue) bool {
+        return hoistBaseOrder(a.base) < hoistBaseOrder(b.base);
+    }
+
+    /// Record a test a comparison asks for. Returns whether the test is one
+    /// a guard can make.
+    fn addHoistDemand(self: *Pass, asked: HoistDemand) ResourceError!bool {
+        var demand = asked;
+        switch (demand.against) {
+            .limit => {},
+            .length => {},
+            .value => |local| {
+                switch (self.localLayout(local)) {
+                    .u8, .u16, .u32, .u64 => {},
+                    .bool, .str, .i8, .i16, .i32, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => return false,
+                    _ => return false,
+                }
+                // `value + c` could pass the type's highest value for a
+                // slack above zero, so the test asked is the one without
+                // it, which implies the one wanted.
+                demand.c = @min(demand.c, 0);
+            },
+        }
+        if (demand.against == .limit) {
+            // A limit below zero admits nothing, and the base is compared
+            // as a `U64`.
+            if (std.math.cast(u64, demand.c) == null) return false;
+            switch (demand.base) {
+                .constant => return false,
+                .local => |local| switch (self.localLayout(local)) {
+                    .u8, .u16, .u32, .u64 => {},
+                    .bool, .str, .i8, .i16, .i32, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => return false,
+                    _ => return false,
+                },
+                .length => {},
+            }
+        } else switch (demand.base) {
+            // A length of zero or less is no test, and no list is `2^63`
+            // long.
+            .constant => if (demand.c >= 0 or -demand.c > std.math.maxInt(i64)) return false,
+            .local => |local| {
+                if (demand.c > hoist_offset_cap or -demand.c > hoist_offset_cap) return false;
+                switch (self.localLayout(local)) {
+                    .u8, .u16, .u32, .u64 => {},
+                    .bool, .str, .i8, .i16, .i32, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => return false,
+                    _ => return false,
+                }
+            },
+            .length => if (demand.c > hoist_offset_cap or -demand.c > hoist_offset_cap) return false,
+        }
+        for (self.hoist_demands.items) |*have| {
+            if (have.join == demand.join and std.meta.eql(have.against, demand.against) and std.meta.eql(have.base, demand.base)) {
+                have.c = @min(have.c, demand.c);
+                return true;
+            }
+        }
+        if (self.hoist_demands.items.len == hoist_demand_cap) return false;
+        try self.hoist_demands.append(self.allocator, demand);
+        return true;
+    }
+
+    fn hoistBaseOrder(base: HoistBase) u64 {
+        return switch (base) {
+            .constant => 0,
+            .local => |local| (@as(u64, @backingInt(local)) << 1) + 1,
+            .length => |list| (@as(u64, @backingInt(list)) << 1) + 2,
+        };
+    }
+
+    fn hoistDemandBefore(_: void, a: HoistDemand, b: HoistDemand) bool {
+        if (a.join != b.join) return @backingInt(a.join) < @backingInt(b.join);
+        const a_against = hoistAgainstOrder(a.against);
+        const b_against = hoistAgainstOrder(b.against);
+        if (a_against != b_against) return a_against < b_against;
+        return hoistBaseOrder(a.base) < hoistBaseOrder(b.base);
+    }
+
+    /// Guard every loop the round's demands qualify. Returns whether any
+    /// loop was guarded.
+    fn hoistLengthTests(self: *Pass, proc_body: CFStmtId) ResourceError!bool {
+        // A carried list some back edge may shorten keeps no bound.
+        var kept: usize = 0;
+        for (self.hoist_demands.items) |demand| {
+            switch (demand.against) {
+                .length => |length| if (length.carried and self.shrinking_params.contains(demand.join, @backingInt(length.list))) continue,
+                .limit, .value => {},
+            }
+            self.hoist_demands.items[kept] = demand;
+            kept += 1;
+        }
+        self.hoist_demands.shrinkRetainingCapacity(kept);
+        if (kept == 0) return false;
+        // One demand per (loop, right side, base), so the order is total.
+        std.mem.sortUnstable(HoistDemand, self.hoist_demands.items, {}, hoistDemandBefore);
+        var start: usize = 0;
+        while (start < kept) {
+            var end = start + 1;
+            while (end < kept and self.hoist_demands.items[end].join == self.hoist_demands.items[start].join) end += 1;
+            try self.guardLoop(proc_body, self.hoist_demands.items[start..end]);
+            start = end;
+        }
+        self.hoist_demands.clearRetainingCapacity();
+        return true;
+    }
+
+    fn hoistLocal(self: *Pass, layout_idx: layout_mod.Idx) ResourceError!LocalId {
+        const local = try self.store.addLocal(.{ .layout_idx = layout_idx });
+        try self.new_locals.append(self.allocator, local);
+        return local;
+    }
+
+    fn hoistLiteral(self: *Pass, target: LocalId, value: i128, next: CFStmtId, origin: LIR.StmtOrigin) ResourceError!CFStmtId {
+        return try self.store.addCFStmt(.{ .assign_literal = .{
+            .target = target,
+            .value = .{ .i128_literal = try self.store.addStmtRow(LIR.I128Literal, .{ .value = value, .layout_idx = .u64 }) },
+            .next = next,
+        } }, origin);
+    }
+
+    fn hoistSwitch(self: *Pass, cond: LocalId, holds: CFStmtId, loop_id: JoinPointId, origin: LIR.StmtOrigin) ResourceError!CFStmtId {
+        const fails = try self.store.addCFStmt(.{ .jump = .{ .target = loop_id } }, origin);
+        const branches = try self.store.addCFSwitchBranches(&.{.{ .value = 1, .body = holds }});
+        const test_switch = try self.store.addCFStmt(.{ .switch_stmt = .{
+            .cond = cond,
+            .branches = branches,
+            .default_branch = fails,
+            .continuation = null,
+        } }, origin);
+        try self.guard_switches.put(test_switch, {});
+        return test_switch;
+    }
+
+    /// A test's base as a `U64` local, and the statement that makes it one;
+    /// null for a literal base.
+    const HoistWide = struct { local: LocalId, op: ?LIR.LowLevel, source: LocalId };
+
+    fn hoistWide(self: *Pass, base: HoistBase) ResourceError!?HoistWide {
+        return switch (base) {
+            .constant => null,
+            .local => |local| switch (self.localLayout(local)) {
+                .u8 => .{ .local = try self.hoistLocal(.u64), .op = .u8_to_u64, .source = local },
+                .u16 => .{ .local = try self.hoistLocal(.u64), .op = .u16_to_u64, .source = local },
+                .u32 => .{ .local = try self.hoistLocal(.u64), .op = .u32_to_u64, .source = local },
+                .u64 => .{ .local = local, .op = null, .source = local },
+                .bool, .str, .i8, .i16, .i32, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => unreachable, // addHoistDemand admits only unsigned bases up to 64 bits
+                _ => unreachable, // addHoistDemand admits only unsigned bases up to 64 bits
+            },
+            .length => |list| .{ .local = try self.hoistLocal(.u64), .op = .list_len, .source = list },
+        };
+    }
+
+    /// The statements of one limit test: continue at `holds` when
+    /// `base <= c` and enter the loop itself otherwise.
+    fn emitLimitTest(self: *Pass, test_demand: HoistDemand, holds: CFStmtId, origin: LIR.StmtOrigin) ResourceError!CFStmtId {
+        const fits = try self.hoistLocal(.bool);
+        const limit = try self.hoistLocal(.u64);
+        const wide = (try self.hoistWide(test_demand.base)) orelse unreachable; // addHoistDemand admits no literal base for a limit test
+        var head = try self.hoistSwitch(fits, holds, test_demand.join, origin);
+        head = try self.store.addLowLevelStmt(fits, .num_is_lte, &.{ wide.local, limit }, head, origin);
+        head = try self.hoistLiteral(limit, test_demand.c, head, origin);
+        if (wide.op) |op| head = try self.store.addLowLevelStmt(wide.local, op, &.{wide.source}, head, origin);
+        return head;
+    }
+
+    /// The statements of one test: continue at `holds` when the test holds
+    /// and enter the loop itself otherwise. Against a length or a value the
+    /// test is `base <= right + c`, with `right` read into `len`.
+    fn emitLengthTest(self: *Pass, test_demand: HoistDemand, holds: CFStmtId, origin: LIR.StmtOrigin) ResourceError!CFStmtId {
+        const right: HoistWide = switch (test_demand.against) {
+            .limit => return self.emitLimitTest(test_demand, holds, origin),
+            .length => |length| .{ .local = try self.hoistLocal(.u64), .op = .list_len, .source = length.list },
+            .value => |local| (try self.hoistWide(.{ .local = local })) orelse unreachable, // a local base always has a `U64` form
+        };
+        const len = right.local;
+        const fits = try self.hoistLocal(.bool);
+        var head = try self.hoistSwitch(fits, holds, test_demand.join, origin);
+        const wide = try self.hoistWide(test_demand.base);
+        if (wide) |base| {
+            if (test_demand.c == 0) {
+                head = try self.store.addLowLevelStmt(fits, .num_is_lte, &.{ base.local, len }, head, origin);
+            } else if (test_demand.c > 0) {
+                // `base <= len + c`: only a length has a slack above zero,
+                // a length is below `2^63`, and `c` is small, so the sum
+                // is exact.
+                const slack = try self.hoistLocal(.u64);
+                const reach = try self.hoistLocal(.u64);
+                head = try self.store.addLowLevelStmt(fits, .num_is_lte, &.{ base.local, reach }, head, origin);
+                head = try self.store.addLowLevelStmt(reach, .num_int_add_wrap, &.{ len, slack }, head, origin);
+                head = try self.hoistLiteral(slack, test_demand.c, head, origin);
+            } else {
+                // `base + n <= len`: `n <= len` is tested first, so
+                // `len - n` is exact.
+                const margin = try self.hoistLocal(.u64);
+                const room = try self.hoistLocal(.u64);
+                const has_margin = try self.hoistLocal(.bool);
+                head = try self.store.addLowLevelStmt(fits, .num_is_lte, &.{ base.local, room }, head, origin);
+                head = try self.store.addLowLevelStmt(room, .num_int_sub_wrap, &.{ len, margin }, head, origin);
+                head = try self.hoistSwitch(has_margin, head, test_demand.join, origin);
+                head = try self.store.addLowLevelStmt(has_margin, .num_is_lte, &.{ margin, len }, head, origin);
+                head = try self.hoistLiteral(margin, -test_demand.c, head, origin);
+            }
+            if (base.op) |op| head = try self.store.addLowLevelStmt(base.local, op, &.{base.source}, head, origin);
+        } else {
+            const least = try self.hoistLocal(.u64);
+            head = try self.store.addLowLevelStmt(fits, .num_is_lte, &.{ least, len }, head, origin);
+            head = try self.hoistLiteral(least, -test_demand.c, head, origin);
+        }
+        if (right.op) |op| head = try self.store.addLowLevelStmt(len, op, &.{right.source}, head, origin);
+        return head;
+    }
+
+    /// Guard one loop with `tests`, all of which name it: see "Hoisted
+    /// length tests".
+    fn guardLoop(self: *Pass, proc_body: CFStmtId, tests: []const HoistDemand) ResourceError!void {
+        const loop_id = tests[0].join;
+        const join_stmt = self.join_stmts.get(loop_id).?;
+        const join = self.store.getCFStmtImmediate(join_stmt).join;
+        var origin = self.store.stmtOrigin(join_stmt);
+        origin.kind = .range_prove;
+
+        // What the loop runs only after it has exited stays out of the copy:
+        // both versions continue into the same statements.
+        var exits = std.ArrayList(BodyClone.LoopExit).empty;
+        defer exits.deinit(self.allocator);
+        try BodyClone.shareLoopExits(self.store, join, proc_body, &self.joins.next_join_point, self.analysis, self.allocator, &exits, &self.new_locals, .range_prove);
+
+        const copy_id = self.joins.freshJoinPoint();
+        const guard_id = self.joins.freshJoinPoint();
+        const copy_stmt = try BodyClone.cloneLoop(self.store, join, copy_id, proc_body, &self.joins.next_join_point, self.analysis, self.allocator, &self.new_locals, exits.items, origin);
+        var head = copy_stmt;
+        var index = tests.len;
+        while (index > 0) {
+            index -= 1;
+            head = try self.emitLengthTest(tests[index], head, origin);
+        }
+
+        // Every jump to the loop from its remainder is an entry.
+        self.scratch.clearRetainingCapacity();
+        {
+            var walk = try BodyClone.ReachableStmts.initWithScratch(self.store, join.remainder, self.analysis);
+            defer walk.deinit();
+            while (try walk.next()) |stmt| {
+                const cf = self.store.getCFStmtImmediate(stmt);
+                if (cf.* == .jump and cf.jump.target == loop_id) try self.scratch.append(self.allocator, stmt);
+            }
+        }
+        for (self.scratch.items) |stmt| self.store.getCFStmtPtr(stmt).jump.target = guard_id;
+        self.scratch.clearRetainingCapacity();
+
+        const guard = try self.store.addCFStmt(.{ .join = .{
+            .id = guard_id,
+            .params = try self.store.addLocalSpan(&.{}),
+            .body = head,
+            .remainder = join.remainder,
+        } }, origin);
+        // The exits are declared around the loop and its guard, so the loop
+        // moves under them and the outermost declaration takes its place.
+        var loop_stmt = join_stmt;
+        if (exits.items.len == 0) {
+            self.store.getCFStmtPtr(join_stmt).join.remainder = guard;
+        } else {
+            var guarded = join;
+            guarded.remainder = guard;
+            loop_stmt = try self.store.addCFStmt(.{ .join = guarded }, self.store.stmtOrigin(join_stmt));
+            const outermost = exits.items[exits.items.len - 1];
+            const inner = try BodyClone.declareLoopExits(self.store, exits.items[0 .. exits.items.len - 1], loop_stmt, origin);
+            try self.store.replaceCFStmt(join_stmt, .{ .join = .{
+                .id = outermost.id,
+                .params = outermost.params,
+                .body = outermost.body,
+                .remainder = inner,
+            } }, origin);
+        }
+        self.work.guards += 1;
+        try self.hoisted_joins.put(loop_id, {});
+        try self.hoisted_joins.put(copy_id, {});
+        try self.guard_trials.append(self.allocator, .{
+            .loop_id = loop_id,
+            .guard_id = guard_id,
+            .loop_stmt = loop_stmt,
+            .copy_stmt = copy_stmt,
+            .remainder = join.remainder,
+        });
+    }
+
+    /// The checks left in a loop body: its ordering comparisons, and the
+    /// additions, subtractions and multiplications that crash on overflow
+    /// or ask whether they overflow.
+    fn remainingChecks(self: *Pass, body: CFStmtId) ResourceError!usize {
+        var count: usize = 0;
+        var walk = try BodyClone.ReachableStmts.initWithScratch(self.store, body, self.analysis);
+        defer walk.deinit();
+        while (try walk.next()) |stmt| {
+            const cf = self.store.getCFStmtImmediate(stmt);
+            if (cf.* != .assign_low_level) continue;
+            const op = cf.assign_low_level.op;
+            if (op == .num_is_lt or op == .num_is_lte or op == .num_is_gt or op == .num_is_gte) {
+                count += 1;
+            } else if (CheckedArithmetic.classify(op)) |entry| switch (entry.mode) {
+                .crash_on_overflow, .overflows => count += 1,
+                .wrap, .proven_cannot_overflow => {},
+            };
+        }
+        return count;
+    }
+
+    /// Confirm the guards made at the last fixpoint now that the rounds
+    /// since have proved what they can from them. The loop is proved as it
+    /// was before its guard, so its copy holds fewer ordering comparisons
+    /// exactly when the guard's test decided one. A guard whose copy lost
+    /// none is withdrawn: the loop's entries return to the loop, which
+    /// leaves the guard and the copy unreachable. Returns whether any
+    /// guard was withdrawn.
+    fn settleGuards(self: *Pass) ResourceError!bool {
+        var withdrew = false;
+        for (self.guard_trials.items) |trial| {
+            const loop_body = self.store.getCFStmtImmediate(trial.loop_stmt).join.body;
+            const copy_body = self.store.getCFStmtImmediate(trial.copy_stmt).join.body;
+            if (try self.remainingChecks(copy_body) < try self.remainingChecks(loop_body)) continue;
+            self.scratch.clearRetainingCapacity();
+            {
+                var walk = try BodyClone.ReachableStmts.initWithScratch(self.store, trial.remainder, self.analysis);
+                defer walk.deinit();
+                while (try walk.next()) |stmt| {
+                    const cf = self.store.getCFStmtImmediate(stmt);
+                    if (cf.* == .jump and cf.jump.target == trial.guard_id) try self.scratch.append(self.allocator, stmt);
+                }
+            }
+            for (self.scratch.items) |stmt| self.store.getCFStmtPtr(stmt).jump.target = trial.loop_id;
+            self.scratch.clearRetainingCapacity();
+            self.store.getCFStmtPtr(trial.loop_stmt).join.remainder = trial.remainder;
+            self.work.guards_withdrawn += 1;
+            withdrew = true;
+        }
+        self.guard_trials.clearRetainingCapacity();
+        return withdrew;
+    }
+
+    /// Debug builds only: a round that asks for another made one of the
+    /// one-way steps that bound the rounds. The persisted lists never
+    /// shrink, since a dropped item stays listed, so their total size
+    /// counts admissions.
+    fn assertRoundProgress(self: *Pass, persisted_size: *usize) void {
+        if (builtin.mode != .debug) return;
+        var size: usize = 0;
+        var bounds_it = self.loop_bounds.values();
+        while (bounds_it.next()) |stored| size += stored.len + stored.lower_len + stored.len_count;
+        var loop_facts_it = self.loop_facts.valueIterator();
+        while (loop_facts_it.next()) |facts| size += facts.len;
+        var merge_facts_it = self.merge_facts.valueIterator();
+        while (merge_facts_it.next()) |facts| size += facts.len;
+        var merge_env_it = self.merge_env.valueIterator();
+        while (merge_env_it.next()) |env| {
+            size += env.len;
+            for (env.items[0..env.len]) |entry| size += entry.len + entry.lower_len;
+        }
+        if (size < persisted_size.*) {
+            invariant("range_prove persisted lists shrank from {d} to {d} items", .{ persisted_size.*, size });
+        }
+        if (self.rewrites == 0 and size == persisted_size.* and self.invariant_moves == 0) {
+            invariant("range_prove asked for another round without rewriting, admitting persisted state, or resolving an assumed invariant", .{});
+        }
+        persisted_size.* = size;
     }
 
     fn enqueueRegion(self: *Pass, head: CFStmtId) ResourceError!void {
@@ -5472,6 +7127,7 @@ const Pass = struct {
     }
 
     fn walkRegion(self: *Pass, head: CFStmtId) ResourceError!void {
+        self.work.regions += 1;
         while (self.frames.pop()) |frame| {
             try self.rewindTo(frame.facts_len, frame.no_overflow_facts_len, frame.undo_len);
             if (frame.edge_fact) |fact| switch (fact) {
@@ -5492,6 +7148,7 @@ const Pass = struct {
                     break :walk;
                 }
                 if (self.visited.contains(current)) break :walk;
+                self.work.statements += 1;
                 self.grantStatementNodes(self.store.getCFStmtImmediate(current).*);
 
                 switch (self.store.getCFStmtImmediate(current).*) {
@@ -5538,18 +7195,6 @@ const Pass = struct {
                     .assign_call,
                     .assign_call_erased,
                     .assign_packed_erased_fn,
-                    .assign_boxy_desc_ref,
-                    .assign_boxy_dict_ref,
-                    .assign_boxy_box,
-                    .assign_boxy_record_update,
-                    .assign_boxy_unbox,
-                    .assign_boxy_adapt,
-                    .assign_boxy_inspect,
-                    .assign_boxy_eq,
-                    .assign_boxy_hash,
-                    .assign_boxy_tag,
-                    .assign_boxy_tag_payload,
-                    .assign_call_dict,
                     .assign_list,
                     => |s| {
                         try self.visited.put(current, {});
@@ -5564,6 +7209,11 @@ const Pass = struct {
                     inline .store_struct, .store_tag => |s| {
                         try self.visited.put(current, {});
                         try self.bindFresh(s.dest);
+                        current = s.next;
+                    },
+                    .dyn => |s| {
+                        try self.visited.put(current, {});
+                        if (s.target) |target| try self.bindFresh(target);
                         current = s.next;
                     },
                     inline .debug, .expect, .incref, .decref, .decref_if_initialized, .free => |s| {
@@ -5586,7 +7236,7 @@ const Pass = struct {
                         try self.pushFrame(s.uninitialized_branch, null);
                         break :walk;
                     },
-                    inline .str_match, .boxy_tag_match => |s| {
+                    inline .str_match => |s| {
                         try self.visited.put(current, {});
                         try self.pushFrame(s.on_match, null);
                         try self.pushFrame(s.on_miss, null);
@@ -5655,8 +7305,11 @@ const Pass = struct {
         const branches = self.store.getCFSwitchBranches(s.branches);
         const branch_count = GuardedList.borrowLen(branches);
 
+        // A hoisted test's failing edge enters the loop as written and
+        // states nothing, so that loop is proved exactly as it was before
+        // the guard and the guard can be withdrawn.
         var default_fact: ?EdgeFact = null;
-        if (binding != null and cond_is_bool and branch_count == 1) {
+        if (binding != null and cond_is_bool and branch_count == 1 and !self.guard_switches.contains(switch_stmt)) {
             const only = GuardedList.at(branches, 0);
             if (only.value == 1) {
                 default_fact = self.boolEdgeFact(binding.?, false, switch_stmt, s.default_branch);
@@ -5785,7 +7438,7 @@ const Pass = struct {
         const known_len: ?u64 = switch (value) {
             .bytes_literal => |lit| lit.len,
             .static_data => list_len,
-            .i64_literal, .i128_literal, .f64_literal, .f32_literal, .dec_literal, .str_literal, .proc_ref, .boxy_dynamic_num_literal, .boxy_dynamic_frac_literal => null,
+            .i64_literal, .i128_literal, .f64_literal, .f32_literal, .dec_literal, .str_literal, .proc_ref => null,
         };
         if (known_len) |len| {
             const list_node = try self.unknownFor(self.localLayout(target));
@@ -5808,7 +7461,7 @@ const Pass = struct {
                 const lit = self.store.stmtRow(lit_id);
                 break :blk_lit if (lit.value >= 0) lit.value else null;
             },
-            .f64_literal, .f32_literal, .dec_literal, .str_literal, .static_data, .bytes_literal, .proc_ref, .boxy_dynamic_num_literal, .boxy_dynamic_frac_literal => null,
+            .f64_literal, .f32_literal, .dec_literal, .str_literal, .static_data, .bytes_literal, .proc_ref => null,
         };
         if (literal) |v| {
             // A non-negative literal is the same number whatever its type,
@@ -5837,7 +7490,9 @@ const Pass = struct {
 
     fn modelLowLevel(self: *Pass, stmt: CFStmtId, s: anytype) ResourceError!void {
         const args = self.store.getLocalSpan(s.args);
-        const arg_count = GuardedList.borrowLen(args);
+        // An operation over a list of dynamic elements takes the element
+        // descriptor as a trailing argument after its value operands.
+        const arg_count = GuardedList.borrowLen(args) - @intFromBool(self.store.stmtRowOrDefault(s.extra).dyn_elem_desc);
 
         switch (s.op) {
             .simd_concat_shift_bytes => {
@@ -5871,12 +7526,17 @@ const Pass = struct {
                 if (arg_count == 1) {
                     const list_local = GuardedList.at(args, 0);
                     const root = self.rootOf(try self.valueOf(list_local));
+                    const reads_desc = self.store.stmtRowOrDefault(s.extra).dyn_elem_desc;
                     if (self.len_terms.get(root)) |len_node| {
+                        if (reads_desc) try self.dyn_len_terms.put(self.rootOf(len_node), {});
+                        try self.len_readers.put(len_node, list_local);
                         try self.bind(s.target, .{ .node = len_node });
                         return;
                     }
                     // List lengths fit a signed 64-bit count.
                     const len_node = try self.freshRoot(0, std.math.maxInt(i64));
+                    if (reads_desc) try self.dyn_len_terms.put(len_node, {});
+                    try self.len_readers.put(len_node, list_local);
                     try self.len_terms.put(root, len_node);
                     if (self.isSingleAssign(list_local)) {
                         try self.len_roots.put(len_node, self.stableLocalOf(list_local));
@@ -6090,6 +7750,7 @@ const Pass = struct {
             .str_static_small_word_eq,
             .str_static_small_word_caseless_eq,
             .str_concat,
+            .str_append,
             .str_contains,
             .str_trim,
             .str_trim_start,
@@ -6121,6 +7782,7 @@ const Pass = struct {
             .str_from_utf8,
             .str_split_on,
             .str_join_with,
+            .str_from_parts,
             .str_inspect,
             .u8_to_str,
             .i8_to_str,
@@ -6151,13 +7813,12 @@ const Pass = struct {
             .list_replace_unsafe,
             .list_swap,
             .list_prepend,
-            .list_take_first,
-            .list_take_last,
             .list_reverse,
             .list_release_excess_capacity,
             .list_map_can_reuse,
             .list_item_size_at_most,
             .list_map_extract_unsafe,
+            .list_move_out_unsafe,
             .dict_pseudo_seed,
             .hasher_finish,
             .hasher_write_bool,
@@ -6190,6 +7851,7 @@ const Pass = struct {
             .num_float_sub,
             .num_float_mul,
             .dec_mul,
+            .dec_mul_saturated,
             .num_negate_checked,
             .num_abs_checked,
             .num_pow,
@@ -6521,6 +8183,8 @@ const Pass = struct {
             .box_unbox_borrowed,
             .box_prepare_update,
             .erased_capture_load,
+            .erased_capture_load_borrowed,
+            .erased_capture_take,
             .ptr_alloca,
             .box_alloc_zeroed,
             .ptr_store,
@@ -6597,6 +8261,7 @@ const Pass = struct {
             return;
         }
 
+        if (!holds and !fails) try self.noteHoistDemands(stmt, op, a, b);
         const bool_node = try self.freshRoot(0, 1);
         try self.bind(s.target, .{ .node = bool_node, .pred = .{ .op = op, .a = a, .b = b } });
     }
@@ -6631,6 +8296,10 @@ const Pass = struct {
             }
         }
         const always_overflows = self.familyAlwaysOverflows(entry.operation, lhs, rhs, max.?);
+        if (!proof.proven and !always_overflows) switch (entry.mode) {
+            .crash_on_overflow, .overflows => try self.noteOverflowDemand(stmt, entry.operation, lhs, rhs, max.?),
+            .wrap, .proven_cannot_overflow => {},
+        };
 
         if (entry.mode == .crash_on_overflow and always_overflows) {
             try self.rewriteAsArithmeticCrash(stmt, entry.operation);
@@ -7046,11 +8715,36 @@ const Pass = struct {
                 }
             },
             .mul => {
-                const result = try self.mulConstExactNodes(lhs, rhs, operand_layout);
-                return .{ .proven = result != null, .result = result };
+                if (try self.mulConstExactNodes(lhs, rhs, operand_layout)) |result| return .{ .proven = true, .result = result };
+                // Two operands the path's facts bound by literals: the
+                // product of the bounds fits. A bound resting on an
+                // assumption proves nothing yet, since a product's range
+                // names no assumption; the round asks for another.
+                if (lhs_lo < 0 or rhs_lo < 0) return .{};
+                if (!self.rootHasFacts(self.rootOf(lhs)) and !self.rootHasFacts(self.rootOf(rhs))) return .{};
+                const lhs_bound = try self.factCeiling(lhs);
+                const rhs_bound = try self.factCeiling(rhs);
+                if (lhs_bound.hi != 0 and rhs_bound.hi > @divFloor(max, lhs_bound.hi)) return .{};
+                if (lhs_bound.assumed or rhs_bound.assumed) {
+                    self.deferred_rewrites = true;
+                    return .{};
+                }
+                // A floor is taken no higher than its ceiling, so the floors'
+                // product fits wherever the ceilings' does.
+                const least = @min(lhs_lo, lhs_bound.hi) * @min(rhs_lo, rhs_bound.hi);
+                return .{ .proven = true, .result = try self.freshRoot(least, lhs_bound.hi * rhs_bound.hi) };
             },
         }
         return .{};
+    }
+
+    /// The least literal the path's facts put a value at or below, and
+    /// whether reaching it passed an unverified assumption.
+    fn factCeiling(self: *Pass, id: NodeId) ResourceError!struct { hi: i128, assumed: bool } {
+        const node = self.nodes.items[id];
+        self.query_used = 0;
+        try self.relaxFresh(node.root, .forward);
+        return .{ .hi = clampSlack(self.hiConstReached(node.root) + node.off_hi), .assumed = self.query_used != 0 };
     }
 
     fn pathNoOverflowFact(
@@ -7208,19 +8902,6 @@ const RangeProveCertify = struct {
                 .assign_call,
                 .assign_call_erased,
                 .assign_packed_erased_fn,
-                .assign_boxy_desc_ref,
-                .assign_boxy_dict_ref,
-                .assign_boxy_box,
-                .assign_boxy_record_update,
-                .assign_boxy_unbox,
-                .assign_boxy_adapt,
-                .assign_boxy_inspect,
-                .assign_boxy_eq,
-                .assign_boxy_hash,
-                .assign_boxy_tag,
-                .assign_boxy_tag_payload,
-                .boxy_tag_match,
-                .assign_call_dict,
                 .assign_low_level,
                 .assign_list,
                 .assign_struct,
@@ -7228,6 +8909,7 @@ const RangeProveCertify = struct {
                 .store_struct,
                 .store_tag,
                 .set_local,
+                .dyn,
                 .debug,
                 .expect,
                 .expect_err,

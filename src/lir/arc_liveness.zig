@@ -25,39 +25,81 @@ const invariant = base.invariant;
 const Allocator = std.mem.Allocator;
 const LoopForest = collections.LoopForest;
 
-/// A persistent bit row over an exact bit domain. Copies share structure;
-/// changing a bit allocates only that bit's path, in the allocator the change
-/// names.
+/// A persistent bit row over an exact bit domain. A domain of at most
+/// `inline_bits` bits is held inline, by value, in the space a tree's root
+/// takes: it copies as plain words and changes without allocating. A wider
+/// domain is a persistent tree whose copies share structure; changing a bit
+/// allocates only that bit's path, in the allocator the change names. Both
+/// forms give every operation the same answer.
 pub const Row = struct {
-    words: ArcSnapshot(u64, 0),
+    storage: Storage,
     bit_len: u32,
+
+    const Words = ArcSnapshot(u64, 0);
+    /// As many words as fit in a tree root, whose size follows the target's
+    /// pointer width.
+    const inline_word_count = @sizeOf(Words) / @sizeOf(u64);
+    pub const inline_bits = 64 * inline_word_count;
+
+    /// `inline_words` exactly when the domain fits `inline_bits`; words past
+    /// the domain stay zero.
+    const Storage = union {
+        inline_words: [inline_word_count]u64,
+        tree: Words,
+    };
+
+    comptime {
+        std.debug.assert(inline_word_count >= 1);
+        std.debug.assert(@sizeOf([inline_word_count]u64) <= @sizeOf(Words));
+    }
 
     /// A domain wider than `u32` bits is a compiler invariant violation: ARC
     /// bit domains are bounded by a procedure's frame.
     pub fn initEmpty(bit_len: usize) Row {
-        std.debug.assert(bit_len <= std.math.maxInt(u32));
+        if (bit_len <= inline_bits) return .{ .bit_len = @intCast(bit_len), .storage = .{ .inline_words = @splat(0) } };
         const word_len = (bit_len + 63) / 64;
-        return .{ .bit_len = @intCast(bit_len), .words = ArcSnapshot(u64, 0).init(word_len) };
+        return .{ .bit_len = @intCast(bit_len), .storage = .{ .tree = Words.init(word_len) } };
+    }
+
+    fn isInline(self: *const Row) bool {
+        return self.bit_len <= inline_bits;
+    }
+
+    fn wordLen(self: *const Row) usize {
+        return (@as(usize, self.bit_len) + 63) / 64;
     }
 
     pub fn set(self: *Row, allocator: Allocator, bit: usize) Allocator.Error!void {
         std.debug.assert(bit < self.bit_len);
         const word: u32 = @intCast(bit / 64);
         const mask = @as(u64, 1) << @intCast(bit % 64);
-        try self.words.put(allocator, word, self.words.get(word) | mask);
+        if (self.isInline()) {
+            self.storage.inline_words[word] |= mask;
+            return;
+        }
+        try self.storage.tree.put(allocator, word, self.storage.tree.get(word) | mask);
     }
 
     pub fn unset(self: *Row, allocator: Allocator, bit: usize) Allocator.Error!void {
         std.debug.assert(bit < self.bit_len);
         const word: u32 = @intCast(bit / 64);
         const mask = @as(u64, 1) << @intCast(bit % 64);
-        try self.words.put(allocator, word, self.words.get(word) & ~mask);
+        if (self.isInline()) {
+            self.storage.inline_words[word] &= ~mask;
+            return;
+        }
+        try self.storage.tree.put(allocator, word, self.storage.tree.get(word) & ~mask);
+    }
+
+    /// The word holding bits `64 * index` up to `64 * index + 64`.
+    fn wordAt(self: *const Row, index: u32) u64 {
+        if (self.isInline()) return self.storage.inline_words[index];
+        return self.storage.tree.get(index);
     }
 
     pub fn isSet(self: *const Row, bit: usize) bool {
         std.debug.assert(bit < self.bit_len);
-        const word: u32 = @intCast(bit / 64);
-        return self.words.get(word) & (@as(u64, 1) << @intCast(bit % 64)) != 0;
+        return self.wordAt(@intCast(bit / 64)) & (@as(u64, 1) << @intCast(bit % 64)) != 0;
     }
 
     /// Exact range existence, without enumerating either members or live bits.
@@ -68,40 +110,81 @@ pub const Row = struct {
         const last_word: u32 = @intCast((end - 1) / 64);
         const first_mask = @as(u64, std.math.maxInt(u64)) << @as(u6, @intCast(start % 64));
         const last_mask = @as(u64, std.math.maxInt(u64)) >> @as(u6, @intCast(63 - (end - 1) % 64));
-        if (first_word == last_word) return self.words.get(first_word) & first_mask & last_mask != 0;
-        if (self.words.get(first_word) & first_mask != 0) return true;
-        if (self.words.get(last_word) & last_mask != 0) return true;
-        return self.words.hasNonEmptyInRange(first_word + 1, last_word);
+        if (first_word == last_word) return self.wordAt(first_word) & first_mask & last_mask != 0;
+        if (self.wordAt(first_word) & first_mask != 0) return true;
+        if (self.wordAt(last_word) & last_mask != 0) return true;
+        if (self.isInline()) {
+            for (self.storage.inline_words[first_word + 1 .. last_word]) |word| if (word != 0) return true;
+            return false;
+        }
+        return self.storage.tree.hasNonEmptyInRange(first_word + 1, last_word);
     }
 
     pub fn unsetAll(self: *Row) void {
-        self.words.clear();
+        if (self.isInline()) {
+            self.storage.inline_words = @splat(0);
+            return;
+        }
+        self.storage.tree.clear();
     }
 
     pub fn setUnion(self: *Row, allocator: Allocator, other: *const Row) Allocator.Error!void {
         std.debug.assert(self.bit_len == other.bit_len);
-        _ = try self.words.joinWith(allocator, &other.words, {}, unionWord);
+        if (self.isInline()) {
+            for (&self.storage.inline_words, other.storage.inline_words) |*word, other_word| word.* |= other_word;
+            return;
+        }
+        _ = try self.storage.tree.joinWith(allocator, &other.storage.tree, {}, unionWord);
     }
 
     pub fn setIntersection(self: *Row, allocator: Allocator, other: *const Row) Allocator.Error!void {
         std.debug.assert(self.bit_len == other.bit_len);
-        _ = try self.words.meetWith(allocator, &other.words, {}, intersectWord);
+        if (self.isInline()) {
+            for (&self.storage.inline_words, other.storage.inline_words) |*word, other_word| word.* &= other_word;
+            return;
+        }
+        _ = try self.storage.tree.meetWith(allocator, &other.storage.tree, {}, intersectWord);
     }
 
     /// Whether any bit is set. The snapshot answers from its structure, so
     /// this costs the tree depth rather than the domain's width.
     pub fn isEmpty(self: *const Row) bool {
-        return !self.words.hasNonEmptyInRange(0, (@as(usize, self.bit_len) + 63) / 64);
+        if (self.isInline()) {
+            for (self.storage.inline_words) |word| if (word != 0) return false;
+            return true;
+        }
+        return !self.storage.tree.hasNonEmptyInRange(0, self.wordLen());
     }
 
     pub fn count(self: *const Row) usize {
         var total: usize = 0;
-        for (0..(@as(usize, self.bit_len) + 63) / 64) |word| total += @popCount(self.words.get(@intCast(word)));
+        for (0..self.wordLen()) |word| total += @popCount(self.wordAt(@intCast(word)));
         return total;
     }
 
     pub fn eql(self: *const Row, other: *const Row) bool {
-        return self.bit_len == other.bit_len and self.words.eql(&other.words);
+        if (self.bit_len != other.bit_len) return false;
+        if (self.isInline()) return std.mem.eql(u64, &self.storage.inline_words, &other.storage.inline_words);
+        return self.storage.tree.eql(&other.storage.tree);
+    }
+
+    /// Calls `emitFn` with the index and both words of every word that may
+    /// differ between this row and `other`, among this row's nonempty words,
+    /// in ascending order. `emitFn` must treat equal words as no difference.
+    pub fn differenceWith(
+        self: *const Row,
+        other: *const Row,
+        context: anytype,
+        comptime emitFn: fn (@TypeOf(context), u32, u64, u64) Allocator.Error!void,
+    ) Allocator.Error!void {
+        std.debug.assert(self.bit_len == other.bit_len);
+        if (self.isInline()) {
+            for (self.storage.inline_words, other.storage.inline_words, 0..) |word, other_word, index| {
+                if (word != 0) try emitFn(context, @intCast(index), word, other_word);
+            }
+            return;
+        }
+        try self.storage.tree.differenceWith(&other.storage.tree, context, emitFn);
     }
 
     /// Set bits in ascending order, skipping absent subtrees.
@@ -113,28 +196,54 @@ pub const Row = struct {
     /// subtrees rather than looking up every word in the domain.
     pub fn iteratorRange(self: *const Row, start: usize, end: usize) Iterator {
         std.debug.assert(start <= end and end <= self.bit_len);
+        if (self.isInline()) {
+            // The inline words, masked to the range, are the whole row.
+            var words = self.storage.inline_words;
+            for (&words, 0..) |*word, index| {
+                const word_start = index * 64;
+                if (end <= word_start or start >= word_start + 64) {
+                    word.* = 0;
+                    continue;
+                }
+                if (start > word_start) word.* &= @as(u64, std.math.maxInt(u64)) << @as(u6, @intCast(start - word_start));
+                if (end < word_start + 64) word.* &= ~(@as(u64, std.math.maxInt(u64)) << @as(u6, @intCast(end - word_start)));
+            }
+            return .{ .source = .{ .inline_words = .{ .words = words } }, .start = start, .end = end };
+        }
         return .{
-            .words = self.words.iteratorRange(@intCast(start / 64), if (start == end) start / 64 else @as(u64, @intCast(end / 64)) + @intFromBool(end % 64 != 0)),
+            .source = .{ .tree = self.storage.tree.iteratorRange(@intCast(start / 64), if (start == end) start / 64 else @as(u64, @intCast(end / 64)) + @intFromBool(end % 64 != 0)) },
             .start = start,
             .end = end,
         };
     }
 
     pub const Iterator = struct {
-        words: ArcSnapshot(u64, 0).RangeIterator,
+        /// Where the words after `pending` come from.
+        source: union(enum) {
+            inline_words: struct { words: [inline_word_count]u64, next: u8 = 0 },
+            tree: Words.RangeIterator,
+        },
         start: usize,
         end: usize,
         base: usize = 0,
         pending: u64 = 0,
 
         pub fn next(self: *Iterator) ?usize {
-            while (self.pending == 0) {
-                const entry = self.words.next() orelse return null;
-                self.base = @as(usize, entry.index) * 64;
-                self.pending = entry.value;
-                if (self.start > self.base) self.pending &= @as(u64, std.math.maxInt(u64)) << @as(u6, @intCast(self.start - self.base));
-                if (self.end - self.base < 64) self.pending &= @as(u64, std.math.maxInt(u64)) >> @as(u6, @intCast(64 - (self.end - self.base)));
-            }
+            while (self.pending == 0) switch (self.source) {
+                .inline_words => |*inline_source| {
+                    if (inline_source.next == inline_word_count) return null;
+                    self.base = @as(usize, inline_source.next) * 64;
+                    self.pending = inline_source.words[inline_source.next];
+                    inline_source.next += 1;
+                },
+                .tree => |*words| {
+                    const entry = words.next() orelse return null;
+                    self.base = @as(usize, entry.index) * 64;
+                    self.pending = entry.value;
+                    if (self.start > self.base) self.pending &= @as(u64, std.math.maxInt(u64)) << @as(u6, @intCast(self.start - self.base));
+                    if (self.end - self.base < 64) self.pending &= @as(u64, std.math.maxInt(u64)) >> @as(u6, @intCast(64 - (self.end - self.base)));
+                },
+            };
             const bit = self.base + @ctz(self.pending);
             self.pending &= self.pending - 1;
             return bit;
@@ -243,8 +352,8 @@ pub fn equationRow(
 
 /// Whether `node` is the header of its innermost loop.
 fn isHeader(forest: *const LoopForest, node: u32) bool {
-    const loop = forest.innermost[node];
-    return loop != LoopForest.none and forest.loops[loop].header == node;
+    const loop = forest.innermostOf(node) orelse return false;
+    return forest.loops[loop].header == node;
 }
 
 fn rowAt(rows: []const Row, node: u32) *const Row {
@@ -264,23 +373,6 @@ pub fn certify(scratch_allocator: Allocator, graph: *const Graph, rows: []const 
 }
 
 /// Chains `node` onto `bit`'s seeds, listing `bit` the first time it is seeded.
-fn noteSeed(
-    comptime SeedLink: type,
-    allocator: Allocator,
-    heads: []u32,
-    seeds: *std.ArrayList(SeedLink),
-    seed_bits: *std.ArrayList(u32),
-    node: u32,
-    bit: u32,
-) Allocator.Error!void {
-    const no_link = std.math.maxInt(u32);
-    const position = std.math.cast(u32, seeds.items.len) orelse return error.OutOfMemory;
-    if (position == no_link) return error.OutOfMemory;
-    if (heads[bit] == no_link) try seed_bits.append(allocator, bit);
-    try seeds.append(allocator, .{ .index = node, .next = heads[bit] });
-    heads[bit] = position;
-}
-
 /// Solves every node's row. Rows and their shared subtrees live in
 /// `allocator`; all other work uses `scratch_allocator` and is freed.
 pub fn solve(allocator: Allocator, scratch_allocator: Allocator, graph: *const Graph) Allocator.Error![]Row {
@@ -288,7 +380,6 @@ pub fn solve(allocator: Allocator, scratch_allocator: Allocator, graph: *const G
     defer scratch_arena.deinit();
     const scratch = scratch_arena.allocator();
     const node_count = graph.nodeCount();
-    const no_loop = LoopForest.none;
 
     const rows = try allocator.alloc(Row, node_count);
     for (rows) |*row| row.* = Row.initEmpty(graph.bit_len);
@@ -303,8 +394,9 @@ pub fn solve(allocator: Allocator, scratch_allocator: Allocator, graph: *const G
     for (0..node_count) |target_index| {
         const target: u32 = @intCast(target_index);
         for (graph.predecessorsOf(target)) |predecessor| {
-            var loop = forest.innermost[target];
-            while (loop != no_loop and !forest.containsNode(loop, predecessor)) : (loop = forest.loops[loop].parent) {
+            var cursor = forest.innermostOf(target);
+            while (cursor) |loop| : (cursor = forest.loops[loop].parent.get()) {
+                if (forest.containsNode(loop, predecessor)) break;
                 if (forest.loops[loop].header != target) {
                     try found_entries.append(scratch, .{ .loop = loop, .predecessor = predecessor, .target = target });
                 }
@@ -330,17 +422,18 @@ pub fn solve(allocator: Allocator, scratch_allocator: Allocator, graph: *const G
     const written = try scratch.alloc(Row, loop_count);
     for (written) |*bits| bits.* = Row.initEmpty(graph.bit_len);
     for (0..node_count) |node_index| {
-        const loop = forest.innermost[node_index];
-        if (loop == no_loop) continue;
+        const loop = forest.innermostOf(node_index) orelse continue;
         for (graph.defsOf(node_index)) |bit| try written[loop].set(scratch, bit);
         for (graph.successorsOf(node_index), graph.succ_starts[node_index]..) |successor, edge| {
             const kills = graph.killsOf(edge);
             if (kills.len == 0) continue;
-            const target_loop = forest.innermost[successor];
-            if (target_loop == no_loop) continue;
-            var common = loop;
-            while (common != no_loop and !forest.contains(common, target_loop)) common = forest.loops[common].parent;
-            if (common == no_loop) continue;
+            const target_loop = forest.innermostOf(successor) orelse continue;
+            var cursor: ?u32 = loop;
+            while (cursor) |candidate| {
+                if (forest.contains(candidate, target_loop)) break;
+                cursor = forest.loops[candidate].parent.get();
+            }
+            const common = cursor orelse continue;
             for (kills) |bit| try written[common].set(scratch, bit);
         }
     }
@@ -349,8 +442,7 @@ pub fn solve(allocator: Allocator, scratch_allocator: Allocator, graph: *const G
         while (preorder_index > 0) {
             preorder_index -= 1;
             const loop = forest.preorder[preorder_index];
-            const parent = forest.loops[loop].parent;
-            if (parent != no_loop) try written[parent].setUnion(scratch, &written[loop]);
+            if (forest.loops[loop].parent.get()) |parent| try written[parent].setUnion(scratch, &written[loop]);
         }
     }
 
@@ -362,33 +454,19 @@ pub fn solve(allocator: Allocator, scratch_allocator: Allocator, graph: *const G
     // node, or the largest loop around a node that defines nothing of the
     // bit, whose whole body shares one answer.
     const Unit = struct { loop: bool, index: u32 };
-    // One bit found exposed at a node or carried by a loop; `next` chains
-    // the other bits of the same node or loop from its head.
-    const BitLink = struct { index: u32, bit: u32, next: u32 };
-    const no_link = std.math.maxInt(u32);
     const Search = struct {
         graph_: *const Graph,
         forest_: *const LoopForest,
         written_: []const Row,
         component_of_: []const u32,
         component: u32 = 0,
-        node_stamp: []u32,
-        loop_stamp: []u32,
-        stamp: u32 = 0,
+        node_seen: collections.EpochSet(u32, .stamps, .internal),
+        loop_seen: collections.EpochSet(u32, .stamps, .internal),
         bit: u32 = 0,
         work: std.ArrayList(Unit) = .empty,
-        node_heads: []u32,
-        loop_heads: []u32,
-        node_bits: std.ArrayList(BitLink) = .empty,
-        loop_bits: std.ArrayList(BitLink) = .empty,
+        node_bits: collections.SortedGroups(u32) = .{},
+        loop_bits: collections.SortedGroups(u32) = .{},
         allocator_: Allocator,
-
-        fn note(search: *@This(), heads: []u32, links: *std.ArrayList(BitLink), index: u32) Allocator.Error!void {
-            const position = std.math.cast(u32, links.items.len) orelse return error.OutOfMemory;
-            if (position == no_link) return error.OutOfMemory;
-            try links.append(search.allocator_, .{ .index = index, .bit = search.bit, .next = heads[index] });
-            heads[index] = position;
-        }
 
         fn transparent(search: *const @This(), loop: u32) bool {
             return !search.written_[loop].isSet(search.bit);
@@ -396,15 +474,16 @@ pub fn solve(allocator: Allocator, scratch_allocator: Allocator, graph: *const G
 
         fn reach(search: *@This(), node: u32) Allocator.Error!void {
             if (search.component_of_[node] != search.component) return;
-            const innermost = search.forest_.innermost[node];
-            if (innermost != LoopForest.none and search.transparent(innermost)) {
+            const transparent_loop: ?u32 = if (search.forest_.innermostOf(node)) |innermost|
+                (if (search.transparent(innermost)) innermost else null)
+            else
+                null;
+            if (transparent_loop) |innermost| {
                 const loop = search.forest_.outermostWhile(innermost, search, transparent);
-                if (search.loop_stamp[loop] == search.stamp) return;
-                search.loop_stamp[loop] = search.stamp;
+                if (search.loop_seen.testAndInsert(loop)) return;
                 try search.work.append(search.allocator_, .{ .loop = true, .index = loop });
             } else {
-                if (search.node_stamp[node] == search.stamp) return;
-                search.node_stamp[node] = search.stamp;
+                if (search.node_seen.testAndInsert(node)) return;
                 try search.work.append(search.allocator_, .{ .loop = false, .index = node });
             }
         }
@@ -421,25 +500,13 @@ pub fn solve(allocator: Allocator, scratch_allocator: Allocator, graph: *const G
         .forest_ = &forest,
         .written_ = written,
         .component_of_ = component_of,
-        .node_stamp = try scratch.alloc(u32, node_count),
-        .loop_stamp = try scratch.alloc(u32, loop_count),
-        .node_heads = try scratch.alloc(u32, node_count),
-        .loop_heads = try scratch.alloc(u32, loop_count),
+        .node_seen = try .init(scratch, node_count),
+        .loop_seen = try .init(scratch, loop_count),
         .allocator_ = scratch,
     };
-    @memset(search.node_stamp, std.math.maxInt(u32));
-    @memset(search.loop_stamp, std.math.maxInt(u32));
-    @memset(search.node_heads, no_link);
-    @memset(search.loop_heads, no_link);
     const carried = try scratch.alloc(Row, loop_count);
-    // A component's seed nodes grouped by bit: `seed_bits` lists each seeded
-    // bit once, and its nodes chain from `seed_heads[bit]` through `seeds`.
-    // Each bit's search is independent of the others and of seed order.
-    const SeedLink = struct { index: u32, next: u32 };
-    const seed_heads = try scratch.alloc(u32, graph.bit_len);
-    @memset(seed_heads, no_link);
-    var seeds = std.ArrayList(SeedLink).empty;
-    var seed_bits = std.ArrayList(u32).empty;
+    // Group seed nodes by bit without a directory over the whole bit domain.
+    var seeds: collections.SortedGroups(u32) = .{};
     // A component's non-header members, by how many of their successors in
     // the component that are not headers still lack a row.
     var pending = collections.DenseMap(u32, u32).init(scratch);
@@ -450,7 +517,7 @@ pub fn solve(allocator: Allocator, scratch_allocator: Allocator, graph: *const G
         component_cursor -= 1;
         const members = components.membersOf(component_cursor);
         const first = members[0];
-        if (members.len == 1 and forest.innermost[first] == no_loop) {
+        if (members.len == 1 and forest.innermostOf(first) == null) {
             // One exact equation step from the solved successors' rows.
             rows[first] = try equationRow(graph, first, allocator, @as([]const Row, rows), rowAt);
             continue;
@@ -463,33 +530,36 @@ pub fn solve(allocator: Allocator, scratch_allocator: Allocator, graph: *const G
         // Seeds: reads inside the component, and bits exposed just past an
         // edge leaving it.
         seeds.clearRetainingCapacity();
-        seed_bits.clearRetainingCapacity();
         for (members) |member| {
-            for (graph.readsOf(member)) |bit| try noteSeed(SeedLink, scratch, seed_heads, &seeds, &seed_bits, member, bit);
+            for (graph.readsOf(member)) |bit| try seeds.add(scratch, bit, member);
             for (graph.successorsOf(member), graph.succ_starts[member]..) |successor, edge| {
                 if (component_of[successor] == component) continue;
                 const kills = graph.killsOf(edge);
                 var exposed = rows[successor].iterator();
                 while (exposed.next()) |bit| {
                     if (std.mem.findScalar(u32, kills, @intCast(bit)) != null) continue;
-                    try noteSeed(SeedLink, scratch, seed_heads, &seeds, &seed_bits, member, @intCast(bit));
+                    try seeds.add(scratch, @intCast(bit), member);
                 }
             }
         }
-        for (seed_bits.items) |bit| {
-            defer search.stamp += 1;
-            search.bit = bit;
-            var cursor = seed_heads[bit];
-            seed_heads[bit] = no_link;
-            while (cursor != no_link) : (cursor = seeds.items[cursor].next) {
-                const seed = seeds.items[cursor].index;
+        seeds.finish();
+        var seed_runs = seeds.runs();
+        while (seed_runs.next()) |run| {
+            search.node_seen.reset();
+            search.loop_seen.reset();
+            search.bit = run.key;
+            // Head-pushed chains visit the newest seed first.
+            var cursor = run.pairs.len;
+            while (cursor > 0) {
+                cursor -= 1;
+                const seed = run.pairs[cursor].item;
                 // An exit seed is exposed at its node only through the node's
                 // definition; a read is exposed regardless.
                 if (graph.reads_(seed, search.bit) or !graph.defines(seed, search.bit)) try search.reach(seed);
             }
             while (search.work.pop()) |unit| {
                 if (unit.loop) {
-                    try search.note(search.loop_heads, &search.loop_bits, unit.index);
+                    try search.loop_bits.add(scratch, unit.index, search.bit);
                     try search.reachPredecessorsOf(forest.loops[unit.index].header, unit.index);
                     for (side_entries[side_entry_starts[unit.index]..side_entry_starts[unit.index + 1]]) |entry| {
                         if (component_of[entry.predecessor] != component) continue;
@@ -498,22 +568,26 @@ pub fn solve(allocator: Allocator, scratch_allocator: Allocator, graph: *const G
                 } else {
                     // Only a loop header's row is built from its exposed bits;
                     // every other member follows from its successors' rows.
-                    if (isHeader(&forest, unit.index)) try search.note(search.node_heads, &search.node_bits, unit.index);
+                    if (isHeader(&forest, unit.index)) try search.node_bits.add(scratch, unit.index, search.bit);
                     try search.reachPredecessorsOf(unit.index, null);
                 }
             }
         }
 
+        search.node_bits.finish();
+        search.loop_bits.finish();
+
         // Rows: the bits whole loops carry, shared down the component's loop
         // tree, plus the bits exposed at the node itself.
-        var top = forest.innermost[first];
-        while (forest.loops[top].parent != no_loop) top = forest.loops[top].parent;
+        var top = forest.innermostOf(first).?;
+        while (forest.loops[top].parent.get()) |parent| top = parent;
         for (forest.preorder[forest.loops[top].enter .. forest.loops[top].exit + 1]) |loop| {
-            const parent = forest.loops[loop].parent;
-            var row = if (parent != no_loop) carried[parent] else Row.initEmpty(graph.bit_len);
-            var cursor = search.loop_heads[loop];
-            while (cursor != no_link) : (cursor = search.loop_bits.items[cursor].next) {
-                try row.set(allocator, search.loop_bits.items[cursor].bit);
+            var row = if (forest.loops[loop].parent.get()) |parent| carried[parent] else Row.initEmpty(graph.bit_len);
+            const bits = search.loop_bits.group(loop);
+            var cursor = bits.len;
+            while (cursor > 0) {
+                cursor -= 1;
+                try row.set(allocator, bits[cursor].item);
             }
             carried[loop] = row;
         }
@@ -531,10 +605,12 @@ pub fn solve(allocator: Allocator, scratch_allocator: Allocator, graph: *const G
         ready.clearRetainingCapacity();
         for (members) |member| {
             if (isHeader(&forest, member)) {
-                var row = carried[forest.innermost[member]];
-                var cursor = search.node_heads[member];
-                while (cursor != no_link) : (cursor = search.node_bits.items[cursor].next) {
-                    try row.set(allocator, search.node_bits.items[cursor].bit);
+                var row = carried[forest.innermostOf(member).?];
+                const bits = search.node_bits.group(member);
+                var cursor = bits.len;
+                while (cursor > 0) {
+                    cursor -= 1;
+                    try row.set(allocator, bits[cursor].item);
                 }
                 rows[member] = row;
                 continue;
@@ -557,8 +633,6 @@ pub fn solve(allocator: Allocator, scratch_allocator: Allocator, graph: *const G
             }
         }
         if (built != pending.count()) invariant("ARC liveness component held a cycle that enters no loop header", .{});
-        for (search.loop_bits.items) |link| search.loop_heads[link.index] = no_link;
-        for (search.node_bits.items) |link| search.node_heads[link.index] = no_link;
     }
     try certify(scratch_allocator, graph, rows);
     return rows;
@@ -745,5 +819,77 @@ test "rows preserve operations across persistent forks" {
         // A domain whose width is not a whole number of words must not
         // enumerate the padding bits above it.
         try expectRowBits(&cloned, &.{bit_len - 1});
+    }
+}
+
+test "an inline row answers every operation as a tree row does" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var rng = std.Random.DefaultPrng.init(0x7264);
+    const random = rng.random();
+    // Each bit of an inline row is mirrored by the same bit of a tree row
+    // over a wider domain, whose other bits stay clear.
+    const width = Row.inline_bits;
+    const Pair = struct { small: Row, wide: Row };
+    var pairs: [4]Pair = undefined;
+    for (&pairs) |*pair| pair.* = .{ .small = Row.initEmpty(width), .wide = Row.initEmpty(width + 66) };
+    const WordDiff = struct {
+        words: std.ArrayList(u64) = .empty,
+        allocator: Allocator,
+        fn note(self: *@This(), index: u32, lhs: u64, rhs: u64) Allocator.Error!void {
+            if (lhs != rhs) try self.words.append(self.allocator, @as(u64, index) << 32 | @as(u64, @truncate(lhs ^ rhs)));
+        }
+    };
+    for (0..2000) |_| {
+        const target = &pairs[random.uintLessThan(usize, pairs.len)];
+        const other = &pairs[random.uintLessThan(usize, pairs.len)];
+        switch (random.uintLessThan(u3, 6)) {
+            0, 1 => {
+                const bit = random.uintLessThan(usize, width);
+                try target.small.set(allocator, bit);
+                try target.wide.set(allocator, bit);
+            },
+            2 => {
+                const bit = random.uintLessThan(usize, width);
+                try target.small.unset(allocator, bit);
+                try target.wide.unset(allocator, bit);
+            },
+            3 => {
+                try target.small.setUnion(allocator, &other.small);
+                try target.wide.setUnion(allocator, &other.wide);
+            },
+            4 => {
+                try target.small.setIntersection(allocator, &other.small);
+                try target.wide.setIntersection(allocator, &other.wide);
+            },
+            else => if (random.uintLessThan(u4, 8) == 0) {
+                target.small.unsetAll();
+                target.wide.unsetAll();
+            } else {
+                target.* = other.*;
+            },
+        }
+        for (pairs) |pair| {
+            try std.testing.expectEqual(pair.wide.count(), pair.small.count());
+            try std.testing.expectEqual(pair.wide.isEmpty(), pair.small.isEmpty());
+            for (0..width) |bit| try std.testing.expectEqual(pair.wide.isSet(bit), pair.small.isSet(bit));
+            const start = random.uintLessThan(usize, width + 1);
+            const end = start + random.uintLessThan(usize, width + 1 - start);
+            try std.testing.expectEqual(pair.wide.anySetInRange(start, end), pair.small.anySetInRange(start, end));
+            var small_bits = pair.small.iteratorRange(start, end);
+            var wide_bits = pair.wide.iteratorRange(start, end);
+            while (true) {
+                const expected = wide_bits.next();
+                try std.testing.expectEqual(expected, small_bits.next());
+                if (expected == null) break;
+            }
+        }
+        try std.testing.expectEqual(other.wide.eql(&target.wide), other.small.eql(&target.small));
+        var small_diff = WordDiff{ .allocator = allocator };
+        var wide_diff = WordDiff{ .allocator = allocator };
+        try target.small.differenceWith(&other.small, &small_diff, WordDiff.note);
+        try target.wide.differenceWith(&other.wide, &wide_diff, WordDiff.note);
+        try std.testing.expectEqualSlices(u64, wide_diff.words.items, small_diff.words.items);
     }
 }

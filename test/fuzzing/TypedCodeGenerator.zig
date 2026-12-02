@@ -1454,19 +1454,24 @@ fn writeTryMatchExpr(self: *Self, context: ExprContext, depth: u8, visible_metho
     const err_payload = self.fresh(.value);
 
     try self.write("match ");
-    try self.writeTypedTryScrutinee(context, depth, visible_methods);
+    const constructed = try self.writeTypedTryScrutinee(context, depth, visible_methods);
+    // A tag the scrutinee expression never constructs has an empty payload
+    // type (design.md "Free Payload Variables Close Per Use"), so its binder
+    // is not a U64 or Str value the branch can use.
+    const ok_context = if (constructed.ok) extendContext(context, ok_payload, .u64) else context;
+    const err_context = if (constructed.err) extendContext(context, err_payload, .str) else context;
     try self.write(" {\n");
     try self.writeIndent(2);
     try self.write("Ok(");
     try self.writeSymbol(ok_payload);
     try self.write(") => Ok(");
-    try self.writeExpr(.u64, extendContext(context, ok_payload, .u64), depth, visible_methods);
+    try self.writeExpr(.u64, ok_context, depth, visible_methods);
     try self.write(")\n");
     try self.writeIndent(2);
     try self.write("Err(");
     try self.writeSymbol(err_payload);
     try self.write(") => Err(");
-    try self.writeExpr(.str, extendContext(context, err_payload, .str), depth, visible_methods);
+    try self.writeExpr(.str, err_context, depth, visible_methods);
     try self.write(")\n");
     try self.writeIndent(1);
     try self.write("}");
@@ -1597,15 +1602,23 @@ fn writeTupleMatchExpr(self: *Self, context: ExprContext, depth: u8, visible_met
     try self.write("}");
 }
 
-fn writeTypedTryScrutinee(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
+/// Which `Try` tags a scrutinee expression can hold a value of.
+const TryTags = struct { ok: bool, err: bool };
+
+/// A `Try(U64, Str)` value has both tags, but a bare `Ok(..)` or `Err(..)`
+/// scrutinee constructs only one, and nothing around a scrutinee gives the
+/// other tag's payload a type.
+fn writeTypedTryScrutinee(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!TryTags {
     if (self.contextSymbol(.try_u64_str, context)) |arg| {
         if (self.reader.boolean()) {
             try self.writeSymbol(arg);
-            return;
+            return .{ .ok = true, .err = true };
         }
     }
-    if (try self.writeMethodCall(.try_u64_str, context, depth, visible_methods)) return;
-    try self.writeTryLiteral(context, depth, visible_methods);
+    if (try self.writeMethodCall(.try_u64_str, context, depth, visible_methods)) return .{ .ok = true, .err = true };
+    const is_ok = self.reader.boolean();
+    try self.writeTryLiteralTag(is_ok, context, depth, visible_methods);
+    return .{ .ok = is_ok, .err = !is_ok };
 }
 
 fn writeLiteral(self: *Self, typ: Type) std.mem.Allocator.Error!void {
@@ -1727,7 +1740,11 @@ fn writeListLiteral(self: *Self, context: ExprContext, depth: u8, visible_method
 }
 
 fn writeTryLiteral(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    if (self.reader.boolean()) {
+    try self.writeTryLiteralTag(self.reader.boolean(), context, depth, visible_methods);
+}
+
+fn writeTryLiteralTag(self: *Self, is_ok: bool, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
+    if (is_ok) {
         try self.write("Ok(");
         try self.writeExpr(.u64, context, depth, visible_methods);
         try self.write(")");

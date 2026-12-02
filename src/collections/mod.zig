@@ -28,6 +28,8 @@ pub fn managedWriterFinish(aw: *std.Io.Writer.Allocating, managed: *std.array_li
 pub const SafeList = @import("safe_list.zig").SafeList;
 pub const SafeRange = @import("safe_list.zig").SafeRange;
 pub const SafeMultiList = @import("safe_list.zig").SafeMultiList;
+/// Open-addressed dedup index stored in its store's columns.
+pub const HashedProbeTable = @import("hashed_probe_table.zig").HashedProbeTable;
 pub const validateRelocatedSpan = @import("safe_list.zig").validateRelocatedSpan;
 pub const GuardedList = @import("GuardedList.zig");
 /// Backings a growing list replaced while readers may still hold slices of them.
@@ -46,6 +48,8 @@ pub const AutoChainedBuckets = @import("ChainedBuckets.zig").AutoChainedBuckets;
 pub const VersionedDenseMap = @import("VersionedMap.zig").VersionedDenseMap;
 pub const VersionedHashMap = @import("VersionedMap.zig").VersionedHashMap;
 pub const DenseMapPool = @import("DenseMap.zig").DenseMapPool;
+/// A write-once slot for a fact computed by whichever consumer first needs it.
+pub const OnceSlot = @import("OnceSlot.zig").OnceSlot;
 pub const ScopedBitSet = @import("ScopedBitSet.zig");
 pub const RekeyingHashMap = @import("RekeyingHashMap.zig").RekeyingHashMap;
 /// Loop-nesting forest of a reducible directed graph.
@@ -56,6 +60,50 @@ pub const DisjointSets = @import("DisjointSets.zig");
 pub const scc = @import("scc.zig");
 /// Compressed adjacency lists.
 pub const csr = @import("csr.zig");
+/// Developer-diagnostic counters for table storage work.
+pub const storage_work = @import("storage_work.zig");
+/// Fresh zero pages and growing-column reservations for lifecycle-aware tables.
+pub const zeroed_pages = @import("zeroed_pages.zig");
+/// A table whose entries are each written before being read.
+pub const WriteFirstSlice = @import("WriteFirstSlice.zig").WriteFirstSlice;
+/// Optional typed indices in four bytes per entry.
+pub const OptionalIndexColumn = @import("OptionalIndexColumn.zig").OptionalIndexColumn;
+/// The same compact optional-ID encoding in a persisted POD value.
+pub const OptionalId = @import("optional_id.zig").OptionalId;
+/// Compact optional values for a private one-based ID domain.
+pub const ZeroSentinelId = @import("optional_id.zig").ZeroSentinelId;
+/// The next zero-based `u32` id whose biased optional form also fits.
+pub const nextBiasedId = @import("optional_id.zig").nextBiasedId;
+/// An optional raw `u32` in four bytes.
+pub const OptionalU32 = @import("optional_id.zig").OptionalU32;
+/// An optional raw `u8` in one byte; zero means absent.
+pub const OptionalU8 = @import("optional_id.zig").OptionalU8;
+/// An optional small enum in one byte.
+pub const OptionalEnum = @import("optional_id.zig").OptionalEnum;
+/// An optional struct at the struct's own size, keyed by one biased field.
+pub const OptionalStruct = @import("optional_id.zig").OptionalStruct;
+/// The payload a compact optional form stores, for reflective walkers.
+pub const CompactOptionalPayload = @import("optional_id.zig").CompactOptionalPayload;
+/// Optional physical indices for stores that leave slot zero unused.
+pub const ZeroSentinelIndexColumn = @import("OptionalIndexColumn.zig").ZeroSentinelIndexColumn;
+/// Reset-many scratch keyed by epoch stamps.
+pub const epochs = @import("epochs.zig");
+pub const EpochSet = epochs.EpochSet;
+pub const EpochColumn = epochs.EpochColumn;
+pub const EpochMap = epochs.EpochMap;
+pub const EpochBitSet = epochs.EpochBitSet;
+pub const EpochBitSetPool = epochs.EpochBitSetPool;
+/// Append-only columns that grow on virtual reservations without copying.
+pub const ReservedList = @import("ReservedList.zig").ReservedList;
+pub const ReservedColumns = @import("ReservedList.zig").ReservedColumns;
+/// The estimated size at which a `ReservedList` starts on a reservation.
+pub const reserved_list_threshold_bytes = @import("ReservedList.zig").reserve_threshold_bytes;
+/// A mark-and-reset bump allocator for per-pass tables.
+pub const ScratchArena = @import("ScratchArena.zig");
+/// Items grouped by key: CSR for dense keys, sorted pairs for sparse keys.
+pub const groups = @import("groups.zig");
+pub const CsrGroups = groups.CsrGroups;
+pub const SortedGroups = groups.SortedGroups;
 
 /// Any/all evaluation over nested groups of leaves on explicit stacks.
 pub const AnyAll = @import("any_all.zig");
@@ -107,6 +155,7 @@ test "collections tests" {
     std.testing.refAllDecls(@import("CompactWriter.zig"));
     std.testing.refAllDecls(@import("ExposedItems.zig"));
     std.testing.refAllDecls(@import("safe_list.zig"));
+    std.testing.refAllDecls(@import("hashed_probe_table.zig"));
     std.testing.refAllDecls(@import("GuardedList.zig"));
     std.testing.refAllDecls(@import("SupersededBackings.zig"));
     std.testing.refAllDecls(@import("serialization.zig"));
@@ -115,6 +164,7 @@ test "collections tests" {
     std.testing.refAllDecls(@import("DeterministicAllocator.zig"));
     std.testing.refAllDecls(@import("DenseMap.zig"));
     std.testing.refAllDecls(@import("RingQueue.zig"));
+    std.testing.refAllDecls(@import("OnceSlot.zig"));
     std.testing.refAllDecls(@import("ChainedBuckets.zig"));
     std.testing.refAllDecls(@import("any_all.zig"));
     std.testing.refAllDecls(@import("VersionedMap.zig"));
@@ -126,4 +176,13 @@ test "collections tests" {
     std.testing.refAllDecls(@import("DisjointSets.zig"));
     std.testing.refAllDecls(@import("scc.zig"));
     std.testing.refAllDecls(@import("csr.zig"));
+    std.testing.refAllDecls(@import("storage_work.zig"));
+    std.testing.refAllDecls(@import("optional_id.zig"));
+    std.testing.refAllDecls(@import("zeroed_pages.zig"));
+    std.testing.refAllDecls(@import("WriteFirstSlice.zig"));
+    std.testing.refAllDecls(@import("OptionalIndexColumn.zig"));
+    std.testing.refAllDecls(@import("epochs.zig"));
+    std.testing.refAllDecls(@import("ReservedList.zig"));
+    std.testing.refAllDecls(@import("ScratchArena.zig"));
+    std.testing.refAllDecls(@import("groups.zig"));
 }
