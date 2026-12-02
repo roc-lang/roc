@@ -21415,7 +21415,23 @@ fn reportPolymorphicTopLevelValues(self: *Self) std.mem.Allocator.Error!void {
 
         if (!try self.varHasUnresolvedStaticDispatchConstraintsAlone(def_var)) continue;
 
-        try self.reportPolymorphicValueProblem(def_var, ModuleEnv.varFrom(def.pattern), self.getPatternIdent(def.pattern));
+        const pattern_var = ModuleEnv.varFrom(def.pattern);
+        try self.reportPolymorphicValueProblem(def_var, pattern_var, self.getPatternIdent(def.pattern));
+
+        // A binding that generalized by its right-hand side (a function
+        // definition under a non-function annotation, which the right-hand
+        // side then failed) has a scheme quantifying the requirement-carrying
+        // variable. No instantiation can supply that requirement's evidence
+        // to the value's one evaluation, so the reported binding is retired
+        // (Every Rejection Is Explicit Recovery): its name is erroneous, so
+        // every use becomes a runtime error, and its own solved class is
+        // erroneous, so its compile-time root lowers no quantified
+        // requirement. A weak binding's variables are shared with its uses
+        // and are closed or defaulted when the module finishes instead.
+        if (self.isBindingSchemeVar(pattern_var)) {
+            try self.markErroneousValuePattern(def.pattern);
+            try self.markErroneous(def_var);
+        }
     }
 }
 

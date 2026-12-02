@@ -7011,7 +7011,14 @@ A weak top-level value's type may keep a variable that nothing pins. The
 checker rejects such a value with `polymorphic_value` ("Polymorphic Value")
 when that variable carries a static-dispatch requirement
 (`reportPolymorphicTopLevelValues`): nothing chooses the type the method comes
-from. A variable without a requirement is never weak at the top level: the
+from. A binding that generalized by its right-hand side can be reported too:
+a function definition under a non-function annotation whose where clause
+constrains a variable it introduces (`f : {..a} where [a.g : a -> Str]` /
+`f = |_v| _v`) fails that annotation, and its scheme quantifies the
+constrained variable. Such a reported binding is retired (Every Rejection Is
+Explicit Recovery): its name is erroneous, so every use is a runtime error,
+and its own solved class is erroneous, so its compile-time root's type holds
+no quantified requirement. A variable without a requirement is never weak at the top level: the
 constant quantifies it, and each use instantiates it (`expect empty == []`
 compares the `expect`'s own instance, whose item type nothing else fixes, so
 it is decided; Decided Variables).
