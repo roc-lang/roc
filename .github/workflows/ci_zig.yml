@@ -20,7 +20,8 @@ permissions: {}
 jobs:
   # Nightly-only Linux checks. Everything that PR CI already runs (the
   # `zig build minici` phases, the static-checks job, and the checks promoted
-  # to PRs: `-Dno-bin -Dfuzz -Dtracy`, run-test-repl-wasm, run-test-echo-wasm)
+  # to PRs: `-Dno-bin -Dfuzz -Dtracy`, linking the cheap fuzz executables,
+  # run-test-repl-wasm, run-test-echo-wasm)
   # is deliberately NOT repeated here; this job keeps only work PR CI does not
   # do.
   check-once:
@@ -53,36 +54,54 @@ jobs:
           restore-keys: |
             zig-deps-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Run fuzz seed reproducers
-        env:
-          ROC_FUZZ_SEED: ${{ github.sha }}
+      # Replays the checked-in corpus (test/fuzzing/corpus/<target>/: seeds
+      # and past crash reproducers) through every fuzz target's repro
+      # executable, build-errors included. Deterministic, unlike the
+      # SHA-derived input this replaced.
+      - name: Replay the fuzz corpus
+        run: zig build run-test-fuzz-corpus
+
+  # Links every fuzz executable as roc-compiler-fuzz's scheduled job builds
+  # them (ReleaseSafe, system AFL++, the gnu target). PR CI links only the
+  # cheap targets (ci_manager.yml `linux-extra-checks`); the rest each compile
+  # the whole compiler, so they are linked here, one target per build to bound
+  # peak memory. Nothing waits on this job.
+  fuzz-link:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # ratchet:actions/checkout@v6.0.2
+
+      - name: Enlarge swap (Linux)
+        uses: ./.github/actions/enlarge-linux-swap
+
+      - uses: xyzzylabs/setup-zig@09d85d9dbb73308882e7a26e61a8f706eed40df1 # ratchet:xyzzylabs/setup-zig@v1.0.2
+        with:
+          version: 0.17.1
+          use-cache: false
+
+      - name: Cache Zig dependency packages
+        uses: actions/cache@v6.1.0 # ratchet:actions/cache@v6.1.0
+        with:
+          # See the same step in check-once.
+          path: ${{ env.ZIG_GLOBAL_CACHE_DIR }}/p
+          key: zig-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}
+          restore-keys: |
+            zig-deps-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install AFL++
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y afl++
+          afl-fuzz --version || true
+
+      # Keep this list equal to the fuzz target names in build.zig.
+      - name: Link every fuzz executable
         run: |
           set -euo pipefail
-
-          for target in tokenize parse format canonicalize typecheck build; do
-            export ROC_FUZZ_TARGET="$target"
-            export ROC_FUZZ_INPUT="/tmp/roc-${target}-fuzz-input"
-
-            python3 - <<'PY'
-          import base64
-          import hashlib
-          import os
-          import pathlib
-
-          seed = os.environ["ROC_FUZZ_SEED"]
-          target = os.environ["ROC_FUZZ_TARGET"]
-          data = bytearray()
-          for index in range(8):
-              data.extend(hashlib.sha256(f"{seed}:{target}:{index}".encode()).digest())
-
-          path = pathlib.Path(os.environ["ROC_FUZZ_INPUT"])
-          path.write_bytes(data)
-
-          print(f"{target} fuzz seed: {seed}")
-          print(f"{target} fuzz input base64: {base64.b64encode(data).decode()}")
-          PY
-
-            zig build "run-repro-${target}" -- "$ROC_FUZZ_INPUT"
+          for target in tokenize parse format canonicalize typecheck build build-errors; do
+            zig build -Dfuzz -Doptimize=ReleaseSafe -Dtarget=native-native-gnu -Dsystem-afl "build-fuzz-${target}"
           done
 
   # Full LLVM-backend end-to-end coverage lives here, on every OS: eval parity

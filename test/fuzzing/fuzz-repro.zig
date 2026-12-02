@@ -1,7 +1,9 @@
 //! Runner to enable reproducing fuzzing failures.
 //!
 //! The default persistent mode fuzzer is really efficient, but can't be run from the command line.
-//! This runners makes a simple script to reproduce failures from the command line (stdin or file).
+//! This runners makes a simple script to reproduce failures from the command line (stdin, file, or
+//! directory). Given a directory it replays every input in it, in name order, which is how
+//! `zig build run-test-fuzz-corpus` replays the checked-in corpus in `test/fuzzing/corpus/`.
 
 const std = @import("std");
 const build_options = @import("build_options");
@@ -18,10 +20,11 @@ const MAX_SIZE = std.math.maxInt(u32);
 // TODO: rethink this interface and make it simpler (probably with full cli arg passing and more flags).
 const HELP =
     \\ This script will run a single iteration of a fuzz test.
-    \\ It can read input in f ways:
+    \\ It can read input in 4 ways:
     \\   1. With no args: reads from stdin
     \\   2. With file arg: reads from a file specified by the arg
-    \\   3. With `-b/--base64`: uses the base64 encoded arg as the repro input
+    \\   3. With directory arg: runs every file directly in that directory, in name order
+    \\   4. With `-b/--base64`: uses the base64 encoded arg as the repro input
     \\
     \\ Add `-v/--verbose` to get a more verbose print out.
     \\
@@ -93,6 +96,8 @@ pub fn main(init: std.process.Init) anyerror!void {
         try std.base64.standard.Decoder.decode(bytes, data.?);
         fuzz_test.zig_fuzz_init();
         fuzz_test.zig_fuzz_test_inner(bytes.ptr, @intCast(bytes.len), verbose);
+    } else if (try isDirectory(init.io, data.?)) {
+        try replayDirectory(gpa, init.io, data.?, verbose);
     } else {
         // Read file pointed to by arg.
         std.debug.print("Reading bytes for repro from {s}\n", .{data.?});
@@ -102,4 +107,52 @@ pub fn main(init: std.process.Init) anyerror!void {
         fuzz_test.zig_fuzz_init();
         fuzz_test.zig_fuzz_test_inner(bytes.ptr, @intCast(bytes.len), verbose);
     }
+}
+
+fn isDirectory(io: std.Io, path: []const u8) std.Io.Dir.StatFileError!bool {
+    const stat = try std.Io.Dir.cwd().statFile(io, path, .{});
+    return stat.kind == .directory;
+}
+
+/// Runs every regular file directly inside `dir_path` through the fuzz test, in
+/// name order, as AFL++'s persistent mode does: one `zig_fuzz_init`, then one
+/// `zig_fuzz_test_inner` per input. Each input's name is printed before it runs,
+/// so a crash's stack trace follows the name of the input that caused it.
+/// Names starting with `.` are skipped. An empty directory is an error, so a
+/// misspelled or emptied corpus cannot pass by replaying nothing.
+const ReplayError = std.Io.Dir.OpenError || std.Io.Dir.Iterator.Error || std.Io.Dir.ReadFileAllocError || std.mem.Allocator.Error;
+
+fn replayDirectory(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8, verbose: bool) ReplayError!void {
+    var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
+    defer dir.close(io);
+
+    var names: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (names.items) |name| gpa.free(name);
+        names.deinit(gpa);
+    }
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file or std.mem.startsWith(u8, entry.name, ".")) continue;
+        try names.append(gpa, try gpa.dupe(u8, entry.name));
+    }
+    std.mem.sort([]const u8, names.items, {}, lessThanName);
+
+    if (names.items.len == 0) {
+        std.debug.print("No inputs to replay in {s}\n", .{dir_path});
+        std.process.exit(1);
+    }
+
+    fuzz_test.zig_fuzz_init();
+    for (names.items) |name| {
+        std.debug.print("Replaying {s}/{s}\n", .{ dir_path, name });
+        const bytes = try dir.readFileAllocOptions(io, name, gpa, .limited(@intCast(MAX_SIZE)), std.mem.Alignment.of(u8), null);
+        defer gpa.free(bytes);
+        fuzz_test.zig_fuzz_test_inner(bytes.ptr, @intCast(bytes.len), verbose);
+    }
+    std.debug.print("Replayed {d} inputs from {s}\n", .{ names.items.len, dir_path });
+}
+
+fn lessThanName(_: void, lhs: []const u8, rhs: []const u8) bool {
+    return std.mem.order(u8, lhs, rhs) == .lt;
 }
