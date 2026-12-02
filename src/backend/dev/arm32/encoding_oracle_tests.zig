@@ -56,6 +56,9 @@ test "arm32 encoding: movlt r10, #0" {
 test "arm32 encoding: mvn r5, #0" {
     try expectEncoding(E.mvnRegModImm, .{ .r5, ModImm.of(0) }, &.{0xe3e05000});
 }
+test "arm32 encoding: mvnne r9, #0" {
+    try expectEncoding(E.mvnRegModImmCond, .{ .ne, .r9, ModImm.of(0) }, &.{0x13e09000});
+}
 test "arm32 encoding: mvn r5, r6" {
     try expectEncoding(E.mvnRegReg, .{ .r5, .r6 }, &.{0xe1e05006});
 }
