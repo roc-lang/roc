@@ -9886,6 +9886,11 @@ placeholder whose instantiated callable is valid. Its arguments consume
 its message's `Str` demand the same way: an erroneous message retires the
 crash, and a message whose own type is not `Str` is rejected by an owned
 relation that retires the crash while the message keeps its solved type.
+A `dbg` inspects its operand's value, so an erroneous operand retires a `dbg`
+expression the same way, and rejects a `dbg` statement exactly as an
+expression statement over an erroneous value is rejected: either becomes the
+evaluation of the operand's runtime error, and no lowering inspects a value of
+the erroneous type.
 A record field access and a tuple access consume their receiver the same way.
 An erroneous receiver retires the access before the access relates a row or a
 tuple shape to it, so the access never takes an error-free type from a field
@@ -9918,7 +9923,7 @@ order up to and including the first erroneous one: a call's callee then its
 arguments, a method call's receiver then its arguments, a binary operator's
 two operands, an interpolation's parts, a tuple's, list's, or tag's items, a
 record's update base then its fields in source order, a field or tuple
-access's receiver, and a `for` loop's iterable. The erroneous-value sweep records that sequence as the runtime
+access's receiver, a `dbg`'s operand, and a `for` loop's iterable. The erroneous-value sweep records that sequence as the runtime
 error's `evaluated` operands (`CIR.Expr.e_runtime_error.evaluated`, checked
 `CheckedRuntimeError.evaluated`) and keeps those operands' subtrees live;
 only the operands after the erroneous one are invalidated. An operand whose

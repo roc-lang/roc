@@ -1874,4 +1874,35 @@ pub const tests = [_]TestCase{
         ,
         .expected = .{ .inspect_str = "6.0" },
     },
+    .{
+        // Found by the check-syntax fuzzer. `dbg` inspects its operand's
+        // value, so an operand rejected by a type mismatch retires the `dbg`
+        // (design.md "Erroneous Call Operand Retirement"). Lowering the
+        // compile-time root `shown` must not inspect a value of the
+        // erroneous type.
+        .name = "dbg expression over a rejected operand reports a problem and crashes at runtime",
+        .source_kind = .module,
+        .source =
+        \\shown = dbg Str.concat(1.U8, "x")
+        \\
+        \\main = shown
+        ,
+        .expected = .{ .problem_and_crash = {} },
+    },
+    .{
+        // The statement form: a `dbg` statement over a rejected operand is
+        // rejected like an expression statement over one, and evaluates the
+        // operand's runtime error.
+        .name = "dbg statement over a rejected operand reports a problem and crashes at runtime",
+        .source_kind = .module,
+        .source =
+        \\shown = {
+        \\    dbg Str.concat(1.U8, "x")
+        \\    {}
+        \\}
+        \\
+        \\main = shown
+        ,
+        .expected = .{ .problem_and_crash = {} },
+    },
 };

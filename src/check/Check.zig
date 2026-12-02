@@ -36505,6 +36505,17 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
         },
         .s_dbg => |expr| {
             const expr_var: Var = ModuleEnv.varFrom(expr.expr);
+            // `dbg` inspects its operand's value. An operand whose checked
+            // value type contains an error has already reported that error
+            // and has no value to inspect, so, exactly like an expression
+            // statement over such a value, the statement is rejected and
+            // becomes the evaluation of the operand's runtime error.
+            if (self.call_operand_type_error_exprs.items[nodeSlot(expr.expr)]) {
+                try self.markErroneousValueExpr(expr.expr);
+                try self.erroneous_statements.put(self.gpa, stmt_idx, .some(expr.expr));
+                try self.markErroneous(stmt_var);
+                return .done;
+            }
             _ = try self.unify(stmt_var, expr_var, env);
             return .done;
         },
@@ -38283,6 +38294,11 @@ fn resumeDbgCheck(self: *Self, task: *ExprTask, state: *SingleChildCheck, env: *
         return .child;
     }
     task.does_fx = false;
+    // `dbg` inspects its operand's value, so an erroneous operand retires it
+    // as it retires any other consumer of an operand's value (Erroneous Call
+    // Operand Retirement): the runtime error evaluates the operand, which
+    // crashes before anything is inspected.
+    if (try self.retireCallLikeExprWithErroneousOperands(frame.expr_idx, frame.expr_var, &.{frame.expr.e_dbg.expr})) return .done;
     try self.unifyWith(frame.expr_var, .{ .structure = .empty_record }, env);
     return .done;
 }
@@ -39492,6 +39508,7 @@ fn appendEvaluationOperands(self: *Self, expr_idx: CIR.Expr.Idx, pool: *std.Arra
         .e_field_access => try pool.append(self.gpa, store.exprView(expr_idx).e_field_access.get(.receiver)),
         .e_tuple_access => try pool.append(self.gpa, store.exprView(expr_idx).e_tuple_access.get(.tuple)),
         .e_for => try pool.append(self.gpa, store.exprView(expr_idx).e_for.get(.expr)),
+        .e_dbg => try pool.append(self.gpa, store.exprView(expr_idx).e_dbg.get(.expr)),
         .e_num,
         .e_frac_f32,
         .e_frac_f64,
@@ -39520,7 +39537,6 @@ fn appendEvaluationOperands(self: *Self, expr_idx: CIR.Expr.Idx, pool: *std.Arra
         .e_lambda,
         .e_runtime_error,
         .e_crash,
-        .e_dbg,
         .e_expect_err,
         .e_expect,
         .e_ellipsis,

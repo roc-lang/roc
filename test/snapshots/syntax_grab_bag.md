@@ -2166,8 +2166,7 @@ expect {
 						(if-branch
 							(e-runtime-error (tag "erroneous_value_expr"))
 							(e-block
-								(s-dbg
-									(e-runtime-error (tag "erroneous_value_expr")))
+								(s-runtime-error (tag "erroneous_value_expr"))
 								(e-num (value "0")))))
 					(if-else
 						(e-block
