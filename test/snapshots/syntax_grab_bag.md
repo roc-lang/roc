@@ -1403,8 +1403,7 @@ EndOfFile,
 					(text "line!"))
 				(exposed-lower-ident
 					(text "write!"))))
-		(s-import (raw "pf # Comment after qualifier
-		.StdoutMultiline")
+		(s-import (raw "pf.StdoutMultiline")
 			(exposing
 				(exposed-lower-ident
 					(text "line!"))
