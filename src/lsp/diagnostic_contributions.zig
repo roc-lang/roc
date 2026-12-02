@@ -48,7 +48,12 @@ pub const Contributions = struct {
         return false;
     }
 
-    pub fn collect(self: *Contributions, allocator: Allocator, uri: []const u8) Allocator.Error!D.PublishDiagnostics {
+    /// Whether the target URI is open in the editor. Open documents collect
+    /// only their own latest-buffer contribution and ignore saved-file reports
+    /// from other roots.
+    pub const Visibility = enum { open, closed };
+
+    pub fn collect(self: *Contributions, allocator: Allocator, uri: []const u8, visibility: Visibility) Allocator.Error!D.PublishDiagnostics {
         var list: std.ArrayList(D.Diagnostic) = .empty;
         errdefer {
             for (list.items) |diag| allocator.free(diag.message);
@@ -56,7 +61,7 @@ pub const Contributions = struct {
         }
         if (self.roots.get(uri)) |own| {
             try append(allocator, &list, own, uri);
-        } else {
+        } else if (visibility == .closed) {
             var it = self.roots.valueIterator();
             while (it.next()) |sets| try append(allocator, &list, sets.*, uri);
         }
@@ -116,11 +121,11 @@ test "ROC-12252 own empty result takes precedence and closing exposes saved repo
     imported[0].diagnostics[0] = .{ .range = .{ .start = .{ .line = 0, .character = 0 }, .end = .{ .line = 0, .character = 1 } }, .message = try a.dupe(u8, "saved error") };
     try contributions.replace(a, "importer", imported);
     try contributions.replace(a, "dependency", try a.alloc(D.PublishDiagnostics, 0));
-    var own = try contributions.collect(a, "dependency");
+    var own = try contributions.collect(a, "dependency", .closed);
     defer own.deinit(a);
     try std.testing.expectEqual(@as(usize, 0), own.diagnostics.len);
     contributions.remove(a, "dependency");
-    var saved = try contributions.collect(a, "dependency");
+    var saved = try contributions.collect(a, "dependency", .closed);
     defer saved.deinit(a);
     try std.testing.expectEqual(@as(usize, 1), saved.diagnostics.len);
 }
@@ -166,7 +171,7 @@ test "closed URI collects the union across roots in either insertion order" {
             try contributions.replace(a, "root-a", first_sets);
             try contributions.replace(a, "root-b", second_sets);
         }
-        var collected = try contributions.collect(a, uri);
+        var collected = try contributions.collect(a, uri, .closed);
         defer collected.deinit(a);
         try std.testing.expectEqual(@as(usize, 2), collected.diagnostics.len);
         try std.testing.expectEqualStrings("from first", collected.diagnostics[0].message);
@@ -192,7 +197,7 @@ test "closed URI deduplicates complete payload and stably retains distinct paylo
     right_items[1] = try testDiagnostic(a, "different message", 0, 0, 0, 1, 1, "compiler");
     try contributions.replace(a, "root-b", try testReport(a, uri, right_items));
 
-    var collected = try contributions.collect(a, uri);
+    var collected = try contributions.collect(a, uri, .closed);
     defer collected.deinit(a);
     try std.testing.expectEqual(@as(usize, 5), collected.diagnostics.len);
     try expectDiagnostic(collected.diagnostics[0], 0, 1, "compiler", "different message");
@@ -229,14 +234,14 @@ test "replacing or removing a root leaves other root contributions intact" {
     const replacement = try a.alloc(D.Diagnostic, 1);
     replacement[0] = try testDiagnostic(a, "replacement", 1, 0, 1, 1, 1, "compiler");
     try contributions.replace(a, "root-a", try testReport(a, uri, replacement));
-    var after_replace = try contributions.collect(a, uri);
+    var after_replace = try contributions.collect(a, uri, .closed);
     defer after_replace.deinit(a);
     try std.testing.expectEqual(@as(usize, 2), after_replace.diagnostics.len);
     try std.testing.expectEqualStrings("replacement", after_replace.diagnostics[0].message);
     try std.testing.expectEqualStrings("retained", after_replace.diagnostics[1].message);
 
     contributions.remove(a, "root-a");
-    var after_remove = try contributions.collect(a, uri);
+    var after_remove = try contributions.collect(a, uri, .closed);
     defer after_remove.deinit(a);
     try std.testing.expectEqual(@as(usize, 1), after_remove.diagnostics.len);
     try std.testing.expectEqualStrings("retained", after_remove.diagnostics[0].message);
@@ -255,7 +260,7 @@ test "open URI conflicting own report takes precedence over other roots" {
     own_items[0] = try testDiagnostic(a, "open buffer", 0, 0, 0, 1, 1, "compiler");
     try contributions.replace(a, uri, try testReport(a, uri, own_items));
 
-    var collected = try contributions.collect(a, uri);
+    var collected = try contributions.collect(a, uri, .closed);
     defer collected.deinit(a);
     try std.testing.expectEqual(@as(usize, 1), collected.diagnostics.len);
     try std.testing.expectEqualStrings("open buffer", collected.diagnostics[0].message);

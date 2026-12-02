@@ -2,12 +2,12 @@
 //! interpreter consumers.
 
 const std = @import("std");
-const collections = @import("collections");
 const base = @import("base");
 const check = @import("check");
 const layout = @import("layout");
 
 const LIR = @import("LIR.zig");
+const collections = @import("collections");
 const LirStore = @import("LirStore.zig");
 const root = @import("root_metadata.zig");
 
@@ -15,7 +15,6 @@ const Allocator = std.mem.Allocator;
 const names = check.CheckedNames;
 const checked = check.CheckedModule;
 const const_store = check.ConstStore;
-const dispatch = check.StaticDispatchRegistry;
 
 /// Dense index in the export slice returned by one static-data materialization.
 pub const StaticDataSymbolId = enum(u32) { _ };
@@ -36,19 +35,19 @@ pub const StaticDataExport = struct {
     is_global: bool = true,
     /// Whether this symbol is part of the host-visible ABI.
     is_exported: bool = true,
+    /// Named by the digest of its content and defined weak: every unit of a
+    /// program that carries this constant defines the same symbol, and a
+    /// link keeps one definition for all of them. Never set with
+    /// `is_exported`.
+    content_named: bool = false,
+    /// A stored constant's image, named by its digest
+    /// (`poolImageSymbolName`) rather than by the program: every program
+    /// holding the image names it so, and a unit image leaves it to the
+    /// constant pool (design.md "Constant Pool"). Never set with
+    /// `is_exported`.
+    pool_image: bool = false,
     /// Pointer relocations from this symbol's bytes to other symbols.
     relocations: []const StaticDataRelocation = &.{},
-    /// The capacities the empty lists inside this value were evaluated
-    /// with, by byte offset of each list's descriptor in `bytes`. A frozen
-    /// list's capacity word is its length, so the requests would otherwise
-    /// be lost; a runtime consumer rebuilding the value uses them.
-    empty_list_capacities: []const EmptyListCapacity = &.{},
-};
-
-/// The evaluated capacity of one empty list inside a frozen value.
-pub const EmptyListCapacity = struct {
-    offset: u64,
-    capacity: u64,
 };
 
 /// One explicit pointer relocation inside a readonly static-data symbol.
@@ -71,14 +70,12 @@ pub const StaticDataRelocation = struct {
     kind: Kind = .address,
     /// For an erased-callable function pointer, the byte distance from this
     /// pointer field to the callable's capture bytes.
-    callable_capture_offset: ?u32 = null,
+    callable_capture_offset: collections.OptionalU32 = .none,
     /// Exact LIR procedure named by an erased-callable function relocation.
     ///
     /// In-process consumers use this identity directly; object backends use
     /// `target_symbol_name` as its linker representation.
-    procedure: ?LIR.LirProcSpecId = null,
-    /// Producer recipe within the erased-function set, retained for transcoding.
-    boxy_recipe: ?u32 = null,
+    procedure: collections.OptionalId(LIR.LirProcSpecId) = .none,
     /// Exact generated RC helper required by this function-pointer relocation.
     ///
     /// Static erased-callable `on_drop` slots are always atomic: their
@@ -88,6 +85,10 @@ pub const StaticDataRelocation = struct {
     /// Whether `target_symbol_name` is owned by this relocation.
     owns_target_symbol_name: bool = false,
 };
+
+comptime {
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(StaticDataRelocation) == 64);
+}
 
 /// Owned frozen bytes retained with a lowered compilation.
 pub const FrozenStaticData = struct {
@@ -102,7 +103,6 @@ pub const FrozenStaticData = struct {
                 if (relocation.owns_target_symbol_name) self.allocator.free(relocation.target_symbol_name);
             }
             self.allocator.free(item.relocations);
-            self.allocator.free(item.empty_list_capacities);
         }
         self.allocator.free(self.exports);
         self.* = undefined;
@@ -118,8 +118,12 @@ pub const RequestedLayout = struct {
     plan: ConstPlanId,
     /// Closed LIR procedure that constructs the exact target representation for
     /// a provided static data export. Plain layout-only requests leave this null.
-    initializer: ?LIR.LirProcSpecId = null,
+    initializer: collections.OptionalId(LIR.LirProcSpecId) = .none,
 };
+
+comptime {
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(RequestedLayout) == 104);
+}
 
 /// Identifier for a finite callable set in the LIR program.
 pub const FnSetId = enum(u32) { _ };
@@ -132,18 +136,21 @@ pub const FnVariantId = enum(u32) { _ };
 /// Own captures belong to `source`; solved captures name their producer span.
 pub const FrozenCallableContext = struct {
     abi: enum { finite, erased },
+    /// The function at its instance (`Instances.SpecFnId`).
     source: u32,
     fn_type: u32,
+    /// The instance `fn_type` reads under.
+    fn_type_env: u32 = 0,
     captures: union(enum) {
         own: u32,
-        solved: struct { start: u32, len: u32 },
+        solved: struct { start: u32, len: u32, env: u32 = 0 },
     },
 };
 
 /// Checked function template and source type used to emit callable code.
 pub const FnTemplate = struct {
     /// Original function slot in the shared frozen Monotype owner.
-    frozen_fn: ?u32 = null,
+    frozen_fn: collections.OptionalU32 = .none,
     /// Exact callable worker specialization key, emitted by SpecConstr:
     /// SHA-256 template, callable-ABI, and capture-ABI digests in that order.
     frozen_worker: ?[96]u8 = null,
@@ -152,11 +159,15 @@ pub const FnTemplate = struct {
     fn_def: const_store.FnDef,
     source_fn_ty: checked.CheckedTypeId,
     source_fn_key: names.TypeDigest,
-    owner_fn_ty: ?const_store.ConstTypeId = null,
+    owner_fn_ty: collections.OptionalId(const_store.ConstTypeId) = .none,
     evidence: const_store.ConstFnEvidenceVector = .{},
     evidence_frames: []const const_store.ConstFnEvidenceFrame = &.{},
-    evidence_frame_head: ?u32 = null,
+    evidence_frame_head: collections.OptionalU32 = .none,
 };
+
+comptime {
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(FnTemplate) == 400);
+}
 
 /// Capture field copied from a checked binding into a callable payload. `id`
 /// is checked-stage provenance for storing a compile-time result in
@@ -188,6 +199,10 @@ pub const FnVariant = struct {
     captures: []const CaptureSlot = &.{},
 };
 
+comptime {
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(FnVariant) == 432);
+}
+
 /// Runtime tag-union encoding for a finite callable set.
 pub const FnSet = struct {
     layout: layout.Idx,
@@ -201,38 +216,11 @@ pub const ErasedFn = struct {
     capture_layout: layout.Idx = .zst,
     template: ?FnTemplate = null,
     captures: []const CaptureSlot = &.{},
-    /// Boxy-owned producer identity and typed runtime environment. These
-    /// captures do not claim ConstStore provenance.
-    boxy: ?BoxyFrozenCallable = null,
 };
 
-/// Typed field of a Boxy callable frozen during literal evaluation.
-pub const BoxyFrozenCapture = struct {
-    slot: u32,
-    value: union(enum) {
-        value: ConstPlanId,
-        descriptor: BoxyTypeDescId,
-        contents_descriptor: BoxyTypeDescId,
-        dictionary: BoxyDictId,
-    },
-};
-
-/// Closed producer recipe shared by host and target literal lowering.
-pub const BoxyFrozenCallable = struct {
-    key: [32]u8,
-    result_desc: ?BoxyTypeDescId = null,
-    captures: []const BoxyFrozenCapture,
-};
-
-/// Checked contract and selected implementation of a dictionary boundary.
-/// The implementation identity survives inlining and procedure pruning.
-pub const BoxyFrozenMethodOrigin = struct {
-    worker: LIR.ProcIdentity,
-    requirement_module: checked.ModuleId,
-    requirement_type: checked.CheckedTypeId,
-    callable_module: checked.ModuleId,
-    callable_type: checked.CheckedTypeId,
-};
+comptime {
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(ErasedFn) == 448);
+}
 
 /// Runtime encoding for an erased callable value type.
 pub const ErasedFns = struct {
@@ -244,7 +232,7 @@ pub const ErasedFns = struct {
 pub const ConstPlanId = enum(u32) { _ };
 
 const ExpectSiteKey = struct {
-    file: u32,
+    file: collections.OptionalU32,
     line: u32,
     column: u32,
     region_start: u32,
@@ -259,232 +247,6 @@ const ExpectSiteKey = struct {
             .region_end = region.end.offset,
         };
     }
-};
-
-/// Stable index of a Boxy type descriptor in the program side tables.
-pub const BoxyTypeDescId = LIR.BoxyTypeDescId;
-/// Stable index of a Boxy method dictionary in the program side tables.
-pub const BoxyDictId = LIR.BoxyDictId;
-/// Stable index of an explicit Boxy representation adapter.
-pub const BoxyAdapterId = LIR.BoxyAdapterId;
-/// Stable index of a method slot within a Boxy dictionary.
-pub const BoxyMethodSlotId = enum(u32) { _ };
-/// Explicit source for resolving a Boxy type descriptor.
-pub const BoxyDescRef = LIR.BoxyDescRef;
-/// Explicit source for resolving a Boxy dictionary.
-pub const BoxyDictRef = LIR.BoxyDictRef;
-/// Compact start and length pair into a Boxy side table.
-pub const BoxySpan = LIR.BoxySpan;
-/// Ownership transfer applied by one Boxy adaptation step.
-pub const BoxyTransferMode = LIR.BoxyTransferMode;
-
-/// Runtime metadata for one tag in a boxy tag-union descriptor.
-pub const BoxyTagVariant = struct {
-    name: LIR.BoxyNameId,
-    discriminant: u32,
-    /// Number of source-language payloads carried by this tag. A single
-    /// aggregate payload is distinct from a multi-payload tag whose runtime
-    /// payload is also a struct.
-    payload_count: u32 = 0,
-    payload_layout: layout.Idx,
-    payload_descs: BoxySpan = .{},
-};
-
-/// Descriptor metadata for one dynamic payload in a boxy tag variant.
-pub const BoxyTagPayloadDesc = struct {
-    payload_index: u32,
-    desc: BoxyDescRef,
-};
-
-/// Purpose of one explicit boxy representation adapter.
-pub const BoxyAdapterKind = enum {
-    host_to_boxy,
-    boxy_to_host,
-    boxy_to_boxy,
-    hosted_arg,
-    hosted_ret,
-    container_element,
-    method_arg,
-    method_ret,
-};
-
-/// Runtime operation selected when an adapter is built after layout planning.
-pub const BoxyAdapterOperation = enum {
-    relabel,
-    materialize,
-};
-
-/// Explicit representation adaptation plan used by boxy LIR statements.
-pub const BoxyAdapter = struct {
-    kind: BoxyAdapterKind,
-    operation: BoxyAdapterOperation = .materialize,
-    source_layout: layout.Idx,
-    target_layout: layout.Idx,
-    consumes_source: bool,
-    produces_owned_result: bool,
-};
-
-/// Source-language shape of the value a boxy descriptor describes. Inspection
-/// dispatches on this instead of on the payload layout, which erases
-/// structure: a zero-sized record, tuple, and single-tag union all share the
-/// `zst` layout.
-pub const BoxyDescShape = enum {
-    /// Built-in scalar or `Str`, whose payload layout decodes the value.
-    primitive,
-    /// Record; `field_names` and `nested_descs` have one entry per field.
-    record,
-    /// Tuple; `nested_descs` has one entry per element.
-    tuple,
-    /// Tag union; `tag_variants` describes every variant.
-    tag_union,
-    /// List; `nested_descs` holds exactly the item descriptor.
-    list,
-    /// Box; `nested_descs` holds exactly the payload descriptor.
-    box,
-    /// Erased storage whose value is described by its boxed allocation.
-    erased,
-    /// Callable value.
-    function,
-    /// Compiler-internal storage with no source-language shape, such as an
-    /// erased callable's capture struct.
-    internal,
-
-    /// Shape of a descriptor that describes only a value's storage: a scalar
-    /// is a primitive, and any other storage is internal, which inspection
-    /// never renders.
-    pub fn forStorage(storage: layout.Layout) BoxyDescShape {
-        return if (storage.tag == .scalar) .primitive else .internal;
-    }
-};
-
-/// Which runtime context a static boxy descriptor's reachable references read.
-/// Ordered from least to most context-dependent.
-pub const BoxyDescClosure = enum(u8) {
-    /// Every reachable reference is static, so the runtime uses the
-    /// descriptor in place without instantiating it.
-    closed,
-    /// Reachable references read only the materialization's captured
-    /// descriptor locals, so one instantiation serves every materialization
-    /// with the same captured descriptors.
-    captures,
-    /// Some reachable reference reads other runtime context.
-    context,
-};
-
-/// Runtime data for representation and structural operations on a boxy value.
-pub const BoxyTypeDesc = struct {
-    payload_layout: layout.Idx,
-    contains_refcounted: bool,
-    shape: BoxyDescShape,
-    /// One descriptor per child position, including zero-sized and scalar
-    /// children: struct field `i` (by original field index) is entry `i`, and
-    /// a list's item or a box's payload is entry 0. Consumers index this
-    /// directly by position.
-    nested_descs: BoxySpan = .{},
-    tag_variants: BoxySpan = .{},
-    tag_ext_desc: ?BoxyDescRef = null,
-    /// Record field names in payload field order, one per field. Empty for
-    /// non-record payloads (including tuples, which print positionally).
-    field_names: BoxySpan = .{},
-    /// Present-variant discriminant when these bytes use the canonical
-    /// optional-field slot convention. This is compiler-produced semantic
-    /// data, not a runtime inference from tags or layouts.
-    presence_slot_present_discriminant: ?u32 = null,
-    /// The described value is an opaque nominal type: inspect must not
-    /// reveal its backing structure.
-    inspect_opaque: bool = false,
-    inspect_method: ?BoxyMethodSlotId = null,
-    /// The hidden descriptors `inspect_method`'s worker receives, in worker
-    /// parameter order. They describe this descriptor's own type arguments,
-    /// so a runtime-instantiated descriptor carries its own copies.
-    inspect_hidden_descs: BoxySpan = .{},
-    /// One descriptor: this value in the storage of `inspect_method`'s
-    /// worker parameter, instantiated at this descriptor's type arguments.
-    inspect_arg_descs: BoxySpan = .{},
-    /// The type's own `is_eq`, which descriptor-guided equality calls in
-    /// place of comparing the value's structure.
-    eq_method: ?BoxyMethodSlotId = null,
-    /// The hidden descriptors `eq_method`'s worker receives, in worker
-    /// parameter order, like `inspect_hidden_descs`.
-    eq_hidden_descs: BoxySpan = .{},
-    /// Two descriptors: this value in the storage of each of `eq_method`'s
-    /// worker parameters.
-    eq_arg_descs: BoxySpan = .{},
-    /// The static dictionaries `eq_method`'s worker receives at this
-    /// descriptor's type, in worker parameter order.
-    eq_nested_dicts: BoxySpan = .{},
-    /// The type declares `is_eq`, but checking rejected that declaration:
-    /// descriptor-guided equality reaching this type crashes as code checking
-    /// rejected, exactly as a specialized comparison of it does.
-    eq_rejected: bool = false,
-    /// The type's own `to_hash`, which descriptor-guided hashing calls in
-    /// place of hashing the value's structure.
-    hash_method: ?BoxyMethodSlotId = null,
-    /// The hidden descriptors `hash_method`'s worker receives, in worker
-    /// parameter order, like `inspect_hidden_descs`.
-    hash_hidden_descs: BoxySpan = .{},
-    /// Two descriptors: this value in the storage of `hash_method`'s worker
-    /// value parameter, and the Hasher.
-    hash_arg_descs: BoxySpan = .{},
-    /// The static dictionaries `hash_method`'s worker receives at this
-    /// descriptor's type, in worker parameter order.
-    hash_nested_dicts: BoxySpan = .{},
-    /// The type declares `to_hash`, but checking rejected that declaration,
-    /// like `eq_rejected`.
-    hash_rejected: bool = false,
-    /// The described value is builtin Bool, which derived hashing writes as a
-    /// Bool rather than as a tag.
-    is_bool: bool = false,
-    debug_checked_type: ?checked.CheckedTypeId = null,
-    /// Set for static descriptors once lowering has produced every descriptor;
-    /// a descriptor built at runtime reads runtime context.
-    closure: BoxyDescClosure = .context,
-};
-
-/// Adapter metadata for one dictionary method slot.
-pub const BoxyMethodAdapter = struct {
-    arg_layouts: BoxySpan = .{},
-    ret_layout: ?layout.Idx = null,
-    arg_descs: BoxySpan = .{},
-    /// Compact static descriptor references used by `call_desc_sources`.
-    call_descs: BoxySpan = .{},
-    /// Exact source for every descriptor-bearing position in the checked
-    /// method requirement, in requirement traversal order. Empty means the
-    /// legacy one-to-one static `call_descs` representation.
-    call_desc_sources: BoxySpan = .{},
-    ret_desc: ?BoxyDescRef = null,
-    nested_dicts: BoxySpan = .{},
-    hidden_desc_sources: BoxySpan = .{},
-};
-
-/// Origin of a hidden descriptor argument passed to a dictionary method.
-pub const BoxyMethodHiddenDescSource = union(enum) {
-    /// Index into the slot's `hidden_descs`; for a descriptor-carried inspect
-    /// method, into the inspected descriptor's `inspect_hidden_descs`.
-    slot: u32,
-    call: u32,
-    argument: u32,
-};
-
-/// One callable slot in a boxy dictionary.
-pub const BoxyMethodSlot = struct {
-    /// False for an unimplemented program-wide method slot in a dictionary
-    /// that requires only a subset of the program's semantic methods.
-    present: bool = true,
-    method: names.MethodNameId,
-    proc: LIR.LirProcSpecId,
-    hidden_descs: BoxySpan = .{},
-    nested_dicts: BoxySpan = .{},
-    adapter: BoxyMethodAdapter = .{},
-};
-
-/// Runtime data for polymorphic behavior and static dispatch in boxy LIR.
-pub const BoxyDict = struct {
-    debug_dispatch_plan: ?dispatch.StaticDispatchPlanId = null,
-    method_slots: BoxySpan = .{},
-    /// The method slots name frame locals (`.local` descriptor and dictionary
-    /// references); an `assign_boxy_dict_ref` with captures materializes it.
-    template: bool = false,
 };
 
 /// Tag variant in a constant storage plan.
@@ -506,8 +268,6 @@ pub const ConstPlan = union(enum) {
     str,
     list: ConstPlanId,
     box: ConstPlanId,
-    /// Boxy worker box with a producer-resolved payload layout.
-    boxy_box: struct { payload: ConstPlanId, layout_idx: layout.Idx },
     tuple: []const ConstPlanId,
     record: []const ConstPlanId,
     tag_union: []const ConstTagVariant,
@@ -517,6 +277,9 @@ pub const ConstPlan = union(enum) {
     },
     fn_value: FnSetId,
     erased_fn: ErasedFnsId,
+    /// A function value of a `.boxy` compile-time program, stored by what
+    /// it captured (`postcheck.Boxy.StoredFn`).
+    boxy_fn,
 };
 
 /// Constant root metadata needed after LIR interpretation finishes.
@@ -534,6 +297,11 @@ pub const ConstRootPlan = struct {
     /// representation evidence from the public checked type.
     ret_type: const_store.ConstTypeId,
     plan: ConstPlanId,
+    /// The shape of `ret_type` when it is not the evaluated value's: a
+    /// Solved program's root is stored at its declaring module's rows, which
+    /// rows the program joined can widen past. An image of the root is
+    /// written at this shape, each tag at its variant of the same name.
+    stored: ?RootShape = null,
     /// Consumer-requested materialization slot, when the root manifest asks
     /// for one. Other reads may declare additional representation-specific
     /// slots; this field is not the complete publication inventory.
@@ -561,6 +329,10 @@ pub const LiteralRootPlan = struct {
     site: LIR.LiteralRejectionSite,
     proc: LIR.LirProcSpecId,
     ret_layout: layout.Idx,
+    /// The Monotype representation of the converted value, in
+    /// `Result.const_types`: the concrete type this root converts the
+    /// literal at, which a `.boxy` runtime program keys the value by.
+    ret_type: const_store.ConstTypeId,
     plan: ConstPlanId,
     /// Every consumer that reads a literal root reads it from this slot.
     value_slot: LIR.StaticDataId,
@@ -573,14 +345,24 @@ pub const LiteralRootPlan = struct {
 /// One exact LIR value construction that is frozen as readonly target data.
 pub const StaticDataValue = struct {
     /// Post-ARC guards reading this slot; threaded through ComptimeValueGuard.
-    first_comptime_guard: ?u32 = null,
-    /// Null when completed frozen data or a stored node supplies this slot
-    /// directly.
-    initializer: ?LIR.LirProcSpecId,
+    first_comptime_guard: collections.OptionalU32 = .none,
+    /// Null when completed frozen data, a stored node, or a capture-free
+    /// callable supplies this slot directly.
+    initializer: collections.OptionalId(LIR.LirProcSpecId),
     layout_idx: layout.Idx,
-    /// The stored list this value is frozen from, when it has no initializer
-    /// (`Mono.StoredStaticList`).
+    /// The completed ConstStore node frozen directly at its explicit layout
+    /// and storage plan, without an initializer procedure.
     stored: ?StoredStaticValue = null,
+    /// The capture-free erased callable of this procedure, which needs no
+    /// initializer: its value is the callable's payload (the function
+    /// pointer, no `on_drop`, no capture bytes) with the static refcount.
+    callable: collections.OptionalId(LIR.LirProcSpecId) = .none,
+    /// Final constant data assembled by the compiler, never runtime LIR.
+    parts: ?StaticDataParts = null,
+    /// Another physical representation of this canonical completed root.
+    /// It shares the producer and failure status, and is filled by the data
+    /// writer, never by runtime conversion or allocation instructions.
+    representation_of: ?struct { slot: LIR.StaticDataId, storage: CaptureSlotStorage } = null,
     /// An evaluated root owns this slot. Its initializer is representation
     /// evidence; materialization must consume the completed root value.
     compile_time_root: ?struct {
@@ -597,6 +379,31 @@ pub const StaticDataValue = struct {
             },
         },
     } = null,
+};
+
+comptime {
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(StaticDataValue) == 240);
+}
+
+/// Explicit edges and representation of a completed constant. Children name
+/// immutable data slots; the target-data writer connects their bytes and
+/// relocations without generating a procedure that constructs the value.
+pub const StaticDataParts = struct {
+    kind: union(enum) {
+        word: u64,
+        product,
+        /// A list of the children, with room for this many items: the
+        /// capacity the list was evaluated with, never fewer than the
+        /// children.
+        list: u64,
+        box,
+        tag: u32,
+        callable: struct {
+            proc: LIR.LirProcSpecId,
+            on_drop: LIR.ErasedCallableOnDrop = .none,
+        },
+    },
+    children: []LIR.StaticDataId,
 };
 
 /// A list stored in a checked module's `ConstStore`, which static data
@@ -620,7 +427,7 @@ pub const ComptimeFailureKind = enum(u8) {
 
 /// Exact post-ARC guard identity consumed by successful-root completion.
 pub const ComptimeValueGuard = struct {
-    next_for_slot: ?u32 = null,
+    next_for_slot: collections.OptionalU32 = .none,
     /// Shared statements have one record per owning procedure.
     owner: LIR.LirProcSpecId,
     completed: bool = false,
@@ -633,6 +440,10 @@ pub const ComptimeValueGuard = struct {
     value_slot: LIR.StaticDataId,
 };
 
+comptime {
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(ComptimeValueGuard) == 32);
+}
+
 /// The namespace of every symbol the compiler invents for generated code or
 /// data. Platforms and hosts share the `roc_` interface (one underscore) with
 /// Roc; nothing but the compiler defines a name in this one.
@@ -642,6 +453,17 @@ pub const compiler_symbol_namespace = "roc__";
 /// `roc__h{hash}`, for a string literal's backing or a constant an
 /// object-cache pack carries.
 pub const content_data_symbol_prefix = compiler_symbol_namespace ++ "h";
+
+/// Prefix of a stored constant's image named by its digest:
+/// `roc__i{digest}`, the digest in lowercase hex (design.md "Constant
+/// Pool"). A unit image references such an image as a pool import, which a
+/// link resolves to the one copy it places.
+pub const pool_image_symbol_prefix = compiler_symbol_namespace ++ "i";
+
+/// The symbol of the stored image whose digest is `digest`.
+pub fn poolImageSymbolName(allocator: Allocator, digest: [32]u8) Allocator.Error![]u8 {
+    return try std.fmt.allocPrint(allocator, pool_image_symbol_prefix ++ "{s}", .{&std.fmt.bytesToHex(digest, .lower)});
+}
 
 /// Symbol of the value in static-data slot `id`: `roc__d{id}`. The naming
 /// scheme is in design.md, "Object Symbol Names".
@@ -658,17 +480,17 @@ pub fn staticDataNodeSymbolName(allocator: Allocator, owner: u32, index: u32) Al
     return try std.fmt.allocPrint(allocator, "roc__d{d}_{d}", .{ owner, index });
 }
 
-/// Complete LIR program and side data consumed by ARC, backends, and eval.
-/// A template specialization's content key and the procedure lowered for it.
-pub const SpecProc = struct {
-    key: [32]u8,
-    proc: LIR.LirProcSpecId,
-};
-
-/// A procedure an object-cache entry's served code calls by identity.
-pub const ServedCallee = struct {
-    entry: LIR.LirProcSpecId,
-    callee: LIR.LirProcSpecId,
+/// What a `.boxy` unit's export record says of a worker beyond the
+/// interface ARC solved for it (design.md "Caching Under `.boxy`").
+pub const BoxyExport = struct {
+    /// For a template's worker, generic or integer list: the template's
+    /// position in its module's checked table, which a needs list naming
+    /// the worker by identity resolves it to in the module's current
+    /// checked module. Absent for a worker that is no template's.
+    template: collections.OptionalU32 = .none,
+    /// Whether another unit can read the record: only these records are in
+    /// the module's export digest, which its importers' keys fold in.
+    visible: bool = false,
 };
 
 /// Everything one lowering produced: the procedure store, its layouts, the
@@ -677,15 +499,18 @@ pub const Result = struct {
     store: LirStore,
     layouts: layout.Store,
     root_procs: std.ArrayList(LIR.LirProcSpecId) = .empty,
-    /// The procedures each object-cache entry this program takes calls by
-    /// identity, which the program supplies its own code for. The entry's
-    /// procedure is body-less, so these are its only outgoing edges.
-    served_callees: std.ArrayList(ServedCallee) = .empty,
-    /// The procedure lowered for each template specialization, by the
-    /// specialization's content key (`Monotype.Ast.specIdentityKey`). Only
-    /// the specialization's own procedure is listed, never SpecConstr clones
-    /// or capture-bearing variants of it.
-    spec_procs: std.ArrayList(SpecProc) = .empty,
+    /// The procedures this program defines for other objects of its link
+    /// (`LIR.LirProcSpec.exported`), roots of reachability and ARC beside
+    /// `root_procs` (design.md "Per-Module Output").
+    exported_procs: std.ArrayList(LIR.LirProcSpecId) = .empty,
+    /// The encoded needs list of each exported `.boxy` worker that takes a
+    /// type table, by its procedure's identity: what an importer fills the
+    /// worker's tables from (`postcheck.Boxy.Tables`).
+    boxy_table_needs: std.AutoHashMapUnmanaged(LIR.ProcIdentity, []const u8) = .empty,
+    /// What an importer resolves each exported `.boxy` worker to and whether
+    /// it is importer-visible, by its procedure's identity
+    /// (design.md "Caching Under `.boxy`").
+    boxy_exports: std.AutoHashMapUnmanaged(LIR.ProcIdentity, BoxyExport) = .empty,
     root_metadata: std.ArrayList(root.RootMetadata) = .empty,
     requested_layouts: std.ArrayList(RequestedLayout) = .empty,
     const_types: const_store.ConstTypeStore,
@@ -697,28 +522,6 @@ pub const Result = struct {
     /// program runs under hot reload, and none otherwise. Workers read their
     /// captures after it, so a value frozen into static data reserves it too.
     erased_capture_prefix: u32 = 0,
-    boxy_type_descs: std.ArrayList(BoxyTypeDesc) = .empty,
-    boxy_dicts: std.ArrayList(BoxyDict) = .empty,
-    /// Selected implementation behind each Boxy dictionary boundary adapter.
-    /// Compiler-only evidence used when freezing captured dictionaries.
-    boxy_frozen_method_origins: collections.DenseMapUnmanaged(LIR.LirProcSpecId, BoxyFrozenMethodOrigin) = .empty,
-    boxy_adapters: std.ArrayList(BoxyAdapter) = .empty,
-    boxy_desc_refs: std.ArrayList(BoxyDescRef) = .empty,
-    boxy_dict_refs: std.ArrayList(BoxyDictRef) = .empty,
-    boxy_tag_variants: std.ArrayList(BoxyTagVariant) = .empty,
-    boxy_tag_payload_descs: std.ArrayList(BoxyTagPayloadDesc) = .empty,
-    boxy_field_names: std.ArrayList(LIR.BoxyNameId) = .empty,
-    boxy_method_slots: std.ArrayList(BoxyMethodSlot) = .empty,
-    /// Dense, deduplicated proc ids named by live non-structural Boxy method
-    /// slots. Machine backends consume this exact list when emitting the
-    /// uniform worker thunks used by the Boxy runtime.
-    boxy_worker_procs: std.ArrayList(LIR.LirProcSpecId) = .empty,
-    boxy_method_arg_layouts: std.ArrayList(layout.Idx) = .empty,
-    boxy_method_hidden_desc_sources: std.ArrayList(BoxyMethodHiddenDescSource) = .empty,
-    boxy_erased_arg_layouts: std.ArrayList(layout.Idx) = .empty,
-    boxy_erased_arg_desc_keys: std.ArrayList(LIR.ErasedArgDescKey) = .empty,
-    boxy_erased_arg_desc_offsets: std.ArrayList(LIR.ErasedArgDescOffset) = .empty,
-    boxy_erased_arg_desc_params: std.ArrayList(LIR.ErasedArgDescParam) = .empty,
     const_plans: std.ArrayList(ConstPlan) = .empty,
     const_roots: std.ArrayList(ConstRootPlan) = .empty,
     literal_roots: std.ArrayList(LiteralRootPlan) = .empty,
@@ -730,6 +533,10 @@ pub const Result = struct {
     /// name their owner through this table; nothing resolves an owner from
     /// row order or from the procedure a row ended up in.
     lowering_modules: std.ArrayList(checked.ModuleId) = .empty,
+    /// Each lowering module by the identity this program's failure meanings
+    /// name it by (`LirStore.lowering_module_identities`), so a consumer
+    /// reads a meaning in checked keys by one lookup per module it names.
+    modules_by_failure_identity: std.AutoHashMapUnmanaged([32]u8, LIR.LoweringModuleId) = .empty,
     expect_sites: std.ArrayList(LIR.ExpectSite) = .empty,
     expect_site_ids: std.AutoHashMapUnmanaged(ExpectSiteKey, LIR.ExpectSiteId) = .empty,
 
@@ -746,8 +553,10 @@ pub const Result = struct {
         const allocator = self.store.allocator;
         self.comptime_sites.deinit(allocator);
         self.lowering_modules.deinit(allocator);
+        self.modules_by_failure_identity.deinit(allocator);
         self.expect_site_ids.deinit(allocator);
         self.expect_sites.deinit(allocator);
+        for (self.static_data_values.items) |value| if (value.parts) |parts| allocator.free(parts.children);
         self.static_data_values.deinit(allocator);
         self.comptime_value_guards.deinit(allocator);
         deinitConstPlans(allocator, self.const_plans.items);
@@ -756,23 +565,6 @@ pub const Result = struct {
         self.const_plans.deinit(allocator);
         deinitFnSets(allocator, self.fn_sets.items);
         deinitErasedFns(allocator, self.erased_fns.items);
-        self.boxy_erased_arg_desc_params.deinit(allocator);
-        self.boxy_erased_arg_desc_offsets.deinit(allocator);
-        self.boxy_erased_arg_desc_keys.deinit(allocator);
-        self.boxy_erased_arg_layouts.deinit(allocator);
-        self.boxy_method_hidden_desc_sources.deinit(allocator);
-        self.boxy_method_arg_layouts.deinit(allocator);
-        self.boxy_worker_procs.deinit(allocator);
-        self.boxy_method_slots.deinit(allocator);
-        self.boxy_field_names.deinit(allocator);
-        self.boxy_tag_payload_descs.deinit(allocator);
-        self.boxy_tag_variants.deinit(allocator);
-        self.boxy_dict_refs.deinit(allocator);
-        self.boxy_desc_refs.deinit(allocator);
-        self.boxy_adapters.deinit(allocator);
-        self.boxy_dicts.deinit(allocator);
-        self.boxy_frozen_method_origins.deinit(allocator);
-        self.boxy_type_descs.deinit(allocator);
         self.erased_fns.deinit(allocator);
         self.fn_sets.deinit(allocator);
         self.const_type_names.deinit();
@@ -780,8 +572,11 @@ pub const Result = struct {
         self.requested_layouts.deinit(allocator);
         self.root_metadata.deinit(allocator);
         self.root_procs.deinit(allocator);
-        self.served_callees.deinit(allocator);
-        self.spec_procs.deinit(allocator);
+        self.exported_procs.deinit(allocator);
+        var needs = self.boxy_table_needs.valueIterator();
+        while (needs.next()) |bytes| allocator.free(bytes.*);
+        self.boxy_table_needs.deinit(allocator);
+        self.boxy_exports.deinit(allocator);
         self.layouts.deinit();
         self.store.deinit();
     }
@@ -799,27 +594,54 @@ pub const Result = struct {
             .kind = kind,
             .owner = owner,
             .region = region,
-            .checked_site = checked_site,
+            .checked_site = .of(checked_site),
             .proc = proc,
         });
         return id;
     }
 
-    /// Publish the lowering's checked module table. The producer writes it
-    /// once, before any consumer resolves an owner out of it.
+    /// Publish a program's checked module table. The producer writes it
+    /// once, before any consumer resolves an owner out of it. A program's
+    /// failure meanings name each module by its checked key.
     pub fn setLoweringModules(self: *Result, modules: []const checked.ModuleId) Allocator.Error!void {
         self.lowering_modules.clearRetainingCapacity();
-        self.store.lowering_module_keys.clearRetainingCapacity();
-        for (modules) |module| _ = try self.appendLoweringModule(module);
+        self.modules_by_failure_identity.clearRetainingCapacity();
+        self.store.lowering_module_identities.clearRetainingCapacity();
+        for (modules) |module| _ = try self.appendLoweringModule(module, module.bytes);
     }
 
-    /// Give a checked module the next dense lowering id.
-    pub fn appendLoweringModule(self: *Result, module: checked.ModuleId) Allocator.Error!LIR.LoweringModuleId {
+    /// Give a checked module the next dense lowering id. `identity` is what
+    /// the program's failure meanings name the module by
+    /// (`LirStore.lowering_module_identities`): its checked key in a
+    /// program, its link name in a module unit.
+    pub fn appendLoweringModule(self: *Result, module: checked.ModuleId, identity: [32]u8) Allocator.Error!LIR.LoweringModuleId {
         const id: LIR.LoweringModuleId = @fromBackingInt(@intCast(self.lowering_modules.items.len));
         try self.lowering_modules.ensureUnusedCapacity(self.store.allocator, 1);
-        try self.store.lowering_module_keys.append(self.store.allocator, module.bytes);
+        const named = try self.modules_by_failure_identity.getOrPut(self.store.allocator, identity);
+        if (named.found_existing) base.invariant("two lowering modules share the identity failure meanings name them by", .{});
+        named.value_ptr.* = id;
+        try self.store.lowering_module_identities.append(self.store.allocator, identity);
         self.lowering_modules.appendAssumeCapacity(module);
         return id;
+    }
+
+    /// `meaning`, read from this program's code or from an object it loaded,
+    /// with every module it names by checked key: a module unit's code and
+    /// its objects name modules by link name, which this program's table
+    /// maps to the modules it lowers (design.md "Compile-Time Failure
+    /// Sites").
+    pub fn meaningByCheckedKey(self: *const Result, meaning: LIR.FailureMeaning) LIR.FailureMeaning {
+        return switch (meaning) {
+            .checked_error => .checked_error,
+            .literal_rejection => |literal| .{ .literal_rejection = .{ .module = self.checkedKeyOfFailureIdentity(literal.module), .node = literal.node, .kind = literal.kind } },
+            .exhaustiveness => |failure| .{ .exhaustiveness = .{ .module = self.checkedKeyOfFailureIdentity(failure.module), .checked_site = failure.checked_site } },
+            .failed_value => |value| .{ .failed_value = .{ .module = self.checkedKeyOfFailureIdentity(value.module), .producer = value.producer } },
+        };
+    }
+
+    fn checkedKeyOfFailureIdentity(self: *const Result, identity: [32]u8) [32]u8 {
+        const id = self.modules_by_failure_identity.get(identity) orelse base.invariant("a failure meaning names a module its program does not lower", .{});
+        return self.lowering_modules.items[@backingInt(id)].bytes;
     }
 
     /// The dense id this program gave a checked module, when the module was
@@ -847,108 +669,6 @@ pub const Result = struct {
         return self.expect_site_ids.get(ExpectSiteKey.init(loc, region));
     }
 
-    /// Classify every static Boxy descriptor by the runtime context its
-    /// reachable references read. Runs once, after lowering has produced
-    /// every descriptor.
-    pub fn classifyBoxyDescClosures(self: *Result, allocator: std.mem.Allocator) std.mem.Allocator.Error!void {
-        const descs = self.boxy_type_descs.items;
-        if (descs.len == 0) return;
-
-        // Reverse edges (child -> parents) in compressed rows, so a class
-        // propagates from each descriptor to everything that reaches it.
-        const edge_starts = try allocator.alloc(u32, descs.len + 1);
-        defer allocator.free(edge_starts);
-        @memset(edge_starts, 0);
-        for (descs) |desc| {
-            var refs = self.boxyDescRefIterator(desc);
-            while (refs.next()) |ref| switch (ref) {
-                .static => |child| edge_starts[@backingInt(child) + 1] += 1,
-                .local, .runtime, .dict_method_hidden => {},
-            };
-        }
-        for (1..edge_starts.len) |index| edge_starts[index] += edge_starts[index - 1];
-        const parents = try allocator.alloc(u32, edge_starts[descs.len]);
-        defer allocator.free(parents);
-        const fill = try allocator.dupe(u32, edge_starts[0..descs.len]);
-        defer allocator.free(fill);
-
-        var worklist = std.ArrayList(u32).empty;
-        defer worklist.deinit(allocator);
-        for (descs, 0..) |*desc, desc_index| {
-            var class: BoxyDescClosure = .closed;
-            var refs = self.boxyDescRefIterator(desc.*);
-            while (refs.next()) |ref| switch (ref) {
-                .static => |child| {
-                    parents[fill[@backingInt(child)]] = @intCast(desc_index);
-                    fill[@backingInt(child)] += 1;
-                },
-                .local => class = @fromBackingInt(@intCast(@max(@backingInt(class), @backingInt(BoxyDescClosure.captures)))),
-                .runtime, .dict_method_hidden => class = .context,
-            };
-            desc.closure = class;
-            if (class != .closed) try worklist.append(allocator, @intCast(desc_index));
-        }
-
-        while (worklist.pop()) |child| {
-            const class = descs[child].closure;
-            for (parents[edge_starts[child]..edge_starts[child + 1]]) |parent| {
-                if (@backingInt(descs[parent].closure) >= @backingInt(class)) continue;
-                descs[parent].closure = class;
-                try worklist.append(allocator, parent);
-            }
-        }
-    }
-
-    /// Every descriptor reference `desc` holds directly.
-    fn boxyDescRefIterator(self: *const Result, desc: BoxyTypeDesc) BoxyDescRefIterator {
-        return .{ .result = self, .desc = desc };
-    }
-
-    const BoxyDescRefIterator = struct {
-        result: *const Result,
-        desc: BoxyTypeDesc,
-        section: u8 = 0,
-        index: u32 = 0,
-        variant: u32 = 0,
-
-        fn next(self: *BoxyDescRefIterator) ?BoxyDescRef {
-            const r = self.result;
-            while (true) {
-                switch (self.section) {
-                    0 => if (spanRef(r.boxy_desc_refs.items, self.desc.nested_descs, &self.index)) |ref| return ref,
-                    1 => if (spanRef(r.boxy_desc_refs.items, self.desc.inspect_hidden_descs, &self.index)) |ref| return ref,
-                    2 => if (spanRef(r.boxy_desc_refs.items, self.desc.inspect_arg_descs, &self.index)) |ref| return ref,
-                    3 => if (self.index == 0) {
-                        self.index = 1;
-                        if (self.desc.tag_ext_desc) |ref| return ref;
-                    },
-                    4 => while (self.variant < self.desc.tag_variants.len) {
-                        const variant = r.boxy_tag_variants.items[self.desc.tag_variants.start + self.variant];
-                        if (self.index < variant.payload_descs.len) {
-                            self.index += 1;
-                            return r.boxy_tag_payload_descs.items[variant.payload_descs.start + self.index - 1].desc;
-                        }
-                        self.variant += 1;
-                        self.index = 0;
-                    },
-                    5 => if (spanRef(r.boxy_desc_refs.items, self.desc.eq_hidden_descs, &self.index)) |ref| return ref,
-                    6 => if (spanRef(r.boxy_desc_refs.items, self.desc.eq_arg_descs, &self.index)) |ref| return ref,
-                    7 => if (spanRef(r.boxy_desc_refs.items, self.desc.hash_hidden_descs, &self.index)) |ref| return ref,
-                    8 => if (spanRef(r.boxy_desc_refs.items, self.desc.hash_arg_descs, &self.index)) |ref| return ref,
-                    else => return null,
-                }
-                self.section += 1;
-                self.index = 0;
-            }
-        }
-
-        fn spanRef(refs: []const BoxyDescRef, span: BoxySpan, index: *u32) ?BoxyDescRef {
-            if (index.* >= span.len) return null;
-            index.* += 1;
-            return refs[span.start + index.* - 1];
-        }
-    };
-
     /// Discard the lowering-only source lookup once every statement has its
     /// dense id. Runtime consumers need only `expect_sites`.
     pub fn finishExpectSites(self: *Result) void {
@@ -971,7 +691,6 @@ pub fn deinitConstPlans(allocator: Allocator, plans: []const ConstPlan) void {
                 allocator.free(variants);
             },
             .zst,
-            .boxy_box,
             .layout_only,
             .pending,
             .scalar,
@@ -979,6 +698,7 @@ pub fn deinitConstPlans(allocator: Allocator, plans: []const ConstPlan) void {
             .list,
             .box,
             .named,
+            .boxy_fn,
             => {},
             .fn_value,
             .erased_fn,
@@ -1008,15 +728,9 @@ pub fn deinitErasedFns(allocator: Allocator, erased_fns: []const ErasedFns) void
                 const_store.freeVector(allocator, template.evidence);
                 if (template.evidence_frames.len > 0) allocator.free(template.evidence_frames);
             }
-            if (entry.boxy) |boxy| allocator.free(boxy.captures);
         }
         if (set.entries.len > 0) allocator.free(set.entries);
     }
-}
-
-/// Convert an intentional fixture-table position while preserving enum inference.
-fn fixtureTableIndex(comptime index: u32) u32 {
-    return index;
 }
 
 test "lowering module table resolves checked module provenance both ways" {
@@ -1045,86 +759,8 @@ test "lowering module table resolves checked module provenance both ways" {
     const site = try result.addComptimeSite(.destructure, owner, base.Region.zero(), @fromBackingInt(@intCast(41)), .first);
     const stored = result.comptime_sites.items[@backingInt(site)];
     try std.testing.expectEqual(owner, stored.owner);
-    try std.testing.expectEqual(@as(?LIR.CheckedExhaustivenessSiteId, @fromBackingInt(@intCast(41))), stored.checked_site);
+    try std.testing.expectEqual(@as(?LIR.CheckedExhaustivenessSiteId, @fromBackingInt(@intCast(41))), stored.checked_site.get());
     try std.testing.expectEqualSlices(u8, &keys[2].bytes, &result.lowering_modules.items[@backingInt(stored.owner)].bytes);
-}
-
-test "boxy side tables initialize empty and use flat pools" {
-    const allocator = std.testing.allocator;
-    var result = try Result.init(allocator, .u64);
-    defer result.deinit();
-
-    try std.testing.expectEqual(@as(usize, 0), result.boxy_type_descs.items.len);
-    try std.testing.expectEqual(@as(usize, 0), result.boxy_dicts.items.len);
-    try std.testing.expectEqual(@as(usize, 0), result.boxy_adapters.items.len);
-    try std.testing.expectEqual(@as(usize, 0), result.boxy_desc_refs.items.len);
-    try std.testing.expectEqual(@as(usize, 0), result.boxy_dict_refs.items.len);
-    try std.testing.expectEqual(@as(usize, 0), result.boxy_method_slots.items.len);
-    try std.testing.expectEqual(@as(usize, 0), result.boxy_method_arg_layouts.items.len);
-    try std.testing.expectEqual(@as(usize, 0), result.boxy_method_hidden_desc_sources.items.len);
-
-    const desc_refs_start = result.boxy_desc_refs.items.len;
-    try result.boxy_desc_refs.append(allocator, .{ .static = @fromBackingInt(@intCast(fixtureTableIndex(0))) });
-    const desc_refs = BoxySpan{ .start = @intCast(desc_refs_start), .len = 1 };
-
-    try result.boxy_type_descs.append(allocator, .{
-        .payload_layout = .zst,
-        .contains_refcounted = true,
-        .shape = .internal,
-        .nested_descs = desc_refs,
-    });
-
-    const arg_layouts_start = result.boxy_method_arg_layouts.items.len;
-    try result.boxy_method_arg_layouts.append(allocator, .zst);
-    const arg_layouts = BoxySpan{ .start = @intCast(arg_layouts_start), .len = 1 };
-
-    const arg_descs_start = result.boxy_desc_refs.items.len;
-    try result.boxy_desc_refs.append(allocator, .{ .static = @fromBackingInt(@intCast(fixtureTableIndex(0))) });
-    const arg_descs = BoxySpan{ .start = @intCast(arg_descs_start), .len = 1 };
-
-    const nested_dicts_start = result.boxy_dict_refs.items.len;
-    try result.boxy_dict_refs.append(allocator, .{ .static = @fromBackingInt(@intCast(fixtureTableIndex(0))) });
-    const nested_dicts = BoxySpan{ .start = @intCast(nested_dicts_start), .len = 1 };
-
-    const hidden_desc_sources_start = result.boxy_method_hidden_desc_sources.items.len;
-    try result.boxy_method_hidden_desc_sources.append(allocator, .{ .slot = 0 });
-    const hidden_desc_sources = BoxySpan{ .start = @intCast(hidden_desc_sources_start), .len = 1 };
-
-    const method_slots_start = result.boxy_method_slots.items.len;
-    try result.boxy_method_slots.append(allocator, .{
-        .method = @fromBackingInt(@intCast(fixtureTableIndex(0))),
-        .proc = @fromBackingInt(@intCast(fixtureTableIndex(0))),
-        .adapter = .{
-            .arg_layouts = arg_layouts,
-            .arg_descs = arg_descs,
-            .nested_dicts = nested_dicts,
-            .hidden_desc_sources = hidden_desc_sources,
-        },
-    });
-    const method_slots = BoxySpan{ .start = @intCast(method_slots_start), .len = 1 };
-
-    try result.boxy_desc_refs.append(allocator, .{ .static = @fromBackingInt(@intCast(fixtureTableIndex(0))) });
-
-    try result.boxy_dicts.append(allocator, .{
-        .method_slots = method_slots,
-    });
-
-    try result.boxy_adapters.append(allocator, .{
-        .kind = .boxy_to_host,
-        .source_layout = .str,
-        .target_layout = .str,
-        .consumes_source = false,
-        .produces_owned_result = true,
-    });
-
-    try std.testing.expectEqual(@as(usize, 1), result.boxy_type_descs.items.len);
-    try std.testing.expectEqual(@as(usize, 1), result.boxy_dicts.items.len);
-    try std.testing.expectEqual(@as(usize, 1), result.boxy_adapters.items.len);
-    try std.testing.expectEqual(@as(usize, 3), result.boxy_desc_refs.items.len);
-    try std.testing.expectEqual(@as(usize, 1), result.boxy_dict_refs.items.len);
-    try std.testing.expectEqual(@as(usize, 1), result.boxy_method_slots.items.len);
-    try std.testing.expectEqual(@as(usize, 1), result.boxy_method_arg_layouts.items.len);
-    try std.testing.expectEqual(@as(usize, 1), result.boxy_method_hidden_desc_sources.items.len);
 }
 
 test "program declarations are referenced" {

@@ -13,6 +13,7 @@ const Diagnostics = @import("diagnostics.zig");
 const Contributions = @import("diagnostic_contributions.zig").Contributions;
 const uri_util = @import("uri.zig");
 const compile = @import("compile");
+const base = @import("base");
 const watch = @import("watch");
 const inbox_mod = @import("inbox.zig");
 
@@ -88,7 +89,7 @@ pub fn ServerWithSyntaxDriver(comptime ReaderType: type, comptime WriterType: ty
         /// Errors that terminate the server because input or output can no longer be processed reliably.
         pub const RunError = TransportType.ReadMessageError || PayloadError || std.Io.ConcurrentError;
         const InboxType = inbox_mod.Inbox(TransportType.ReadMessageError);
-        const RunSyntaxCheckError = SyntaxDriverType.CheckError || std.Io.Dir.RealPathFileAllocError || Allocator.Error || error{WriteFailed};
+        const RunSyntaxCheckError = SyntaxDriverType.CheckError || Allocator.Error || error{WriteFailed};
         const HandlerFn = fn (*Self, *protocol.JsonId, ?std.json.Value) HandlerError!void;
         const HandlerRegistration = struct {
             call: *const HandlerFn,
@@ -150,6 +151,14 @@ pub fn ServerWithSyntaxDriver(comptime ReaderType: type, comptime WriterType: ty
         root_inputs: std.StringHashMapUnmanaged(RootInputs) = .empty,
         watcher: ?*watch.Watcher = null,
         watch_failed: bool = false,
+        /// True when the watcher reported an uninstalled coverage change, such
+        /// as a watched ancestor appearing or vanishing. Persists across
+        /// failed, skipped, or empty checks until `installCoverage` updates
+        /// watch state.
+        coverage_dirty: bool = false,
+        /// True after client input reaches EOF. Draining checks still publish
+        /// diagnostics, and `installCoverage` skips starting a watcher.
+        input_ended: bool = false,
         registration_count: usize = 0,
         test_hooks: ?*TestHooks = null,
         diagnostic_uris: std.StringHashMapUnmanaged(void) = .empty,
@@ -160,6 +169,8 @@ pub fn ServerWithSyntaxDriver(comptime ReaderType: type, comptime WriterType: ty
         log_file: ?std.Io.File = null,
         debug: DebugFlags,
 
+        /// Consumed watch inputs for an open root and the exact target path
+        /// that identifies its buffer-backed input.
         const RootInputs = struct { path: [:0]const u8, inputs: []const compile.watch_inputs.Input };
 
         pub fn wakeForTesting(self: *Self) void {
@@ -175,7 +186,7 @@ pub fn ServerWithSyntaxDriver(comptime ReaderType: type, comptime WriterType: ty
             compile.watch_inputs.deinit(self.allocator, root.inputs);
         }
 
-        fn stopWatching(self: *Self) void {
+        pub fn stopWatching(self: *Self) void {
             if (self.watcher) |watcher| watcher.deinit();
             self.watcher = null;
         }
@@ -248,6 +259,7 @@ pub fn ServerWithSyntaxDriver(comptime ReaderType: type, comptime WriterType: ty
         fn reportWatchFailure(self: *Self) (Allocator.Error || error{WriteFailed})!void {
             self.stopWatching();
             self.watch_failed = true;
+            self.coverage_dirty = false;
             try self.transport.sendJson(.{
                 .jsonrpc = "2.0",
                 .method = "window/showMessage",
@@ -256,7 +268,7 @@ pub fn ServerWithSyntaxDriver(comptime ReaderType: type, comptime WriterType: ty
         }
 
         fn installCoverage(self: *Self) (Allocator.Error || error{WriteFailed})!void {
-            if (self.watch_failed or self.state != .running) return;
+            if (self.watch_failed or self.state != .running or self.input_ended) return;
             var paths: std.StringHashMapUnmanaged(void) = .empty;
             defer paths.deinit(self.allocator);
             var roots = self.root_inputs.valueIterator();
@@ -270,6 +282,7 @@ pub fn ServerWithSyntaxDriver(comptime ReaderType: type, comptime WriterType: ty
             while (keys.next()) |key| : (i += 1) list[i] = key.*;
             if (list.len == 0) {
                 self.stopWatching();
+                self.coverage_dirty = false;
                 self.inbox.noteInputsChanged();
                 return;
             }
@@ -295,6 +308,7 @@ pub fn ServerWithSyntaxDriver(comptime ReaderType: type, comptime WriterType: ty
             };
             self.stopWatching();
             self.watcher = replacement;
+            self.coverage_dirty = false;
             self.boundary(.after_registration);
             // Compare every consumed state after registration, including repeated
             // observations of the same path. No later native event is required.
@@ -302,20 +316,22 @@ pub fn ServerWithSyntaxDriver(comptime ReaderType: type, comptime WriterType: ty
         }
 
         fn inputChanged(self: *Self, input: compile.watch_inputs.Input) Allocator.Error!bool {
-            const bytes = std.Io.Dir.cwd().readFileAlloc(self.std_io, input.path, self.allocator, .unlimited) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.FileNotFound => {
+            // Match `CoreCtx.osReadFile`'s size cap and error classification so
+            // oversized or unreadable files keep matching `.unreadable`.
+            const bytes = std.Io.Dir.cwd().readFileAlloc(self.std_io, input.path, self.allocator, .limited(CoreCtx.max_file_size)) catch |err| switch (base.read_file_failure.kind(err)) {
+                .out_of_memory => return error.OutOfMemory,
+                .file_not_found => {
                     const current: compile.watch_inputs.State = .missing;
                     return std.meta.activeTag(current) != std.meta.activeTag(input.state);
                 },
-                else => {
+                .other => {
                     const current: compile.watch_inputs.State = .unreadable;
                     return std.meta.activeTag(current) != std.meta.activeTag(input.state);
                 },
             };
             defer self.allocator.free(bytes);
             return switch (input.state) {
-                .hash => |hash| !std.mem.eql(u8, &hash, &compile.watch_inputs.hashBytes(bytes)),
+                .hash => |hash| !std.mem.eql(u8, &hash, &base.SourceDigest.of(bytes).bytes),
                 .missing, .unreadable => true,
             };
         }
@@ -331,10 +347,9 @@ pub fn ServerWithSyntaxDriver(comptime ReaderType: type, comptime WriterType: ty
             // A request arriving during comparison needs a later pass. Never
             // acknowledge a generation first observed after reading the inputs.
             const reconcile_generation = if (self.test_hooks) |hooks| hooks.reconcile_requested.load(.seq_cst) else 0;
-            var coverage_changed = false;
             if (self.watcher) |watcher| {
                 if (watcher.hasBackendFailed()) return self.reportWatchFailure();
-                coverage_changed = watcher.takeCoverageChange();
+                if (watcher.takeCoverageChange()) self.coverage_dirty = true;
                 // Drain native dirty flags; consumed-state comparison below is the
                 // authority, not notification counts or path metadata.
                 for (watcher.paths, 0..) |_, index| _ = watcher.takeInputChange(index);
@@ -349,7 +364,10 @@ pub fn ServerWithSyntaxDriver(comptime ReaderType: type, comptime WriterType: ty
                 for (entry.value_ptr.inputs) |input| {
                     if (std.mem.eql(u8, input.path, entry.value_ptr.path)) continue;
                     if (try self.inputChanged(input)) {
-                        try changed.append(self.allocator, try self.allocator.dupe(u8, entry.key_ptr.*));
+                        // Reserve capacity before duplicating so `changed` owns
+                        // the duplicate immediately.
+                        try changed.ensureUnusedCapacity(self.allocator, 1);
+                        changed.appendAssumeCapacity(try self.allocator.dupe(u8, entry.key_ptr.*));
                         break;
                     }
                 }
@@ -359,13 +377,17 @@ pub fn ServerWithSyntaxDriver(comptime ReaderType: type, comptime WriterType: ty
                 errdefer self.allocator.free(pending);
                 try self.diagnostic_contributions.replace(self.allocator, uri, pending);
             }
+            if (changed.items.len != 0) {
+                if (@hasDecl(SyntaxDriverType, "invalidateDocument")) try self.syntax_checker.invalidateDocument();
+            }
             for (changed.items) |uri| {
                 if (self.doc_store.get(uri) == null) continue;
-                if (@hasDecl(SyntaxDriverType, "invalidateDocument")) try self.syntax_checker.invalidateDocument();
                 try self.onDocumentChanged(uri);
             }
-            if (coverage_changed and changed.items.len == 0) try self.installCoverage();
-            if (changed.items.len == 0 and !coverage_changed and self.scheduled_checks.count() == 0 and !self.inbox.inputsChangePending()) {
+            // When `changed` is non-empty, `checkScheduledDocument` installs
+            // pending coverage after the scheduled check finishes.
+            if (self.coverage_dirty and changed.items.len == 0) try self.installCoverage();
+            if (changed.items.len == 0 and !self.coverage_dirty and self.scheduled_checks.count() == 0 and !self.inbox.inputsChangePending()) {
                 if (self.test_hooks) |hooks| hooks.reconcile_acknowledged.store(reconcile_generation, .seq_cst);
                 self.boundary(.drained);
             }
@@ -395,14 +417,20 @@ pub fn ServerWithSyntaxDriver(comptime ReaderType: type, comptime WriterType: ty
                     .idle => try self.runScheduledCheck(),
                     .ended => |maybe_err| {
                         if (maybe_err) |err| return err;
-                        // No input can make the remaining checks stale.
-                        while (self.hasScheduledChecks()) {
-                            const uri = self.scheduled_checks.keys()[0];
-                            try self.checkScheduledDocument(uri, .uncancelable);
-                        }
-                        return;
+                        return self.drainAfterInputEnded();
                     },
                 }
+            }
+        }
+
+        /// Drain scheduled checks after clean client EOF without starting a
+        /// watcher. No further client message can make these checks stale.
+        fn drainAfterInputEnded(self: *Self) (Allocator.Error || error{WriteFailed})!void {
+            self.input_ended = true;
+            self.stopWatching();
+            while (self.hasScheduledChecks()) {
+                const uri = self.scheduled_checks.keys()[0];
+                try self.checkScheduledDocument(uri, .uncancelable);
             }
         }
 
@@ -601,7 +629,7 @@ pub fn ServerWithSyntaxDriver(comptime ReaderType: type, comptime WriterType: ty
             }
             self.diagnostic_contributions.remove(self.allocator, uri);
             if (@hasDecl(SyntaxDriverType, "invalidateDocument")) try self.syntax_checker.invalidateDocument();
-            try self.publishContributions();
+            try self.publishContributions(null);
         }
 
         /// The `textDocument.uri` a request names, if any.
@@ -669,6 +697,9 @@ pub fn ServerWithSyntaxDriver(comptime ReaderType: type, comptime WriterType: ty
                 else => log.err("syntax check failed for {s}: {s}", .{ uri, @errorName(err) }),
             };
             self.unscheduleCheck(uri);
+            // Failed, skipped, and empty checks skip `installCoverage` inside
+            // `runSyntaxCheck`, so flush any pending coverage change here.
+            if (self.coverage_dirty) try self.installCoverage();
             if (self.test_hooks) |hooks| {
                 if (hooks.reconcile_requested.load(.seq_cst) != hooks.reconcile_acknowledged.load(.seq_cst)) self.inbox.noteInputsChanged();
             }
@@ -691,30 +722,14 @@ pub fn ServerWithSyntaxDriver(comptime ReaderType: type, comptime WriterType: ty
             defer if (!transferred) Contributions.freeSets(self.allocator, publish_sets);
             // An empty list means the checker reused the previous result.
             if (publish_sets.len == 0) return;
-            if (comptime @hasDecl(SyntaxDriverType, "takeWatchInputs")) {
-                const inputs = self.syntax_checker.takeWatchInputs();
-                errdefer compile.watch_inputs.deinit(self.allocator, inputs);
-                const path = try uri_util.uriToPath(self.allocator, uri);
-                defer self.allocator.free(path);
-                const absolute_path = std.Io.Dir.cwd().realPathFileAlloc(self.std_io, path, self.allocator) catch |err| switch (err) {
-                    // Open buffers may not have been saved to disk yet.
-                    error.FileNotFound, error.NotDir => try self.allocator.dupeSentinel(u8, path, 0),
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => return err,
-                };
-                errdefer self.allocator.free(absolute_path);
-                const entry = try self.root_inputs.getOrPut(self.allocator, uri);
-                if (entry.found_existing) {
-                    self.freeRootInputs(entry.value_ptr.*);
-                } else {
-                    entry.key_ptr.* = self.allocator.dupe(u8, uri) catch |err| {
-                        self.root_inputs.removeByPtr(entry.key_ptr);
-                        return err;
-                    };
-                }
-                entry.value_ptr.* = .{ .path = absolute_path, .inputs = inputs };
+            if (comptime @hasDecl(SyntaxDriverType, "takeCheckInputs")) {
+                const taken_inputs = self.syntax_checker.takeCheckInputs();
+                std.debug.assert(taken_inputs != null);
+                try self.recordRootInputs(uri, taken_inputs orelse unreachable); // every check with non-empty `publish_sets` populates `check_inputs`
+                // `root_inputs` already owns the recorded inputs if `installCoverage`
+                // fails, leaving cleanup to `deinit` or a later replacement.
+                try self.installCoverage();
             }
-            if (comptime @hasDecl(SyntaxDriverType, "takeWatchInputs")) try self.installCoverage();
             for (publish_sets) |set| {
                 if (!self.diagnostic_uris.contains(set.uri)) {
                     const key = try self.allocator.dupe(u8, set.uri);
@@ -724,10 +739,38 @@ pub fn ServerWithSyntaxDriver(comptime ReaderType: type, comptime WriterType: ty
             }
             try self.diagnostic_contributions.replace(self.allocator, uri, publish_sets);
             transferred = true;
-            try self.publishContributions();
+            try self.publishContributions(uri);
         }
 
-        fn publishContributions(self: *Self) (Allocator.Error || error{WriteFailed})!void {
+        /// Store `taken` as `uri`'s consumed inputs, replacing any existing
+        /// entry. Takes ownership of `taken` and frees it on allocation failure.
+        fn recordRootInputs(self: *Self, uri: []const u8, taken: SyntaxDriverType.CheckInputs) Allocator.Error!void {
+            errdefer taken.deinit(self.allocator);
+            const entry = try self.root_inputs.getOrPut(self.allocator, uri);
+            if (entry.found_existing) {
+                self.freeRootInputs(entry.value_ptr.*);
+            } else {
+                entry.key_ptr.* = self.allocator.dupe(u8, uri) catch |err| {
+                    self.root_inputs.removeByPtr(entry.key_ptr);
+                    return err;
+                };
+            }
+            entry.value_ptr.* = .{ .path = taken.target_path, .inputs = taken.inputs };
+        }
+
+        /// Report whether `uri` is open with an incomplete scheduled check
+        /// other than `completed`.
+        fn ownResultPending(self: *Self, uri: []const u8, completed: ?[]const u8) bool {
+            if (self.doc_store.get(uri) == null) return false;
+            if (completed) |done| if (std.mem.eql(u8, done, uri)) return false;
+            return self.scheduled_checks.contains(uri);
+        }
+
+        /// Publish diagnostics for every tracked URI. Open documents receive
+        /// only their own latest-buffer result. While an open document's check
+        /// is pending, the server skips it rather than publishing other roots'
+        /// saved-file reports or a prior buffer result.
+        fn publishContributions(self: *Self, completed: ?[]const u8) (Allocator.Error || error{WriteFailed})!void {
             var retired: std.ArrayList([]const u8) = .empty;
             defer retired.deinit(self.allocator);
             // Do not mutate the map while its iterator is live. Even if a later
@@ -739,7 +782,9 @@ pub fn ServerWithSyntaxDriver(comptime ReaderType: type, comptime WriterType: ty
             try retired.ensureTotalCapacity(self.allocator, self.diagnostic_uris.count());
             var uris = self.diagnostic_uris.keyIterator();
             while (uris.next()) |uri| {
-                var publish = try self.diagnostic_contributions.collect(self.allocator, uri.*);
+                const open = self.doc_store.get(uri.*) != null;
+                if (open and self.ownResultPending(uri.*, completed)) continue;
+                var publish = try self.diagnostic_contributions.collect(self.allocator, uri.*, if (open) .open else .closed);
                 defer publish.deinit(self.allocator);
                 try self.publishDiagnostics(publish);
                 if (self.doc_store.get(uri.*) == null and
@@ -884,25 +929,238 @@ test "diagnostic URIs retire after the last successful clear and are not republi
         try server.diagnostic_contributions.replace(a, root, sets);
     }
     server.diagnostic_contributions.remove(a, "first");
-    try server.publishContributions();
+    try server.publishContributions(null);
     try std.testing.expect(server.diagnostic_uris.contains(uri));
     server.diagnostic_contributions.remove(a, "second");
     try server.doc_store.upsert(uri, 1, "");
-    try server.publishContributions();
+    try server.publishContributions(null);
     try std.testing.expect(server.diagnostic_uris.contains(uri));
     server.doc_store.remove(uri);
     fail = true;
-    try std.testing.expectError(error.WriteFailed, server.publishContributions());
+    try std.testing.expectError(error.WriteFailed, server.publishContributions(null));
     try std.testing.expect(server.diagnostic_uris.contains(uri));
     fail = false;
     output.clearRetainingCapacity();
-    try server.publishContributions();
+    try server.publishContributions(null);
     try std.testing.expect(!server.diagnostic_uris.contains(uri));
     try std.testing.expect(std.mem.find(u8, output.items, uri) != null);
     try std.testing.expect(std.mem.find(u8, output.items, "\"diagnostics\":[]") != null);
     output.clearRetainingCapacity();
-    try server.publishContributions();
+    try server.publishContributions(null);
     try std.testing.expectEqual(@as(usize, 0), output.items.len);
+}
+
+fn TestWatchServer(comptime Writer: type) type {
+    return ServerWithSyntaxDriver(void, Writer, struct {
+        pub fn init(_: Allocator, _: std.Io, _: DebugFlags, _: ?std.Io.File) @This() {
+            return .{};
+        }
+        pub fn deinit(_: *@This()) void {}
+        pub fn closeDocument(_: *@This(), _: []const u8) void {}
+        pub fn forget(_: *@This(), _: []const u8) Allocator.Error!void {}
+    });
+}
+
+const DiscardWriter = struct {
+    pub fn writeAll(_: *@This(), _: []const u8) error{WriteFailed}!void {}
+};
+
+test "ROC-12252 refreshInputs frees changed-root URI when allocation fails" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "input.txt", .data = "changed" });
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir);
+    const input_path = try std.fs.path.join(std.testing.allocator, &.{ dir, "input.txt" });
+    defer std.testing.allocator.free(input_path);
+    const Run = struct {
+        fn run(allocator: Allocator, path: []const u8) (Allocator.Error || error{WriteFailed})!void {
+            var server = try TestWatchServer(DiscardWriter).init(allocator, std.testing.io, {}, .{}, null, .{});
+            defer server.deinit();
+            server.state = .running;
+            // Disable watcher registration so `refreshInputs` runs comparison only.
+            server.watch_failed = true;
+            const inputs = try allocator.alloc(compile.watch_inputs.Input, 1);
+            inputs[0] = .{ .path = allocator.dupe(u8, path) catch |err| {
+                allocator.free(inputs);
+                return err;
+            }, .state = .missing };
+            const target = allocator.dupeSentinel(u8, "/target.roc", 0) catch |err| {
+                compile.watch_inputs.deinit(allocator, inputs);
+                return err;
+            };
+            const key = allocator.dupe(u8, "file:///target.roc") catch |err| {
+                allocator.free(target);
+                compile.watch_inputs.deinit(allocator, inputs);
+                return err;
+            };
+            server.root_inputs.put(allocator, key, .{ .path = target, .inputs = inputs }) catch |err| {
+                allocator.free(key);
+                allocator.free(target);
+                compile.watch_inputs.deinit(allocator, inputs);
+                return err;
+            };
+            try server.refreshInputs();
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Run.run, .{input_path});
+}
+
+test "ROC-12252 open URI ignores saved-file reports from other roots" {
+    const a = std.testing.allocator;
+    var output: std.ArrayList(u8) = .empty;
+    defer output.deinit(a);
+    const Writer = struct {
+        output: *std.ArrayList(u8),
+        pub fn writeAll(self: *@This(), bytes: []const u8) error{ OutOfMemory, WriteFailed }!void {
+            try self.output.appendSlice(std.testing.allocator, bytes);
+        }
+    };
+    var server = try TestWatchServer(Writer).init(a, std.testing.io, {}, .{ .output = &output }, null, .{});
+    defer server.deinit();
+    const dep = "file:///dependency.roc";
+    try server.diagnostic_uris.put(a, try a.dupe(u8, dep), {});
+    const sets = try a.alloc(Diagnostics.PublishDiagnostics, 1);
+    sets[0] = .{ .uri = try a.dupe(u8, dep), .diagnostics = try a.alloc(Diagnostics.Diagnostic, 1) };
+    sets[0].diagnostics[0] = .{ .range = .{ .start = .{ .line = 0, .character = 0 }, .end = .{ .line = 0, .character = 1 } }, .message = try a.dupe(u8, "saved") };
+    try server.diagnostic_contributions.replace(a, "file:///importer.roc", sets);
+    // Skip publication while the open document's check is pending.
+    try server.doc_store.upsert(dep, 1, "");
+    try server.onDocumentChanged(dep);
+    try server.publishContributions("file:///importer.roc");
+    try std.testing.expect(std.mem.find(u8, output.items, dep) == null);
+    // Without its own contribution, an open document publishes an empty set.
+    server.unscheduleCheck(dep);
+    try server.publishContributions(null);
+    try std.testing.expect(std.mem.find(u8, output.items, "saved") == null);
+    try std.testing.expect(std.mem.find(u8, output.items, "\"diagnostics\":[]") != null);
+    // Closing the document exposes the importer's saved-file report.
+    server.doc_store.remove(dep);
+    output.clearRetainingCapacity();
+    try server.publishContributions(null);
+    try std.testing.expect(std.mem.find(u8, output.items, "saved") != null);
+}
+
+test "ROC-12252 pending coverage change survives an empty check" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "input.txt", .data = "ok" });
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    const input_path = try std.fs.path.join(a, &.{ dir, "input.txt" });
+    defer a.free(input_path);
+    const SkippingDriver = struct {
+        pub const CheckError = Allocator.Error || error{ Canceled, AccessDenied };
+        pub fn init(_: Allocator, _: std.Io, _: DebugFlags, _: ?std.Io.File) @This() {
+            return .{};
+        }
+        pub fn deinit(_: *@This()) void {}
+        pub fn closeDocument(_: *@This(), _: []const u8) void {}
+        pub fn forget(_: *@This(), _: []const u8) Allocator.Error!void {}
+        /// Simulate an unchanged-text check that reuses its prior result.
+        pub fn check(_: *@This(), _: []const u8, _: ?[]const u8, _: ?[]const u8, _: ?*const std.atomic.Value(bool)) CheckError![]Diagnostics.PublishDiagnostics {
+            return &.{};
+        }
+    };
+    var server = try ServerWithSyntaxDriver(void, DiscardWriter, SkippingDriver).init(a, io, {}, .{}, null, .{});
+    defer server.deinit();
+    server.state = .running;
+    const uri = "file:///target.roc";
+    const inputs = try a.alloc(compile.watch_inputs.Input, 1);
+    inputs[0] = .{ .path = try a.dupe(u8, input_path), .state = .{ .hash = base.SourceDigest.of("ok").bytes } };
+    try server.root_inputs.put(a, try a.dupe(u8, uri), .{ .path = try a.dupeSentinel(u8, "/target.roc", 0), .inputs = inputs });
+    // Simulate a pending coverage change deferred to a scheduled check.
+    server.coverage_dirty = true;
+    try server.doc_store.upsert(uri, 1, "");
+    try server.onDocumentChanged(uri);
+    try server.checkScheduledDocument(server.scheduled_checks.keys()[0], .uncancelable);
+    try std.testing.expect(server.watcher != null);
+    try std.testing.expect(!server.coverage_dirty);
+}
+
+/// Test driver that returns one empty diagnostic set and one `CheckInputs`
+/// value per check so `runSyntaxCheck` populates `root_inputs`.
+const RecordingDriver = struct {
+    allocator: Allocator,
+    pending: ?CheckInputs = null,
+    pub const CheckError = Allocator.Error || error{ Canceled, AccessDenied };
+    pub const CheckInputs = struct {
+        target_path: [:0]const u8,
+        inputs: []const compile.watch_inputs.Input,
+        pub fn deinit(self: CheckInputs, allocator: Allocator) void {
+            allocator.free(self.target_path);
+            compile.watch_inputs.deinit(allocator, self.inputs);
+        }
+    };
+    pub fn init(allocator: Allocator, _: std.Io, _: DebugFlags, _: ?std.Io.File) @This() {
+        return .{ .allocator = allocator };
+    }
+    pub fn deinit(self: *@This()) void {
+        if (self.pending) |taken| taken.deinit(self.allocator);
+    }
+    pub fn closeDocument(_: *@This(), _: []const u8) void {}
+    pub fn forget(_: *@This(), _: []const u8) Allocator.Error!void {}
+    pub fn check(self: *@This(), uri: []const u8, _: ?[]const u8, _: ?[]const u8, _: ?*const std.atomic.Value(bool)) CheckError![]Diagnostics.PublishDiagnostics {
+        const inputs = try self.allocator.alloc(compile.watch_inputs.Input, 1);
+        inputs[0] = .{ .path = self.allocator.dupe(u8, "/watched/input.txt") catch |err| {
+            self.allocator.free(inputs);
+            return err;
+        }, .state = .missing };
+        const target = self.allocator.dupeSentinel(u8, "/watched/target.roc", 0) catch |err| {
+            compile.watch_inputs.deinit(self.allocator, inputs);
+            return err;
+        };
+        if (self.pending) |old| old.deinit(self.allocator);
+        self.pending = .{ .target_path = target, .inputs = inputs };
+        const sets = try self.allocator.alloc(Diagnostics.PublishDiagnostics, 1);
+        errdefer self.allocator.free(sets);
+        sets[0] = .{ .uri = try self.allocator.dupe(u8, uri), .diagnostics = &.{} };
+        return sets;
+    }
+    pub fn takeCheckInputs(self: *@This()) ?CheckInputs {
+        const taken = self.pending;
+        self.pending = null;
+        return taken;
+    }
+};
+
+const FailingTransportWriter = struct {
+    fail: bool,
+    pub fn writeAll(self: *@This(), _: []const u8) error{WriteFailed}!void {
+        if (self.fail) return error.WriteFailed;
+    }
+};
+
+const RecordingServer = ServerWithSyntaxDriver(void, FailingTransportWriter, RecordingDriver);
+
+/// Run `runSyntaxCheck` with startup coverage failing, optionally seeding
+/// a prior `root_inputs` entry first, and tear down the server.
+fn checkWithFailingCoverage(allocator: Allocator, existing: bool, fail_transport: bool) (Allocator.Error || error{ WriteFailed, Canceled, AccessDenied })!void {
+    var hooks: TestHooks = .{};
+    hooks.fail_startup.store(true, .seq_cst);
+    var server = try RecordingServer.init(allocator, std.testing.io, {}, .{ .fail = fail_transport }, null, .{});
+    defer server.deinit();
+    server.state = .running;
+    server.test_hooks = &hooks;
+    const uri = "file:///watched/target.roc";
+    if (existing) {
+        // Seed an existing entry so `recordRootInputs` exercises replacement.
+        Contributions.freeSets(allocator, try server.syntax_checker.check(uri, null, null, null));
+        try server.recordRootInputs(uri, server.syntax_checker.takeCheckInputs().?);
+    }
+    try server.runSyntaxCheck(uri, null);
+}
+
+test "ROC-12252 root_inputs retains single ownership when installCoverage fails" {
+    for ([_]bool{ false, true }) |existing| {
+        // Fail `reportWatchFailure` with `error.WriteFailed` after input transfer.
+        try std.testing.expectError(error.WriteFailed, checkWithFailingCoverage(std.testing.allocator, existing, true));
+        // Exercise every allocation failure across recording, coverage, and teardown.
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, checkWithFailingCoverage, .{ existing, false });
+    }
 }
 
 test "debug log refuses existing files and symlinks and has private permissions" {

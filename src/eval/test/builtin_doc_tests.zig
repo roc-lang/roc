@@ -105,10 +105,10 @@ fn prePublishedBuiltin() ?test_helpers.PrePublishedBuiltin {
     };
 }
 
-/// Path to the Builtin.roc file, relative to the project root (the directory
-/// where `zig build run-test-zig` is invoked from).
-const builtin_roc_path = "src/build/roc/Builtin.roc";
-/// Where to write debug files when a block fails.
+/// Absolute path to the checkout's Builtin.roc.
+const builtin_roc_path = @import("fixture_options").build_root ++ "/src/build/roc/Builtin.roc";
+/// Where to write debug files when a block fails, relative to the private
+/// scratch directory the suite runs in.
 const debug_dir = "test/echo";
 /// Path to the compiled roc binary used for reproducing failures.
 const roc_binary = blk: {
@@ -573,7 +573,7 @@ fn runCheck(
 /// Run a block's top-level expects the way `roc test` runs them, and return
 /// null when every one passes, or an owned message naming each that failed.
 fn runExpects(allocator: Allocator, source: []const u8) BuiltinDocTestError!?[]u8 {
-    var run = test_helpers.devEvalTopLevelExpects(allocator, source, &.{}, prePublishedBuiltin()) catch |err| {
+    var run = test_helpers.devEvalTopLevelExpects(allocator, std.testing.io, source, &.{}, prePublishedBuiltin()) catch |err| {
         return try dupeErr(allocator, "devEvalTopLevelExpects: {s}", .{@errorName(err)});
     };
     defer run.deinit(allocator);
@@ -885,7 +885,7 @@ test "Builtin.roc doc code blocks check and evaluate" {
     const ctx = CoreCtx.default(allocator, allocator, std.testing.io);
     const source = ctx.readFile(builtin_roc_path, allocator) catch |err| {
         std.debug.print(
-            "[builtin-doc-tests] could not read {s} ({s}); tests must run from the project root.\n",
+            "[builtin-doc-tests] could not read {s} ({s})\n",
             .{ builtin_roc_path, @errorName(err) },
         );
         return err;
@@ -903,7 +903,7 @@ test "Builtin.roc doc code blocks check and evaluate" {
     // Load and publish the Builtin module once. Every block's check phase (in
     // this parent process) and eval phase (in a forked child, via copy-on-write)
     // borrows it read-only instead of re-creating the view and re-publishing it.
-    var builtins_instance = try eval_mod.BuiltinModules.init(allocator);
+    var builtins_instance = try eval_mod.BuiltinModules.init(allocator, std.testing.io);
     defer builtins_instance.deinit();
     shared_builtins = &builtins_instance;
     defer shared_builtins = null;

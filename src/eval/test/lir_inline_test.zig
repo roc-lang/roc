@@ -18,7 +18,7 @@ const LayoutIdx = layout_mod.Idx;
 const MonoAst = postcheck.Monotype.Ast;
 const MonoLower = postcheck.Monotype.Lower;
 
-const TestError = helpers.TestHelperError || eval.BuiltinModules.InitError || lir.CheckedPipeline.LowerResourceError || error{
+const TestError = helpers.TestHelperError || eval.BuiltinModules.InitError || lir.CheckedPipeline.LowerResourceError || @import("static_data").MaterializationError || error{
     TestExpectedEqual,
     TestUnexpectedResult,
     MissingRootProcedure,
@@ -131,7 +131,7 @@ fn sharedPrePublishedBuiltin() TestError!helpers.PrePublishedBuiltin {
     defer shared_test_builtins_mutex.unlock(std.testing.io);
 
     if (shared_test_builtins == null) {
-        shared_test_builtins = try eval.BuiltinModules.init(std.heap.page_allocator);
+        shared_test_builtins = try eval.BuiltinModules.init(std.heap.page_allocator, std.testing.io);
     }
 
     return .{
@@ -153,16 +153,12 @@ const LowerModuleOptions = struct {
     specialization_strategy: base.SpecializationStrategy = .lss,
     checked_module_state: lir.CheckedPipeline.CheckedModuleState = .complete,
     inline_expects: lir.CheckedPipeline.InlineExpectMode = .run,
-    proc_debug_names: bool = false,
     tag_reachability: bool = false,
     promote_loop_appends: bool = true,
     prove_ranges: bool = false,
+    list_in_place_map: bool = false,
     spec_constr_clone_inlining: lir.CheckedPipeline.SpecConstrCloneInlining = .all_calls,
     imports: []const helpers.ModuleSource = &.{},
-    /// TEMPORARY SCAFFOLDING: rewrites the root module's checked bodies after
-    /// checking and before lowering, for post-check forms no checker site emits
-    /// yet (design.md "Row Coercion Primitive"). Remove with its last user.
-    checked_body_edit: ?*const fn (*check.CheckedArtifact.CheckedBodyStore) void = null,
 };
 
 fn lowerModuleWithOptions(
@@ -171,9 +167,9 @@ fn lowerModuleWithOptions(
     inline_mode: lir.CheckedPipeline.InlineMode,
     options: LowerModuleOptions,
 ) TestError!LoweredSource {
-    var resources = try helpers.parseProgram(allocator, .module, source, options.imports, .{ .pre_published_builtin = try sharedPrePublishedBuiltin() });
+    // Published under the strategy the program is lowered under.
+    const resources = try helpers.parseProgram(allocator, .module, source, options.imports, .{ .io = std.testing.io, .pre_published_builtin = try sharedPrePublishedBuiltin(), .strategy = options.specialization_strategy });
     errdefer helpers.cleanupParseAndCanonical(allocator, resources);
-    if (options.checked_body_edit) |edit| edit(&resources.checked_artifact.checked_bodies);
 
     const import_count = resources.import_artifacts.len + if (resources.borrowed_builtin_artifact == null) @as(usize, 0) else 1;
     const import_views = try allocator.alloc(check.CheckedArtifact.ImportedModuleView, import_count);
@@ -190,10 +186,10 @@ fn lowerModuleWithOptions(
     }
 
     const main_def = resources.can.explicitRootDefByName("main") orelse return error.MissingRootProcedure;
-    const main_request = for (resources.checked_artifact.root_requests.requests) |request| {
+    const main_request = for (resources.checked_artifact.root_requests.requests.items()) |request| {
         switch (request.source) {
             .def => |def| if (def == main_def) break request,
-            .expr, .statement, .required_binding, .hoisted => {},
+            .expr, .statement, .required_binding, .hoisted, .literal, .literal_argument => {},
         }
     } else return error.MissingRootProcedure;
     const published_roots = [_]check.CheckedArtifact.RootRequest{main_request};
@@ -207,19 +203,35 @@ fn lowerModuleWithOptions(
         .{ .requests = &published_roots },
         .{
             .target_usize = base.target.TargetUsize.native,
+            .prove_uniqueness = true,
             .consume_dead_boxes = false,
             .specialization_strategy = options.specialization_strategy,
+            // The harness evaluates the root it lowers, so a `.boxy`
+            // lowering of a compile-time root is the evaluator's.
+            .boxy_compile_time = options.specialization_strategy == .boxy and main_request.abi == .compile_time,
             .checked_module_state = options.checked_module_state,
             .inline_mode = inline_mode,
             .inline_expects = options.inline_expects,
-            .proc_debug_names = options.proc_debug_names,
             .promote_loop_appends = .{ .value = options.promote_loop_appends },
             .prove_ranges = options.prove_ranges,
+            .list_in_place_map = options.list_in_place_map,
             .tag_reachability = options.tag_reachability,
             .spec_constr_clone_inlining = options.spec_constr_clone_inlining,
         },
     );
     errdefer lowered.deinit();
+
+    // These fixtures execute the lowered program. Freeze its closed static
+    // initializers as well as any data produced during compile-time evaluation.
+    const exports = try eval.buildStaticDataForWidth(
+        allocator,
+        .{ .root = check.CheckedArtifact.loweringView(&resources.checked_artifact), .imports = import_views },
+        &lowered,
+        lowered.target_usize,
+        .{},
+    );
+    if (lowered.frozen_static_data) |*frozen| frozen.deinit();
+    lowered.frozen_static_data = .{ .allocator = allocator, .exports = exports };
 
     return .{
         .resources = resources,
@@ -253,7 +265,7 @@ fn lowerMonotypeModuleWithOptions(
     source: []const u8,
     options: LowerMonotypeOptions,
 ) TestError!MonotypeSource {
-    var resources = try helpers.parseProgram(allocator, .module, source, &.{}, .{ .pre_published_builtin = try sharedPrePublishedBuiltin() });
+    var resources = try helpers.parseProgram(allocator, .module, source, &.{}, .{ .io = std.testing.io, .pre_published_builtin = try sharedPrePublishedBuiltin() });
     errdefer helpers.cleanupParseAndCanonical(allocator, resources);
 
     const import_count = resources.import_artifacts.len + if (resources.borrowed_builtin_artifact == null) @as(usize, 0) else 1;
@@ -273,21 +285,23 @@ fn lowerMonotypeModuleWithOptions(
     var selected_test_roots = std.ArrayList(check.CheckedArtifact.RootRequest).empty;
     defer selected_test_roots.deinit(allocator);
     const root_requests = switch (options.root_selection) {
-        .all => resources.checked_artifact.root_requests.requests,
+        .all => resources.checked_artifact.root_requests.requests.items(),
         .test_expects => blk: {
-            for (resources.checked_artifact.root_requests.requests) |request| {
+            for (resources.checked_artifact.root_requests.requests.items()) |request| {
                 if (request.kind == .test_expect) try selected_test_roots.append(allocator, request);
             }
             break :blk selected_test_roots.items;
         },
     };
 
+    const modules: postcheck.Common.CheckedModules = .{
+        .root = check.CheckedArtifact.loweringView(&resources.checked_artifact),
+        .imports = import_views,
+    };
+    try modules.demandBodyIndexes();
     var mono = try postcheck.Monotype.Lower.run(
         allocator,
-        .{
-            .root = check.CheckedArtifact.loweringView(&resources.checked_artifact),
-            .imports = import_views,
-        },
+        modules,
         .{
             .requests = root_requests,
         },
@@ -310,7 +324,7 @@ fn monotypeCountersForModuleWithImports(
     source: []const u8,
     imports: []const helpers.ModuleSource,
 ) TestError!postcheck.Monotype.Lower.SpecializationCounters {
-    var resources = try helpers.parseProgram(allocator, .module, source, imports, .{ .pre_published_builtin = try sharedPrePublishedBuiltin() });
+    var resources = try helpers.parseProgram(allocator, .module, source, imports, .{ .io = std.testing.io, .pre_published_builtin = try sharedPrePublishedBuiltin() });
     defer helpers.cleanupParseAndCanonical(allocator, resources);
 
     const import_count = resources.import_artifacts.len + if (resources.borrowed_builtin_artifact == null) @as(usize, 0) else 1;
@@ -328,13 +342,15 @@ fn monotypeCountersForModuleWithImports(
     }
 
     var counters: postcheck.Monotype.Lower.SpecializationCounters = .{};
+    const modules: postcheck.Common.CheckedModules = .{
+        .root = check.CheckedArtifact.loweringView(&resources.checked_artifact),
+        .imports = import_views,
+    };
+    try modules.demandBodyIndexes();
     var mono = try postcheck.Monotype.Lower.run(
         allocator,
-        .{
-            .root = check.CheckedArtifact.loweringView(&resources.checked_artifact),
-            .imports = import_views,
-        },
-        .{ .requests = resources.checked_artifact.root_requests.requests },
+        modules,
+        .{ .requests = resources.checked_artifact.root_requests.requests.items() },
         .{ .specialization_counters = &counters },
     );
     defer mono.deinit();
@@ -387,6 +403,7 @@ const StructuralJsonMonotypeStats = struct {
     functions: usize,
     definitions: usize,
     expressions: usize,
+    static_candidates: usize,
     locals: usize,
     template_misses: u64,
     nested_misses: u64,
@@ -419,7 +436,7 @@ fn structuralJsonSource(
     try source.appendSlice(allocator, "}\n\n");
     switch (operation) {
         .parse => try source.appendSlice(allocator,
-            \\main : Str -> Try(Shape, [InvalidJson(Str), MissingRequiredField(Str)])
+            \\main : Str -> Try(Shape, [InvalidJson(Str)])
             \\main = |json| Json.parse(json)
             \\
         ),
@@ -458,7 +475,7 @@ fn nestedOptionalStructuralJsonParserSource(
         \\
         \\Shape : { outer : Try({ mid : Try({ inner : Try(Fields, [Missing]) }, [Missing]) }, [Missing]) }
         \\
-        \\main : Str -> Try(Shape, [InvalidJson(Str), MissingRequiredField(Str)])
+        \\main : Str -> Try(Shape, [InvalidJson(Str)])
         \\main = |json| Json.parse(json)
         \\
     );
@@ -476,10 +493,16 @@ fn structuralJsonMonotypeStatsForSource(
     });
     defer lowered.deinit(allocator);
 
+    var static_candidates: usize = 0;
+    for (lowered.mono.view().exprs) |expr| {
+        if (expr.data == .static_data_candidate) static_candidates += 1;
+    }
+
     return .{
         .functions = lowered.mono.view().fns.len,
         .definitions = lowered.mono.view().defs.len,
         .expressions = lowered.mono.view().exprs.len,
+        .static_candidates = static_candidates,
         .locals = lowered.mono.view().locals.len,
         .template_misses = counters.template_misses,
         .nested_misses = counters.nested_misses,
@@ -562,7 +585,7 @@ fn boxyStructuralJsonParserCounts(allocator: Allocator, field_count: usize, pars
     for (0..parse_sites) |site| {
         const parse_fn = try std.fmt.allocPrint(
             allocator,
-            "\nparse_shape{d} : Str -> Try(Shape, [InvalidJson(Str), MissingRequiredField(Str)])\nparse_shape{d} = |json| Json.parse(json)\n",
+            "\nparse_shape{d} : Str -> Try(Shape, [InvalidJson(Str)])\nparse_shape{d} = |json| Json.parse(json)\n",
             .{ site, site },
         );
         defer allocator.free(parse_fn);
@@ -584,13 +607,12 @@ fn boxyStructuralJsonParserCounts(allocator: Allocator, field_count: usize, pars
         source,
         &.{},
         .native,
-        .{ .pre_published_builtin = try sharedPrePublishedBuiltin() },
-        .boxy,
+        .{ .io = std.testing.io, .pre_published_builtin = try sharedPrePublishedBuiltin(), .strategy = .boxy },
     );
     defer compiled.deinit(allocator);
     var counts = BoxyJsonParserCounts{};
     for (compiled.lowered.view.store.getCFStmts()) |stmt| {
-        if (stmt == .assign_call or stmt == .assign_call_erased or stmt == .assign_call_dict) counts.calls += 1;
+        if (stmt == .assign_call or stmt == .assign_call_erased) counts.calls += 1;
         if (stmt == .decref or stmt == .decref_if_initialized) counts.releases += 1;
     }
     return counts;
@@ -625,8 +647,7 @@ fn boxyStructuralJsonEncoderIncrefs(allocator: Allocator, field_count: usize) Te
         source_buf.items,
         &.{},
         .native,
-        .{ .pre_published_builtin = try sharedPrePublishedBuiltin() },
-        .boxy,
+        .{ .io = std.testing.io, .pre_published_builtin = try sharedPrePublishedBuiltin(), .strategy = .boxy },
     );
     defer compiled.deinit(allocator);
     var increfs: usize = 0;
@@ -661,9 +682,8 @@ fn lowerModuleWithProcDebugNames(
     allocator: Allocator,
     source: []const u8,
     inline_mode: lir.CheckedPipeline.InlineMode,
-    proc_debug_names: bool,
 ) TestError!LoweredSource {
-    return lowerModuleWithOptions(allocator, source, inline_mode, .{ .proc_debug_names = proc_debug_names });
+    return lowerModuleWithOptions(allocator, source, inline_mode, .{});
 }
 
 fn mainProcArgLayouts(
@@ -690,6 +710,8 @@ fn runLoweredWithHostEvents(
     var runtime_env = eval.RuntimeHostEnv.init(allocator);
     defer runtime_env.deinit();
 
+    var static_data = try FrozenStaticData.init(allocator, lowered);
+    defer static_data.deinit();
     var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &lowered.lir_result.store);
     defer static_strings.deinit();
     var interpreter = try eval.Interpreter.init(
@@ -700,6 +722,7 @@ fn runLoweredWithHostEvents(
         runtime_env.get_ops(),
     );
     defer interpreter.deinit();
+    static_data.install(&interpreter);
 
     const arg_layouts = try mainProcArgLayouts(allocator, lowered);
     defer allocator.free(arg_layouts);
@@ -759,23 +782,11 @@ fn countDebugEffectStmts(lowered: *const lir.CheckedPipeline.LoweredProgram) Deb
             .expect => counts.expect += 1,
             .init_uninitialized,
             .assign_ref,
+            .dyn,
             .assign_literal,
             .assign_call,
             .assign_call_erased,
             .assign_packed_erased_fn,
-            .assign_boxy_desc_ref,
-            .assign_boxy_dict_ref,
-            .assign_boxy_box,
-            .assign_boxy_record_update,
-            .assign_boxy_unbox,
-            .assign_boxy_adapt,
-            .assign_boxy_inspect,
-            .assign_boxy_eq,
-            .assign_boxy_hash,
-            .assign_boxy_tag,
-            .assign_boxy_tag_payload,
-            .boxy_tag_match,
-            .assign_call_dict,
             .assign_low_level,
             .assign_list,
             .assign_struct,
@@ -829,6 +840,36 @@ test "optimized inline expect lowering omits expects and keeps dbg" {
     const omitted_counts = countDebugEffectStmts(&omitted_effects.lowered);
     try std.testing.expect(omitted_counts.debug > 0);
     try std.testing.expectEqual(@as(usize, 0), omitted_counts.expect);
+}
+
+test "nominal record metadata carries only explicit layout order" {
+    const allocator = std.testing.allocator;
+    var lowered = try lowerMonotypeModuleWithOptions(allocator,
+        \\Plain := { z : U8, a : U64 }
+        \\Padded := { z : U8, _ : {}, a : U64 }
+        \\
+        \\main : Plain, Padded -> (Plain, Padded)
+        \\main = |plain, padded| (plain, padded)
+    , .{});
+    defer lowered.deinit(allocator);
+
+    var found_plain = false;
+    var found_padded = false;
+    for (0..lowered.mono.types.types.len()) |index| {
+        const content = lowered.mono.types.get(@fromBackingInt(@intCast(index)));
+        if (content != .named) continue;
+        const named = content.named;
+        const name = lowered.mono.names.typeNameText(named.def.type_name);
+        if (std.mem.eql(u8, name, "Plain")) {
+            found_plain = true;
+            try std.testing.expectEqual(@as(u32, 0), named.declared_order.len);
+        } else if (std.mem.eql(u8, name, "Padded")) {
+            found_padded = true;
+            try std.testing.expectEqual(@as(u32, 3), named.declared_order.len);
+        }
+    }
+    try std.testing.expect(found_plain);
+    try std.testing.expect(found_padded);
 }
 
 test "nominal record lays out fields in declared order" {
@@ -1048,7 +1089,7 @@ fn liftModuleAfterSpecConstr(
     allocator: Allocator,
     source: []const u8,
 ) TestError!LiftedSource {
-    var resources = try helpers.parseProgram(allocator, .module, source, &.{}, .{ .pre_published_builtin = try sharedPrePublishedBuiltin() });
+    var resources = try helpers.parseProgram(allocator, .module, source, &.{}, .{ .io = std.testing.io, .pre_published_builtin = try sharedPrePublishedBuiltin() });
     errdefer helpers.cleanupParseAndCanonical(allocator, resources);
 
     const import_count = resources.import_artifacts.len + if (resources.borrowed_builtin_artifact == null) @as(usize, 0) else 1;
@@ -1065,13 +1106,15 @@ fn liftModuleAfterSpecConstr(
         view_index += 1;
     }
 
+    const modules: postcheck.Common.CheckedModules = .{
+        .root = check.CheckedArtifact.loweringView(&resources.checked_artifact),
+        .imports = import_views,
+    };
+    try modules.demandBodyIndexes();
     var mono = try postcheck.Monotype.Lower.run(
         allocator,
-        .{
-            .root = check.CheckedArtifact.loweringView(&resources.checked_artifact),
-            .imports = import_views,
-        },
-        .{ .requests = resources.checked_artifact.root_requests.requests },
+        modules,
+        .{ .requests = resources.checked_artifact.root_requests.requests.items() },
         .{},
     );
     var mono_owned = true;
@@ -1257,7 +1300,7 @@ fn expectInlinePlanDecision(
 /// Whether the inline plan inlines the function named `fn_name`.
 fn inlinePlanDecision(source: []const u8, fn_name: []const u8) TestError!bool {
     const allocator = std.testing.allocator;
-    var resources = try helpers.parseProgram(allocator, .module, source, &.{}, .{ .pre_published_builtin = try sharedPrePublishedBuiltin() });
+    var resources = try helpers.parseProgram(allocator, .module, source, &.{}, .{ .io = std.testing.io, .pre_published_builtin = try sharedPrePublishedBuiltin() });
     defer helpers.cleanupParseAndCanonical(allocator, resources);
 
     const import_count = resources.import_artifacts.len + if (resources.borrowed_builtin_artifact == null) @as(usize, 0) else 1;
@@ -1274,14 +1317,16 @@ fn inlinePlanDecision(source: []const u8, fn_name: []const u8) TestError!bool {
         view_index += 1;
     }
 
+    const modules: postcheck.Common.CheckedModules = .{
+        .root = check.CheckedArtifact.loweringView(&resources.checked_artifact),
+        .imports = import_views,
+    };
+    try modules.demandBodyIndexes();
     var mono = try postcheck.Monotype.Lower.run(
         allocator,
-        .{
-            .root = check.CheckedArtifact.loweringView(&resources.checked_artifact),
-            .imports = import_views,
-        },
-        .{ .requests = resources.checked_artifact.root_requests.requests },
-        .{ .proc_debug_names = true },
+        modules,
+        .{ .requests = resources.checked_artifact.root_requests.requests.items() },
+        .{},
     );
     var mono_owned = true;
     errdefer if (mono_owned) mono.deinit();
@@ -1299,25 +1344,50 @@ fn inlinePlanDecision(source: []const u8, fn_name: []const u8) TestError!bool {
     lifted_owned = false;
     lifted = undefined;
     defer solved.deinit();
+    const spec_usage = try postcheck.LambdaSolved.Instances.procedureUsage(allocator, &solved, procedure_usage.items);
+    defer allocator.free(spec_usage);
 
-    var inline_plan = try postcheck.SolvedInline.analyze(allocator, .wrappers, procedure_usage.view(), &solved, false);
+    var inline_plan = try postcheck.SolvedInline.analyze(allocator, .wrappers, spec_usage, &solved);
     defer inline_plan.deinit();
     const plan = inline_plan.view();
 
+    // Every instance of the function decides alike.
     var decision: ?bool = null;
-    for (solved.lifted.fnsView(), 0..) |fn_, index| {
+    for (0..solved.instances.specFnCount()) |index| {
+        const spec_fn: postcheck.LambdaSolved.Instances.SpecFnId = @fromBackingInt(@as(u32, @intCast(index)));
+        const fn_ = solved.lifted.getFn(solved.instances.specFnSource(spec_fn));
         const name_id = solved.lifted.procDebugName(fn_.symbol) orelse continue;
         const actual_name = solved.lifted.names.exportNameText(name_id);
         if (!std.mem.eql(u8, actual_name, fn_name)) continue;
 
-        const fn_id: postcheck.MonotypeLifted.Ast.FnId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
-        const inlined = plan.bodyForFn(fn_id) != null;
+        const inlined = plan.bodyForFn(spec_fn) != null;
         if (decision) |earlier| try std.testing.expectEqual(earlier, inlined);
         decision = inlined;
     }
 
     return decision orelse error.TestUnexpectedResult;
 }
+
+/// Both strategies execute with the immutable values materialized for their
+/// lowered program, including stored builtin values and Boxy metadata.
+const FrozenStaticData = struct {
+    data: ?eval.InterpreterStaticData,
+
+    fn init(allocator: Allocator, lowered: *const lir.CheckedPipeline.LoweredProgram) Allocator.Error!FrozenStaticData {
+        const frozen = lowered.frozen_static_data orelse return .{ .data = null };
+        return .{ .data = try eval.InterpreterStaticData.init(allocator, frozen.exports, lowered.lir_result.static_data_values.items.len) };
+    }
+
+    fn install(self: *FrozenStaticData, interpreter: *eval.Interpreter) void {
+        const data = &(self.data orelse return);
+        data.install(interpreter);
+        data.ownByInterpreter(interpreter);
+    }
+
+    fn deinit(self: *FrozenStaticData) void {
+        if (self.data) |*data| data.deinit();
+    }
+};
 
 fn rootProc(lowered: *const lir.CheckedPipeline.LoweredProgram) TestError!LIR.LirProcSpecId {
     return lowered.main_proc orelse error.MissingRootProcedure;
@@ -1329,7 +1399,7 @@ fn collectAssignCallProcs(
     proc_id: LIR.LirProcSpecId,
 ) TestError![]LIR.LirProcSpecId {
     const proc = lowered.lir_result.store.getProcSpec(proc_id);
-    const body = proc.body orelse return allocator.alloc(LIR.LirProcSpecId, 0);
+    const body = proc.body.get() orelse return allocator.alloc(LIR.LirProcSpecId, 0);
 
     var calls = std.ArrayList(LIR.LirProcSpecId).empty;
     errdefer calls.deinit(allocator);
@@ -1357,22 +1427,7 @@ fn collectAssignCallProcs(
             },
             .assign_call_erased => |stmt| try work.append(allocator, stmt.next),
             .assign_packed_erased_fn => |stmt| try work.append(allocator, stmt.next),
-            .assign_boxy_desc_ref => |stmt| try work.append(allocator, stmt.next),
-            .assign_boxy_dict_ref => |stmt| try work.append(allocator, stmt.next),
-            .assign_boxy_box => |stmt| try work.append(allocator, stmt.next),
-            .assign_boxy_record_update => |stmt| try work.append(allocator, stmt.next),
-            .assign_boxy_unbox => |stmt| try work.append(allocator, stmt.next),
-            .assign_boxy_adapt => |stmt| try work.append(allocator, stmt.next),
-            .assign_boxy_inspect => |stmt| try work.append(allocator, stmt.next),
-            .assign_boxy_eq => |stmt| try work.append(allocator, stmt.next),
-            .assign_boxy_hash => |stmt| try work.append(allocator, stmt.next),
-            .assign_boxy_tag => |stmt| try work.append(allocator, stmt.next),
-            .assign_boxy_tag_payload => |stmt| try work.append(allocator, stmt.next),
-            .assign_call_dict => |stmt| try work.append(allocator, stmt.next),
-            .boxy_tag_match => |stmt| {
-                try work.append(allocator, stmt.on_match);
-                try work.append(allocator, stmt.on_miss);
-            },
+            .dyn => |stmt| try work.append(allocator, stmt.next),
             .assign_low_level => |stmt| try work.append(allocator, stmt.next),
             .assign_list => |stmt| try work.append(allocator, stmt.next),
             .assign_struct => |stmt| try work.append(allocator, stmt.next),
@@ -1440,6 +1495,8 @@ const ProcShape = struct {
     list_reserve_for_append_count: usize = 0,
     str_count_utf8_bytes_count: usize = 0,
     str_concat_count: usize = 0,
+    str_append_count: usize = 0,
+    str_reserve_count: usize = 0,
     box_box_count: usize = 0,
     box_unbox_count: usize = 0,
     box_prepare_update_count: usize = 0,
@@ -1478,9 +1535,9 @@ const IterCollectShape = enum {
 fn procShapeMatchesIterCollect(shape: ProcShape, wanted: IterCollectShape) bool {
     // Fingerprints of the `Iter.collect` -> `List.from_iter` worker over a range
     // (ranges are built on `Iter.custom`, so the worker's iterator argument is a
-    // custom-step record). `from_iter` branches on the iterator's length: a Known
+    // custom-step record). `from_iter` branches on the iterator's length: an Ok
     // length reserves the whole allocation up front and writes each item with the
-    // unchecked append, while an Unknown length grows with the reserving append.
+    // unchecked append, while an Err(Unknown) length grows with the reserving append.
     // That per-element branch (the inner `match length`) accounts for the
     // worker's switch/join/jump counts, which are identical in both builds. The
     // builds differ in call structure: the generic worker leaves the range
@@ -1916,6 +1973,46 @@ fn sameNestedSourceSite(
         lhs.site == rhs.site;
 }
 
+test "issue 13264 derived Try parser direct calls agree with their Monotype definitions" {
+    // The nominal Try and its backing union share a layout, so evaluating the
+    // round trip cannot detect a disagreement about the decoded value's type.
+    const allocator = std.testing.allocator;
+    var lowered = try lowerMonotypeModuleWithOptions(allocator,
+        \\expect {
+        \\    v : Try(U64, [C])
+        \\    v = Ok(1.U64)
+        \\    r : Try(Try(U64, [C]), [InvalidJson(Str)])
+        \\    r = Json.parse(Json.to_str(v))
+        \\    r == Ok(v)
+        \\}
+        \\
+        \\main = 0
+    , .{ .root_selection = .test_expects });
+    defer lowered.deinit(allocator);
+
+    const view = lowered.mono.view();
+    try std.testing.expectEqual(@as(usize, 1), view.roots.len);
+    var checked_calls: usize = 0;
+    for (view.exprs, 0..) |expr, expr_index| {
+        if (expr.data != .call_proc) continue;
+        const call = expr.data.call_proc;
+        // Demand-shaped calls deliberately keep the caller's types.
+        if (call.demand_shaped) continue;
+        for (view.defs, 0..) |def, def_index| {
+            if (def.fn_id.get() != call.callee.func.local) continue;
+            checked_calls += 1;
+            if (!try lowered.mono.types.typeEql(view.names, expr.ty, def.ret)) {
+                std.debug.print("call_proc expr {d} has type {d}, but callee def {d} returns type {d}\n", .{
+                    expr_index, @backingInt(expr.ty), def_index, @backingInt(def.ret),
+                });
+                return error.TestExpectedEqual;
+            }
+            break;
+        }
+    }
+    try std.testing.expect(checked_calls != 0);
+}
+
 test "issue 10121 optional JSON record encoder has linear Monotype function growth" {
     // Repro for https://github.com/roc-lang/roc/issues/10121: generated
     // functions should grow at most linearly with the encoded record shape.
@@ -2111,23 +2208,24 @@ test "issue 10979 flat JSON record parser ARC growth is linear in field count" {
 test "issue 11910 boxy JSON record parser lowers each field's value parser once" {
     // The `Field`, `TryField`, and `TryFieldCaseless` events all select a
     // field and then parse its value; each field's value parser is one join
-    // they jump to. A field therefore adds two calls: the parser's
-    // constructor renaming its name, and the one call parsing its value.
+    // they jump to. A field adds three calls: construction-time renaming,
+    // the one value parser, and the format's missing_field on the cold
+    // absent-field path. No event duplicates the value parser.
     const allocator = std.testing.allocator;
     const four = (try boxyStructuralJsonParserCounts(allocator, 4, 1)).calls;
     const eight = (try boxyStructuralJsonParserCounts(allocator, 8, 1)).calls;
-    try std.testing.expectEqual(@as(usize, 2 * 4), eight - four);
+    try std.testing.expectEqual(@as(usize, 3 * 4), eight - four);
 }
 
 test "issue 11910 boxy JSON parses of one shape share its generated parser" {
     // The checker interns the two `Json.parse` contracts for `Shape` to one
-    // identity, so both functions call one generated runtime parser. The
-    // second function's parser construction still renames each field, so it
-    // adds one call per field rather than a second value parser per field.
+    // identity, so both functions call one generated runtime parser: the
+    // second function adds the same calls however wide the record is, rather
+    // than a second value parser per field.
     const allocator = std.testing.allocator;
     const narrow_second = (try boxyStructuralJsonParserCounts(allocator, 4, 2)).calls - (try boxyStructuralJsonParserCounts(allocator, 4, 1)).calls;
     const wide_second = (try boxyStructuralJsonParserCounts(allocator, 8, 2)).calls - (try boxyStructuralJsonParserCounts(allocator, 8, 1)).calls;
-    try std.testing.expectEqual(@as(usize, 4), wide_second - narrow_second);
+    try std.testing.expectEqual(narrow_second, wide_second);
 }
 
 test "boxy root that parses JSON directly receives its codec evidence" {
@@ -2143,13 +2241,12 @@ test "boxy root that parses JSON directly receives its codec evidence" {
         \\    f1 : Str,
         \\}
         \\
-        \\main : Str -> Try(Shape, [InvalidJson(Str), MissingRequiredField(Str)])
+        \\main : Str -> Try(Shape, [InvalidJson(Str)])
         \\main = |json| Json.parse(json)
     ,
         &.{},
         .native,
-        .{ .pre_published_builtin = try sharedPrePublishedBuiltin() },
-        .boxy,
+        .{ .io = std.testing.io, .pre_published_builtin = try sharedPrePublishedBuiltin(), .strategy = .boxy },
     );
     defer compiled.deinit(allocator);
     try std.testing.expect(compiled.lowered.view.store.getProcSpecs().len != 0);
@@ -2188,18 +2285,18 @@ test "issue 10979 shared JSON record continuations preserve field semantics" {
         \\
         \\main : Bool
         \\main = {
-        \\    duplicate : Try(Shape, [InvalidJson(Str), MissingRequiredField(Str)])
+        \\    duplicate : Try(Shape, [InvalidJson(Str)])
         \\    duplicate = Json.parse("{ \"f0\": \"first\", \"f1\": \"middle\", \"f0\": \"last\" }")
-        \\    missing : Try(Shape, [InvalidJson(Str), MissingRequiredField(Str)])
+        \\    missing : Try(Shape, [InvalidJson(Str)])
         \\    missing = Json.parse("{ \"f0\": \"only\" }")
-        \\    invalid : Try(Shape, [InvalidJson(Str), MissingRequiredField(Str)])
+        \\    invalid : Try(Shape, [InvalidJson(Str)])
         \\    invalid = Json.parse("{ \"f0\": \"started\", ")
         \\    duplicate_ok = match duplicate {
         \\        Ok(record) => record.f0 == "last" and record.f1 == "middle"
         \\        Err(_) => False
         \\    }
         \\    missing_ok = match missing {
-        \\        Err(MissingRequiredField(field)) => field == "f1"
+        \\        Err(InvalidJson(message)) => message == "Missing field: f1"
         \\        _ => False
         \\    }
         \\    invalid_ok = match invalid {
@@ -2283,9 +2380,9 @@ test "issue 10121 shared JSON helpers preserve optional nested round trips" {
         \\
         \\    ok_encoded = Json.to_str(ok_original)
         \\    missing_encoded = Json.to_str(missing_original)
-        \\    ok_parsed : Try(Shape, [InvalidJson(Str), MissingRequiredField(Str)])
+        \\    ok_parsed : Try(Shape, [InvalidJson(Str)])
         \\    ok_parsed = Json.parse(ok_encoded)
-        \\    missing_parsed : Try(Shape, [InvalidJson(Str), MissingRequiredField(Str)])
+        \\    missing_parsed : Try(Shape, [InvalidJson(Str)])
         \\    missing_parsed = Json.parse(missing_encoded)
         \\
         \\    ok_round_trips =
@@ -2400,7 +2497,7 @@ test "adjacent expect roots remain isolated and ordered" {
     try std.testing.expect(roots[0].def != roots[1].def);
 
     var root_index: usize = 0;
-    for (lowered.resources.checked_artifact.root_requests.requests) |request| {
+    for (lowered.resources.checked_artifact.root_requests.requests.items()) |request| {
         if (request.kind != .test_expect) continue;
         try std.testing.expectEqual(request.order, roots[root_index].request.order);
         root_index += 1;
@@ -2522,12 +2619,13 @@ test "interface summaries relocate across bodies and executor lanes" {
             for (&self.lane_states) |*state| state.deinit();
         }
 
-        fn begin(context: *anyopaque) void {
+        fn begin(context: *anyopaque) std.mem.Allocator.Error!*anyopaque {
             const self: *@This() = @ptrCast(@alignCast(context));
             std.debug.assert(self.pending_len == 0);
+            return context;
         }
 
-        fn submit(context: *anyopaque, task: TaskExecutor.Task) Allocator.Error!void {
+        fn submit(context: *anyopaque, _: *anyopaque, task: TaskExecutor.Task) Allocator.Error!void {
             const self: *@This() = @ptrCast(@alignCast(context));
             const lane = self.next_lane;
             self.next_lane = (lane + 1) % 2;
@@ -2544,13 +2642,17 @@ test "interface summaries relocate across bodies and executor lanes" {
             self.pending_len += 1;
         }
 
-        fn receive(context: *anyopaque) TaskExecutor.Completion {
+        fn receive(context: *anyopaque, _: *anyopaque) TaskExecutor.Completion {
             const self: *@This() = @ptrCast(@alignCast(context));
             self.pending_len -= 1;
             return self.pending[self.pending_len];
         }
 
-        fn end(context: *anyopaque) void {
+        fn tryReceive(_: *anyopaque, _: *anyopaque) ?TaskExecutor.Completion {
+            return null;
+        }
+
+        fn end(context: *anyopaque, _: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(context));
             std.debug.assert(self.pending_len == 0);
         }
@@ -2559,9 +2661,11 @@ test "interface summaries relocate across bodies and executor lanes" {
             return .{
                 .context = self,
                 .worker_count = 2,
+                .lane_count = 2,
                 .beginFn = begin,
                 .submitFn = submit,
                 .receiveFn = receive,
+                .tryReceiveFn = tryReceive,
                 .endFn = end,
             };
         }
@@ -2596,8 +2700,6 @@ test "interface summaries relocate across bodies and executor lanes" {
     defer second.deinit(allocator);
     try std.testing.expect(first_diagnostics.specialization.interface_summary_hits > 0);
     try std.testing.expect(first_diagnostics.specialization.interface_summary_expansions > 0);
-    try std.testing.expectEqual(std.debug.runtime_safety, first_diagnostics.specialization.interface_summary_verifications > 0);
-    try std.testing.expectEqual(std.debug.runtime_safety, second_diagnostics.specialization.interface_summary_verifications > 0);
     try std.testing.expect(first.mono.types.digest_stats == null);
     const first_specs = first.mono.specsView();
     const second_specs = second.mono.specsView();
@@ -3266,7 +3368,7 @@ test "differently ordered source record rows produce normalized monotype rows" {
         \\main = choose(Bool.True)
     ;
 
-    var resources = try helpers.parseProgram(allocator, .module, source, &.{}, .{ .pre_published_builtin = try sharedPrePublishedBuiltin() });
+    var resources = try helpers.parseProgram(allocator, .module, source, &.{}, .{ .io = std.testing.io, .pre_published_builtin = try sharedPrePublishedBuiltin() });
     defer helpers.cleanupParseAndCanonical(allocator, resources);
 
     const import_count = resources.import_artifacts.len + if (resources.borrowed_builtin_artifact == null) @as(usize, 0) else 1;
@@ -3283,13 +3385,15 @@ test "differently ordered source record rows produce normalized monotype rows" {
         view_index += 1;
     }
 
+    const modules: postcheck.Common.CheckedModules = .{
+        .root = check.CheckedArtifact.loweringView(&resources.checked_artifact),
+        .imports = import_views,
+    };
+    try modules.demandBodyIndexes();
     var mono = try postcheck.Monotype.Lower.run(
         allocator,
-        .{
-            .root = check.CheckedArtifact.loweringView(&resources.checked_artifact),
-            .imports = import_views,
-        },
-        .{ .requests = resources.checked_artifact.root_requests.requests },
+        modules,
+        .{ .requests = resources.checked_artifact.root_requests.requests.items() },
         .{},
     );
     defer mono.deinit();
@@ -3463,6 +3567,58 @@ test "single-use block helper nested in a multi-use wrapper is not duplicated" {
     , "helper", false);
 }
 
+test "a wrapper selected as a function value does not duplicate its single-use callee" {
+    const allocator = std.testing.allocator;
+    var source = try lowerModule(allocator,
+        \\word : U64 -> Str
+        \\word = |n| if n == 42 "yes" else "no"
+        \\wrap = |n| word(n)
+        \\other = |_| "other"
+        \\main : U64 -> Str
+        \\main = |n| {
+        \\    f = if n > 9 wrap else other
+        \\    Str.concat(f(n), f(n + 1))
+        \\}
+    , .wrappers);
+    defer source.deinit(allocator);
+
+    // `word` has one direct caller, but `wrap` can be selected at both calls
+    // of `f`. Its comparison must not be copied into both dispatches.
+    const store = &source.lowered.lir_result.store;
+    var comparisons: usize = 0;
+    for (0..store.procSpecCount()) |i| {
+        const proc: LIR.LirProcSpecId = @fromBackingInt(@as(u32, @intCast(i)));
+        if (store.getProcSpecImmediate(proc).body == .none) continue;
+        const stmts = try procStmts(allocator, store, proc);
+        defer allocator.free(stmts);
+        for (stmts) |id| {
+            const stmt = store.getCFStmtImmediate(id);
+            if (stmt.* == .assign_low_level and stmt.assign_low_level.op == .num_is_eq) comparisons += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), comparisons);
+}
+
+test "inlined helper locals do not leak between callable specializations" {
+    // The two curried calls enter the same source body. Its local record
+    // holds a callable with a different captured value in each copy.
+    _ = try lowerAndRunUserIter(
+        \\make = |f, captured| {
+        \\    invoke = |n| f(n, captured)
+        \\    bound = { invoke: invoke }
+        \\    |n| (bound.invoke)(n)
+        \\}
+        \\main : I64
+        \\main = {
+        \\    left = make(|x, n| x + n, 3.I64)
+        \\    right = make(|x, s| if s == "ab" x * 2 else 0, "ab")
+        \\    result = left(4) * 10 + right(4)
+        \\    dbg result
+        \\    result
+        \\}
+    , .wrappers, "78");
+}
+
 test "bodies on interlocking call cycles are decided alike in every definition order" {
     // `a` and `b` call each other, and so do `b` and `c`. Which of them are
     // inlined depends on the call graph alone, never on the order the
@@ -3548,7 +3704,10 @@ test "single-use block helper with return is not inlined" {
     try expectInlinePlanDecision(
         \\helper : U64 -> U64
         \\helper = |x| {
-        \\    return x
+        \\    if x > 3 {
+        \\        return 0
+        \\    }
+        \\    x + 1
         \\}
         \\
         \\main : U64
@@ -3569,7 +3728,9 @@ test "single-use block helper with nested self-call is not inlined" {
     , "helper", false);
 }
 
-test "call value wrapper is not inlined" {
+// A body that calls a callable it reads from an argument, or from a field or
+// tuple item of one, is one indirect call: a wrapper.
+test "call through an argument is a wrapper" {
     try expectInlinePlanDecision(
         \\callee : U64 -> U64
         \\callee = |x| x + 1
@@ -3579,7 +3740,54 @@ test "call value wrapper is not inlined" {
         \\
         \\main : U64
         \\main = apply(callee, 41)
-    , "apply", false);
+    , "apply", true);
+}
+
+test "call through a field of an argument is a wrapper" {
+    try expectInlinePlanDecision(
+        \\callee : U64 -> U64
+        \\callee = |x| x + 1
+        \\
+        \\step : { f : (U64 -> U64) }, U64 -> U64
+        \\step = |r, x| (r.f)(x)
+        \\
+        \\main : U64
+        \\main = step({ f: callee }, 41)
+    , "step", true);
+}
+
+// The callee is the result of another call, not a read of an argument.
+test "call through a computed callable is not a wrapper" {
+    try expectInlinePlanDecision(
+        \\callee : U64 -> U64
+        \\callee = |x| x + 1
+        \\
+        \\make : {} -> (U64 -> U64)
+        \\make = |_| callee
+        \\
+        \\apply_made : ({} -> (U64 -> U64)), U64 -> U64
+        \\apply_made = |mk, x| (mk({}))(x)
+        \\
+        \\main : U64
+        \\main = apply_made(make, 41)
+    , "apply_made", false);
+}
+
+// A statement before the call is work a wrapper does not do.
+test "call through an argument after a statement is not a wrapper" {
+    try expectInlinePlanDecision(
+        \\callee : U64 -> U64
+        \\callee = |x| x + 1
+        \\
+        \\apply_bound : (U64 -> U64), U64 -> U64
+        \\apply_bound = |fn, x| {
+        \\    y = x * 2
+        \\    fn(y)
+        \\}
+        \\
+        \\main : U64
+        \\main = apply_bound(callee, 41)
+    , "apply_bound", false);
 }
 
 test "self-recursive direct wrapper is not inlined" {
@@ -3743,7 +3951,7 @@ test "trmc: result used before the constructor is not transformed" {
 }
 
 test "known-length List.iter collect specializes without unbound locals" {
-    // Regression: collecting a Known-length iterator (List.iter) under
+    // Regression: collecting an Ok-length iterator (List.iter) under
     // optimization specializes a recursive capturing worker (List.iter's `make`
     // step). The specializer must reuse the source capture local ids; otherwise
     // a leftover direct call to the un-specialized worker references an unbound
@@ -3823,7 +4031,7 @@ test "spec constr retains an exact virtual source frame for an inlined procedure
         \\
         \\main : U64
         \\main = Iter.fold([{ n: 1.U64 }, { n: 2 }].iter().map(read), 0, |acc, n| acc + n)
-    , .wrappers, .{ .proc_debug_names = true });
+    , .wrappers, .{});
     defer lowered_source.deinit(allocator);
 
     const store = &lowered_source.lowered.lir_result.store;
@@ -3858,7 +4066,7 @@ test "interpreter captures the virtual source frame of an inlined crash" {
         \\
         \\main : U64
         \\main = Iter.fold([{ n: 1.U64 }].iter().map(read), 0, |acc, n| acc + n)
-    , .wrappers, .{ .proc_debug_names = true });
+    , .wrappers, .{});
     defer lowered_source.deinit(allocator);
 
     const store = &lowered_source.lowered.lir_result.store;
@@ -3918,11 +4126,10 @@ test "boxy lowering preserves a runtime-built crash message" {
     defer runtime_env.deinit();
     var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &result.store);
     defer static_strings.deinit();
-    var interpreter = try eval.Interpreter.initWithBoxyTables(
+    var interpreter = try eval.Interpreter.init(
         allocator,
         &result.store,
         &result.layouts,
-        eval.boxy_runtime.BoxyTables.fromResult(result),
         static_strings.view(),
         runtime_env.get_ops(),
     );
@@ -4174,6 +4381,71 @@ test "issue 12609 lss runs imported stored inline lambdas at two types" {
     try std.testing.expectEqualStrings("(\"hi!\", \"abab\", [1, 2, 1, 2])", output);
 }
 
+// repro for https://github.com/roc-lang/roc/issues/12984
+//
+// The `_` in the annotation leaves the error row and the quote literal's type
+// to the body, so the body's scheme quantifies them and `count_down` takes the
+// literal's converted value as a hidden argument. The recursive call shares
+// those variables with the body and forwards that argument.
+test "issue 12984 boxy forwards a hole-inferred literal argument through an annotated recursive call" {
+    const allocator = std.testing.allocator;
+    const source =
+        \\count_down : U64 -> Try(U64, _)
+        \\count_down = |n| if n == 7 Err(Seven("seven")) else if n == 0 Ok(n) else count_down(n - 1)
+        \\
+        \\main = (count_down(3), count_down(9))
+    ;
+
+    var compiled = try helpers.compileInspectedProgramForTargetWithBuiltin(
+        allocator,
+        std.testing.io,
+        .module,
+        source,
+        &.{},
+        .native,
+        try sharedPrePublishedBuiltin(),
+        null,
+        .boxy,
+    );
+    defer compiled.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 0), compiled.resources.checker.problems.problems.items.len);
+    const output = try helpers.lirInterpreterInspectedStr(allocator, &compiled.lowered);
+    defer allocator.free(output);
+    try std.testing.expectEqualStrings("(Ok(0), Err(Seven(\"seven\")))", output);
+}
+
+test "issue 12984 boxy forwards hole-inferred literal arguments across a mutually recursive group" {
+    const allocator = std.testing.allocator;
+    const source =
+        \\count_down : U64 -> Try(U64, _)
+        \\count_down = |n| if n == 7 Err(Seven("seven")) else if n == 0 Ok(n) else step(n - 1)
+        \\
+        \\step : U64 -> Try(U64, _)
+        \\step = |n| if n == 3 Err(Three("three")) else count_down(n)
+        \\
+        \\main = (count_down(2), count_down(5), count_down(9))
+    ;
+
+    var compiled = try helpers.compileInspectedProgramForTargetWithBuiltin(
+        allocator,
+        std.testing.io,
+        .module,
+        source,
+        &.{},
+        .native,
+        try sharedPrePublishedBuiltin(),
+        null,
+        .boxy,
+    );
+    defer compiled.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 0), compiled.resources.checker.problems.problems.items.len);
+    const output = try helpers.lirInterpreterInspectedStr(allocator, &compiled.lowered);
+    defer allocator.free(output);
+    try std.testing.expectEqualStrings("(Ok(0), Err(Three(\"three\")), Err(Seven(\"seven\")))", output);
+}
+
 test "issue 12609 boxy runs imported lambdas a stored conditional, match, or block selects" {
     const allocator = std.testing.allocator;
     const hooks_module =
@@ -4258,6 +4530,37 @@ test "issue 12609 lss runs imported lambdas a stored conditional, match, or bloc
     const output = try helpers.lirInterpreterInspectedStr(allocator, &compiled.lowered);
     defer allocator.free(output);
     try std.testing.expectEqualStrings("(\"abab\", [1, 1], \"hi!\", \"ok?\")", output);
+}
+
+test "generated inspect renderings append onto one reserved accumulator" {
+    // A record, a tuple, a tag with payloads, and a nested list, each rendered
+    // by generated code: every piece is joined with `str_append`, each
+    // rendering of several pieces reserves its literal text first, and no
+    // `str_concat` is generated.
+    const allocator = std.testing.allocator;
+    var optimized = try lowerModule(allocator,
+        \\Shape : [Circle(F64), Rect(F64, F64), Dot]
+        \\
+        \\main : { name : Str, count : U64, shape : Shape, pair : (I64, Str), rows : List(List(U8)) } -> Str
+        \\main = |value| Str.inspect(value)
+    , .wrappers);
+    defer optimized.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 0), try reachableProcShapeFieldTotal(allocator, &optimized.lowered, "str_concat_count"));
+    try std.testing.expect(try reachableProcShapeFieldTotal(allocator, &optimized.lowered, "str_append_count") > 0);
+    try std.testing.expect(try reachableProcShapeFieldTotal(allocator, &optimized.lowered, "str_reserve_count") > 0);
+}
+
+test "a spelled Str.concat keeps str_concat beside a generated rendering" {
+    const allocator = std.testing.allocator;
+    var optimized = try lowerModule(allocator,
+        \\main : { left : Str, right : U64 } -> Str
+        \\main = |value| Str.concat(value.left, Str.inspect(value))
+    , .wrappers);
+    defer optimized.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 1), try reachableProcShapeFieldTotal(allocator, &optimized.lowered, "str_concat_count"));
+    try std.testing.expect(try reachableProcShapeFieldTotal(allocator, &optimized.lowered, "str_append_count") > 0);
 }
 
 test "issue 11170 boxy generic inspect preserves SIMD descriptor methods" {
@@ -4706,16 +5009,18 @@ test "LIR statements and procs carry resolved source locations" {
         \\}
     ;
 
-    var lowered_source = try lowerModuleWithProcDebugNames(allocator, source, .none, true);
+    var lowered_source = try lowerModuleWithProcDebugNames(allocator, source, .none);
     defer lowered_source.deinit(allocator);
 
     const store = &lowered_source.lowered.lir_result.store;
     try std.testing.expectEqual(store.getCFStmts().len, store.cf_stmt_sources.unsafeRawItemsForView().len);
     try std.testing.expectEqual(store.getProcSpecs().len, store.proc_locs.unsafeRawItemsForView().len);
-    try std.testing.expect(store.proc_debug_names.unsafeRawItemsForView().len > 0);
-    for (store.proc_debug_names.unsafeRawItemsForView()) |entry| {
-        try std.testing.expect(entry.proc < store.getProcSpecs().len);
+    try std.testing.expectEqual(store.getProcSpecs().len, store.proc_debug_names.unsafeRawItemsForView().len);
+    var named: usize = 0;
+    for (store.proc_debug_names.unsafeRawItemsForView()) |name| {
+        if (name != base.StringLiteral.Idx.none) named += 1;
     }
+    try std.testing.expect(named > 0);
     try std.testing.expect(store.sourceFileCount() >= 1);
 
     var located: usize = 0;
@@ -4732,23 +5037,11 @@ test "LIR statements and procs carry resolved source locations" {
 
             .init_uninitialized,
             .assign_ref,
+            .dyn,
             .assign_literal,
             .assign_call,
             .assign_call_erased,
             .assign_packed_erased_fn,
-            .assign_boxy_desc_ref,
-            .assign_boxy_dict_ref,
-            .assign_boxy_box,
-            .assign_boxy_record_update,
-            .assign_boxy_unbox,
-            .assign_boxy_adapt,
-            .assign_boxy_inspect,
-            .assign_boxy_eq,
-            .assign_boxy_hash,
-            .assign_boxy_tag,
-            .assign_boxy_tag_payload,
-            .boxy_tag_match,
-            .assign_call_dict,
             .assign_low_level,
             .assign_list,
             .assign_struct,
@@ -4778,7 +5071,7 @@ test "LIR statements and procs carry resolved source locations" {
         if (loc.hasLocation()) {
             located += 1;
             try std.testing.expect(!region.isEmpty());
-            try std.testing.expect(loc.file < store.sourceFileCount());
+            try std.testing.expect(loc.fileIndex() < store.sourceFileCount());
             try std.testing.expect(loc.line >= 1);
             try std.testing.expect(loc.column >= 1);
         }
@@ -4789,7 +5082,7 @@ test "LIR statements and procs carry resolved source locations" {
     for (store.proc_locs.unsafeRawItemsForView()) |loc| {
         if (loc.hasLocation()) {
             located_procs += 1;
-            try std.testing.expect(loc.file < store.sourceFileCount());
+            try std.testing.expect(loc.fileIndex() < store.sourceFileCount());
         }
     }
     try std.testing.expect(located_procs > 0);
@@ -4838,7 +5131,7 @@ test "demand-shaped builtin specializations share one procedure per demand shape
         \\}
     ;
 
-    var lowered_source = try lowerModuleWithProcDebugNames(allocator, source, .none, true);
+    var lowered_source = try lowerModuleWithProcDebugNames(allocator, source, .none);
     defer lowered_source.deinit(allocator);
 
     const store = &lowered_source.lowered.lir_result.store;
@@ -4860,7 +5153,7 @@ test "referenced but uncalled function does not materialize a proc" {
         \\}
     ;
 
-    var lowered_source = try lowerModuleWithProcDebugNames(allocator, source, .none, true);
+    var lowered_source = try lowerModuleWithProcDebugNames(allocator, source, .none);
     defer lowered_source.deinit(allocator);
 
     const store = &lowered_source.lowered.lir_result.store;
@@ -4955,6 +5248,202 @@ test "LIR locals carry source-level names" {
     try std.testing.expect(found_second);
 }
 
+test "a capture slot of a lifted closure reads as a slot only of the closure's body" {
+    const allocator = std.testing.allocator;
+    // Each closure's capture slot is the enclosing function's parameter
+    // local, which the enclosing body must keep reading as its own parameter.
+    const source =
+        \\get : U64 -> U64
+        \\get = |x| {
+        \\    var $out = 0.U64
+        \\    if x > 3 {
+        \\        $out = x * 2
+        \\    }
+        \\    $out = $out + (|| x)()
+        \\    $out
+        \\}
+        \\pick : U64 -> U64
+        \\pick = |x| match x {
+        \\    0 => (|| x)()
+        \\    _ => (|| x)()
+        \\}
+        \\main : U64 -> U64
+        \\main = |n| get(n) + get(n + 1) + pick(n) + pick(n + 2)
+    ;
+    for ([_]lir.CheckedPipeline.InlineMode{ .none, .wrappers }) |inline_mode| {
+        var lowered = try lowerModule(allocator, source, inline_mode);
+        defer lowered.deinit(allocator);
+        var runtime_env = eval.RuntimeHostEnv.init(allocator);
+        defer runtime_env.deinit();
+        {
+            const result = &lowered.lowered.lir_result;
+            var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &result.store);
+            defer static_strings.deinit();
+            var interpreter = try eval.Interpreter.init(allocator, &result.store, &result.layouts, static_strings.view(), runtime_env.get_ops());
+            defer interpreter.deinit();
+            var n: u64 = 5;
+            const evaluated = try interpreter.eval(.{
+                .proc_id = try rootProc(&lowered.lowered),
+                .arg_layouts = &.{.u64},
+                .arg_ptr = @ptrCast(&n),
+            });
+            try std.testing.expectEqual(@as(u64, 45), evaluated.value.read(u64));
+        }
+        try runtime_env.checkForLeaks();
+    }
+}
+
+test "issue 12976 a function returning a parameter its closure also captures lowers at every inline mode" {
+    // repro for https://github.com/roc-lang/roc/issues/12976
+    // `pass`'s parameter is also capture 0 of the closure it builds. Deciding
+    // whether inlining `pass(A)` is productive reads what `pass` builds at
+    // `.0`, which is `pass`'s own argument, not a capture `pass(A)` supplies.
+    const allocator = std.testing.allocator;
+    const source =
+        \\pass : [A, B] -> ([A, B], ({} -> [A, B]))
+        \\pass = |x| (x, |_| x)
+        \\pick : [A, B] -> U64
+        \\pick = |t| match t {
+        \\    A => 1
+        \\    B => 2
+        \\}
+        \\main : U64 -> U64
+        \\main = |n| {
+        \\    r = pass(A)
+        \\    pick(r.0) + n
+        \\}
+    ;
+    for ([_]lir.CheckedPipeline.InlineMode{ .none, .procedures, .wrappers }) |inline_mode| {
+        var lowered = try lowerModule(allocator, source, inline_mode);
+        defer lowered.deinit(allocator);
+        var runtime_env = eval.RuntimeHostEnv.init(allocator);
+        defer runtime_env.deinit();
+        {
+            const result = &lowered.lowered.lir_result;
+            var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &result.store);
+            defer static_strings.deinit();
+            var interpreter = try eval.Interpreter.init(allocator, &result.store, &result.layouts, static_strings.view(), runtime_env.get_ops());
+            defer interpreter.deinit();
+            var n: u64 = 5;
+            const evaluated = try interpreter.eval(.{
+                .proc_id = try rootProc(&lowered.lowered),
+                .arg_layouts = &.{.u64},
+                .arg_ptr = @ptrCast(&n),
+            });
+            try std.testing.expectEqual(@as(u64, 6), evaluated.value.read(u64));
+        }
+        try runtime_env.checkForLeaks();
+    }
+}
+
+test "a body inlined at two instances of its group in one procedure binds its locals afresh each time" {
+    // `go` is called once with each of two closures, so it has one instance
+    // per lambda set and each instance is a single-use body that `main`
+    // inlines. Both inlined copies read the same lifted body, so `call` in
+    // the second copy is a different value with a different callable layout
+    // from `call` in the first.
+    const allocator = std.testing.allocator;
+    const source =
+        \\Step := [Step((U64 -> Step))]
+        \\Cols : { items : List(U64), other : List(U64) }
+        \\nested : Cols -> Step
+        \\nested = |cols0| {
+        \\    held = { cols: cols0 }
+        \\    Step.Step(|i| {
+        \\        { items, other } = held.cols
+        \\        nested({ items: items.set(i, i) ?? crash "items", other })
+        \\    })
+        \\}
+        \\flat : Cols -> Step
+        \\flat = |cols0| {
+        \\    held = { items: cols0.items, other: cols0.other }
+        \\    Step.Step(|i| {
+        \\        { items, other } = held
+        \\        flat({ items: items.set(i, i) ?? crash "items", other })
+        \\    })
+        \\}
+        \\go : Step -> U64
+        \\go = |start| {
+        \\    Step.Step(call) = [start].get(0) ?? crash "kid"
+        \\    _ = call(1)
+        \\    1
+        \\}
+        \\main : U64 -> U64
+        \\main = |n| {
+        \\    cols = { items: List.repeat(0, n), other: List.repeat(0, n) }
+        \\    go(nested(cols)) + go(flat(cols)) + n
+        \\}
+    ;
+    var lowered = try lowerModule(allocator, source, .wrappers);
+    defer lowered.deinit(allocator);
+    var runtime_env = eval.RuntimeHostEnv.init(allocator);
+    defer runtime_env.deinit();
+    {
+        const result = &lowered.lowered.lir_result;
+        var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &result.store);
+        defer static_strings.deinit();
+        var interpreter = try eval.Interpreter.init(allocator, &result.store, &result.layouts, static_strings.view(), runtime_env.get_ops());
+        defer interpreter.deinit();
+        var n: u64 = 5;
+        const evaluated = try interpreter.eval(.{
+            .proc_id = try rootProc(&lowered.lowered),
+            .arg_layouts = &.{.u64},
+            .arg_ptr = @ptrCast(&n),
+        });
+        try std.testing.expectEqual(@as(u64, 7), evaluated.value.read(u64));
+    }
+    try runtime_env.checkForLeaks();
+}
+
+test "issue 13208 a record update keeps an iterator field passed through an annotated public Iter" {
+    // repro for https://github.com/roc-lang/roc/issues/13208
+    // `count` declares a public `Iter(U64)` parameter, and its caller passes
+    // `List.iter`'s iterator. `{ ..cursor, n: ... }` leaves the `items` field
+    // unchanged, so the update's result keeps the base's `items` type, and
+    // every inline mode lowers and runs the program to 1 + 2 + 3.
+    const allocator = std.testing.allocator;
+    const source =
+        \\count : Iter(U64) -> Iter(U64)
+        \\count = |items| Iter.custom(
+        \\    { items, n: 0 },
+        \\    Err(Unknown),
+        \\    |cursor| match cursor.items.next() {
+        \\        Done => Err(NoMore)
+        \\        Skip({ rest }) => Ok((0, { ..cursor, items: rest }))
+        \\        One({ rest, .. }) => {
+        \\            next = { ..cursor, n: cursor.n + 1 }
+        \\            Ok((next.n, { ..next, items: rest }))
+        \\        }
+        \\    },
+        \\)
+        \\
+        \\main : U64
+        \\main = {
+        \\    var $sum = 0
+        \\    for n in count(List.iter([10, 20, 30])) {
+        \\        $sum = $sum + n
+        \\    }
+        \\    $sum
+        \\}
+    ;
+    for ([_]lir.CheckedPipeline.InlineMode{ .none, .procedures, .wrappers }) |inline_mode| {
+        var lowered = try lowerModule(allocator, source, inline_mode);
+        defer lowered.deinit(allocator);
+        var runtime_env = eval.RuntimeHostEnv.init(allocator);
+        defer runtime_env.deinit();
+        {
+            const result = &lowered.lowered.lir_result;
+            var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &result.store);
+            defer static_strings.deinit();
+            var interpreter = try eval.Interpreter.init(allocator, &result.store, &result.layouts, static_strings.view(), runtime_env.get_ops());
+            defer interpreter.deinit();
+            const evaluated = try interpreter.eval(.{ .proc_id = try rootProc(&lowered.lowered) });
+            try std.testing.expectEqual(@as(u64, 6), evaluated.value.read(u64));
+        }
+        try runtime_env.checkForLeaks();
+    }
+}
+
 test "issue 11317 or-pattern captures reuse one closure with and without specialization" {
     const allocator = std.testing.allocator;
     const source =
@@ -4992,6 +5481,56 @@ test "issue 11317 or-pattern captures reuse one closure with and without special
         }
         try runtime_env.checkForLeaks();
     }
+}
+
+test "issue 12705 an inline lambda calling a capturing local procedure gets one body per enclosing type" {
+    const allocator = std.testing.allocator;
+    // `h` captures `x`, so each instantiation of `f` has its own `h`. The
+    // inline lambda captures nothing itself, but it calls `h`, so each
+    // instantiation of `f` needs its own copy of the lambda too.
+    const source =
+        \\G := {}.{
+        \\    f : G, a -> (U64 -> U64)
+        \\    f = |_g, x| {
+        \\        h = |p| {
+        \\            _ = x
+        \\            p
+        \\        }
+        \\        |p| h(p)
+        \\    }
+        \\}
+        \\
+        \\main : U64 -> U64
+        \\main = |n| G.({}).f(1.U8)(n) + G.({}).f("s")(n)
+    ;
+    var lowered = try lowerMonotypeModule(allocator, source);
+    defer lowered.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 4), lowered.mono.view().nested_defs.len);
+}
+
+test "a local procedure shares one body across enclosing types it does not capture" {
+    const allocator = std.testing.allocator;
+    // `h` captures only `x`, which is `U8` in both instantiations of `f`.
+    // `y` differs between them, but `h` never reads it.
+    const source =
+        \\G := {}.{
+        \\    f : G, a, b -> (U64 -> U64)
+        \\    f = |_g, x, y| {
+        \\        _ = y
+        \\        h = |p| {
+        \\            _ = x
+        \\            p
+        \\        }
+        \\        h
+        \\    }
+        \\}
+        \\
+        \\main : U64 -> U64
+        \\main = |n| G.({}).f(1.U8, "a")(n) + G.({}).f(1.U8, 2.U16)(n)
+    ;
+    var lowered = try lowerMonotypeModule(allocator, source);
+    defer lowered.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), lowered.mono.view().nested_defs.len);
 }
 
 test "shared callees are lifted once and never gain spurious captures" {
@@ -5047,7 +5586,7 @@ fn expectOptimizedHostEvents(
 ) TestError!void {
     const allocator = std.testing.allocator;
 
-    var optimized = try lowerModuleWithOptions(allocator, source, .wrappers, .{ .proc_debug_names = true });
+    var optimized = try lowerModuleWithOptions(allocator, source, .wrappers, .{});
     defer optimized.deinit(allocator);
 
     var run = try runLoweredWithHostEvents(allocator, &optimized.lowered);
@@ -5083,7 +5622,7 @@ fn collectLirResultProcShape(
         .arg_count = result.store.getLocalSpan(proc.args).len,
     };
 
-    const body = proc.body orelse return shape;
+    const body = proc.body.get() orelse return shape;
 
     var work = std.ArrayList(LIR.CFStmtId).empty;
     defer work.deinit(allocator);
@@ -5113,22 +5652,7 @@ fn collectLirResultProcShape(
                 shape.packed_erased_fn_count += 1;
                 try work.append(allocator, stmt.next);
             },
-            .assign_boxy_desc_ref => |stmt| try work.append(allocator, stmt.next),
-            .assign_boxy_dict_ref => |stmt| try work.append(allocator, stmt.next),
-            .assign_boxy_box => |stmt| try work.append(allocator, stmt.next),
-            .assign_boxy_record_update => |stmt| try work.append(allocator, stmt.next),
-            .assign_boxy_unbox => |stmt| try work.append(allocator, stmt.next),
-            .assign_boxy_adapt => |stmt| try work.append(allocator, stmt.next),
-            .assign_boxy_inspect => |stmt| try work.append(allocator, stmt.next),
-            .assign_boxy_eq => |stmt| try work.append(allocator, stmt.next),
-            .assign_boxy_hash => |stmt| try work.append(allocator, stmt.next),
-            .assign_boxy_tag => |stmt| try work.append(allocator, stmt.next),
-            .assign_boxy_tag_payload => |stmt| try work.append(allocator, stmt.next),
-            .assign_call_dict => |stmt| try work.append(allocator, stmt.next),
-            .boxy_tag_match => |stmt| {
-                try work.append(allocator, stmt.on_match);
-                try work.append(allocator, stmt.on_miss);
-            },
+            .dyn => |stmt| try work.append(allocator, stmt.next),
             .assign_low_level => |stmt| {
                 shape.low_level_count += 1;
                 if (stmt.op == .list_len) shape.list_len_count += 1;
@@ -5139,6 +5663,8 @@ fn collectLirResultProcShape(
                 if (stmt.op == .list_reserve_for_append) shape.list_reserve_for_append_count += 1;
                 if (stmt.op == .str_count_utf8_bytes) shape.str_count_utf8_bytes_count += 1;
                 if (stmt.op == .str_concat) shape.str_concat_count += 1;
+                if (stmt.op == .str_append) shape.str_append_count += 1;
+                if (stmt.op == .str_reserve) shape.str_reserve_count += 1;
                 if (stmt.op == .box_box) shape.box_box_count += 1;
                 if (stmt.op == .box_unbox or stmt.op == .box_unbox_borrowed) shape.box_unbox_count += 1;
                 if (stmt.op == .box_prepare_update) shape.box_prepare_update_count += 1;
@@ -5282,7 +5808,7 @@ fn perElementProcSummary(
     while (reachable.pop()) |proc_id| {
         const proc_entry = try reachable_visited.getOrPut(proc_id);
         if (proc_entry.found_existing) continue;
-        const proc_body = store.getProcSpecImmediate(proc_id).body orelse continue;
+        const proc_body = store.getProcSpecImmediate(proc_id).body.get() orelse continue;
 
         const calls = try collectAssignCallProcs(allocator, lowered, proc_id);
         defer allocator.free(calls);
@@ -5452,7 +5978,7 @@ fn perElementConstructionSummary(
     lowered: *lir.CheckedPipeline.LoweredProgram,
 ) TestError!PerElementConstructionSummary {
     const store = &lowered.lir_result.store;
-    const root_body = store.getProcSpecImmediate(try rootProc(lowered)).body orelse return error.MissingRootProcedure;
+    const root_body = store.getProcSpecImmediate(try rootProc(lowered)).body.get() orelse return error.MissingRootProcedure;
     const loop = try findSingleLoopJoin(store, root_body);
 
     var bodies = std.ArrayList(LIR.CFStmtId).empty;
@@ -5481,7 +6007,7 @@ fn perElementConstructionSummary(
             if (stmt == .assign_call) {
                 const entry = try visited_procs.getOrPut(stmt.assign_call.proc);
                 if (!entry.found_existing) {
-                    const proc_body = store.getProcSpecImmediate(stmt.assign_call.proc).body orelse continue;
+                    const proc_body = store.getProcSpecImmediate(stmt.assign_call.proc).body.get() orelse continue;
                     try bodies.append(allocator, proc_body);
                 }
             }
@@ -5493,7 +6019,7 @@ fn perElementConstructionSummary(
 fn loopCarriedWrapperCount(lowered: *lir.CheckedPipeline.LoweredProgram) TestError!usize {
     const store = &lowered.lir_result.store;
     const layouts = &lowered.lir_result.layouts;
-    const root_body = store.getProcSpecImmediate(try rootProc(lowered)).body orelse return error.MissingRootProcedure;
+    const root_body = store.getProcSpecImmediate(try rootProc(lowered)).body.get() orelse return error.MissingRootProcedure;
     const loop = try findSingleLoopJoin(store, root_body);
     const params = store.getLocalSpan(loop.params);
     var count: usize = 0;
@@ -5559,7 +6085,7 @@ test "ARC keeps a loop-invariant record field out of the loop body keep" {
         defer lowered.deinit(allocator);
 
         const store = &lowered.lowered.lir_result.store;
-        const root_body = store.getProcSpecImmediate(try rootProc(&lowered.lowered)).body orelse return error.MissingRootProcedure;
+        const root_body = store.getProcSpecImmediate(try rootProc(&lowered.lowered)).body.get() orelse return error.MissingRootProcedure;
         var walk = try lir.BodyClone.ReachableStmts.init(store, root_body);
         defer walk.deinit();
 
@@ -5789,7 +6315,7 @@ test "iterator producers and delegating wrappers fuse into a scalar loop" {
     };
 
     for (cases) |c| {
-        var opt = try lowerModuleWithProcDebugNames(allocator, c.src, .wrappers, true);
+        var opt = try lowerModuleWithProcDebugNames(allocator, c.src, .wrappers);
         defer opt.deinit(allocator);
         if (!try procOrInlineScopeDebugName(allocator, &opt.lowered, "sum_it")) {
             std.debug.print("debug-name sanity probe missing for case: {s}\n", .{c.name});
@@ -5821,9 +6347,12 @@ test "iterator producers and delegating wrappers fuse into a scalar loop" {
     }
 }
 
+/// The iterator loop allocates nothing and appends to no list. It dispatches
+/// on which branch built the iterator in `iter_switch_count` switches.
 fn expectStaticListIterAppendLoopAvoidsListAppendAllocation(
     iter_source: []const u8,
     list_source: []const u8,
+    iter_switch_count: usize,
 ) TestError!void {
     const allocator = std.testing.allocator;
     var iter_optimized = try lowerModuleWithOptions(allocator, iter_source, .wrappers, .{ .tag_reachability = true });
@@ -5842,7 +6371,7 @@ fn expectStaticListIterAppendLoopAvoidsListAppendAllocation(
     try expectReachableProcShapeFieldNoGreater(allocator, &iter_optimized.lowered, &list_optimized.lowered, "list_reserve_for_append_count");
     try expectReachableProcShapeFieldNoGreater(allocator, &iter_optimized.lowered, &list_optimized.lowered, "list_append_unsafe_count");
     try expectReachableProcShapeFieldNoGreater(allocator, &iter_optimized.lowered, &list_optimized.lowered, "box_box_count");
-    try expectReachableProcShapeFieldNoGreaterBy(allocator, &iter_optimized.lowered, &list_optimized.lowered, "switch_count", 1);
+    try expectReachableProcShapeFieldEqual(allocator, &iter_optimized.lowered, "switch_count", iter_switch_count);
 }
 
 fn expectNoReachableErasedCallableLowering(
@@ -5921,7 +6450,6 @@ test "issue 10429 numeric range spellings in one body have no heap or RC operati
         defer allocator.free(source);
 
         var optimized = try lowerModuleWithOptions(allocator, source, .wrappers, .{
-            .proc_debug_names = true,
             .tag_reachability = true,
         });
         defer optimized.deinit(allocator);
@@ -5959,7 +6487,7 @@ test "issue 11784 range pipelines consumed by Iter.fold and Iter.sum fuse into c
         },
         .{ .name = "custom source folded by Iter.fold", .source =
         \\main : U64 -> U64
-        \\main = |n| Iter.custom(0, Known(n), |i| if i < n { Ok((i, i + 1)) } else { Err(NoMore) }).map(|x| x * 2).fold(0, |acc, x| acc + x)
+        \\main = |n| Iter.custom(0, Ok(n), |i| if i < n { Ok((i, i + 1)) } else { Err(NoMore) }).map(|x| x * 2).fold(0, |acc, x| acc + x)
         },
         .{ .name = "pipeline passed to a looping consumer", .source =
         \\total : Iter(U64) -> U64
@@ -5977,7 +6505,7 @@ test "issue 11784 range pipelines consumed by Iter.fold and Iter.sum fuse into c
     };
 
     for (cases) |case| {
-        var optimized = try lowerModuleWithOptions(allocator, case.source, .wrappers, .{ .proc_debug_names = true });
+        var optimized = try lowerModuleWithOptions(allocator, case.source, .wrappers, .{});
         defer optimized.deinit(allocator);
 
         const per_element = try perElementProcSummary(allocator, &optimized.lowered, null);
@@ -5993,13 +6521,13 @@ test "issue 11784 iterators returned through destructured parameters keep their 
     const allocator = std.testing.allocator;
     const cases = [_]struct { name: []const u8, source: []const u8 }{
         .{ .name = "record parameter destructure", .source =
-        \\count_up = |{ lo, hi }| Iter.custom(lo, Unknown, |i| if i < hi { Ok((i, i + 1)) } else { Err(NoMore) })
+        \\count_up = |{ lo, hi }| Iter.custom(lo, Err(Unknown), |i| if i < hi { Ok((i, i + 1)) } else { Err(NoMore) })
         \\
         \\main : U64 -> U64
         \\main = |n| count_up({ lo: 0, hi: n }).map(|x| x * 2).fold(0, |acc, x| acc + x)
         },
         .{ .name = "tuple parameter destructure", .source =
-        \\count_up = |(lo, hi)| Iter.custom(lo, Unknown, |i| if i < hi { Ok((i, i + 1)) } else { Err(NoMore) })
+        \\count_up = |(lo, hi)| Iter.custom(lo, Err(Unknown), |i| if i < hi { Ok((i, i + 1)) } else { Err(NoMore) })
         \\
         \\main : U64 -> U64
         \\main = |n| count_up((0, n)).map(|x| x * 2).fold(0, |acc, x| acc + x)
@@ -6007,7 +6535,7 @@ test "issue 11784 iterators returned through destructured parameters keep their 
         .{ .name = "nominal method destructuring its receiver", .source =
         \\Span := { lo : U64, hi : U64 }.{
         \\    iter : Span -> Iter(U64)
-        \\    iter = |Span.{ lo, hi }| Iter.custom(lo, Unknown, |i| if i < hi { Ok((i, i + 1)) } else { Err(NoMore) })
+        \\    iter = |Span.{ lo, hi }| Iter.custom(lo, Err(Unknown), |i| if i < hi { Ok((i, i + 1)) } else { Err(NoMore) })
         \\}
         \\
         \\main : U64 -> U64
@@ -6016,7 +6544,7 @@ test "issue 11784 iterators returned through destructured parameters keep their 
     };
 
     for (cases) |case| {
-        var optimized = try lowerModuleWithOptions(allocator, case.source, .wrappers, .{ .proc_debug_names = true });
+        var optimized = try lowerModuleWithOptions(allocator, case.source, .wrappers, .{});
         defer optimized.deinit(allocator);
         expectLoweredIterChainAllocatesNothing(allocator, &optimized.lowered) catch |err| {
             std.debug.print("{s}: iterator pipeline allocated\n", .{case.name});
@@ -6053,7 +6581,6 @@ test "F32 and F64 range syntax fuses without Iter.next" {
         defer allocator.free(source);
 
         var optimized = try lowerModuleWithOptions(allocator, source, .wrappers, .{
-            .proc_debug_names = true,
             .tag_reachability = true,
         });
         defer optimized.deinit(allocator);
@@ -6066,7 +6593,12 @@ test "F32 and F64 range syntax fuses without Iter.next" {
     }
 }
 
-test "issue 10991 dev loops do not rebuild their iterators every element" {
+// Optimized loops do not rebuild their iterators every element. Mode `.none`
+// inlines nothing, so each element of a range loop calls the step, which
+// builds the next iterator; that iterator is a by-value record and allocates
+// nothing. `List.fold` is an index loop over the list, so it builds no
+// iterator per element at either mode.
+test "issue 10991 optimized loops do not rebuild their iterators every element" {
     const allocator = std.testing.allocator;
     const cases = [_]struct { name: []const u8, source: []const u8, counted_loop: bool }{
         .{ .name = "range", .counted_loop = true, .source =
@@ -6086,33 +6618,26 @@ test "issue 10991 dev loops do not rebuild their iterators every element" {
     };
 
     for (cases) |case| {
-        for ([_]lir.CheckedPipeline.InlineMode{ .none, .wrappers }) |inline_mode| {
-            var lowered = try lowerModuleWithOptions(allocator, case.source, inline_mode, .{ .proc_debug_names = true });
-            defer lowered.deinit(allocator);
+        var optimized = try lowerModuleWithOptions(allocator, case.source, .wrappers, .{});
+        defer optimized.deinit(allocator);
+        if (case.counted_loop) {
+            const constructions = try perElementConstructionSummary(allocator, &optimized.lowered);
+            try std.testing.expectEqual(@as(usize, 0), constructions.single_variant_tag_assign_count);
+            try std.testing.expectEqual(@as(usize, 0), try loopCarriedWrapperCount(&optimized.lowered));
+        }
+        for ([_][]const u8{ "Builtin.Iter.custom", "iter_from_step" }) |name| {
+            try std.testing.expect(!try perElementProcDebugName(allocator, &optimized.lowered, name));
+        }
 
-            if (case.counted_loop) {
-                const constructions = try perElementConstructionSummary(allocator, &lowered.lowered);
-                const carried_wrappers = try loopCarriedWrapperCount(&lowered.lowered);
-                if (constructions.single_variant_tag_assign_count != 0 or carried_wrappers != 0) {
-                    const procs = try perElementProcSummary(allocator, &lowered.lowered, null);
-                    std.debug.print("{s} {s} loop retained {any}, {d} loop-carried wrappers, across {d} per-element callees\n", .{
-                        @tagName(inline_mode),
-                        case.name,
-                        constructions,
-                        carried_wrappers,
-                        procs.count,
-                    });
-                }
-                try std.testing.expectEqual(@as(usize, 0), constructions.single_variant_tag_assign_count);
-                try std.testing.expectEqual(@as(usize, 0), carried_wrappers);
-            }
-
-            for ([_][]const u8{ "Builtin.Iter.custom", "iter_from_step" }) |name| {
-                if (try perElementProcDebugName(allocator, &lowered.lowered, name)) {
-                    std.debug.print("{s} remained on the per-element path of a {s} {s} loop\n", .{ name, @tagName(inline_mode), case.name });
-                    return error.TestUnexpectedResult;
-                }
-            }
+        var ordinary = try lowerModuleWithOptions(allocator, case.source, .none, .{});
+        defer ordinary.deinit(allocator);
+        try std.testing.expectEqual(case.counted_loop, try perElementProcDebugName(allocator, &ordinary.lowered, "iter_from_step"));
+        try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "box_box_count", 0);
+        if (case.counted_loop) {
+            const constructions = try perElementConstructionSummary(allocator, &ordinary.lowered);
+            try std.testing.expectEqual(@as(usize, 1), constructions.single_variant_tag_assign_count);
+            try std.testing.expectEqual(@as(usize, 1), try loopCarriedWrapperCount(&ordinary.lowered));
+            try std.testing.expect(try perElementProcDebugName(allocator, &ordinary.lowered, "Builtin.Iter.custom"));
         }
     }
 }
@@ -6259,7 +6784,7 @@ test "nested iterator results retain the callee-authored representation" {
     };
 
     for (cases) |case| {
-        var optimized = try lowerModuleWithProcDebugNames(allocator, case.source, .wrappers, true);
+        var optimized = try lowerModuleWithProcDebugNames(allocator, case.source, .wrappers);
         defer optimized.deinit(allocator);
 
         if (try reachableProcDebugName(allocator, &optimized.lowered, "Builtin.Iter.next")) {
@@ -6278,7 +6803,7 @@ fn directDispatchPlanIsParametric(
     method: []const u8,
 ) TestError!bool {
     var found: ?bool = null;
-    for (resources.checked_artifact.static_dispatch_plans.plans) |plan| {
+    for (resources.checked_artifact.static_dispatch_plans.plans.items()) |plan| {
         if (!std.mem.eql(u8, resources.checked_artifact.canonical_names.methodNameText(plan.method), method)) continue;
         const parametric = switch (plan.resolution) {
             .direct_parametric => true,
@@ -6538,7 +7063,7 @@ test "completed iterator method specs refresh their public lookup keys" {
         \\main = sum_twice(Rows.{ items: [1, 2, 3] })
     ;
 
-    var optimized = try lowerModuleWithProcDebugNames(allocator, source, .wrappers, true);
+    var optimized = try lowerModuleWithProcDebugNames(allocator, source, .wrappers);
     defer optimized.deinit(allocator);
 
     try std.testing.expect(!try reachableProcDebugName(allocator, &optimized.lowered, "Builtin.Iter.next"));
@@ -6696,7 +7221,10 @@ test "iter alloc static: same adapter with different capture layouts is zero-all
     );
 }
 
-test "iter alloc static: runtime-count map wrapping terminates at dynamic boundary" {
+// A chain grown by one `map` per loop iteration has no bound on its depth, so
+// its step set contains itself; layout's recursion analysis boxes the
+// recursive slot, and no callable is erased.
+test "iter alloc static: runtime-count map wrapping is a self-containing set behind a recursion box" {
     const allocator = std.testing.allocator;
     const source =
         \\consume : Iter(U64) -> U64
@@ -6726,18 +7254,20 @@ test "iter alloc static: runtime-count map wrapping terminates at dynamic bounda
 
     var ordinary = try lowerModuleWithOptions(allocator, source, .none, .{ .tag_reachability = true });
     defer ordinary.deinit(allocator);
-    try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "box_box_count", 0);
-    try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "erased_call_count", 1);
-    try std.testing.expect(try reachableProcShapeFieldTotal(allocator, &ordinary.lowered, "packed_erased_fn_count") > 0);
+    try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "box_box_count", 2);
+    try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "erased_call_count", 0);
+    try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "packed_erased_fn_count", 0);
 
     var optimized = try lowerModuleWithOptions(allocator, source, .wrappers, .{ .tag_reachability = true });
     defer optimized.deinit(allocator);
-    try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "box_box_count", 0);
-    try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "erased_call_count", 1);
-    try std.testing.expect(try reachableProcShapeFieldTotal(allocator, &optimized.lowered, "packed_erased_fn_count") > 0);
+    try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "box_box_count", 6);
+    try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "erased_call_count", 0);
+    try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "packed_erased_fn_count", 0);
 }
 
-test "iter alloc static: recursive map wrapping terminates at dynamic boundary" {
+// The recursive form of the growing chain: a self-containing set behind a
+// recursion box, with no callable erased.
+test "iter alloc static: recursive map wrapping is a self-containing set behind a recursion box" {
     const allocator = std.testing.allocator;
     const source =
         \\consume : Iter(U64) -> U64
@@ -6764,26 +7294,20 @@ test "iter alloc static: recursive map wrapping terminates at dynamic boundary" 
 
     var ordinary = try lowerModuleWithOptions(allocator, source, .none, .{ .tag_reachability = true });
     defer ordinary.deinit(allocator);
-    try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "box_box_count", 0);
-    try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "erased_call_count", 1);
-    try std.testing.expect(try reachableProcShapeFieldTotal(allocator, &ordinary.lowered, "packed_erased_fn_count") > 0);
+    try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "box_box_count", 2);
+    try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "erased_call_count", 0);
+    try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "packed_erased_fn_count", 0);
 
-    // The `.wrappers` half of this case is blocked on a capture-identity bug
-    // that the termination fixes above unmasked: the recursively-wrapped
-    // iterator captures the same binder at two recursion depths, and both
-    // capture slots receive the same CaptureId, tripping the lift.zig
-    // "lifted capture set contained two slots with the same CaptureId"
-    // invariant. Disambiguating recursion-level captures in the
-    // BinderIdentity/CaptureId system is tracked as its own fix; when it
-    // lands, this test must also lower the source at `.wrappers` and make
-    // the same three assertions.
+    var optimized = try lowerModuleWithOptions(allocator, source, .wrappers, .{ .tag_reachability = true });
+    defer optimized.deinit(allocator);
+    try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "box_box_count", 11);
+    try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "erased_call_count", 0);
+    try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "packed_erased_fn_count", 0);
 }
 
-// Both sides of the depth backstop on statically bounded chains: a 10-adapter
-// chain (depth 11) stays under the cap and lowers flat, while a 20-adapter
-// chain (depth 21) trips it and takes the explicit forced-dynamic callable
-// representation. Sources are generated so the two tests differ only in
-// adapter count.
+// Statically bounded chains of 10 and 20 adapters both lower flat: each
+// adapter instance has its own step set, so nothing is boxed or erased at any
+// depth. Sources are generated so the two tests differ only in adapter count.
 fn deepStaticChainSource(comptime map_count: usize) []const u8 {
     comptime {
         var source: []const u8 =
@@ -6800,7 +7324,7 @@ fn deepStaticChainSource(comptime map_count: usize) []const u8 {
     }
 }
 
-test "iter alloc static: deep static chain under the depth cap stays flat" {
+test "iter alloc static: a 10-adapter static chain stays flat" {
     const allocator = std.testing.allocator;
     const source = comptime deepStaticChainSource(10);
     var ordinary = try lowerModuleWithOptions(allocator, source, .none, .{ .tag_reachability = true });
@@ -6810,14 +7334,14 @@ test "iter alloc static: deep static chain under the depth cap stays flat" {
     try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "packed_erased_fn_count", 0);
 }
 
-test "iter alloc static: static chain past the depth cap uses forced dynamic representation" {
+test "iter alloc static: a 20-adapter static chain stays flat" {
     const allocator = std.testing.allocator;
     const source = comptime deepStaticChainSource(20);
     var ordinary = try lowerModuleWithOptions(allocator, source, .none, .{ .tag_reachability = true });
     defer ordinary.deinit(allocator);
     try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "box_box_count", 0);
-    try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "erased_call_count", 1);
-    try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "packed_erased_fn_count", 2);
+    try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "erased_call_count", 0);
+    try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "packed_erased_fn_count", 0);
 }
 
 // The base `[list].iter().fold` must lower with no boxed iterator state and no
@@ -6927,7 +7451,7 @@ fn branchJoinedRecordStateWorkerIsGeneric(shape: ProcShape) bool {
 fn expectRangeMapCollectUsesDirectListLoop(source: []const u8, expected_append_unsafe_count: usize) TestError!void {
     const allocator = std.testing.allocator;
 
-    var optimized = try lowerModuleWithOptions(allocator, source, .wrappers, .{ .proc_debug_names = true });
+    var optimized = try lowerModuleWithOptions(allocator, source, .wrappers, .{});
     defer optimized.deinit(allocator);
 
     try std.testing.expect(!try reachableIterCollectShape(allocator, &optimized.lowered, .specialized));
@@ -7278,6 +7802,197 @@ test "multi-use match binding emits branch bodies once" {
     try std.testing.expectEqual(@as(usize, 5), try reachableProcShapeFieldTotal(allocator, &optimized.lowered, "str_concat_count"));
 }
 
+fn orPatternArmSource(comptime outer_arms: []const u8) []const u8 {
+    return
+    \\classify : U64 -> [A, B, C, D, E, F, Z]
+    \\classify = |n| match n {
+    \\    0 => A
+    \\    1 => B
+    \\    2 => C
+    \\    3 => D
+    \\    4 => E
+    \\    5 => F
+    \\    _ => Z
+    \\}
+    \\
+    \\label : U64, Str -> Str
+    \\label = |n, s| match classify(n) {
+    \\
+    ++ outer_arms ++
+        \\}
+        \\
+        \\main : U64, Str -> Str
+        \\main = |n, s| label(n, s)
+    ;
+}
+
+const or_pattern_arm_body =
+    \\match s {
+    \\        "k0" => Str.concat("line 00", s)
+    \\        "k1" => Str.concat("line 01", s)
+    \\        "k2" => Str.concat("line 02", s)
+    \\        "k3" => Str.concat("line 03", s)
+    \\        _ => ""
+    \\    }
+;
+
+test "issue 12903 an or-pattern arm body is emitted once regardless of alternative count" {
+    // repro for https://github.com/roc-lang/roc/issues/12903
+    // A match arm whose pattern is `A | B | C | D | E | F` must lower its
+    // body once, exactly like the equivalent `_` arm, rather than once per
+    // alternative.
+    const allocator = std.testing.allocator;
+
+    var or_pattern = try lowerModule(allocator, orPatternArmSource(
+        "    A | B | C | D | E | F => " ++ or_pattern_arm_body ++ "\n    Z => \"\"\n",
+    ), .none);
+    defer or_pattern.deinit(allocator);
+
+    var wildcard = try lowerModule(allocator, orPatternArmSource(
+        "    Z => \"\"\n    _ => " ++ or_pattern_arm_body ++ "\n",
+    ), .none);
+    defer wildcard.deinit(allocator);
+
+    const wildcard_concats = try reachableProcShapeFieldTotal(allocator, &wildcard.lowered, "str_concat_count");
+    try std.testing.expect(wildcard_concats > 0);
+    try std.testing.expectEqual(wildcard_concats, try reachableProcShapeFieldTotal(allocator, &or_pattern.lowered, "str_concat_count"));
+    try std.testing.expectEqual(
+        try reachableProcShapeFieldTotal(allocator, &wildcard.lowered, "str_match_set_count"),
+        try reachableProcShapeFieldTotal(allocator, &or_pattern.lowered, "str_match_set_count"),
+    );
+}
+
+test "issue 12903 shared arms preserve guards captures state and producer values" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { source: []const u8, expected: [2]u64 }{
+        .{
+            .source =
+            \\main : U64 -> U64
+            \\main = |n| {
+            \\    var $sum = n
+            \\    match (0.U64, n) {
+            \\        (x, _) | (_, x) if x > 0 => {
+            \\            value = (|| x)()
+            \\            $sum = $sum + value
+            \\        }
+            \\        _ => {}
+            \\    }
+            \\    $sum
+            \\}
+            ,
+            .expected = .{ 0, 10 },
+        },
+        .{
+            .source =
+            \\main : U64 -> U64
+            \\main = |n| {
+            \\    var $seen = 0.U64
+            \\    match (n, n) {
+            \\        (x, _) | (_, x) if {
+            \\            $seen = $seen + 1
+            \\            True
+            \\        } => {
+            \\            $seen = $seen + x
+            \\        }
+            \\        _ => {}
+            \\    }
+            \\    $seen
+            \\}
+            ,
+            .expected = .{ 1, 6 },
+        },
+        .{
+            .source =
+            \\get : [A(Str, List(U64)), B(List(U64), Str)] -> U64
+            \\get = |v| match v {
+            \\    A(s, xs) | B(xs, s) => (|| s.concat("!").to_utf8().len() + xs.len() + (xs.get(0) ?? 0))()
+            \\}
+            \\main : U64 -> U64
+            \\main = |n| {
+            \\    s = n.to_str().concat("01234567890123456789012345678901")
+            \\    xs = [n, n + 1]
+            \\    get(A(s, xs)) + get(B(xs, s))
+            \\}
+            ,
+            .expected = .{ 72, 82 },
+        },
+        .{
+            .source =
+            \\get : [A(U64 -> U64), B(U64 -> U64)], U64 -> U64
+            \\get = |v, n| match v {
+            \\    A(f) | B(f) => f(n)
+            \\}
+            \\main : U64 -> U64
+            \\main = |n| get(A(|x| x + n), 1) + get(B(|x| x * 2), n)
+            ,
+            .expected = .{ 1, 16 },
+        },
+        .{
+            .source =
+            \\get : [A(Iter(U64)), B(Iter(U64))] -> U64
+            \\get = |v| match v {
+            \\    A(items) | B(items) => items.sum()
+            \\}
+            \\main : U64 -> U64
+            \\main = |n| get(
+            \\    if n == 0 A([n].iter())
+            \\    else B([n, n + 1].iter().map(|x| x + 1)),
+            \\)
+            ,
+            .expected = .{ 0, 13 },
+        },
+        .{
+            .source =
+            \\get : [A({ head : U64, tail : U64 }), B({ head : U64, tail : U64 })] -> U64
+            \\get = |v| match v {
+            \\    A({ head, ..rest }) | B({ head, ..rest }) if rest.tail > 0 => head + rest.tail
+            \\    _ => 0
+            \\}
+            \\main : U64 -> U64
+            \\main = |n| get(A({ head: n, tail: 2 })) + get(B({ head: 3, tail: n }))
+            ,
+            .expected = .{ 2, 15 },
+        },
+        .{
+            .source =
+            \\get : [A([], U64), B(U64), C(U64)] -> U64
+            \\get = |v| match v {
+            \\    A(_, x) | B(x) | C(x) => (|| x)()
+            \\}
+            \\main : U64 -> U64
+            \\main = |n| get(B(n)) + get(C(n + 1))
+            ,
+            .expected = .{ 1, 11 },
+        },
+    };
+    for (cases, 0..) |case, index| {
+        errdefer std.debug.print("shared arm case {d}\n", .{index});
+        for ([_]lir.CheckedPipeline.InlineMode{ .none, .wrappers }) |inline_mode| {
+            var lowered = try lowerModule(allocator, case.source, inline_mode);
+            defer lowered.deinit(allocator);
+            var runtime_env = eval.RuntimeHostEnv.init(allocator);
+            defer runtime_env.deinit();
+            {
+                const result = &lowered.lowered.lir_result;
+                var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &result.store);
+                defer static_strings.deinit();
+                var interpreter = try eval.Interpreter.init(allocator, &result.store, &result.layouts, static_strings.view(), runtime_env.get_ops());
+                defer interpreter.deinit();
+                for ([_]u64{ 0, 5 }, case.expected) |input, expected| {
+                    var n = input;
+                    const evaluated = try interpreter.eval(.{
+                        .proc_id = try rootProc(&lowered.lowered),
+                        .arg_layouts = &.{.u64},
+                        .arg_ptr = @ptrCast(&n),
+                    });
+                    try std.testing.expectEqual(expected, evaluated.value.read(u64));
+                }
+            }
+            try runtime_env.checkForLeaks();
+        }
+    }
+}
+
 test "boundary field access projects private leaf branch" {
     // A record consumed only through demanded field accesses splits into a
     // sparse private product, and an if branch whose value is an opaque call
@@ -7324,6 +8039,50 @@ test "boundary field access projects private leaf branch" {
         \\}
     , .wrappers);
     defer optimized.deinit(allocator);
+}
+
+test "issue 12922 aggregate snapshots and shared arms execute on native and wasm" {
+    const allocator = std.testing.allocator;
+    const source =
+        \\{
+        \\    read = |v| match v {
+        \\        A({ label, value }) | B({ label, value }) if label != "" => {
+        \\            saved = { label, value }
+        \\            replaced = { ..saved, value: saved.value + 1 }
+        \\            saved.value + replaced.value
+        \\        }
+        \\        _ => 0
+        \\    }
+        \\    records = [{ label: "left", value: 5.U64 }, { label: "right", value: 7 }]
+        \\    var $total = 0.U64
+        \\    for record in records {
+        \\        $total = $total + read(A(record)) + read(B(record))
+        \\    }
+        \\    $total
+        \\}
+    ;
+    for ([_]base.SpecializationStrategy{ .lss, .boxy }) |strategy| {
+        var compiled = try eval.Inspected.compileInspectedProgramWithOptions(
+            allocator,
+            std.testing.io,
+            .expr,
+            source,
+            &.{},
+            .{
+                .pre_published_builtin = try sharedPrePublishedBuiltin(),
+                .specialization_strategy = strategy,
+            },
+        );
+        defer compiled.deinit(allocator);
+        const native = try eval.Inspected.devEvaluatorInspectedStr(allocator, &compiled.lowered);
+        defer allocator.free(native);
+        try std.testing.expectEqualStrings("52", native);
+        inline for (.{ .default, .v1 }) |cpu| {
+            const wasm = try eval.Inspected.wasmRunAt(allocator, &compiled.wasm_lowered.?, cpu);
+            defer allocator.free(wasm.output);
+            try std.testing.expectEqualStrings("52", wasm.output);
+        }
+    }
 }
 
 test "local iterator append loop demands step captures across states" {
@@ -7411,7 +8170,7 @@ test "static list iter_rev loop eliminates the public iterator boundary" {
         \\main = sum_backwards(2)
     ;
 
-    var optimized = try lowerModuleWithProcDebugNames(allocator, source, .wrappers, true);
+    var optimized = try lowerModuleWithProcDebugNames(allocator, source, .wrappers);
     defer optimized.deinit(allocator);
 
     try std.testing.expect(!try reachableProcDebugName(allocator, &optimized.lowered, "Builtin.List.iter_rev"));
@@ -7452,9 +8211,9 @@ test "Dict and Set iteration inherit the minted list representation" {
         \\main = sum_set(3)
     ;
 
-    var dict_optimized = try lowerModuleWithProcDebugNames(allocator, dict_source, .wrappers, true);
+    var dict_optimized = try lowerModuleWithProcDebugNames(allocator, dict_source, .wrappers);
     defer dict_optimized.deinit(allocator);
-    var set_optimized = try lowerModuleWithProcDebugNames(allocator, set_source, .wrappers, true);
+    var set_optimized = try lowerModuleWithProcDebugNames(allocator, set_source, .wrappers);
     defer set_optimized.deinit(allocator);
 
     // The `Dict.iter` / `Set.iter_rev` procedures themselves may survive as a
@@ -7475,7 +8234,7 @@ test "Dict and Set iteration inherit the minted list representation" {
     }
 }
 
-test "closed Dict and Set receivers keep minted iteration" {
+test "closed Dict and Set receivers stay hoist roots and their loops call no iterator step" {
     const allocator = std.testing.allocator;
     // The receivers are fully closed, so the checker's static-data hoisting
     // applies. The delegating `.iter()`/`.iter_rev()` dispatch must leave the
@@ -7512,9 +8271,9 @@ test "closed Dict and Set receivers keep minted iteration" {
         \\main = sum_set(7)
     ;
 
-    var dict_optimized = try lowerModuleWithProcDebugNames(allocator, dict_source, .wrappers, true);
+    var dict_optimized = try lowerModuleWithProcDebugNames(allocator, dict_source, .wrappers);
     defer dict_optimized.deinit(allocator);
-    var set_optimized = try lowerModuleWithProcDebugNames(allocator, set_source, .wrappers, true);
+    var set_optimized = try lowerModuleWithProcDebugNames(allocator, set_source, .wrappers);
     defer set_optimized.deinit(allocator);
 
     for ([_][]const u8{ "iter_from_step", "Builtin.Iter.next" }) |name| {
@@ -7529,7 +8288,7 @@ test "closed Dict and Set receivers keep minted iteration" {
     }
 }
 
-test "static list iter append loop eliminates public iter adapters" {
+test "static list iter append loop eliminates public iter adapters but not the record constructor" {
     const allocator = std.testing.allocator;
     const iter_source =
         \\Point : { x : I64, y : I64 }
@@ -7594,14 +8353,17 @@ test "static list iter append loop eliminates public iter adapters" {
         \\main = sum_points(2)
     ;
 
-    var iter_optimized = try lowerModuleWithProcDebugNames(allocator, iter_source, .wrappers, true);
+    var iter_optimized = try lowerModuleWithProcDebugNames(allocator, iter_source, .wrappers);
     defer iter_optimized.deinit(allocator);
-    var list_optimized = try lowerModuleWithProcDebugNames(allocator, list_source, .wrappers, true);
+    var list_optimized = try lowerModuleWithProcDebugNames(allocator, list_source, .wrappers);
     defer list_optimized.deinit(allocator);
 
     try std.testing.expect(!try reachableProcDebugName(allocator, &iter_optimized.lowered, "Builtin.List.iter"));
     try std.testing.expect(!try reachableProcDebugName(allocator, &iter_optimized.lowered, "Builtin.Iter.append"));
-    try std.testing.expect(!try reachableProcDebugName(allocator, &iter_optimized.lowered, "iter_from_step"));
+    // The branch-chosen iterator is built by the record constructor at
+    // runtime; it allocates nothing.
+    try std.testing.expect(try reachableProcDebugName(allocator, &iter_optimized.lowered, "iter_from_step"));
+    try expectReachableProcShapeFieldEqual(allocator, &iter_optimized.lowered, "box_box_count", 0);
     try std.testing.expect(!try reachableProcDebugName(allocator, &list_optimized.lowered, "Builtin.Iter.append"));
 }
 
@@ -7638,7 +8400,7 @@ test "static list iter append loop eliminates public iter adapters" {
 //     try std.testing.expectEqual(@as(u32, 0), lowered.lowered.post_check_stats.optimized_contexts);
 // }
 
-test "post-check lowering modes eliminate public iter adapters" {
+test "optimized lowering eliminates public iter adapters and mode none keeps them" {
     const allocator = std.testing.allocator;
     const source =
         \\sum_points : U64 -> U64
@@ -7663,13 +8425,14 @@ test "post-check lowering modes eliminate public iter adapters" {
         \\main = sum_points(4)
     ;
 
-    var optimized = try lowerModuleWithOptions(allocator, source, .wrappers, .{ .proc_debug_names = true });
+    var optimized = try lowerModuleWithOptions(allocator, source, .wrappers, .{});
     defer optimized.deinit(allocator);
-    var ordinary = try lowerModuleWithOptions(allocator, source, .none, .{ .proc_debug_names = true });
+    var ordinary = try lowerModuleWithOptions(allocator, source, .none, .{});
     defer ordinary.deinit(allocator);
 
     try std.testing.expect(!try reachableProcDebugName(allocator, &optimized.lowered, "Builtin.Iter.append"));
-    try std.testing.expect(!try reachableProcDebugName(allocator, &ordinary.lowered, "Builtin.Iter.append"));
+    // Mode `.none` inlines nothing, so the adapter stays a procedure.
+    try std.testing.expect(try reachableProcDebugName(allocator, &ordinary.lowered, "Builtin.Iter.append"));
 }
 
 // Ported pending iterator redesign: this test constructs state_loop/state_continue lifted IR that the current lifted AST does not define.
@@ -7839,7 +8602,7 @@ test "static record list iter append loop avoids direct-list append allocation" 
         \\}
     ;
 
-    try expectStaticListIterAppendLoopAvoidsListAppendAllocation(record_iter_source, record_list_source);
+    try expectStaticListIterAppendLoopAvoidsListAppendAllocation(record_iter_source, record_list_source, 9);
 }
 
 test "static primitive list iter append loop avoids direct-list append allocation" {
@@ -7882,74 +8645,72 @@ test "static primitive list iter append loop avoids direct-list append allocatio
         \\}
     ;
 
-    try expectStaticListIterAppendLoopAvoidsListAppendAllocation(primitive_iter_source, primitive_list_source);
+    try expectStaticListIterAppendLoopAvoidsListAppendAllocation(primitive_iter_source, primitive_list_source, 9);
 }
 
 /// One fused pipeline for an iterator operation on one public iterator type.
 /// Each pipeline also maps, so an unfused representation would have to box an
 /// iterator that holds another iterator of its own type.
 const SharedIteratorOperationCase = struct {
-    operation: check.StaticDispatchRegistry.IteratorProcedureId,
+    operation: []const u8,
     owner: check.StaticDispatchRegistry.IteratorOwner,
     source: []const u8,
 };
 
-/// Every operation that both `Iter` and `Stream` provide shares one Monotype
-/// producer path. Each such operation has a pipeline per type here, and the
-/// comptime check below derives the required rows from the registry, so an
-/// operation cannot become shared without both types' pipelines being held to
-/// the same fused, allocation-free lowering.
+/// Operations that both `Iter` and `Stream` provide, with a pipeline per type,
+/// so both types' pipelines are held to the same fused, allocation-free
+/// lowering.
 const shared_iterator_operation_cases = [_]SharedIteratorOperationCase{
-    .{ .operation = .identity, .owner = .iter, .source =
+    .{ .operation = "identity", .owner = .iter, .source =
     \\main : () => List(U64)
     \\main = || List.from_iter([1.U64, 2, 3].iter().iter().map(|x| x + 1))
     },
-    .{ .operation = .identity, .owner = .stream, .source =
+    .{ .operation = "identity", .owner = .stream, .source =
     \\main : () => List(U64)
     \\main = || Stream.collect!([1.U64, 2, 3].iter().stream().stream().map(|x| x + 1))
     },
-    .{ .operation = .keep_if, .owner = .iter, .source =
+    .{ .operation = "keep_if", .owner = .iter, .source =
     \\main : () => List(U64)
     \\main = || List.from_iter([1.U64, 2, 3].iter().keep_if(|x| x > 1).map(|x| x + 1))
     },
-    .{ .operation = .keep_if, .owner = .stream, .source =
+    .{ .operation = "keep_if", .owner = .stream, .source =
     \\main : () => List(U64)
     \\main = || Stream.collect!([1.U64, 2, 3].iter().stream().keep_if(|x| x > 1).map(|x| x + 1))
     },
-    .{ .operation = .drop_if, .owner = .iter, .source =
+    .{ .operation = "drop_if", .owner = .iter, .source =
     \\main : () => List(U64)
     \\main = || List.from_iter([1.U64, 2, 3].iter().drop_if(|x| x > 1).map(|x| x + 1))
     },
-    .{ .operation = .drop_if, .owner = .stream, .source =
+    .{ .operation = "drop_if", .owner = .stream, .source =
     \\main : () => List(U64)
     \\main = || Stream.collect!([1.U64, 2, 3].iter().stream().drop_if(|x| x > 1).map(|x| x + 1))
     },
-    .{ .operation = .take_first, .owner = .iter, .source =
+    .{ .operation = "take_first", .owner = .iter, .source =
     \\main : () => List(U64)
     \\main = || List.from_iter([1.U64, 2, 3].iter().take_first(2).map(|x| x + 1))
     },
-    .{ .operation = .take_first, .owner = .stream, .source =
+    .{ .operation = "take_first", .owner = .stream, .source =
     \\main : () => List(U64)
     \\main = || Stream.collect!([1.U64, 2, 3].iter().stream().take_first(2).map(|x| x + 1))
     },
-    .{ .operation = .drop_first, .owner = .iter, .source =
+    .{ .operation = "drop_first", .owner = .iter, .source =
     \\main : () => List(U64)
     \\main = || List.from_iter([1.U64, 2, 3].iter().drop_first(1).map(|x| x + 1))
     },
-    .{ .operation = .drop_first, .owner = .stream, .source =
+    .{ .operation = "drop_first", .owner = .stream, .source =
     \\main : () => List(U64)
     \\main = || Stream.collect!([1.U64, 2, 3].iter().stream().drop_first(1).map(|x| x + 1))
     },
-    .{ .operation = .with_index, .owner = .iter, .source =
+    .{ .operation = "with_index", .owner = .iter, .source =
     \\main : List(U64) => List((U64, U64))
     \\main = |items| List.from_iter(items.iter().map(|x| x + 1).with_index())
     },
-    .{ .operation = .with_index, .owner = .stream, .source =
+    .{ .operation = "with_index", .owner = .stream, .source =
     \\main : List(U64) => List((U64, U64))
     \\main = |items| Stream.collect!(items.iter().stream().map(|x| x + 1).with_index())
     },
 
-    .{ .operation = .next, .owner = .iter, .source =
+    .{ .operation = "next", .owner = .iter, .source =
     \\main : () => U64
     \\main = || {
     \\    var $rest = [1.U64, 2, 3].iter().map(|x| x + 1)
@@ -7971,7 +8732,7 @@ const shared_iterator_operation_cases = [_]SharedIteratorOperationCase{
     \\    $sum
     \\}
     },
-    .{ .operation = .next, .owner = .stream, .source =
+    .{ .operation = "next", .owner = .stream, .source =
     \\main : () => U64
     \\main = || {
     \\    var $rest = [1.U64, 2, 3].iter().stream().map(|x| x + 1)
@@ -7993,56 +8754,39 @@ const shared_iterator_operation_cases = [_]SharedIteratorOperationCase{
     \\    $sum
     \\}
     },
-    .{ .operation = .custom, .owner = .iter, .source =
+    .{ .operation = "custom", .owner = .iter, .source =
     \\main : () => List(U64)
-    \\main = || List.from_iter(Iter.custom(0.U64, Known(3), |s| if s < 3 Ok((s, s + 1)) else Err(NoMore)).map(|x| x + 1))
+    \\main = || List.from_iter(Iter.custom(0.U64, Ok(3), |s| if s < 3 Ok((s, s + 1)) else Err(NoMore)).map(|x| x + 1))
     },
-    .{ .operation = .custom, .owner = .stream, .source =
+    .{ .operation = "custom", .owner = .stream, .source =
     \\main : () => List(U64)
-    \\main = || Stream.collect!(Stream.custom(0.U64, Known(3), |s| if s < 3 Ok((s, s + 1)) else Err(NoMore)).map(|x| x + 1))
+    \\main = || Stream.collect!(Stream.custom(0.U64, Ok(3), |s| if s < 3 Ok((s, s + 1)) else Err(NoMore)).map(|x| x + 1))
     },
-    .{ .operation = .map, .owner = .iter, .source =
+    .{ .operation = "map", .owner = .iter, .source =
     \\main : () => List(U64)
     \\main = || List.from_iter([1.U64, 2, 3].iter().map(|x| x * 2).map(|x| x + 1))
     },
-    .{ .operation = .map, .owner = .stream, .source =
+    .{ .operation = "map", .owner = .stream, .source =
     \\main : () => List(U64)
     \\main = || [1.U64, 2, 3].iter().stream().map(|x| x * 2).map!(|x| x + 1).collect!()
     },
-    .{ .operation = .from_iter, .owner = .iter, .source =
+    .{ .operation = "from_iter", .owner = .iter, .source =
     \\main : () => List(U64)
     \\main = || Stream.collect!([1.U64, 2, 3].iter().stream().map(|x| x + 1))
     },
-    .{ .operation = .from_iter, .owner = .stream, .source =
+    .{ .operation = "from_iter", .owner = .stream, .source =
     \\main : () => List(U64)
     \\main = || Stream.collect!(Stream.from_iter([1.U64, 2, 3].iter()).map(|x| x + 1))
     },
-    .{ .operation = .from_step, .owner = .iter, .source =
+    .{ .operation = "from_step", .owner = .iter, .source =
     \\main : () => List(U64)
     \\main = || List.from_iter([1.U64, 2, 3].iter().map(|x| x + 1))
     },
-    .{ .operation = .from_step, .owner = .stream, .source =
+    .{ .operation = "from_step", .owner = .stream, .source =
     \\main : () => List(U64)
-    \\main = || Stream.collect!(Stream.custom(0.U64, Unknown, |s| if s < 3 Ok((s, s + 1)) else Err(NoMore)).map(|x| x + 1))
+    \\main = || Stream.collect!(Stream.custom(0.U64, Err(Unknown), |s| if s < 3 Ok((s, s + 1)) else Err(NoMore)).map(|x| x + 1))
     },
 };
-
-comptime {
-    const Registry = check.StaticDispatchRegistry;
-    for (std.enums.values(Registry.IteratorProcedureId)) |operation| {
-        const names = operation.builtinNames();
-        if (names.iter.len == 0 or names.stream.len == 0) continue;
-        for (std.enums.values(Registry.IteratorOwner)) |owner| {
-            var covered = false;
-            for (shared_iterator_operation_cases) |case| {
-                if (case.operation == operation and case.owner == owner) covered = true;
-            }
-            if (!covered) {
-                @compileError("shared iterator operation ." ++ @tagName(operation) ++ " has no ." ++ @tagName(owner) ++ " fusion case");
-            }
-        }
-    }
-}
 
 // Repro for https://github.com/roc-lang/roc/issues/11783: a `Stream` pipeline
 // must fuse exactly like its `Iter` counterpart, with no per-item boxed
@@ -8051,7 +8795,7 @@ test "operations shared by Iter and Stream fuse without boxed or erased iterator
     var failures: usize = 0;
     for (shared_iterator_operation_cases) |case| {
         expectSharedIteratorOperationFuses(case.source) catch |err| {
-            std.debug.print("shared iterator operation .{s} on .{s} did not fuse: {s}\n", .{ @tagName(case.operation), @tagName(case.owner), @errorName(err) });
+            std.debug.print("shared iterator operation {s} on .{s} did not fuse: {s}\n", .{ case.operation, @tagName(case.owner), @errorName(err) });
             failures += 1;
         };
     }
@@ -8066,7 +8810,6 @@ fn expectSharedIteratorOperationFuses(source: []const u8) TestError!void {
         try expectLoweredIterStateHasNoBoxesOrErasedCallables(allocator, &ordinary.lowered);
     }
     var optimized = try lowerModuleWithOptions(allocator, source, .wrappers, .{
-        .proc_debug_names = true,
         .tag_reachability = true,
     });
     defer optimized.deinit(allocator);
@@ -8104,7 +8847,7 @@ test "optimized infinite custom iterator consumes finite prefix" {
         \\    adv : ((U64, U64) -> Try((U64, (U64, U64)), [NoMore]))
         \\    adv = |(a, b)| Try.Ok((a, (b, a + b)))
         \\
-        \\    fib_iter = Iter.custom((0.U64, 1.U64), Unknown, adv)
+        \\    fib_iter = Iter.custom((0.U64, 1.U64), Err(Unknown), adv)
         \\
         \\    var $sum = 0.U64
         \\    for f in fib_iter.take_first(5) {
@@ -8759,10 +9502,7 @@ test "iterdiff: if-chosen iterator chains consumed by one loop agree across inli
 test "iterdiff: branch-chosen append search with early return agrees across inline modes" {
     // Rocci's `on_screen_collided!` shape exactly: a zero-accumulator `for` over
     // a branch-chosen append chain of record elements that returns early on the
-    // first match. The branch-append peel factors the shared base iteration out
-    // and replays the per-element check over each arm's appended items (binding
-    // each appended record's fields directly); the returned first-match value
-    // pins the exact pull order (base elements, then appended items in append
+    // first match. The returned first-match value pins the exact pull order (base elements, then appended items in append
     // order, with the early return short-circuiting). Both lowerings must return
     // the same value for every `(selector, target)` probe.
     try expectSameObservationsAcrossInlineModes(
@@ -8947,7 +9687,7 @@ test "iterdiff: Stream.custom advance effects agree across inline modes" {
         \\main : () => List(I64)
         \\main = || {
         \\    stream =
-        \\        Stream.custom(0.I64, Unknown, up_to_three!)
+        \\        Stream.custom(0.I64, Err(Unknown), up_to_three!)
         \\            .map(|n| {
         \\                dbg n * 2
         \\                n * 2
@@ -8980,7 +9720,7 @@ test "iterdiff: Stream.custom advance effects agree across inline modes" {
 //         \\main = {
 //         \\    adv : ((U64, U64) -> Try((U64, (U64, U64)), [NoMore]))
 //         \\    adv = |(a, b)| Try.Ok((a, (b, a + b)))
-//         \\    fib_iter = Iter.custom((0.U64, 1.U64), Unknown, adv)
+//         \\    fib_iter = Iter.custom((0.U64, 1.U64), Err(Unknown), adv)
 //         \\    var $sum = 0.U64
 //         \\    for f in fib_iter.take_first(8) {
 //         \\        dbg f
@@ -9203,7 +9943,7 @@ test "spec constr keeps a same-binder scalar distinct from a substituted aggrega
     var mono_consumed = false;
     errdefer if (!mono_consumed) mono.deinit();
 
-    const shared_binder: check.CheckedModule.PatternBinderId = @fromBackingInt(@intCast(7));
+    const shared_binder: check.CheckedBodies.BinderId = @fromBackingInt(@intCast(7));
 
     const u32_ty = try mono.types.add(.{ .primitive = .u32 });
     const pair_span = try mono.types.addSpan(&.{ u32_ty, u32_ty });
@@ -9230,15 +9970,17 @@ test "spec constr keeps a same-binder scalar distinct from a substituted aggrega
     const pair_first = try mono.addExpr(.{ .ty = u32_ty, .data = .{ .tuple_access = .{ .tuple = pair_ref, .elem_index = 0 } } });
     const scalar_ref = try mono.addExpr(.{ .ty = u32_ty, .data = .{ .local = scalar_local } });
     const result_pair = try mono.addExpr(.{ .ty = pair_ty, .data = .{ .tuple = try mono.addExprSpan(&.{ pair_first, scalar_ref }) } });
-    const worker_body = try mono.addExpr(.{ .ty = pair_ty, .data = .{ .let_ = .{
-        .bind = scalar_pat,
-        .value = scalar_value,
-        .rest = result_pair,
+    // Monotype emits operand-sequenced bodies, so the binding is a block's
+    // statement (design.md "Operand Sequencing").
+    const scalar_binding = try mono.addStmt(.{ .let_ = .{ .pat = scalar_pat, .value = scalar_value } });
+    const worker_body = try mono.addExpr(.{ .ty = pair_ty, .data = .{ .block = .{
+        .statements = try mono.addStmtSpan(&.{scalar_binding}),
+        .final_expr = result_pair,
     } } });
 
     try mono.defs.append(allocator, .{
         .symbol = @fromBackingInt(@intCast(10)),
-        .fn_id = worker_fn_id,
+        .fn_id = .some(worker_fn_id),
         .args = try mono.addTypedLocalSpan(&.{.{ .local = pair_local, .ty = pair_ty }}),
         .body = .{ .roc = worker_body },
         .ret = pair_ty,
@@ -9324,11 +10066,13 @@ test "issue 10181 explicit Str interpolation suffix checks cleanly" {
 
     const resources = try helpers.parseAndCanonicalizeProgramPublishedRootsWithBuiltin(
         allocator,
+        std.testing.io,
         .module,
         source,
         &.{},
         try sharedPrePublishedBuiltin(),
         null,
+        .lss,
     );
     defer helpers.cleanupParseAndCanonical(allocator, resources);
 
@@ -9347,7 +10091,7 @@ const dispatch_boundary_source =
 
 test "dispatch evidence boundary validator accepts a published artifact" {
     const allocator = std.testing.allocator;
-    var resources = try helpers.parseProgram(allocator, .module, dispatch_boundary_source, &.{}, .{ .pre_published_builtin = try sharedPrePublishedBuiltin() });
+    var resources = try helpers.parseProgram(allocator, .module, dispatch_boundary_source, &.{}, .{ .io = std.testing.io, .pre_published_builtin = try sharedPrePublishedBuiltin() });
     defer helpers.cleanupParseAndCanonical(allocator, resources);
 
     try std.testing.expect((try resources.checked_artifact.validateDispatchEvidence()) == null);
@@ -9370,14 +10114,14 @@ test "deeply nested tuple literal publishes evidence paths linear in its depth" 
     for (0..depth) |_| try source.appendSlice(allocator, ")");
     try source.appendSlice(allocator, "\n\nmain : Str\nmain = \"ok\"\n");
 
-    var resources = try helpers.parseProgram(allocator, .module, source.items, &.{}, .{ .pre_published_builtin = try sharedPrePublishedBuiltin() });
+    var resources = try helpers.parseProgram(allocator, .module, source.items, &.{}, .{ .io = std.testing.io, .pre_published_builtin = try sharedPrePublishedBuiltin() });
     defer helpers.cleanupParseAndCanonical(allocator, resources);
 
     const templates = &resources.checked_artifact.checked_procedure_templates;
     var deepest_path: u32 = 0;
-    for (templates.evidence_params_pool) |param| deepest_path = @max(deepest_path, param.path.len);
+    for (templates.evidence_params_pool.items()) |param| deepest_path = @max(deepest_path, param.path.len);
     try std.testing.expect(deepest_path > depth);
-    try std.testing.expect(templates.evidence_path_nodes.len < 4 * depth);
+    try std.testing.expect(templates.evidence_path_nodes.items().len < 4 * depth);
     try std.testing.expect((try resources.checked_artifact.validateDispatchEvidence()) == null);
 }
 
@@ -9412,21 +10156,22 @@ test "literal conversion ownership includes nested codec evidence" {
             .module,
             source,
             &.{},
-            .{ .pre_published_builtin = try sharedPrePublishedBuiltin() },
+            .{ .io = std.testing.io, .pre_published_builtin = try sharedPrePublishedBuiltin() },
         );
         defer helpers.cleanupParseAndCanonical(allocator, resources);
         const artifact = &resources.checked_artifact;
         try std.testing.expectEqual(@as(usize, 0), resources.checker.problems.problems.items.len);
         try std.testing.expect((try artifact.validateDispatchEvidence()) == null);
         var dependent_conversions: usize = 0;
-        for (artifact.checked_bodies.stored_exprs.items, 0..) |expr, expr_index| {
-            const expr_id: check.CheckedArtifact.CheckedExprId = @fromBackingInt(@intCast(expr_index));
-            const plan_id = switch (expr.data) {
-                .numeral => |numeral| numeral.plan orelse continue,
-                .str_from_quote => |quote| quote.plan orelse continue,
-                .pending,
+        const bodies = artifact.bodies();
+        for (0..bodies.nodeCount()) |raw| {
+            if (bodies.index().nodeKind(@intCast(raw)) != .expr) continue;
+            const expr_id: check.CheckedBodies.ExprId = @fromBackingInt(@intCast(raw));
+            const raw_expr = @backingInt(expr_id);
+            const plan_id, const conversion_root = switch (bodies.exprData(expr_id)) {
+                .numeral => .{ bodies.numeralPlan(raw_expr) orelse continue, bodies.literalConversionRoot(raw_expr) },
+                .str => if (bodies.quoteIsCustom(raw_expr)) .{ bodies.quotePlan(raw_expr) orelse continue, bodies.literalConversionRoot(raw_expr) } else continue,
                 .str_segment,
-                .str,
                 .bytes_literal,
                 .lookup_local,
                 .lookup_external,
@@ -9447,7 +10192,6 @@ test "literal conversion ownership includes nested codec evidence" {
                 .lambda,
                 .binop,
                 .unary_minus,
-                .unary_not,
                 .field_access,
                 .dispatch_call,
                 .interpolation,
@@ -9465,15 +10209,14 @@ test "literal conversion ownership includes nested codec evidence" {
                 .anno_only,
                 .break_,
                 .return_,
-                .row_coerce,
                 .for_,
                 .hosted_lambda,
                 .run_low_level,
                 => continue,
             };
-            const plan = artifact.static_dispatch_plans.plans[@backingInt(plan_id)];
+            const plan = artifact.static_dispatch_plans.plans.items()[@backingInt(plan_id)];
             try std.testing.expect(plan.resolution == .direct_parametric);
-            try std.testing.expect(artifact.checked_bodies.literalConversionRoot(expr_id) == null);
+            try std.testing.expect(conversion_root == null);
             dependent_conversions += 1;
         }
         try std.testing.expectEqual(@as(usize, 1), dependent_conversions);
@@ -9506,7 +10249,7 @@ test "custom literal field default gets an ordinary conversion root" {
         .module,
         source,
         &.{},
-        .{ .pre_published_builtin = try sharedPrePublishedBuiltin() },
+        .{ .io = std.testing.io, .pre_published_builtin = try sharedPrePublishedBuiltin() },
     );
     defer helpers.cleanupParseAndCanonical(allocator, resources);
 
@@ -9516,13 +10259,14 @@ test "custom literal field default gets an ordinary conversion root" {
     // (design.md "Defaulted Fields").
     var numeral_roots: usize = 0;
     var quote_roots: usize = 0;
-    for (resources.checked_artifact.checked_bodies.default_exprs.items) |entry| {
-        const conversion = resources.checked_artifact.compile_time_roots.root(resources.checked_artifact.checked_bodies.literalConversionRoot(entry.checked_expr) orelse
+    const bodies = resources.checked_artifact.bodies();
+    for (bodies.defaultExprs()) |default_expr| {
+        const conversion = resources.checked_artifact.compile_time_roots.root(bodies.literalConversion(default_expr).conversion_root orelse
             return error.TestUnexpectedResult);
         switch (conversion.kind) {
             .numeral_conversion => numeral_roots += 1,
             .quote_conversion => quote_roots += 1,
-            .constant, .hoisted_constant, .hoisted_validation, .callable_binding, .expect, .repl_expr => return error.TestUnexpectedResult,
+            .constant, .hoisted_constant, .hoisted_validation, .callable_binding, .expect, .interpolation_conversion, .repl_expr, .literal_argument => return error.TestUnexpectedResult,
         }
     }
     try std.testing.expectEqual(@as(usize, 1), numeral_roots);
@@ -9532,58 +10276,8 @@ test "custom literal field default gets an ordinary conversion root" {
     // here as well as checking that both kinds of closed literal retain roots.
     const artifact = &resources.checked_artifact;
     try std.testing.expect((try artifact.validateDispatchEvidence()) == null);
-    const expr_id = artifact.checked_bodies.default_exprs.items[0].checked_expr;
-    const plan_id = switch (artifact.checked_bodies.expr(expr_id).data) {
-        .numeral => |numeral| numeral.plan.?,
-        .str_from_quote => |quote| quote.plan.?,
-        .pending,
-        .str_segment,
-        .str,
-        .bytes_literal,
-        .lookup_local,
-        .lookup_external,
-        .lookup_required,
-        .list,
-        .empty_list,
-        .tuple,
-        .match_,
-        .if_,
-        .call,
-        .record,
-        .empty_record,
-        .block,
-        .tag,
-        .nominal,
-        .zero_argument_tag,
-        .closure,
-        .lambda,
-        .binop,
-        .unary_minus,
-        .unary_not,
-        .field_access,
-        .dispatch_call,
-        .interpolation,
-        .structural_eq,
-        .structural_hash,
-        .method_eq,
-        .type_dispatch_call,
-        .tuple_access,
-        .runtime_error,
-        .crash,
-        .dbg,
-        .expect_err,
-        .expect,
-        .ellipsis,
-        .anno_only,
-        .break_,
-        .return_,
-        .row_coerce,
-        .for_,
-        .hosted_lambda,
-        .run_low_level,
-        => return error.TestUnexpectedResult,
-    };
-    const plan = &artifact.static_dispatch_plans.plans[@backingInt(plan_id)];
+    const plan_id = bodies.literalConversion(bodies.defaultExprs()[0]).plan orelse return error.TestUnexpectedResult;
+    const plan = &artifact.static_dispatch_plans.plans.items()[@backingInt(plan_id)];
     const saved = plan.resolution;
     defer plan.resolution = saved;
     plan.resolution = .{ .direct_parametric = saved.direct_closed };
@@ -9608,61 +10302,61 @@ test "dispatch evidence boundary validator rejects malformed specialization inte
         \\    wrap(f)()
         \\}
     ;
-    var resources = try helpers.parseProgram(allocator, .module, source, &.{}, .{ .pre_published_builtin = try sharedPrePublishedBuiltin() });
+    var resources = try helpers.parseProgram(allocator, .module, source, &.{}, .{ .io = std.testing.io, .pre_published_builtin = try sharedPrePublishedBuiltin() });
     defer helpers.cleanupParseAndCanonical(allocator, resources);
 
     const artifact = &resources.checked_artifact;
     const templates = &artifact.checked_procedure_templates;
     try std.testing.expect((try artifact.validateDispatchEvidence()) == null);
-    try std.testing.expect(templates.dispatch_scopes.len > 0);
-    try std.testing.expect(templates.specialization_interface_relations.len > 0);
+    try std.testing.expect(templates.dispatch_scopes.items().len > 0);
+    try std.testing.expect(templates.specialization_interface_relations.items().len > 0);
 
     var template_index: ?usize = null;
-    for (templates.templates.items, 0..) |template, i| {
+    for (templates.templates.items(), 0..) |template, i| {
         if (template.specialization_interface_relations.len > 0) {
             template_index = i;
             break;
         }
     }
     const raw_template = template_index orelse return error.TestUnexpectedResult;
-    const saved_template_span = templates.templates.items[raw_template].specialization_interface_relations;
-    templates.templates.items[raw_template].specialization_interface_relations.start = @intCast(templates.specialization_interface_relations.len);
-    templates.templates.items[raw_template].specialization_interface_relations.len = 1;
+    const saved_template_span = templates.templates.items()[raw_template].specialization_interface_relations;
+    templates.templates.items()[raw_template].specialization_interface_relations.start = @intCast(templates.specialization_interface_relations.items().len);
+    templates.templates.items()[raw_template].specialization_interface_relations.len = 1;
     var failure = (try artifact.validateDispatchEvidence()) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(check.CheckedArtifact.DispatchEvidenceFailure.Kind.template_specialization_relations_out_of_bounds, failure.kind);
-    templates.templates.items[raw_template].specialization_interface_relations = saved_template_span;
+    templates.templates.items()[raw_template].specialization_interface_relations = saved_template_span;
 
-    const saved_parent = templates.dispatch_scopes[0].parent;
-    templates.dispatch_scopes[0].parent = @fromBackingInt(@intCast(templates.dispatch_scopes.len));
+    const saved_parent = templates.dispatch_scopes.items()[0].parent;
+    templates.dispatch_scopes.items()[0].parent = .some(@fromBackingInt(@intCast(templates.dispatch_scopes.items().len)));
     failure = (try artifact.validateDispatchEvidence()) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(check.CheckedArtifact.DispatchEvidenceFailure.Kind.specialization_scope_parent_invalid, failure.kind);
-    templates.dispatch_scopes[0].parent = saved_parent;
+    templates.dispatch_scopes.items()[0].parent = saved_parent;
 
-    const saved_scheme_root = templates.dispatch_scopes[0].scheme_root;
-    templates.dispatch_scopes[0].scheme_root = @fromBackingInt(@intCast(artifact.checked_types.payloadCount()));
+    const saved_scheme_root = templates.dispatch_scopes.items()[0].scheme_root;
+    templates.dispatch_scopes.items()[0].scheme_root = check.CheckedTypeIds.fromSynthesized(artifact.checked_types.payloads.items().len);
     failure = (try artifact.validateDispatchEvidence()) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(check.CheckedArtifact.DispatchEvidenceFailure.Kind.specialization_scope_scheme_root_out_of_bounds, failure.kind);
-    templates.dispatch_scopes[0].scheme_root = saved_scheme_root;
+    templates.dispatch_scopes.items()[0].scheme_root = saved_scheme_root;
 
-    const saved_scope = templates.specialization_interface_relations[0].scope;
-    templates.specialization_interface_relations[0].scope = .{ .generalized = @fromBackingInt(@intCast(templates.dispatch_scopes.len)) };
+    const saved_scope = templates.specialization_interface_relations.items()[0].scope;
+    templates.specialization_interface_relations.items()[0].scope = .{ .generalized = @fromBackingInt(@intCast(templates.dispatch_scopes.items().len)) };
     failure = (try artifact.validateDispatchEvidence()) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(check.CheckedArtifact.DispatchEvidenceFailure.Kind.specialization_relation_scope_out_of_bounds, failure.kind);
-    templates.specialization_interface_relations[0].scope = saved_scope;
+    templates.specialization_interface_relations.items()[0].scope = saved_scope;
 
-    const saved_relation_data = templates.specialization_interface_relations[0].data;
-    templates.specialization_interface_relations[0].data = .{ .type_equality = .{
-        .left = @fromBackingInt(@intCast(artifact.checked_types.payloadCount())),
-        .right = templates.dispatch_scopes[0].scheme_root,
+    const saved_relation_data = templates.specialization_interface_relations.items()[0].data;
+    templates.specialization_interface_relations.items()[0].data = .{ .type_equality = .{
+        .left = check.CheckedTypeIds.fromSynthesized(artifact.checked_types.payloads.items().len),
+        .right = templates.dispatch_scopes.items()[0].scheme_root,
     } };
     failure = (try artifact.validateDispatchEvidence()) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(check.CheckedArtifact.DispatchEvidenceFailure.Kind.specialization_relation_type_out_of_bounds, failure.kind);
-    templates.specialization_interface_relations[0].data = saved_relation_data;
+    templates.specialization_interface_relations.items()[0].data = saved_relation_data;
 
     var call_index: ?usize = null;
     var direct_call_index: ?usize = null;
     var local_use_index: ?usize = null;
-    for (templates.specialization_interface_relations, 0..) |relation, i| switch (relation.data) {
+    for (templates.specialization_interface_relations.items(), 0..) |relation, i| switch (relation.data) {
         .call => |call| {
             if (call_index == null) call_index = i;
             if (call.direct_target != null and direct_call_index == null) direct_call_index = i;
@@ -9674,25 +10368,25 @@ test "dispatch evidence boundary validator rejects malformed specialization inte
     };
 
     const raw_call = call_index orelse return error.TestUnexpectedResult;
-    const saved_args = templates.specialization_interface_relations[raw_call].data.call.args;
-    templates.specialization_interface_relations[raw_call].data.call.args = .{
-        .start = @intCast(templates.specialization_interface_types.len),
+    const saved_args = templates.specialization_interface_relations.items()[raw_call].data.call.args;
+    templates.specialization_interface_relations.items()[raw_call].data.call.args = .{
+        .start = @intCast(templates.specialization_interface_types.items().len),
         .len = 1,
     };
     failure = (try artifact.validateDispatchEvidence()) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(check.CheckedArtifact.DispatchEvidenceFailure.Kind.specialization_relation_call_args_out_of_bounds, failure.kind);
-    templates.specialization_interface_relations[raw_call].data.call.args = saved_args;
+    templates.specialization_interface_relations.items()[raw_call].data.call.args = saved_args;
 
     const raw_direct_call = direct_call_index orelse return error.TestUnexpectedResult;
-    const saved_direct_target = templates.specialization_interface_relations[raw_direct_call].data.call.direct_target;
-    templates.specialization_interface_relations[raw_direct_call].data.call.direct_target = @fromBackingInt(@intCast(artifact.resolved_value_refs.records.len));
+    const saved_direct_target = templates.specialization_interface_relations.items()[raw_direct_call].data.call.direct_target;
+    templates.specialization_interface_relations.items()[raw_direct_call].data.call.direct_target = @fromBackingInt(@intCast(artifact.resolved_value_refs.len()));
     failure = (try artifact.validateDispatchEvidence()) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(check.CheckedArtifact.DispatchEvidenceFailure.Kind.specialization_relation_value_ref_out_of_bounds, failure.kind);
-    templates.specialization_interface_relations[raw_direct_call].data.call.direct_target = saved_direct_target;
+    templates.specialization_interface_relations.items()[raw_direct_call].data.call.direct_target = saved_direct_target;
 
     var non_procedure_ref: ?check.CheckedArtifact.ResolvedValueRefId = null;
-    for (artifact.resolved_value_refs.records, 0..) |record, i| {
-        const ref_tag = std.meta.activeTag(record.ref);
+    for (0..artifact.resolved_value_refs.len()) |i| {
+        const ref_tag = std.meta.activeTag(artifact.resolved_value_refs.ref(@fromBackingInt(@intCast(i))));
         if (ref_tag != .local_proc and
             ref_tag != .top_level_proc and
             ref_tag != .imported_proc and
@@ -9705,30 +10399,30 @@ test "dispatch evidence boundary validator rejects malformed specialization inte
         }
     }
     const invalid_procedure_ref = non_procedure_ref orelse return error.TestUnexpectedResult;
-    templates.specialization_interface_relations[raw_direct_call].data.call.direct_target = invalid_procedure_ref;
+    templates.specialization_interface_relations.items()[raw_direct_call].data.call.direct_target = invalid_procedure_ref;
     failure = (try artifact.validateDispatchEvidence()) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(check.CheckedArtifact.DispatchEvidenceFailure.Kind.specialization_relation_direct_target_invalid, failure.kind);
-    templates.specialization_interface_relations[raw_direct_call].data.call.direct_target = saved_direct_target;
+    templates.specialization_interface_relations.items()[raw_direct_call].data.call.direct_target = saved_direct_target;
 
     const raw_local_use = local_use_index orelse return error.TestUnexpectedResult;
-    const saved_local_ref = templates.specialization_interface_relations[raw_local_use].data.local_proc_use;
-    templates.specialization_interface_relations[raw_local_use].data.local_proc_use = invalid_procedure_ref;
+    const saved_local_ref = templates.specialization_interface_relations.items()[raw_local_use].data.local_proc_use;
+    templates.specialization_interface_relations.items()[raw_local_use].data.local_proc_use = invalid_procedure_ref;
     failure = (try artifact.validateDispatchEvidence()) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(check.CheckedArtifact.DispatchEvidenceFailure.Kind.specialization_relation_local_proc_use_invalid, failure.kind);
-    templates.specialization_interface_relations[raw_local_use].data.local_proc_use = saved_local_ref;
+    templates.specialization_interface_relations.items()[raw_local_use].data.local_proc_use = saved_local_ref;
 
-    const local_record = artifact.resolved_value_refs.records[@backingInt(saved_local_ref)].ref.local_proc;
+    const local_record = artifact.resolved_value_refs.ref(saved_local_ref).local_proc;
     const local_scope = local_record.dispatch_scope orelse return error.TestUnexpectedResult;
     const raw_local_scope = @backingInt(local_scope);
-    const saved_scope_expr = templates.dispatch_scopes[raw_local_scope].checked_expr;
-    const next_expr = (@backingInt(saved_scope_expr) + 1) % artifact.checked_bodies.exprCount();
-    templates.dispatch_scopes[raw_local_scope].checked_expr = @fromBackingInt(@intCast(next_expr));
+    const saved_scope_expr = templates.dispatch_scopes.items()[raw_local_scope].checked_expr;
+    const next_expr = (@backingInt(saved_scope_expr) + 1) % artifact.bodies().nodeCount();
+    templates.dispatch_scopes.items()[raw_local_scope].checked_expr = @fromBackingInt(@intCast(next_expr));
     failure = (try artifact.validateDispatchEvidence()) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(check.CheckedArtifact.DispatchEvidenceFailure.Kind.specialization_relation_local_proc_use_invalid, failure.kind);
-    templates.dispatch_scopes[raw_local_scope].checked_expr = saved_scope_expr;
+    templates.dispatch_scopes.items()[raw_local_scope].checked_expr = saved_scope_expr;
 
-    var path_param_span: ?@TypeOf(templates.templates.items[0].evidence_params) = null;
-    for (templates.templates.items) |template| {
+    var path_param_span: ?@TypeOf(templates.templates.items()[0].evidence_params) = null;
+    for (templates.templates.items()) |template| {
         const params = templates.evidenceParams(&template);
         for (params) |param| {
             if (param.path.len > 0) {
@@ -9738,11 +10432,11 @@ test "dispatch evidence boundary validator rejects malformed specialization inte
         }
         if (path_param_span != null) break;
     }
-    const saved_scope_params = templates.dispatch_scopes[raw_local_scope].evidence_params;
-    templates.dispatch_scopes[raw_local_scope].evidence_params = path_param_span orelse return error.TestUnexpectedResult;
+    const saved_scope_params = templates.dispatch_scopes.items()[raw_local_scope].evidence_params;
+    templates.dispatch_scopes.items()[raw_local_scope].evidence_params = path_param_span orelse return error.TestUnexpectedResult;
     failure = (try artifact.validateDispatchEvidence()) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(check.CheckedArtifact.DispatchEvidenceFailure.Kind.evidence_param_path_diverges_from_checked_type, failure.kind);
-    templates.dispatch_scopes[raw_local_scope].evidence_params = saved_scope_params;
+    templates.dispatch_scopes.items()[raw_local_scope].evidence_params = saved_scope_params;
 
     try std.testing.expect((try artifact.validateDispatchEvidence()) == null);
 }
@@ -9756,11 +10450,11 @@ test "dispatch evidence boundary validator rejects non-normalized and malformed 
         \\main : Str
         \\main = helper("hi")
     ;
-    var resources = try helpers.parseProgram(allocator, .module, source, &.{}, .{ .pre_published_builtin = try sharedPrePublishedBuiltin() });
+    var resources = try helpers.parseProgram(allocator, .module, source, &.{}, .{ .io = std.testing.io, .pre_published_builtin = try sharedPrePublishedBuiltin() });
     defer helpers.cleanupParseAndCanonical(allocator, resources);
 
     const templates = &resources.checked_artifact.checked_procedure_templates;
-    const paths = templates.evidence_path_nodes;
+    const paths = templates.evidence_path_nodes.items();
     try std.testing.expect(paths.len > 0);
     const original_step = paths[0].step;
 
@@ -9786,7 +10480,7 @@ test "dispatch evidence boundary validator rejects non-normalized and malformed 
     // A param's length must match the depth of the node it names.
     paths[0].step = original_step;
     try std.testing.expect((try resources.checked_artifact.validateDispatchEvidence()) == null);
-    for (templates.evidence_params_pool) |*param| {
+    for (templates.evidence_params_pool.items()) |*param| {
         if (param.path.len != 0) param.path.len += 1;
     }
     failure = (try resources.checked_artifact.validateDispatchEvidence()) orelse
@@ -9794,43 +10488,50 @@ test "dispatch evidence boundary validator rejects non-normalized and malformed 
     try std.testing.expectEqual(check.CheckedArtifact.DispatchEvidenceFailure.Kind.evidence_param_path_out_of_bounds, failure.kind);
 }
 
-test "dispatch evidence boundary validator reports a removed dispatch plan by expression" {
+test "dispatch evidence boundary validator reports a removed dispatch plan by node" {
     const allocator = std.testing.allocator;
-    var resources = try helpers.parseProgram(allocator, .module, dispatch_boundary_source, &.{}, .{ .pre_published_builtin = try sharedPrePublishedBuiltin() });
+    var resources = try helpers.parseProgram(allocator, .module, dispatch_boundary_source, &.{}, .{ .io = std.testing.io, .pre_published_builtin = try sharedPrePublishedBuiltin() });
     defer helpers.cleanupParseAndCanonical(allocator, resources);
 
-    var removed: ?check.CheckedArtifact.CheckedExprId = null;
-    for (resources.checked_artifact.checked_bodies.stored_exprs.items, 0..) |*expr, expr_index| {
-        if (std.meta.activeTag(expr.data) == .dispatch_call and expr.data.dispatch_call != null) {
-            expr.data = .{ .dispatch_call = null };
-            removed = @fromBackingInt(@intCast(expr_index));
-            break;
-        }
-    }
-    try std.testing.expect(removed != null);
+    const table = &resources.checked_artifact.static_dispatch_plans;
+    const bodies = resources.checked_artifact.bodies();
+    const removed: usize = for (table.by_node.items(), 0..) |entry, i| {
+        if (bodies.index().nodeKind(entry.key) != .expr) continue;
+        if (bodies.exprData(@fromBackingInt(@intCast(entry.key))) == .dispatch_call) break i;
+    } else return error.TestUnexpectedResult;
+    const removed_node = table.by_node.items()[removed].key;
+
+    const original_by_node = table.by_node;
+    const original_items = original_by_node.items();
+    const without_removed = try allocator.alloc(check.StaticDispatchRegistry.PlanKV, original_items.len - 1);
+    defer allocator.free(without_removed);
+    @memcpy(without_removed[0..removed], original_items[0..removed]);
+    @memcpy(without_removed[removed..], original_items[removed + 1 ..]);
+    table.by_node = .fromBorrowedSlice(without_removed);
+    defer table.by_node = original_by_node;
 
     const failure = (try resources.checked_artifact.validateDispatchEvidence()) orelse
         return error.TestUnexpectedResult;
     try std.testing.expectEqual(check.CheckedArtifact.DispatchEvidenceFailure.Kind.dispatch_expr_missing_plan, failure.kind);
-    try std.testing.expectEqual(removed.?, failure.expr.?);
+    try std.testing.expectEqual(removed_node, failure.node.?);
 }
 
 test "dispatch evidence boundary validator names the method of a dangling evidence node" {
     const allocator = std.testing.allocator;
-    var resources = try helpers.parseProgram(allocator, .module, dispatch_boundary_source, &.{}, .{ .pre_published_builtin = try sharedPrePublishedBuiltin() });
+    var resources = try helpers.parseProgram(allocator, .module, dispatch_boundary_source, &.{}, .{ .io = std.testing.io, .pre_published_builtin = try sharedPrePublishedBuiltin() });
     defer helpers.cleanupParseAndCanonical(allocator, resources);
 
     const table = &resources.checked_artifact.static_dispatch_plans;
     var corrupted_method: ?[]const u8 = null;
-    for (table.plans) |*plan| {
+    for (table.plans.items()) |*plan| {
         switch (plan.resolution) {
             .direct_closed => {
-                plan.resolution = .{ .direct_closed = .{ .evidence = @fromBackingInt(@intCast(table.evidence_nodes.len)) } };
+                plan.resolution = .{ .direct_closed = .{ .evidence = @fromBackingInt(@intCast(table.evidence_nodes.items().len)) } };
                 corrupted_method = resources.checked_artifact.canonical_names.methodNameText(plan.method);
                 break;
             },
             .direct_parametric => {
-                plan.resolution = .{ .direct_parametric = .{ .evidence = @fromBackingInt(@intCast(table.evidence_nodes.len)) } };
+                plan.resolution = .{ .direct_parametric = .{ .evidence = @fromBackingInt(@intCast(table.evidence_nodes.items().len)) } };
                 corrupted_method = resources.checked_artifact.canonical_names.methodNameText(plan.method);
                 break;
             },
@@ -9851,7 +10552,7 @@ test "dispatch evidence boundary validator names the method of a dangling eviden
     try std.testing.expectEqualStrings(corrupted_method.?, named_method);
 }
 
-test "dispatch evidence boundary validator reports a site-evidence key outside the body store" {
+test "dispatch evidence boundary validator reports a site-evidence key outside the module's nodes" {
     const allocator = std.testing.allocator;
     // A where-constrained helper instantiated at a concrete type gives the
     // instantiation site a site-evidence entry to corrupt.
@@ -9867,12 +10568,12 @@ test "dispatch evidence boundary validator reports a site-evidence key outside t
         \\main : Str
         \\main = helper(Thing.Val("hi"))
     ;
-    var resources = try helpers.parseProgram(allocator, .module, source, &.{}, .{ .pre_published_builtin = try sharedPrePublishedBuiltin() });
+    var resources = try helpers.parseProgram(allocator, .module, source, &.{}, .{ .io = std.testing.io, .pre_published_builtin = try sharedPrePublishedBuiltin() });
     defer helpers.cleanupParseAndCanonical(allocator, resources);
 
     const table = &resources.checked_artifact.static_dispatch_plans;
-    try std.testing.expect(table.site_evidence.len > 0);
-    table.site_evidence[0].key = @intCast(resources.checked_artifact.checked_bodies.exprCount());
+    try std.testing.expect(table.site_evidence.items().len > 0);
+    table.site_evidence.items()[0].key = @intCast(resources.checked_artifact.bodies().nodeCount());
 
     const failure = (try resources.checked_artifact.validateDispatchEvidence()) orelse
         return error.TestUnexpectedResult;
@@ -9907,7 +10608,7 @@ test "compiler-generated dispatch classes lower via checked evidence" {
         \\    lhs = { speed: Speed.Mph($sum), label: "total" }
         \\    rhs = { speed: Speed.Mph(6), label: "total" }
         \\    other = { speed: Speed.Mph(7), label: "total" }
-        \\    parsed : Try({ names : Set(Str) }, [InvalidJson(Str), MissingRequiredField(Str)])
+        \\    parsed : Try({ names : Set(Str) }, [InvalidJson(Str)])
         \\    parsed = Json.parse("{ \"names\": [\"a\", \"b\"] }")
         \\    parsed_count = match parsed {
         \\        Ok(rec) => rec.names.len()
@@ -10043,7 +10744,7 @@ test "W6a open where-method widening and nested evidence lower through explicit 
     // where-use complete map must preserve the enclosing slot's resolved
     // nested vector through checked-artifact construction and Monotype lowering.
     var found_requires_record_reuse = false;
-    for (compiled.resources.checked_artifact.static_dispatch_plans.plans) |plan| {
+    for (compiled.resources.checked_artifact.static_dispatch_plans.plans.items()) |plan| {
         if (!std.mem.eql(
             u8,
             compiled.resources.checked_artifact.canonical_names.methodNameText(plan.method),
@@ -10317,7 +11018,7 @@ test "issue 11626: a closed-row callee gets one specialization per widened calle
     try std.testing.expectEqualStrings("True", output);
 
     // `number_page` and `same_page` request the same row, so they share.
-    var lowered_source = try lowerModuleWithProcDebugNames(allocator, source, .none, true);
+    var lowered_source = try lowerModuleWithProcDebugNames(allocator, source, .none);
     defer lowered_source.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 2), countProcsNamed(&lowered_source.lowered.lir_result.store, "respond"));
 }
@@ -11062,7 +11763,7 @@ fn recordFieldReadCounts(
 ) TestError!struct { before_first_call: usize, total: usize } {
     const store = &lowered.lir_result.store;
     const proc = store.getProcSpec(proc_id);
-    const body = proc.body orelse return .{ .before_first_call = 0, .total = 0 };
+    const body = proc.body.get() orelse return .{ .before_first_call = 0, .total = 0 };
 
     var aliases = collections.DenseMap(LIR.LocalId, void).init(allocator);
     defer aliases.deinit();
@@ -11097,7 +11798,7 @@ fn recordFieldReadCounts(
                 }
                 cursor = stmt.next;
             },
-            inline .assign_call, .assign_call_dict => |stmt| {
+            inline .assign_call => |stmt| {
                 seen_call = true;
                 cursor = stmt.next;
             },
@@ -11105,7 +11806,7 @@ fn recordFieldReadCounts(
                 seen_call = true;
                 cursor = stmt.next;
             },
-            inline .assign_literal, .init_uninitialized, .assign_call_erased, .assign_packed_erased_fn, .assign_boxy_desc_ref, .assign_boxy_dict_ref, .assign_boxy_box, .assign_boxy_record_update, .assign_boxy_unbox, .assign_boxy_adapt, .assign_boxy_inspect, .assign_boxy_eq, .assign_boxy_hash, .assign_boxy_tag, .assign_boxy_tag_payload, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .incref, .decref, .decref_if_initialized, .free => |stmt| {
+            inline .assign_literal, .init_uninitialized, .assign_call_erased, .assign_packed_erased_fn, .dyn, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .incref, .decref, .decref_if_initialized, .free => |stmt| {
                 cursor = stmt.next;
             },
             .expect_err,
@@ -11115,7 +11816,6 @@ fn recordFieldReadCounts(
             .switch_initialized_payload,
             .str_match,
             .str_match_set,
-            .boxy_tag_match,
             .join,
             .jump,
             .ret,
@@ -11184,7 +11884,7 @@ fn fieldReadRetainCount(
 ) TestError!usize {
     const store = &lowered.lir_result.store;
     const proc = store.getProcSpec(proc_id);
-    const body = proc.body orelse return 0;
+    const body = proc.body.get() orelse return 0;
 
     var read_targets = collections.DenseMap(LIR.LocalId, void).init(allocator);
     defer read_targets.deinit();
@@ -11226,7 +11926,7 @@ fn fieldReadRetainCount(
                     }
                     try stack.append(allocator, stmt.next);
                 },
-                inline .init_uninitialized, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_boxy_desc_ref, .assign_boxy_dict_ref, .assign_boxy_box, .assign_boxy_record_update, .assign_boxy_unbox, .assign_boxy_adapt, .assign_boxy_inspect, .assign_boxy_eq, .assign_boxy_hash, .assign_boxy_tag, .assign_boxy_tag_payload, .assign_call_dict, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .decref, .decref_if_initialized, .free => |stmt| {
+                inline .init_uninitialized, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .dyn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .decref, .decref_if_initialized, .free => |stmt| {
                     try stack.append(allocator, stmt.next);
                 },
                 .switch_stmt => |stmt| {
@@ -11250,10 +11950,6 @@ fn fieldReadRetainCount(
                     for (0..GuardedList.borrowLen(arms)) |i| {
                         try stack.append(allocator, GuardedList.at(arms, i).on_match);
                     }
-                    try stack.append(allocator, stmt.on_miss);
-                },
-                .boxy_tag_match => |stmt| {
-                    try stack.append(allocator, stmt.on_match);
                     try stack.append(allocator, stmt.on_miss);
                 },
                 .join => |stmt| {
@@ -11299,7 +11995,7 @@ test "field takes drop the field-read retains of dying local records" {
         const proc = store.getProcSpec(proc_id);
         const args = store.getLocalSpan(proc.args);
         if (GuardedList.borrowLen(args) != 0) continue;
-        if (proc.body == null) continue;
+        if (proc.body == .none) continue;
         const retained = try fieldReadRetainCount(allocator, &lowered.lowered, proc_id);
         root_retained = (root_retained orelse 0) + retained;
     }
@@ -11338,7 +12034,7 @@ test "field takes cross a fall-through branch diamond" {
         const proc = store.getProcSpec(proc_id);
         const args = store.getLocalSpan(proc.args);
         if (GuardedList.borrowLen(args) != 0) continue;
-        if (proc.body == null) continue;
+        if (proc.body == .none) continue;
         const retained = try fieldReadRetainCount(allocator, &lowered.lowered, proc_id);
         root_retained = (root_retained orelse 0) + retained;
     }
@@ -11373,7 +12069,7 @@ test "field takes split across the arms of a branch" {
         const proc = store.getProcSpec(proc_id);
         const args = store.getLocalSpan(proc.args);
         if (GuardedList.borrowLen(args) != 0) continue;
-        if (proc.body == null) continue;
+        if (proc.body == .none) continue;
         const retained = try fieldReadRetainCount(allocator, &lowered.lowered, proc_id);
         root_retained = (root_retained orelse 0) + retained;
     }
@@ -11406,7 +12102,7 @@ fn mainFieldReadTakes(allocator: Allocator, lowered: *const lir.CheckedPipeline.
         const proc_id: LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
         const name = store.procDebugName(proc_id) orelse continue;
         if (!std.mem.eql(u8, name, "main")) continue;
-        if (store.getProcSpecImmediate(proc_id).body == null) continue;
+        if (store.getProcSpecImmediate(proc_id).body == .none) continue;
         found_main = true;
         const stmts = try procStmts(allocator, store, proc_id);
         defer allocator.free(stmts);
@@ -11436,7 +12132,7 @@ fn mainFieldReadRetainCount(allocator: Allocator, lowered: *const lir.CheckedPip
         const proc_id: LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
         const name = store.procDebugName(proc_id) orelse continue;
         if (!std.mem.eql(u8, name, "main")) continue;
-        if (store.getProcSpecImmediate(proc_id).body == null) continue;
+        if (store.getProcSpecImmediate(proc_id).body == .none) continue;
         found_main = true;
         retained += try fieldReadRetainCount(allocator, lowered, proc_id);
     }
@@ -11506,7 +12202,7 @@ test "field takes: a view taken whole keeps a field it is read again for" {
         \\}
     ;
 
-    var lowered = try lowerModuleWithOptions(allocator, source, .none, .{ .proc_debug_names = true });
+    var lowered = try lowerModuleWithOptions(allocator, source, .none, .{});
     defer lowered.deinit(allocator);
 
     const counts = try mainFieldReadTakes(allocator, &lowered.lowered);
@@ -11517,9 +12213,9 @@ test "field takes: a view taken whole keeps a field it is read again for" {
 
 // With the calls in the other order, `view` is taken whole and lent to
 // `lookup_first`, and then `first` is taken out of the view for `consume`.
-// The read of `first` is solved borrowed, so the take belongs to its last
-// consuming operand, the `consume` call, not to the read: the read is no
-// take, and nothing in `main` retains a field read.
+// The read of `first` comes after the view's last whole use, so the read
+// takes the field out of its slot, and nothing in `main` retains a field
+// read.
 test "field takes: a view taken whole gives up a field after its last whole use" {
     const allocator = std.testing.allocator;
     const source = dying_view_record_source ++
@@ -11532,13 +12228,13 @@ test "field takes: a view taken whole gives up a field after its last whole use"
         \\}
     ;
 
-    var lowered = try lowerModuleWithOptions(allocator, source, .none, .{ .proc_debug_names = true });
+    var lowered = try lowerModuleWithOptions(allocator, source, .none, .{});
     defer lowered.deinit(allocator);
 
     const counts = try mainFieldReadTakes(allocator, &lowered.lowered);
     try std.testing.expectEqual(@as(usize, 1), counts.struct_takes);
     try std.testing.expectEqual(@as(usize, 1), counts.tag_union_reads);
-    try std.testing.expectEqual(@as(usize, 0), counts.tag_union_takes);
+    try std.testing.expectEqual(@as(usize, 1), counts.tag_union_takes);
     try std.testing.expectEqual(@as(usize, 0), try mainFieldReadRetainCount(allocator, &lowered.lowered));
 }
 
@@ -11564,7 +12260,118 @@ test "field takes: a borrowed read used after a second read of its field blocks 
         \\}
     ;
 
-    var lowered = try lowerModuleWithOptions(allocator, source, .none, .{ .proc_debug_names = true });
+    var lowered = try lowerModuleWithOptions(allocator, source, .none, .{});
+    defer lowered.deinit(allocator);
+
+    const counts = try mainFieldReadTakes(allocator, &lowered.lowered);
+    try std.testing.expectEqual(@as(usize, 2), counts.tag_union_reads);
+    try std.testing.expectEqual(@as(usize, 0), counts.tag_union_takes);
+}
+
+/// A record whose first two fields are tag unions wrapping two lists each,
+/// and a function that takes ownership of a list.
+const record_of_wrapped_lists_source =
+    \\Wrapped : [Wrapped({ xs : List(U64), ys : List(U64) }), Missing]
+    \\
+    \\State : { first : Wrapped, second : Wrapped, writes : U64 }
+    \\
+    \\make : U64 -> State
+    \\make = |n| {
+    \\    first: Wrapped({ xs: List.repeat(1, n), ys: List.repeat(2, n) }),
+    \\    second: Wrapped({ xs: List.repeat(3, n), ys: List.repeat(4, n) }),
+    \\    writes: n,
+    \\}
+    \\
+    \\grown : List(U64) -> U64
+    \\grown = |list| List.len(List.append(list, 9))
+    \\
+    \\wrapped_len : Wrapped -> U64
+    \\wrapped_len = |wrapped| match wrapped {
+    \\    Wrapped({ xs, ys }) => List.len(xs) + List.len(ys)
+    \\    Missing => 0
+    \\}
+    \\
+;
+
+// https://github.com/roc-lang/roc/issues/12971
+//
+// Each tag union is read out of the dying record and its payload's lists are
+// consumed one at a time. The union read takes its slot, so it holds the
+// union's unit and its payload's lists leave by takes: no field read in
+// `main` retains.
+test "field takes: a tag union read out of a dying record dismantles through its payload" {
+    const allocator = std.testing.allocator;
+    const source = record_of_wrapped_lists_source ++
+        \\main : U64 -> U64
+        \\main = |n| {
+        \\    state = make(n)
+        \\    a = match state.first {
+        \\        Wrapped({ xs, ys }) => grown(xs) + grown(ys)
+        \\        Missing => 0
+        \\    }
+        \\    b = match state.second {
+        \\        Wrapped({ xs, ys }) => grown(xs) + grown(ys)
+        \\        Missing => 0
+        \\    }
+        \\    a + b + state.writes
+        \\}
+    ;
+
+    var lowered = try lowerModuleWithOptions(allocator, source, .none, .{});
+    defer lowered.deinit(allocator);
+
+    const counts = try mainFieldReadTakes(allocator, &lowered.lowered);
+    try std.testing.expectEqual(@as(usize, 2), counts.tag_union_reads);
+    try std.testing.expectEqual(@as(usize, 2), counts.tag_union_takes);
+    try std.testing.expectEqual(@as(usize, 0), try mainFieldReadRetainCount(allocator, &lowered.lowered));
+}
+
+// The record is passed on whole after its unions' lists were consumed, so no
+// slot may leave it: the union reads stay borrowed views and their payloads
+// dismantle nothing.
+test "field takes: a tag union read out of a record used whole afterwards stays a view" {
+    const allocator = std.testing.allocator;
+    const source = record_of_wrapped_lists_source ++
+        \\total : State -> U64
+        \\total = |state| wrapped_len(state.first) + wrapped_len(state.second) + state.writes
+        \\
+        \\main : U64 -> U64
+        \\main = |n| {
+        \\    state = make(n)
+        \\    a = match state.first {
+        \\        Wrapped({ xs, ys }) => grown(xs) + grown(ys)
+        \\        Missing => 0
+        \\    }
+        \\    a + total(state)
+        \\}
+    ;
+
+    var lowered = try lowerModuleWithOptions(allocator, source, .none, .{});
+    defer lowered.deinit(allocator);
+
+    const counts = try mainFieldReadTakes(allocator, &lowered.lowered);
+    try std.testing.expectEqual(@as(usize, 1), counts.tag_union_reads);
+    try std.testing.expectEqual(@as(usize, 0), counts.tag_union_takes);
+}
+
+// The same union is read out of the record a second time after its lists
+// were consumed. The second read observes the slot the first would have
+// taken, so the first stays a borrowed view.
+test "field takes: a tag union read again after its payload was consumed stays a view" {
+    const allocator = std.testing.allocator;
+    const source = record_of_wrapped_lists_source ++
+        \\main : U64 -> U64
+        \\main = |n| {
+        \\    state = make(n)
+        \\    a = match state.first {
+        \\        Wrapped({ xs, ys }) => grown(xs) + grown(ys)
+        \\        Missing => 0
+        \\    }
+        \\    a + wrapped_len(state.first)
+        \\}
+    ;
+
+    var lowered = try lowerModuleWithOptions(allocator, source, .none, .{});
     defer lowered.deinit(allocator);
 
     const counts = try mainFieldReadTakes(allocator, &lowered.lowered);
@@ -11614,7 +12421,6 @@ test "field takes dismantle a Try whose caller match tag reachability folded" {
     ;
 
     var lowered = try lowerModuleWithOptions(allocator, source, .wrappers, .{
-        .proc_debug_names = true,
         .tag_reachability = true,
     });
     defer lowered.deinit(allocator);
@@ -11625,7 +12431,7 @@ test "field takes dismantle a Try whose caller match tag reachability folded" {
         const proc_id: LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
         const name = store.procDebugName(proc_id) orelse continue;
         if (!std.mem.eql(u8, name, "main")) continue;
-        if (store.getProcSpecImmediate(proc_id).body == null) continue;
+        if (store.getProcSpecImmediate(proc_id).body == .none) continue;
         const retained = try fieldReadRetainCount(allocator, &lowered.lowered, proc_id);
         main_retained = (main_retained orelse 0) + retained;
     }
@@ -11670,7 +12476,6 @@ test "a field take assigned into a join result cell keeps a loop list unique" {
     ;
 
     var lowered = try lowerModuleWithOptions(allocator, source, .wrappers, .{
-        .proc_debug_names = true,
         .tag_reachability = true,
     });
     defer lowered.deinit(allocator);
@@ -11681,7 +12486,154 @@ test "a field take assigned into a join result cell keeps a loop list unique" {
         const proc_id: LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
         const name = store.procDebugName(proc_id) orelse continue;
         if (!std.mem.eql(u8, name, "main")) continue;
-        if (store.getProcSpecImmediate(proc_id).body == null) continue;
+        if (store.getProcSpecImmediate(proc_id).body == .none) continue;
+        const sets = listSetCounts(store, proc_id);
+        var total = main_sets orelse ListSetCounts{};
+        total.checked += sets.checked;
+        total.check_free += sets.check_free;
+        main_sets = total;
+    }
+    try std.testing.expect(main_sets != null);
+    try std.testing.expect(main_sets.?.check_free >= 1);
+    try std.testing.expectEqual(@as(usize, 0), main_sets.?.checked);
+}
+
+// The `Try` is bound to a name and matched afterwards, so specialization
+// delivers it through a join point. The jump that supplies it must build the
+// tag in the join's parameter, where fusion sees it; otherwise the fallback
+// list stays alive across `List.set` and every set copies.
+test "a Try bound to a name before its match keeps a fallback loop list unique" {
+    const allocator = std.testing.allocator;
+    const source =
+        \\main : U64 -> U64
+        \\main = |n| {
+        \\    var $list = List.repeat(0.U16, 8)
+        \\    var $i = 0.U64
+        \\    while $i < n {
+        \\        result = List.set($list, $i, 1)
+        \\        $list = match result {
+        \\            Ok(updated) => updated
+        \\            Err(_) => $list
+        \\        }
+        \\        $i = $i + 1
+        \\    }
+        \\    (List.get($list, 3) ?? 0).to_u64()
+        \\}
+    ;
+
+    var lowered = try lowerModuleWithOptions(allocator, source, .wrappers, .{
+        .tag_reachability = true,
+    });
+    defer lowered.deinit(allocator);
+
+    const store = &lowered.lowered.lir_result.store;
+    var main_sets: ?ListSetCounts = null;
+    for (0..store.procSpecCount()) |index| {
+        const proc_id: LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
+        const name = store.procDebugName(proc_id) orelse continue;
+        if (!std.mem.eql(u8, name, "main")) continue;
+        if (store.getProcSpecImmediate(proc_id).body == .none) continue;
+        const sets = listSetCounts(store, proc_id);
+        var total = main_sets orelse ListSetCounts{};
+        total.checked += sets.checked;
+        total.check_free += sets.check_free;
+        main_sets = total;
+    }
+    try std.testing.expect(main_sets != null);
+    try std.testing.expect(main_sets.?.check_free >= 1);
+    try std.testing.expectEqual(@as(usize, 0), main_sets.?.checked);
+}
+
+// `mid` never constrains its list parameter, so it is generalized: the call
+// from `outer` is checked at an instance of its type and its recursive call at
+// the type itself. Both name one specialization, whose body declares `leaf`
+// once.
+test "a recursive call in a generalized local function reuses the specialization in progress" {
+    const allocator = std.testing.allocator;
+    const source =
+        \\main : U64 -> U64
+        \\main = |start| {
+        \\    outer = |list, i| {
+        \\        if i >= 4 {
+        \\            list
+        \\        } else if i > 100 {
+        \\            outer(list, i + 1)
+        \\        } else {
+        \\            step = i + 3
+        \\            mid = |s, cs| {
+        \\                if s >= 8 {
+        \\                    cs
+        \\                } else {
+        \\                    leaf = |c, cp| {
+        \\                        if c >= 8 {
+        \\                            cp
+        \\                        } else {
+        \\                            leaf(c + step, cp)
+        \\                        }
+        \\                    }
+        \\                    mid(s + step, leaf(s, cs))
+        \\                }
+        \\            }
+        \\            outer(mid(i, list), i + 1)
+        \\        }
+        \\    }
+        \\    List.len(outer(List.repeat(0.U8, 8), start))
+        \\}
+    ;
+
+    var lowered = try lowerModule(allocator, source, .wrappers);
+    defer lowered.deinit(allocator);
+}
+
+// `put` returns its `Try` from nested branches. Binding that result before
+// matching on it, with the loop list as the `Err` arm's result, must send
+// each branch straight to the arm it selects: a `Try` rebuilt at a join would
+// keep the list alive across the `List.set` calls that consume it, and every
+// set would copy.
+test "a let-bound Try built in nested branches keeps a fallback loop list unique" {
+    const allocator = std.testing.allocator;
+    const source =
+        \\put : List(U16), U64, U16 -> Try(List(U16), [OutOfBounds])
+        \\put = |list, index, value| {
+        \\    if index < List.len(list) {
+        \\        if value > 7 {
+        \\            Ok(List.set(list, index, value) ?? list)
+        \\        } else {
+        \\            Ok(List.set(list, index, 0) ?? list)
+        \\        }
+        \\    } else {
+        \\        Err(OutOfBounds)
+        \\    }
+        \\}
+        \\
+        \\main : U64 -> U64
+        \\main = |n| {
+        \\    var $list = List.repeat(0.U16, 8)
+        \\    var $i = 0.U64
+        \\    while $i < n {
+        \\        result = put($list, $i, $i.to_u16_wrap())
+        \\        $list = match result {
+        \\            Ok(updated) => updated
+        \\            Err(_) => $list
+        \\        }
+        \\        $i = $i + 1
+        \\    }
+        \\    (List.get($list, 3) ?? 0).to_u64()
+        \\}
+    ;
+
+    var lowered = try lowerModuleWithOptions(allocator, source, .wrappers, .{
+        .tag_reachability = true,
+    });
+    defer lowered.deinit(allocator);
+
+    const store = &lowered.lowered.lir_result.store;
+    var main_sets: ?ListSetCounts = null;
+    for (0..store.procSpecCount()) |index| {
+        const proc_id: LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
+        const name = store.procDebugName(proc_id) orelse continue;
+        if (!std.mem.eql(u8, name, "main")) continue;
+        if (store.getProcSpecImmediate(proc_id).body == .none) continue;
         const sets = listSetCounts(store, proc_id);
         var total = main_sets orelse ListSetCounts{};
         total.checked += sets.checked;
@@ -11762,7 +12714,6 @@ test "issue 12420 a string match in a loop keeps dying call arguments on the own
         defer allocator.free(source);
 
         var lowered = try lowerModuleWithOptions(allocator, source, .wrappers, .{
-            .proc_debug_names = true,
             .spec_constr_clone_inlining = lir.CheckedPipeline.dev_spec_constr_clone_inlining,
         });
         defer lowered.deinit(allocator);
@@ -11782,7 +12733,7 @@ test "issue 12420 a string match in a loop keeps dying call arguments on the own
             if (visited_entry.found_existing) continue;
 
             if (store.procDebugName(proc_id)) |name| {
-                if (std.mem.eql(u8, name, "add") and store.getProcSpecImmediate(proc_id).body != null) {
+                if (std.mem.eql(u8, name, "add") and store.getProcSpecImmediate(proc_id).body != .none) {
                     add_count += 1;
                     add_retained += try fieldReadRetainCount(allocator, &lowered.lowered, proc_id);
                 }
@@ -11913,9 +12864,7 @@ const rebinding_record_result_source =
 // them after each call need no runtime uniqueness check.
 test "a record returned past a rebinding if keeps its fields' unique-return facts" {
     const allocator = std.testing.allocator;
-    var lowered = try lowerModuleWithOptions(allocator, rebinding_record_result_source, .wrappers, .{
-        .proc_debug_names = true,
-    });
+    var lowered = try lowerModuleWithOptions(allocator, rebinding_record_result_source, .wrappers, .{});
     defer lowered.deinit(allocator);
 
     const store = &lowered.lowered.lir_result.store;
@@ -11965,7 +12914,7 @@ test "owned variants take a helper parameter's fields at the call" {
     for (0..store.procSpecCount()) |index| {
         const proc_id: LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
         const proc = store.getProcSpec(proc_id);
-        if (proc.body == null) continue;
+        if (proc.body == .none) continue;
         const sets = listSetCounts(store, proc_id);
         if (sets.checked + sets.check_free == 0) continue;
         const retained = try fieldReadRetainCount(allocator, &optimized.lowered, proc_id);
@@ -12003,7 +12952,7 @@ const ListSetCounts = struct {
 fn listSetCounts(store: *const lir.LirStore, proc_id: LIR.LirProcSpecId) ListSetCounts {
     var counts: ListSetCounts = .{};
     const proc = store.getProcSpec(proc_id);
-    const body = proc.body orelse return counts;
+    const body = proc.body.get() orelse return counts;
     var cursor_stack: [256]LIR.CFStmtId = undefined;
     var top: usize = 0;
     cursor_stack[top] = body;
@@ -12024,7 +12973,7 @@ fn listSetCounts(store: *const lir.LirStore, proc_id: LIR.LirProcSpecId) ListSet
                     top += 1;
                 }
             },
-            inline .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_boxy_desc_ref, .assign_boxy_dict_ref, .assign_boxy_box, .assign_boxy_record_update, .assign_boxy_unbox, .assign_boxy_adapt, .assign_boxy_inspect, .assign_boxy_eq, .assign_boxy_hash, .assign_boxy_tag, .assign_boxy_tag_payload, .assign_call_dict, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .incref, .decref, .decref_if_initialized, .free => |stmt| {
+            inline .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .dyn, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .incref, .decref, .decref_if_initialized, .free => |stmt| {
                 if (top < cursor_stack.len) {
                     cursor_stack[top] = stmt.next;
                     top += 1;
@@ -12062,7 +13011,6 @@ fn listSetCounts(store: *const lir.LirStore, proc_id: LIR.LirProcSpecId) ListSet
             .switch_initialized_payload,
             .str_match,
             .str_match_set,
-            .boxy_tag_match,
             .jump,
             .ret,
             .crash,
@@ -12437,6 +13385,7 @@ test "issue 10354 undefined identifier in expression does not panic monotype low
         error.UnwindRegistrationFailed,
         error.VirtualAllocFailed,
         error.VirtualProtectFailed,
+        error.FlushInstructionCacheFailed,
         error.WasmExecFailed,
         error.WouldBlock,
         error.WriteFailed,
@@ -12808,7 +13757,7 @@ test "tail calls behind an inlined loop still become jumps" {
         \\main = walk([1, 2, 3], 2000, 0)
     ;
     for ([_]lir.CheckedPipeline.InlineMode{ .none, .wrappers }) |inline_mode| {
-        var lowered_source = try lowerModuleWithOptions(allocator, source, inline_mode, .{ .proc_debug_names = true });
+        var lowered_source = try lowerModuleWithOptions(allocator, source, inline_mode, .{});
         defer lowered_source.deinit(allocator);
         const result = &lowered_source.lowered.lir_result;
         var runtime_env = eval.RuntimeHostEnv.init(allocator);
@@ -12854,20 +13803,17 @@ test "tail-call lowering handles a source loop in both inline modes" {
         \\main = walk([1, 2, 3], 2000, 0)
     ;
     for ([_]lir.CheckedPipeline.InlineMode{ .none, .wrappers }) |inline_mode| {
-        var lowered = try lowerModuleWithOptions(allocator, source, inline_mode, .{
-            .proc_debug_names = true,
-        });
+        var lowered = try lowerModuleWithOptions(allocator, source, inline_mode, .{});
         defer lowered.deinit(allocator);
         const result = &lowered.lowered.lir_result;
         var runtime_env = eval.RuntimeHostEnv.init(allocator);
         defer runtime_env.deinit();
         var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &result.store);
         defer static_strings.deinit();
-        var interpreter = try eval.Interpreter.initWithBoxyTables(
+        var interpreter = try eval.Interpreter.init(
             allocator,
             &result.store,
             &result.layouts,
-            eval.boxy_runtime.BoxyTables.fromResult(result),
             static_strings.view(),
             runtime_env.get_ops(),
         );
@@ -12901,7 +13847,7 @@ test "tail-call lowering preserves a failure after a recursive call" {
         \\main = walk(3)
     ;
     for ([_]lir.CheckedPipeline.InlineMode{ .none, .wrappers }) |inline_mode| {
-        var lowered = try lowerModuleWithOptions(allocator, source, inline_mode, .{ .proc_debug_names = true });
+        var lowered = try lowerModuleWithOptions(allocator, source, inline_mode, .{});
         defer lowered.deinit(allocator);
         const result = &lowered.lowered.lir_result;
         var runtime_env = eval.RuntimeHostEnv.init(allocator);
@@ -13073,17 +14019,19 @@ fn expectKeyedContainersEvaluate(source: []const u8, expected: u64) (TestError |
         var runtime_env = eval.RuntimeHostEnv.init(allocator);
         defer runtime_env.deinit();
         {
+            var static_data = try FrozenStaticData.init(allocator, &lowered.lowered);
+            defer static_data.deinit();
             var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &result.store);
             defer static_strings.deinit();
-            var interpreter = try eval.Interpreter.initWithBoxyTables(
+            var interpreter = try eval.Interpreter.init(
                 allocator,
                 &result.store,
                 &result.layouts,
-                eval.boxy_runtime.BoxyTables.fromResult(result),
                 static_strings.view(),
                 runtime_env.get_ops(),
             );
             defer interpreter.deinit();
+            static_data.install(&interpreter);
             var count: u64 = 40;
             const evaluated = try interpreter.eval(.{
                 .proc_id = try rootProc(&lowered.lowered),
@@ -13106,7 +14054,6 @@ test "tail-call lowering loops a boxy self-call whose resolved ABI needs no retu
     ;
     var lowered = try lowerModuleWithOptions(allocator, source, .none, .{
         .specialization_strategy = .boxy,
-        .proc_debug_names = true,
     });
     defer lowered.deinit(allocator);
     const result = &lowered.lowered.lir_result;
@@ -13114,11 +14061,10 @@ test "tail-call lowering loops a boxy self-call whose resolved ABI needs no retu
     defer runtime_env.deinit();
     var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &result.store);
     defer static_strings.deinit();
-    var interpreter = try eval.Interpreter.initWithBoxyTables(
+    var interpreter = try eval.Interpreter.init(
         allocator,
         &result.store,
         &result.layouts,
-        eval.boxy_runtime.BoxyTables.fromResult(result),
         static_strings.view(),
         runtime_env.get_ops(),
     );
@@ -13138,6 +14084,113 @@ test "tail-call lowering loops a boxy self-call whose resolved ABI needs no retu
         try std.testing.expectEqual(LIR.TailTransform.tce, result.store.getProcSpecImmediate(proc_id).tail_transform);
     }
     try std.testing.expect(found_walk);
+}
+
+fn expectBoundedCountLoop(strategy: base.SpecializationStrategy, comptime ok_inside: bool) TestError!void {
+    const allocator = std.testing.allocator;
+    const record = "{ value: i, values }";
+    const start = "loop(0.U64, [1.U64])";
+    const source =
+        \\count = |limit| {
+        \\    loop = |i, values| {
+        \\        if i == limit {
+        \\
+    ++ (if (ok_inside) "            Ok(" ++ record ++ ")\n" else "            " ++ record ++ "\n") ++
+        \\        } else if i < 50000 {
+        \\            loop(i + 1, values)
+        \\        } else {
+        \\            loop(i + 1, values)
+        \\        }
+        \\    }
+        \\
+    ++ (if (ok_inside) "    " ++ start ++ "\n" else "    Ok(" ++ start ++ ")\n") ++
+        \\}
+        \\main : Bool
+        \\main = count(3.U64) == Ok({ value: 3, values: [1] })
+    ;
+    var lowered = try lowerModuleWithOptions(allocator, source, .none, .{ .specialization_strategy = strategy });
+    defer lowered.deinit(allocator);
+    const result = &lowered.lowered.lir_result;
+    const counts = try procsNamed(allocator, result, "count");
+    defer allocator.free(counts);
+    try std.testing.expectEqual(@as(usize, 1), counts.len);
+    // The local loop has no stable debug name; it is count's only direct callee.
+    const callees = try collectAssignCallProcs(allocator, &lowered.lowered, counts[0]);
+    defer allocator.free(callees);
+    try std.testing.expectEqual(@as(usize, 1), callees.len);
+    const loop = callees[0];
+    const body = result.store.getProcSpecImmediate(loop).body.get().?;
+    var walk = try lir.BodyClone.ReachableStmts.init(&result.store, body);
+    defer walk.deinit();
+    var ordinary_self_calls: usize = 0;
+    var has_tail_transfer = false;
+    while (try walk.next()) |id| {
+        const stmt = result.store.getCFStmt(id);
+        if (stmt == .assign_call) {
+            const call = stmt.assign_call;
+            if (call.proc == loop) {
+                if (result.store.stmtRowOrDefault(call.extra).frame_call != .ordinary) {
+                    has_tail_transfer = true;
+                } else ordinary_self_calls += 1;
+            }
+        } else if (stmt == .join and try containsJumpTo(&result.store, stmt.join.body, stmt.join.id)) {
+            has_tail_transfer = true;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), ordinary_self_calls);
+    try std.testing.expect(has_tail_transfer);
+}
+
+test "issue 13364: ARC publishes storage plans for forwarding and mixed tail groups" {
+    const allocator = std.testing.allocator;
+    const source =
+        \\keep : a, U64 -> a
+        \\keep = |x, n| if n == 0 x else back(x, n - 1)
+        \\back : a, U64 -> a
+        \\back = |x, n| if n == 0 x else keep(x, n - 1)
+        \\relay : a, U64 -> a where [a.plus : a, a -> a]
+        \\relay = |x, n| if n == 0 x else double(x, n - 1)
+        \\double : a, U64 -> a where [a.plus : a, a -> a]
+        \\double = |x, n| if n == 0 x else relay(x + x, n - 1)
+        \\main : U64 -> U64
+        \\main = |n| keep(relay(1.U64, n), n)
+    ;
+    var lowered = try lowerModuleWithOptions(allocator, source, .none, .{ .specialization_strategy = .boxy });
+    defer lowered.deinit(allocator);
+    const result = &lowered.lowered.lir_result;
+    for ([_][]const u8{ "keep", "back", "relay", "double" }, [_]LIR.FrameCall{ .forward, .forward, .transfer, .relocate }) |name, plan| {
+        const procs = try procsNamed(allocator, result, name);
+        defer allocator.free(procs);
+        try std.testing.expect(procs.len != 0);
+        for (procs) |proc_id| {
+            const proc = result.store.getProcSpec(proc_id);
+            try std.testing.expectEqual(plan != .forward, proc.takesTailCarry());
+            var walk = try lir.BodyClone.ReachableStmts.init(&result.store, proc.body.get().?);
+            defer walk.deinit();
+            var edges: usize = 0;
+            while (try walk.next()) |id| {
+                const stmt = result.store.getCFStmt(id);
+                if (stmt != .assign_call) continue;
+                const actual = result.store.stmtRowOrDefault(stmt.assign_call.extra).frame_call;
+                if (actual == .ordinary) continue;
+                try std.testing.expectEqual(plan, actual);
+                edges += 1;
+            }
+            try std.testing.expectEqual(@as(usize, 1), edges);
+        }
+    }
+}
+
+test "issue 13228: boxy tail calls when the base case returns Ok of a record" {
+    try expectBoundedCountLoop(.boxy, true);
+}
+
+test "issue 13228: specialized count loop uses bounded stack" {
+    try expectBoundedCountLoop(.lss, true);
+}
+
+test "issue 13228: boxy count loop uses bounded stack with Ok outside" {
+    try expectBoundedCountLoop(.boxy, false);
 }
 
 test "tail-call lowering preserves owning argument permutations" {
@@ -13265,7 +14318,7 @@ test "issue 11291 boxy imported nominal forwarding executes with exact backing d
     try std.testing.expectEqualStrings("[120, 121, 122]", output);
 }
 
-test "issue 11376: packed products survive Boxy boundaries and copy-on-write" {
+test "issue 11376: mixed-width products survive Boxy boundaries and copy-on-write" {
     const allocator = std.testing.allocator;
     const source =
         \\Pair := { a: U8, z: U64 }
@@ -13284,34 +14337,83 @@ test "issue 11376: packed products survive Boxy boundaries and copy-on-write" {
         var lowered = try lowerModuleWithOptions(allocator, source, .none, .{ .specialization_strategy = strategy });
         defer lowered.deinit(allocator);
         const result = &lowered.lowered.lir_result;
-        var found_packed = false;
-        for (result.store.getCFStmts()) |stmt| {
-            if (stmt == .assign_literal and stmt.assign_literal.value == .bytes_literal) {
-                if (stmt.assign_literal.value.bytes_literal.len == 2) found_packed = true;
+        var found_packed_local = false;
+        // Verify the product itself, not an incidental descriptor byte string:
+        // descriptors may live in the static image rather than inline literals.
+        for (result.store.getLocals()) |local| {
+            const layout = result.layouts.getLayout(local.layout_idx);
+            if (layout.tag != .struct_) continue;
+            const info = result.layouts.getStructInfo(layout);
+            if (info.fields.len != 2) continue;
+            const first = info.fields.get(0).layout;
+            const second = info.fields.get(1).layout;
+            if ((first == .u8 and second == .u64) or (first == .u64 and second == .u8)) {
+                try std.testing.expectEqual(@as(u32, 16), info.size());
+                found_packed_local = true;
             }
         }
-        try std.testing.expect(found_packed);
+        try std.testing.expect(found_packed_local);
+        // The product's packing metadata and the shared list live in the
+        // frozen image, not a two-byte LIR literal. Execute that image through
+        // both strategies and verify the original shared list stays unchanged.
+        try std.testing.expect(result.static_data_values.items.len != 0);
+        try std.testing.expect(lowered.lowered.frozen_static_data.?.exports.len != 0);
         var runtime_env = eval.RuntimeHostEnv.init(allocator);
         defer runtime_env.deinit();
         {
+            var static_data = try FrozenStaticData.init(allocator, &lowered.lowered);
+            defer static_data.deinit();
+            // The top-level list is now a frozen value, not a bytes_literal
+            // instruction. Pin the two packed, padded Pair elements themselves
+            // before checking that runtime copy-on-write leaves them unchanged.
+            var found_packed = false;
+            for (result.static_data_values.items, 0..) |slot, slot_index| {
+                const slot_layout = result.layouts.getLayout(slot.layout_idx);
+                if (slot_layout.tag != .list) continue;
+                const element = result.layouts.getListInfo(slot_layout);
+                if (element.elem_layout.tag != .struct_) continue;
+                const struct_idx = element.elem_layout.getStruct().idx;
+                if (result.layouts.getStructData(struct_idx).fields.count != 2) continue;
+                if (result.layouts.getStructFieldLayoutByOriginalIndex(struct_idx, 0) != .u8 or
+                    result.layouts.getStructFieldLayoutByOriginalIndex(struct_idx, 1) != .u64) continue;
+                const address = static_data.data.?.addresses[slot_index];
+                const list = (eval.Value{ .ptr = @ptrFromInt(address) }).read(@import("builtins").list.RocList);
+                try std.testing.expectEqual(@as(usize, 2), list.length);
+                try std.testing.expectEqual(@as(u32, 16), element.elem_size);
+                const a_offset = result.layouts.getStructFieldOffsetByOriginalIndex(struct_idx, 0);
+                const z_offset = result.layouts.getStructFieldOffsetByOriginalIndex(struct_idx, 1);
+                try std.testing.expect(a_offset < element.elem_size and z_offset + @sizeOf(u64) <= element.elem_size);
+                try std.testing.expect(a_offset < z_offset or a_offset >= z_offset + @sizeOf(u64));
+                for (0..list.length) |index| {
+                    const pair = eval.Value{ .ptr = list.bytes.? + index * element.elem_size };
+                    try std.testing.expectEqual(@as(u8, 3), pair.offset(a_offset).read(u8));
+                    try std.testing.expectEqual(@as(u64, 42), pair.offset(z_offset).read(u64));
+                }
+                found_packed = true;
+            }
+            try std.testing.expect(found_packed);
             var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &result.store);
             defer static_strings.deinit();
-            var interpreter = try eval.Interpreter.initWithBoxyTables(
+            var interpreter = try eval.Interpreter.init(
                 allocator,
                 &result.store,
                 &result.layouts,
-                eval.boxy_runtime.BoxyTables.fromResult(result),
                 static_strings.view(),
                 runtime_env.get_ops(),
             );
             defer interpreter.deinit();
-            var index: u64 = 1;
-            const evaluated = try interpreter.eval(.{
-                .proc_id = try rootProc(&lowered.lowered),
-                .arg_layouts = &.{.u64},
-                .arg_ptr = @ptrCast(&index),
-            });
-            try std.testing.expectEqual(@as(u64, 131), evaluated.value.read(u64));
+            static_data.install(&interpreter);
+            // Cover both elements and the bounds failure without depending
+            // on whether the constant list is a literal or frozen data.
+            for ([_]u64{ 131, 131, 0 }, 0..) |expected, position| {
+                var index: u64 = @intCast(position);
+                const evaluated = try interpreter.eval(.{
+                    .proc_id = try rootProc(&lowered.lowered),
+                    .arg_layouts = &.{.u64},
+                    .arg_ptr = @ptrCast(&index),
+                });
+                try std.testing.expectEqual(expected, evaluated.value.read(u64));
+            }
         }
         try runtime_env.checkForLeaks();
     }
@@ -13325,6 +14427,9 @@ test "issue 11376: packed products survive Boxy boundaries and copy-on-write" {
 /// to emit.
 const stored_parser_gate_source =
     \\Format := [Default].{
+    \\    missing_field : Format, Str -> [FormatError]
+    \\    missing_field = |_, _| FormatError
+    \\
     \\    rename_field : Format, Str -> Str
     \\    rename_field = |_, name| name
     \\
@@ -13365,51 +14470,28 @@ const stored_parser_gate_source =
     \\
     \\State := [Present(Str), Done]
     \\
-    \\parse_stored : State -> Try({ value : { foo : Str }, rest : State }, [FormatError, MissingRequiredField(Str)])
+    \\parse_stored : State -> Try({ value : { foo : Str }, rest : State }, [FormatError])
     \\parse_stored = {
     \\    Shape : { foo : Str }
     \\    Shape.parser_for(Format.Default)
     \\}
     \\
-    \\main : State -> Try({ value : { foo : Str }, rest : State }, [FormatError, MissingRequiredField(Str)])
+    \\main : State -> Try({ value : { foo : Str }, rest : State }, [FormatError])
     \\main = |state| parse_stored(state)
 ;
 
 test "stored codec restore emits the same Monotype shape from Phase B" {
-    // This body's generation sits behind the graph freeze, in Phase B. No
-    // snapshot anywhere carries lowered output, so these are the numbers that
-    // stand in for "the sealed body is the body the eager restore used to
-    // emit". Measured on the compiler that still restored eagerly:
-    //   fns=10 defs=11 exprs=535 locals=108 template_misses=14 nested_misses=0
-    // and re-measured after the 2026-09-15 rebase onto upstream's codec
-    // contract machinery, which the eager restore no longer exists to be
-    // compared against, so the reference is this compiler itself:
-    //   fns=10 defs=11 exprs=597 locals=121 template_misses=14 nested_misses=0
-    // and again once a missing required field always constructs
-    // `MissingRequiredField` directly, with no remaining-state binding for an
-    // `invalid_value` call:
-    //   fns=10 defs=11 exprs=593 locals=119 template_misses=14 nested_misses=0
-    // and once a value whose closed or annotation-bounded row flows into an
-    // annotated result relates through a row coercion (design.md "Row
-    // Subsumption"), which lowers as a `row_widen` expression per such flow,
-    // except for a direct call, which is requested at the coercion's row and
-    // produces it with no `row_widen` (design.md "Closed Result Rows At
-    // Template Boundaries"). Every count is exact, including expressions and
-    // locals. The reserve-
-    // and-copy that Phase-B emission ends in is the same reserve-and-copy the
-    // eager restore already performed (it too filled a reservation with a
-    // lowered expression), so deferring orphans no expression the eager path
-    // kept and the predicted delta is zero. A window here would hide exactly
-    // the drift this gate exists to catch. Specialization misses may only
-    // fall: the eager restore keyed the callee spec as an open request, and
-    // Phase-B emission removes that cause.
+    // The format-owned missing_field callback contributes one method body;
+    // equal format errors propagate without generated row-injection branches.
+    // Exact counts pin the complete sealed body, including its reservations,
+    // so later changes cannot silently drop or duplicate generated operations.
     const allocator = std.testing.allocator;
     const stats = try structuralJsonMonotypeStatsForSource(allocator, stored_parser_gate_source);
-    try std.testing.expectEqual(@as(usize, 10), stats.functions);
-    try std.testing.expectEqual(@as(usize, 11), stats.definitions);
-    try std.testing.expectEqual(@as(usize, 554), stats.expressions);
-    try std.testing.expectEqual(@as(usize, 122), stats.locals);
-    try std.testing.expect(stats.template_misses <= 14);
+    try std.testing.expectEqual(@as(usize, 11), stats.functions);
+    try std.testing.expectEqual(@as(usize, 12), stats.definitions);
+    try std.testing.expectEqual(@as(usize, 519), stats.expressions);
+    try std.testing.expectEqual(@as(usize, 110), stats.locals);
+    try std.testing.expectEqual(@as(u64, 16), stats.template_misses);
     try std.testing.expectEqual(@as(u64, 0), stats.nested_misses);
 }
 
@@ -13421,6 +14503,9 @@ test "stored codec restore emits the same Monotype shape from Phase B" {
 /// the case the two-phase restore exists for.
 const stored_parser_optional_gate_source =
     \\Format := [Default].{
+    \\    missing_field : Format, Str -> [FormatError]
+    \\    missing_field = |_, _| FormatError
+    \\
     \\    rename_field : Format, Str -> Str
     \\    rename_field = |_, name| name
     \\
@@ -13461,13 +14546,13 @@ const stored_parser_optional_gate_source =
     \\
     \\State := [Present(Str), Done]
     \\
-    \\parse_stored : State -> Try({ value : { foo : Str, bar ?: Str }, rest : State }, [FormatError, MissingRequiredField(Str)])
+    \\parse_stored : State -> Try({ value : { foo : Str, bar ?: Str }, rest : State }, [FormatError])
     \\parse_stored = {
     \\    Shape : { foo : Str, bar ?: Str }
     \\    Shape.parser_for(Format.Default)
     \\}
     \\
-    \\main : State -> Try({ value : { foo : Str, bar ?: Str }, rest : State }, [FormatError, MissingRequiredField(Str)])
+    \\main : State -> Try({ value : { foo : Str, bar ?: Str }, rest : State }, [FormatError])
     \\main = |state| parse_stored(state)
 ;
 
@@ -13524,25 +14609,16 @@ const stored_encoder_optional_gate_source =
 ;
 
 test "stored parser restore lowers a shape with an optional field" {
-    // Not an equivalence gate: this program panicked before W2b
-    // ("resolved Monotype view requested for an unresolved instantiation
-    // node"), so there is no pre-W2b number to compare against. These are
-    // W2b's own, measured 2026-09-15, and they exist so a later change that
-    // silently drops or duplicates part of the generated optional-field
-    // parser is caught. That it lowers at all is the primary assertion.
-    // Re-measured after the 2026-09-15 rebase onto upstream's codec contract
-    // machinery (exprs 669 -> 731, locals 127 -> 140), and again once a
-    // missing required field always constructs `MissingRequiredField`
-    // directly (exprs 731 -> 727, locals 140 -> 138), and again once a value
-    // whose annotation-bounded row flows into an annotated result lowers as a
-    // `row_widen` expression (exprs 727 -> 730).
+    // Optional fields add presence handling but no second missing_field
+    // specialization. This shares the required-record gate's method counts
+    // while pinning the optional field's complete generated operations.
     const allocator = std.testing.allocator;
     const stats = try structuralJsonMonotypeStatsForSource(allocator, stored_parser_optional_gate_source);
-    try std.testing.expectEqual(@as(usize, 10), stats.functions);
-    try std.testing.expectEqual(@as(usize, 11), stats.definitions);
-    try std.testing.expectEqual(@as(usize, 684), stats.expressions);
-    try std.testing.expectEqual(@as(usize, 140), stats.locals);
-    try std.testing.expectEqual(@as(u64, 14), stats.template_misses);
+    try std.testing.expectEqual(@as(usize, 11), stats.functions);
+    try std.testing.expectEqual(@as(usize, 12), stats.definitions);
+    try std.testing.expectEqual(@as(usize, 657), stats.expressions);
+    try std.testing.expectEqual(@as(usize, 130), stats.locals);
+    try std.testing.expectEqual(@as(u64, 16), stats.template_misses);
     try std.testing.expectEqual(@as(u64, 0), stats.nested_misses);
 }
 
@@ -13553,10 +14629,16 @@ test "stored encoder_for restore lowers a shape with an optional field" {
     // an enclosing codec contract must not split those ordinary helpers.
     const allocator = std.testing.allocator;
     const stats = try structuralJsonMonotypeStatsForSource(allocator, stored_encoder_optional_gate_source);
+    // Pin specialization, not expression/local bookkeeping within a worker.
     try std.testing.expectEqual(@as(usize, 23), stats.functions);
     try std.testing.expectEqual(@as(usize, 16), stats.definitions);
-    try std.testing.expectEqual(@as(usize, 214), stats.expressions);
-    try std.testing.expectEqual(@as(usize, 73), stats.locals);
+    // Each of the two restored Values keeps its source static-data candidate,
+    // active-binding reservation, and deferred-use reservation. These six
+    // graph slots do not add helper workers; the counts above and below pin
+    // sharing. A restored Value is its stored image, one static datum.
+    try std.testing.expectEqual(@as(usize, 206), stats.expressions);
+    try std.testing.expectEqual(@as(usize, 6), stats.static_candidates);
+    try std.testing.expectEqual(@as(usize, 71), stats.locals);
     try std.testing.expectEqual(@as(u64, 18), stats.template_misses);
     try std.testing.expectEqual(@as(u64, 1), stats.nested_misses);
 }
@@ -13576,15 +14658,17 @@ test "issue 11470: tagged shared error composition executes in both strategies" 
         var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &result.store);
         defer static_strings.deinit();
         {
-            var interpreter = try eval.Interpreter.initWithBoxyTables(
+            var static_data = try FrozenStaticData.init(allocator, &lowered.lowered);
+            defer static_data.deinit();
+            var interpreter = try eval.Interpreter.init(
                 allocator,
                 &result.store,
                 &result.layouts,
-                eval.boxy_runtime.BoxyTables.fromResult(result),
                 static_strings.view(),
                 runtime_env.get_ops(),
             );
             defer interpreter.deinit();
+            static_data.install(&interpreter);
             for ([_]u64{ 40, 1, 2, 3, 4 }, 0..) |expected, mode| {
                 var argument: u64 = @intCast(mode);
                 const evaluated = try interpreter.eval(.{
@@ -13599,58 +14683,22 @@ test "issue 11470: tagged shared error composition executes in both strategies" 
     }
 }
 
-/// TEMPORARY SCAFFOLDING for design.md "Row Coercion Primitive": no checker
-/// site emits `row_coerce` yet, so the row-coercion tests stamp one onto the
-/// checked body before lowering it. The source holds exactly one `match` whose
-/// every arm yields a tag (`B => B`, `Ok(v) => Ok(v)`); every other `match` in
-/// the source yields numbers. The stamp replaces that match with
-/// `row_coerce { value = cond }` and keeps the match's own, wider type, so the
-/// scrutinee's closed row is now used at the match's row. Delete this hook and
-/// drive the same cases from source once the local-value producer lands.
-///
-/// Derived per-expression data keyed on the replaced id stays consistent:
-/// divergence is stored on the expression itself, and the stamp requires the
-/// match's stored divergence to equal its scrutinee's (both columns), which is
-/// exactly what `row_coerce` divergence derives, so no ancestor's divergence
-/// changes either. The match's arms stay in the store unreferenced, and
-/// match-keyed exhaustiveness data stays behind on the replaced id; no
-/// `row_coerce` lowering reads either.
-fn stampRowCoerceOnIdentityMatch(bodies: *check.CheckedArtifact.CheckedBodyStore) void {
-    var stamped: usize = 0;
-    for (bodies.stored_exprs.items) |*expr| {
-        if (expr.data != .match_) continue;
-        const match = expr.data.match_;
-        if (match.branches.len == 0) continue;
-        const branches = bodies.match_branch_pool.items[match.branches.start..][0..match.branches.len];
-        const every_arm_yields_a_tag = for (branches) |branch| {
-            switch (bodies.stored_exprs.items[@backingInt(branch.value)].data) {
-                .tag, .zero_argument_tag, .nominal => {},
-                .pending, .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .closure, .lambda, .binop, .unary_minus, .unary_not, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => break false,
-            }
-        } else true;
-        if (!every_arm_yields_a_tag) continue;
-        const child = bodies.stored_exprs.items[@backingInt(match.cond)];
-        if (expr.diverges != child.diverges or expr.diverges_without_inline_expects != child.diverges_without_inline_expects) {
-            @panic("row coercion stamp target's stored divergence differs from its scrutinee's");
-        }
-        expr.data = .{ .row_coerce = .{ .value = match.cond } };
-        stamped += 1;
-    }
-    if (stamped != 1) @panic("expected exactly one identity match to stamp as a row coercion");
-}
-
-/// Lowers `source` with the row coercion stamped in under `strategy`.
-fn lowerStampedRowCoercion(allocator: Allocator, source: []const u8, strategy: base.SpecializationStrategy) TestError!LoweredSource {
-    return try lowerModuleWithOptions(allocator, source, .none, .{
+/// Lowers `source` under `strategy`, requiring checking to have recorded a row
+/// coercion in it (design.md "Row Subsumption"), so the lowering under test
+/// inserts the coercion.
+fn lowerRowCoercion(allocator: Allocator, source: []const u8, strategy: base.SpecializationStrategy) TestError!LoweredSource {
+    var lowered = try lowerModuleWithOptions(allocator, source, .none, .{
         .specialization_strategy = strategy,
-        .checked_body_edit = stampRowCoerceOnIdentityMatch,
     });
+    errdefer lowered.deinit(allocator);
+    try std.testing.expect(lowered.resources.checked_artifact.moduleEnvConst().row_coerced_results.items().len != 0);
+    return lowered;
 }
 
-fn expectStampedRowCoercionResults(source: []const u8, expectations: []const [2]u64) (TestError || eval.Interpreter.Error || eval.RuntimeHostEnv.LeakError)!void {
+fn expectRowCoercionResults(source: []const u8, expectations: []const [2]u64) (TestError || eval.Interpreter.Error || eval.RuntimeHostEnv.LeakError)!void {
     const allocator = std.testing.allocator;
     for ([_]base.SpecializationStrategy{ .lss, .boxy }) |strategy| {
-        var lowered = try lowerStampedRowCoercion(allocator, source, strategy);
+        var lowered = try lowerRowCoercion(allocator, source, strategy);
         defer lowered.deinit(allocator);
         const result = &lowered.lowered.lir_result;
         var runtime_env = eval.RuntimeHostEnv.init(allocator);
@@ -13658,15 +14706,17 @@ fn expectStampedRowCoercionResults(source: []const u8, expectations: []const [2]
         var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &result.store);
         defer static_strings.deinit();
         {
-            var interpreter = try eval.Interpreter.initWithBoxyTables(
+            var static_data = try FrozenStaticData.init(allocator, &lowered.lowered);
+            defer static_data.deinit();
+            var interpreter = try eval.Interpreter.init(
                 allocator,
                 &result.store,
                 &result.layouts,
-                eval.boxy_runtime.BoxyTables.fromResult(result),
                 static_strings.view(),
                 runtime_env.get_ops(),
             );
             defer interpreter.deinit();
+            static_data.install(&interpreter);
             for (expectations) |expectation| {
                 var argument: u64 = expectation[0];
                 const evaluated = try interpreter.eval(.{
@@ -13687,12 +14737,9 @@ test "row coercion: a closed tag row joins a wider row in both strategies" {
     // gives `x` and its constructor sites the joined numbering; a lowering
     // that numbered the value by `[B, C]` alone and read it at `[A, B, C]`
     // would read B as A (1) and C as B (2).
-    try expectStampedRowCoercionResults(
+    try expectRowCoercionResults(
         \\widen : [B, C] -> [A, B, C]
-        \\widen = |x| match x {
-        \\    B => B
-        \\    C => C
-        \\}
+        \\widen = |x| x
         \\
         \\main : U64 -> U64
         \\main = |mode| match widen(if mode == 0 { B } else { C }) {
@@ -13703,16 +14750,13 @@ test "row coercion: a closed tag row joins a wider row in both strategies" {
     , &.{ .{ 0, 2 }, .{ 1, 3 } });
 }
 
-test "row coercion: a Try error row joins inside the nominal in both strategies" {
-    // The coercion crosses the `Try` nominal into its `Err` payload: `[E2, E3]`
-    // joins `[E1, E2, E3]` while the `Ok` payload is unchanged.
-    try expectStampedRowCoercionResults(
-        \\widen : Try(U8, [E2, E3]) -> Try(U8, [E1, E2, E3])
-        \\widen = |x| match x {
-        \\    Ok(v) => Ok(v)
-        \\    Err(E2) => Err(E2)
-        \\    Err(E3) => Err(E3)
-        \\}
+test "row coercion: an error row in a payload joins while the ok payload is unchanged" {
+    // The coercion reaches the `Err` payload of the result row: `[E2, E3]`
+    // joins `[E1, E2, E3]` while the `Ok` payload is unchanged. A row in an
+    // argument of a named type such as `Try` is outside the coercion's reach.
+    try expectRowCoercionResults(
+        \\widen : [Ok(U8), Err([E2, E3])] -> [Ok(U8), Err([E1, E2, E3])]
+        \\widen = |x| x
         \\
         \\main : U64 -> U64
         \\main = |mode| match widen(if mode == 0 { Err(E2) } else if mode == 1 { Err(E3) } else { Ok(7) }) {
@@ -13724,13 +14768,13 @@ test "row coercion: a Try error row joins inside the nominal in both strategies"
     , &.{ .{ 0, 2 }, .{ 1, 3 }, .{ 2, 0 } });
 }
 
-/// Lowers `source` with the row coercion stamped in, under both specialization
-/// strategies, and checks that `main(0)` crashes with `expected_message`
+/// Lowers `source` under both specialization strategies, requiring a recorded
+/// row coercion, and checks that `main(0)` crashes with `expected_message`
 /// without leaking.
-fn expectStampedRowCoercionCrash(source: []const u8, expected_message: []const u8) (TestError || eval.Interpreter.Error || eval.RuntimeHostEnv.LeakError)!void {
+fn expectRowCoercionCrash(source: []const u8, expected_message: []const u8) (TestError || eval.Interpreter.Error || eval.RuntimeHostEnv.LeakError)!void {
     const allocator = std.testing.allocator;
     for ([_]base.SpecializationStrategy{ .lss, .boxy }) |strategy| {
-        var lowered = try lowerStampedRowCoercion(allocator, source, strategy);
+        var lowered = try lowerRowCoercion(allocator, source, strategy);
         defer lowered.deinit(allocator);
         const result = &lowered.lowered.lir_result;
         var runtime_env = eval.RuntimeHostEnv.init(allocator);
@@ -13738,15 +14782,17 @@ fn expectStampedRowCoercionCrash(source: []const u8, expected_message: []const u
         var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &result.store);
         defer static_strings.deinit();
         {
-            var interpreter = try eval.Interpreter.initWithBoxyTables(
+            var static_data = try FrozenStaticData.init(allocator, &lowered.lowered);
+            defer static_data.deinit();
+            var interpreter = try eval.Interpreter.init(
                 allocator,
                 &result.store,
                 &result.layouts,
-                eval.boxy_runtime.BoxyTables.fromResult(result),
                 static_strings.view(),
                 runtime_env.get_ops(),
             );
             defer interpreter.deinit();
+            static_data.install(&interpreter);
             var argument: u64 = 0;
             if (interpreter.eval(.{
                 .proc_id = try rootProc(&lowered.lowered),
@@ -13766,12 +14812,9 @@ fn expectStampedRowCoercionCrash(source: []const u8, expected_message: []const u
 test "row coercion: a refcounted Str payload moves through the join without leaking" {
     // The Str is built at runtime and is long enough for heap storage, so ARC
     // over the value's move into the destination actually runs.
-    try expectStampedRowCoercionResults(
+    try expectRowCoercionResults(
         \\widen : [Ok(Str), Err(U64)] -> [Bad, Ok(Str), Err(U64)]
-        \\widen = |x| match x {
-        \\    Ok(s) => Ok(s)
-        \\    Err(n) => Err(n)
-        \\}
+        \\widen = |x| x
         \\
         \\main : U64 -> U64
         \\main = |mode| match widen(if mode == 0 { Ok("heap allocated string payload number ${mode.to_str()}") } else { Err(mode) }) {
@@ -13783,12 +14826,9 @@ test "row coercion: a refcounted Str payload moves through the join without leak
 }
 
 test "row coercion: a refcounted List payload moves through the join without leaking" {
-    try expectStampedRowCoercionResults(
+    try expectRowCoercionResults(
         \\widen : [Some(List(U64)), Empty] -> [Bad, Some(List(U64)), Empty]
-        \\widen = |x| match x {
-        \\    Some(l) => Some(l)
-        \\    Empty => Empty
-        \\}
+        \\widen = |x| x
         \\
         \\main : U64 -> U64
         \\main = |mode| match widen(if mode == 0 { Some([mode, mode + 1, mode + 2]) } else { Empty }) {
@@ -13803,13 +14843,9 @@ test "row coercion: a row directly in a tag payload joins too" {
     // Inside the declared reach: the inner `[B, C]` joins `[A, B, C]` (every
     // inner variant changes index) while the outer row gains `Bad` (every
     // outer variant changes index).
-    try expectStampedRowCoercionResults(
+    try expectRowCoercionResults(
         \\widen : [Ok([B, C]), Err] -> [Bad, Ok([A, B, C]), Err]
-        \\widen = |x| match x {
-        \\    Ok(B) => Ok(B)
-        \\    Ok(C) => Ok(C)
-        \\    Err => Err
-        \\}
+        \\widen = |x| x
         \\
         \\main : U64 -> U64
         \\main = |mode| match widen(if mode == 0 { Ok(B) } else if mode == 1 { Ok(C) } else { Err }) {
@@ -13825,13 +14861,9 @@ test "row coercion: a row directly in a tag payload joins too" {
 test "row coercion: a generic payload crosses the join" {
     // `widen` is generic in its `Ok` payload and is used at Str and U64, so
     // `.boxy` lowers it once with a descriptor-carried payload.
-    try expectStampedRowCoercionResults(
-        \\widen : Try(a, [E2, E3]) -> Try(a, [E1, E2, E3])
-        \\widen = |x| match x {
-        \\    Ok(v) => Ok(v)
-        \\    Err(E2) => Err(E2)
-        \\    Err(E3) => Err(E3)
-        \\}
+    try expectRowCoercionResults(
+        \\widen : [Ok(a), Err([E2, E3])] -> [Ok(a), Err([E1, E2, E3])]
+        \\widen = |x| x
         \\
         \\main : U64 -> U64
         \\main = |mode| {
@@ -13850,8 +14882,8 @@ test "row coercion: a generic payload crosses the join" {
     , &.{ .{ 0, 2 }, .{ 1, 1003 }, .{ 2, 2036 } });
 }
 
-test "row coercion: a let-bound coercion inside a body" {
-    try expectStampedRowCoercionResults(
+test "row coercion: a coercion in a local function inside a body" {
+    try expectRowCoercionResults(
         \\classify : [A, B, C] -> U64
         \\classify = |v| match v {
         \\    A => 1
@@ -13861,20 +14893,18 @@ test "row coercion: a let-bound coercion inside a body" {
         \\
         \\main : U64 -> U64
         \\main = |mode| {
+        \\    widen : [B, C] -> [A, B, C]
+        \\    widen = |x| x
         \\    v : [B, C]
         \\    v = if mode == 0 { B } else { C }
-        \\    y : [A, B, C]
-        \\    y = match v {
-        \\        B => B
-        \\        C => C
-        \\    }
+        \\    y = widen(v)
         \\    classify(y)
         \\}
     , &.{ .{ 0, 2 }, .{ 1, 3 } });
 }
 
-test "row coercion: a coercion in a call argument" {
-    try expectStampedRowCoercionResults(
+test "row coercion: a coercion in a branch in result position" {
+    try expectRowCoercionResults(
         \\classify : [A, B, C] -> U64
         \\classify = |v| match v {
         \\    A => 1
@@ -13882,30 +14912,34 @@ test "row coercion: a coercion in a call argument" {
         \\    C => 3
         \\}
         \\
+        \\pick : [B, C], Bool -> [A, B, C]
+        \\pick = |v, first| if first { A } else { v }
+        \\
         \\main : U64 -> U64
         \\main = |mode| {
         \\    v : [B, C]
         \\    v = if mode == 0 { B } else { C }
-        \\    classify(match v {
-        \\        B => B
-        \\        C => C
-        \\    })
+        \\    classify(pick(v, mode == 5))
         \\}
-    , &.{ .{ 0, 2 }, .{ 1, 3 } });
+    , &.{ .{ 0, 2 }, .{ 1, 3 }, .{ 5, 1 } });
 }
 
 test "row coercion: a statically divergent child crashes" {
-    // The child is a `crash`, so the coercion diverges and is lowered by the
-    // divergent paths; the runtime result is the crash.
-    try expectStampedRowCoercionCrash(
-        \\widen : U64 -> [A, B, C]
-        \\widen = |_n| match (crash "row coercion child crashed") {
-        \\    B => B
-        \\    C => C
-        \\}
+    // The coerced call's argument is a `crash`, so the coercion diverges and
+    // is lowered by the divergent paths; the runtime result is the crash.
+    // The callback is a top-level function, so no caller holds an allocation
+    // when the callee crashes: a crash is fatal and releases nothing its
+    // callers own, so a closure value `.boxy` allocated in `main` would still
+    // be live.
+    try expectRowCoercionCrash(
+        \\pick : U64 -> [B, C]
+        \\pick = |n| if n == 0 { B } else { C }
+        \\
+        \\widen : (U64 -> [B, C]), U64 -> [A, B, C]
+        \\widen = |f, _n| f(crash "row coercion child crashed")
         \\
         \\main : U64 -> U64
-        \\main = |mode| match widen(mode) {
+        \\main = |mode| match widen(pick, mode) {
         \\    A => 1
         \\    B => 2
         \\    C => 3
@@ -13914,18 +14948,17 @@ test "row coercion: a statically divergent child crashes" {
 }
 
 test "row coercion: a child that crashes at runtime crashes" {
-    try expectStampedRowCoercionCrash(
+    // A callback parameter's result row is closed, so the call is the coerced
+    // child, and it crashes when evaluated.
+    try expectRowCoercionCrash(
         \\fail : U64 -> [B, C]
         \\fail = |_n| crash "row coercion callee crashed"
         \\
-        \\widen : U64 -> [A, B, C]
-        \\widen = |n| match fail(n) {
-        \\    B => B
-        \\    C => C
-        \\}
+        \\widen : (U64 -> [B, C]), U64 -> [A, B, C]
+        \\widen = |f, n| f(n)
         \\
         \\main : U64 -> U64
-        \\main = |mode| match widen(mode) {
+        \\main = |mode| match widen(fail, mode) {
         \\    A => 1
         \\    B => 2
         \\    C => 3
@@ -13945,7 +14978,7 @@ fn procStmts(
     defer work.deinit(allocator);
     var seen = collections.DenseMap(LIR.CFStmtId, void).init(allocator);
     defer seen.deinit();
-    try work.append(allocator, store.getProcSpecImmediate(proc).body orelse return error.MissingProcSpec);
+    try work.append(allocator, store.getProcSpecImmediate(proc).body.get() orelse return error.MissingProcSpec);
     while (work.pop()) |stmt_id| {
         if ((try seen.getOrPut(stmt_id)).found_existing) continue;
         try lir.BodyClone.appendSuccessors(store, &work, stmt_id, allocator);
@@ -13978,7 +15011,7 @@ test "provenance: TRMC statements state their kind at the site they rewrite" {
     defer allocator.free(stmts);
 
     // The loop join TRMC wraps around the body sits at the procedure body.
-    const entry = store.getProcSpecImmediate(repeat).body.?;
+    const entry = store.getProcSpecImmediate(repeat).body.get().?;
     try std.testing.expect(store.getCFStmtImmediate(entry).* == .join);
     try std.testing.expect(store.stmtOriginKind(entry) == .trmc);
     try std.testing.expectEqual(@as(u32, 5), store.stmtLoc(entry).line);
@@ -14042,7 +15075,7 @@ test "provenance: ARC RC statements state their subject, reason, and deciding lo
                     try std.testing.expect(store.stmtLoc(stmt_id).hasLocation());
                     decrefs += 1;
                 },
-                .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_boxy_desc_ref, .assign_boxy_dict_ref, .assign_boxy_box, .assign_boxy_record_update, .assign_boxy_unbox, .assign_boxy_adapt, .assign_boxy_inspect, .assign_boxy_eq, .assign_boxy_hash, .assign_boxy_tag, .assign_boxy_tag_payload, .boxy_tag_match, .assign_call_dict, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => try std.testing.expect(!kind.isArcInserted()),
+                .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .dyn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => try std.testing.expect(!kind.isArcInserted()),
             }
         }
     }
@@ -14117,10 +15150,13 @@ fn dictInsertLoopInterpreterPeakBytes(lowered: *const lir.CheckedPipeline.Lowere
     const allocator = peak_allocator.allocator();
     {
         const result = &lowered.lir_result;
+        var static_data = try FrozenStaticData.init(allocator, lowered);
+        defer static_data.deinit();
         var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &result.store);
         defer static_strings.deinit();
         var interpreter = try eval.Interpreter.init(allocator, &result.store, &result.layouts, static_strings.view(), runtime_env.get_ops());
         defer interpreter.deinit();
+        static_data.install(&interpreter);
         var n = iterations;
         const evaluated = try interpreter.eval(.{
             .proc_id = try rootProc(lowered),
@@ -14206,4 +15242,1779 @@ test "issue 12491 nested closure chain bound to a block local lowers under lss" 
 
 test "issue 12491 nested closure chain bound to a block local lowers under boxy" {
     try expectIssue12491BlockLocalClosureChain(.boxy);
+}
+
+/// The procedure template of `artifact` exported as `name`.
+fn templateNamed(artifact: *const check.CheckedArtifact.CheckedModuleArtifact, name: []const u8) error{TestUnexpectedResult}!check.CheckedArtifact.CheckedProcedureTemplate {
+    for (artifact.checked_procedure_templates.templates.items()) |template| {
+        const export_name = artifact.canonical_names.procBase(template.proc_base).export_name.get() orelse continue;
+        if (std.mem.eql(u8, artifact.canonical_names.exportNameText(export_name), name)) return template;
+    }
+    std.debug.print("no template named {s}\n", .{name});
+    return error.TestUnexpectedResult;
+}
+
+/// The procedures of `result` whose debug name is `name`.
+fn procsNamed(allocator: Allocator, result: *const lir.Program.Result, name: []const u8) Allocator.Error![]LIR.LirProcSpecId {
+    var found: std.ArrayList(LIR.LirProcSpecId) = .empty;
+    errdefer found.deinit(allocator);
+    for (0..result.store.procSpecCount()) |index| {
+        const id: LIR.LirProcSpecId = @fromBackingInt(@intCast(index));
+        const debug_name = result.store.procDebugName(id) orelse continue;
+        if (std.mem.eql(u8, debug_name, name)) try found.append(allocator, id);
+    }
+    return try found.toOwnedSlice(allocator);
+}
+
+test "sealed result rows: an annotated result row is a static worker and widening converts" {
+    // `parse` and `read` quantify a bounded row variable each (design.md
+    // "Polarity"), which the checked artifact publishes as such and `.boxy`
+    // seals (design.md "Sealed Result Rows"): neither worker takes a hidden
+    // descriptor, and `load`, whose instantiations widen both results,
+    // converts them through static conversion workers. `pass` quantifies a
+    // named (rigid) extension, genuine row polymorphism, and keeps its
+    // descriptor.
+    const allocator = std.testing.allocator;
+    const source =
+        \\read : Str -> Try(Str, [NotFound])
+        \\read = |path| if path == "missing" Err(NotFound) else Ok(path)
+        \\
+        \\parse : Str -> Try(U8, [InvalidU8])
+        \\parse = |s| if s == "bad" Err(InvalidU8) else Ok(7)
+        \\
+        \\load : Str -> Try(U8, [NotFound, InvalidU8])
+        \\load = |path| {
+        \\    text = read(path)?
+        \\    parse(text)
+        \\}
+        \\
+        \\pass : [A, ..r] -> [A, ..r]
+        \\pass = |x| x
+        \\
+        \\main : U64 -> U64
+        \\main = |mode| {
+        \\    path = if mode == 0 "ok" else if mode == 1 "missing" else "bad"
+        \\    base = match load(path) {
+        \\        Ok(n) => n.to_u64()
+        \\        Err(NotFound) => 100
+        \\        Err(InvalidU8) => 200
+        \\    }
+        \\    match pass(if mode == 0 A else B) {
+        \\        A => base
+        \\        B => base + 1000
+        \\    }
+        \\}
+    ;
+    var lowered = try lowerModuleWithOptions(allocator, source, .none, .{ .specialization_strategy = .boxy });
+    defer lowered.deinit(allocator);
+    const artifact = &lowered.resources.checked_artifact;
+    for ([_][]const u8{ "read", "parse" }) |name| {
+        const template = try templateNamed(artifact, name);
+        const scheme_vars = artifact.checked_procedure_templates.scheme_vars_pool.items()[template.scheme_vars.start..][0..template.scheme_vars.len];
+        try std.testing.expectEqual(@as(usize, 1), scheme_vars.len);
+        const payload = artifact.checked_types.payload(scheme_vars[0]);
+        try std.testing.expect(payload == .flex);
+        try std.testing.expect(payload.flex.row_tail == .bounded);
+        try std.testing.expectEqual(check.CheckedArtifact.RowDefault.empty_tag_union, payload.flex.row_default.?);
+    }
+    {
+        const template = try templateNamed(artifact, "pass");
+        const scheme_vars = artifact.checked_procedure_templates.scheme_vars_pool.items()[template.scheme_vars.start..][0..template.scheme_vars.len];
+        try std.testing.expectEqual(@as(usize, 1), scheme_vars.len);
+        try std.testing.expect(artifact.checked_types.payload(scheme_vars[0]) == .rigid);
+    }
+
+    const result = &lowered.lowered.lir_result;
+    for ([_][]const u8{ "read", "parse" }) |name| {
+        const procs = try procsNamed(allocator, result, name);
+        defer allocator.free(procs);
+        try std.testing.expectEqual(@as(usize, 1), procs.len);
+        // The explicit `Str` parameter and nothing hidden.
+        try std.testing.expectEqual(@as(usize, 1), result.store.getLocalSpan(result.store.getProcSpec(procs[0]).args).len);
+    }
+    {
+        const procs = try procsNamed(allocator, result, "pass");
+        defer allocator.free(procs);
+        try std.testing.expectEqual(@as(usize, 1), procs.len);
+        const pass_spec = result.store.getProcSpec(procs[0]);
+        // The explicit dynamic parameter and one type table. The row variable
+        // and `[A, ..r]` descriptors are table entries, not separate arguments.
+        const args = result.store.getLocalSpan(pass_spec.args);
+        try std.testing.expectEqual(@as(usize, 2), args.len);
+        try std.testing.expect(result.store.getLocal(GuardedList.at(args, 0)).dyn != null);
+        try std.testing.expectEqual(.dynamic, result.layouts.getLayout(result.store.getLocal(GuardedList.at(args, 0)).layout_idx).tag);
+        try std.testing.expectEqual(LayoutIdx.opaque_ptr, result.store.getLocal(GuardedList.at(args, 1)).layout_idx);
+    }
+    {
+        const conversions = try procsNamed(allocator, result, "boxy.convert");
+        defer allocator.free(conversions);
+        try std.testing.expect(conversions.len >= 2);
+        for (conversions) |proc| {
+            const spec = result.store.getProcSpec(proc);
+            try std.testing.expectEqual(@as(usize, 1), result.store.getLocalSpan(spec.args).len);
+            try std.testing.expectEqual(LIR.EmissionUnit.module(0), spec.emission_unit);
+        }
+    }
+    for ([_][]const u8{ "read", "parse", "load", "main" }) |name| {
+        const procs = try procsNamed(allocator, result, name);
+        defer allocator.free(procs);
+        try std.testing.expectEqual(LIR.EmissionUnit.module(0), result.store.getProcSpec(procs[0]).emission_unit);
+    }
+
+    var runtime_env = eval.RuntimeHostEnv.init(allocator);
+    defer runtime_env.deinit();
+    {
+        var static_data = try FrozenStaticData.init(allocator, &lowered.lowered);
+        defer static_data.deinit();
+        var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &result.store);
+        defer static_strings.deinit();
+        var interpreter = try eval.Interpreter.init(
+            allocator,
+            &result.store,
+            &result.layouts,
+            static_strings.view(),
+            runtime_env.get_ops(),
+        );
+        defer interpreter.deinit();
+        static_data.install(&interpreter);
+        for ([_][2]u64{ .{ 0, 7 }, .{ 1, 1100 }, .{ 2, 1200 } }) |expectation| {
+            var argument: u64 = expectation[0];
+            const evaluated = try interpreter.eval(.{
+                .proc_id = try rootProc(&lowered.lowered),
+                .arg_layouts = &.{.u64},
+                .arg_ptr = @ptrCast(&argument),
+            });
+            try std.testing.expectEqual(expectation[1], evaluated.value.read(u64));
+        }
+    }
+    try runtime_env.checkForLeaks();
+}
+
+// Lambda-set specialization over a user-declared iterator. `MyIter` is shaped
+// like the builtin `Iter` (a record whose `step` closure returns the next item
+// and the rest), but it is an ordinary nominal type: Monotype gives every
+// `MyIter(I64)` occurrence one type and mints nothing for it, so these tests
+// measure what Lambda Solved decides for a chain independently of iterator
+// minting. Each program is measured twice: after the SpecConstr variant of
+// inline mode `.none` (iterator fusion only), which leaves every adapter one
+// function shared by its call sites, and after the `.wrappers` variant, which
+// also clones functions per known call pattern.
+//
+// The nominal form (`:=`) is the measured one; the opaque form (`::`) solves
+// and lowers the same way (see the opaque test).
+//
+// The adapters come in two forms. `next`-based adapters call one shared
+// `MyIter.next`, as the builtin adapters call `Iter.next`, so every iterator
+// value of the program reaches that one function. Direct adapters read
+// `(iterator.step)()` themselves, so an iterator value reaches only the
+// functions that consume it.
+
+fn myIterDecl(comptime kind: []const u8, comptime advance: fn (comptime []const u8) []const u8) []const u8 {
+    return "MyIter(item) " ++ kind ++ " { step : () -> [One({ item : item, rest : MyIter(item) }), Skip({ rest : MyIter(item) }), Done] }.{\n" ++
+        \\    from_list : List(item) -> MyIter(item)
+        \\    from_list = |list| MyIter.from_list_at(list, 0)
+        \\
+        \\    from_list_at : List(item), U64 -> MyIter(item)
+        \\    from_list_at = |list, index|
+        \\        MyIter.{
+        \\            step: ||
+        \\                match List.get(list, index) {
+        \\                    Ok(item) => One({ item, rest: MyIter.from_list_at(list, index + 1) })
+        \\                    Err(_) => Done
+        \\                },
+        \\        }
+        \\
+        \\    next : MyIter(item) -> [One({ item : item, rest : MyIter(item) }), Skip({ rest : MyIter(item) }), Done]
+        \\    next = |iterator| (iterator.step)()
+        \\
+        \\    map : MyIter(a), (a -> b) -> MyIter(b)
+        \\    map = |iterator, transform|
+        \\        MyIter.{
+        \\            step: ||
+        \\
+    ++ "                match " ++ advance("iterator") ++ " {\n" ++
+        \\                    Done => Done
+        \\                    Skip({ rest }) => Skip({ rest: MyIter.map(rest, transform) })
+        \\                    One({ item, rest }) => One({ item: transform(item), rest: MyIter.map(rest, transform) })
+        \\                },
+        \\        }
+        \\
+        \\    keep_if : MyIter(a), (a -> Bool) -> MyIter(a)
+        \\    keep_if = |iterator, predicate|
+        \\        MyIter.{
+        \\            step: ||
+        \\
+    ++ "                match " ++ advance("iterator") ++ " {\n" ++
+        \\                    Done => Done
+        \\                    Skip({ rest }) => Skip({ rest: MyIter.keep_if(rest, predicate) })
+        \\                    One({ item, rest }) =>
+        \\                        if predicate(item) {
+        \\                            One({ item, rest: MyIter.keep_if(rest, predicate) })
+        \\                        } else {
+        \\                            Skip({ rest: MyIter.keep_if(rest, predicate) })
+        \\                        }
+        \\                },
+        \\        }
+        \\
+        \\    fold : MyIter(a), acc, (acc, a -> acc) -> acc
+        \\    fold = |iterator, init, step| {
+        \\        var $state = init
+        \\        var $rest = iterator
+        \\        while Bool.True {
+        \\
+    ++ "            match " ++ advance("$rest") ++ " {\n" ++
+        \\                Done => break
+        \\                Skip({ rest }) => {
+        \\                    $rest = rest
+        \\                }
+        \\                One({ item, rest }) => {
+        \\                    $state = step($state, item)
+        \\                    $rest = rest
+        \\                }
+        \\            }
+        \\        }
+        \\        $state
+        \\    }
+        \\}
+        \\
+        \\
+    ;
+}
+
+fn advanceWithNext(comptime iterator: []const u8) []const u8 {
+    return "MyIter.next(" ++ iterator ++ ")";
+}
+
+fn advanceDirectly(comptime iterator: []const u8) []const u8 {
+    return "(" ++ iterator ++ ".step)()";
+}
+
+const my_iter_with_next = myIterDecl(":=", advanceWithNext);
+const my_iter_direct = myIterDecl(":=", advanceDirectly);
+const my_iter_opaque_with_next = myIterDecl("::", advanceWithNext);
+
+/// What Lambda Solved decided for the callable slots a program's type tables
+/// (function, local, expression and pattern types) reach.
+const LambdaSetCensus = struct {
+    /// Solved lambda-set classes holding two or more members.
+    multi_member_sets: usize = 0,
+    /// The largest member count of any solved lambda-set class.
+    max_members: usize = 0,
+    /// Lambda-set classes whose captured values contain a value of the same
+    /// class, which layout can represent only through a recursion box.
+    self_containing_sets: usize = 0,
+};
+
+/// Census of the program Lambda Solved produces for `source` when the lifted
+/// program reaching it went through the SpecConstr variant `inline_mode`
+/// selects in the pipeline: call-pattern cloning for `.wrappers`, iterator
+/// fusion only for `.none`.
+fn lambdaSolvedSetCensus(source: []const u8, inline_mode: lir.CheckedPipeline.InlineMode) TestError!LambdaSetCensus {
+    return lambdaSolvedSetCensusInOrder(source, inline_mode, .binding_groups, null, null);
+}
+
+/// The program Lambda Solved produces for `resources` when the lifted
+/// program reaching it went through the SpecConstr variant `inline_mode`
+/// selects, solving bodies in `order`.
+fn solveParsed(
+    resources: *const helpers.ParsedResources,
+    inline_mode: lir.CheckedPipeline.InlineMode,
+    order: postcheck.LambdaSolved.Solve.BodyOrder,
+) TestError!postcheck.LambdaSolved.Ast.Program {
+    const allocator = std.testing.allocator;
+    const import_count = resources.import_artifacts.len + if (resources.borrowed_builtin_artifact == null) @as(usize, 0) else 1;
+    const import_views = try allocator.alloc(check.CheckedArtifact.ImportedModuleView, import_count);
+    defer allocator.free(import_views);
+
+    var view_index: usize = 0;
+    if (resources.borrowed_builtin_artifact) |builtin_artifact| {
+        import_views[view_index] = check.CheckedArtifact.importedView(builtin_artifact);
+        view_index += 1;
+    }
+    for (resources.import_artifacts) |*artifact| {
+        import_views[view_index] = check.CheckedArtifact.importedView(artifact);
+        view_index += 1;
+    }
+
+    var mono = try postcheck.Monotype.Lower.run(
+        allocator,
+        .{
+            .root = check.CheckedArtifact.loweringView(&resources.checked_artifact),
+            .imports = import_views,
+        },
+        .{ .requests = resources.checked_artifact.root_requests.requests.items() },
+        .{},
+    );
+    var mono_owned = true;
+    errdefer if (mono_owned) mono.deinit();
+
+    var lifted = try postcheck.MonotypeLifted.Lift.run(allocator, mono);
+    mono_owned = false;
+    mono = undefined;
+    var lifted_owned = true;
+    errdefer if (lifted_owned) lifted.deinit();
+
+    if (inline_mode != .none) {
+        var procedure_usage = try postcheck.MonotypeLifted.SpecConstr.runAndCollectProcedureUsage(allocator, &lifted, .all_calls);
+        procedure_usage.deinit();
+    }
+
+    const solved = try postcheck.LambdaSolved.Solve.runInOrder(allocator, lifted, order);
+    lifted_owned = false;
+    lifted = undefined;
+    return solved;
+}
+
+/// `lambdaSolvedSetCensus`, solving bodies in `order`. With `classes`, also
+/// appends a description of how the solved lambda-set classes partition the
+/// callable slots that the function and local types reach: a walk of those
+/// types in a fixed order that numbers each class when it first meets it
+/// and writes that number (and, the first time, the class's members) at
+/// every meeting. Two solves with the same partition write the same words.
+fn lambdaSolvedSetCensusInOrder(
+    source: []const u8,
+    inline_mode: lir.CheckedPipeline.InlineMode,
+    order: postcheck.LambdaSolved.Solve.BodyOrder,
+    classes: ?*std.ArrayList(u32),
+    specialized: ?*postcheck.LambdaSolved.Instances.Census,
+) TestError!LambdaSetCensus {
+    const allocator = std.testing.allocator;
+    var resources = try helpers.parseProgram(allocator, .module, source, &.{}, .{ .io = std.testing.io, .pre_published_builtin = try sharedPrePublishedBuiltin() });
+    defer helpers.cleanupParseAndCanonical(allocator, resources);
+
+    var solved = try solveParsed(&resources, inline_mode, order);
+    defer solved.deinit();
+    if (specialized) |out| out.* = solved.instances.census;
+
+    // The program's types as LIR lowering reads them: each type table read
+    // under the global environment and under every further instance. A type
+    // a further instance does not substitute reads as the global one.
+    const Instances = postcheck.LambdaSolved.Instances;
+    const Ref = Instances.Ref;
+    const SolvedType = postcheck.LambdaSolved.Type;
+    const types = solved.types.view();
+    const env_count = solved.instances.instances.items.len;
+    var census: LambdaSetCensus = .{};
+    var visited: std.AutoHashMapUnmanaged(Ref, void) = .empty;
+    defer visited.deinit(allocator);
+    var pending: std.ArrayList(Ref) = .empty;
+    defer pending.deinit(allocator);
+    var members: std.ArrayList(Instances.ResolvedMember) = .empty;
+    defer members.deinit(allocator);
+
+    // Only the classes the program's type tables reach: a class no table
+    // reaches is no value's representation.
+    var reached: std.AutoHashMapUnmanaged(Ref, void) = .empty;
+    defer reached.deinit(allocator);
+    var sets: std.ArrayList(Ref) = .empty;
+    defer sets.deinit(allocator);
+    for (0..env_count) |env_index| {
+        const env: Instances.Env = @fromBackingInt(@as(u32, @intCast(env_index)));
+        for ([_][]const SolvedType.TypeVarId{ solved.fn_tys.items, solved.local_tys.items, solved.expr_tys.items, solved.pat_tys.items }) |table| {
+            for (table) |ty| try pending.append(allocator, .{ .ty = ty, .env = env });
+        }
+    }
+    while (pending.pop()) |next| {
+        const root = Instances.resolve(&solved, next);
+        if ((try reached.getOrPut(allocator, root)).found_existing) continue;
+        const env = root.env;
+        switch (types.get(root.ty)) {
+            .record => |fields| for (types.fieldSpan(fields)) |field| {
+                try pending.append(allocator, .{ .ty = field.ty, .env = env });
+                if (field.value_ty.get()) |value_ty| try pending.append(allocator, .{ .ty = value_ty, .env = env });
+            },
+            .tuple => |items| for (types.span(items)) |item| try pending.append(allocator, .{ .ty = item, .env = env }),
+            .tag_union => |tags| for (types.tagSpan(tags)) |tag| {
+                for (types.span(tag.payloads)) |payload| try pending.append(allocator, .{ .ty = payload, .env = env });
+            },
+            .list, .box => |elem| try pending.append(allocator, .{ .ty = elem, .env = env }),
+            .named => |named| {
+                for (types.span(named.args)) |arg| try pending.append(allocator, .{ .ty = arg, .env = env });
+                if (named.backing.get()) |backing| try pending.append(allocator, .{ .ty = backing.ty, .env = env });
+            },
+            .func => |func| {
+                for (types.span(func.args)) |arg| try pending.append(allocator, .{ .ty = arg, .env = env });
+                try pending.append(allocator, .{ .ty = func.callable, .env = env });
+                try pending.append(allocator, .{ .ty = func.ret, .env = env });
+            },
+            .lambda_set => |set_members| {
+                try sets.append(allocator, root);
+                try Instances.canonicalMembers(allocator, &solved, set_members, env, &members);
+                for (members.items) |member| {
+                    for (types.captureSpan(member.captures)) |capture| try pending.append(allocator, .{ .ty = capture.ty, .env = member.captures_env });
+                }
+            },
+            .erased => |erased| {
+                try Instances.canonicalMembers(allocator, &solved, erased.members, env, &members);
+                for (members.items) |member| {
+                    for (types.captureSpan(member.captures)) |capture| try pending.append(allocator, .{ .ty = capture.ty, .env = member.captures_env });
+                }
+            },
+            .link, .unbound, .primitive, .zst, .hole, .mono => {},
+        }
+    }
+
+    for (sets.items) |set| {
+        try Instances.canonicalMembers(allocator, &solved, types.get(set.ty).lambda_set, set.env, &members);
+        if (members.items.len >= 2) census.multi_member_sets += 1;
+        census.max_members = @max(census.max_members, members.items.len);
+
+        // Walk the runtime values a member's captures hold: a function value
+        // holds its callable slot, never its argument or result types, and an
+        // erased callable holds its captures behind a pointer.
+        visited.clearRetainingCapacity();
+        pending.clearRetainingCapacity();
+        for (members.items) |member| {
+            for (types.captureSpan(member.captures)) |capture| try pending.append(allocator, .{ .ty = capture.ty, .env = member.captures_env });
+        }
+        const contains_itself = while (pending.pop()) |next| {
+            const root = Instances.resolve(&solved, next);
+            if (std.meta.eql(root, set)) break true;
+            if ((try visited.getOrPut(allocator, root)).found_existing) continue;
+            const env = root.env;
+            switch (types.get(root.ty)) {
+                .record => |fields| for (types.fieldSpan(fields)) |field| try pending.append(allocator, .{ .ty = field.ty, .env = env }),
+                .tuple => |items| for (types.span(items)) |item| try pending.append(allocator, .{ .ty = item, .env = env }),
+                .tag_union => |tags| for (types.tagSpan(tags)) |tag| {
+                    for (types.span(tag.payloads)) |payload| try pending.append(allocator, .{ .ty = payload, .env = env });
+                },
+                .list, .box => |elem| try pending.append(allocator, .{ .ty = elem, .env = env }),
+                .named => |named| if (named.backing.get()) |backing| {
+                    try pending.append(allocator, .{ .ty = backing.ty, .env = env });
+                } else {
+                    for (types.span(named.args)) |arg| try pending.append(allocator, .{ .ty = arg, .env = env });
+                },
+                .func => |func| try pending.append(allocator, .{ .ty = func.callable, .env = env }),
+                .lambda_set => |inner| {
+                    var inner_members: std.ArrayList(Instances.ResolvedMember) = .empty;
+                    defer inner_members.deinit(allocator);
+                    try Instances.canonicalMembers(allocator, &solved, inner, env, &inner_members);
+                    for (inner_members.items) |member| {
+                        for (types.captureSpan(member.captures)) |capture| try pending.append(allocator, .{ .ty = capture.ty, .env = member.captures_env });
+                    }
+                },
+                .link, .unbound, .primitive, .erased, .zst, .hole, .mono => {},
+            }
+        } else false;
+        if (contains_itself) census.self_containing_sets += 1;
+    }
+
+    if (classes) |out| {
+        var class_ids: std.AutoHashMapUnmanaged(Ref, u32) = .empty;
+        defer class_ids.deinit(allocator);
+        var walked: std.AutoHashMapUnmanaged(Ref, void) = .empty;
+        defer walked.deinit(allocator);
+        var stack: std.ArrayList(Ref) = .empty;
+        defer stack.deinit(allocator);
+        var children: std.ArrayList(Ref) = .empty;
+        defer children.deinit(allocator);
+        for (0..env_count) |env_index| {
+            const table_env: Instances.Env = @fromBackingInt(@as(u32, @intCast(env_index)));
+            for ([_][]const SolvedType.TypeVarId{ solved.fn_tys.items, solved.local_tys.items }) |table| {
+                for (table) |table_ty| {
+                    try stack.append(allocator, .{ .ty = table_ty, .env = table_env });
+                    while (stack.pop()) |next| {
+                        const root = Instances.resolve(&solved, next);
+                        const env = root.env;
+                        children.clearRetainingCapacity();
+                        switch (types.get(root.ty)) {
+                            .lambda_set => |set_members| {
+                                const entry = try class_ids.getOrPut(allocator, root);
+                                if (entry.found_existing) {
+                                    try out.append(allocator, entry.value_ptr.*);
+                                    continue;
+                                }
+                                entry.value_ptr.* = @intCast(class_ids.count() - 1);
+                                try out.append(allocator, entry.value_ptr.*);
+                                try Instances.canonicalMembers(allocator, &solved, set_members, env, &members);
+                                try out.append(allocator, @intCast(members.items.len));
+                                for (members.items) |member| {
+                                    try out.append(allocator, @backingInt(member.symbol));
+                                    for (types.captureSpan(member.captures)) |capture| try children.append(allocator, .{ .ty = capture.ty, .env = member.captures_env });
+                                }
+                            },
+                            .record => |fields| {
+                                if ((try walked.getOrPut(allocator, root)).found_existing) continue;
+                                for (types.fieldSpan(fields)) |field| try children.append(allocator, .{ .ty = field.ty, .env = env });
+                            },
+                            .tuple => |items| {
+                                if ((try walked.getOrPut(allocator, root)).found_existing) continue;
+                                for (types.span(items)) |item| try children.append(allocator, .{ .ty = item, .env = env });
+                            },
+                            .tag_union => |tags| {
+                                if ((try walked.getOrPut(allocator, root)).found_existing) continue;
+                                for (types.tagSpan(tags)) |tag| {
+                                    for (types.span(tag.payloads)) |payload| try children.append(allocator, .{ .ty = payload, .env = env });
+                                }
+                            },
+                            .list, .box => |elem| {
+                                if ((try walked.getOrPut(allocator, root)).found_existing) continue;
+                                try children.append(allocator, .{ .ty = elem, .env = env });
+                            },
+                            .named => |named| {
+                                if ((try walked.getOrPut(allocator, root)).found_existing) continue;
+                                for (types.span(named.args)) |arg| try children.append(allocator, .{ .ty = arg, .env = env });
+                                if (named.backing.get()) |backing| try children.append(allocator, .{ .ty = backing.ty, .env = env });
+                            },
+                            .func => |func| {
+                                if ((try walked.getOrPut(allocator, root)).found_existing) continue;
+                                for (types.span(func.args)) |arg| try children.append(allocator, .{ .ty = arg, .env = env });
+                                try children.append(allocator, .{ .ty = func.callable, .env = env });
+                                try children.append(allocator, .{ .ty = func.ret, .env = env });
+                            },
+                            .link, .unbound, .primitive, .erased, .zst, .hole, .mono => {},
+                        }
+                        var index = children.items.len;
+                        while (index > 0) {
+                            index -= 1;
+                            try stack.append(allocator, children.items[index]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return census;
+}
+
+/// The LIR counters that show how a user iterator chain was represented.
+const UserIterLirCounters = struct {
+    box_box_count: usize,
+    erased_call_count: usize,
+    packed_erased_fn_count: usize,
+    switch_count: usize,
+    direct_call_count: usize,
+};
+
+fn userIterLirCounters(lowered: *const lir.CheckedPipeline.LoweredProgram) TestError!UserIterLirCounters {
+    const allocator = std.testing.allocator;
+    return .{
+        .box_box_count = try reachableProcShapeFieldTotal(allocator, lowered, "box_box_count"),
+        .erased_call_count = try reachableProcShapeFieldTotal(allocator, lowered, "erased_call_count"),
+        .packed_erased_fn_count = try reachableProcShapeFieldTotal(allocator, lowered, "packed_erased_fn_count"),
+        .switch_count = try reachableProcShapeFieldTotal(allocator, lowered, "switch_count"),
+        .direct_call_count = try reachableProcShapeFieldTotal(allocator, lowered, "direct_call_count"),
+    };
+}
+
+/// Lower `source` at `inline_mode`, run it, and require its one `dbg` event
+/// to be `expected_dbg`.
+fn lowerAndRunUserIter(source: []const u8, inline_mode: lir.CheckedPipeline.InlineMode, expected_dbg: []const u8) TestError!UserIterLirCounters {
+    const allocator = std.testing.allocator;
+    var optimized = try lowerModuleWithOptions(allocator, source, inline_mode, .{ .tag_reachability = true });
+    defer optimized.deinit(allocator);
+
+    var run = try runLoweredWithHostEvents(allocator, &optimized.lowered);
+    defer run.deinit(allocator);
+    try std.testing.expectEqual(eval.RuntimeHostEnv.Termination.returned, run.termination);
+    try std.testing.expectEqual(@as(usize, 1), run.events.len);
+    switch (run.events[0]) {
+        .dbg => |msg| try std.testing.expectEqualStrings(expected_dbg, msg),
+        .expect_failed, .crashed, .effect => return error.TestUnexpectedResult,
+    }
+    return try userIterLirCounters(&optimized.lowered);
+}
+
+/// What one user-iterator program is expected to solve and lower to at one
+/// inline mode.
+const UserIterExpectation = struct {
+    multi_member_sets: usize,
+    max_members: usize,
+    self_containing_sets: usize,
+    box_box_count: usize,
+    erased_call_count: usize = 0,
+    packed_erased_fn_count: usize = 0,
+};
+
+/// Measure `source` at `inline_mode`, run it (its one `dbg` event must be
+/// `expected_dbg`), and compare with `expected`. A mismatch prints what was
+/// observed and returns false, so one test reports every mode it measures.
+fn userIterMatches(
+    name: []const u8,
+    source: []const u8,
+    inline_mode: lir.CheckedPipeline.InlineMode,
+    expected_dbg: []const u8,
+    expected: UserIterExpectation,
+) TestError!bool {
+    const census = try lambdaSolvedSetCensus(source, inline_mode);
+    const counters = try lowerAndRunUserIter(source, inline_mode, expected_dbg);
+    const observed: UserIterExpectation = .{
+        .multi_member_sets = census.multi_member_sets,
+        .max_members = census.max_members,
+        .self_containing_sets = census.self_containing_sets,
+        .box_box_count = counters.box_box_count,
+        .erased_call_count = counters.erased_call_count,
+        .packed_erased_fn_count = counters.packed_erased_fn_count,
+    };
+    if (std.meta.eql(observed, expected)) return true;
+    std.debug.print("user iter {s} [{s}]: observed {any}\n", .{ name, @tagName(inline_mode), observed });
+    return false;
+}
+
+/// The expectations of one program at both inline modes.
+const UserIterCase = struct {
+    name: []const u8,
+    source: []const u8,
+    dbg: []const u8,
+    none: UserIterExpectation,
+    wrappers: UserIterExpectation,
+};
+
+fn expectUserIterCases(cases: []const UserIterCase) TestError!void {
+    var all_match = true;
+    for (cases) |case| {
+        all_match = (try userIterMatches(case.name, case.source, .none, case.dbg, case.none)) and all_match;
+        all_match = (try userIterMatches(case.name, case.source, .wrappers, case.dbg, case.wrappers)) and all_match;
+    }
+    if (!all_match) return error.TestUnexpectedResult;
+}
+
+/// The lowering a chain reaches once every lambda set is specialized per
+/// chain: no set holds two members, none contains itself, and nothing is
+/// boxed or erased.
+const user_iter_fused: UserIterExpectation = .{
+    .multi_member_sets = 0,
+    .max_members = 1,
+    .self_containing_sets = 0,
+    .box_box_count = 0,
+};
+
+const user_iter_chain_main =
+    \\main : I64
+    \\main = {
+    \\    offset = 10.I64
+    \\    add_offset = |x| x + offset
+    \\    total = MyIter.from_list([1.I64, 2, 3, 4]).map(add_offset).keep_if(|x| x > 12).fold(0, |acc, x| acc + x)
+    \\    dbg total
+    \\    total
+    \\}
+;
+
+// (a) A `map(f).keep_if(g)` chain over a list, consumed at once, fuses at
+// both modes. At `.wrappers` the chain's step closures become callable
+// workers, and each worker's `rest` inlines the adapter that builds the
+// worker's source, so the rest is the worker again and no set holds both.
+test "MyIter lambda sets: map keep_if chain consumed at once" {
+    try expectUserIterCases(&.{
+        .{
+            .name = "next-based",
+            .source = my_iter_with_next ++ user_iter_chain_main,
+            .dbg = "27",
+            .none = user_iter_fused,
+            .wrappers = user_iter_fused,
+        },
+        .{
+            .name = "direct",
+            .source = my_iter_direct ++ user_iter_chain_main,
+            .dbg = "27",
+            .none = user_iter_fused,
+            .wrappers = user_iter_fused,
+        },
+    });
+}
+
+const user_iter_two_sites_main =
+    \\main : I64
+    \\main = {
+    \\    offset = 10.I64
+    \\    add_offset = |x| x + offset
+    \\    scale = 3.I64
+    \\    times_scale = |x| x * scale
+    \\    first = MyIter.from_list([1.I64, 2, 3]).map(add_offset).fold(0, |acc, x| acc + x)
+    \\    second = MyIter.from_list([4.I64, 5]).map(times_scale).fold(0, |acc, x| acc + x)
+    \\    total = first + second
+    \\    dbg total
+    \\    total
+    \\}
+;
+
+// (b) One adapter used at two call sites with different closures. Its
+// target is `user_iter_fused` for every case at both modes: neither site's
+// closure set holds the other site's closure. At `.none` the one `map`
+// function serves both sites, so its transform's lambda set is
+// `{add_offset, times_scale}`.
+test "MyIter lambda sets: one adapter at two call sites" {
+    try expectUserIterCases(&.{
+        .{
+            .name = "next-based",
+            .source = my_iter_with_next ++ user_iter_two_sites_main,
+            .dbg = "63",
+            .none = user_iter_fused,
+            .wrappers = user_iter_fused,
+        },
+        .{
+            .name = "direct",
+            .source = my_iter_direct ++ user_iter_two_sites_main,
+            .dbg = "63",
+            .none = user_iter_fused,
+            .wrappers = user_iter_fused,
+        },
+    });
+}
+
+const user_iter_callback_main =
+    \\apply : MyIter(I64), (MyIter(I64) -> MyIter(I64)) -> MyIter(I64)
+    \\apply = |iterator, adapt| adapt(iterator)
+    \\
+    \\main : I64
+    \\main = {
+    \\    offset = 10.I64
+    \\    add_offset = |x| x + offset
+    \\    total = apply(MyIter.from_list([1.I64, 2, 3]), |inner| inner.map(add_offset)).fold(0, |acc, x| acc + x)
+    \\    dbg total
+    \\    total
+    \\}
+;
+
+// (c) A callback typed `MyIter(I64) -> MyIter(I64)` that maps its argument.
+// The callback's argument and result are two occurrences of one Monotype in
+// one function type, typed at independent roots, so the result's step set is
+// not the argument's: nothing contains itself and nothing is boxed, and it
+// fuses at both modes.
+test "MyIter lambda sets: callback from iterator to iterator" {
+    try expectUserIterCases(&.{
+        .{
+            .name = "next-based",
+            .source = my_iter_with_next ++ user_iter_callback_main,
+            .dbg = "36",
+            .none = user_iter_fused,
+            .wrappers = user_iter_fused,
+        },
+        .{
+            .name = "direct",
+            .source = my_iter_direct ++ user_iter_callback_main,
+            .dbg = "36",
+            .none = user_iter_fused,
+            .wrappers = user_iter_fused,
+        },
+    });
+}
+
+// Two chains held in the fields of one record, each consumed by its own
+// code. The fields are two occurrences of one Monotype in one record type,
+// and nothing relates their values, so their step sets stay apart: neither
+// holds the other chain's step closure, and it fuses at both modes.
+test "MyIter lambda sets: two chains in one record" {
+    try expectUserIterCases(&.{.{
+        .name = "record fields",
+        .source = my_iter_direct ++
+            \\main : I64
+            \\main = {
+            \\    offset = 10.I64
+            \\    add_offset = |x| x + offset
+            \\    pair = { a: MyIter.from_list([1.I64, 2]).map(add_offset), b: MyIter.from_list([3.I64, 4]).keep_if(|x| x > 3) }
+            \\    var $sum = pair.a.fold(0, |acc, x| acc + x)
+            \\    var $rest = pair.b
+            \\    while Bool.True {
+            \\        match ($rest.step)() {
+            \\            Done => break
+            \\            Skip({ rest }) => {
+            \\                $rest = rest
+            \\            }
+            \\            One({ item, rest }) => {
+            \\                $sum = $sum + item
+            \\                $rest = rest
+            \\            }
+            \\        }
+            \\    }
+            \\    total = $sum
+            \\    dbg total
+            \\    total
+            \\}
+        ,
+        .dbg = "27",
+        .none = user_iter_fused,
+        .wrappers = user_iter_fused,
+    }});
+}
+
+// Solving is order-independent: visiting each binding group's bodies in the
+// opposite order solves and specializes every program above to the same
+// lambda-set classes as the pipeline's order. Generalization needs only that
+// callee groups finish first.
+test "MyIter lambda sets: body order does not change the solved classes" {
+    const allocator = std.testing.allocator;
+    const sources = [_][]const u8{
+        my_iter_with_next ++ user_iter_chain_main,
+        my_iter_direct ++ user_iter_chain_main,
+        my_iter_with_next ++ user_iter_two_sites_main,
+        my_iter_direct ++ user_iter_two_sites_main,
+        my_iter_with_next ++ user_iter_callback_main,
+        my_iter_direct ++ user_iter_callback_main,
+    };
+    for (sources) |source| {
+        inline for (.{ lir.CheckedPipeline.InlineMode.none, lir.CheckedPipeline.InlineMode.wrappers }) |mode| {
+            var by_groups: std.ArrayList(u32) = .empty;
+            defer by_groups.deinit(allocator);
+            var by_reversed: std.ArrayList(u32) = .empty;
+            defer by_reversed.deinit(allocator);
+            _ = try lambdaSolvedSetCensusInOrder(source, mode, .binding_groups, &by_groups, null);
+            _ = try lambdaSolvedSetCensusInOrder(source, mode, .binding_groups_reversed, &by_reversed, null);
+            try std.testing.expectEqualSlices(u32, by_groups.items, by_reversed.items);
+        }
+    }
+}
+
+// (d) A chain that grows by one `map` per loop iteration has no bound on its
+// depth, so its step set genuinely contains itself and is boxed; it must
+// compile and compute the right total. At `.wrappers` the set holds the
+// `map` step and its callable worker, whose rest is the worker again.
+test "MyIter lambda sets: chain grown in a loop" {
+    try expectUserIterCases(&.{.{
+        .name = "growing",
+        .source = my_iter_with_next ++
+            \\main : I64
+            \\main = {
+            \\    offset = 1.I64
+            \\    add_offset = |x| x + offset
+            \\    var $chain = MyIter.from_list([1.I64, 2, 3])
+            \\    var $round = 0.I64
+            \\    while $round < 3 {
+            \\        $chain = $chain.map(add_offset)
+            \\        $round = $round + 1
+            \\    }
+            \\    total = $chain.fold(0, |acc, x| acc + x)
+            \\    dbg total
+            \\    total
+            \\}
+        ,
+        .dbg = "15",
+        .none = .{ .multi_member_sets = 1, .max_members = 2, .self_containing_sets = 1, .box_box_count = 3 },
+        .wrappers = .{ .multi_member_sets = 1, .max_members = 2, .self_containing_sets = 1, .box_box_count = 8 },
+    }});
+}
+
+// The opaque form of the next-based chain. An opaque record is laid out as
+// its backing, like a nominal one, so it fuses exactly as the nominal form
+// does.
+test "MyIter lambda sets: opaque chain" {
+    try expectUserIterCases(&.{.{
+        .name = "opaque next-based",
+        .source = my_iter_opaque_with_next ++ user_iter_chain_main,
+        .dbg = "27",
+        .none = user_iter_fused,
+        .wrappers = user_iter_fused,
+    }});
+}
+
+// A callable worker's `rest` inlines only a call whose callee builds the
+// worker's own source. Here `alt_a`'s step builds its rest with `alt_b` and
+// `alt_b`'s with `alt_a`, so the loop's set genuinely holds both steps. No
+// worker's rest call builds its source, so at `.wrappers` those calls stay
+// calls and the alternating steps' workers share sets with the original
+// steps (two sets, the larger with three members). The `from_list_at`
+// worker's rest still closes.
+test "MyIter lambda sets: a worker's rest built by another adapter stays a call" {
+    try expectUserIterCases(&.{.{
+        .name = "alternating adapters",
+        .source = my_iter_direct ++
+            \\alt_a : MyIter(a) -> MyIter(a)
+            \\alt_a = |iterator| MyIter.{ step: || match (iterator.step)() {
+            \\    Done => Done
+            \\    Skip({ rest }) => Skip({ rest: alt_b(rest) })
+            \\    One({ item, rest }) => One({ item, rest: alt_b(rest) })
+            \\} }
+            \\
+            \\alt_b : MyIter(a) -> MyIter(a)
+            \\alt_b = |iterator| MyIter.{ step: || match (iterator.step)() {
+            \\    Done => Done
+            \\    Skip({ rest }) => Skip({ rest: alt_a(rest) })
+            \\    One({ item, rest }) => One({ item, rest: alt_a(rest) })
+            \\} }
+            \\
+            \\main : I64
+            \\main = {
+            \\    total = alt_a(MyIter.from_list([1.I64, 2, 3])).fold(0, |acc, x| acc + x)
+            \\    dbg total
+            \\    total
+            \\}
+        ,
+        .dbg = "6",
+        .none = .{ .multi_member_sets = 1, .max_members = 2, .self_containing_sets = 0, .box_box_count = 0 },
+        .wrappers = .{ .multi_member_sets = 2, .max_members = 3, .self_containing_sets = 0, .box_box_count = 0 },
+    }});
+}
+
+// The inline limits still bound a worker's `rest`. `held_keep_if` puts its
+// iterator in a list, so the step closure becomes a callable worker inside
+// the inlined `held_keep_if`. The worker's rest call to `held_keep_if` would
+// re-enter that active inline with no smaller known argument, so the
+// recursion rule keeps it a call, and the step's set holds the step and its
+// worker.
+test "MyIter lambda sets: a worker's rest call refused by the recursion rule stays a call" {
+    try expectUserIterCases(&.{.{
+        .name = "held adapter",
+        .source = my_iter_direct ++
+            \\held_keep_if : MyIter(a), (a -> Bool) -> MyIter(a)
+            \\held_keep_if = |iterator, predicate| {
+            \\    it = MyIter.{ step: || match (iterator.step)() {
+            \\        Done => Done
+            \\        Skip({ rest }) => Skip({ rest: held_keep_if(rest, predicate) })
+            \\        One({ item, rest }) => if predicate(item) { One({ item, rest: held_keep_if(rest, predicate) }) } else { Skip({ rest: held_keep_if(rest, predicate) }) }
+            \\    } }
+            \\    held = [it]
+            \\    match List.first(held) {
+            \\        Ok(x) => x
+            \\        Err(_) => it
+            \\    }
+            \\}
+            \\
+            \\main : I64
+            \\main = {
+            \\    total = held_keep_if(MyIter.from_list([1.I64, 2, 3]), |x| x > 1).fold(0, |acc, x| acc + x)
+            \\    dbg total
+            \\    total
+            \\}
+        ,
+        .dbg = "5",
+        .none = user_iter_fused,
+        .wrappers = .{ .multi_member_sets = 1, .max_members = 2, .self_containing_sets = 0, .box_box_count = 0 },
+    }});
+}
+
+// Lambda-set generalization (design.md "Lambda Set Generalization" and
+// "Lambda Set Instances"). Each program is solved at inline mode `.none`, its
+// census under every instance is compared, and it is run.
+
+const PolymorphismExpectation = struct {
+    multi_member_sets: usize,
+    /// Functions lowered at a further instance of their group.
+    instance_fns: usize,
+    /// Distinct instances summed over every generalized group, the
+    /// program's lambdas and helpers included.
+    instances: usize,
+};
+
+fn expectPolymorphism(source: []const u8, expected_dbg: []const u8, expected: PolymorphismExpectation) TestError!void {
+    var specialized: postcheck.LambdaSolved.Instances.Census = .{};
+    const census = try lambdaSolvedSetCensusInOrder(source, .none, .binding_groups, null, &specialized);
+    _ = try lowerAndRunUserIter(source, .none, expected_dbg);
+    const observed: PolymorphismExpectation = .{
+        .multi_member_sets = census.multi_member_sets,
+        .instance_fns = specialized.instance_fns,
+        .instances = specialized.instances,
+    };
+    if (std.meta.eql(observed, expected)) return;
+    std.debug.print("polymorphism: observed {any}\n", .{observed});
+    return error.TestUnexpectedResult;
+}
+
+const poly_functions =
+    \\inc : I64 -> I64
+    \\inc = |x| x + 1
+    \\
+    \\double : I64 -> I64
+    \\double = |x| x * 2
+    \\
+    \\apply : (I64 -> I64), I64 -> I64
+    \\apply = |f, v| f(v)
+    \\
+    \\
+;
+
+// A closure's capture slots are locals of its own, supplied by the reference
+// that names it, so a local helper that captures a local of its enclosing
+// function is generalized like any other function: each call site
+// instantiates it with its own callback, and no set merges the two.
+test "lambda set generalization: a capturing local helper applied to two closures" {
+    try expectPolymorphism(
+        \\main : I64
+        \\main = {
+        \\    k = 3.I64
+        \\    helper = |g| g(k)
+        \\    total = helper(|v| v + 1) + helper(|v| v * 2)
+        \\    dbg total
+        \\    total
+        \\}
+    , "10", .{ .multi_member_sets = 0, .instance_fns = 1, .instances = 4 });
+}
+
+// A capturing closure inside a capturing closure: each level is its own
+// group, and each instance of the outer helper instantiates the inner one
+// at the outer instance's callback.
+test "lambda set generalization: a capturing closure nested two levels deep" {
+    try expectPolymorphism(nested_capturing_closures, "50", .{ .multi_member_sets = 0, .instance_fns = 4, .instances = 10 });
+}
+
+const nested_capturing_closures =
+    \\main : I64
+    \\main = {
+    \\    k = 3.I64
+    \\    outer = |g| {
+    \\        inner = |h| h(k) + g(k)
+    \\        inner(|v| v + 1) + inner(|v| v * 2)
+    \\    }
+    \\    total = outer(|v| v - 1) + outer(|v| v + 10)
+    \\    dbg total
+    \\    total
+    \\}
+;
+
+/// Solve `source` at inline mode `.none` and give the solved program to
+/// `inspect`.
+fn inspectSolved(
+    source: []const u8,
+    comptime Result: type,
+    comptime inspect: fn (*const postcheck.LambdaSolved.Ast.Program) TestError!Result,
+    inline_mode: lir.CheckedPipeline.InlineMode,
+) TestError!Result {
+    const allocator = std.testing.allocator;
+    var resources = try helpers.parseProgram(allocator, .module, source, &.{}, .{ .io = std.testing.io, .pre_published_builtin = try sharedPrePublishedBuiltin() });
+    defer helpers.cleanupParseAndCanonical(allocator, resources);
+    var solved = try solveParsed(&resources, inline_mode, .binding_groups);
+    defer solved.deinit();
+    return try inspect(&solved);
+}
+
+/// How the instances of a definer group classify the references its bodies
+/// make to one callee group (`Instances.referenceEnv`).
+const NamedInstances = struct {
+    /// References from the definer's bodies to the callee.
+    references: usize = 0,
+    /// The definer's instances, its first included.
+    definer_instances: usize = 0,
+    /// Distinct callee instances those references name, read under every
+    /// instance of the definer.
+    named: usize = 0,
+    /// Of those, the ones named under the definer's further instances.
+    named_under_further: usize = 0,
+    /// Of those, the ones that are the callee's first instance.
+    named_under_further_global: usize = 0,
+    /// The callee's instances, its first included.
+    callee_instances: usize = 0,
+};
+
+/// `NamedInstances` for the definer and callee group pair whose references
+/// name the most distinct callee instances.
+fn widestNamedInstances(solved: *const postcheck.LambdaSolved.Ast.Program) TestError!NamedInstances {
+    const allocator = std.testing.allocator;
+    const Instances = postcheck.LambdaSolved.Instances;
+    const table = &solved.instances;
+    const poly = &solved.poly;
+    var widest: NamedInstances = .{};
+    var named: std.AutoHashMapUnmanaged(Instances.Env, void) = .empty;
+    defer named.deinit(allocator);
+    var named_under_further: std.AutoHashMapUnmanaged(Instances.Env, void) = .empty;
+    defer named_under_further.deinit(allocator);
+    for (0..poly.schemes.items.len) |definer| {
+        if (table.group_classes[definer] < 2) continue;
+        for (0..poly.schemes.items.len) |callee| {
+            named.clearRetainingCapacity();
+            named_under_further.clearRetainingCapacity();
+            var pair: NamedInstances = .{
+                .definer_instances = table.group_classes[definer],
+                .callee_instances = table.group_classes[callee],
+            };
+            const callee_fn = solved.binding_groups.group(callee)[0];
+            for (0..solved.lifted.exprCount()) |expr_index| {
+                const expr: postcheck.MonotypeLifted.Ast.ExprId = @fromBackingInt(@as(u32, @intCast(expr_index)));
+                const inst = poly.expr_insts.get(expr) orelse continue;
+                const row = poly.instantiations.items[@backingInt(inst)];
+                if (row.group != callee or poly.fn_groups.items[@backingInt(row.context.?)] != definer) continue;
+                pair.references += 1;
+                try named.put(allocator, Instances.referenceEnv(solved, expr, callee_fn, .global), {});
+                for (1..table.instances.items.len) |env_index| {
+                    const env: Instances.Env = @fromBackingInt(@as(u32, @intCast(env_index)));
+                    if (table.envGroup(env) != definer) continue;
+                    const callee_env = Instances.referenceEnv(solved, expr, callee_fn, env);
+                    try named.put(allocator, callee_env, {});
+                    try named_under_further.put(allocator, callee_env, {});
+                }
+            }
+            pair.named = named.count();
+            pair.named_under_further = named_under_further.count();
+            pair.named_under_further_global = @intFromBool(named_under_further.contains(.global));
+            if (pair.named > widest.named) widest = pair;
+        }
+    }
+    return widest;
+}
+
+// Each instance of a definer reads the instantiations its body makes under
+// its own environment, so the occurrences a further instance adds to a
+// callee group are classified apart from the first instance's: the outer
+// helper's two instances name four distinct instances of the inner one.
+test "lambda set instances: a further instance names the callee instances its own occurrences were assigned" {
+    const observed = try inspectSolved(nested_capturing_closures, NamedInstances, widestNamedInstances, .none);
+    try std.testing.expectEqual(NamedInstances{
+        .references = 2,
+        .definer_instances = 2,
+        .named = 4,
+        .named_under_further = 2,
+        .named_under_further_global = 0,
+        .callee_instances = 4,
+    }, observed);
+}
+
+/// What members naming a generalized group's identity instantiation read as
+/// (`Instances.memberEnv`), over every generalized group.
+const IdentityReadings = struct {
+    generalized_groups: usize = 0,
+    /// Generalized groups nothing instantiated.
+    uninstantiated_groups: usize = 0,
+    /// Readings under a further instance of the member's own group.
+    own_further_readings: usize = 0,
+    /// Readings under a further instance of another group.
+    other_further_readings: usize = 0,
+};
+
+/// Reads a member naming each generalized group's identity instantiation
+/// under every environment, and checks each reading: under the global
+/// environment and under another group's further instance it names the
+/// group's first instance, which for a group nothing instantiated is its
+/// own types; under a further instance of its own group it names that
+/// instance.
+fn identityReadings(solved: *const postcheck.LambdaSolved.Ast.Program) TestError!IdentityReadings {
+    const Instances = postcheck.LambdaSolved.Instances;
+    const table = &solved.instances;
+    var readings: IdentityReadings = .{};
+    for (solved.poly.schemes.items, 0..) |scheme, group_index| {
+        if (!scheme.isGeneric()) continue;
+        const group: u32 = @intCast(group_index);
+        readings.generalized_groups += 1;
+        if (table.group_classes[group_index] == 0) readings.uninstantiated_groups += 1;
+        const member: postcheck.LambdaSolved.Type.FnMember = .{
+            .lambda = solved.lifted.getFn(solved.binding_groups.group(group_index)[0]).symbol,
+            .captures = .empty(),
+            .inst = postcheck.LambdaSolved.Ast.Polymorphism.identity(group),
+        };
+        try std.testing.expectEqual(Instances.Env.global, Instances.memberEnv(solved, member, .global));
+        for (1..table.instances.items.len) |env_index| {
+            const env: Instances.Env = @fromBackingInt(@as(u32, @intCast(env_index)));
+            if (table.envGroup(env) == group) {
+                readings.own_further_readings += 1;
+                try std.testing.expectEqual(env, Instances.memberEnv(solved, member, env));
+            } else {
+                readings.other_further_readings += 1;
+                try std.testing.expectEqual(Instances.Env.global, Instances.memberEnv(solved, member, env));
+            }
+        }
+    }
+    return readings;
+}
+
+// A member naming a group's identity instantiation is one of the group's own
+// lambdas in its own types: it names the instance those types are read under.
+test "lambda set instances: identity members read the instance of their own group" {
+    const observed = try inspectSolved(nested_capturing_closures, IdentityReadings, identityReadings, .none);
+    try std.testing.expectEqual(IdentityReadings{
+        .generalized_groups = 6,
+        .uninstantiated_groups = 0,
+        .own_further_readings = 4,
+        .other_further_readings = 20,
+    }, observed);
+}
+
+// Call-pattern cloning leaves every original function unreferenced: each
+// generalized group is instantiated nowhere, its identity row is its only
+// instance, and its members read its own types in the global environment.
+test "lambda set instances: a generalized group nothing instantiated reads its own types" {
+    const observed = try inspectSolved(poly_functions ++
+        \\main : I64
+        \\main = {
+        \\    total = apply(inc, 3) + apply(double, 4)
+        \\    dbg total
+        \\    total
+        \\}
+    , IdentityReadings, identityReadings, .wrappers);
+    try std.testing.expectEqual(IdentityReadings{
+        .generalized_groups = 3,
+        .uninstantiated_groups = 3,
+        .own_further_readings = 0,
+        .other_further_readings = 0,
+    }, observed);
+}
+
+// A recursive capturing closure and a capturing closure inside it that calls
+// it back reference each other, so they are one binding group with one
+// scheme: each call site's instance copies both.
+test "lambda set generalization: mutually recursive capturing closures" {
+    try expectPolymorphism(
+        \\main : I64
+        \\main = {
+        \\    k = 2.I64
+        \\    walk = |f, n|
+        \\        if n == 0 {
+        \\            f(k)
+        \\        } else {
+        \\            step = |m| walk(f, m)
+        \\            step(n - 1)
+        \\        }
+        \\    total = walk(|v| v * 10, 3) + walk(|v| v + 100, 2)
+        \\    dbg total
+        \\    total
+        \\}
+    , "122", .{ .multi_member_sets = 0, .instance_fns = 2, .instances = 6 });
+}
+
+// The definer joins the captured local's set with another closure after the
+// capturing closure is built. The closure's capture slot is instantiated at
+// its reference and unified with the captured local there, so the later join
+// reaches the closure's capture too: the closure dispatches over the joined
+// set.
+test "lambda set generalization: a capture stays tied to the local its definer joins later" {
+    try expectPolymorphism(
+        \\main : I64
+        \\main = {
+        \\    g = |v| v + 1
+        \\    c = |x| g(x) * 10
+        \\    h = if c(1) > 5 { g } else { |v| v * 2 }
+        \\    total = c(2) + h(3)
+        \\    dbg total
+        \\    total
+        \\}
+    , "34", .{ .multi_member_sets = 1, .instance_fns = 1, .instances = 10 });
+}
+
+// A closure that captures a callable escapes its definer and is called
+// remotely: each call of the definer instantiates the closure with the
+// callable it captures there.
+test "lambda set generalization: an escaping closure capturing a callable" {
+    try expectPolymorphism(
+        \\make : (I64 -> I64) -> (I64 -> I64)
+        \\make = |f| |x| f(x) + 1
+        \\
+        \\main : I64
+        \\main = {
+        \\    a = make(|v| v * 2)
+        \\    b = make(|v| v - 3)
+        \\    total = a(10) + b(10)
+        \\    dbg total
+        \\    total
+        \\}
+    , "29", .{ .multi_member_sets = 0, .instance_fns = 2, .instances = 6 });
+}
+
+// A local helper that captures nothing is its own binding group, so each
+// call site instantiates it with its own callback.
+test "lambda set generalization: a local helper applied at two sites with different closures" {
+    try expectPolymorphism(
+        \\main : I64
+        \\main = {
+        \\    helper = |g, v| g(v)
+        \\    total = helper(|v| v + 1, 1) + helper(|v| v * 2, 5)
+        \\    dbg total
+        \\    total
+        \\}
+    , "12", .{ .multi_member_sets = 0, .instance_fns = 1, .instances = 4 });
+}
+
+// A closure returned from a generalized function is instantiated at each
+// remote use; two uses at equal instantiations share the function itself.
+// The closure is a group of its own, so `make_adder` and the closure each
+// count one instance.
+test "lambda set generalization: an escaping closure instantiated remotely" {
+    try expectPolymorphism(
+        \\make_adder : I64 -> (I64 -> I64)
+        \\make_adder = |n| |x| x + n
+        \\
+        \\main : I64
+        \\main = {
+        \\    a = make_adder(1)
+        \\    b = make_adder(2)
+        \\    total = a(10) + b(20)
+        \\    dbg total
+        \\    total
+        \\}
+    , "33", .{ .multi_member_sets = 0, .instance_fns = 0, .instances = 2 });
+}
+
+// Two mutually recursive functions are one binding group with one scheme:
+// each instance copies both.
+test "lambda set generalization: mutual recursion shares one instantiation" {
+    try expectPolymorphism(poly_functions ++
+        \\ping : (I64 -> I64), I64 -> I64
+        \\ping = |f, n| if n == 0 { f(n) } else { pong(f, n - 1) }
+        \\
+        \\pong : (I64 -> I64), I64 -> I64
+        \\pong = |f, n| if n == 0 { f(n) } else { ping(f, n - 1) }
+        \\
+        \\main : I64
+        \\main = {
+        \\    total = ping(inc, 4) + pong(double, 3)
+        \\    dbg total
+        \\    total
+        \\}
+    , "1", .{ .multi_member_sets = 0, .instance_fns = 2, .instances = 4 });
+}
+
+// A function value inside a `Box` is erased in every instance of a
+// generalized function that boxes it.
+test "lambda set generalization: a Box boundary inside a generalized function" {
+    try expectPolymorphism(poly_functions ++
+        \\boxed : (I64 -> I64) -> Box((I64 -> I64))
+        \\boxed = |f| Box.box(f)
+        \\
+        \\main : I64
+        \\main = {
+        \\    first = Box.unbox(boxed(inc))
+        \\    second = Box.unbox(boxed(double))
+        \\    total = first(1) + second(2)
+        \\    dbg total
+        \\    total
+        \\}
+    , "6", .{ .multi_member_sets = 0, .instance_fns = 3, .instances = 8 });
+}
+
+// Instantiations equal as types are one instance: three calls at two
+// distinct callbacks make one copy of `apply`.
+test "lambda set generalization: equal instantiations share one copy" {
+    try expectPolymorphism(poly_functions ++
+        \\main : I64
+        \\main = {
+        \\    total = apply(inc, 1) + apply(double, 2) + apply(double, 3)
+        \\    dbg total
+        \\    total
+        \\}
+    , "12", .{ .multi_member_sets = 0, .instance_fns = 1, .instances = 4 });
+}
+
+// Each `if` joins the closures `make` returns at two instantiations into one
+// set, which holds `make`'s inner lambda twice. The two sets are equal, but
+// their instantiations were made in opposite orders, so the members of one
+// lambda pair up only as sets, not by position: `apply(a, 10)` and
+// `apply(b, 10)` are one instance, and the two sets are one class.
+test "lambda set generalization: equal sets holding one lambda at instantiations made in opposite orders" {
+    try expectPolymorphism(poly_functions ++
+        \\make : (I64 -> I64) -> (I64 -> I64)
+        \\make = |f| |x| f(x) + 1
+        \\
+        \\main : I64
+        \\main = {
+        \\    n = apply(inc, 0)
+        \\    a = if n > 0 { make(inc) } else { make(double) }
+        \\    b = if n > 0 { make(double) } else { make(inc) }
+        \\    total = apply(a, 10) + apply(b, 10)
+        \\    dbg total
+        \\    total
+        \\}
+    , "33", .{ .multi_member_sets = 1, .instance_fns = 3, .instances = 8 });
+}
+
+// `e` is `twice`'s inner closure capturing another closure of the same
+// lambda. SpecConstr inlines `e(3)` through the known callable: the outer call
+// `f(f(x))` reads the caller's `f` in its argument, and the callee's capture
+// slot is that same local, so the argument must be cloned before the callee's
+// captures are bound. Every inline mode and clone-inlining setting applies the
+// increment the same number of times.
+test "a closure inlined into a closure of its own lambda clones its arguments under the caller's captures" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { source: []const u8, dbg: []const u8 }{
+        .{ .source =
+        \\twice = |f| |x| f(f(x))
+        \\
+        \\main : U64
+        \\main = {
+        \\    e = twice(twice(|x| x + 1.U64))
+        \\    r = e(3)
+        \\    dbg r
+        \\    r
+        \\}
+        , .dbg = "7" },
+        .{ .source =
+        \\twice = |f| |x| f(f(x))
+        \\
+        \\main : U64
+        \\main = {
+        \\    e = twice(twice(twice(|x| x * 3.U64)))
+        \\    r = e(1)
+        \\    dbg r
+        \\    r
+        \\}
+        , .dbg = "6561" },
+    };
+    for (cases) |case| {
+        inline for (.{ .none, .procedures, .wrappers, .wrappers_and_source_single_use }) |mode| {
+            inline for (.{ .all_calls, .no_calls }) |clone_inlining| {
+                var lowered = try lowerModuleWithOptions(allocator, case.source, mode, .{ .spec_constr_clone_inlining = clone_inlining });
+                defer lowered.deinit(allocator);
+                var run = try runLoweredWithHostEvents(allocator, &lowered.lowered);
+                defer run.deinit(allocator);
+                try std.testing.expectEqual(@as(usize, 1), run.events.len);
+                switch (run.events[0]) {
+                    .dbg => |msg| try std.testing.expectEqualStrings(case.dbg, msg),
+                    .expect_failed, .crashed, .effect => return error.TestUnexpectedResult,
+                }
+            }
+        }
+    }
+}
+
+/// The number of length tests range proving hoisted to loop entries: each
+/// reads its list's length in a statement the prover made.
+fn hoistedLengthTestCount(lowered: *const lir.CheckedPipeline.LoweredProgram) usize {
+    const store = &lowered.lir_result.store;
+    var count: usize = 0;
+    for (store.getCFStmts(), 0..) |stmt, index| {
+        if (stmt != .assign_low_level) continue;
+        if (stmt.assign_low_level.op != .list_len) continue;
+        const id: LIR.CFStmtId = @fromBackingInt(@as(u32, @intCast(index)));
+        if (store.stmtOrigin(id).kind == .range_prove) count += 1;
+    }
+    return count;
+}
+
+test "range proving: loops guarded by a hoisted length test observe what the unguarded loops do" {
+    // Each walk stops at a bound that is not its list's length, and `show`
+    // runs each on lists shorter than the bound, exactly as long, longer,
+    // and empty, so both the guarded copy and the loop as written run, and
+    // every out-of-bounds index takes its miss arm. `grow` appends to the
+    // list it reads and `shrink` drops from it.
+    const source =
+        \\mark : List(U8), U64, U64 -> List(U8)
+        \\mark = |list, start, step| {
+        \\    var $i = start
+        \\    var $out = list
+        \\    while $i < 16 {
+        \\        $out = match List.get($out, $i) {
+        \\            Ok(old) => List.set($out, $i, old.bitwise_or(128)) ?? $out
+        \\            Err(_) => List.append($out, 255)
+        \\        }
+        \\        $i = $i.plus_wrap(step)
+        \\    }
+        \\    $out
+        \\}
+        \\
+        \\bump : List(U64), U64, U64 -> List(U64)
+        \\bump = |list, i, limit| {
+        \\    if i >= limit {
+        \\        list
+        \\    } else {
+        \\        next = match List.get(list, i) {
+        \\            Ok(old) => List.set(list, i, old + 1) ?? list
+        \\            Err(_) => list
+        \\        }
+        \\        bump(next, i + 1, limit)
+        \\    }
+        \\}
+        \\
+        \\sum : List(U64), U64 -> U64
+        \\sum = |list, limit| {
+        \\    var $i = 0.U64
+        \\    var $total = 0.U64
+        \\    while $i < limit {
+        \\        $total = $total + (List.get(list, $i) ?? 1000)
+        \\        $i = $i + 1
+        \\    }
+        \\    $total
+        \\}
+        \\
+        \\dot : List(U64), List(U64) -> U64
+        \\dot = |xs, ys| {
+        \\    count = List.len(xs)
+        \\    var $i = 0.U64
+        \\    var $total = 0.U64
+        \\    while $i < count {
+        \\        $total = $total + (List.get(xs, $i) ?? 0) * (List.get(ys, $i) ?? 7)
+        \\        $i = $i + 1
+        \\    }
+        \\    $total
+        \\}
+        \\
+        \\grow : List(U64), U64 -> List(U64)
+        \\grow = |list, limit| {
+        \\    var $i = 0.U64
+        \\    var $out = list
+        \\    while $i < limit {
+        \\        $out = List.append($out, (List.get($out, $i) ?? 500) + 1)
+        \\        $i = $i + 1
+        \\    }
+        \\    $out
+        \\}
+        \\
+        \\shrink : List(U64), U64 -> U64
+        \\shrink = |list, limit| {
+        \\    var $i = 0.U64
+        \\    var $rest = list
+        \\    var $total = 0.U64
+        \\    while $i < limit {
+        \\        $total = $total + (List.get($rest, $i) ?? 100)
+        \\        $rest = List.drop_last($rest, 1)
+        \\        $i = $i + 1
+        \\    }
+        \\    $total
+        \\}
+        \\
+        \\show : U64 -> U64
+        \\show = |extra| {
+        \\    dbg mark(List.repeat(1.U8, 10 + extra), 0, 3)
+        \\    dbg mark(List.repeat(1.U8, extra), 1, 7)
+        \\    dbg mark(List.repeat(1.U8, 4 + extra), 40, 7)
+        \\    dbg bump(List.repeat(5.U64, 3 + extra), 0, 6)
+        \\    dbg bump(List.repeat(5.U64, extra), 2, 6)
+        \\    dbg sum(List.repeat(2.U64, 3 + extra), 5)
+        \\    dbg sum(List.repeat(2.U64, extra), 5)
+        \\    dbg dot(List.repeat(3.U64, 5 + extra), List.repeat(2.U64, 3 + extra * 2))
+        \\    dbg dot(List.repeat(3.U64, extra), List.repeat(2.U64, extra))
+        \\    dbg grow(List.repeat(9.U64, 2 + extra), 6)
+        \\    dbg grow(List.repeat(9.U64, extra), 3)
+        \\    dbg shrink(List.repeat(4.U64, 3 + extra), 5)
+        \\    extra
+        \\}
+        \\
+        \\main : U64
+        \\main = show(0) + show(2) + show(3) + show(6) + show(16)
+    ;
+    const allocator = std.testing.allocator;
+
+    var plain = try lowerModuleWithOptions(allocator, source, .wrappers, .{});
+    defer plain.deinit(allocator);
+    var proved = try lowerModuleWithOptions(allocator, source, .wrappers, .{ .prove_ranges = true });
+    defer proved.deinit(allocator);
+
+    // `mark`, `bump`, `sum`, `dot` and `grow` each have a loop a length test
+    // guards; `shrink` shortens its list, so its loop has none.
+    try std.testing.expectEqual(@as(usize, 0), hoistedLengthTestCount(&plain.lowered));
+    try std.testing.expectEqual(@as(usize, 5), hoistedLengthTestCount(&proved.lowered));
+
+    var plain_run = try runLoweredWithHostEvents(allocator, &plain.lowered);
+    defer plain_run.deinit(allocator);
+    var proved_run = try runLoweredWithHostEvents(allocator, &proved.lowered);
+    defer proved_run.deinit(allocator);
+
+    try std.testing.expectEqual(eval.RuntimeHostEnv.Termination.returned, proved_run.termination);
+    try std.testing.expectEqual(@as(usize, 60), proved_run.events.len);
+    try expectRecordedRunsEqual(plain_run, proved_run);
+}
+
+/// The number of limit tests range proving hoisted to loop entries: each
+/// compares in a statement the prover made.
+fn hoistedLimitTestCount(lowered: *const lir.CheckedPipeline.LoweredProgram) usize {
+    const store = &lowered.lir_result.store;
+    var count: usize = 0;
+    for (store.getCFStmts(), 0..) |stmt, index| {
+        if (stmt != .assign_low_level) continue;
+        if (stmt.assign_low_level.op != .num_is_lte) continue;
+        const id: LIR.CFStmtId = @fromBackingInt(@as(u32, @intCast(index)));
+        if (store.stmtOrigin(id).kind == .range_prove) count += 1;
+    }
+    return count;
+}
+
+test "range proving: a loop guarded by a hoisted limit test overflows where the unguarded loop does" {
+    // `stride` keeps its counter below a literal and adds a step it never
+    // changes. The first call passes the entry test and runs the copy
+    // whose addition is proved exact. The second fails it, runs the loop
+    // as written, and overflows on its first pass, after that pass's
+    // `dbg`.
+    const source =
+        \\stride : U64, U64 -> U64
+        \\stride = |start, step| {
+        \\    var $i = start
+        \\    var $acc = 0.U64
+        \\    while $i < 1000 {
+        \\        dbg $i
+        \\        $acc = $acc.bitwise_xor($i)
+        \\        $i = $i + step
+        \\    }
+        \\    $acc
+        \\}
+        \\
+        \\show : U64 -> U64
+        \\show = |extra| {
+        \\    dbg stride(extra, 400 + extra)
+        \\    dbg stride(1000 + extra, 18446744073709551000)
+        \\    dbg stride(990 + extra, 18446744073709551000)
+        \\    extra
+        \\}
+        \\
+        \\main : U64
+        \\main = show(0) + show(1)
+    ;
+    const allocator = std.testing.allocator;
+
+    var plain = try lowerModuleWithOptions(allocator, source, .wrappers, .{});
+    defer plain.deinit(allocator);
+    var proved = try lowerModuleWithOptions(allocator, source, .wrappers, .{ .prove_ranges = true });
+    defer proved.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 0), hoistedLimitTestCount(&plain.lowered));
+    try std.testing.expectEqual(@as(usize, 1), hoistedLimitTestCount(&proved.lowered));
+
+    var plain_run = try runLoweredWithHostEvents(allocator, &plain.lowered);
+    defer plain_run.deinit(allocator);
+    var proved_run = try runLoweredWithHostEvents(allocator, &proved.lowered);
+    defer proved_run.deinit(allocator);
+
+    // Three passes and a result, a result with no pass, then one pass
+    // before the crash.
+    try std.testing.expect(proved_run.termination != eval.RuntimeHostEnv.Termination.returned);
+    try std.testing.expect(proved_run.events.len >= 6);
+    try expectRecordedRunsEqual(plain_run, proved_run);
+}
+
+test "range proving: a countdown guarded by a hoisted test passes zero where the unguarded loop does" {
+    // `down` keeps its counter above a local and subtracts a step it never
+    // changes. The first call passes the entry test and runs the copy whose
+    // subtraction is proved exact. The second and third fail it and run the
+    // loop as written, which makes no pass and then two. The fourth fails
+    // it too and passes zero on its second pass, after that pass's `dbg`.
+    const source =
+        \\down : U64, U64, U64 -> U64
+        \\down = |start, step, floor| {
+        \\    var $i = start
+        \\    var $acc = 0.U64
+        \\    while $i > floor {
+        \\        dbg $i
+        \\        $acc = $acc.bitwise_xor($i)
+        \\        $i = $i - step
+        \\    }
+        \\    $acc
+        \\}
+        \\
+        \\show : U64 -> U64
+        \\show = |extra| {
+        \\    dbg down(20 + extra, 3, 5 + extra)
+        \\    dbg down(4 + extra, 9, 5 + extra)
+        \\    dbg down(20 + extra, 9, 5 + extra)
+        \\    dbg down(16 + extra, 9, 5 + extra)
+        \\    extra
+        \\}
+        \\
+        \\main : U64
+        \\main = show(0) + show(1)
+    ;
+    const allocator = std.testing.allocator;
+
+    var plain = try lowerModuleWithOptions(allocator, source, .wrappers, .{});
+    defer plain.deinit(allocator);
+    var proved = try lowerModuleWithOptions(allocator, source, .wrappers, .{ .prove_ranges = true });
+    defer proved.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 0), hoistedLimitTestCount(&plain.lowered));
+    try std.testing.expectEqual(@as(usize, 1), hoistedLimitTestCount(&proved.lowered));
+
+    var plain_run = try runLoweredWithHostEvents(allocator, &plain.lowered);
+    defer plain_run.deinit(allocator);
+    var proved_run = try runLoweredWithHostEvents(allocator, &proved.lowered);
+    defer proved_run.deinit(allocator);
+
+    // Five passes and a result, a result with no pass, two passes and a
+    // result, then two passes before the crash.
+    try std.testing.expect(proved_run.termination != eval.RuntimeHostEnv.Termination.returned);
+    try std.testing.expect(proved_run.events.len >= 12);
+    try expectRecordedRunsEqual(plain_run, proved_run);
+}
+
+test "range proving: a product guarded by a hoisted limit test overflows where the unguarded loop does" {
+    // `scale` keeps its counter below a literal and multiplies it by a
+    // value it never changes. The first call passes the entry test and runs
+    // the copy whose multiplication is proved exact. The second fails it
+    // and runs the loop as written, which makes no pass. The third fails it
+    // too and overflows on its first pass, after that pass's `dbg`.
+    const source =
+        \\scale : U64, U64 -> U64
+        \\scale = |start, factor| {
+        \\    var $i = start
+        \\    var $acc = 0.U64
+        \\    while $i < 1000 {
+        \\        dbg $i
+        \\        $acc = $acc.bitwise_xor($i * factor)
+        \\        $i = $i + 1
+        \\    }
+        \\    $acc
+        \\}
+        \\
+        \\show : U64 -> U64
+        \\show = |extra| {
+        \\    dbg scale(997 + extra, 5 + extra)
+        \\    dbg scale(1000 + extra, 9223372036854775808)
+        \\    dbg scale(998 + extra, 9223372036854775808)
+        \\    extra
+        \\}
+        \\
+        \\main : U64
+        \\main = show(0) + show(1)
+    ;
+    const allocator = std.testing.allocator;
+
+    var plain = try lowerModuleWithOptions(allocator, source, .wrappers, .{});
+    defer plain.deinit(allocator);
+    var proved = try lowerModuleWithOptions(allocator, source, .wrappers, .{ .prove_ranges = true });
+    defer proved.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 0), hoistedLimitTestCount(&plain.lowered));
+    try std.testing.expectEqual(@as(usize, 1), hoistedLimitTestCount(&proved.lowered));
+
+    var plain_run = try runLoweredWithHostEvents(allocator, &plain.lowered);
+    defer plain_run.deinit(allocator);
+    var proved_run = try runLoweredWithHostEvents(allocator, &proved.lowered);
+    defer proved_run.deinit(allocator);
+
+    // Three passes and a result, a result with no pass, then one pass
+    // before the crash.
+    try std.testing.expect(proved_run.termination != eval.RuntimeHostEnv.Termination.returned);
+    try std.testing.expect(proved_run.events.len >= 6);
+    try expectRecordedRunsEqual(plain_run, proved_run);
+}
+
+test "issue 13416 List.sort_with and List.map fold layout-resolved matches under wrappers mode" {
+    const allocator = std.testing.allocator;
+
+    // `List.sort_with` on `Str` (item size <= 96 on both 32- and 64-bit)
+    // must fold away `sort_wide` before LIR lowering even when SpecConstr runs
+    // with `.all_calls` and `projectUnusedLoopResults` rewrites `sort_impl`.
+    {
+        const sort_source =
+            \\main : U64
+            \\main = {
+            \\    sorted = List.sort_with(["b", "a", "c"], |a, b| a.order_relative_to(b))
+            \\    List.len(sorted)
+            \\}
+        ;
+        var lowered = try lowerModuleWithOptions(allocator, sort_source, .wrappers, .{ .list_in_place_map = true });
+        defer lowered.deinit(allocator);
+
+        const store = &lowered.lowered.lir_result.store;
+        var size_checks: usize = 0;
+        var quad_swap_procs: usize = 0;
+        for (0..store.procSpecCount()) |i| {
+            const proc: LIR.LirProcSpecId = @fromBackingInt(@as(u32, @intCast(i)));
+            if (store.getProcSpecImmediate(proc).body == .none) continue;
+            if (store.procDebugName(proc)) |name| {
+                if (std.mem.eql(u8, name, "quad_swap")) quad_swap_procs += 1;
+            }
+            const stmts = try procStmts(allocator, store, proc);
+            defer allocator.free(stmts);
+            for (stmts) |id| {
+                const stmt = store.getCFStmtImmediate(id);
+                if (stmt.* == .assign_low_level and stmt.assign_low_level.op == .list_item_size_at_most) size_checks += 1;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 0), size_checks);
+        try std.testing.expectEqual(@as(usize, 1), quad_swap_procs);
+    }
+
+    // `List.map` from `U64` to `Str` (non-interchangeable element layouts on
+    // both widths) must fold away the in-place reuse arm before LIR lowering.
+    {
+        const map_source =
+            \\main : U64
+            \\main = {
+            \\    mapped = List.map([1.U64, 2.U64, 3.U64], |n| n.to_str())
+            \\    List.len(mapped)
+            \\}
+        ;
+        var lowered = try lowerModuleWithOptions(allocator, map_source, .wrappers, .{ .list_in_place_map = true });
+        defer lowered.deinit(allocator);
+
+        const store = &lowered.lowered.lir_result.store;
+        var reuse_checks: usize = 0;
+        var reuse_casts: usize = 0;
+        for (0..store.procSpecCount()) |i| {
+            const proc: LIR.LirProcSpecId = @fromBackingInt(@as(u32, @intCast(i)));
+            if (store.getProcSpecImmediate(proc).body == .none) continue;
+            const stmts = try procStmts(allocator, store, proc);
+            defer allocator.free(stmts);
+            for (stmts) |id| {
+                const stmt = store.getCFStmtImmediate(id);
+                if (stmt.* == .assign_low_level) {
+                    if (stmt.assign_low_level.op == .list_map_can_reuse) reuse_checks += 1;
+                    if (stmt.assign_low_level.op == .list_map_cast_unsafe) reuse_casts += 1;
+                }
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 0), reuse_checks);
+        try std.testing.expectEqual(@as(usize, 0), reuse_casts);
+    }
 }

@@ -10,6 +10,8 @@ const ctx_mod = @import("ctx");
 const threading = @import("threading.zig");
 
 pub const CacheModule = @import("cache_module.zig").CacheModule;
+/// An acquired cache entry: its open file and lease.
+pub const AcquiredArtifact = @import("artifact_store.zig").Artifact;
 const Allocator = std.mem.Allocator;
 const CoreCtx = ctx_mod.CoreCtx;
 const CacheStats = @import("cache_config.zig").CacheStats;
@@ -28,6 +30,10 @@ pub const CacheManager = struct {
     /// compiler worker threads, so every recording path goes through here while
     /// the file work itself stays outside the lock.
     stats_mutex: threading.Mutex = .init,
+    /// The store every read and write of this manager goes through,
+    /// opened on first use and closed by `deinit`.
+    store: ?*artifacts.Store = null,
+    store_mutex: threading.Mutex = .init,
 
     const Self = @This();
 
@@ -62,6 +68,33 @@ pub const CacheManager = struct {
             .allocator = allocator,
             .stats = CacheStats{},
         };
+    }
+
+    /// Release the cache directory owned by this manager.
+    pub fn deinit(self: *Self) void {
+        if (comptime threading.is_freestanding) return;
+        if (self.store) |store| {
+            store.deinit();
+            self.allocator.destroy(store);
+            self.store = null;
+        }
+    }
+
+    /// The manager's store, opened on first use. Null when the cache
+    /// directory cannot be resolved, which every caller counts as a miss or a
+    /// store failure.
+    fn storeHandle(self: *Self) ?*artifacts.Store {
+        if (comptime threading.is_freestanding) return null;
+        self.store_mutex.lockUncancelable(self.roc_ctx.std_io);
+        defer self.store_mutex.unlock(self.roc_ctx.std_io);
+        if (self.store) |store| return store;
+        const store = self.allocator.create(artifacts.Store) catch return null;
+        store.* = self.openStore(self.allocator) catch {
+            self.allocator.destroy(store);
+            return null;
+        };
+        self.store = store;
+        return store;
     }
 
     pub fn recordStoreFailure(self: *Self) void {
@@ -106,8 +139,7 @@ pub const CacheManager = struct {
         self.stats.recordStoreFor(kind, bytes_written);
     }
 
-    /// The caller's cache scope is explicit identity data. It is no longer a
-    /// directory that maintenance must discover by walking the filesystem.
+    /// Keep each producer's scope in the direct file identity.
     pub fn identity(family: artifacts.Family, key: [32]u8, scope: []const u8) artifacts.Identity {
         return .{
             .namespace = artifacts.hashBytes(@import("build_options").compiler_compatibility_id),
@@ -125,7 +157,7 @@ pub const CacheManager = struct {
 
     fn familyFor(kind: Kind) artifacts.Family {
         return switch (kind) {
-            .checked, .inference => .checked,
+            .checked => .checked,
             .canonicalized => .canonicalized,
         };
     }
@@ -136,6 +168,11 @@ pub const CacheManager = struct {
 
     pub fn storeFamilyBytes(self: *Self, family: artifacts.Family, key: [32]u8, bytes: []const u8, scope: []const u8, name: []const u8) void {
         self.storeEntry(self.allocator, .checked, family, key, .{ .bytes = bytes }, bytes.len, scope, name);
+    }
+
+    /// File the `size` bytes `stream` writes as a `family` entry.
+    pub fn storeFamilyStream(self: *Self, family: artifacts.Family, key: [32]u8, stream: CoreCtx.FileStream, size: usize, scope: []const u8, name: []const u8) void {
+        self.storeEntry(self.allocator, .checked, family, key, .{ .stream = stream }, size, scope, name);
     }
 
     pub fn storeRawBytesIn(self: *Self, allocator: Allocator, kind: Kind, key: [32]u8, bytes: []const u8, scope: []const u8, name: []const u8) void {
@@ -152,25 +189,41 @@ pub const CacheManager = struct {
 
     const EntrySource = union(enum) { bytes: []const u8, stream: CoreCtx.FileStream };
 
+    /// A framed file's contents: its length prefix, the entry, its length
+    /// trailer.
+    const FramedEntry = struct {
+        prefix: [artifacts.length_prefix_len]u8,
+        source: EntrySource,
+        trailer: [artifacts.length_trailer_len]u8,
+
+        fn write(context: *const anyopaque, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            const self: *const FramedEntry = @ptrCast(@alignCast(context));
+            try writer.writeAll(&self.prefix);
+            switch (self.source) {
+                .bytes => |bytes| try writer.writeAll(bytes),
+                .stream => |stream| try stream.write(stream.context, writer),
+            }
+            try writer.writeAll(&self.trailer);
+        }
+    };
+
     fn storeEntry(self: *Self, allocator: Allocator, kind: Kind, family: artifacts.Family, key: [32]u8, source: EntrySource, size: usize, scope: []const u8, name: []const u8) void {
         if (comptime threading.is_freestanding) return;
         if (!self.config.enabled) return;
-        var store = self.openStore(allocator) catch {
+        const store = self.storeHandle() orelse {
             self.recordStoreFailureFor(kind);
             return;
         };
-        defer store.deinit();
-        var stage = store.reserve(identity(family, key, scope), size, store.now()) catch |err| {
-            switch (err) {
-                error.Busy => return,
-                else => {},
-            }
+        var stage = store.reserve(identity(family, key, scope)) catch |err| {
             self.verboseLog(allocator, "Failed to reserve {s} cache entry for {s}: {}\n", .{ @tagName(kind), name, err });
             self.recordStoreFailureFor(kind);
             return;
         };
         defer stage.deinit();
-        const result = switch (source) {
+        const framed: FramedEntry = .{ .prefix = artifacts.lengthPrefix(size), .source = source, .trailer = artifacts.lengthTrailer(size) };
+        const result = if (family.framed())
+            self.roc_ctx.writeFileStream(stage.path, .{ .context = &framed, .write = FramedEntry.write })
+        else switch (source) {
             .bytes => |bytes| self.roc_ctx.writeFile(stage.path, bytes),
             .stream => |stream| self.roc_ctx.writeFileStream(stage.path, stream),
         };
@@ -179,11 +232,21 @@ pub const CacheManager = struct {
             self.recordStoreFailureFor(kind);
             return;
         };
-        stage.publish() catch |err| {
-            switch (err) {
-                error.Busy => return,
-                else => {},
+        if (family.framed()) {
+            // The framing records the length the producer declared, so a
+            // producer that wrote another length must not publish its file.
+            const written = self.roc_ctx.stat(stage.path) catch |err| {
+                self.verboseLog(allocator, "Failed to stat {s} cache entry for {s}: {}\n", .{ @tagName(kind), name, err });
+                self.recordStoreFailureFor(kind);
+                return;
+            };
+            if (written.size != size + artifacts.framing_len) {
+                self.verboseLog(allocator, "Wrote {d} bytes of {s} cache entry for {s}, expected {d}\n", .{ written.size, @tagName(kind), name, size + artifacts.framing_len });
+                self.recordStoreFailureFor(kind);
+                return;
             }
+        }
+        stage.publish() catch |err| {
             self.verboseLog(allocator, "Failed to publish {s} cache entry for {s}: {}\n", .{ @tagName(kind), name, err });
             self.recordStoreFailureFor(kind);
             return;
@@ -191,85 +254,85 @@ pub const CacheManager = struct {
         self.recordStoreFor(kind, size);
     }
 
-    pub const StagedPart = struct {
-        store: *artifacts.Store,
-        stage: artifacts.Staging,
-        len: usize,
+    /// An entry's payload read onto the heap, owned by the caller (free
+    /// `bytes` with the manager's allocator), and which file it came from.
+    pub const LoadedBytes = struct {
+        bytes: []const u8,
+        stamp: artifacts.Stamp,
     };
 
-    pub fn stageCheckedPart(self: *Self, key: [32]u8, stream: CoreCtx.FileStream, size: usize, scope: []const u8, name: []const u8) ?StagedPart {
-        if (comptime threading.is_freestanding) return null;
-        if (!self.config.enabled) return null;
-        const store = self.allocator.create(artifacts.Store) catch {
-            self.recordStoreFailure();
-            return null;
-        };
-        store.* = self.openStore(self.allocator) catch {
-            self.allocator.destroy(store);
-            self.recordStoreFailure();
-            return null;
-        };
-        var stage = store.reserve(identity(.checked, key, scope), size, store.now()) catch |err| {
-            store.deinit();
-            self.allocator.destroy(store);
-            switch (err) {
-                error.Busy => {},
-                else => self.recordStoreFailure(),
-            }
-            return null;
-        };
-        self.roc_ctx.writeFileStream(stage.path, stream) catch |err| {
-            self.verboseLog(self.allocator, "Failed to stage checked cache part for {s}: {}\n", .{ name, err });
-            stage.deinit();
-            store.deinit();
-            self.allocator.destroy(store);
-            self.recordStoreFailure();
-            return null;
-        };
-        return .{ .store = store, .stage = stage, .len = size };
-    }
-
-    pub fn readStagedPart(self: *Self, part: StagedPart, allocator: Allocator) ?[]u8 {
-        const bytes = self.roc_ctx.readFile(part.stage.path, allocator) catch {
-            self.recordStoreFailure();
-            return null;
-        };
-        if (bytes.len != part.len) {
-            allocator.free(bytes);
-            self.recordStoreFailure();
-            return null;
-        }
-        return bytes;
-    }
-
-    pub fn discardStagedPart(self: *Self, part: StagedPart) void {
-        self.roc_ctx.deleteFile(part.stage.path) catch {};
-        var stage = part.stage;
-        stage.deinit();
-        // The catalog owns reclamation if this process exits or cannot acquire
-        // metadata ownership here. It never depends on this destructor running.
-        part.store.deinit();
-        self.allocator.destroy(part.store);
-    }
-
-    pub fn loadRawBytes(self: *Self, key: [32]u8, scope: []const u8) ?[]const u8 {
+    pub fn loadRawBytes(self: *Self, key: [32]u8, scope: []const u8) ?LoadedBytes {
         return self.loadFamilyBytes(.checked, key, scope);
     }
 
-    pub fn loadFamilyBytes(self: *Self, family: artifacts.Family, key: [32]u8, scope: []const u8) ?[]const u8 {
+    /// Read `family`'s entry for `key` after checking the length it records
+    /// at both ends. A file whose recorded lengths are not its length is
+    /// discarded and missed.
+    pub fn loadFamilyBytes(self: *Self, family: artifacts.Family, key: [32]u8, scope: []const u8) ?LoadedBytes {
+        std.debug.assert(family.framed());
         if (comptime threading.is_freestanding) return null;
         if (!self.config.enabled) return null;
-        var store = self.openStore(self.allocator) catch {
+        const store = self.storeHandle() orelse {
             self.recordMissFor(.checked);
             return null;
         };
-        defer store.deinit();
-        const bytes = (store.read(self.allocator, identity(family, key, scope), store.now()) catch null) orelse {
+        const id = identity(family, key, scope);
+        var artifact = (store.acquire(id) catch null) orelse {
             self.recordMissFor(.checked);
             return null;
         };
-        self.recordHitFor(.checked, bytes.len);
-        return bytes;
+        defer artifact.deinit();
+        var prefix: [artifacts.length_prefix_len]u8 = @splat(0);
+        var trailer: [artifacts.length_trailer_len]u8 = @splat(0);
+        if (artifact.size >= artifacts.framing_len) {
+            const prefix_read = artifact.file.readPositionalAll(store.io, &prefix, 0) catch 0;
+            const trailer_read = artifact.file.readPositionalAll(store.io, &trailer, artifact.size - trailer.len) catch 0;
+            if (prefix_read != prefix.len or trailer_read != trailer.len) {
+                self.recordMissFor(.checked);
+                return null;
+            }
+        }
+        if (!artifacts.lengthsMatch(artifact.size, &prefix, &trailer)) {
+            self.rejectEntry(.checked, family, key, scope, artifact.stamp(), "the lengths it records are not its length of {d} bytes", .{artifact.size});
+            return null;
+        }
+        const payload_len = std.math.cast(usize, artifact.size - artifacts.framing_len) orelse {
+            self.recordMissFor(.checked);
+            return null;
+        };
+        const bytes = self.allocator.alloc(u8, payload_len) catch {
+            self.recordMissFor(.checked);
+            return null;
+        };
+        const len = artifact.file.readPositionalAll(store.io, bytes, artifacts.length_prefix_len) catch 0;
+        if (len != payload_len) {
+            self.allocator.free(bytes);
+            self.recordMissFor(.checked);
+            return null;
+        }
+        self.recordHitFor(.checked, artifact.size);
+        return .{ .bytes = bytes, .stamp = artifact.stamp() };
+    }
+
+    /// Discard a loaded entry that is corrupt: count it as an invalidation of
+    /// `kind`, say why under `--verbose`, and delete its file unless another
+    /// writer has replaced it since it was loaded (`artifacts.Store.discard`),
+    /// so no later build reads it again.
+    pub fn rejectEntry(
+        self: *Self,
+        kind: Kind,
+        family: artifacts.Family,
+        key: [32]u8,
+        scope: []const u8,
+        stamp: artifacts.Stamp,
+        comptime reason: []const u8,
+        args: anytype,
+    ) void {
+        self.recordInvalidationFor(kind);
+        self.verboseLog(self.allocator, "Discarding corrupt {s} cache entry {s}: " ++ reason ++ "\n", .{ @tagName(family), std.fmt.bytesToHex(key, .lower) } ++ args);
+        if (comptime threading.is_freestanding) return;
+        const store = self.storeHandle() orelse return;
+        store.discard(identity(family, key, scope), stamp);
     }
 
     pub fn loadRawBytesMapped(self: *Self, key: [32]u8, scope: []const u8) ?CacheModule.CacheData {
@@ -280,20 +343,78 @@ pub const CacheManager = struct {
         return self.loadFamilyMapped(allocator, kind, familyFor(kind), key, scope);
     }
 
-    pub fn loadFamilyMapped(self: *Self, allocator: Allocator, kind: Kind, family: artifacts.Family, key: [32]u8, scope: []const u8) ?CacheModule.CacheData {
-        return self.loadMapped(allocator, kind, family, key, scope, true);
+    /// File a copy of the file at `source_path` as `family`'s entry for
+    /// `key`, staged beside the entry and renamed into place.
+    pub fn storeFamilyFile(self: *Self, family: artifacts.Family, key: [32]u8, scope: []const u8, source_path: []const u8, name: []const u8) void {
+        std.debug.assert(!family.framed());
+        if (comptime threading.is_freestanding) return;
+        if (!self.config.enabled) return;
+        const store = self.storeHandle() orelse {
+            self.recordStoreFailureFor(.checked);
+            return;
+        };
+        var stage = store.reserve(identity(family, key, scope)) catch |err| {
+            self.verboseLog(self.allocator, "Failed to reserve {s} cache entry for {s}: {}\n", .{ @tagName(family), name, err });
+            self.recordStoreFailureFor(.checked);
+            return;
+        };
+        defer stage.deinit();
+        self.roc_ctx.copyFile(source_path, stage.path) catch |err| {
+            self.verboseLog(self.allocator, "Failed to copy {s} into its cache entry: {}\n", .{ name, err });
+            self.recordStoreFailureFor(.checked);
+            return;
+        };
+        stage.publish() catch |err| {
+            self.verboseLog(self.allocator, "Failed to publish {s} cache entry: {}\n", .{ name, err });
+            self.recordStoreFailureFor(.checked);
+            return;
+        };
+        self.recordStoreFor(.checked, 0);
     }
 
-    fn loadMapped(self: *Self, allocator: Allocator, kind: Kind, family: artifacts.Family, key: [32]u8, scope: []const u8, counted: bool) ?CacheModule.CacheData {
+    /// Acquire `key`'s entry of `family` as an open file, owned by the
+    /// caller until its `deinit`, for a consumer that copies its bytes by
+    /// file range. Null for a miss.
+    pub fn acquireFamily(self: *Self, family: artifacts.Family, key: [32]u8, scope: []const u8) ?artifacts.Artifact {
+        std.debug.assert(!family.framed());
         if (comptime threading.is_freestanding) return null;
         if (!self.config.enabled) return null;
-        var store = self.openStore(allocator) catch {
-            if (counted) self.recordMissFor(kind);
+        const store = self.storeHandle() orelse {
+            self.recordMissFor(.checked);
             return null;
         };
-        defer store.deinit();
-        var artifact = (store.acquire(identity(family, key, scope), store.now()) catch null) orelse {
-            if (counted) self.recordMissFor(kind);
+        const artifact = (store.acquire(identity(family, key, scope)) catch null) orelse {
+            self.recordMissFor(.checked);
+            return null;
+        };
+        self.recordHitFor(.checked, artifact.size);
+        return artifact;
+    }
+
+    /// Map (or read) `family`'s entry for `key` after checking the length it
+    /// records at both ends. A file whose recorded lengths are not its length
+    /// is discarded and missed.
+    pub fn loadFamilyMapped(self: *Self, allocator: Allocator, kind: Kind, family: artifacts.Family, key: [32]u8, scope: []const u8) ?CacheModule.CacheData {
+        std.debug.assert(family.framed());
+        const data = self.mapFamily(allocator, kind, family, key, scope) orelse return null;
+        if (!artifacts.fileLengthsMatch(data.file())) {
+            self.rejectEntry(kind, family, key, scope, data.stamp, "the lengths it records are not its length of {d} bytes", .{data.file().len});
+            data.deinit(allocator);
+            return null;
+        }
+        self.recordHitFor(kind, data.file().len);
+        return data;
+    }
+
+    fn mapFamily(self: *Self, allocator: Allocator, kind: Kind, family: artifacts.Family, key: [32]u8, scope: []const u8) ?CacheModule.CacheData {
+        if (comptime threading.is_freestanding) return null;
+        if (!self.config.enabled) return null;
+        const store = self.storeHandle() orelse {
+            self.recordMissFor(kind);
+            return null;
+        };
+        var artifact = (store.acquire(identity(family, key, scope)) catch null) orelse {
+            self.recordMissFor(kind);
             return null;
         };
         defer artifact.deinit();
@@ -302,8 +423,7 @@ pub const CacheManager = struct {
             if (size != 0) {
                 const region = std.posix.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE }, artifact.file.handle, 0) catch null;
                 if (region) |mapped| {
-                    if (counted) self.recordHitFor(kind, size);
-                    return .{ .mapped = .{ .region = mapped, .file_len = size } };
+                    return .{ .storage = .{ .mapped = .{ .region = mapped, .file_len = size } }, .stamp = artifact.stamp() };
                 }
             }
         }
@@ -316,41 +436,7 @@ pub const CacheManager = struct {
             allocator.free(bytes);
             return null;
         }
-        if (counted) self.recordHitFor(kind, size);
-        return .{ .allocated = bytes };
-    }
-
-    const placement_pointer_magic = "roc-mod-latest-v1";
-    const placement_pointer_len = placement_pointer_magic.len + 32;
-
-    pub fn storePlacementPointer(self: *Self, placement: [32]u8, key: [32]u8) void {
-        var contents: [placement_pointer_len]u8 = undefined;
-        @memcpy(contents[0..placement_pointer_magic.len], placement_pointer_magic);
-        @memcpy(contents[placement_pointer_magic.len..], &key);
-        self.storeFamilyBytes(.placement, placement, &contents, "placement", "placement");
-    }
-
-    pub fn loadPlacementPointer(self: *Self, placement: [32]u8) ?[32]u8 {
-        const bytes = self.loadFamilyBytes(.placement, placement, "placement") orelse return null;
-        defer self.allocator.free(bytes);
-        if (bytes.len != placement_pointer_len or !std.mem.eql(u8, bytes[0..placement_pointer_magic.len], placement_pointer_magic)) return null;
-        return bytes[placement_pointer_magic.len..][0..32].*;
-    }
-
-    pub fn storeLiteralValues(self: *Self, placement: [32]u8, bytes: []const u8) void {
-        self.storeFamilyBytes(.literals, placement, bytes, "literals", "literals");
-    }
-
-    pub fn loadLiteralValues(self: *Self, placement: [32]u8) ?[]u8 {
-        return if (self.loadFamilyBytes(.literals, placement, "literals")) |bytes| @constCast(bytes) else null;
-    }
-
-    pub fn loadCheckedEntryUncounted(self: *Self, key: [32]u8) ?CacheModule.CacheData {
-        const directory = self.config.getCheckedArtifactCacheDir(self.allocator) catch return null;
-        defer self.allocator.free(directory);
-        // This is a real cache acquisition for retention, even though it is a
-        // reuse probe rather than the ordinary current-key lookup.
-        return self.loadMapped(self.allocator, .checked, .checked, key, directory, false);
+        return .{ .storage = .{ .allocated = bytes }, .stamp = artifact.stamp() };
     }
 
     pub fn getStats(self: *const Self) CacheStats {

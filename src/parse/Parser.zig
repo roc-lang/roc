@@ -14,6 +14,9 @@ const AST = @import("AST.zig");
 const Node = @import("Node.zig");
 const NodeStore = @import("NodeStore.zig");
 const DeclIndex = @import("DeclIndex.zig");
+const collections = @import("collections");
+/// A scope's pending annotation, absent when none awaits its definition.
+const OptionalDecl = collections.OptionalId(DeclIndex.DeclIdx);
 const NumericLiteral = @import("NumericLiteral.zig");
 const TokenizedBuffer = tokenize.TokenizedBuffer;
 const Token = tokenize.Token;
@@ -30,7 +33,7 @@ pos: TokenIdx,
 tok_buf: TokenizedBuffer,
 store: NodeStore,
 decl_index: DeclIndex,
-scope_pending_annos: std.ArrayList(?DeclIndex.DeclIdx),
+scope_pending_annos: std.ArrayList(OptionalDecl),
 type_path_stack: std.ArrayList(DeclIndex.TypePathIdx),
 type_path_stack_visible_start: usize,
 collect_type_dependencies: bool,
@@ -47,7 +50,9 @@ cached_malformed_node: ?Node.Idx,
 expr_kernel_scratch: ParserKernelScratch,
 bracket_matches: BracketMatches,
 
-const no_bracket_match = std.math.maxInt(u32);
+/// A closing token always follows its opener, so its index is never zero
+/// and zero marks an opener without a match.
+const no_bracket_match: u32 = 0;
 
 /// For each opening bracket token, the token that closes it, found in one pass
 /// over the tokens. Lookaheads that skip a bracketed group jump to its close
@@ -66,6 +71,8 @@ const BracketMatches = struct {
         errdefer gpa.free(any);
         const same_kind = try gpa.alloc(u32, tags.len);
         errdefer gpa.free(same_kind);
+        // Only openers get a match, and every lookahead reads an opener's
+        // row, so both tables start cleared to `no_bracket_match` (zero).
         @memset(any, no_bracket_match);
         @memset(same_kind, no_bracket_match);
         var any_open: std.ArrayList(u32) = .empty;
@@ -87,20 +94,25 @@ const BracketMatches = struct {
                     try curly_open.append(gpa, index);
                 },
                 .CloseRound => {
-                    if (any_open.pop()) |open| any[open] = index;
-                    if (round_open.pop()) |open| same_kind[open] = index;
+                    if (any_open.pop()) |open| any[open] = matched(open, index);
+                    if (round_open.pop()) |open| same_kind[open] = matched(open, index);
                 },
                 .CloseSquare => {
-                    if (any_open.pop()) |open| any[open] = index;
+                    if (any_open.pop()) |open| any[open] = matched(open, index);
                 },
                 .CloseCurly => {
-                    if (any_open.pop()) |open| any[open] = index;
-                    if (curly_open.pop()) |open| same_kind[open] = index;
+                    if (any_open.pop()) |open| any[open] = matched(open, index);
+                    if (curly_open.pop()) |open| same_kind[open] = matched(open, index);
                 },
                 .EndOfFile, .Float, .StringStart, .StringEnd, .MultilineStringStart, .StringPart, .MalformedStringPart, .SingleQuote, .MalformedSingleQuote, .Int, .MalformedNumberBadSuffix, .MalformedNumberUnicodeSuffix, .MalformedNumberNoDigits, .MalformedNumberNoExponentDigits, .MalformedInvalidUnicodeEscapeSequence, .MalformedInvalidEscapeSequence, .UpperIdent, .LowerIdent, .MalformedUnicodeIdent, .Underscore, .DotInt, .NoSpaceDotInt, .DotLowerIdent, .NoSpaceDotLowerIdent, .DotQuestionLowerIdent, .NoSpaceDotQuestionLowerIdent, .DotUpperIdent, .NoSpaceDotUpperIdent, .MalformedDotUnicodeIdent, .MalformedNoSpaceDotUnicodeIdent, .MalformedDotQuestionUnicodeIdent, .MalformedNoSpaceDotQuestionUnicodeIdent, .NamedUnderscore, .MalformedNamedUnderscoreUnicode, .OpaqueName, .MalformedOpaqueNameUnicode, .MalformedOpaqueNameWithoutName, .OpenStringInterpolation, .CloseStringInterpolation, .OpPlus, .OpStar, .OpPizza, .OpAssign, .OpBinaryMinus, .OpUnaryMinus, .OpNotEquals, .OpBang, .OpAnd, .OpAmpersand, .OpQuestion, .OpDoubleQuestion, .OpOr, .OpBar, .OpDoubleSlash, .OpSlash, .OpPercent, .OpCaret, .OpGreaterThanOrEq, .OpGreaterThan, .OpLessThanOrEq, .OpBackArrow, .OpLessThan, .OpDoubleDotLessThan, .OpDoubleDotEquals, .OpEquals, .OpColonEqual, .OpDoubleColon, .NoSpaceOpQuestion, .Comma, .Dot, .DoubleDot, .TripleDot, .DotStar, .OpColon, .OpArrow, .OpFatArrow, .OpBackslash, .KwApp, .KwAs, .KwCrash, .KwDbg, .KwElse, .KwExpect, .KwExposes, .KwExposing, .KwFor, .KwForBang, .KwGenerates, .KwHas, .KwHosted, .KwIf, .KwImplements, .KwImport, .KwImports, .KwIn, .KwInterface, .KwMatch, .KwModule, .KwPackage, .KwPackages, .KwPlatform, .KwProvides, .KwRequires, .KwReturn, .KwTargets, .KwVar, .KwWhere, .KwWhile, .KwWith, .KwBreak, .MalformedUnknownToken => {},
             }
         }
         return .{ .any = any, .same_kind = same_kind };
+    }
+
+    fn matched(open: u32, close: u32) u32 {
+        std.debug.assert(open < close);
+        return close;
     }
 
     fn deinit(self: *BracketMatches, gpa: std.mem.Allocator) void {
@@ -410,7 +422,7 @@ fn enterDeclScope(
     });
     if (kind == .associated) self.decl_index.setScopeOwnerTypePath(scope_idx, self.currentTypePath());
     while (self.scope_pending_annos.items.len <= @backingInt(scope_idx)) {
-        try self.scope_pending_annos.append(self.gpa, null);
+        try self.scope_pending_annos.append(self.gpa, .none);
     }
     return scope_idx;
 }
@@ -420,14 +432,14 @@ fn exitDeclScope(
     scope_idx: DeclIndex.ScopeIdx,
     region: AST.TokenizedRegion,
 ) std.mem.Allocator.Error!void {
-    self.scope_pending_annos.items[@backingInt(scope_idx)] = null;
+    self.scope_pending_annos.items[@backingInt(scope_idx)] = .none;
     try self.decl_index.exitScope(scope_idx, .{
         .start = region.start,
         .end = region.end,
     });
 }
 
-fn currentPendingAnno(self: *Parser) ?*?DeclIndex.DeclIdx {
+fn currentPendingAnno(self: *Parser) ?*OptionalDecl {
     const scope_idx = self.decl_index.currentScope() orelse return null;
     return &self.scope_pending_annos.items[@backingInt(scope_idx)];
 }
@@ -441,7 +453,7 @@ fn currentAssociatedOwnerPath(self: *const Parser) ?DeclIndex.TypePathIdx {
     const scope_idx = self.decl_index.currentScope() orelse return null;
     const scope = self.decl_index.scopes.items[@backingInt(scope_idx)];
     if (scope.kind != .associated) return null;
-    return scope.owner_type_path;
+    return scope.owner_type_path.get();
 }
 
 fn tokenIdentsEqual(self: *Parser, a: ?Token.Idx, b: ?Token.Idx) bool {
@@ -475,10 +487,10 @@ fn recordStatementDecl(
                 .kind = .value,
                 .value_form = value_form,
                 .value_arity = value_arity,
-                .name_tok = name_tok,
-                .owner_type_path = owner_type_path,
-                .pattern = @backingInt(decl.pattern),
-                .anno = null,
+                .name_tok = .of(name_tok),
+                .owner_type_path = .of(owner_type_path),
+                .pattern = .some(@backingInt(decl.pattern)),
+                .anno = .none,
                 .region = .{ .start = decl.region.start, .end = decl.region.end },
             };
         },
@@ -486,20 +498,18 @@ fn recordStatementDecl(
             .scope = scope_idx,
             .statement = @backingInt(statement_idx),
             .kind = .var_decl,
-            .name_tok = v.name,
-            .owner_type_path = owner_type_path,
-            .pattern = null,
-            .anno = null,
+            .name_tok = .some(v.name),
+            .owner_type_path = .of(owner_type_path),
+            .pattern = .none,
+            .anno = .none,
             .region = .{ .start = v.region.start, .end = v.region.end },
         },
         .import => |i| blk: {
             const module_name = try self.importModulePathIdent(i.target);
+            const binding_tok = i.alias_tok orelse i.target.lastToken();
             try self.decl_index.addImport(.{
                 .module_name = module_name,
-                .module_binding = if (i.target.hasNestedTypes()) null else binding_blk: {
-                    if (i.alias_tok) |alias_tok| break :binding_blk self.tok_buf.resolveIdentifier(alias_tok);
-                    break :binding_blk self.tok_buf.resolveIdentifier(i.target.module_name_tok);
-                },
+                .file_binding = if (self.decl_index.scopes.items[@backingInt(scope_idx)].kind == .module) self.tok_buf.resolveIdentifier(binding_tok) else null,
                 .qualifier = if (i.target.qualifier_tok) |qualifier_tok| self.tok_buf.resolveIdentifier(qualifier_tok) else null,
                 .origin = @fromBackingInt(@intCast(@backingInt(i.target.origin))),
                 .base = @fromBackingInt(@intCast(@backingInt(i.target.base))),
@@ -511,12 +521,9 @@ fn recordStatementDecl(
                 .scope = scope_idx,
                 .statement = @backingInt(statement_idx),
                 .kind = .import,
-                .name_tok = i.alias_tok orelse if (i.target.nested_start_tok) |nested_start|
-                    nested_start + i.target.nested_len - 1
-                else
-                    i.target.module_name_tok,
-                .pattern = null,
-                .anno = null,
+                .name_tok = .some(binding_tok),
+                .pattern = .none,
+                .anno = .none,
                 .region = .{ .start = i.region.start, .end = i.region.end },
             };
         },
@@ -524,9 +531,9 @@ fn recordStatementDecl(
             .scope = scope_idx,
             .statement = @backingInt(statement_idx),
             .kind = .file_import,
-            .name_tok = fi.name_tok,
-            .pattern = null,
-            .anno = null,
+            .name_tok = .some(fi.name_tok),
+            .pattern = .none,
+            .anno = .none,
             .region = .{ .start = fi.region.start, .end = fi.region.end },
         },
         .type_decl => |td| blk: {
@@ -541,12 +548,12 @@ fn recordStatementDecl(
                 .scope = scope_idx,
                 .statement = @backingInt(statement_idx),
                 .kind = kind,
-                .name_tok = header.name,
-                .owner_type_path = owner_type_path,
-                .type_path = type_path,
-                .pattern = null,
-                .anno = @backingInt(td.anno),
-                .associated_scope = if (td.associated) |assoc| assoc.scope else null,
+                .name_tok = .some(header.name),
+                .owner_type_path = .of(owner_type_path),
+                .type_path = .of(type_path),
+                .pattern = .none,
+                .anno = .some(@backingInt(td.anno)),
+                .associated_scope = .of(if (td.associated) |assoc| assoc.scope else null),
                 .type_dependencies = type_dependencies,
                 .region = .{ .start = td.region.start, .end = td.region.end },
             };
@@ -555,10 +562,10 @@ fn recordStatementDecl(
             .scope = scope_idx,
             .statement = @backingInt(statement_idx),
             .kind = if (ta.is_var) .var_anno else .value_anno,
-            .name_tok = ta.name,
-            .owner_type_path = owner_type_path,
-            .pattern = null,
-            .anno = @backingInt(ta.anno),
+            .name_tok = .some(ta.name),
+            .owner_type_path = .of(owner_type_path),
+            .pattern = .none,
+            .anno = .some(@backingInt(ta.anno)),
             .region = .{ .start = ta.region.start, .end = ta.region.end },
         },
         .expr,
@@ -572,44 +579,44 @@ fn recordStatementDecl(
         .malformed,
         => null,
     } orelse {
-        if (self.currentPendingAnno()) |pending| pending.* = null;
+        if (self.currentPendingAnno()) |pending| pending.* = .none;
         return;
     };
 
-    if (record.name_tok) |name_tok| {
-        record.name_ident = self.tok_buf.resolveIdentifier(name_tok);
+    if (record.name_tok.get()) |name_tok| {
+        record.name_ident = self.tok_buf.resolveIdentifier(name_tok) orelse .NONE;
     }
 
     const decl_idx = try self.decl_index.addDecl(record);
     if (std.meta.activeTag(statement) == .import) {
         const import_stmt = statement.import;
         if (!import_stmt.target.hasNestedTypes()) {
-            if (record.name_ident) |alias_ident| {
+            if (record.nameIdent()) |alias_ident| {
                 try self.decl_index.addImportAliasDecl(scope_idx, alias_ident, decl_idx);
             }
         }
     }
     if (record.kind == .value_anno or record.kind == .var_anno) {
-        if (self.currentPendingAnno()) |pending| pending.* = decl_idx;
+        if (self.currentPendingAnno()) |pending| pending.* = .some(decl_idx);
         return;
     }
 
     if (record.kind == .value or record.kind == .var_decl) {
         if (self.currentPendingAnno()) |pending| {
-            if (pending.*) |anno_idx| {
+            if (pending.get()) |anno_idx| {
                 const anno = self.decl_index.decls.items[@backingInt(anno_idx)];
                 const kinds_match = (record.kind == .value and anno.kind == .value_anno) or
                     (record.kind == .var_decl and anno.kind == .var_anno);
-                if (kinds_match and self.tokenIdentsEqual(anno.name_tok, record.name_tok)) {
+                if (kinds_match and self.tokenIdentsEqual(anno.name_tok.get(), record.name_tok.get())) {
                     self.decl_index.pairAnnotation(anno_idx, decl_idx);
                 }
             }
-            pending.* = null;
+            pending.* = .none;
         }
         return;
     }
 
-    if (self.currentPendingAnno()) |pending| pending.* = null;
+    if (self.currentPendingAnno()) |pending| pending.* = .none;
 }
 
 fn addStatement(self: *Parser, statement: AST.Statement) std.mem.Allocator.Error!AST.Statement.Idx {
@@ -653,15 +660,15 @@ fn recordValueDecl(
         .kind = .value,
         .value_form = value_form,
         .value_arity = value_arity,
-        .name_tok = name_tok,
-        .owner_type_path = owner_type_path,
-        .pattern = @backingInt(pattern_idx),
-        .anno = null,
+        .name_tok = .of(name_tok),
+        .owner_type_path = .of(owner_type_path),
+        .pattern = .some(@backingInt(pattern_idx)),
+        .anno = .none,
         .region = .{ .start = region.start, .end = region.end },
     };
 
-    if (record.name_tok) |tok| {
-        record.name_ident = self.tok_buf.resolveIdentifier(tok);
+    if (record.name_tok.get()) |tok| {
+        record.name_ident = self.tok_buf.resolveIdentifier(tok) orelse .NONE;
     }
 
     const decl_idx = try self.decl_index.addDecl(record);
@@ -672,13 +679,13 @@ fn recordValueDecl(
         try self.recordDestructuredValueNames(scope_idx, decl_idx, pattern_idx);
     }
     if (self.currentPendingAnno()) |pending| {
-        if (pending.*) |anno_idx| {
+        if (pending.get()) |anno_idx| {
             const anno = self.decl_index.decls.items[@backingInt(anno_idx)];
-            if (anno.kind == .value_anno and self.tokenIdentsEqual(anno.name_tok, record.name_tok)) {
+            if (anno.kind == .value_anno and self.tokenIdentsEqual(anno.name_tok.get(), record.name_tok.get())) {
                 self.decl_index.pairAnnotation(anno_idx, decl_idx);
             }
         }
-        pending.* = null;
+        pending.* = .none;
     }
 }
 
@@ -877,6 +884,30 @@ fn parseOptionalLiteralTypeSuffix(self: *Parser) std.mem.Allocator.Error!?AST.Li
     return try self.parseLiteralTypeSuffix();
 }
 
+/// A number token's stored literal and the deprecated suffix it was spelled with.
+const NumberLiteral = struct {
+    literal: NumericLiteral.Idx,
+    deprecated_suffix: NumericLiteral.DeprecatedSuffix,
+};
+
+/// Record the numeric literal of the `Int` or `Float` token at `token`. The
+/// tokenizer's record supplies the facts when it is exact; otherwise they
+/// are derived from the token's text.
+fn addNumberLiteral(self: *Parser, token: Token.Idx, kind: NumericLiteral.Kind) std.mem.Allocator.Error!NumberLiteral {
+    const scanned = self.tok_buf.scannedNumber(token);
+    if (scanned.flags.exact) {
+        return .{
+            .literal = try self.store.addScannedNumericLiteral(scanned, kind),
+            .deprecated_suffix = scanned.suffix,
+        };
+    }
+    const split = NumericLiteral.splitSource(self.tokenText(token), kind);
+    return .{
+        .literal = try self.store.addNumericLiteral(split, kind),
+        .deprecated_suffix = split.deprecated_suffix,
+    };
+}
+
 fn pushDeprecatedNumberSuffixDiagnostic(self: *Parser, suffix: NumericLiteral.DeprecatedSuffix, region: AST.TokenizedRegion) std.mem.Allocator.Error!void {
     if (suffix != .none) {
         try self.pushDiagnostic(.deprecated_number_suffix, region);
@@ -897,35 +928,69 @@ pub fn pushMalformed(self: *Parser, comptime T: type, tag: AST.Diagnostic.Tag, s
         self.advance(); // TODO: find a better point to advance to
     }
 
+    // Create a diagnostic region that points to the problematic token
+    // If the parser has moved too far from the start, use the start token for better error location
+    const diagnostic_start = if (self.pos > start and (self.pos - start) > 2) start else @min(pos, self.pos);
+    const diagnostic_end = if (self.pos > start and (self.pos - start) > 2) start + 1 else @max(pos, self.pos);
+    // If start equals end, make it a single-token region
+    const diagnostic_region = AST.TokenizedRegion{
+        .start = diagnostic_start,
+        .end = if (diagnostic_start == diagnostic_end) diagnostic_start + 1 else diagnostic_end,
+    };
+
+    // AST node should span the entire malformed expression
+    return try self.addMalformedNode(T, tag, diagnostic_region, .{ .start = start, .end = self.pos });
+}
+
+/// Report a malformed construct at an explicit token.
+///
+/// The diagnostic covers exactly the token at `error_pos`, and the malformed
+/// node spans from `node_start`, the construct's first token, to wherever the
+/// parser ends up after stepping past the token it is on.
+fn pushMalformedAt(
+    self: *Parser,
+    comptime T: type,
+    tag: AST.Diagnostic.Tag,
+    node_start: TokenIdx,
+    error_pos: TokenIdx,
+) std.mem.Allocator.Error!T {
+    if (self.peek() != .EndOfFile) {
+        self.advance();
+    }
+
+    return try self.addMalformedNode(
+        T,
+        tag,
+        .{ .start = error_pos, .end = error_pos + 1 },
+        .{ .start = node_start, .end = self.pos },
+    );
+}
+
+/// Record a diagnostic and return a malformed node for it. Past the
+/// diagnostic limit, nothing is recorded and every call returns one shared
+/// malformed node.
+fn addMalformedNode(
+    self: *Parser,
+    comptime T: type,
+    tag: AST.Diagnostic.Tag,
+    diagnostic_region: AST.TokenizedRegion,
+    node_region: AST.TokenizedRegion,
+) std.mem.Allocator.Error!T {
     if (self.diagnostics.items.len < MAX_PARSE_DIAGNOSTICS) {
-        // Create a diagnostic region that points to the problematic token
-        // If the parser has moved too far from the start, use the start token for better error location
-        const diagnostic_start = if (self.pos > start and (self.pos - start) > 2) start else @min(pos, self.pos);
-        const diagnostic_end = if (self.pos > start and (self.pos - start) > 2) start + 1 else @max(pos, self.pos);
-        // If start equals end, make it a single-token region
-        const diagnostic_region = AST.TokenizedRegion{
-            .start = diagnostic_start,
-            .end = if (diagnostic_start == diagnostic_end) diagnostic_start + 1 else diagnostic_end,
-        };
-
-        // AST node should span the entire malformed expression
-        const ast_region = AST.TokenizedRegion{ .start = start, .end = self.pos };
-
         try self.diagnostics.append(self.gpa, .{
             .tag = tag,
             .region = diagnostic_region,
         });
 
-        return try self.store.addMalformed(T, tag, ast_region);
+        return try self.store.addMalformed(T, tag, node_region);
     } else {
         // Return a cached malformed node to avoid creating excessive nodes after the diagnostic limit.
         if (self.cached_malformed_node == null) {
-            const malformed_region = AST.TokenizedRegion{ .start = start, .end = self.pos };
             const nid = try self.store.nodes.append(self.gpa, .{
                 .tag = .malformed,
                 .main_token = 0,
                 .data = .{ .lhs = @backingInt(AST.Diagnostic.Tag.expr_unexpected_token), .rhs = 0 },
-                .region = malformed_region,
+                .region = node_region,
             });
             self.cached_malformed_node = nid;
         }
@@ -1432,19 +1497,6 @@ fn parseExposedCollectionTokens(
     }
 }
 
-inline fn parseHeaderExposedCollectionTokens(
-    self: *Parser,
-    open_error: AST.Diagnostic.Tag,
-    close_error: AST.Diagnostic.Tag,
-    malformed_close_error: AST.Diagnostic.Tag,
-    missing_open_pos: Token.Idx,
-) std.mem.Allocator.Error!ExposedCollectionResult {
-    if (self.peek() != .OpenSquare) {
-        return .{ .malformed = .{ .tag = open_error, .pos = missing_open_pos } };
-    }
-    return try self.parseExposedCollectionTokens(open_error, close_error, malformed_close_error);
-}
-
 fn parseRecordFieldCollectionTokens(
     self: *Parser,
     start: Token.Idx,
@@ -1492,9 +1544,9 @@ fn parseModuleHeaderTokens(self: *Parser) std.mem.Allocator.Error!AST.Header.Idx
     const start = self.pos;
     std.debug.assert(self.peek() == .KwModule);
     self.advance();
-    const exposed = switch (try self.parseHeaderExposedCollectionTokens(.header_expected_open_square, .header_expected_close_square, .import_exposing_no_close, start)) {
+    const exposed = switch (try self.parseExposedCollectionTokens(.header_expected_open_square, .header_expected_close_square, .import_exposing_no_close)) {
         .ok => |ok| ok,
-        .malformed => |bad| return try self.pushMalformed(AST.Header.Idx, bad.tag, bad.pos),
+        .malformed => |bad| return try self.pushMalformedAt(AST.Header.Idx, bad.tag, start, bad.pos),
     };
     return try self.store.addHeader(.{ .module = .{
         .region = .{ .start = start, .end = self.pos },
@@ -1506,9 +1558,9 @@ fn parseHostedHeaderTokens(self: *Parser) std.mem.Allocator.Error!AST.Header.Idx
     const start = self.pos;
     std.debug.assert(self.peek() == .KwHosted);
     self.advance();
-    const exposed = switch (try self.parseHeaderExposedCollectionTokens(.header_expected_open_square, .header_expected_close_square, .import_exposing_no_close, start)) {
+    const exposed = switch (try self.parseExposedCollectionTokens(.header_expected_open_square, .header_expected_close_square, .import_exposing_no_close)) {
         .ok => |ok| ok,
-        .malformed => |bad| return try self.pushMalformed(AST.Header.Idx, bad.tag, bad.pos),
+        .malformed => |bad| return try self.pushMalformedAt(AST.Header.Idx, bad.tag, start, bad.pos),
     };
     return try self.store.addHeader(.{ .hosted = .{
         .region = .{ .start = start, .end = self.pos },
@@ -1521,9 +1573,9 @@ fn parsePackageHeaderTokens(self: *Parser) std.mem.Allocator.Error!AST.Header.Id
     std.debug.assert(self.peek() == .KwPackage);
     self.advance();
 
-    const exposed = switch (try self.parseHeaderExposedCollectionTokens(.expected_provides_open_square, .header_expected_close_square, .import_exposing_no_close, start)) {
+    const exposed = switch (try self.parseExposedCollectionTokens(.expected_provides_open_square, .header_expected_close_square, .import_exposing_no_close)) {
         .ok => |ok| ok,
-        .malformed => |bad| return try self.pushMalformed(AST.Header.Idx, bad.tag, bad.pos),
+        .malformed => |bad| return try self.pushMalformedAt(AST.Header.Idx, bad.tag, start, bad.pos),
     };
     try self.recordPackageHeaderModules(exposed.span);
     const deps = if (self.peek() == .OpenCurly) switch (try self.parseOpenedDependencyRecordTokens(start, false)) {
@@ -1575,7 +1627,7 @@ fn parseOpenedDependencyRecordTokens(
         const entry_start = self.pos;
         if (self.peek() != .LowerIdent) {
             self.store.clearScratchFrom(AST.RecordField, fields_scratch_top);
-            return .{ .malformed = try self.pushMalformed(AST.Header.Idx, .expected_package_or_platform_name, header_start) };
+            return .{ .malformed = try self.pushMalformedAt(AST.Header.Idx, .expected_package_or_platform_name, header_start, self.pos) };
         }
         const name_tok = self.pos;
         self.advance();
@@ -1583,7 +1635,7 @@ fn parseOpenedDependencyRecordTokens(
         const field_value: AST.RecordField.Value = if (self.peek() != .OpColon) blk: {
             if (strict_package_paths) {
                 self.store.clearScratchFrom(AST.RecordField, fields_scratch_top);
-                return .{ .malformed = try self.pushMalformed(AST.Header.Idx, .expected_package_or_platform_colon, header_start) };
+                return .{ .malformed = try self.pushMalformedAt(AST.Header.Idx, .expected_package_or_platform_colon, header_start, self.pos) };
             }
             break :blk .punned;
         } else blk: {
@@ -1592,7 +1644,7 @@ fn parseOpenedDependencyRecordTokens(
             const value = if (is_platform) platform_value: {
                 if (platform != null) {
                     self.store.clearScratchFrom(AST.RecordField, fields_scratch_top);
-                    return .{ .malformed = try self.pushMalformed(AST.Header.Idx, .multiple_platforms, header_start) };
+                    return .{ .malformed = try self.pushMalformedAt(AST.Header.Idx, .multiple_platforms, header_start, self.pos) };
                 }
                 self.advance();
                 if (self.peek() == .StringStart) break :platform_value try self.parseStringExprTokens();
@@ -1607,11 +1659,11 @@ fn parseOpenedDependencyRecordTokens(
                     } });
                 }
                 self.store.clearScratchFrom(AST.RecordField, fields_scratch_top);
-                return .{ .malformed = try self.pushMalformed(AST.Header.Idx, .expected_platform_string, header_start) };
+                return .{ .malformed = try self.pushMalformedAt(AST.Header.Idx, .expected_platform_string, header_start, self.pos) };
             } else ordinary_value: {
                 if (strict_package_paths and self.peek() != .StringStart) {
                     self.store.clearScratchFrom(AST.RecordField, fields_scratch_top);
-                    return .{ .malformed = try self.pushMalformed(AST.Header.Idx, .expected_package_or_platform_string, header_start) };
+                    return .{ .malformed = try self.pushMalformedAt(AST.Header.Idx, .expected_package_or_platform_string, header_start, self.pos) };
                 }
                 break :ordinary_value try self.runExprRoot(0);
             };
@@ -1630,7 +1682,7 @@ fn parseOpenedDependencyRecordTokens(
     }
     if (self.peek() != .CloseCurly) {
         self.store.clearScratchFrom(AST.RecordField, fields_scratch_top);
-        return .{ .malformed = try self.pushMalformed(AST.Header.Idx, .expected_package_platform_close_curly, header_start) };
+        return .{ .malformed = try self.pushMalformedAt(AST.Header.Idx, .expected_package_platform_close_curly, header_start, self.pos) };
     }
     const packages_layout = self.directCollectionLayout();
     self.advance();
@@ -1756,13 +1808,13 @@ fn parseAppHeaderTokens(self: *Parser) std.mem.Allocator.Error!AST.Header.Idx {
     std.debug.assert(self.peek() == .KwApp);
     self.advance();
 
-    const provided = switch (try self.parseHeaderExposedCollectionTokens(.expected_provides_open_square, .header_expected_close_square, .import_exposing_no_close, start)) {
+    const provided = switch (try self.parseExposedCollectionTokens(.expected_provides_open_square, .header_expected_close_square, .import_exposing_no_close)) {
         .ok => |ok| ok,
-        .malformed => |bad| return try self.pushMalformed(AST.Header.Idx, bad.tag, bad.pos),
+        .malformed => |bad| return try self.pushMalformedAt(AST.Header.Idx, bad.tag, start, bad.pos),
     };
 
     if (self.peek() != .OpenCurly) {
-        return try self.pushMalformed(AST.Header.Idx, .expected_app_open_curly, start);
+        return try self.pushMalformedAt(AST.Header.Idx, .expected_app_open_curly, start, self.pos);
     }
     const deps = switch (try self.parseOpenedDependencyRecordTokens(start, true)) {
         .ok => |ok| ok,
@@ -2165,10 +2217,10 @@ fn parseTargetConfigTokens(self: *Parser) std.mem.Allocator.Error!AST.TargetConf
 fn parseTargetsSectionTokens(self: *Parser) std.mem.Allocator.Error!AST.TargetsSection.Idx {
     const start = self.pos;
     self.expect(.OpColon) catch {
-        return try self.pushMalformed(AST.TargetsSection.Idx, .expected_targets_colon, start);
+        return try self.pushMalformedAt(AST.TargetsSection.Idx, .expected_targets_colon, start, self.pos);
     };
     self.expect(.OpenCurly) catch {
-        return try self.pushMalformed(AST.TargetsSection.Idx, .expected_targets_open_curly, start);
+        return try self.pushMalformedAt(AST.TargetsSection.Idx, .expected_targets_open_curly, start, self.pos);
     };
 
     var inputs_dir: ?TokenIdx = null;
@@ -2177,19 +2229,19 @@ fn parseTargetsSectionTokens(self: *Parser) std.mem.Allocator.Error!AST.TargetsS
     while (self.peek() != .CloseCurly and self.peek() != .EndOfFile) {
         if (self.peek() != .LowerIdent) {
             self.store.clearScratchFrom(AST.TargetEntry, entries_top);
-            return try self.pushMalformed(AST.TargetsSection.Idx, .expected_targets_field_name, start);
+            return try self.pushMalformedAt(AST.TargetsSection.Idx, .expected_targets_field_name, start, self.pos);
         }
         const field_name_tok = self.pos;
         self.advance();
         self.expect(.OpColon) catch {
             self.store.clearScratchFrom(AST.TargetEntry, entries_top);
-            return try self.pushMalformed(AST.TargetsSection.Idx, .expected_targets_field_colon, start);
+            return try self.pushMalformedAt(AST.TargetsSection.Idx, .expected_targets_field_colon, start, self.pos);
         };
 
         if (self.peek() == .StringStart) {
             if (!std.mem.eql(u8, self.tokenText(field_name_tok), "inputs_dir")) {
                 self.store.clearScratchFrom(AST.TargetEntry, entries_top);
-                return try self.pushMalformed(AST.TargetsSection.Idx, .expected_targets_field_name, start);
+                return try self.pushMalformedAt(AST.TargetsSection.Idx, .expected_targets_field_name, start, field_name_tok);
             }
             // inputs_dir: "targets/" directory directive
             self.advance();
@@ -2213,7 +2265,7 @@ fn parseTargetsSectionTokens(self: *Parser) std.mem.Allocator.Error!AST.TargetsS
             }));
         } else {
             self.store.clearScratchFrom(AST.TargetEntry, entries_top);
-            return try self.pushMalformed(AST.TargetsSection.Idx, .expected_targets_field_name, start);
+            return try self.pushMalformedAt(AST.TargetsSection.Idx, .expected_targets_field_name, start, self.pos);
         }
 
         _ = self.consumeComma();
@@ -2221,7 +2273,7 @@ fn parseTargetsSectionTokens(self: *Parser) std.mem.Allocator.Error!AST.TargetsS
 
     self.expect(.CloseCurly) catch {
         self.store.clearScratchFrom(AST.TargetEntry, entries_top);
-        return try self.pushMalformed(AST.TargetsSection.Idx, .expected_targets_close_curly, start);
+        return try self.pushMalformedAt(AST.TargetsSection.Idx, .expected_targets_close_curly, start, self.pos);
     };
     return try self.store.addTargetsSection(.{
         .inputs_dir = inputs_dir,
@@ -2233,18 +2285,18 @@ fn parseTargetsSectionTokens(self: *Parser) std.mem.Allocator.Error!AST.TargetsS
 fn parseSymbolMapEntryTokens(self: *Parser) std.mem.Allocator.Error!AST.SymbolMapEntry.Idx {
     const start = self.pos;
     self.expect(.StringStart) catch {
-        return try self.pushMalformed(AST.SymbolMapEntry.Idx, .expected_symbol_string, start);
+        return try self.pushMalformedAt(AST.SymbolMapEntry.Idx, .expected_symbol_string, start, self.pos);
     };
     if (self.peek() != .StringPart) {
-        return try self.pushMalformed(AST.SymbolMapEntry.Idx, .expected_symbol_string, start);
+        return try self.pushMalformedAt(AST.SymbolMapEntry.Idx, .expected_symbol_string, start, self.pos);
     }
     const symbol = self.pos;
     self.advance();
     self.expect(.StringEnd) catch {
-        return try self.pushMalformed(AST.SymbolMapEntry.Idx, .expected_symbol_string, start);
+        return try self.pushMalformedAt(AST.SymbolMapEntry.Idx, .expected_symbol_string, start, self.pos);
     };
     self.expect(.OpColon) catch {
-        return try self.pushMalformed(AST.SymbolMapEntry.Idx, .expected_symbol_map_colon, start);
+        return try self.pushMalformedAt(AST.SymbolMapEntry.Idx, .expected_symbol_map_colon, start, self.pos);
     };
 
     var module: ?TokenIdx = null;
@@ -2258,7 +2310,7 @@ fn parseSymbolMapEntryTokens(self: *Parser) std.mem.Allocator.Error!AST.SymbolMa
             self.advance();
         }
         if (self.peek() != .NoSpaceDotLowerIdent) {
-            return try self.pushMalformed(AST.SymbolMapEntry.Idx, .expected_symbol_map_function, start);
+            return try self.pushMalformedAt(AST.SymbolMapEntry.Idx, .expected_symbol_map_function, start, self.pos);
         }
         func = self.pos;
         self.advance();
@@ -2266,7 +2318,7 @@ fn parseSymbolMapEntryTokens(self: *Parser) std.mem.Allocator.Error!AST.SymbolMa
         func = self.pos;
         self.advance();
     } else {
-        return try self.pushMalformed(AST.SymbolMapEntry.Idx, .expected_symbol_map_function, start);
+        return try self.pushMalformedAt(AST.SymbolMapEntry.Idx, .expected_symbol_map_function, start, self.pos);
     }
 
     return try self.store.addSymbolMapEntry(.{
@@ -2309,34 +2361,34 @@ fn parsePlatformHeaderTokens(self: *Parser) std.mem.Allocator.Error!AST.Header.I
     self.advance();
 
     self.expect(.StringStart) catch {
-        return try self.pushMalformed(AST.Header.Idx, .expected_platform_name_start, self.pos);
+        return try self.pushMalformedAt(AST.Header.Idx, .expected_platform_name_start, start, self.pos);
     };
     const name = self.pos;
     self.expect(.StringPart) catch {
-        return try self.pushMalformed(AST.Header.Idx, .expected_platform_name_string, self.pos);
+        return try self.pushMalformedAt(AST.Header.Idx, .expected_platform_name_string, start, self.pos);
     };
     self.expect(.StringEnd) catch {
-        return try self.pushMalformed(AST.Header.Idx, .expected_platform_name_end, self.pos);
+        return try self.pushMalformedAt(AST.Header.Idx, .expected_platform_name_end, start, self.pos);
     };
 
     self.expect(.KwRequires) catch {
-        return try self.pushMalformed(AST.Header.Idx, .expected_requires, self.pos);
+        return try self.pushMalformedAt(AST.Header.Idx, .expected_requires, start, self.pos);
     };
     const requires_entries = switch (try self.parseRequiresEntriesTokens()) {
         .span => |span| span,
-        .malformed => |tag| return try self.pushMalformed(AST.Header.Idx, tag, start),
+        .malformed => |tag| return try self.pushMalformedAt(AST.Header.Idx, tag, start, self.pos),
     };
 
     self.expect(.KwExposes) catch {
-        return try self.pushMalformed(AST.Header.Idx, .expected_exposes, self.pos);
+        return try self.pushMalformedAt(AST.Header.Idx, .expected_exposes, start, self.pos);
     };
-    const exposes = switch (try self.parseHeaderExposedCollectionTokens(.expected_exposes_open_square, .expected_exposes_close_square, .expected_exposes_close_square, self.pos)) {
+    const exposes = switch (try self.parseExposedCollectionTokens(.expected_exposes_open_square, .expected_exposes_close_square, .expected_exposes_close_square)) {
         .ok => |ok| ok.collection,
-        .malformed => |bad| return try self.pushMalformed(AST.Header.Idx, bad.tag, bad.pos),
+        .malformed => |bad| return try self.pushMalformedAt(AST.Header.Idx, bad.tag, start, bad.pos),
     };
 
     self.expect(.KwPackages) catch {
-        return try self.pushMalformed(AST.Header.Idx, .expected_packages, self.pos);
+        return try self.pushMalformedAt(AST.Header.Idx, .expected_packages, start, self.pos);
     };
     const packages = try self.parseRecordFieldCollectionTokens(
         self.pos,
@@ -2346,7 +2398,7 @@ fn parsePlatformHeaderTokens(self: *Parser) std.mem.Allocator.Error!AST.Header.I
     );
 
     self.expect(.KwProvides) catch {
-        return try self.pushMalformed(AST.Header.Idx, .expected_provides, self.pos);
+        return try self.pushMalformedAt(AST.Header.Idx, .expected_provides, start, self.pos);
     };
     const provides = try self.parseSymbolMapCollectionTokens(
         .expected_provides_open_curly,
@@ -3650,8 +3702,8 @@ fn runExprStatementKernel(
                 if (tok == .Int) {
                     const start = self.pos;
                     self.advance();
-                    const deprecated = NumericLiteral.splitSource(self.tokenText(start), .int);
-                    const literal = try self.store.addNumericLiteral(deprecated, .int);
+                    const deprecated = try self.addNumberLiteral(start, .int);
+                    const literal = deprecated.literal;
                     const deprecated_region = AST.TokenizedRegion{ .start = start, .end = self.pos };
                     try self.pushDeprecatedNumberSuffixDiagnostic(deprecated.deprecated_suffix, deprecated_region);
 
@@ -3687,8 +3739,8 @@ fn runExprStatementKernel(
                 if (tok == .Float) {
                     const start = self.pos;
                     self.advance();
-                    const deprecated = NumericLiteral.splitSource(self.tokenText(start), .frac);
-                    const literal = try self.store.addNumericLiteral(deprecated, .frac);
+                    const deprecated = try self.addNumberLiteral(start, .frac);
+                    const literal = deprecated.literal;
                     const deprecated_region = AST.TokenizedRegion{ .start = start, .end = self.pos };
                     try self.pushDeprecatedNumberSuffixDiagnostic(deprecated.deprecated_suffix, deprecated_region);
 
@@ -6557,10 +6609,12 @@ fn runExprStatementKernel(
                 open_syntax.peekPayload(StatementAssociatedStatementState).expr_block_depth == expr_blocks.depth())
             {
                 const state = open_syntax.popStatementPayload(.statement_type_associated_statement, StatementAssociatedStatementState);
-                if (self.peek() == .CloseCurly or self.peek() == .EndOfFile) {
-                    const stmt = self.store.getStatement(completed);
-                    if (stmt == .expr and self.peek() == .CloseCurly) {
-                        try self.pushDiagnostic(.nominal_associated_cannot_have_final_expression, .{
+                const node_tags = self.store.nodes.field(.tag);
+                if (node_tags[@backingInt(completed)] == .expr) {
+                    // A malformed expression already has its own report.
+                    const expr_node = self.store.nodes.field(.data)[@backingInt(completed)].lhs;
+                    if (node_tags[expr_node] != .malformed) {
+                        try self.pushDiagnostic(.associated_block_cannot_have_expression, .{
                             .start = state.statement_pos,
                             .end = self.pos,
                         });
@@ -6666,8 +6720,8 @@ fn runExprStatementKernel(
                 if (tok == .Float) {
                     const start = self.pos;
                     self.advance();
-                    const deprecated = NumericLiteral.splitSource(self.tokenText(start), .frac);
-                    const literal = try self.store.addNumericLiteral(deprecated, .frac);
+                    const deprecated = try self.addNumberLiteral(start, .frac);
+                    const literal = deprecated.literal;
                     const deprecated_region = AST.TokenizedRegion{ .start = start, .end = self.pos };
                     try self.pushDeprecatedNumberSuffixDiagnostic(deprecated.deprecated_suffix, deprecated_region);
                     if (try self.typeSuffixFromDeprecatedSuffix(deprecated.deprecated_suffix)) |type_suffix| {
@@ -6711,8 +6765,8 @@ fn runExprStatementKernel(
                 if (tok == .Int) {
                     const start = self.pos;
                     self.advance();
-                    const deprecated = NumericLiteral.splitSource(self.tokenText(start), .int);
-                    const literal = try self.store.addNumericLiteral(deprecated, .int);
+                    const deprecated = try self.addNumberLiteral(start, .int);
+                    const literal = deprecated.literal;
                     const deprecated_region = AST.TokenizedRegion{ .start = start, .end = self.pos };
                     try self.pushDeprecatedNumberSuffixDiagnostic(deprecated.deprecated_suffix, deprecated_region);
                     if (try self.typeSuffixFromDeprecatedSuffix(deprecated.deprecated_suffix)) |type_suffix| {

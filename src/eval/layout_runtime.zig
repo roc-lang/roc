@@ -18,7 +18,7 @@ const Allocator = std.mem.Allocator;
 const debugPrint = if (builtin.os.tag == .freestanding) struct {
     fn print(comptime _: []const u8, _: anytype) void {}
 }.print else std.debug.print;
-/// The error set shared by the Boxy runtime and the LIR interpreter.
+/// The error set of the LIR interpreter.
 pub const Error = error{
     OutOfMemory,
     RuntimeError,
@@ -65,6 +65,7 @@ pub fn nestedDropOp(op: RcOp) RcOp {
         .incref => .incref,
         .decref, .free => .decref,
         .host_drop => hostDropInRcStatement(),
+        .decref_queued => base.invariant("{s}", .{"LIR/interpreter invariant violated: RC statement carried a queued drop helper"}),
     };
 }
 /// Reads a `RocStr` from a value's bytes.
@@ -142,7 +143,6 @@ pub const LayoutRuntime = struct {
             },
             .hole => base.invariant("a demand hole reached concrete value execution", .{}),
             .box_of_zst => if (expected_layout == .zst) return Value.zst,
-            .erased_box,
             .scalar,
             .list,
             .list_of_zst,
@@ -152,6 +152,7 @@ pub const LayoutRuntime = struct {
             .zst,
             .tag_union,
             .ptr,
+            .dynamic,
             => {},
         }
 
@@ -232,7 +233,6 @@ pub const LayoutRuntime = struct {
             },
             .scalar,
             .box_of_zst,
-            .erased_box,
             .list,
             .list_of_zst,
             .struct_,
@@ -241,6 +241,7 @@ pub const LayoutRuntime = struct {
             .zst,
             .hole,
             .ptr,
+            .dynamic,
             => .zst,
         };
     }
@@ -287,10 +288,6 @@ pub const LayoutRuntime = struct {
                 },
                 .vector => a.read(u128) == b.read(u128),
             },
-            .erased_box => return self.invariantFailedError(
-                "LIR/interpreter invariant violated: equality on erased box layout {d} survived lowering",
-                .{@backingInt(layout_idx)},
-            ),
             .box => blk: {
                 const a_ptr = self.readBoxedDataPointer(a);
                 const b_ptr = self.readBoxedDataPointer(b);
@@ -301,7 +298,7 @@ pub const LayoutRuntime = struct {
                 "LIR/interpreter invariant violated: equality on erased callable layout {d} survived lowering",
                 .{@backingInt(layout_idx)},
             ),
-            .ptr => return self.invariantFailedError(
+            .ptr, .dynamic => return self.invariantFailedError(
                 "LIR/interpreter invariant violated: equality on compiler-internal ptr layout {d}",
                 .{@backingInt(layout_idx)},
             ),
@@ -421,10 +418,14 @@ pub const LayoutRuntime = struct {
     pub fn performRcHelperIfNeeded(self: *const LayoutRuntime, hooks: anytype, helper: layout_mod.RcHelper, val: Value, count: u32, atomicity: RcAtomicity) void {
         const plan = hooks.rcPlanFor(helper);
         if (plan == .noop) return;
-        self.performRcPlan(hooks, plan, val, count, atomicity);
+        self.performRcPlan(hooks, plan, val, count, atomicity, null);
     }
 
-    pub fn performRcPlan(self: *const LayoutRuntime, hooks: anytype, rc_plan: layout_mod.RcHelperPlan, val: Value, count: u32, atomicity: RcAtomicity) void {
+    /// Performs `rc_plan` on `val`. `queue` is the queue of the teardown
+    /// this call is a step of, or null when it is a step of none; it reaches
+    /// each `decref_queued` child and each queued teardown the plan names
+    /// (see `builtins.utils.DropQueue`).
+    pub fn performRcPlan(self: *const LayoutRuntime, hooks: anytype, rc_plan: layout_mod.RcHelperPlan, val: Value, count: u32, atomicity: RcAtomicity, queue: ?*builtins.utils.DropQueue) void {
         builtins.stack_guard.check();
         const utils = builtins.utils;
         switch (rc_plan) {
@@ -444,22 +445,13 @@ pub const LayoutRuntime = struct {
             },
             inline .list_decref, .list_free => |list_plan| {
                 const rl = valueToRocList(val);
-                const has_child = list_plan.child != null;
-                const alloc_ptr = rl.getAllocationDataPtr(self.roc_ops);
-                // Before freeing the list, decref all child elements (mirrors RocList.decref logic)
+                // Mirrors RocList.decref: the elements are released only by
+                // the release that took the list's count to zero.
+                if (!rl.releaseAllocation(atomicity, self.roc_ops)) return;
                 if (list_plan.child) |child_key| {
-                    if (rl.isUnique(self.roc_ops)) {
-                        self.decrefListElements(hooks, rl, list_plan, child_key, count, atomicity);
-                    }
+                    self.decrefListElements(hooks, rl, list_plan, child_key, count, atomicity);
                 }
-                builtins.utils.decref(
-                    alloc_ptr,
-                    rl.capacity_or_alloc_ptr,
-                    @intCast(list_plan.elem_alignment),
-                    has_child,
-                    atomicity,
-                    self.roc_ops,
-                );
+                rl.freeAllocation(@intCast(list_plan.elem_alignment), list_plan.child != null, self.roc_ops);
             },
             .box_incref => {
                 const alloc_ptr = val.read(?[*]u8);
@@ -468,17 +460,14 @@ pub const LayoutRuntime = struct {
             .box_decref => |box_plan| {
                 const alloc_ptr = val.read(?[*]u8);
                 const has_child = box_plan.child != null;
+                if (!utils.releaseDataPtr(alloc_ptr, atomicity, self.roc_ops)) return;
                 if (box_plan.child) |child_key| {
-                    if (alloc_ptr != null and builtins.utils.isUnique(alloc_ptr, self.roc_ops)) {
-                        const data_ptr = self.readBoxedDataPointer(val) orelse {
-                            utils.decrefDataPtr(alloc_ptr, @intCast(box_plan.elem_alignment), has_child, atomicity, self.roc_ops);
-                            return;
-                        };
+                    if (self.readBoxedDataPointer(val)) |data_ptr| {
                         const child_val = Value{ .ptr = data_ptr };
-                        self.performRcPlan(hooks, hooks.rcPlanFor(child_key), child_val, count, atomicity);
+                        self.performRcChild(hooks, child_key, child_val, count, atomicity, queue);
                     }
                 }
-                utils.decrefDataPtr(alloc_ptr, @intCast(box_plan.elem_alignment), has_child, atomicity, self.roc_ops);
+                utils.freeDataPtrC(alloc_ptr, @intCast(box_plan.elem_alignment), has_child, self.roc_ops);
             },
             .box_free => |box_plan| {
                 const alloc_ptr = val.read(?[*]u8);
@@ -490,28 +479,57 @@ pub const LayoutRuntime = struct {
                             return;
                         };
                         const child_val = Value{ .ptr = data_ptr };
-                        self.performRcPlan(hooks, hooks.rcPlanFor(child_key), child_val, count, atomicity);
+                        self.performRcChild(hooks, child_key, child_val, count, atomicity, queue);
                     }
                 }
                 utils.freeDataPtrC(alloc_ptr, @intCast(box_plan.elem_alignment), has_child, self.roc_ops);
             },
+            inline .list_decref_queued, .list_free_queued => |list_plan, plan_tag| {
+                const visit: QueuedVisit(@TypeOf(hooks)) = .{ .runtime = self, .hooks = hooks, .plan = hooks.rcPlanFor(list_plan.child), .count = count, .atomicity = atomicity };
+                valueToRocList(val).dropQueued(
+                    @intCast(list_plan.elem_alignment),
+                    list_plan.elem_width,
+                    @intCast(@backingInt(list_plan.child.layout_idx)),
+                    queue,
+                    if (plan_tag == .list_free_queued) .free else dropMode(atomicity),
+                    visit,
+                    QueuedVisit(@TypeOf(hooks)).drop,
+                    self.roc_ops,
+                );
+            },
+            inline .box_decref_queued, .box_free_queued => |box_plan, plan_tag| {
+                const visit: QueuedVisit(@TypeOf(hooks)) = .{ .runtime = self, .hooks = hooks, .plan = hooks.rcPlanFor(box_plan.child), .count = count, .atomicity = atomicity };
+                utils.boxDropQueued(
+                    val.read(?[*]u8),
+                    @intCast(box_plan.elem_alignment),
+                    @intCast(@backingInt(box_plan.child.layout_idx)),
+                    queue,
+                    if (plan_tag == .box_free_queued) .free else dropMode(atomicity),
+                    visit,
+                    QueuedVisit(@TypeOf(hooks)).drop,
+                    self.roc_ops,
+                );
+            },
             .erased_callable_incref => {
                 const alloc_ptr = val.read(?[*]u8);
-                builtins.utils.increfDataPtr(alloc_ptr, @intCast(count), atomicity, self.roc_ops);
+                builtins.erased_callable.increfWithAtomicity(alloc_ptr, @intCast(count), atomicity, self.roc_ops);
             },
             .erased_callable_decref => {
                 const alloc_ptr = val.read(?[*]u8);
-                self.performErasedCallableFinalDropIfUnique(alloc_ptr, .decref, count);
-                builtins.utils.decrefDataPtr(
+                if (builtins.erased_callable.isFrame(alloc_ptr, atomicity)) return;
+                if (!utils.releaseDataPtr(alloc_ptr, atomicity, self.roc_ops)) return;
+                self.performErasedCallableFinalDrop(alloc_ptr, .decref, count);
+                utils.freeDataPtrC(
                     alloc_ptr,
                     builtins.erased_callable.payload_alignment,
                     builtins.erased_callable.allocation_has_refcounted_children,
-                    atomicity,
                     self.roc_ops,
                 );
             },
             .erased_callable_free => {
                 const alloc_ptr = val.read(?[*]u8);
+                // A heap callable's caller owns its only reference.
+                if (builtins.erased_callable.isFrame(alloc_ptr, .single_thread)) return;
                 self.performErasedCallableFinalDrop(alloc_ptr, .free, count);
                 builtins.utils.freeDataPtrC(
                     alloc_ptr,
@@ -526,7 +544,7 @@ pub const LayoutRuntime = struct {
                 while (i < field_count) : (i += 1) {
                     const field_plan = hooks.rcStructFieldPlan(struct_plan, i) orelse continue;
                     const field_val = Value{ .ptr = val.ptr + field_plan.offset };
-                    self.performRcPlan(hooks, hooks.rcPlanFor(field_plan.child), field_val, count, atomicity);
+                    self.performRcChild(hooks, field_plan.child, field_val, count, atomicity, queue);
                 }
             },
             .tag_union => |tag_plan| {
@@ -548,14 +566,43 @@ pub const LayoutRuntime = struct {
                 if (disc < variant_count) {
                     if (hooks.rcTagVariantPlan(tag_plan, disc)) |child_key| {
                         // Payload is always at offset 0 in the tag union.
-                        self.performRcPlan(hooks, hooks.rcPlanFor(child_key), val, count, atomicity);
+                        self.performRcChild(hooks, child_key, val, count, atomicity, queue);
                     }
                 }
             },
             .closure => |child_key| {
-                self.performRcPlan(hooks, hooks.rcPlanFor(child_key), val, count, atomicity);
+                self.performRcChild(hooks, child_key, val, count, atomicity, queue);
             },
         }
+    }
+
+    /// Performs a child helper's plan. Only a `decref_queued` child takes
+    /// the queue; every other child is a teardown of its own.
+    fn performRcChild(self: *const LayoutRuntime, hooks: anytype, child: layout_mod.RcHelperKey, val: Value, count: u32, atomicity: RcAtomicity, queue: ?*builtins.utils.DropQueue) void {
+        self.performRcPlan(hooks, hooks.rcPlanFor(child), val, count, atomicity, if (child.op == .decref_queued) queue else null);
+    }
+
+    fn dropMode(atomicity: RcAtomicity) builtins.utils.DropMode {
+        return switch (atomicity) {
+            .atomic => .decref_atomic,
+            .single_thread => .decref_single_thread,
+        };
+    }
+
+    /// What a queued teardown runs on each element or payload it visits: the
+    /// child's plan, given the queue the teardown owns.
+    fn QueuedVisit(comptime Hooks: type) type {
+        return struct {
+            runtime: *const LayoutRuntime,
+            hooks: Hooks,
+            plan: layout_mod.RcHelperPlan,
+            count: u32,
+            atomicity: RcAtomicity,
+
+            fn drop(visit: @This(), value: [*]u8, queue: *builtins.utils.DropQueue) void {
+                visit.runtime.performRcPlan(visit.hooks, visit.plan, .{ .ptr = value }, visit.count, visit.atomicity, queue);
+            }
+        };
     }
 
     pub fn decrefListElements(
@@ -575,20 +622,9 @@ pub const LayoutRuntime = struct {
             while (i < elem_count) : (i += 1) {
                 const element_ptr = source + i * list_plan.elem_width;
                 const element_val = Value{ .ptr = element_ptr };
-                self.performRcPlan(hooks, child_plan, element_val, count, atomicity);
+                self.performRcPlan(hooks, child_plan, element_val, count, atomicity, null);
             }
         }
-    }
-
-    pub fn performErasedCallableFinalDropIfUnique(
-        self: *const LayoutRuntime,
-        data_ptr: ?[*]u8,
-        op: layout_mod.RcOp,
-        count: u32,
-    ) void {
-        if (data_ptr == null) return;
-        if (!builtins.utils.isUnique(data_ptr, self.roc_ops)) return;
-        self.performErasedCallableFinalDrop(data_ptr, op, count);
     }
 
     pub fn performErasedCallableFinalDrop(
@@ -638,7 +674,6 @@ pub const LayoutRuntime = struct {
                 .elem_alignment = 1,
                 .contains_rc = false,
             },
-            .erased_box,
             .scalar,
             .list,
             .list_of_zst,
@@ -648,6 +683,7 @@ pub const LayoutRuntime = struct {
             .zst,
             .tag_union,
             .ptr,
+            .dynamic,
             => self.invariantFailed(
                 "LIR/interpreter invariant violated: expected box layout, got {s}",
                 .{@tagName(box_layout.tag)},
@@ -719,10 +755,6 @@ pub const LayoutRuntime = struct {
                 return boxed;
             },
             .box_of_zst => return try self.allocBoxOfZstValue(hooks, ret_layout),
-            .erased_box => return self.invariantFailedError(
-                "LIR/interpreter invariant violated: converting a RocList to erased box layout {d} requires a payload descriptor",
-                .{@backingInt(ret_layout)},
-            ),
             .hole => base.invariant("a demand hole reached concrete value execution", .{}),
             .scalar,
             .list,
@@ -733,6 +765,7 @@ pub const LayoutRuntime = struct {
             .zst,
             .tag_union,
             .ptr,
+            .dynamic,
             => {
                 const val = try hooks.allocValue(ret_layout);
                 @memcpy(val.ptr[0..@sizeOf(RocList)], std.mem.asBytes(&rl));
@@ -745,10 +778,6 @@ pub const LayoutRuntime = struct {
         const ret_layout_val = self.layout_store.getLayout(ret_layout);
         switch (ret_layout_val.tag) {
             .box_of_zst => return try self.allocBoxOfZstValue(hooks, ret_layout),
-            .erased_box => return self.invariantFailedError(
-                "LIR/interpreter invariant violated: boxing into erased box layout {d} requires a payload descriptor",
-                .{@backingInt(ret_layout)},
-            ),
             .box => {
                 const box_info = self.boxAllocInfo(hooks, ret_layout_val);
                 const elem_size = box_info.elem_size;
@@ -776,6 +805,7 @@ pub const LayoutRuntime = struct {
             .zst,
             .tag_union,
             .ptr,
+            .dynamic,
             => return error.RuntimeError,
         }
     }
@@ -795,8 +825,8 @@ pub const LayoutRuntime = struct {
 
         const actual_layout_val = self.layout_store.getLayout(actual_layout);
         const expected_layout_val = self.layout_store.getLayout(expected_layout);
-        const actual_is_box = actual_layout_val.tag == .box or actual_layout_val.tag == .box_of_zst or actual_layout_val.tag == .erased_box;
-        const expected_is_box = expected_layout_val.tag == .box or expected_layout_val.tag == .box_of_zst or expected_layout_val.tag == .erased_box;
+        const actual_is_box = actual_layout_val.tag == .box or actual_layout_val.tag == .box_of_zst;
+        const expected_is_box = expected_layout_val.tag == .box or expected_layout_val.tag == .box_of_zst;
         if (actual_is_box or expected_is_box) {
             return try self.coerceExplicitNominalValueToLayout(hooks, value, actual_layout, expected_layout);
         }
@@ -872,8 +902,8 @@ pub const LayoutRuntime = struct {
             // a boxed value expected concretely is read back out of it.
             const actual_val = self.layout_store.getLayout(actual_layout);
             const expected_val = self.layout_store.getLayout(expected_layout);
-            const actual_is_box = actual_val.tag == .box or actual_val.tag == .box_of_zst or actual_val.tag == .erased_box;
-            const expected_is_box = expected_val.tag == .box or expected_val.tag == .erased_box;
+            const actual_is_box = actual_val.tag == .box or actual_val.tag == .box_of_zst;
+            const expected_is_box = expected_val.tag == .box;
             const actual_is_erased_ptr = actual_val.tag == .scalar and actual_val.getScalar().tag == .opaque_ptr;
             const expected_is_erased_ptr = expected_val.tag == .scalar and expected_val.getScalar().tag == .opaque_ptr;
             if (expected_is_box and !actual_is_box and !actual_is_erased_ptr) {
@@ -905,8 +935,8 @@ pub const LayoutRuntime = struct {
             }
         }
         if (builtin.mode == .debug) {
-            const actual_is_box = actual_layout_val.tag == .box or actual_layout_val.tag == .box_of_zst or actual_layout_val.tag == .erased_box;
-            const expected_is_box = expected_layout_val.tag == .box or expected_layout_val.tag == .box_of_zst or expected_layout_val.tag == .erased_box;
+            const actual_is_box = actual_layout_val.tag == .box or actual_layout_val.tag == .box_of_zst;
+            const expected_is_box = expected_layout_val.tag == .box or expected_layout_val.tag == .box_of_zst;
             const actual_is_erased_ptr = actual_layout_val.tag == .scalar and actual_layout_val.getScalar().tag == .opaque_ptr;
             const expected_is_erased_ptr = expected_layout_val.tag == .scalar and expected_layout_val.getScalar().tag == .opaque_ptr;
             const actual_is_list = actual_layout_val.tag == .list or actual_layout_val.tag == .list_of_zst;

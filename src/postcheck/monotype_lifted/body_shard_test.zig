@@ -26,7 +26,7 @@ test "body shards borrow compile-time descriptors through publication and rollba
     root_b.module.bytes[0] = 1;
     root_b.const_locator = .{
         .artifact = root_b.module,
-        .owner = .{ .hoisted_expr = .{ .module_idx = 1, .expr = @fromBackingInt(@intCast(2)) } },
+        .owner = .{ .hoisted_root = .{ .module_idx = 1, .root = @fromBackingInt(@intCast(2)) } },
         .template = @fromBackingInt(@intCast(3)),
         .source_scheme = std.mem.zeroes(@FieldType(check.CheckedModule.ConstLocator, "source_scheme")),
     };
@@ -181,8 +181,8 @@ fn body(p: *Ast.Program, ids: PrefixIds, fn_id: Ast.FnId, symbol: u32, join: u32
     const text = try p.addStringLiteral("private string");
     const scope = try p.addInlineScope(.{
         .source_symbol = @fromBackingInt(@intCast(symbol)),
-        .source_loc = .{ .file = 5, .line = 100, .column = 30 },
-        .call_site = .{ .file = 6, .line = 20, .column = 40 },
+        .source_loc = .{ .file = .some(5), .line = 100, .column = 30 },
+        .call_site = .{ .file = .some(6), .line = 20, .column = 40 },
         .parent = ids.scope,
     });
     const child_scope = try p.addInlineScope(.{
@@ -192,7 +192,7 @@ fn body(p: *Ast.Program, ids: PrefixIds, fn_id: Ast.FnId, symbol: u32, join: u32
         .parent = scope,
     });
     p.current_inline_scope = child_scope;
-    p.current_loc = .{ .file = 7, .line = 100, .column = 20 };
+    p.current_loc = .{ .file = .some(7), .line = 100, .column = 20 };
     p.current_region = base.Region.from_raw_offsets(100, 120);
     const value = try expr(p, ty, .{ .local = local });
     const string = try expr(p, ty, .{ .str_lit = text });
@@ -212,13 +212,13 @@ fn body(p: *Ast.Program, ids: PrefixIds, fn_id: Ast.FnId, symbol: u32, join: u32
     const segments = try p.addFieldAccessSegmentSpan(&.{.{ .field = ids.field }});
     const destructs = try p.addRecordDestructSpan(&.{.{ .name = ids.field, .pattern = bind }});
     const steps = try p.addStrPatternStepSpan(&.{
-        .{ .capture = bind, .delimiter = text },
-        .{ .capture = null, .delimiter = ids.string },
+        .{ .capture = .some(bind), .delimiter = text },
+        .{ .capture = .none, .delimiter = ids.string },
     });
     _ = try p.addPat(.{ .ty = ty, .data = .{ .record = destructs } });
     _ = try p.addPat(.{ .ty = ty, .data = .{ .str_pattern = .{ .prefix = text, .steps = steps, .end = .tail } } });
     _ = try p.addPat(.{ .ty = ty, .data = .{ .as = .{ .pattern = bind, .local = other } } });
-    _ = try p.addPat(.{ .ty = ty, .data = .{ .list = .{ .patterns = pats, .rest = .{ .index = 100, .pattern = bind } } } });
+    _ = try p.addPat(.{ .ty = ty, .data = .{ .list = .{ .patterns = pats, .rest = .some(.{ .index = 100, .pattern = .some(bind) }) } } });
     _ = try p.addPat(.{ .ty = ty, .data = .{ .tag = .{ .name = ids.tag, .payloads = pats } } });
     _ = try p.addPat(.{ .ty = ty, .data = .{ .nominal = bind } });
     _ = try p.addPat(.{ .ty = ty, .data = .{ .str_lit = text } });
@@ -294,7 +294,7 @@ fn body(p: *Ast.Program, ids: PrefixIds, fn_id: Ast.FnId, symbol: u32, join: u32
         .body = loop,
         .remainder = value,
     } });
-    const branches = try p.addBranchSpan(&.{.{ .pat = bind, .bindings = statements, .guard = frozen, .body = joined }});
+    const branches = try p.addBranchSpan(&.{.{ .pat = bind, .bindings = statements, .guard = .some(frozen), .body = joined }});
     _ = try expr(p, ty, .{ .match_ = .{ .scrutinee = value, .branches = branches } });
     const ifs = try p.addIfBranchSpan(&.{.{ .cond = frozen, .body = value }});
     _ = try expr(p, ty, .{ .if_ = .{ .branches = ifs, .final_else = joined } });

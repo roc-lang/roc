@@ -54,7 +54,7 @@ fn runMissingDependency(fail_observer: bool) integration_spec.SpecError!void {
 
     var failing = std.testing.FailingAllocator.init(allocator, .{});
     defer failing.fail_index = std.math.maxInt(usize);
-    var env = try compile.BuildEnv.init(failing.allocator(), .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, test_env.io);
+    var env = try compile.BuildEnv.init(failing.allocator(), .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, test_env.io, .boxy);
     defer env.deinit();
     var failure = Failure{ .base = env.filesystem, .allocator = &failing };
     if (fail_observer) {
@@ -73,8 +73,10 @@ fn runMissingDependency(fail_observer: bool) integration_spec.SpecError!void {
         try std.testing.expect(failure.armed);
         try std.testing.expect(failing.has_induced_failure);
         // No BuildSession was returned to let a caller install the incomplete
-        // input set as completed coverage. The observer did not append its input.
-        try std.testing.expectEqual(@as(usize, 0), env.resolution_inputs.items.len);
+        // input set as completed coverage. `resolution_inputs` holds only the
+        // root header read that succeeded before the failed dependency append.
+        try std.testing.expectEqual(@as(usize, 1), env.resolution_inputs.items.len);
+        try std.testing.expectEqualStrings(path, env.resolution_inputs.items[0].path);
         failing.fail_index = std.math.maxInt(usize);
     } else {
         var session = try lsp.build_session.BuildSession.init(allocator, test_env.io, &env, uri, buffer_source, null);

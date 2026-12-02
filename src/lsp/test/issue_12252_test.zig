@@ -48,6 +48,12 @@ pub const specs = [_]spec.Spec{
     .{ .name = "ROC-12252 missing local platform parent chain repairs", .run = checked(platformParents) },
     .{ .name = "ROC-12252 switching dependencies retains other root ownership", .run = checked(switchDependencies) },
     .{ .name = "ROC-12252 pending close cannot restore watch ownership", .run = checked(pendingClose) },
+    .{ .name = "ROC-12252 pending open dependency ignores importer disk reports", .run = checked(queuedOpenPrecedence) },
+    .{ .name = "ROC-12252 pending dependency edit suppresses prior buffer diagnostics", .run = checked(queuedChangePrecedence) },
+    .{ .name = "ROC-12252 unchanged-text dependency check retains own diagnostics", .run = checked(unchangedTextPrecedence) },
+    .{ .name = "ROC-12252 invalid selected owner repairs while client is idle", .run = checked(malformedOwner) },
+    .{ .name = "ROC-12252 unsaved symlinked buffer excludes exact built target path", .run = checked(symlinkedTarget) },
+    .{ .name = "ROC-12252 clean EOF drain publishes pending checks without watching", .run = checked(eofDrain) },
 };
 
 const LiveSpecError = spec.SpecError ||
@@ -1098,8 +1104,7 @@ fn pendingShutdown() LiveSpecError!void {
     f.control.release();
     var response = try responseById(&f.h, 81);
     response.deinit();
-    // The response can precede run()'s stopWatching; cross another turn first.
-    try f.synchronize();
+    // Shutdown stops the watcher before sending its response.
     try std.testing.expect(f.h.server.watcher == null);
     const final_checks = f.control.hooks.checks.load(.seq_cst);
     const publications = f.control.hooks.publications.load(.seq_cst);
@@ -1224,4 +1229,252 @@ fn idleCaseMode(kind: Kind, mode: Mode) LiveSpecError!void {
     var response = try responseById(&h, 9);
     defer response.deinit();
     try std.testing.expect(response.value.object.get("result") != null);
+}
+
+fn didOpenBody(uri: []const u8, text: []const u8, version: i64) std.mem.Allocator.Error![]u8 {
+    return std.json.Stringify.valueAlloc(env.allocator, .{ .jsonrpc = "2.0", .method = "textDocument/didOpen", .params = .{ .textDocument = .{ .uri = uri, .text = text, .version = version } } }, .{});
+}
+
+fn didChangeBody(uri: []const u8, text: []const u8, version: i64) std.mem.Allocator.Error![]u8 {
+    return std.json.Stringify.valueAlloc(env.allocator, .{ .jsonrpc = "2.0", .method = "textDocument/didChange", .params = .{ .textDocument = .{ .uri = uri, .version = version }, .contentChanges = .{.{ .text = text }} } }, .{});
+}
+
+/// Send all frames in a single transport write. The reader pushes every
+/// message before reporting idle, queuing all scheduled checks in order
+/// before the first check runs.
+fn burst(f: *Fixture, bodies: []const []const u8) error{ OutOfMemory, Closed }!void {
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(env.allocator);
+    for (bodies) |body| {
+        const framed = try @import("helpers.zig").frame(env.allocator, body);
+        defer env.allocator.free(framed);
+        try bytes.appendSlice(env.allocator, framed);
+    }
+    _ = try f.h.input.write(bytes.items);
+}
+
+/// Wait for `checks` additional checks, then read publications until a sync
+/// response arrives. Fails if `uri` receives non-empty diagnostics and
+/// returns `uri`'s publication count.
+fn publicationsWithoutErrors(f: *Fixture, uri: []const u8, from_checks: usize, checks: usize) (live.WaitError || std.Io.Condition.WaitTimeoutError || error{TestUnexpectedResult})!usize {
+    try f.control.wait(.after_check, from_checks + checks, live.deadline(30000));
+    try f.h.sendBody("{\"jsonrpc\":\"2.0\",\"id\":93,\"method\":\"precedence-boundary\"}");
+    var published: usize = 0;
+    const until = live.deadline(30000);
+    while (true) {
+        var response = try f.h.next(until);
+        defer response.deinit();
+        const object = response.value.object;
+        if (object.get("id")) |id| {
+            if (id == .integer and id.integer == 93) return published;
+        }
+        const method = object.get("method") orelse continue;
+        if (method != .string or !std.mem.eql(u8, method.string, "textDocument/publishDiagnostics")) continue;
+        const params = object.get("params").?.object;
+        if (!std.mem.eql(u8, params.get("uri").?.string, uri)) continue;
+        if (params.get("diagnostics").?.array.items.len != 0) return error.TestUnexpectedResult;
+        published += 1;
+    }
+}
+
+const broken_dep = "Dep := Str.{\n    value : Str\n    value = 42\n}\n";
+const clean_dep = "Dep := Str.{ value = \"buffer\" }\n";
+
+fn queuedOpenPrecedence() LiveSpecError!void {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const source = try f.source("import Dep\nvalue = Dep.value");
+    defer env.allocator.free(source);
+    const dep = try f.fileUri("Dep.roc");
+    defer env.allocator.free(dep);
+    try f.write("main.roc", source);
+    try f.write("Dep.roc", broken_dep);
+    try f.start();
+    const checks = f.control.count(.after_check);
+    const open_main = try didOpenBody(f.uri, source, 1);
+    defer env.allocator.free(open_main);
+    const open_dep = try didOpenBody(dep, clean_dep, 1);
+    defer env.allocator.free(open_dep);
+    // Queue the importer ahead of `Dep.roc` so the importer checks the broken
+    // disk file while `Dep.roc`'s clean buffer check remains scheduled.
+    try burst(&f, &.{ open_main, open_dep });
+    const published = try publicationsWithoutErrors(&f, dep, checks, 2);
+    try std.testing.expect(published > 0);
+}
+
+fn queuedChangePrecedence() LiveSpecError!void {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const source = try f.source("import Dep\nvalue = Dep.value");
+    defer env.allocator.free(source);
+    const edited = try f.source("import Dep\nvalue = Dep.value\n");
+    defer env.allocator.free(edited);
+    const dep = try f.fileUri("Dep.roc");
+    defer env.allocator.free(dep);
+    try f.write("main.roc", source);
+    try f.write("Dep.roc", clean_dep);
+    try f.start();
+    try f.open(dep, broken_dep, 1);
+    const own = try expectPublication(&f, dep, 1, false);
+    env.allocator.free(own);
+    try f.open(f.uri, source, 1);
+    const importer = try expectPublication(&f, dep, 1, false);
+    env.allocator.free(importer);
+    const checks = f.control.count(.after_check);
+    const change_main = try didChangeBody(f.uri, edited, 2);
+    defer env.allocator.free(change_main);
+    const change_dep = try didChangeBody(dep, clean_dep, 2);
+    defer env.allocator.free(change_dep);
+    // Publish the importer while `Dep.roc`'s edit is scheduled so publication
+    // must skip `Dep.roc`'s prior broken buffer diagnostics.
+    try burst(&f, &.{ change_main, change_dep });
+    const published = try publicationsWithoutErrors(&f, dep, checks, 2);
+    try std.testing.expect(published > 0);
+}
+
+fn unchangedTextPrecedence() LiveSpecError!void {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const source = try f.source("import Dep\nvalue = Dep.value");
+    defer env.allocator.free(source);
+    const edited = try f.source("import Dep\nvalue = Dep.value\n");
+    defer env.allocator.free(edited);
+    const dep = try f.fileUri("Dep.roc");
+    defer env.allocator.free(dep);
+    try f.write("main.roc", source);
+    try f.write("Dep.roc", broken_dep);
+    try f.start();
+    try f.open(dep, clean_dep, 1);
+    const own = try expectPublication(&f, dep, 0, true);
+    env.allocator.free(own);
+    try f.open(f.uri, source, 1);
+    const importer = try expectPublication(&f, dep, 0, true);
+    env.allocator.free(importer);
+    const checks = f.control.count(.after_check);
+    const change_main = try didChangeBody(f.uri, edited, 2);
+    defer env.allocator.free(change_main);
+    const same_dep = try didChangeBody(dep, clean_dep, 2);
+    defer env.allocator.free(same_dep);
+    // Checking unchanged text in `Dep.roc` reuses the cached clean result
+    // without publishing, and later publications retain that clean result.
+    try burst(&f, &.{ change_main, same_dep });
+    _ = try publicationsWithoutErrors(&f, dep, checks, 2);
+    const after_skip = f.control.count(.after_check);
+    try f.change(source, 3);
+    const published = try publicationsWithoutErrors(&f, dep, after_skip, 1);
+    try std.testing.expect(published > 0);
+}
+
+fn malformedOwner() LiveSpecError!void {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const helper = try f.fileUri("Helper.roc");
+    defer env.allocator.free(helper);
+    const helper_source = "Helper := Str.{ value = \"ok\" }\n";
+    try f.write("main.roc", "package [\n");
+    try f.write("Helper.roc", helper_source);
+    try f.start();
+    try f.open(helper, helper_source, 1);
+    // `main.roc`'s invalid header fails owner discovery, and fixing `main.roc`
+    // on disk while idle triggers a recheck of `Helper.roc`.
+    const failed_uri = try firstErrorUri(&f.h);
+    defer env.allocator.free(failed_uri);
+    try f.write("main.roc", "package [Helper] {}\n");
+    try diagnostics(&f.h, failed_uri, false);
+}
+
+/// Return the URI from the first non-empty diagnostic publication.
+fn firstErrorUri(h: *live.Live) live.WaitError![]u8 {
+    const until = live.deadline(30000);
+    while (true) {
+        var response = try h.next(until);
+        defer response.deinit();
+        const object = response.value.object;
+        const method = object.get("method") orelse continue;
+        if (method != .string or !std.mem.eql(u8, method.string, "textDocument/publishDiagnostics")) continue;
+        const params = object.get("params").?.object;
+        if (params.get("diagnostics").?.array.items.len == 0) continue;
+        return env.allocator.dupe(u8, params.get("uri").?.string);
+    }
+}
+
+fn symlinkedTarget() LiveSpecError!void {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.tmp.dir.createDir(env.io, "real", .default_dir);
+    f.tmp.dir.symLink(env.io, "real", "link", .{ .is_directory = true }) catch return error.SkipZigTest;
+    const target = try f.fileUri("link/New.roc");
+    defer env.allocator.free(target);
+    const buffer = try std.fmt.allocPrint(env.allocator, "app [process_string] {{ pf: platform \"../{s}\" }}\nprocess_string = |text| text\n", .{env.tmp_dir_platform_path});
+    defer env.allocator.free(buffer);
+    try f.start();
+    f.control.hold(.after_check);
+    // Before `New.roc` exists on disk, the check builds the unresolved symlink path.
+    try f.open(target, buffer, 1);
+    try f.control.wait(.after_check, 1, live.deadline(30000));
+    // Creating `real/New.roc` makes symlink resolution succeed, and target
+    // exclusion still matches the exact unresolved path from the check.
+    try f.write("real/New.roc", "different saved bytes\n");
+    f.control.release();
+    try diagnostics(&f.h, target, false);
+    try f.reconcile();
+    try std.testing.expectEqual(@as(usize, 1), f.control.hooks.checks.load(.seq_cst));
+}
+
+fn inputEnded(f: *Fixture) bool {
+    const inbox = &f.h.server.inbox;
+    inbox.mutex.lockUncancelable(env.io);
+    defer inbox.mutex.unlock(env.io);
+    return inbox.input == .ended;
+}
+
+fn eofDrain() LiveSpecError!void {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const source = try f.source("import \"input.txt\" as input : Str");
+    defer env.allocator.free(source);
+    const other = try f.fileUri("other.roc");
+    defer env.allocator.free(other);
+    try f.write("main.roc", source);
+    try f.write("other.roc", source);
+    try f.write("input.txt", "ok");
+    try f.start();
+    f.control.hold(.after_check);
+    try f.open(f.uri, source, 1);
+    try f.control.wait(.after_check, 1, live.deadline(30000));
+    // Queue a second document and close client input before releasing check 1.
+    const open_other = try didOpenBody(other, source, 1);
+    defer env.allocator.free(open_other);
+    try burst(&f, &.{open_other});
+    f.h.closeInput();
+    const until = live.deadline(5000).deadline;
+    while (!inputEnded(&f)) {
+        if (std.Io.Clock.Timestamp.now(env.io, .awake).compare(.gte, until)) return error.Timeout;
+        std.atomic.spinLoopHint();
+    }
+    f.control.release();
+    try f.h.waitFinished(live.deadline(30000));
+    try std.testing.expectEqual(@as(usize, 2), f.control.hooks.checks.load(.seq_cst));
+    // Check 1 registered coverage before EOF, and the drained check skipped registration.
+    try std.testing.expectEqual(@as(usize, 1), f.control.count(.before_registration));
+    try std.testing.expect(f.h.server.watcher == null);
+    var drained = false;
+    while (true) {
+        var response = f.h.next(live.deadline(1000)) catch |err| switch (err) {
+            error.Closed => break,
+            else => return err,
+        };
+        defer response.deinit();
+        const method = response.value.object.get("method") orelse continue;
+        if (method != .string or !std.mem.eql(u8, method.string, "textDocument/publishDiagnostics")) continue;
+        if (std.mem.eql(u8, response.value.object.get("params").?.object.get("uri").?.string, other)) drained = true;
+    }
+    try std.testing.expect(drained);
 }

@@ -1,6 +1,5 @@
 //! Dev builds inline a function by how many call sites its module's source
-//! has, never by how many callers one program has, so every program that
-//! links a procedure from the object cache makes the same inline decisions.
+//! has, never by how many callers one program has.
 //! Each case counts the procedures dev lowering keeps beyond those of a
 //! program that has only `main!`.
 
@@ -32,7 +31,7 @@ fn recordProcCount(store: *const lir.LirStore, _: *const @import("layout").Store
 fn devProcCount(source: []const u8) harness.LowerToLirHarnessError!usize {
     try harness.expectLirInspectionWithOptions(source, .{
         .inline_mode = .wrappers_and_source_single_use,
-        .spec_constr_clone_inlining = .iterator_fusion,
+        .spec_constr_clone_inlining = .no_calls,
     }, recordProcCount);
     return lowered_proc_count;
 }
@@ -109,7 +108,7 @@ test "dev inlines a capturing lambda its source calls where it is written" {
     try std.testing.expectEqual(@as(usize, 0), try procsDevKeeps(
         \\main! = |args| {
         \\    n = args.len()
-        \\    total = 0 |> (|start| {
+        \\    total = 0.U64 |> (|start| {
         \\        var $acc = start
         \\        var $i = 0
         \\        while $i < n {
@@ -136,7 +135,7 @@ test "dev inlines a named capturing local function its source calls once" {
         \\        }
         \\        $acc
         \\    }
-        \\    if sum_from(0) == 0 { Err(Exit(1)) } else { Ok({}) }
+        \\    if sum_from(0.U64) == 0 { Err(Exit(1)) } else { Ok({}) }
         \\}
     ));
 }
@@ -154,35 +153,7 @@ test "dev keeps a capturing local function its source calls twice" {
         \\        }
         \\        $acc
         \\    }
-        \\    if sum_from(0) + sum_from(1) == 0 { Err(Exit(1)) } else { Ok({}) }
+        \\    if sum_from(0.U64) + sum_from(1) == 0 { Err(Exit(1)) } else { Ok({}) }
         \\}
     ));
-}
-
-fn expectInlinedProcedureMarked(store: *const lir.LirStore, _: *const @import("layout").Store) harness.LowerToLirHarnessError!void {
-    var marked: usize = 0;
-    for (store.getProcSpecs()) |proc| {
-        if (proc.inlined_at_calls) marked += 1;
-    }
-    try std.testing.expectEqual(@as(usize, 1), marked);
-}
-
-test "a procedure whose calls dev inlines is marked so the object cache never offers it" {
-    // `bump` is a wrapper: its call is inlined, and passing it as a value
-    // still gives it a procedure, which a program taking a cache hit for it
-    // before inlining could not inline.
-    try harness.expectLirInspectionWithOptions(
-        \\bump : U64 -> U64
-        \\bump = |x| x + 1
-        \\
-        \\apply : (U64 -> U64), U64 -> U64
-        \\apply = |f, x| f(x)
-        \\
-        \\main! = |args| {
-        \\    if bump(args.len()) + apply(bump, 3) == 0 { Err(Exit(1)) } else { Ok({}) }
-        \\}
-    , .{
-        .inline_mode = .wrappers_and_source_single_use,
-        .spec_constr_clone_inlining = .iterator_fusion,
-    }, expectInlinedProcedureMarked);
 }

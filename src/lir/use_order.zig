@@ -12,7 +12,7 @@ const Allocator = std.mem.Allocator;
 const LIR = core.LIR;
 const LirStore = core.LirStore;
 const GuardedList = LirStore.GuardedList;
-const no_local = std.math.maxInt(u32);
+const StmtColumn = collections.OptionalIndexColumn(LIR.CFStmtId);
 
 /// Exact topology construction count for reuse tests.
 pub threadlocal var topology_builds: usize = 0;
@@ -24,7 +24,7 @@ pub const UseAnswers = struct {
         stmt: LIR.CFStmtId,
         local: LIR.LocalId,
         answer: bool,
-        next: u32,
+        next: collections.OptionalU32,
     };
 
     allocator: Allocator,
@@ -41,22 +41,21 @@ pub const UseAnswers = struct {
     }
 
     pub fn get(self: *const UseAnswers, stmt: LIR.CFStmtId, local: LIR.LocalId) ?bool {
-        var cursor = self.heads.get(stmt) orelse return null;
-        while (cursor != no_local) {
+        var next = self.heads.get(stmt);
+        while (next) |cursor| {
             const entry = self.entries.items[cursor];
             if (entry.local == local) return entry.answer;
-            cursor = entry.next;
+            next = entry.next.get();
         }
         return null;
     }
 
     /// Records the answer for a query `get` has not answered.
     pub fn put(self: *UseAnswers, stmt: LIR.CFStmtId, local: LIR.LocalId, answer: bool) Allocator.Error!void {
-        const position = std.math.cast(u32, self.entries.items.len) orelse return error.OutOfMemory;
-        if (position == no_local) return error.OutOfMemory;
+        const position = try collections.nextBiasedId(self.entries.items.len);
         const head = try self.heads.getOrPut(stmt);
-        if (!head.found_existing) head.value_ptr.* = no_local;
-        try self.entries.append(self.allocator, .{ .stmt = stmt, .local = local, .answer = answer, .next = head.value_ptr.* });
+        const next: collections.OptionalU32 = if (head.found_existing) .some(head.value_ptr.*) else .none;
+        try self.entries.append(self.allocator, .{ .stmt = stmt, .local = local, .answer = answer, .next = next });
         head.value_ptr.* = position;
     }
 };
@@ -77,19 +76,17 @@ pub const UseOrder = struct {
     topology: Topology,
     /// Component views borrow immutable CSR topology and own only compact marks.
     component: ?struct {
-        stmt_to_dense: []const u32,
-        stmt_owner: []const u32,
+        stmt_to_dense: []const collections.OptionalU32,
+        stmt_owner: []const collections.OptionalU32,
         id: u32,
         unresolved: []const u32,
     } = null,
-    /// Generation stamps on block-first statements: a block's first
-    /// statement is marked for the current local when its stamp equals
-    /// `generation`.
-    mark_gen: []u32,
-    generation: u32,
+    /// Block-first statements marked for the current local. Whole orders
+    /// borrow the topology's stamps; compact component orders own their domain.
+    marks: collections.EpochSet(u32, .stamps, .internal),
     /// The local the current marks describe, and whether they were made
     /// from its reads (rather than a caller's statement set).
-    marked_local: u32,
+    marked_local: collections.OptionalId(LIR.LocalId),
     marked_uses: bool,
     work: std.ArrayList(u32),
     /// The current marking's initial statements and the marked local's
@@ -158,8 +155,8 @@ pub const UseOrder = struct {
         /// Statements reading and defining each local.
         reads_of: Rows,
         defs_of: Rows,
-        /// The join statement each jump targets, or `no_local`.
-        jump_join: []u32,
+        /// The join statement each jump targets, when it targets one.
+        jump_join: StmtColumn.View,
         /// Reverse edges of `forEachSuccessor`.
         preds: Rows,
         /// Straight-line blocks: the first statement of each statement's
@@ -167,9 +164,9 @@ pub const UseOrder = struct {
         /// block's last statement. Inside a block every statement's only
         /// successor is the next one, reached by no other edge, so marking
         /// and queries move between blocks and resolve positions inside one.
-        block_first: []u32,
+        block_first: StmtColumn.View,
         block_pos: []u32,
-        block_last: []u32,
+        block_last: StmtColumn.View,
         /// Unknown successors conservatively count as used.
         unresolved: std.bit_set.DynamicBitSetUnmanaged,
         unresolved_list: []u32,
@@ -181,12 +178,12 @@ pub const UseOrder = struct {
                 allocator.destroy(self.tables);
             } else {
                 for (self.members) |stmt| {
-                    self.tables.jump_join[self.tables.stmtIndex(stmt)] = no_local;
+                    self.tables.jump_join.clear(self.tables.stmtIndex(stmt));
                     self.tables.mark_gen[self.tables.stmtIndex(stmt)] = 0;
                     self.tables.unresolved.unset(self.tables.stmtIndex(stmt));
-                    self.tables.block_first[self.tables.stmtIndex(stmt)] = no_local;
+                    self.tables.block_first.clear(self.tables.stmtIndex(stmt));
                     self.tables.block_pos[self.tables.stmtIndex(stmt)] = 0;
-                    self.tables.block_last[self.tables.stmtIndex(stmt)] = no_local;
+                    self.tables.block_last.clear(self.tables.stmtIndex(stmt));
                 }
                 self.reads_of.clearIndex();
                 self.defs_of.clearIndex();
@@ -208,16 +205,16 @@ pub const UseOrder = struct {
     /// every mark is zero.
     pub const Scratch = struct {
         domain: ?*Domain = null,
-        jump_join: []u32,
+        jump_join: StmtColumn,
         reads_index: RowIndex,
         defs_index: RowIndex,
         preds_index: RowIndex,
         seen: std.bit_set.DynamicBitSetUnmanaged,
         unresolved: std.bit_set.DynamicBitSetUnmanaged,
         mark_gen: []u32,
-        block_first: []u32,
+        block_first: StmtColumn,
         block_pos: []u32,
-        block_last: []u32,
+        block_last: StmtColumn,
 
         pub fn init(allocator: Allocator, store: *const LirStore) Allocator.Error!Scratch {
             return initTables(allocator, store, .with_marks);
@@ -236,9 +233,8 @@ pub const UseOrder = struct {
         fn initTablesInDomain(allocator: Allocator, store: *const LirStore, marks: Marks, domain: ?*Domain) Allocator.Error!Scratch {
             const stmt_count = if (domain) |d| d.stmts.count() else store.cfStmtCount();
             const local_count = if (domain) |d| d.locals.count() else store.localCount();
-            const jump_join = try allocator.alloc(u32, stmt_count);
-            errdefer allocator.free(jump_join);
-            @memset(jump_join, no_local);
+            var jump_join = try StmtColumn.initFilled(allocator, stmt_count);
+            errdefer jump_join.deinit(allocator);
             var reads_index = try RowIndex.init(allocator, local_count, domain, false);
             errdefer reads_index.deinit(allocator);
             var defs_index = try RowIndex.init(allocator, local_count, domain, false);
@@ -252,14 +248,12 @@ pub const UseOrder = struct {
             const mark_gen = try allocator.alloc(u32, if (marks == .with_marks) stmt_count else 0);
             errdefer allocator.free(mark_gen);
             @memset(mark_gen, 0);
-            const block_first = try allocator.alloc(u32, stmt_count);
-            errdefer allocator.free(block_first);
-            @memset(block_first, no_local);
+            var block_first = try StmtColumn.initFilled(allocator, stmt_count);
+            errdefer block_first.deinit(allocator);
             const block_pos = try allocator.alloc(u32, stmt_count);
             errdefer allocator.free(block_pos);
             @memset(block_pos, 0);
-            const block_last = try allocator.alloc(u32, stmt_count);
-            @memset(block_last, no_local);
+            const block_last = try StmtColumn.initFilled(allocator, stmt_count);
             return .{
                 .domain = domain,
                 .jump_join = jump_join,
@@ -276,16 +270,16 @@ pub const UseOrder = struct {
         }
 
         pub fn deinit(self: *Scratch, allocator: Allocator) void {
-            allocator.free(self.jump_join);
+            self.jump_join.deinit(allocator);
             self.reads_index.deinit(allocator);
             self.defs_index.deinit(allocator);
             self.preds_index.deinit(allocator);
             self.seen.deinit(allocator);
             self.unresolved.deinit(allocator);
             allocator.free(self.mark_gen);
-            allocator.free(self.block_first);
+            self.block_first.deinit(allocator);
             allocator.free(self.block_pos);
-            allocator.free(self.block_last);
+            self.block_last.deinit(allocator);
         }
     };
 
@@ -367,9 +361,8 @@ pub const UseOrder = struct {
         return .{
             .allocator = allocator,
             .topology = topology,
-            .mark_gen = topology.tables.mark_gen,
-            .generation = 0,
-            .marked_local = no_local,
+            .marks = .borrow(topology.tables.mark_gen),
+            .marked_local = .none,
             .marked_uses = false,
             .work = .empty,
         };
@@ -441,7 +434,7 @@ pub const UseOrder = struct {
         const members = try member_list.toOwnedSlice(allocator);
         errdefer allocator.free(members);
         errdefer if (scratch != null) for (members) |stmt| {
-            tables.jump_join[tables.stmtIndex(stmt)] = no_local;
+            tables.jump_join.clear(tables.stmtIndex(stmt));
         };
 
         var joins = collections.DenseMap(LIR.JoinPointId, u32).init(allocator);
@@ -456,7 +449,7 @@ pub const UseOrder = struct {
                 const stmt = store.getCFStmtImmediate(stmt_id);
                 if (stmt.* != .jump) continue;
                 if (joins.get(stmt.jump.target)) |join_stmt| {
-                    tables.jump_join[tables.stmtIndex(@backingInt(stmt_id))] = join_stmt;
+                    tables.jump_join.set(tables.stmtIndex(@backingInt(stmt_id)), @fromBackingInt(join_stmt));
                 }
             }
         }
@@ -489,11 +482,11 @@ pub const UseOrder = struct {
             .members = if (scratch == null) &.{} else members,
             .reads_of = reads_of,
             .defs_of = defs_of,
-            .jump_join = tables.jump_join,
+            .jump_join = tables.jump_join.view(),
             .preds = preds,
-            .block_first = tables.block_first,
+            .block_first = tables.block_first.view(),
             .block_pos = tables.block_pos,
-            .block_last = tables.block_last,
+            .block_last = tables.block_last.view(),
             .unresolved = tables.unresolved,
             .unresolved_list = owned_unresolved,
         };
@@ -507,7 +500,8 @@ pub const UseOrder = struct {
         if (store.getCFStmtImmediate(@fromBackingInt(@intCast(stmt))).* == .jump) return null;
         const Single = struct {
             count: u32 = 0,
-            succ: u32 = no_local,
+            /// The last successor noted; read only when `count` is one.
+            succ: u32 = undefined,
             fn note(self_single: *@This(), succ: u32) void {
                 self_single.count += 1;
                 self_single.succ = succ;
@@ -534,7 +528,7 @@ pub const UseOrder = struct {
             if (isBlockStart(store, tables, preds, stmt)) fillBlock(store, tables, preds, stmt);
         }
         for (members) |stmt| {
-            if (tables.block_first[tables.stmtIndex(stmt)] == no_local) fillBlock(store, tables, preds, stmt);
+            if (!tables.block_first.isPresent(tables.stmtIndex(stmt))) fillBlock(store, tables, preds, stmt);
         }
     }
 
@@ -542,15 +536,15 @@ pub const UseOrder = struct {
         var current = first;
         var position: u32 = 0;
         while (true) {
-            tables.block_first[tables.stmtIndex(current)] = first;
+            tables.block_first.set(tables.stmtIndex(current), @fromBackingInt(first));
             tables.block_pos[tables.stmtIndex(current)] = position;
             const next = blockContinuation(store, tables, preds, current) orelse break;
-            if (tables.block_first[tables.stmtIndex(next)] != no_local) break;
+            if (tables.block_first.isPresent(tables.stmtIndex(next))) break;
             if (isBlockStart(store, tables, preds, next)) break;
             current = next;
             position += 1;
         }
-        tables.block_last[tables.stmtIndex(first)] = current;
+        tables.block_last.set(tables.stmtIndex(first), @fromBackingInt(current));
     }
 
     /// Whether a statement contributes to the rows of `kind`.
@@ -568,19 +562,6 @@ pub const UseOrder = struct {
             .assign_call,
             .assign_call_erased,
             .assign_packed_erased_fn,
-            .assign_boxy_desc_ref,
-            .assign_boxy_dict_ref,
-            .assign_boxy_box,
-            .assign_boxy_record_update,
-            .assign_boxy_unbox,
-            .assign_boxy_adapt,
-            .assign_boxy_inspect,
-            .assign_boxy_eq,
-            .assign_boxy_hash,
-            .assign_boxy_tag,
-            .assign_boxy_tag_payload,
-            .boxy_tag_match,
-            .assign_call_dict,
             .assign_low_level,
             .assign_list,
             .assign_struct,
@@ -588,6 +569,7 @@ pub const UseOrder = struct {
             .store_struct,
             .store_tag,
             .set_local,
+            .dyn,
             .debug,
             .expect,
             .expect_err,
@@ -746,7 +728,7 @@ pub const UseOrder = struct {
         fn buildAll(allocator: Allocator, row_tables: *[3]RowTableTask, executor: ?*const task_executor.Executor, task_metrics: ?*TopologyTaskMetrics) Allocator.Error!void {
             const lanes = executor orelse return buildInline(allocator, row_tables);
             if (lanes.worker_count <= 1) return buildInline(allocator, row_tables);
-            var session = lanes.begin();
+            var session = try lanes.begin();
             var submitted: usize = 0;
             var received: usize = 0;
             var failed = false;
@@ -761,7 +743,7 @@ pub const UseOrder = struct {
                 }
                 if (received < submitted) {
                     const completion = session.receive();
-                    if (completion.id >= submitted or completion.worker_id >= lanes.worker_count) topologyInvariant("row table received invalid task identity");
+                    if (completion.id >= submitted or completion.worker_id >= lanes.lane_count) topologyInvariant("row table received invalid task identity");
                     const context = &row_tables[completion.id];
                     if (context.completed or completion.value != @as(*anyopaque, @ptrCast(context))) topologyInvariant("row table received invalid task completion");
                     context.completed = true;
@@ -853,7 +835,8 @@ pub const UseOrder = struct {
 
     pub fn deinit(self: *UseOrder) void {
         // A whole order's marks live in its topology's tables.
-        if (self.component == null) self.topology.deinit(self.allocator) else self.allocator.free(self.mark_gen);
+        if (self.component == null) self.topology.deinit(self.allocator);
+        self.marks.deinit(self.allocator);
         self.work.deinit(self.allocator);
         self.mark_initial.deinit(self.allocator);
         self.mark_defs.deinit(self.allocator);
@@ -861,8 +844,8 @@ pub const UseOrder = struct {
 
     fn markIndex(self: *const UseOrder, stmt: u32) u32 {
         if (self.component) |component| {
-            std.debug.assert(component.stmt_owner[stmt] == component.id);
-            return component.stmt_to_dense[stmt];
+            std.debug.assert(component.stmt_owner[stmt] == collections.OptionalU32.some(component.id));
+            return component.stmt_to_dense[stmt].get().?;
         }
         return self.topology.tables.stmtIndex(stmt);
     }
@@ -892,9 +875,9 @@ pub const UseOrder = struct {
     pub fn usesAfter(self: *UseOrder, from: u32, local: LIR.LocalId) Allocator.Error!bool {
         const from_stmt: LIR.CFStmtId = @fromBackingInt(@intCast(from));
         if (self.use_answers) |answers| if (answers.get(from_stmt, local)) |answer| return answer;
-        if (self.marked_local != @backingInt(local) or !self.marked_uses) {
+        if (self.marked_local != collections.OptionalId(LIR.LocalId).some(local) or !self.marked_uses) {
             try self.markFrom(local, self.topology.reads_of.row(local));
-            self.marked_local = @backingInt(local);
+            self.marked_local = .some(local);
             self.marked_uses = true;
         }
         const answer = self.after(from, local);
@@ -906,7 +889,7 @@ pub const UseOrder = struct {
     /// `local` is redefined, for `after` queries about that local.
     pub fn markAmong(self: *UseOrder, local: LIR.LocalId, among: []const u32) Allocator.Error!void {
         try self.markFrom(local, among);
-        self.marked_local = @backingInt(local);
+        self.marked_local = .some(local);
         self.marked_uses = false;
     }
 
@@ -914,8 +897,8 @@ pub const UseOrder = struct {
     pub fn after(self: *const UseOrder, stmt: u32, local: LIR.LocalId) bool {
         if (self.topology.unresolved.isSet(self.topology.tables.stmtIndex(stmt))) return true;
         const index = self.topology.tables.stmtIndex(stmt);
-        const first = self.topology.block_first[index];
-        if (self.topology.block_last[self.topology.tables.stmtIndex(first)] != stmt) {
+        const first: u32 = @backingInt(self.topology.block_first.get(index).?);
+        if (@backingInt(self.topology.block_last.get(self.topology.tables.stmtIndex(first)).?) != stmt) {
             return self.markedWithin(first, self.topology.block_pos[index] + 1, local);
         }
         return self.exitMarked(stmt, local);
@@ -933,7 +916,7 @@ pub const UseOrder = struct {
             if (def == null or initial_key <= def.?) return true;
         }
         if (def != null) return false;
-        return self.exitMarked(self.topology.block_last[self.topology.tables.stmtIndex(first)], local);
+        return self.exitMarked(@backingInt(self.topology.block_last.get(self.topology.tables.stmtIndex(first)).?), local);
     }
 
     /// Whether an edge out of a block's last statement reaches a marked block.
@@ -971,12 +954,12 @@ pub const UseOrder = struct {
 
     fn stmtBlockKey(self: *const UseOrder, stmt: u32) u64 {
         const index = self.topology.tables.stmtIndex(stmt);
-        return self.blockKey(self.topology.block_first[index], self.topology.block_pos[index]);
+        return self.blockKey(@backingInt(self.topology.block_first.get(index).?), self.topology.block_pos[index]);
     }
 
     fn blockMarked(self: *const UseOrder, first: u32) bool {
-        std.debug.assert(self.topology.block_first[self.topology.tables.stmtIndex(first)] == first);
-        return self.mark_gen[self.markIndex(first)] == self.generation;
+        std.debug.assert(@backingInt(self.topology.block_first.get(self.topology.tables.stmtIndex(first)).?) == first);
+        return self.marks.contains(self.markIndex(first));
     }
 
     /// Backward reachability from `initial` and the unresolved statements:
@@ -984,11 +967,7 @@ pub const UseOrder = struct {
     /// before `local` is redefined. Marks are kept per block, on the block's
     /// first statement; positions inside a block are resolved by `after`.
     fn markFrom(self: *UseOrder, local: LIR.LocalId, initial: []const u32) Allocator.Error!void {
-        self.generation +%= 1;
-        if (self.generation == 0) {
-            @memset(self.mark_gen, 0);
-            self.generation = 1;
-        }
+        self.marks.reset();
         self.work.clearRetainingCapacity();
         self.mark_initial.clearRetainingCapacity();
         self.mark_defs.clearRetainingCapacity();
@@ -1010,7 +989,7 @@ pub const UseOrder = struct {
             if (builtin.is_test) self.backward_visits += 1;
             for (self.topology.preds.rowAt(first)) |pred| {
                 if (self.cutEdge(pred, first, local)) continue;
-                const pred_first = self.topology.block_first[self.topology.tables.stmtIndex(pred)];
+                const pred_first: u32 = @backingInt(self.topology.block_first.get(self.topology.tables.stmtIndex(pred)).?);
                 if (self.blockMarked(pred_first)) continue;
                 // A redefinition anywhere in the predecessor block stops the
                 // value from reaching its first statement through its exit.
@@ -1021,7 +1000,7 @@ pub const UseOrder = struct {
     }
 
     fn seedBlock(self: *UseOrder, stmt: u32) Allocator.Error!void {
-        const first = self.topology.block_first[self.topology.tables.stmtIndex(stmt)];
+        const first: u32 = @backingInt(self.topology.block_first.get(self.topology.tables.stmtIndex(stmt)).?);
         if (self.blockMarked(first)) return;
         const key = self.blockKey(first, 0);
         const initial_key = nextInBlock(self.mark_initial.items, key).?;
@@ -1032,7 +1011,7 @@ pub const UseOrder = struct {
     }
 
     fn markBlock(self: *UseOrder, first: u32) Allocator.Error!void {
-        self.mark_gen[self.markIndex(first)] = self.generation;
+        self.marks.insert(self.markIndex(first));
         try self.work.append(self.allocator, first);
     }
 
@@ -1041,9 +1020,8 @@ pub const UseOrder = struct {
     fn cutEdge(self: *const UseOrder, from: u32, to: u32, local: LIR.LocalId) bool {
         const node = self.topology.store.getCFStmtImmediate(@fromBackingInt(@intCast(from)));
         if (node.* != .jump) return false;
-        const join_stmt = self.topology.jump_join[self.topology.tables.stmtIndex(from)];
-        if (join_stmt == no_local) return false;
-        const join = self.topology.store.getCFStmtImmediate(@fromBackingInt(@intCast(join_stmt))).join;
+        const join_stmt = self.topology.jump_join.get(self.topology.tables.stmtIndex(from)) orelse return false;
+        const join = self.topology.store.getCFStmtImmediate(join_stmt).join;
         if (@backingInt(join.body) != to) return false;
         const params = self.topology.store.getLocalSpan(join.params);
         for (0..GuardedList.borrowLen(params)) |index| {
@@ -1065,9 +1043,8 @@ pub const UseOrder = struct {
         const node = store.getCFStmtImmediate(@fromBackingInt(@intCast(stmt)));
         switch (node.*) {
             .jump => {
-                const join_stmt = tables.jump_join[tables.stmtIndex(stmt)];
-                if (join_stmt == no_local) return true;
-                note(ctx, @backingInt(store.getCFStmt(@fromBackingInt(@intCast(join_stmt))).join.body));
+                const join_stmt = tables.jump_join.get(tables.stmtIndex(stmt)) orelse return true;
+                note(ctx, @backingInt(store.getCFStmtImmediate(join_stmt).join.body));
             },
             // A join's body runs only when jumped to; declaring the join
             // continues with its remainder.
@@ -1077,19 +1054,6 @@ pub const UseOrder = struct {
             .assign_call,
             .assign_call_erased,
             .assign_packed_erased_fn,
-            .assign_boxy_desc_ref,
-            .assign_boxy_dict_ref,
-            .assign_boxy_box,
-            .assign_boxy_record_update,
-            .assign_boxy_unbox,
-            .assign_boxy_adapt,
-            .assign_boxy_inspect,
-            .assign_boxy_eq,
-            .assign_boxy_hash,
-            .assign_boxy_tag,
-            .assign_boxy_tag_payload,
-            .boxy_tag_match,
-            .assign_call_dict,
             .assign_low_level,
             .assign_list,
             .assign_struct,
@@ -1097,6 +1061,7 @@ pub const UseOrder = struct {
             .store_struct,
             .store_tag,
             .set_local,
+            .dyn,
             .debug,
             .expect,
             .expect_err,
@@ -1113,7 +1078,7 @@ pub const UseOrder = struct {
             .join,
             .ret,
             .crash,
-            => body_clone.forEachSuccessor(store, node.*, .{ .join_body = false }, Visitor{ .ctx = ctx }, Visitor.call),
+            => body_clone.forEachSuccessor(store, node, .{ .join_body = false }, Visitor{ .ctx = ctx }, Visitor.call),
         }
         return false;
     }
@@ -1137,14 +1102,14 @@ test "use order compact procedure domain matches dense queries and excludes unre
         .name = store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(11661),
         .args = try store.addLocalSpan(&.{input}),
-        .body = alias,
+        .body = .some(alias),
         .ret_layout = .u64,
     }, .none);
     var compact = try UseOrder.initFromStore(allocator, &store, proc);
     defer compact.deinit();
     var dense = try UseOrder.init(allocator, &store, &.{&.{ alias, done }});
     defer dense.deinit();
-    try testing.expectEqual(@as(usize, 2), compact.mark_gen.len);
+    try testing.expectEqual(@as(usize, 2), compact.marks.len());
     try testing.expectEqual(@as(usize, 2), compact.topology.reads_of.index.len.len);
     try testing.expectEqual(@as(usize, 2), compact.topology.preds.index.len.len);
     for ([_]LIR.CFStmtId{ alias, done }) |stmt| {
@@ -1242,7 +1207,7 @@ test "use order block queries agree with a statement-level search on random bodi
             .name = store.freshSyntheticSymbol(),
             .identity = LIR.ProcIdentity.forTest(11698),
             .args = try store.addLocalSpan(gen.locals[0..1]),
-            .body = body,
+            .body = .some(body),
             .ret_layout = .u64,
         }, .none);
         var order = try UseOrder.initFromStore(allocator, &store, proc);

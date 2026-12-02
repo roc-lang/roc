@@ -27,14 +27,14 @@ test "ROC-12252 closed dependency deduplicates complete reports and retains othe
     try contributions.replace(a, "first", try report("same", 1));
     try contributions.replace(a, "second", try report("same", 1));
     try contributions.replace(a, "third", try report("different", 0));
-    var union_result = try contributions.collect(a, "dependency");
+    var union_result = try contributions.collect(a, "dependency", .closed);
     defer union_result.deinit(a);
     try std.testing.expectEqual(@as(usize, 2), union_result.diagnostics.len);
     try std.testing.expectEqualStrings("different", union_result.diagnostics[0].message);
     try std.testing.expectEqualStrings("same", union_result.diagnostics[1].message);
     contributions.remove(a, "first");
     contributions.remove(a, "third");
-    var remaining = try contributions.collect(a, "dependency");
+    var remaining = try contributions.collect(a, "dependency", .closed);
     defer remaining.deinit(a);
     try std.testing.expectEqual(@as(usize, 1), remaining.diagnostics.len);
     try std.testing.expectEqualStrings("same", remaining.diagnostics[0].message);
@@ -70,9 +70,9 @@ test "ROC-12252 diagnostic union is independent of root completion order" {
     try forward.replace(a, "second", try report("a", 0));
     try reverse.replace(a, "second", try report("a", 0));
     try reverse.replace(a, "first", try report("z", 0));
-    var first = try forward.collect(a, "dependency");
+    var first = try forward.collect(a, "dependency", .closed);
     defer first.deinit(a);
-    var second = try reverse.collect(a, "dependency");
+    var second = try reverse.collect(a, "dependency", .closed);
     defer second.deinit(a);
     try std.testing.expectEqual(@as(usize, 2), first.diagnostics.len);
     for (first.diagnostics, second.diagnostics) |left, right| {

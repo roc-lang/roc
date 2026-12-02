@@ -8,7 +8,7 @@ const collections = @import("collections");
 const invariant = @import("base").invariant;
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
-const RocTarget = @import("roc_target").RocTarget;
+const Abi = @import("../isa.zig").Abi;
 
 const EmitMod = @import("Emit.zig");
 const Registers = @import("Registers.zig");
@@ -24,22 +24,20 @@ const RegisterWidth = Registers.RegisterWidth;
 
 /// Parameterized aarch64 code generator.
 /// All aarch64 targets use the AAPCS64 calling convention.
-pub fn CodeGen(comptime target: RocTarget) type {
-    // Validate this is an aarch64 target
-    const arch = target.toCpuArch();
-    if (arch != .aarch64) {
-        @compileError("aarch64.CodeGen requires a little-endian aarch64 target");
+pub fn CodeGen(comptime machine_abi: Abi) type {
+    if (machine_abi.isa() != .aarch64) {
+        @compileError("aarch64.CodeGen requires an aarch64 ABI");
     }
 
-    const Emit = EmitMod.Emit(target);
+    const Emit = EmitMod.Emit(machine_abi);
     const CC = Call; // AAPCS64 for all aarch64 targets
 
     return struct {
         const Self = @This();
         const nop_inst: u32 = 0xD503201F;
 
-        /// The target this CodeGen was instantiated for
-        pub const roc_target = target;
+        /// The ABI this CodeGen was instantiated for
+        pub const code_abi = machine_abi;
 
         /// Number of general-purpose registers
         pub const NUM_GENERAL_REGS = 32;
@@ -459,26 +457,6 @@ pub fn CodeGen(comptime target: RocTarget) type {
             try self.emit.movRegImm64(dst, @bitCast(value));
         }
 
-        /// Load `value` with a MOVZ/MOVK pair whose immediates `patchImm32`
-        /// can rewrite in place. Returns the pair's offset.
-        pub fn emitPatchableImm32(self: *Self, dst: GeneralReg, value: u32) Allocator.Error!usize {
-            const start = self.currentOffset();
-            try self.emit.movz(.w32, dst, @truncate(value), 0);
-            try self.emit.movk(.w32, dst, @truncate(value >> 16), 16);
-            return start;
-        }
-
-        /// Rewrite the immediates of the pair `emitPatchableImm32` placed at
-        /// `site`.
-        pub fn patchImm32(code: []u8, site: usize, value: u32) void {
-            const imm16_mask: u32 = 0xffff << 5;
-            for ([_]u32{ value & 0xffff, value >> 16 }, 0..) |half, index| {
-                const insn = code[site + index * 4 ..][0..4];
-                const word = std.mem.readInt(u32, insn, .little);
-                std.mem.writeInt(u32, insn, (word & ~imm16_mask) | (half << 5), .little);
-            }
-        }
-
         pub fn emitLoadDataAddress(self: *Self, dst: GeneralReg, symbol: SymbolTable.Id) Allocator.Error!void {
             const page_offset = self.currentOffset();
             try self.emit.adrp(dst);
@@ -717,6 +695,20 @@ pub fn CodeGen(comptime target: RocTarget) type {
         pub fn callVeneer(self: *const Self, loc: usize) ?usize {
             const index = self.branchSiteAt(loc) orelse return self.retired_call_veneers.get(instructionWord(loc) orelse return null);
             return self.branch_sites.items[index].veneer;
+        }
+
+        /// The veneer the call at `loc`, patched to `target_loc`, branches
+        /// through, or null when it branches straight to its target: the
+        /// choice `patchBranchSite` made.
+        pub fn callVeneerTaken(self: *const Self, loc: usize, target_loc: usize) ?usize {
+            if (self.directReachable(loc, target_loc)) return null;
+            return self.callVeneer(loc).?;
+        }
+
+        /// Whether the direct call at `loc` is a `BL`, rather than the
+        /// PC-relative address sequence `patchDirectCall` also patches.
+        pub fn directCallBranches(self: *const Self, loc: usize) bool {
+            return isBlInst(std.mem.readInt(u32, self.emit.buf.items[loc..][0..4], .little));
         }
 
         /// Appended regions have no instruction-boundary callbacks. Reserve
@@ -1169,9 +1161,9 @@ pub fn CodeGen(comptime target: RocTarget) type {
 
 // Tests - use explicit target instantiation
 
-const LinuxCodeGen = CodeGen(.arm64linux);
-const WinCodeGen = CodeGen(.arm64win);
-const MacCodeGen = CodeGen(.arm64mac);
+const LinuxCodeGen = CodeGen(.aarch64_aapcs);
+const WinCodeGen = CodeGen(.aarch64_windows);
+const MacCodeGen = CodeGen(.aarch64_apple);
 
 test "prologue and epilogue" {
     var cg = LinuxCodeGen.init(std.testing.allocator);
@@ -1276,10 +1268,9 @@ test "CodeGen works for all aarch64 targets" {
     try std.testing.expectEqual(LinuxCodeGen.CALLEE_SAVED_GENERAL_MASK, WinCodeGen.CALLEE_SAVED_GENERAL_MASK);
     try std.testing.expectEqual(LinuxCodeGen.CALLEE_SAVED_GENERAL_MASK, MacCodeGen.CALLEE_SAVED_GENERAL_MASK);
 
-    // Verify target is correctly set
-    try std.testing.expectEqual(RocTarget.arm64linux, LinuxCodeGen.roc_target);
-    try std.testing.expectEqual(RocTarget.arm64win, WinCodeGen.roc_target);
-    try std.testing.expectEqual(RocTarget.arm64mac, MacCodeGen.roc_target);
+    try std.testing.expectEqual(Abi.aarch64_aapcs, LinuxCodeGen.code_abi);
+    try std.testing.expectEqual(Abi.aarch64_windows, WinCodeGen.code_abi);
+    try std.testing.expectEqual(Abi.aarch64_apple, MacCodeGen.code_abi);
 }
 
 test "patch conditional jump keeps near targets short" {
@@ -1296,7 +1287,7 @@ test "patch conditional jump keeps near targets short" {
     const cond_inst = std.mem.readInt(u32, code[patch..][0..4], .little);
     const reserved_inst = std.mem.readInt(u32, code[patch + 4 ..][0..4], .little);
 
-    try std.testing.expectEqual(@as(u4, @backingInt(EmitMod.Emit(.arm64linux).Condition.ne)), @as(u4, @truncate(cond_inst)));
+    try std.testing.expectEqual(@as(u4, @backingInt(EmitMod.Emit(.aarch64_aapcs).Condition.ne)), @as(u4, @truncate(cond_inst)));
     try std.testing.expectEqual(@as(u19, @intCast(@divExact(@as(i64, @intCast(target - patch)), 4))), @as(u19, @truncate(cond_inst >> 5)));
     try std.testing.expectEqual(@as(u32, 0xD503201F), reserved_inst);
 }
@@ -1314,13 +1305,13 @@ test "patch conditional jump expands far targets" {
     const skip_inst = std.mem.readInt(u32, code[patch..][0..4], .little);
     const branch_inst = std.mem.readInt(u32, code[patch + 4 ..][0..4], .little);
 
-    try std.testing.expectEqual(@as(u4, @backingInt(EmitMod.Emit(.arm64linux).Condition.eq)), @as(u4, @truncate(skip_inst)));
+    try std.testing.expectEqual(@as(u4, @backingInt(EmitMod.Emit(.aarch64_aapcs).Condition.eq)), @as(u4, @truncate(skip_inst)));
     try std.testing.expectEqual(@as(u19, 2), @as(u19, @truncate(skip_inst >> 5)));
     try std.testing.expectEqual(@as(u6, 0b000101), @as(u6, @truncate(branch_inst >> 26)));
     try std.testing.expectEqual(@as(u26, @intCast(@divExact(@as(i64, @intCast(target - (patch + 4))), 4))), @as(u26, @truncate(branch_inst)));
 }
 
-const TestEmit = EmitMod.Emit(.arm64linux);
+const TestEmit = EmitMod.Emit(.aarch64_aapcs);
 const test_veneer_bytes = LinuxCodeGen.pcrel_veneer_bytes;
 const br_ip0_inst: u32 = 0xD61F0200;
 const blr_ip0_inst: u32 = 0xD63F0200;

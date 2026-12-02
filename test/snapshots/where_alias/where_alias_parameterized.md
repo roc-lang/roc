@@ -81,7 +81,7 @@ NO CHANGE
 					(e-lookup-local
 						(p-assign (ident "value"))))
 				(args
-					(e-dispatch-call (method "encode") (constraint-fn-var 248)
+					(e-dispatch-call (method "encode") (constraint-fn-var 249)
 						(receiver
 							(e-lookup-local
 								(p-assign (ident "value"))))

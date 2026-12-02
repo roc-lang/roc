@@ -38,8 +38,9 @@ fn compileWithCache(
         .enabled = true,
         .cache_dir = cache_dir,
     }, roc_ctx);
+    defer cache_manager.deinit();
 
-    var builtin_modules = try eval.BuiltinModules.init(gpa);
+    var builtin_modules = try eval.BuiltinModules.init(gpa, std.testing.io);
     defer builtin_modules.deinit();
 
     var coord = try Coordinator.init(
@@ -51,6 +52,7 @@ fn compileWithCache(
         build_options.compiler_compatibility_id,
         &cache_manager,
         roc_ctx,
+        .lss,
     );
     defer coord.deinit();
     coord.enable_hosted_transform = true;

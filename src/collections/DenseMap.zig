@@ -24,7 +24,9 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
         const chunk_len = 1 << chunk_shift;
         const chunk_mask = chunk_len - 1;
 
-        const empty_position = std.math.maxInt(u32);
+        /// A sparse slot stores its key's dense position plus one, so zero
+        /// means absent and a fresh chunk is all zeros.
+        const empty_position: u32 = 0;
         const SparseChunk = [chunk_len]u32;
 
         /// Entry returned by map iterators.
@@ -52,6 +54,8 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
         /// with large IDs costs a few slots rather than a slot for every
         /// chunk between ID zero and the highest touched ID.
         chunk_base: usize = 0,
+        /// The number of chunks the chunk-pointer array holds.
+        allocated_chunks: usize = 0,
         /// Live keys, parallel to `values`. Keys are stored as given rather
         /// than as computed positions, which keeps a 32-bit ID at 4 bytes.
         active_keys: std.ArrayList(K) = .empty,
@@ -115,18 +119,24 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
 
         pub fn getOrPut(self: *Self, key: K) Allocator.Error!GetOrPutResult {
             const index = keyIndex(key);
-            if (self.densePosition(index)) |existing| return .{
-                .value_ptr = &self.values.items[existing],
-                .found_existing = true,
-            };
-
-            const slot = try self.ensureSparseSlot(index);
+            // One page lookup serves both the hit and an insertion into a
+            // page that already exists; only a missing page takes the
+            // allocating path.
+            const slot = if (self.sparseSlotPtr(index)) |existing_slot| blk: {
+                if (existing_slot.* != empty_position) {
+                    const existing: usize = existing_slot.* - 1;
+                    std.debug.assert(existing < self.active_keys.items.len);
+                    std.debug.assert(keyIndex(self.active_keys.items[existing]) == index);
+                    return .{ .value_ptr = &self.values.items[existing], .found_existing = true };
+                }
+                break :blk existing_slot;
+            } else try self.ensureSparseSlot(index);
             try self.active_keys.ensureUnusedCapacity(self.allocator, 1);
             try self.values.ensureUnusedCapacity(self.allocator, 1);
             const position: u32 = @intCast(self.active_keys.items.len);
             self.active_keys.appendAssumeCapacity(key);
             self.values.appendAssumeCapacity(undefined);
-            slot.* = position;
+            slot.* = position + 1;
             return .{
                 .value_ptr = &self.values.items[position],
                 .found_existing = false,
@@ -151,7 +161,7 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
             const position: u32 = @intCast(self.active_keys.items.len);
             self.active_keys.appendAssumeCapacity(key);
             self.values.appendAssumeCapacity(undefined);
-            slot.* = position;
+            slot.* = position + 1;
             return .{
                 .value_ptr = &self.values.items[position],
                 .found_existing = false,
@@ -187,6 +197,7 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
             for (self.sparse_chunks.items) |chunk| {
                 const copied: ?*SparseChunk = if (chunk) |source| blk: {
                     const fresh = try self.allocator.create(SparseChunk);
+                    copy.allocated_chunks += 1;
                     fresh.* = source.*;
                     break :blk fresh;
                 } else null;
@@ -350,8 +361,9 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
             const slot_index = chunk_index - self.chunk_base;
             if (self.sparse_chunks.items[slot_index] == null) {
                 const chunk = try self.allocator.create(SparseChunk);
-                @memset(chunk, empty_position);
+                chunk.* = @splat(empty_position);
                 self.sparse_chunks.items[slot_index] = chunk;
+                self.allocated_chunks += 1;
             }
 
             return &self.sparse_chunks.items[slot_index].?[index & chunk_mask];
@@ -369,7 +381,7 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
         fn densePosition(self: *const Self, index: usize) ?usize {
             const raw_position = (self.sparseSlotPtr(index) orelse return null).*;
             if (raw_position == empty_position) return null;
-            const dense_position: usize = raw_position;
+            const dense_position: usize = raw_position - 1;
             std.debug.assert(dense_position < self.active_keys.items.len);
             std.debug.assert(keyIndex(self.active_keys.items[dense_position]) == index);
             return dense_position;
@@ -381,17 +393,36 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
                 const last_key = self.active_keys.items[last_position];
                 self.active_keys.items[position] = last_key;
                 self.values.items[position] = self.values.items[last_position];
-                self.sparseSlotPtr(keyIndex(last_key)).?.* = @intCast(position);
+                self.sparseSlotPtr(keyIndex(last_key)).?.* = @intCast(position + 1);
             }
             _ = self.active_keys.pop().?;
             _ = self.values.pop().?;
             self.sparseSlotPtr(index).?.* = empty_position;
         }
 
+        /// Free every chunk, emptying the chunk-pointer array. A chunk holding
+        /// a live key is found through that key, so a map whose keys spread
+        /// over a wide range costs its live keys rather than the array's
+        /// span; only chunks whose keys were all removed are found by walking
+        /// the array.
         fn freeChunks(self: *Self) void {
-            for (self.sparse_chunks.items) |maybe_chunk| {
-                if (maybe_chunk) |chunk| self.allocator.destroy(chunk);
+            var remaining = self.allocated_chunks;
+            for (self.active_keys.items) |key| {
+                if (remaining == 0) break;
+                const slot = &self.sparse_chunks.items[(keyIndex(key) >> chunk_shift) - self.chunk_base];
+                const chunk = slot.* orelse continue;
+                self.allocator.destroy(chunk);
+                slot.* = null;
+                remaining -= 1;
             }
+            if (remaining != 0) {
+                for (self.sparse_chunks.items) |*slot| {
+                    const chunk = slot.* orelse continue;
+                    self.allocator.destroy(chunk);
+                    slot.* = null;
+                }
+            }
+            self.allocated_chunks = 0;
         }
     };
 }
@@ -664,6 +695,29 @@ test "DenseMap directly indexes integer and enum IDs" {
     try std.testing.expectEqual(@as(usize, 1), sparse_map.values.items.len);
 }
 
+test "DenseMap sparse slots are zero when absent and position plus one when present" {
+    var map = DenseMap(u32, u32).init(std.testing.allocator);
+    defer map.deinit();
+    try map.put(0, 10);
+    try map.put(5, 15);
+    const chunk = map.sparse_chunks.items[0].?;
+    for (chunk, 0..) |slot, index| {
+        const expected: u32 = switch (index) {
+            0 => 1,
+            5 => 2,
+            else => 0,
+        };
+        try std.testing.expectEqual(expected, slot);
+    }
+    try std.testing.expectEqual(@as(?u32, 10), map.get(0));
+    try std.testing.expect(map.remove(0));
+    try std.testing.expectEqual(@as(u32, 0), chunk[0]);
+    try std.testing.expectEqual(@as(u32, 1), chunk[5]);
+    try std.testing.expectEqual(@as(?u32, 15), map.get(5));
+    map.clearRetainingCapacity();
+    for (chunk) |slot| try std.testing.expectEqual(@as(u32, 0), slot);
+}
+
 test "DenseMap chunk window grows toward low and high IDs" {
     var map = DenseMap(u32, u32).init(std.testing.allocator);
     defer map.deinit();
@@ -771,4 +825,37 @@ test "DenseMapUnmanaged starts empty and takes its allocator per call" {
     var copy = try map.clone(std.testing.allocator);
     defer copy.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 1), copy.count());
+}
+
+test "DenseMap getOrPut finds, fills an existing page, and opens a missing one" {
+    var map = DenseMap(u32, void).init(std.testing.allocator);
+    defer map.deinit();
+    try std.testing.expect(!(try map.getOrPut(3)).found_existing);
+    try std.testing.expectEqual(@as(usize, 1), map.allocated_chunks);
+    try std.testing.expect((try map.getOrPut(3)).found_existing);
+    // Same page as key 3: no new page.
+    try std.testing.expect(!(try map.getOrPut(60)).found_existing);
+    try std.testing.expectEqual(@as(usize, 1), map.allocated_chunks);
+    try std.testing.expect(!(try map.getOrPut(64)).found_existing);
+    try std.testing.expectEqual(@as(usize, 2), map.allocated_chunks);
+    try std.testing.expectEqual(@as(usize, 3), map.count());
+    map.clearRetainingCapacity();
+    try std.testing.expect(!(try map.getOrPut(60)).found_existing);
+    try std.testing.expect((try map.getOrPut(60)).found_existing);
+    try std.testing.expectEqual(@as(usize, 1), map.count());
+}
+
+fn exerciseGetOrPutAllocationFailures(gpa: Allocator) (Allocator.Error || error{TestUnexpectedResult})!void {
+    var map = DenseMap(u32, u64).init(gpa);
+    defer map.deinit();
+    for ([_]u32{ 5, 70, 6, 5000, 70 }) |key| {
+        const result = try map.getOrPut(key);
+        if (!result.found_existing) result.value_ptr.* = key;
+    }
+    try std.testing.expect(map.get(5000) == 5000);
+    try std.testing.expect(map.count() == 4);
+}
+
+test "DenseMap getOrPut leaves the map consistent when an allocation fails" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseGetOrPutAllocationFailures, .{});
 }

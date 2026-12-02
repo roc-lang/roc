@@ -8,6 +8,7 @@
 //! repeatedly, you should always see the same errors be reported in the same order - but you
 //! shouldn't have to wait until the end of the build to start seeing them appear.
 
+const backend = @import("backend");
 const std = @import("std");
 const parse = @import("parse");
 const base = @import("base");
@@ -20,15 +21,6 @@ const check = @import("check");
 const lir = @import("lir");
 const unbundle = if (is_freestanding) struct {} else @import("unbundle");
 const CoreCtx = @import("ctx").CoreCtx;
-const completed_compilation = @import("completed_compilation.zig");
-
-/// Probes a completed compilation after frontend validation, before any
-/// platform evaluation or app pairing. The returned outcome is an explicit
-/// alternative to a live evaluation session, owned by the build driver.
-pub const RuntimeOutputProbe = struct {
-    context: *anyopaque,
-    cached: *const fn (*anyopaque, *const check.CheckedArtifact.CheckedModuleArtifact) Allocator.Error!?*const @import("completed_compilation.zig").Outcome,
-};
 
 /// Runtime demand fixed before post-check finalization. Explicit plans may be
 /// declared from prepared checked modules after the frontend completes.
@@ -76,6 +68,7 @@ const watch_inputs = @import("watch_inputs.zig");
 const module_discovery = @import("module_discovery.zig");
 
 // Actor model components
+const boxy_interface = @import("boxy_interface.zig");
 const coordinator_mod = @import("coordinator.zig");
 const Coordinator = coordinator_mod.Coordinator;
 const DiscoveredParse = @import("messages.zig").DiscoveredParse;
@@ -238,34 +231,43 @@ pub const BuildEnv = struct {
     // Actor model coordinator (owns all mutable compilation state)
     coordinator: ?*Coordinator = null,
     runtime_lowering: ?RuntimeLoweringConfig = null,
-    runtime_output_probe: ?RuntimeOutputProbe = null,
+    /// The strategy whose compile-time evaluator completes every module's
+    /// compile-time roots (`Coordinator.specialization_strategy`).
+    specialization_strategy: base.SpecializationStrategy,
     debug_observer: ?eval.CompileTimeFinalization.DebugObserver = null,
+    /// Instrumentation only (`Coordinator.compile_time_program_observer`).
+    compile_time_program_observer: ?eval.CompileTimeFinalization.CompileTimeProgramObserver = null,
     /// Instrumentation only; never participates in checked or object identity.
     detailed_monotype_diagnostics: bool = false,
-    /// See `eval.CompileTimeFinalization.CompileTimeObjectCache`.
-    compile_time_object_cache: ?eval.CompileTimeFinalization.CompileTimeObjectCache = null,
-    compile_time_object_cache_owner: ?CompileTimeObjectCacheOwner = null,
+    /// The lowering of the module objects a `.boxy` compile-time evaluation
+    /// links against.
+    boxy_object_lowering: ?@import("coordinator.zig").BoxyObjectLowering = null,
     /// Let a caller declare a test plan from prepared artifacts before CTFE.
     defer_post_check: bool = false,
     // Cache manager for compiled modules
     cache_manager: ?*CacheManager = null,
+    /// See `recordBoxyObjects`.
+    boxy_objects_restored: u32 = 0,
+    boxy_objects_built: u32 = 0,
+    /// See `recordWasmUnits`.
+    wasm_units_restored: u32 = 0,
+    wasm_units_built: u32 = 0,
     // I/O abstraction for all OS operations (filesystem, stdio, env vars, etc.)
     filesystem: CoreCtx,
     // Explicit working directory for resolving relative paths
     cwd: []const u8,
     /// Whether to retain exact source byte states for watch-mode refreshes.
     track_watch_inputs: bool = false,
+    /// Local package-header inputs recorded in consumption order across
+    /// discovery, resolution, and materialization when `track_watch_inputs` is
+    /// set. Entries survive failed discovery so repair inputs stay watched.
+    /// Immutable URL roots never appear here.
     resolution_inputs: std.ArrayList(watch_inputs.Input) = .empty,
     /// Deterministic boundary after resolver consumption, before materialization.
     after_resolution: ?struct {
         ctx: *anyopaque,
         call: *const fn (*anyopaque) Allocator.Error!void,
     } = null,
-    /// Whether modules' solver type stores are released once checking finishes
-    /// (`Coordinator.release_checked_solver_types`). Commands that read solver
-    /// types after compiling, such as documentation and editor tooling, leave
-    /// this off.
-    release_checked_solver_types: bool = false,
     /// Set by an embedder that abandons builds whose result it no longer
     /// needs (the LSP, when a newer edit arrives). Compilation reads it
     /// between units of work and fails with `error.Canceled` once it is set;
@@ -306,11 +308,18 @@ pub const BuildEnv = struct {
     /// takes ordinary `.checking` validation.
     entry_validation: Can.Validation = .checking,
 
+    /// Whether a separate entry module below an owning `main.roc` is the only
+    /// checking root. When set, the owning `main.roc` and the selected
+    /// platform contribute only their headers, which dependency discovery
+    /// already read: they supply the entry's package aliases and public
+    /// modules, but neither is parsed into a module or checked, so the build
+    /// checks exactly the entry module's import closure. `roc test` sets this
+    /// so that testing a module runs that module's `expect`s and the ones its
+    /// imports reach, just as testing an app does.
+    entry_closure_only: bool = false,
+
     /// Optional source directory used to resolve imports from the root module.
     root_source_dir_override: ?[]const u8 = null,
-    /// An early completed result owns its outcome without creating a coordinator.
-    recorded_completion: ?*const completed_compilation.Outcome = null,
-    recorded_inputs: ?completed_compilation.Inputs = null,
     diagnostic_observer: ?struct {
         context: *anyopaque,
         record: *const fn (*anyopaque, *const reporting.Report) Allocator.Error!void,
@@ -382,15 +391,15 @@ pub const BuildEnv = struct {
     discovered_entry_parse: ?DiscoveredParse = null,
     discovered_platform_parse: ?DiscoveredParse = null,
 
-    pub fn init(gpa: Allocator, mode: Mode, max_threads: usize, target: roc_target.RocTarget, cwd: []const u8, std_io: std.Io) InitError!BuildEnv {
+    pub fn init(gpa: Allocator, mode: Mode, max_threads: usize, target: roc_target.RocTarget, cwd: []const u8, std_io: std.Io, specialization_strategy: base.SpecializationStrategy) InitError!BuildEnv {
         // Allocate builtin modules on heap to prevent moves that would invalidate internal pointers
         const builtin_modules = try gpa.create(BuiltinModules);
         errdefer gpa.destroy(builtin_modules);
 
-        builtin_modules.* = try BuiltinModules.init(gpa);
+        builtin_modules.* = try BuiltinModules.init(gpa, std_io);
         errdefer builtin_modules.deinit();
 
-        return initWithBuiltinModules(gpa, mode, max_threads, target, cwd, std_io, builtin_modules, true);
+        return initWithBuiltinModules(gpa, mode, max_threads, target, cwd, std_io, builtin_modules, true, specialization_strategy);
     }
 
     pub fn initBorrowingBuiltinModules(
@@ -401,8 +410,9 @@ pub const BuildEnv = struct {
         cwd: []const u8,
         std_io: std.Io,
         builtin_modules: *BuiltinModules,
+        specialization_strategy: base.SpecializationStrategy,
     ) BuildEnv {
-        return initWithBuiltinModules(gpa, mode, max_threads, target, cwd, std_io, builtin_modules, false);
+        return initWithBuiltinModules(gpa, mode, max_threads, target, cwd, std_io, builtin_modules, false, specialization_strategy);
     }
 
     fn initWithBuiltinModules(
@@ -414,6 +424,7 @@ pub const BuildEnv = struct {
         std_io: std.Io,
         builtin_modules: *BuiltinModules,
         owns_builtin_modules: bool,
+        specialization_strategy: base.SpecializationStrategy,
     ) BuildEnv {
         var env = BuildEnv{
             .gpa = gpa,
@@ -426,6 +437,7 @@ pub const BuildEnv = struct {
             .builtin_modules = builtin_modules,
             .owns_builtin_modules = owns_builtin_modules,
             .filesystem = CoreCtx.default(gpa, gpa, std_io),
+            .specialization_strategy = specialization_strategy,
         };
 
         // On native targets, enable HTTP downloads for URL packages.
@@ -460,18 +472,8 @@ pub const BuildEnv = struct {
         if (self.root_url) |*url| url.deinit(self.gpa);
         if (self.main_url) |*url| url.deinit(self.gpa);
 
-        // Deinit and free owned builtin modules. Borrowed builtins outlive this
-        // BuildEnv and are released by their owner.
-        if (self.owns_builtin_modules) {
-            self.builtin_modules.deinit();
-            self.gpa.destroy(self.builtin_modules);
-        }
-
-        if (comptime trace_build) {
-            std.debug.print("[DEINIT] builtin_modules done\n", .{});
-        }
-
-        // Deinit coordinator if present
+        // The coordinator borrows builtin modules through shutdown and its
+        // teardown diagnostics, so release it before the builtin owner.
         if (self.coordinator) |coord| {
             coord.deinit();
             self.gpa.destroy(coord);
@@ -480,8 +482,18 @@ pub const BuildEnv = struct {
             std.debug.print("[DEINIT] coordinator done\n", .{});
         }
 
+        // Borrowed builtins outlive this BuildEnv and are released by their owner.
+        if (self.owns_builtin_modules) {
+            self.builtin_modules.deinit();
+            self.gpa.destroy(self.builtin_modules);
+        }
+        if (comptime trace_build) {
+            std.debug.print("[DEINIT] builtin_modules done\n", .{});
+        }
+
         // Deinit cache manager if present
         if (self.cache_manager) |cm| {
+            cm.deinit();
             self.gpa.destroy(cm);
         }
 
@@ -515,8 +527,6 @@ pub const BuildEnv = struct {
         self.workspace_roots.deinit();
 
         self.sink.deinit();
-        // Last: the coordinator's retained programs may borrow cached code.
-        if (self.compile_time_object_cache_owner) |owner| owner.deinit(owner.context);
     }
 
     /// Set the cache manager for this build environment
@@ -540,160 +550,21 @@ pub const BuildEnv = struct {
         self.cache_manager = manager;
     }
 
-    /// The resolver's complete current package graph, independent of checked IR.
-    pub fn completionResolutionKey(self: *BuildEnv, allocator: Allocator) Allocator.Error![32]u8 {
-        const Edge = struct { alias: []const u8, package: []const u8 };
-        const PackageInput = struct { name: []const u8, root_file: completed_compilation.InputPath, kind: PackageKind, state: ?watch_inputs.State, edges: []Edge };
-        const packages = try allocator.alloc(PackageInput, self.packages.count());
-        var it = self.packages.iterator();
-        var i: usize = 0;
-        while (it.next()) |entry| : (i += 1) {
-            const pkg = entry.value_ptr;
-            const edges = try allocator.alloc(Edge, pkg.shorthands.count());
-            var aliases = pkg.shorthands.iterator();
-            var j: usize = 0;
-            while (aliases.next()) |alias| : (j += 1) edges[j] = .{ .alias = alias.key_ptr.*, .package = alias.value_ptr.name };
-            std.mem.sort(Edge, edges, {}, struct {
-                fn less(_: void, a: Edge, b: Edge) bool {
-                    return std.mem.lessThan(u8, a.alias, b.alias);
-                }
-            }.less);
-            packages[i] = .{ .name = pkg.name, .root_file = try self.completionInputPath(allocator, pkg.root_file), .kind = pkg.kind, .state = pkg.root_file_state, .edges = edges };
-        }
-        std.mem.sort(PackageInput, packages, {}, struct {
-            fn less(_: void, a: PackageInput, b: PackageInput) bool {
-                return std.mem.lessThan(u8, a.name, b.name);
-            }
-        }.less);
-        const bytes = try completed_compilation.encode(allocator, packages);
-        var key: [32]u8 = undefined;
-        std.crypto.hash.Blake3.hash(bytes, &key, .{});
-        return key;
-    }
-
-    /// Relocate only registered compiler-owned source directories. All other
-    /// paths are native compilation inputs, including paths through symlinks.
-    pub fn completionInputPath(self: *BuildEnv, allocator: Allocator, path: []const u8) Allocator.Error!completed_compilation.InputPath {
-        var owner: ?*const Package = null;
-        var it = self.packages.iterator();
-        while (it.next()) |entry| {
-            const pkg = entry.value_ptr;
-            if (!std.mem.eql(u8, pkg.name, package_identity.synthetic_app_identity) and
-                !std.mem.eql(u8, pkg.name, package_identity.synthetic_platform_identity) and
-                compiler_platforms.fromIdentity(pkg.name) == null) continue;
-            if (isPathInDir(path, pkg.root_dir) and (owner == null or pkg.root_dir.len > owner.?.root_dir.len)) owner = pkg;
-        }
-        if (owner) |pkg| return .{
-            .package = pkg.name,
-            .path = try std.fs.path.relative(allocator, self.cwd, null, pkg.root_dir, path),
-        };
-        return .{ .path = path };
-    }
-
-    /// Bind a recorded input path to the current invocation's package graph.
-    pub fn completionPath(self: *BuildEnv, allocator: Allocator, path: completed_compilation.InputPath) Allocator.Error!?[]const u8 {
-        const name = path.package orelse return path.path;
-        const pkg = self.packages.get(name) orelse return null;
-        return try std.fs.path.resolve(allocator, &.{ pkg.root_dir, path.path });
-    }
-
-    /// Record the source, asset and import facts consumed by a successful build.
-    pub fn captureCompletionInputs(self: *BuildEnv, allocator: Allocator, resolution: [32]u8, modules: []const completed_compilation.Module) Allocator.Error!completed_compilation.Inputs {
-        const watched = try self.collectWatchInputStates();
-        defer self.freeWatchInputStates(watched);
-        const files = try allocator.alloc(completed_compilation.FileInput, watched.len);
-        for (watched, files) |input, *out| out.* = .{ .path = try self.completionInputPath(allocator, try allocator.dupe(u8, input.path)), .state = input.state };
-        var checks = std.ArrayList(completed_compilation.PathCheck).empty;
-        var seen_checks = std.StringHashMapUnmanaged([]const u8){};
-        var directories = std.ArrayList(completed_compilation.DirectoryInput).empty;
-        var it = self.coordinator.?.packages.iterator();
-        while (it.next()) |entry| {
-            const pkg = entry.value_ptr.*;
-            // URL bundles have already been admitted by the resolver's
-            // immutable bundle contract; only local inputs need revalidation.
-            if (pkg.url != null) continue;
-            for (pkg.source_path_checks.items) |input| {
-                if (seen_checks.get(input.path)) |previous| if (std.mem.eql(u8, previous, input.canonical)) continue;
-                try seen_checks.put(allocator, input.path, input.canonical);
-                try checks.append(allocator, .{
-                    .path = try self.completionInputPath(allocator, input.path),
-                    .canonical = try self.completionInputPath(allocator, input.canonical),
-                });
-            }
-            if (pkg.source_entries != null) {
-                const root = if (pkg.root_module_id) |id| pkg.getModule(id).?.source_dir_override orelse pkg.root_dir else pkg.root_dir;
-                var paths = std.ArrayList(completed_compilation.InputPath).empty;
-                for (pkg.source_path_checks.items) |input| {
-                    if (input.spelling_checked) try paths.append(allocator, try self.completionInputPath(allocator, input.path));
-                }
-                try directories.append(allocator, .{ .path = try self.completionInputPath(allocator, root), .entries = paths.items });
-            }
-        }
-        const module_paths = try allocator.alloc(completed_compilation.InputPath, modules.len);
-        for (modules, module_paths) |module, *path| path.* = try self.completionInputPath(allocator, module.path);
-        return .{ .resolution = resolution, .files = files, .path_checks = checks.items, .directories = directories.items, .module_paths = module_paths };
-    }
-
-    /// Content and path validation performs no IR admission or relocation.
-    /// I/O failure makes this candidate unusable; ordinary compilation owns
-    /// the corresponding source diagnostic.
-    pub fn validateCompletionInputs(self: *BuildEnv, allocator: Allocator, inputs: completed_compilation.Inputs, resolution: [32]u8, bytes_read: *u64) Allocator.Error!bool {
-        if (!std.mem.eql(u8, &inputs.resolution, &resolution)) return false;
-        for (inputs.files) |input| {
-            const path = try self.completionPath(allocator, input.path) orelse return false;
-            const bytes = self.filesystem.readFile(path, self.gpa) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return false,
-            };
-            defer self.gpa.free(bytes);
-            bytes_read.* += bytes.len;
-            switch (input.state) {
-                .hash => |hash| if (!std.mem.eql(u8, &hash, &watch_inputs.hashBytes(bytes))) return false,
-                .missing, .unreadable => return false,
-            }
-        }
-        for (inputs.path_checks) |input| {
-            const path = try self.completionPath(allocator, input.path) orelse return false;
-            const expected = try self.completionPath(allocator, input.canonical) orelse return false;
-            const canonical = self.filesystem.canonicalize(path, self.gpa) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return false,
-            };
-            defer self.gpa.free(@constCast(canonical));
-            if (!std.mem.eql(u8, canonical, expected)) return false;
-        }
-        for (inputs.directories) |input| {
-            const path = try self.completionPath(allocator, input.path) orelse return false;
-            const entries = self.filesystem.listDir(path, self.gpa) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return false,
-            };
-            defer {
-                for (entries) |entry| self.gpa.free(entry.path);
-                self.gpa.free(entries);
-            }
-            var current = std.StringHashMapUnmanaged(void){};
-            defer current.deinit(self.gpa);
-            for (entries) |entry| try current.put(self.gpa, entry.path, {});
-            for (input.entries) |old| {
-                const expected = try self.completionPath(allocator, old) orelse return false;
-                if (!current.contains(expected)) return false;
-            }
-        }
-        return true;
-    }
-
-    /// Get the TargetsConfig from the platform package, if any.
     pub fn getPlatformTargetsConfig(self: *const BuildEnv) ?targets_config_mod.TargetsConfig {
-        if (self.recorded_completion) |outcome| return outcome.targets;
-        if (self.coordinator) |coord| switch (coord.compilation_result) {
-            .recorded => |outcome| return outcome.targets,
-            .live => {},
-        };
         const name = self.selected_platform_package_name orelse return null;
         const platform = self.packages.get(name) orelse return null;
         std.debug.assert(platform.kind == .platform);
         return platform.targets_config;
+    }
+
+    /// The linker symbols the selected platform's header names: its
+    /// `provides` section's and its `hosted` section's, in header order.
+    /// Null when no platform is selected.
+    pub fn getPlatformLinkSymbols(self: *const BuildEnv) ?struct { provides: []const ProvidesEntry, hosted: []const []const u8 } {
+        const name = self.selected_platform_package_name orelse return null;
+        const platform = self.packages.get(name) orelse return null;
+        std.debug.assert(platform.kind == .platform);
+        return .{ .provides = platform.provides_entries.items, .hosted = platform.hosted_symbols.items };
     }
 
     /// Get the root_file of the platform package, if any.
@@ -743,6 +614,10 @@ pub const BuildEnv = struct {
         self.entry_validation = validation;
     }
 
+    pub fn setEntryClosureOnly(self: *BuildEnv, enabled: bool) void {
+        self.entry_closure_only = enabled;
+    }
+
     pub fn setRootSourceDirOverride(self: *BuildEnv, source_dir: []const u8) void {
         self.root_source_dir_override = source_dir;
     }
@@ -771,6 +646,18 @@ pub const BuildEnv = struct {
     ) void {
         self.setSyntheticRootSourceMapping(original_path, original_source, header_len);
         self.synthetic_root_header_lines = header_lines;
+    }
+
+    /// How the synthetic root's lines map to the user's file. The staging
+    /// keeps the user's source byte-for-byte after its header, so whatever
+    /// follows it is appended wiring.
+    fn syntheticRootSourceMap(self: *const BuildEnv) base.StagedSourceMap {
+        const original = self.synthetic_root_original_source orelse
+            return .{ .header_lines = self.synthetic_root_header_lines, .footer_start = base.StagedSourceMap.no_footer };
+        return .{
+            .header_lines = self.synthetic_root_header_lines,
+            .footer_start = @intCast(self.synthetic_root_header_len + original.len),
+        };
     }
 
     /// Declare that the root is a staged copy of the user's file at
@@ -1075,6 +962,7 @@ pub const BuildEnv = struct {
         self.sink.std_io = self.filesystem.std_io;
 
         const coord = try self.gpa.create(Coordinator);
+        errdefer self.gpa.destroy(coord);
         coord.* = try Coordinator.init(
             self.gpa,
             self.mode,
@@ -1084,60 +972,31 @@ pub const BuildEnv = struct {
             self.compiler_version,
             self.cache_manager,
             self.filesystem,
+            self.specialization_strategy,
         );
         coord.source_pin_version = self.source_pin_version;
         if (self.staged_entry_user_path) |user_path| {
-            if (self.discovered_root_abs) |staged_path| coord.staged_entry = .{ .staged_path = staged_path, .user_path = user_path };
+            if (self.discovered_root_abs) |staged_path| coord.staged_entry = .{
+                .staged_path = staged_path,
+                .user_path = user_path,
+                .source_map = self.syntheticRootSourceMap(),
+            };
         }
         // Enable hosted transform for platform modules - converts e_anno_only to e_hosted_lambda
         // This is required for roc build so that hosted functions can be called at runtime
         coord.enable_hosted_transform = true;
         coord.setWatchInputTracking(self.track_watch_inputs);
-        coord.setReleaseCheckedSolverTypes(self.release_checked_solver_types);
         coord.cancel_request = self.cancel_request;
         coord.runtime_lowering = self.runtime_lowering;
-        coord.runtime_output_probe = self.runtime_output_probe;
         coord.debug_observer = self.debug_observer;
+        coord.compile_time_program_observer = self.compile_time_program_observer;
         coord.setDetailedLoweringTiming(self.detailed_lowering_timing);
-        coord.compile_time_object_cache = self.compile_time_object_cache;
-        if (self.detailed_monotype_diagnostics) coord.ctfe_timing.lowering.enableDetailedMonotypeBody();
+        coord.boxy_object_lowering = self.boxy_object_lowering;
+        if (self.detailed_monotype_diagnostics) {
+            coord.ctfe_timing.lowering.enableDetail();
+            coord.detailed_publication_timing = true;
+        }
         self.coordinator = coord;
-    }
-
-    /// The storage behind a compile-time object cache, which this build
-    /// environment owns once attached.
-    pub const CompileTimeObjectCacheOwner = struct {
-        context: *anyopaque,
-        /// Gives the cache this build environment, whose module set decides
-        /// which packs it loads, before compile-time evaluation reads it.
-        bind: *const fn (*anyopaque, *BuildEnv) void,
-        deinit: *const fn (*anyopaque) void,
-    };
-
-    /// Every command that checks a program attaches this the same way, so
-    /// compile-time evaluation reads one object cache whatever the command.
-    pub fn setCompileTimeObjectCache(
-        self: *BuildEnv,
-        cache: eval.CompileTimeFinalization.CompileTimeObjectCache,
-        owner: CompileTimeObjectCacheOwner,
-    ) void {
-        std.debug.assert(self.compile_time_object_cache_owner == null);
-        if (self.coordinator) |coordinator| coordinator.compile_time_object_cache = cache;
-        self.compile_time_object_cache = cache;
-        self.compile_time_object_cache_owner = owner;
-    }
-
-    pub fn setRuntimeOutputProbe(self: *BuildEnv, probe: RuntimeOutputProbe) void {
-        if (self.coordinator) |coordinator| coordinator.runtime_output_probe = probe;
-        self.runtime_output_probe = probe;
-    }
-
-    /// Whether the driver is consuming a completed compilation instead of a
-    /// live program session. No module evaluation state is changed by a hit.
-    pub fn runtimeOutputCached(self: *const BuildEnv) bool {
-        if (self.recorded_completion != null) return true;
-        const coordinator = self.coordinator orelse return false;
-        return coordinator.compilation_result == .recorded;
     }
 
     pub fn setRuntimeLowering(self: *BuildEnv, config: RuntimeLoweringConfig) void {
@@ -1156,14 +1015,6 @@ pub const BuildEnv = struct {
             base.invariant("build env invariant violated: runtime lowering is configured before coordinator initialization", .{});
         if (coordinator.program_session) |*session| return session;
         base.invariant("build env invariant violated: runtime lowering is configured but the checked program retained no program session", .{});
-    }
-
-    /// The compile-time reads of the specializations compile-time
-    /// evaluation lowered, while its program session retains them.
-    pub fn compileTimeSpecReads(self: *BuildEnv) ?*const lir.CheckedPipeline.SpecComptimeReads {
-        const coordinator = self.coordinator orelse return null;
-        const session = if (coordinator.program_session) |*session| session else return null;
-        return session.specComptimeReads();
     }
 
     /// The programs compile-time evaluation lowered and completed, while
@@ -1218,10 +1069,14 @@ pub const BuildEnv = struct {
 
         try self.addWorkspaceRoot(root_dir);
 
-        var header_info = if (takeDiscoveredParse(&unused_root_parse)) |parsed|
-            try self.headerInfo(parsed)
-        else
-            try self.parseHeaderDeps(root_abs);
+        const root_provenance = self.discoveryRootProvenance();
+        var header_info = if (takeDiscoveredParse(&unused_root_parse)) |parsed| blk: {
+            self.observeHeaderInput(root_provenance, parsed.path, parsed.source_file_state) catch |err| {
+                parsed.deinit();
+                return err;
+            };
+            break :blk try self.headerInfo(parsed);
+        } else try self.parseHeaderDeps(root_abs, root_provenance);
         defer header_info.deinit(self.gpa);
         replaceDiscoveredParse(&self.discovered_root_parse, takeDiscoveredParse(&header_info.parsed));
 
@@ -1278,6 +1133,8 @@ pub const BuildEnv = struct {
             if (self.packages.getPtr(key_pkg)) |pkg| {
                 pkg.provides_entries = header_info.provides_entries;
                 header_info.provides_entries = .empty; // Prevent double-free in deinit
+                pkg.hosted_symbols = header_info.hosted_symbols;
+                header_info.hosted_symbols = .empty; // Prevent double-free in deinit
                 pkg.targets_config = header_info.targets_config;
                 header_info.targets_config = null; // Prevent double-free in deinit
             }
@@ -1306,7 +1163,7 @@ pub const BuildEnv = struct {
         const root_dir = if (std.fs.path.dirname(root_abs)) |d| try std.fs.path.resolve(self.gpa, &.{d}) else try self.gpa.dupe(u8, ".");
         self.discovered_root_dir = root_dir;
 
-        var header_info = try self.parseHeaderDeps(root_abs);
+        var header_info = try self.parseHeaderDeps(root_abs, self.discoveryRootProvenance());
         defer header_info.deinit(self.gpa);
 
         try self.ensurePackageCacheDir();
@@ -1422,8 +1279,6 @@ pub const BuildEnv = struct {
 
         // Queue root module in coordinator
         const coord_pkg = coord.getPackage(pkg_name).?;
-        const module_name = base.module_path.getModuleName(pkg_root_file);
-        const root_id = try coord_pkg.ensureModule(self.gpa, module_name, pkg_root_file);
         // When an owning `main.roc` supplied the packages, the file the build
         // was pointed at is a separate entry module and owns the entry
         // validation; the `main.roc` root is validated as an ordinary module.
@@ -1431,38 +1286,64 @@ pub const BuildEnv = struct {
             !std.mem.eql(u8, entry_file, pkg_root_file)
         else
             false;
-        coord_pkg.modules.items[root_id].validation = if (has_separate_entry) .checking else self.entry_validation;
-        if (self.root_source_dir_override) |source_dir| {
-            coord_pkg.modules.items[root_id].source_dir_override = try self.gpa.dupe(u8, source_dir);
-        }
-        if (self.packages.get(pkg_name)) |queued_root_pkg| {
-            if (queued_root_pkg.kind == .platform) {
-                coord_pkg.modules.items[root_id].explicit_root_ident_names = try self.targetConfigRootIdentNames(queued_root_pkg.targets_config);
+        // Under `entry_closure_only`, the owning `main.roc` and the selected
+        // platform supply packages only: neither becomes a module, and the
+        // entry module is its package's root, exactly as when it is built
+        // without an owning `main.roc`.
+        const entry_is_only_root = has_separate_entry and self.entry_closure_only;
+        // Resolve the selected header's slots as their owning modules finish.
+        // This neither checks nor adds the platform root to a module test.
+        if (self.selected_platform_package_name) |platform_name| {
+            coord.markPlatformPackage(platform_name);
+            // A specialized compilation never schedules Boxy library units.
+            // Its hosted calls use the checked platform, not a library plan.
+            if (self.specialization_strategy == .boxy) {
+                const parsed = if (std.mem.eql(u8, platform_name, pkg_name)) self.discovered_root_parse else self.discovered_platform_parse;
+                if (parsed) |platform| coord.hosted_header = try @import("hosted_header.zig").Plan.init(self.gpa, platform.ast);
             }
         }
-        coord_pkg.modules.items[root_id].depth = 0;
-        coord_pkg.root_module_id = root_id;
-        coord_pkg.remaining_modules += 1;
-        coord.total_remaining += 1;
+        if (entry_is_only_root) {
+            replaceDiscoveredParse(&self.discovered_root_parse, null);
+        } else {
+            const module_name = base.module_path.getModuleName(pkg_root_file);
+            const root_id = try coord_pkg.ensureModule(self.gpa, module_name, pkg_root_file);
+            coord_pkg.modules.items[root_id].validation = if (has_separate_entry) .checking else self.entry_validation;
+            if (self.root_source_dir_override) |source_dir| {
+                coord_pkg.modules.items[root_id].source_dir_override = try self.gpa.dupe(u8, source_dir);
+            }
+            if (self.packages.get(pkg_name)) |queued_root_pkg| {
+                if (queued_root_pkg.kind == .platform) {
+                    coord_pkg.modules.items[root_id].explicit_root_ident_names = try self.targetConfigRootIdentNames(queued_root_pkg.targets_config);
+                }
+            }
+            coord_pkg.modules.items[root_id].depth = 0;
+            coord_pkg.root_module_id = root_id;
+            coord_pkg.remaining_modules += 1;
+            coord.total_remaining += 1;
+        }
 
         // Start workers (for multi-threaded mode)
         try coord.start();
 
         // Queue initial parse task
-        if (takeDiscoveredParse(&self.discovered_root_parse)) |parsed| {
-            try coord.enqueueDiscoveredParseTask(pkg_name, root_id, parsed);
-        } else {
-            try coord.enqueueParseTask(pkg_name, root_id);
+        if (coord_pkg.root_module_id) |root_id| {
+            if (takeDiscoveredParse(&self.discovered_root_parse)) |parsed| {
+                try coord.enqueueDiscoveredParseTask(pkg_name, root_id, parsed);
+            } else {
+                try coord.enqueueParseTask(pkg_name, root_id);
+            }
         }
 
         if (self.entry_module_abs) |entry_file| {
-            if (!std.mem.eql(u8, entry_file, pkg_root_file)) {
+            if (has_separate_entry) {
                 const entry_module_name = self.entry_module_logical_path orelse return error.Internal;
                 const entry_id = try coord_pkg.ensureModule(self.gpa, entry_module_name, entry_file);
                 const entry_module = &coord_pkg.modules.items[entry_id];
                 entry_module.validation = .explicit_roots;
-                // The build's root is the `main.roc` that supplied the
-                // packages, so the coordinator would otherwise take this
+                if (entry_is_only_root) coord_pkg.root_module_id = entry_id;
+                // Unless this file is its package's root, the build's root is
+                // the `main.roc` that supplied the packages, so the
+                // coordinator would otherwise take this
                 // file—the one the compiler was actually pointed at—for a
                 // module reached through imports, and withhold `default_app`
                 // from it. See `Coordinator.markTargetedModule`.
@@ -1485,10 +1366,9 @@ pub const BuildEnv = struct {
             const pf_pkg = self.packages.get(platform_name) orelse return error.Internal;
             std.debug.assert(pf_pkg.kind == .platform);
             if (coord.getPackage(platform_name)) |platform_coord_pkg| {
-                coord.markPlatformPackage(platform_coord_pkg.name);
                 // A selected platform that is itself the build root was
                 // already queued above; marking it is sufficient here.
-                if (!std.mem.eql(u8, platform_name, pkg_name)) {
+                if (!entry_is_only_root and !std.mem.eql(u8, platform_name, pkg_name)) {
                     const plat_module_name = base.module_path.getModuleName(pf_pkg.root_file);
                     const plat_root_id = try platform_coord_pkg.ensureModule(self.gpa, plat_module_name, pf_pkg.root_file);
                     if (platform_coord_pkg.modules.items[plat_root_id].phase == .Parse) {
@@ -1530,7 +1410,6 @@ pub const BuildEnv = struct {
     pub fn finishCheckedProgram(self: *BuildEnv) CompileDiscoveredError!void {
         const coord = self.coordinator orelse
             base.invariant("build env invariant violated: checked program finished before coordinator initialization", .{});
-        if (self.compile_time_object_cache_owner) |owner| owner.bind(owner.context, self);
         const test_modules = try self.collectProgramTestModules(self.gpa, coord);
         defer self.gpa.free(test_modules);
         coord.program_test_modules = test_modules;
@@ -1539,9 +1418,9 @@ pub const BuildEnv = struct {
             self.emitAccumulatedReportsForError();
             return err;
         };
-        self.executable_artifacts_finalized = coord.hasCheckedProgram() and !self.runtimeOutputCached();
+        self.executable_artifacts_finalized = coord.hasCheckedProgram();
 
-        if (!self.runtimeOutputCached()) try self.resolvePlatformTargetConfigConstants();
+        try self.resolvePlatformTargetConfigConstants();
 
         try self.emitCoordinatorReports();
 
@@ -1631,6 +1510,8 @@ pub const BuildEnv = struct {
         /// Source-local public declarations from a package or platform header.
         public_surface: PublicSurface = .{},
         provides_entries: std.ArrayListUnmanaged(ProvidesEntry) = .empty,
+        /// The symbol strings of a platform header's `hosted` section.
+        hosted_symbols: std.ArrayListUnmanaged([]const u8) = .empty,
         targets_config: ?targets_config_mod.TargetsConfig = null,
 
         fn deinit(self: *Package, gpa: Allocator) void {
@@ -1642,6 +1523,8 @@ pub const BuildEnv = struct {
                 freeConstSlice(gpa, entry.ffi_symbol);
             }
             self.provides_entries.deinit(gpa);
+            for (self.hosted_symbols.items) |symbol| freeConstSlice(gpa, symbol);
+            self.hosted_symbols.deinit(gpa);
             var it = self.shorthands.iterator();
             while (it.next()) |e| {
                 freeConstSlice(gpa, e.key_ptr.*);
@@ -1663,6 +1546,8 @@ pub const BuildEnv = struct {
         resolver_root: package_resolution.FetchedPackage,
         /// Platform provides entries (roc_ident -> ffi_symbol mapping)
         provides_entries: std.ArrayListUnmanaged(ProvidesEntry) = .empty,
+        /// The symbol strings of a platform header's `hosted` section.
+        hosted_symbols: std.ArrayListUnmanaged([]const u8) = .empty,
         /// Targets configuration extracted from platform header
         targets_config: ?targets_config_mod.TargetsConfig = null,
         /// The file this header was read from, parsed in full.
@@ -1678,6 +1563,8 @@ pub const BuildEnv = struct {
                 freeConstSlice(gpa, entry.ffi_symbol);
             }
             self.provides_entries.deinit(gpa);
+            for (self.hosted_symbols.items) |symbol| freeConstSlice(gpa, symbol);
+            self.hosted_symbols.deinit(gpa);
         }
     };
 
@@ -1708,12 +1595,41 @@ pub const BuildEnv = struct {
         info.public_surface = surface;
     }
 
+    /// Distinguishes mutable local headers, which watch mode records, from
+    /// immutable URL package roots.
+    const HeaderProvenance = enum { local, url };
+
+    /// Classifies the discovery root as `.url` when `root_url` names an
+    /// immutable URL bundle, and `.local` otherwise.
+    fn discoveryRootProvenance(self: *const BuildEnv) HeaderProvenance {
+        return if (self.root_url == null) .local else .url;
+    }
+
+    /// Record a local header read's consumed state before header validation can
+    /// fail, keeping the repair input on discovery failure.
+    fn observeHeaderInput(self: *BuildEnv, provenance: HeaderProvenance, path: []const u8, state: ?watch_inputs.State) Allocator.Error!void {
+        if (!self.track_watch_inputs) return;
+        switch (provenance) {
+            .url => return,
+            .local => {},
+        }
+        const consumed = state orelse
+            base.invariant("build env invariant violated: tracked local header read has no file state: {s}", .{path});
+        try observeResolutionInput(self, path, consumed);
+    }
+
     /// Read and parse `file_path` in full, then read its header. A file that
-    /// cannot be read is reported here.
-    fn parseHeaderDeps(self: *BuildEnv, file_path: []const u8) BuildError!HeaderInfo {
+    /// cannot be read is reported here. Records a local file's consumed state
+    /// before reporting read errors or validating the header.
+    fn parseHeaderDeps(self: *BuildEnv, file_path: []const u8, provenance: HeaderProvenance) BuildError!HeaderInfo {
         const file_abs = try std.fs.path.resolve(self.gpa, &.{file_path});
         defer self.gpa.free(file_abs);
         const source_read = self.readSourceFile(file_abs) catch |err| {
+            switch (err) {
+                error.OutOfMemory => {},
+                error.FileNotFound => try self.observeHeaderInput(provenance, file_abs, .missing),
+                error.AccessDenied, error.IoError, error.StreamTooLong => try self.observeHeaderInput(provenance, file_abs, .unreadable),
+            }
             const report = blk: switch (err) {
                 error.FileNotFound => {
                     var report = try Report.initWithPath(self.gpa, "File Not Found", "I could not find the file ", file_abs, ".", .fatal);
@@ -1738,7 +1654,12 @@ pub const BuildEnv = struct {
             self.sink.tryEmit();
             return err;
         };
-        return try self.headerInfo(try self.parseSource(file_abs, source_read));
+        const parsed = try self.parseSource(file_abs, source_read);
+        self.observeHeaderInput(provenance, file_abs, parsed.source_file_state) catch |err| {
+            parsed.deinit();
+            return err;
+        };
+        return try self.headerInfo(parsed);
     }
 
     /// Read the kind and dependencies from the header of `parsed`, which the
@@ -1750,7 +1671,6 @@ pub const BuildEnv = struct {
     fn headerInfo(self: *BuildEnv, parsed: DiscoveredParse) BuildError!HeaderInfo {
         errdefer parsed.deinit();
         const file_abs = parsed.path;
-        const src = parsed.module_env.common.source;
         const ast = parsed.ast;
 
         if (ast.hasErrors() and !try parse.fileHeaderIsUsable(self.gpa, ast)) {
@@ -1781,7 +1701,7 @@ pub const BuildEnv = struct {
         const file = ast.store.getFile();
         const header = ast.store.getHeader(file.header);
 
-        const resolver_root = try package_resolution.scanParsedHeader(self.gpa, file_abs, src, ast, header);
+        const resolver_root = try package_resolution.scanParsedHeader(self.gpa, file_abs, ast, header);
         var info = HeaderInfo{
             .kind = .package,
             .source_file_state = parsed.source_file_state,
@@ -1812,6 +1732,11 @@ pub const BuildEnv = struct {
                         .roc_ident = try self.gpa.dupe(u8, roc_ident),
                         .ffi_symbol = try self.gpa.dupe(u8, ffi_symbol),
                     });
+                }
+
+                for (ast.store.symbolMapEntrySlice(p.hosted)) |entry_idx| {
+                    const entry = ast.store.getSymbolMapEntry(entry_idx);
+                    try info.hosted_symbols.append(self.gpa, try self.gpa.dupe(u8, ast.resolve(entry.symbol)));
                 }
 
                 // Extract targets config from the platform AST
@@ -1862,7 +1787,7 @@ pub const BuildEnv = struct {
         errdefer allocator.free(path);
         const env = try allocator.create(ModuleEnv);
         errdefer allocator.destroy(env);
-        env.* = try ModuleEnv.init(allocator, source_read.source);
+        env.* = try ModuleEnv.initWithSourceDigest(allocator, source_read.source, source_read.digest);
         errdefer env.deinit();
         try env.initCIRFields(base.module_path.getModuleName(path));
         try env.common.calcLineStarts(allocator);
@@ -1881,12 +1806,18 @@ pub const BuildEnv = struct {
     }
 
     const SourceRead = struct {
+        /// The file's bytes with line endings normalized.
         source: []u8,
+        /// The digest of `source`. The env parsed from this read carries it,
+        /// so the coordinator's parse task and package resolution never hash
+        /// the text again.
+        digest: base.SourceDigest,
         file_state: ?watch_inputs.State,
     };
 
     /// Read a source file with the allocator the coordinator's workers use for
-    /// module sources, so its parse can be handed to the coordinator.
+    /// module sources, so its parse can be handed to the coordinator. The
+    /// source is digested here, once.
     fn readSourceFile(self: *BuildEnv, path: []const u8) (Allocator.Error || error{ FileNotFound, AccessDenied, StreamTooLong, IoError })!SourceRead {
         const allocator = Coordinator.workerAllocatorFor(self.gpa, self.mode);
         const data = self.filesystem.readFile(path, allocator) catch |err| switch (err) {
@@ -1896,17 +1827,16 @@ pub const BuildEnv = struct {
             error.IoError => return error.IoError,
             error.OutOfMemory => return error.OutOfMemory,
         };
-        const file_state: ?watch_inputs.State = if (self.track_watch_inputs) .{ .hash = watch_inputs.hashBytes(data) } else null;
-
         // Normalize line endings (CRLF -> LF) for consistent cross-platform behavior.
-        const source = base.source_utils.normalizeLineEndingsRealloc(allocator, data) catch |err| {
+        const digested = base.source_utils.normalizeAndDigest(allocator, data, self.track_watch_inputs) catch |err| {
             allocator.free(data);
             return err;
         };
 
         return .{
-            .source = source,
-            .file_state = file_state,
+            .source = digested.source,
+            .digest = digested.digest,
+            .file_state = if (digested.file_digest) |file_digest| watch_inputs.fileState(file_digest) else null,
         };
     }
 
@@ -1918,7 +1848,7 @@ pub const BuildEnv = struct {
         };
         defer self.gpa.free(data);
 
-        return .{ .hash = watch_inputs.hashBytes(data) };
+        return watch_inputs.fileState(base.SourceDigest.of(data));
     }
 
     /// Cross-platform environment variable lookup.
@@ -2142,7 +2072,8 @@ pub const BuildEnv = struct {
                 if (url_view == null)
                     self.resolvedInputState(package.root_file)
                 else
-                    .{ .hash = package.root_source_hash }
+                    // Resolution records the root digest of every URL package.
+                    .{ .hash = package.root_source_hash.? }
             else
                 null;
             try self.ensurePackage(package_keys.identity(i), kind, package.root_file, root_file_state, url_view);
@@ -2168,11 +2099,8 @@ pub const BuildEnv = struct {
             if (i == package_resolution.Resolved.root_index) continue;
             if (package.kind != .package and package.kind != .platform) continue;
 
-            var child_info = try self.parseHeaderDeps(package.root_file);
+            var child_info = try self.parseHeaderDeps(package.root_file, if (package.url == null) .local else .url);
             defer child_info.deinit(self.gpa);
-            if (self.track_watch_inputs and package.url == null) {
-                try observeResolutionInput(self, package.root_file, child_info.source_file_state.?);
-            }
             if (resolved.selected_platform_index == @as(u32, @intCast(i))) {
                 replaceDiscoveredParse(&self.discovered_platform_parse, takeDiscoveredParse(&child_info.parsed));
             }
@@ -2181,6 +2109,8 @@ pub const BuildEnv = struct {
                 if (package.kind == .platform and child_pkg.provides_entries.items.len == 0) {
                     child_pkg.provides_entries = child_info.provides_entries;
                     child_info.provides_entries = .empty; // Prevent double-free in deinit
+                    child_pkg.hosted_symbols = child_info.hosted_symbols;
+                    child_info.hosted_symbols = .empty; // Prevent double-free in deinit
                 }
                 if (package.kind == .platform and child_pkg.targets_config == null) {
                     child_pkg.targets_config = child_info.targets_config;
@@ -2619,7 +2549,7 @@ pub const BuildEnv = struct {
             try self.remapSyntheticRootDocumentElement(
                 &report.document,
                 element,
-                original_line_starts.items.items,
+                original_line_starts.items(),
             );
         }
     }
@@ -2727,17 +2657,19 @@ pub const BuildEnv = struct {
         /// Canonicalized-module cache entries this build wrote.
         canonicalized_cache_stores: u32 = 0,
 
+        /// Objects of a `.boxy` build restored from the per-module Boxy
+        /// object cache, and lowered and compiled by this build.
+        boxy_objects_restored: u32 = 0,
+        boxy_objects_built: u32 = 0,
+        /// Wasm units (a wasm link's own units, beside the native objects
+        /// compile-time evaluation runs) restored and built by this build.
+        wasm_units_restored: u32 = 0,
+        wasm_units_built: u32 = 0,
+
         /// Number of modules that were compiled (not cached)
         modules_compiled: u32 = 0,
-        /// Hits that restored inference and published current implementation artifacts.
-        inference_cache_hits: u32 = 0,
         /// Producer interface constructions, with no inference hidden in hashing.
         checking_interfaces_built: u32 = 0,
-        /// Dense owner identities explicitly bound when inference was reused.
-        checking_owner_bindings: u32 = 0,
-        checking_reference_bindings: u32 = 0,
-        checking_diagnostics_replayed: u32 = 0,
-
         /// Module compile time tracking (for non-cached modules)
         /// Time is for full module compilation: parse -> canonicalize -> type-check
         module_time_min_ns: u64 = std.math.maxInt(u64),
@@ -2747,10 +2679,64 @@ pub const BuildEnv = struct {
 
     /// Get build statistics from the coordinator
     pub fn getBuildStats(self: *BuildEnv) BuildStats {
-        if (self.coordinator) |coord| {
-            return coord.getBuildStats();
-        }
-        return .{};
+        var stats: BuildStats = if (self.coordinator) |coord| coord.getBuildStats() else .{};
+        stats.boxy_objects_restored = self.boxy_objects_restored;
+        stats.boxy_objects_built = self.boxy_objects_built;
+        stats.wasm_units_restored = self.wasm_units_restored;
+        stats.wasm_units_built = self.wasm_units_built;
+        return stats;
+    }
+
+    /// `artifact`'s object with the cache key `key`, when this compilation's
+    /// compile-time evaluation built or restored it: its bytes, its hosted
+    /// symbols, and whether it was restored.
+    pub fn boxyObjectWithKey(self: *BuildEnv, artifact: *const check.CheckedArtifact.CheckedModuleArtifact, key: @import("boxy_object_cache.zig").Key) ?BoxyKnownObject {
+        const coordinator = self.coordinator orelse return null;
+        const objects = &(coordinator.boxy_objects orelse return null);
+        const known = objects.objectWithKey(artifact, key) orelse return null;
+        return .{ .pieces = objects.piecesOf(artifact), .image = objects.imageOf(artifact), .hosted_symbols = known.object.?.hosted_symbols, .restored = known.restored };
+    }
+
+    /// Record in `digests` the exports of `artifact`'s object, which this
+    /// compilation's compile-time evaluation built or restored.
+    pub fn boxyAdoptExports(self: *BuildEnv, digests: *boxy_interface.Digests, artifact: *const check.CheckedArtifact.CheckedModuleArtifact) Allocator.Error!void {
+        const coordinator = self.coordinator orelse return;
+        const objects = &(coordinator.boxy_objects orelse return);
+        try digests.adoptExports(&objects.digests, artifact);
+    }
+
+    /// Transfer the calling contracts of objects already prepared by CTFE
+    /// before the consumer compiles its own units against those objects.
+    pub fn boxyAdoptInterfaces(self: *BuildEnv, interfaces: *eval.CompileTimeFinalization.ExportInterfaces) Allocator.Error!void {
+        const coordinator = self.coordinator orelse return;
+        const objects = &(coordinator.boxy_objects orelse return);
+        try interfaces.copyFrom(objects.interfaces);
+    }
+
+    pub const BoxyKnownObject = struct {
+        /// The object's pieces, when it was recorded with them: on a host
+        /// that loads pieces for compile-time evaluation, or for a link
+        /// that composes them (`BoxyObjectLowering.link_reads_pieces`).
+        pieces: ?*const backend.dev.UnitPieces.Pieces,
+        /// The object's unit image, owned by the compilation, for a target
+        /// that `boxy_unit.producesImage`.
+        image: ?@import("boxy_unit.zig").Image,
+        hosted_symbols: []const []const u8,
+        restored: bool,
+    };
+
+    /// Count the objects a `.boxy` build restored from and filed in the
+    /// per-module Boxy object cache (`BuildStats`).
+    pub fn recordBoxyObjects(self: *BuildEnv, restored: u32, built: u32) void {
+        self.boxy_objects_restored += restored;
+        self.boxy_objects_built += built;
+    }
+
+    /// Count the wasm units a wasm build restored from and filed in the
+    /// per-module Boxy object cache (`BuildStats`).
+    pub fn recordWasmUnits(self: *BuildEnv, restored: u32, built: u32) void {
+        self.wasm_units_restored += restored;
+        self.wasm_units_built += built;
     }
 
     pub fn freeWatchInputStates(self: *BuildEnv, inputs: []const watch_inputs.Input) void {
@@ -2783,7 +2769,7 @@ pub const BuildEnv = struct {
         source_dir: []const u8,
         env: *const ModuleEnv,
     ) Allocator.Error!void {
-        for (env.file_dependencies.items.items) |dep| {
+        for (env.file_dependencies.items()) |dep| {
             const relative_path = env.fileDependencyRelativePath(dep);
             const full_path = try std.fs.path.resolve(self.gpa, &.{ source_dir, relative_path });
             defer self.gpa.free(full_path);
@@ -2805,21 +2791,6 @@ pub const BuildEnv = struct {
             base.invariant("build env invariant violated: collectWatchInputStates called without watch input tracking enabled", .{});
         }
 
-        if (self.recorded_inputs) |recorded| {
-            const inputs = try self.gpa.alloc(watch_inputs.Input, recorded.files.len);
-            var initialized: usize = 0;
-            errdefer {
-                for (inputs[0..initialized]) |input| self.gpa.free(input.path);
-                self.gpa.free(inputs);
-            }
-            for (recorded.files, inputs) |file, *input| {
-                const path = try self.completionPath(self.gpa, file.path) orelse
-                    base.invariant("validated completion lost its input package", .{});
-                input.* = .{ .path = if (file.path.package != null) path else try self.gpa.dupe(u8, path), .state = file.state };
-                initialized += 1;
-            }
-            return inputs;
-        }
         var inputs = std.ArrayList(watch_inputs.Input).empty;
         errdefer {
             for (inputs.items) |input| self.gpa.free(input.path);
@@ -2889,7 +2860,7 @@ pub const BuildEnv = struct {
             while (coordinator_packages.next()) |pkg| {
                 for (pkg.*.modules.items) |*mod| {
                     try Owned.append(allocator, &inputs, mod.path, mod.source_file_state.?);
-                    if (mod.moduleEnv()) |env| for (env.file_dependencies.items.items) |dep| {
+                    if (mod.moduleEnv()) |env| for (env.file_dependencies.items()) |dep| {
                         const path = try std.fs.path.resolve(allocator, &.{ mod.canonicalSourceDir(), env.fileDependencyRelativePath(dep) });
                         defer allocator.free(path);
                         const state: watch_inputs.State = switch (dep.state) {
@@ -3081,7 +3052,7 @@ pub const BuildEnv = struct {
         is_app: bool,
         /// True if this is a platform sibling module (e.g., Stdout, Stderr)
         is_platform_sibling: bool,
-        /// Dependency depth from root
+        /// Dependency depth from root, or `ModuleState.unreached_depth`
         depth: u32,
         /// Platform provides entries (only populated for platform main modules)
         provides_entries: []const ProvidesEntry = &.{},
@@ -3422,6 +3393,27 @@ pub const BuildEnv = struct {
         return public_modules.toOwnedSlice(allocator);
     }
 
+    /// Every checked module of the root package, public or not.
+    pub fn getRootPackageModuleEnvs(self: *BuildEnv, allocator: Allocator) Allocator.Error![]*const ModuleEnv {
+        const root_name = self.discovered_pkg_name orelse {
+            base.invariant("build env invariant violated: root package modules requested before dependency discovery", .{});
+        };
+        const coord = self.coordinator orelse {
+            base.invariant("build env invariant violated: root package modules requested before coordinator initialization", .{});
+        };
+        const root_coord_pkg = coord.packages.get(root_name) orelse {
+            base.invariant("build env invariant violated: root coordinator package is unavailable", .{});
+        };
+
+        var envs = std.ArrayList(*const ModuleEnv).empty;
+        errdefer envs.deinit(allocator);
+        for (root_coord_pkg.modules.items) |*module_state| {
+            const checked = module_state.checkedModule() orelse continue;
+            try envs.append(allocator, checked.env);
+        }
+        return envs.toOwnedSlice(allocator);
+    }
+
     /// Return the compiled modules that belong in generated documentation.
     /// Package roots use their public modules. Platform roots additionally use
     /// their root module when the header exposes root-owned names. Callers
@@ -3578,6 +3570,18 @@ pub const BuildEnv = struct {
         return root.semanticData();
     }
 
+    /// The checked artifact of the module the command names: its root
+    /// package's root module, whatever kind of module it is.
+    pub fn rootModuleCheckedArtifact(self: *BuildEnv) ?*const check.CheckedArtifact.CheckedModuleArtifact {
+        const root_name = self.discovered_pkg_name orelse return null;
+        const coord = self.coordinator orelse return null;
+        const pkg = coord.packages.get(root_name) orelse return null;
+        const root_id = pkg.root_module_id orelse return null;
+        const root = pkg.getModule(root_id) orelse return null;
+        const semantic = root.semanticData() orelse return null;
+        return semantic.checked_artifact;
+    }
+
     /// Get the root semantic data for the platform package (convenience method).
     pub fn getPlatformSemanticData(self: *BuildEnv) ?SemanticModuleData {
         const platform_name = self.selected_platform_package_name orelse return null;
@@ -3592,8 +3596,8 @@ pub const BuildEnv = struct {
         if (self.getPlatformSemanticData()) |platform| {
             if (platform.checked_artifact) |artifact| {
                 if (artifact.checking_context_identity.platform_app_relation != null or
-                    artifact.root_requests.requests.len > 0 or
-                    artifact.provided_exports.exports.len > 0)
+                    artifact.root_requests.requests.items().len > 0 or
+                    artifact.provided_exports.exports.items().len > 0)
                 {
                     return platform;
                 }
@@ -3609,53 +3613,8 @@ pub const BuildEnv = struct {
             base.invariant("build env invariant violated: executable root has no checked artifact", .{});
     }
 
-    /// How the object cache files a module's pack: `pkg` for a module of a
-    /// package or platform that arrived as a URL bundle, written once per
-    /// package version and only ever read; `local` for a module reached by
-    /// path, rewritten on every edit.
-    pub const PackOrigin = enum { local, pkg };
-
-    /// Where the object cache files a module's packs and how.
-    pub const PackPlacement = struct {
-        origin: PackOrigin,
-        /// Digest of what stays the same across edits of the module: for a
-        /// URL package its URL, otherwise the package's root directory, plus
-        /// the module's path within it. Every version of the module's pack
-        /// files under this one directory, so an edit still finds the
-        /// previous version's entries.
-        identity: [32]u8,
-    };
-
-    /// The pack placement of the module `key` names, or null when the build
-    /// does not know the module.
-    pub fn packPlacementForArtifactKey(
-        self: *const BuildEnv,
-        key: check.CheckedArtifact.CheckedModuleArtifactKey,
-    ) ?PackPlacement {
-        const coord = self.coordinator orelse return null;
-        const location = coord.checked_artifact_index.get(key.bytes) orelse return null;
-        const pkg = self.packages.get(location.pkg.name) orelse return null;
-        const module = location.pkg.getModule(location.module_id) orelse return null;
-        var hasher = base.Sha256.init(.{});
-        if (pkg.url) |url| {
-            hasher.update("pkg\x00");
-            hasher.update(url.url);
-        } else {
-            hasher.update("local\x00");
-            hasher.update(pkg.root_dir);
-        }
-        hasher.update("\x00");
-        hasher.update(module.path);
-        return .{
-            .origin = if (pkg.url != null) .pkg else .local,
-            .identity = hasher.finalResult(),
-        };
-    }
-
     /// Every checked artifact `root_artifact` can lower against, other than
     /// itself and the builtin module: its lowering-visible modules in order.
-    /// Builtins get no pack of their own; their instantiations belong to the
-    /// pack of the module that requests them.
     pub fn collectVisibleArtifacts(
         self: *const BuildEnv,
         allocator: Allocator,
@@ -3664,13 +3623,34 @@ pub const BuildEnv = struct {
         var artifacts = std.ArrayList(*const check.CheckedArtifact.CheckedModuleArtifact).empty;
         errdefer artifacts.deinit(allocator);
         const builtin_artifact = &self.builtin_modules.checked_artifact;
-        for (root_artifact.lowering_visibility.module_ids) |key| {
+        for (root_artifact.lowering_visibility.module_ids.items()) |key| {
             if (checkedArtifactKeysEqual(key, root_artifact.key.digest())) continue;
             if (checkedArtifactKeysEqual(key, builtin_artifact.key.digest())) continue;
             const artifact = self.artifactByKey(key) orelse continue;
             try artifacts.append(allocator, artifact);
         }
         return artifacts.toOwnedSlice(allocator);
+    }
+
+    /// Register the constant store of every checked module of this build
+    /// with `index` (`Coordinator.registerConstStores`).
+    pub fn registerConstStores(self: *BuildEnv, index: *check.ConstStore.ImageIndex) Allocator.Error!void {
+        try self.builtCoordinator().registerConstStores(index);
+    }
+
+    /// The digests of every checked module of this build, its link.
+    pub fn boxyLinkDigests(self: *BuildEnv) Allocator.Error!boxy_interface.Digests {
+        return self.builtCoordinator().boxyLinkDigests();
+    }
+
+    /// The modules whose units `artifact`'s unit waits for
+    /// (`Coordinator.unitDependencyKeys`). The caller owns the result.
+    pub fn unitDependencyKeys(
+        self: *BuildEnv,
+        allocator: Allocator,
+        artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
+    ) Allocator.Error![]const [32]u8 {
+        return self.builtCoordinator().unitDependencyKeys(allocator, artifact);
     }
 
     /// Collect published checked artifacts available to post-check lowering.
@@ -3836,7 +3816,7 @@ pub const BuildEnv = struct {
                         );
                         const region_info = base.RegionInfo.position(
                             original_source,
-                            line_starts.items.items,
+                            line_starts.items(),
                             mapped_region.start.offset,
                             mapped_region.end.offset,
                         ) catch |err| base.invariant(
@@ -3850,7 +3830,7 @@ pub const BuildEnv = struct {
                             .warning_highlight,
                             owned_path,
                             original_source,
-                            line_starts.items.items,
+                            line_starts.items(),
                         );
                         return;
                     }
@@ -3890,22 +3870,25 @@ pub const BuildEnv = struct {
         regions: *std.ArrayList(base.Region),
         statement_idx: CIR.Statement.Idx,
     ) Allocator.Error!void {
-        switch (env.store.getStatement(statement_idx)) {
-            inline .s_decl, .s_var, .s_reassign, .s_expr => |stmt| try collectDbgRegionsInExpr(allocator, env, regions, stmt.expr),
+        switch (env.store.statementKind(statement_idx)) {
+            inline .s_decl, .s_var, .s_reassign, .s_expr => |kind| try collectDbgRegionsInExpr(allocator, env, regions, @field(env.store.statementView(statement_idx), @tagName(kind)).get(.expr)),
             .s_expect => {},
-            .s_dbg => |stmt| {
+            .s_dbg => {
+                const stmt = env.store.statementView(statement_idx).s_dbg.decode();
                 try regions.append(allocator, env.store.getStatementRegion(statement_idx));
                 try collectDbgRegionsInExpr(allocator, env, regions, stmt.expr);
             },
-            .s_for => |stmt| {
+            .s_for => {
+                const stmt = env.store.statementView(statement_idx).s_for.decode();
                 try collectDbgRegionsInExpr(allocator, env, regions, stmt.expr);
                 try collectDbgRegionsInExpr(allocator, env, regions, stmt.body);
             },
-            inline .s_while, .s_infinite_loop, .s_breakable_loop => |stmt| {
+            inline .s_while, .s_infinite_loop, .s_breakable_loop => |kind| {
+                const stmt = @field(env.store.statementView(statement_idx), @tagName(kind)).decode();
                 try collectDbgRegionsInExpr(allocator, env, regions, stmt.cond);
                 try collectDbgRegionsInExpr(allocator, env, regions, stmt.body);
             },
-            .s_return => |stmt| try collectDbgRegionsInExpr(allocator, env, regions, stmt.expr),
+            .s_return => try collectDbgRegionsInExpr(allocator, env, regions, env.store.statementView(statement_idx).s_return.get(.expr)),
             .s_crash,
             .s_var_uninitialized,
             .s_break,
@@ -3937,24 +3920,27 @@ pub const BuildEnv = struct {
         regions: *std.ArrayList(base.Region),
         expr_idx: CIR.Expr.Idx,
     ) Allocator.Error!void {
-        switch (env.store.getExpr(expr_idx)) {
-            .e_str => |str| try collectDbgRegionsInExprSpan(allocator, env, regions, str.span),
-            .e_list => |list| try collectDbgRegionsInExprSpan(allocator, env, regions, list.elems),
-            .e_tuple => |tuple| try collectDbgRegionsInExprSpan(allocator, env, regions, tuple.elems),
-            .e_record => |record| {
+        switch (env.store.exprKind(expr_idx)) {
+            .e_str => try collectDbgRegionsInExprSpan(allocator, env, regions, env.store.exprView(expr_idx).e_str.get(.span)),
+            .e_list => try collectDbgRegionsInExprSpan(allocator, env, regions, env.store.exprView(expr_idx).e_list.get(.elems)),
+            .e_tuple => try collectDbgRegionsInExprSpan(allocator, env, regions, env.store.exprView(expr_idx).e_tuple.get(.elems)),
+            .e_record => {
+                const record = env.store.exprView(expr_idx).e_record.decode();
                 if (record.ext) |ext| try collectDbgRegionsInExpr(allocator, env, regions, ext);
                 for (env.store.sliceRecordFields(record.fields)) |field_idx| {
                     try collectDbgRegionsInExpr(allocator, env, regions, env.store.getRecordField(field_idx).value);
                 }
             },
-            .e_block => |block| {
+            .e_block => {
+                const block = env.store.exprView(expr_idx).e_block.decode();
                 var offset: usize = 0;
                 while (offset < block.stmts.span.len) : (offset += 1) {
                     try collectDbgRegionsInStatement(allocator, env, regions, env.store.statementAt(block.stmts, offset));
                 }
                 try collectDbgRegionsInExpr(allocator, env, regions, block.final_expr);
             },
-            .e_if => |if_expr| {
+            .e_if => {
+                const if_expr = env.store.exprView(expr_idx).e_if.decode();
                 for (env.store.sliceIfBranches(if_expr.branches)) |branch_idx| {
                     const branch = env.store.getIfBranch(branch_idx);
                     try collectDbgRegionsInExpr(allocator, env, regions, branch.cond);
@@ -3962,7 +3948,8 @@ pub const BuildEnv = struct {
                 }
                 try collectDbgRegionsInExpr(allocator, env, regions, if_expr.final_else);
             },
-            .e_match => |match_expr| {
+            .e_match => {
+                const match_expr = env.store.exprView(expr_idx).e_match.decode();
                 try collectDbgRegionsInExpr(allocator, env, regions, match_expr.cond);
                 for (env.store.sliceMatchBranches(match_expr.branches)) |branch_idx| {
                     const branch = env.store.getMatchBranch(branch_idx);
@@ -3970,56 +3957,65 @@ pub const BuildEnv = struct {
                     try collectDbgRegionsInExpr(allocator, env, regions, branch.value);
                 }
             },
-            .e_call => |call| {
+            .e_call => {
+                const call = env.store.exprView(expr_idx).e_call.decode();
                 try collectDbgRegionsInExpr(allocator, env, regions, call.func);
                 try collectDbgRegionsInExprSpan(allocator, env, regions, call.args);
             },
-            .e_lambda => |lambda| try collectDbgRegionsInExpr(allocator, env, regions, lambda.body),
-            .e_closure => |closure| try collectDbgRegionsInExpr(allocator, env, regions, closure.lambda_idx),
-            .e_nominal => |nominal| try collectDbgRegionsInExpr(allocator, env, regions, nominal.backing_expr),
-            .e_nominal_external => |nominal| try collectDbgRegionsInExpr(allocator, env, regions, nominal.backing_expr),
-            .e_binop => |binop| {
+            .e_lambda => try collectDbgRegionsInExpr(allocator, env, regions, env.store.exprView(expr_idx).e_lambda.get(.body)),
+            .e_closure => try collectDbgRegionsInExpr(allocator, env, regions, env.store.exprView(expr_idx).e_closure.get(.lambda_idx)),
+            .e_nominal => try collectDbgRegionsInExpr(allocator, env, regions, env.store.exprView(expr_idx).e_nominal.get(.backing_expr)),
+            .e_nominal_external => try collectDbgRegionsInExpr(allocator, env, regions, env.store.exprView(expr_idx).e_nominal_external.get(.backing_expr)),
+            .e_binop => {
+                const binop = env.store.exprView(expr_idx).e_binop.decode();
                 try collectDbgRegionsInExpr(allocator, env, regions, binop.lhs);
                 try collectDbgRegionsInExpr(allocator, env, regions, binop.rhs);
             },
-            .e_unary_minus => |unary| try collectDbgRegionsInExpr(allocator, env, regions, unary.expr),
-            .e_field_access => |field| try collectDbgRegionsInExpr(allocator, env, regions, field.receiver),
-            inline .e_method_call, .e_dispatch_call => |call| {
+            .e_unary_minus => try collectDbgRegionsInExpr(allocator, env, regions, env.store.exprView(expr_idx).e_unary_minus.get(.expr)),
+            .e_field_access => try collectDbgRegionsInExpr(allocator, env, regions, env.store.exprView(expr_idx).e_field_access.get(.receiver)),
+            inline .e_method_call, .e_dispatch_call => |kind| {
+                const call = @field(env.store.exprView(expr_idx), @tagName(kind)).decode();
                 try collectDbgRegionsInExpr(allocator, env, regions, call.receiver);
                 try collectDbgRegionsInExprSpan(allocator, env, regions, call.args);
             },
-            .e_interpolation => |interpolation| {
+            .e_interpolation => {
+                const interpolation = env.store.exprView(expr_idx).e_interpolation.decode();
                 try collectDbgRegionsInExpr(allocator, env, regions, interpolation.first);
                 try collectDbgRegionsInExprSpan(allocator, env, regions, interpolation.parts);
             },
-            .e_structural_eq => |eq| {
+            .e_structural_eq => {
+                const eq = env.store.exprView(expr_idx).e_structural_eq.decode();
                 try collectDbgRegionsInExpr(allocator, env, regions, eq.lhs);
                 try collectDbgRegionsInExpr(allocator, env, regions, eq.rhs);
             },
-            .e_structural_hash => |hash| {
+            .e_structural_hash => {
+                const hash = env.store.exprView(expr_idx).e_structural_hash.decode();
                 try collectDbgRegionsInExpr(allocator, env, regions, hash.value);
                 try collectDbgRegionsInExpr(allocator, env, regions, hash.hasher);
             },
-            .e_method_eq => |eq| {
+            .e_method_eq => {
+                const eq = env.store.exprView(expr_idx).e_method_eq.decode();
                 try collectDbgRegionsInExpr(allocator, env, regions, eq.lhs);
                 try collectDbgRegionsInExpr(allocator, env, regions, eq.rhs);
             },
-            .e_type_method_call => |call| try collectDbgRegionsInExprSpan(allocator, env, regions, call.args),
-            .e_type_dispatch_call => |call| try collectDbgRegionsInExprSpan(allocator, env, regions, call.args),
-            .e_tuple_access => |access| try collectDbgRegionsInExpr(allocator, env, regions, access.tuple),
-            .e_dbg => |dbg| {
+            .e_type_method_call => try collectDbgRegionsInExprSpan(allocator, env, regions, env.store.exprView(expr_idx).e_type_method_call.get(.args)),
+            .e_type_dispatch_call => try collectDbgRegionsInExprSpan(allocator, env, regions, env.store.exprView(expr_idx).e_type_dispatch_call.get(.args)),
+            .e_tuple_access => try collectDbgRegionsInExpr(allocator, env, regions, env.store.exprView(expr_idx).e_tuple_access.get(.tuple)),
+            .e_dbg => {
+                const dbg = env.store.exprView(expr_idx).e_dbg.decode();
                 try regions.append(allocator, env.store.getExprRegion(expr_idx));
                 try collectDbgRegionsInExpr(allocator, env, regions, dbg.expr);
             },
-            .e_expect_err => |expect_err| try collectDbgRegionsInExpr(allocator, env, regions, expect_err.expr),
+            .e_expect_err => try collectDbgRegionsInExpr(allocator, env, regions, env.store.exprView(expr_idx).e_expect_err.get(.expr)),
             .e_expect => {},
-            .e_return => |ret| try collectDbgRegionsInExpr(allocator, env, regions, ret.expr),
-            .e_for => |for_expr| {
+            .e_return => try collectDbgRegionsInExpr(allocator, env, regions, env.store.exprView(expr_idx).e_return.get(.expr)),
+            .e_for => {
+                const for_expr = env.store.exprView(expr_idx).e_for.decode();
                 try collectDbgRegionsInExpr(allocator, env, regions, for_expr.expr);
                 try collectDbgRegionsInExpr(allocator, env, regions, for_expr.body);
             },
-            .e_run_low_level => |run| try collectDbgRegionsInExprSpan(allocator, env, regions, run.args),
-            .e_tag => |tag| try collectDbgRegionsInExprSpan(allocator, env, regions, tag.args),
+            .e_run_low_level => try collectDbgRegionsInExprSpan(allocator, env, regions, env.store.exprView(expr_idx).e_run_low_level.get(.args)),
+            .e_tag => try collectDbgRegionsInExprSpan(allocator, env, regions, env.store.exprView(expr_idx).e_tag.get(.args)),
             .e_num,
             .e_frac_f32,
             .e_frac_f64,
@@ -4069,11 +4065,11 @@ test "ROC-12252 early source failure exports consumed inputs without pending mod
     defer allocator.free(missing_path);
     const pending_path = try std.fs.path.join(allocator, &.{ cwd, "Pending.roc" });
     defer allocator.free(pending_path);
-    var env = try BuildEnv.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, testing.io);
+    var env = try BuildEnv.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, testing.io, .lss);
     defer env.deinit();
     env.setWatchInputTracking(true);
     const coord = try allocator.create(Coordinator);
-    coord.* = try Coordinator.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), env.builtin_modules, build_options.compiler_compatibility_id, null, env.filesystem);
+    coord.* = try Coordinator.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), env.builtin_modules, build_options.compiler_compatibility_id, null, env.filesystem, .lss);
     env.coordinator = coord;
     coord.setWatchInputTracking(true);
     const pkg = try coord.ensurePackage("pkg", cwd);
@@ -4106,7 +4102,7 @@ test "ROC-12252 local resolution failure exports repair inputs" {
     const dep = try std.fs.path.join(allocator, &.{ cwd, "missing", "main.roc" });
     defer allocator.free(dep);
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "main.roc", .data = "package [] { dep: \"./missing/main.roc\" }\n" });
-    var env = try BuildEnv.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, testing.io);
+    var env = try BuildEnv.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, testing.io, .lss);
     defer env.deinit();
     env.setWatchInputTracking(true);
     try testing.expectError(error.InvalidDependency, env.discoverDependencies(main));
@@ -4137,7 +4133,7 @@ test "ROC-12252 invalid local package and platform export raw repair states" {
         const invalid = "package [\r\n";
         try tmp.dir.writeFile(testing.io, .{ .sub_path = "main.roc", .data = source });
         try tmp.dir.writeFile(testing.io, .{ .sub_path = "dep.roc", .data = invalid });
-        var env = try BuildEnv.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, testing.io);
+        var env = try BuildEnv.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, testing.io, .lss);
         defer env.deinit();
         env.setWatchInputTracking(true);
         try testing.expectError(error.InvalidDependency, env.discoverDependencies(main));
@@ -4146,7 +4142,7 @@ test "ROC-12252 invalid local package and platform export raw repair states" {
         var found = false;
         for (inputs) |input| {
             if (std.mem.eql(u8, input.path, dep)) {
-                try testing.expect(std.meta.eql(input.state, watch_inputs.State{ .hash = watch_inputs.hashBytes(invalid) }));
+                try testing.expect(std.meta.eql(input.state, watch_inputs.fileState(base.SourceDigest.of(invalid))));
                 found = true;
             }
         }
@@ -4179,7 +4175,7 @@ test "ROC-12252 resolved header mutation preserves consumed provenance" {
         }
     };
     var mutation = Mutation{ .dir = tmp.dir };
-    var env = try BuildEnv.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, testing.io);
+    var env = try BuildEnv.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, testing.io, .lss);
     defer env.deinit();
     env.setWatchInputTracking(true);
     env.after_resolution = .{ .ctx = &mutation, .call = Mutation.call };
@@ -4191,20 +4187,183 @@ test "ROC-12252 resolved header mutation preserves consumed provenance" {
     var saw_after = false;
     for (inputs) |input| {
         if (!std.mem.eql(u8, input.path, dep)) continue;
-        saw_before = saw_before or std.meta.eql(input.state, watch_inputs.State{ .hash = watch_inputs.hashBytes(before) });
-        saw_after = saw_after or std.meta.eql(input.state, watch_inputs.State{ .hash = watch_inputs.hashBytes(after) });
+        saw_before = saw_before or std.meta.eql(input.state, watch_inputs.fileState(base.SourceDigest.of(before)));
+        saw_after = saw_after or std.meta.eql(input.state, watch_inputs.fileState(base.SourceDigest.of(after)));
     }
     try testing.expect(saw_before);
     try testing.expect(saw_after);
 }
 
-test "ROC-12252 conflicting consumed states are retained" {
+fn expectRecordedWatchInput(env: *BuildEnv, path: []const u8, expected: watch_inputs.State) !void {
+    const inputs = try env.collectWatchInputStates();
+    defer env.freeWatchInputStates(inputs);
+    for (inputs) |input| {
+        if (std.mem.eql(u8, input.path, path) and std.meta.eql(input.state, expected)) return;
+    }
+    return error.MissingRepairInput;
+}
+
+test "ROC-12252 selected owner with invalid header retains consumed state" {
     const testing = std.testing;
-    var env = try BuildEnv.init(testing.allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), "/", testing.io);
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
+    defer allocator.free(cwd);
+    const main = try std.fs.path.join(allocator, &.{ cwd, "main.roc" });
+    defer allocator.free(main);
+    const helper = try std.fs.path.join(allocator, &.{ cwd, "Helper.roc" });
+    defer allocator.free(helper);
+    const broken = "package [\r\n";
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "main.roc", .data = broken });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "Helper.roc", .data = "module [x]\nx = 1\n" });
+    // Cover both ancestor-walk discovery and an explicit preferred main.
+    for ([_]?[]const u8{ null, main }) |preferred| {
+        var env = try BuildEnv.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, testing.io, .lss);
+        defer env.deinit();
+        env.setWatchInputTracking(true);
+        try testing.expectError(error.UnsupportedHeader, env.discoverResolvingMain(helper, preferred));
+        try expectRecordedWatchInput(&env, main, watch_inputs.fileState(base.SourceDigest.of(broken)));
+    }
+}
+
+test "ROC-12252 missing preferred owner records missing state" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
+    defer allocator.free(cwd);
+    const main = try std.fs.path.join(allocator, &.{ cwd, "main.roc" });
+    defer allocator.free(main);
+    const helper = try std.fs.path.join(allocator, &.{ cwd, "Helper.roc" });
+    defer allocator.free(helper);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "Helper.roc", .data = "module [x]\nx = 1\n" });
+    var env = try BuildEnv.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, testing.io, .lss);
     defer env.deinit();
     env.setWatchInputTracking(true);
-    const before: watch_inputs.State = .{ .hash = watch_inputs.hashBytes("before\r\n") };
-    const after: watch_inputs.State = .{ .hash = watch_inputs.hashBytes("after\n") };
+    try testing.expectError(error.FileNotFound, env.discoverResolvingMain(helper, main));
+    try expectRecordedWatchInput(&env, main, .missing);
+}
+
+test "ROC-12252 rejected absolute platform path retains root consumed state" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
+    defer allocator.free(cwd);
+    const main = try std.fs.path.join(allocator, &.{ cwd, "main.roc" });
+    defer allocator.free(main);
+    const source = "app [main] { pf: platform \"/abs/platform.roc\" }\nmain = 1\n";
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "main.roc", .data = source });
+    var env = try BuildEnv.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, testing.io, .lss);
+    defer env.deinit();
+    env.setWatchInputTracking(true);
+    try testing.expectError(error.InvalidDependency, env.discoverDependencies(main));
+    try expectRecordedWatchInput(&env, main, watch_inputs.fileState(base.SourceDigest.of(source)));
+}
+
+test "ROC-12252 materialization header failure retains both consumed states" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
+    defer allocator.free(cwd);
+    const main = try std.fs.path.join(allocator, &.{ cwd, "main.roc" });
+    defer allocator.free(main);
+    const dep = try std.fs.path.join(allocator, &.{ cwd, "dep.roc" });
+    defer allocator.free(dep);
+    const valid = "package [] {}\n";
+    const invalid = "package [\n";
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "main.roc", .data = "package [] { dep: \"./dep.roc\" }\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "dep.roc", .data = valid });
+    const Mutation = struct {
+        dir: std.Io.Dir,
+        data: ?[]const u8,
+        failed: bool = false,
+        fn call(ctx: *anyopaque) Allocator.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.data) |data| {
+                self.dir.writeFile(testing.io, .{ .sub_path = "dep.roc", .data = data }) catch {
+                    self.failed = true;
+                };
+            } else {
+                self.dir.deleteFile(testing.io, "dep.roc") catch {
+                    self.failed = true;
+                };
+            }
+        }
+    };
+    // Mutate or delete `dep.roc` after resolution so materialization rereads a
+    // broken or missing header.
+    for ([_]?[]const u8{ invalid, null }) |replacement| {
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "dep.roc", .data = valid });
+        var mutation = Mutation{ .dir = tmp.dir, .data = replacement };
+        var env = try BuildEnv.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, testing.io, .lss);
+        defer env.deinit();
+        env.setWatchInputTracking(true);
+        env.after_resolution = .{ .ctx = &mutation, .call = Mutation.call };
+        const result = env.discoverDependencies(main);
+        try testing.expect(!mutation.failed);
+        if (replacement) |_| {
+            try testing.expectError(error.UnsupportedHeader, result);
+            try expectRecordedWatchInput(&env, dep, watch_inputs.fileState(base.SourceDigest.of(invalid)));
+        } else {
+            try testing.expectError(error.FileNotFound, result);
+            try expectRecordedWatchInput(&env, dep, .missing);
+        }
+        try expectRecordedWatchInput(&env, dep, watch_inputs.fileState(base.SourceDigest.of(valid)));
+    }
+}
+
+test "ROC-12252 negative workspace-owner probe records no watch input" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "sub", .default_dir);
+    const sub = try tmp.dir.realPathFileAlloc(testing.io, "sub", allocator);
+    defer allocator.free(sub);
+    const helper = try std.fs.path.join(allocator, &.{ sub, "Helper.roc" });
+    defer allocator.free(helper);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "sub/Helper.roc", .data = "module [x]\nx = 1\n" });
+    var env = try BuildEnv.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), sub, testing.io, .lss);
+    defer env.deinit();
+    env.setWatchInputTracking(true);
+    try env.discoverResolvingMain(helper, null);
+    const inputs = try env.collectWatchInputStates();
+    defer env.freeWatchInputStates(inputs);
+    for (inputs) |input| {
+        try testing.expect(std.mem.eql(u8, std.fs.path.basename(input.path), "Helper.roc"));
+    }
+}
+
+test "ROC-12252 untracked dependency resolution records no local root inputs" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
+    defer allocator.free(cwd);
+    const main = try std.fs.path.join(allocator, &.{ cwd, "main.roc" });
+    defer allocator.free(main);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "main.roc", .data = "package [] { dep: \"./dep.roc\" }\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "dep.roc", .data = "package [] {}\r\n" });
+    var env = try BuildEnv.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, testing.io, .lss);
+    defer env.deinit();
+    try env.discoverDependencies(main);
+    try testing.expectEqual(@as(usize, 0), env.resolution_inputs.items.len);
+}
+
+test "ROC-12252 conflicting consumed states are retained" {
+    const testing = std.testing;
+    var env = try BuildEnv.init(testing.allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), "/", testing.io, .lss);
+    defer env.deinit();
+    env.setWatchInputTracking(true);
+    const before = watch_inputs.fileState(base.SourceDigest.of("before\r\n"));
+    const after = watch_inputs.fileState(base.SourceDigest.of("after\n"));
     try BuildEnv.observeResolutionInput(&env, "/pkg/main.roc", before);
     try BuildEnv.observeResolutionInput(&env, "/pkg/main.roc", after);
     try BuildEnv.observeResolutionInput(&env, "/pkg/main.roc", before);
@@ -4213,6 +4372,97 @@ test "ROC-12252 conflicting consumed states are retained" {
     try testing.expectEqual(@as(usize, 2), inputs.len);
     try testing.expect(std.meta.eql(before, inputs[0].state));
     try testing.expect(std.meta.eql(after, inputs[1].state));
+}
+
+test "BuildEnv coordinator initialization releases every failed allocation" {
+    var builtins = try BuiltinModules.init(std.testing.allocator, std.testing.io);
+    defer builtins.deinit();
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(allocator: Allocator, borrowed: *BuiltinModules) Allocator.Error!void {
+            var env = BuildEnv.initBorrowingBuiltinModules(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), ".", std.testing.io, borrowed, .lss);
+            defer env.deinit();
+            try env.initCoordinator();
+        }
+    }.run, .{&builtins});
+}
+
+test "hosted library slots agree with the checked platform for aliased nested targets" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "platform", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "app.roc", .data =
+        \\app [main!] { pf: platform "./platform/main.roc" }
+        \\main! = || {}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "platform/Device.roc", .data =
+        \\Device := [].{
+        \\    number = |_| 42
+        \\    Port := [].{
+        \\        read! : {} => U8
+        \\    }
+        \\    write! : U8 => {}
+        \\}
+    });
+    const app = try tmp.dir.realPathFileAlloc(io, "app.roc", gpa);
+    defer gpa.free(app);
+    try tmp.dir.writeFile(io, .{ .sub_path = "Probe.roc", .data =
+        \\import pf.Device
+        \\expect Device.number({}) == 42
+    });
+    const probe = try tmp.dir.realPathFileAlloc(io, "Probe.roc", gpa);
+    defer gpa.free(probe);
+    const cwd = std.fs.path.dirname(app).?;
+    var builtins = try BuiltinModules.init(gpa, io);
+    defer builtins.deinit();
+
+    const read = "\"roc_in\": Driver.Port.read!";
+    const write = "\"roc_out\": Driver.write!";
+    for ([_][]const u8{ read ++ ", " ++ write, write ++ ", " ++ read }, 0..) |entries, pass| {
+        const platform = try std.fmt.allocPrint(gpa,
+            \\platform ""
+            \\    requires {{ main! : () => {{}} }}
+            \\    exposes [Driver as Device]
+            \\    packages {{}}
+            \\    provides {{ "roc_main": entry! }}
+            \\    hosted {{ {s} }}
+            \\
+            \\import Device as Driver
+            \\entry! = main!
+        , .{entries});
+        defer gpa.free(platform);
+        try tmp.dir.writeFile(io, .{ .sub_path = "platform/main.roc", .data = platform });
+        var env = BuildEnv.initBorrowingBuiltinModules(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, io, &builtins, .boxy);
+        defer env.deinit();
+        try env.discoverDependencies(app);
+        try env.compileDiscovered();
+        const coord = env.coordinator.?;
+        try std.testing.expect(!coord.hasUserErrors());
+        const pkg = coord.getPackage(env.selected_platform_package_name.?).?;
+        const device = pkg.getModule(pkg.getModuleId("Device").?).?.checkedArtifact().?;
+        const checked_platform = env.getPlatformSemanticData().?.checked_artifact.?;
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const expected = try @import("boxy_unit.zig").checkedHostedBindings(arena.allocator(), device, check.CheckedArtifact.importedView(checked_platform));
+        var module_env = BuildEnv.initBorrowingBuiltinModules(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, io, &builtins, .boxy);
+        defer module_env.deinit();
+        module_env.setEntryClosureOnly(true);
+        try module_env.buildResolvingMain(probe, app);
+        const module_coord = module_env.coordinator.?;
+        try std.testing.expect(!module_coord.hasUserErrors());
+        try std.testing.expect(module_env.getPlatformSemanticData() == null);
+        const module_pkg = module_coord.getPackage(module_env.selected_platform_package_name.?).?;
+        const module_device = module_pkg.getModule(module_pkg.getModuleId("Device").?).?.checkedArtifact().?;
+        const actual = (try module_coord.libraryHostedBindings(module_device, arena.allocator())).?;
+        try std.testing.expectEqual(@as(usize, 2), expected.len);
+        try std.testing.expectEqual(expected.len, actual.len);
+        for (expected, actual, 0..) |canonical, slot, index| {
+            try std.testing.expectEqualStrings(if (pass == index) "roc_in" else "roc_out", slot.symbol);
+            try std.testing.expectEqual(index, slot.dispatch_index);
+            try std.testing.expectEqualDeep(canonical, slot);
+        }
+    }
 }
 
 test "BuildEnv collectWatchInputStates includes package root state" {
@@ -4229,6 +4479,7 @@ test "BuildEnv collectWatchInputStates includes package root state" {
         roc_target.RocTarget.detectNative(),
         cwd,
         testing.io,
+        .lss,
     );
     defer env.deinit();
     env.setWatchInputTracking(true);
@@ -4285,6 +4536,7 @@ test "BuildEnv collectWatchInputStates resolves file dependencies from module so
         roc_target.RocTarget.detectNative(),
         tmp_root,
         testing.io,
+        .lss,
     );
     defer env.deinit();
     env.setWatchInputTracking(true);
@@ -4308,6 +4560,7 @@ test "BuildEnv collectWatchInputStates resolves file dependencies from module so
         build_options.compiler_compatibility_id,
         null,
         env.filesystem,
+        .lss,
     );
     coord.setWatchInputTracking(true);
     env.coordinator = coord;
@@ -4367,14 +4620,15 @@ test "BuildEnv header watch state hashes raw CRLF source bytes" {
         roc_target.RocTarget.detectNative(),
         tmp_root,
         testing.io,
+        .lss,
     );
     defer env.deinit();
     env.setWatchInputTracking(true);
 
-    var header_info = try env.parseHeaderDeps(main_path);
+    var header_info = try env.parseHeaderDeps(main_path, .local);
     defer header_info.deinit(allocator);
 
-    const expected_hash = watch_inputs.hashBytes(source);
+    const expected_hash = base.SourceDigest.of(source).bytes;
     switch (header_info.source_file_state orelse return error.ExpectedWatchInputState) {
         .hash => |hash| try testing.expectEqualSlices(u8, &expected_hash, &hash),
         .missing, .unreadable => try testing.expect(false),
@@ -4418,7 +4672,7 @@ pub const OrderedSink = struct {
     const Entry = struct {
         pkg_name: []const u8, // borrowed from BuildEnv.packages
         module_name: []const u8, // borrowed from Coordinator module state
-        depth: u32, // min dependency depth
+        depth: u32, // min dependency depth, or `ModuleState.unreached_depth`
         reports: std.array_list.Managed(Report), // zero or more reports for this module
         ready: bool,
         emitted: bool,
@@ -4569,7 +4823,7 @@ pub const OrderedSink = struct {
             try self.entries.append(.{
                 .pkg_name = pkg_name,
                 .module_name = module_name,
-                .depth = std.math.maxInt(u32),
+                .depth = coordinator_mod.ModuleState.unreached_depth,
                 .reports = reports_list,
                 .ready = false,
                 .emitted = false,
@@ -4799,6 +5053,7 @@ test "discoverDependencies rejects absolute platform spec with Absolute Platform
         roc_target.RocTarget.detectNative(),
         tmp_root,
         testing.io,
+        .lss,
     );
     defer env.deinit();
 
@@ -4915,66 +5170,4 @@ test "findModuleByQualifiedNameInPackage strictly preserves shorthand identity a
     coord.app_package_name = "app";
     const null_pkg_res = env.findModuleByQualifiedNameInPackage(null, "dep.RealModule");
     try std.testing.expect(null_pkg_res == null);
-}
-
-test "completed input validation hashes contents and checks resolution without a coordinator" {
-    const testing = std.testing;
-    var arena = base.SingleThreadArena.init(testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
-    const path = try std.fs.path.join(allocator, &.{ root, "input.bin" });
-    var env = try BuildEnv.init(testing.allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), root, testing.io);
-    defer env.deinit();
-    const inputs = completed_compilation.Inputs{
-        .resolution = @splat(1),
-        .files = &.{.{ .path = .{ .path = path }, .state = .{ .hash = watch_inputs.hashBytes("abc") } }},
-        .path_checks = &.{},
-        .directories = &.{.{ .path = .{ .path = root }, .entries = &.{.{ .path = path }} }},
-        .module_paths = &.{},
-    };
-    var bytes: u64 = 0;
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "input.bin", .data = "abc" });
-    try testing.expect(try env.validateCompletionInputs(allocator, inputs, @splat(1), &bytes));
-    try testing.expectEqual(@as(u64, 3), bytes);
-    try testing.expect(env.coordinator == null);
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "unrelated-output", .data = "output" });
-    try testing.expect(try env.validateCompletionInputs(allocator, inputs, @splat(1), &bytes));
-    try testing.expect(!try env.validateCompletionInputs(allocator, inputs, @splat(2), &bytes));
-    // Equal size and a readable path are insufficient evidence of freshness.
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "input.bin", .data = "xyz" });
-    try testing.expect(!try env.validateCompletionInputs(allocator, inputs, @splat(1), &bytes));
-    try tmp.dir.deleteFile(testing.io, "input.bin");
-    try testing.expect(!try env.validateCompletionInputs(allocator, inputs, @splat(1), &bytes));
-}
-
-test "completed input validation rejects changed symlink identity with identical contents" {
-    const testing = std.testing;
-    var arena = base.SingleThreadArena.init(testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "first.roc", .data = "same" });
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "second.roc", .data = "same" });
-    tmp.dir.symLink(testing.io, "first.roc", "Import.roc", .{}) catch return error.SkipZigTest;
-    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
-    const path = try std.fs.path.join(allocator, &.{ root, "Import.roc" });
-    const canonical = try tmp.dir.realPathFileAlloc(testing.io, "Import.roc", allocator);
-    var env = try BuildEnv.init(testing.allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), root, testing.io);
-    defer env.deinit();
-    const inputs = completed_compilation.Inputs{
-        .resolution = @splat(1),
-        .files = &.{.{ .path = .{ .path = path }, .state = .{ .hash = watch_inputs.hashBytes("same") } }},
-        .path_checks = &.{.{ .path = .{ .path = path }, .canonical = .{ .path = canonical } }},
-        .directories = &.{},
-        .module_paths = &.{},
-    };
-    var bytes: u64 = 0;
-    try testing.expect(try env.validateCompletionInputs(allocator, inputs, @splat(1), &bytes));
-    try tmp.dir.deleteFile(testing.io, "Import.roc");
-    try tmp.dir.symLink(testing.io, "second.roc", "Import.roc", .{});
-    try testing.expect(!try env.validateCompletionInputs(allocator, inputs, @splat(1), &bytes));
 }

@@ -37,7 +37,7 @@ pub const roc_shim_hosted_fns_table = "roc_shim_hosted_fns_table";
 /// machine-code shim can resolve a hosted symbol by name.
 pub const roc_shim_hosted_names = "roc_shim_hosted_names";
 /// The C-ABI entries of the object-cache objects linked into a `roc run`
-/// host executable (`ProcIdentity.writeCAbiEntryName`), defined by the
+/// host executable (a fixed C-ABI entry symbol), defined by the
 /// generated platform shim module, so the machine-code shim can resolve an
 /// image's call to a package procedure by name.
 pub const roc_shim_package_fns = "roc_shim_package_fns";
@@ -65,6 +65,8 @@ pub const in_process_recorder_set = [_][:0]const u8{
 pub const roc_shim_default_main = "roc_shim_default_main";
 /// The default platform's pre-main runtime initialization hook.
 pub const roc_default_runtime_init = "roc_default_runtime_init";
+/// Self-relocation shared by the compiler-owned Linux process entrypoints.
+pub const roc_default_linux_relocate = "roc_default_linux_relocate";
 /// The synthetic default platform's exported Roc entrypoint.
 pub const roc_default_start_main = "roc_default_start_main";
 /// The default platform's process-exit hosted function.

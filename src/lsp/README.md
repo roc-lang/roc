@@ -56,16 +56,20 @@ other documents' checks. Dependency refresh also invalidates checked-feature
 results, such as hover and semantic tokens, even when the target text is unchanged.
 
 An open document's own buffer diagnostics take precedence over saved-file reports
-from importers, including when its own result is empty. While a new buffer result
-is pending, disk reports do not replace it. For closed dependencies, diagnostics
+from importers, including when its own result is empty. An open document never
+receives saved-file reports from importers. While an open document's check is
+pending, the server publishes nothing for it. Neither disk reports nor a prior
+buffer result replaces the pending result. For closed dependencies, diagnostics
 are the stable, deduplicated union of reports from currently open roots. Removing
 an import or closing a root removes only its reports; closing a dependency makes
 remaining saved-file reports eligible again.
 
 Closing a document releases independent checking and watch ownership, but its
 saved file remains watched if another open document needs it. Reopening uses the
-new supplied buffer. Shutdown stops watch-driven checking and publication, and
-teardown releases watcher resources. Bursts may coalesce; diagnostics converge
+new supplied buffer. Shutdown stops watching before sending its response, ending
+watch-driven checking and publication. When client input ends, the server
+publishes pending checks without starting a watcher. Teardown releases watcher
+resources. Bursts may coalesce; diagnostics converge
 after inputs stabilize, with no fixed latency guarantee.
 
 Watch establishment, replacement, and runtime failures are reported to the user,
@@ -172,6 +176,19 @@ its type annotation, and every reference, taking the occurrences from the CIR so
 is respected. Type errors do not stop it: checking replaces rejected code with runtime errors,
 and every query here reads through those replacements to the code as written, so occurrences
 inside rejected code are renamed, listed, and highlighted like any other.
+
+Associated functions keep their canonical qualified identity, but rename uses their
+written member name. A lazy, LSP-owned source index joins the parser's exact name tokens
+to checked bindings, so renaming `Validate.run` edits only `run` and includes both its
+annotation and definition. No refactoring metadata is added to ordinary compiler output
+or serialized caches.
+
+Associated-name collision checking runs the proposed edit through the compiler and
+compares local binding identities, including references that were not edited. Merely
+checking that the edit compiles would miss capture. The speculative document never
+replaces the open document or its diagnostics. Generic method uses that cannot be
+attributed to one definition, and implicit uses with no editable name token, prevent
+renaming that associated name.
 
 It refuses rather than producing a partial rewrite, because editing every occurrence but one
 silently breaks the program. It refuses when:
