@@ -27,6 +27,13 @@ const HELP =
     \\
 ;
 
+/// Print the compiler configuration a target draws from `bytes` (the
+/// specialization strategy, opt level and target), for the targets whose
+/// input selects one, so every repro states the configuration it compiles.
+fn describeInput(bytes: []const u8) void {
+    if (@hasDecl(fuzz_test, "describeInput")) fuzz_test.describeInput(bytes);
+}
+
 /// CLI entrypoint for fuzzing failure reproducer.
 pub fn main(init: std.process.Init) anyerror!void {
     var gpa_impl = std.heap.DebugAllocator(.{ .stack_trace_frames = build_options.debug_gpa_stack_trace_frames }){};
@@ -81,6 +88,7 @@ pub fn main(init: std.process.Init) anyerror!void {
         }
         const bytes = contents.items;
 
+        describeInput(bytes);
         fuzz_test.zig_fuzz_init();
         fuzz_test.zig_fuzz_test_inner(bytes.ptr, @intCast(bytes.len), verbose);
     } else if (base64) {
@@ -91,6 +99,7 @@ pub fn main(init: std.process.Init) anyerror!void {
         defer gpa.free(bytes);
 
         try std.base64.standard.Decoder.decode(bytes, data.?);
+        describeInput(bytes);
         fuzz_test.zig_fuzz_init();
         fuzz_test.zig_fuzz_test_inner(bytes.ptr, @intCast(bytes.len), verbose);
     } else {
@@ -99,6 +108,7 @@ pub fn main(init: std.process.Init) anyerror!void {
         const bytes = try std.Io.Dir.cwd().readFileAllocOptions(init.io, data.?, gpa, .limited(@intCast(MAX_SIZE)), std.mem.Alignment.of(u8), null);
         defer gpa.free(bytes);
 
+        describeInput(bytes);
         fuzz_test.zig_fuzz_init();
         fuzz_test.zig_fuzz_test_inner(bytes.ptr, @intCast(bytes.len), verbose);
     }

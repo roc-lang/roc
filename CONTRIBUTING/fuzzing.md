@@ -106,7 +106,9 @@ The fuzzer will report:
 - **stability** - Should be close to 100%
 - **saved_crashes** - Crashes found (these are bugs!)
 
-Crashes are saved to `/tmp/parse-out/default/crashes/`.
+Crashes are saved to `/tmp/parse-out/default/crashes/`, and inputs that ran
+past the timeout to `/tmp/parse-out/default/hangs/`. A hang is a finding too
+(see `test/fuzzing/README.md`).
 
 ## Reproducing Crashes
 
@@ -122,7 +124,9 @@ Use the matching repro executable for each fuzz target, for example:
 ./zig-out/bin/repro-typecheck /tmp/typecheck-out/default/crashes/<crash-file>
 ```
 
-The repro executables include extra debug output and full stack traces.
+The repro executables include extra debug output and full stack traces. The
+build, typecheck and canonicalize repros also print the compiler configuration
+the input selects, as the `roc` command it mirrors.
 
 ## Minimizing Test Cases
 
