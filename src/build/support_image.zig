@@ -1,8 +1,8 @@
-//! Build-time conversion of a target's embedded support objects (the
-//! builtins and the Boxy runtime) into one unit image (`UnitImage`), which
-//! a fast dev link places beside the program's unit images. The image is a
-//! function of the objects alone, so it is made once here, in Roc's build
-//! graph, and embedded next to them.
+//! Build-time tool that converts embedded target objects (either the extern
+//! builtins with the Boxy runtime, or the `roc_hot_reload_generation` stub
+//! alone) into a single whole-atom `UnitImage` for native fast dev links.
+//! Because each image depends only on its input objects, Roc's build graph
+//! builds it once and embeds it beside them.
 //!
 //! The objects must use exactly the sections, symbols and relocations
 //! `UnitImage.build` handles; anything else fails Roc's build.

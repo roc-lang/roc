@@ -1090,11 +1090,11 @@ const TestHotReloadImage = struct {
 
 /// Reserve descriptor storage before writing any executable image so
 /// write-protecting a loaded image's pages never marks a descriptor read-only.
-fn allocTestHotReloadDescriptors(shm: *SharedMemoryAllocator) ![]hot_reload.ImageDescriptor {
+fn allocTestHotReloadDescriptors(shm: *SharedMemoryAllocator) Allocator.Error![]hot_reload.ImageDescriptor {
     return shm.allocator().alloc(hot_reload.ImageDescriptor, 3);
 }
 
-fn writeTestHotReloadImage(shm: *SharedMemoryAllocator, page_size: usize, descriptor: *hot_reload.ImageDescriptor, generation: u64) !TestHotReloadImage {
+fn writeTestHotReloadImage(shm: *SharedMemoryAllocator, page_size: usize, descriptor: *hot_reload.ImageDescriptor, generation: u64) (RunImage.WriteError || error{SkipZigTest})!TestHotReloadImage {
     const code: []const u8 = switch (hostArch()) {
         .x86_64 => &[_]u8{0xC3},
         .aarch64 => &[_]u8{ 0xC0, 0x03, 0x5F, 0xD6 },
@@ -1115,7 +1115,7 @@ fn writeTestHotReloadImage(shm: *SharedMemoryAllocator, page_size: usize, descri
 
 /// Load the initial published image into a hot-reload `RuntimeState` without
 /// marking runtime state initialized, letting tests observe pre-publish polls.
-fn openTestHotReloadRuntimeState(shm: SharedMemoryAllocator) !RuntimeState {
+fn openTestHotReloadRuntimeState(shm: SharedMemoryAllocator) RuntimeStateError!RuntimeState {
     var state_shm = shm;
     const control = hot_reload.controlFromBase(state_shm.base_ptr);
     const retained = hot_reload.acquirePublishedImage(control, state_shm.base_ptr, state_shm.total_size).?;

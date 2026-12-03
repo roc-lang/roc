@@ -604,6 +604,11 @@ const EmbeddedTargetObjects = struct {
     /// `roc build --opt=dev` to link the app object with builtins.
     builtins_extern: []const u8,
     builtins_extern_digest: [32]u8,
+    /// Zero-returning `roc_hot_reload_generation` stub
+    /// (`src/builtins/hot_reload_generation_stub.zig`), linked beside
+    /// `builtins_extern` in every shim-free dev build.
+    hot_reload_generation_stub: []const u8,
+    hot_reload_generation_stub_digest: [32]u8,
     /// The Boxy runtime (`roc_desc_*`), which a `--specialize=no` program
     /// the dev backend compiled links next to the builtins. Null for targets
     /// whose backend emits no calls to it.
@@ -632,6 +637,10 @@ const EmbeddedTargetObjects = struct {
     /// (`backend.dev.UnitImage`, converted by src/build/support_image.zig),
     /// for the targets a fast dev link serves.
     support_image: ?[]const u8 = null,
+    /// `hot_reload_generation_stub` as a separate `UnitImage` for fast dev
+    /// link targets, so rooting `roc_hot_reload_generation` does not place
+    /// the whole `support_image`.
+    hot_reload_generation_stub_image: ?[]const u8 = null,
 
     const DefaultPlatform = enum { none, runtime, runtime_and_compiler_rt };
 
@@ -642,6 +651,8 @@ const EmbeddedTargetObjects = struct {
     const native: EmbeddedTargetObjects = .{
         .builtins_extern_digest = embeddedBlake3("builtins_extern_native"),
         .builtins_extern = embedded(if (builtin.os.tag == .windows) "roc_builtins_extern.obj" else "roc_builtins_extern.o"),
+        .hot_reload_generation_stub = embedded(if (builtin.os.tag == .windows) "roc_hot_reload_generation_stub.obj" else "roc_hot_reload_generation_stub.o"),
+        .hot_reload_generation_stub_digest = embeddedBlake3("hot_reload_generation_stub_native"),
         .boxy_runtime = embedded(if (builtin.os.tag == .windows) "roc_boxy_runtime.obj" else "roc_boxy_runtime.o"),
         .boxy_runtime_digest = embeddedBlake3("boxy_runtime_native"),
     };
@@ -653,11 +664,14 @@ const EmbeddedTargetObjects = struct {
         var objects: EmbeddedTargetObjects = .{
             .builtins_extern = embedded(dir ++ "roc_builtins_extern" ++ ext),
             .builtins_extern_digest = embeddedBlake3("builtins_extern_" ++ name),
+            .hot_reload_generation_stub = embedded(dir ++ "roc_hot_reload_generation_stub" ++ ext),
+            .hot_reload_generation_stub_digest = embeddedBlake3("hot_reload_generation_stub_" ++ name),
         };
         objects.boxy_runtime = embedded(dir ++ "roc_boxy_runtime" ++ ext);
         objects.boxy_runtime_digest = embeddedBlake3("boxy_runtime_" ++ name);
         if (fastDevLinkFormat(target) != null) {
             objects.support_image = embedded(dir ++ "roc_support.rbxu");
+            objects.hot_reload_generation_stub_image = embedded(dir ++ "roc_hot_reload_generation_stub.rbxu");
         }
         if (target.toCpuArch() == .wasm32) {
             objects.builtins_extern_stack_checked = embedded(dir ++ "roc_builtins_extern_stack_checked.o");
@@ -9229,6 +9243,15 @@ fn writeDevWasmObject(
         var merge_result = try codegen.module.mergeModuleForObject(&builtins_module);
         merge_result.deinit();
     }
+    if (target_objects.hot_reload_generation_stub.len > 0) {
+        var stub_module = backend.wasm.WasmModule.preload(ctx.gpa, target_objects.hot_reload_generation_stub, .relocatable_for_merge) catch |err| {
+            std.log.err("Failed to preload the wasm hot-reload generation stub: {}", .{err});
+            return err;
+        };
+        defer stub_module.deinit();
+        var stub_merge = try codegen.module.mergeModuleForObject(&stub_module);
+        stub_merge.deinit();
+    }
     // A program with the `.boxy` runtime contract calls the Boxy runtime's
     // `roc_desc_*` entry points, which this object then defines.
     const boxy_runtime = lowered.lir_result.store.runtime_contract == .boxy;
@@ -11712,10 +11735,11 @@ const WasmFastLink = struct {
         const embedded = EmbeddedTargetObjects.forTarget(target);
         var variants: [2][]const wasm_host_image.SupportObject = undefined;
         for (&variants, [_]bool{ false, true }) |*variant, stack_checks| {
-            const objects = try ctx.arena.alloc(wasm_host_image.SupportObject, 3);
+            const objects = try ctx.arena.alloc(wasm_host_image.SupportObject, 4);
             objects[0] = .{ .name = "roc_compiler_rt_support.o", .bytes = WasmCompilerRtObject.forTarget(target) };
             objects[1] = .{ .name = "roc_builtins.o", .bytes = if (stack_checks) embedded.builtins_extern_stack_checked.? else embedded.builtins_extern };
             objects[2] = .{ .name = "roc_boxy_runtime.o", .bytes = (if (stack_checks) embedded.boxy_runtime_stack_checked else embedded.boxy_runtime) orelse return error.UnsupportedTarget };
+            objects[3] = .{ .name = "roc_hot_reload_generation_stub.o", .bytes = embedded.hot_reload_generation_stub };
             variant.* = objects;
         }
 
@@ -12125,6 +12149,9 @@ const FastDevLink = struct {
     job: fast_dev_link.HostJob,
     /// The embedded support image, copied to memory `UnitImage.View` reads.
     support: []align(backend.dev.UnitImage.alignment.toByteUnits()) u8,
+    /// Embedded `roc_hot_reload_generation` stub image in aligned memory for
+    /// `UnitImage.View`, placed as a separate unit.
+    hot_reload_generation_stub: []align(backend.dev.UnitImage.alignment.toByteUnits()) u8,
     published: bool = false,
 
     fn start(
@@ -12145,6 +12172,10 @@ const FastDevLink = struct {
         errdefer ctx.gpa.free(support);
         @memcpy(support, support_bytes);
         const support_view = backend.dev.UnitImage.View.init(support) catch base.invariant("roc build invariant violated: the embedded support image does not read", .{});
+        const stub_bytes = embedded.hot_reload_generation_stub_image orelse base.invariant("roc build invariant violated: a fast dev link target has no hot-reload generation stub image", .{});
+        const hot_reload_generation_stub = try ctx.gpa.alignedAlloc(u8, backend.dev.UnitImage.alignment, stub_bytes.len);
+        errdefer ctx.gpa.free(hot_reload_generation_stub);
+        @memcpy(hot_reload_generation_stub, stub_bytes);
 
         const targets_config = build_env.getPlatformTargetsConfig() orelse base.invariant("roc build invariant violated: a resolved platform has no targets config", .{});
         const link_inputs = try collectPlatformLinkInputs(ctx, platform_dir, targets_config, target, .exe);
@@ -12214,6 +12245,7 @@ const FastDevLink = struct {
             },
             .job = undefined,
             .support = support,
+            .hot_reload_generation_stub = hot_reload_generation_stub,
         };
         self.job = .{
             .gpa = ctx.gpa,
@@ -12293,12 +12325,14 @@ const FastDevLink = struct {
         self.job.deinit();
         if (!self.published) self.output.discard();
         gpa.free(self.support);
+        gpa.free(self.hot_reload_generation_stub);
         gpa.destroy(self);
     }
 
-    /// Link the program: its library units' images, the root unit's image,
-    /// and the support image, after the pre-linked host. The phase "Fast Dev
-    /// Link" reports the time after the root unit's image is ready.
+    /// Link the program after the pre-linked host: library unit images, root
+    /// unit image, `roc_hot_reload_generation` stub image, and support image.
+    /// The "Fast Dev Link" phase reports time after the root unit image is
+    /// ready.
     fn link(
         self: *FastDevLink,
         ctx: *CliCtx,
@@ -12317,12 +12351,15 @@ const FastDevLink = struct {
         var owned_record: ?[]align(16) u8 = null;
         defer if (owned_record) |record| ctx.gpa.free(record);
 
-        const units = try ctx.gpa.alloc(patch_link.ImageInput, library.images.len + 1);
+        const units = try ctx.gpa.alloc(patch_link.ImageInput, library.images.len + 2);
         defer ctx.gpa.free(units);
         for (library.images, units[0..library.images.len]) |image, *unit| {
             unit.* = .{ .view = backend.dev.UnitImage.View.init(image) catch base.invariant("roc build invariant violated: a unit image does not read", .{}) };
         }
         units[library.images.len] = .{ .view = backend.dev.UnitImage.View.init(root_image) catch base.invariant("roc build invariant violated: the root unit image does not read", .{}) };
+        // Defines `roc_hot_reload_generation`, which `fastDevLinkProvides`
+        // roots in every link.
+        units[library.images.len + 1] = .{ .view = backend.dev.UnitImage.View.init(self.hot_reload_generation_stub) catch base.invariant("roc build invariant violated: the embedded hot-reload generation stub image does not read", .{}) };
         const support_view = backend.dev.UnitImage.View.init(self.support) catch
             unreachable; // `start` read this image
 
@@ -12819,10 +12856,12 @@ fn linkNativeBuild(
     const paths_ns: u64 = @intCast(objects_started.nanoseconds - paths_started.nanoseconds);
     const embedded = EmbeddedTargetObjects.forTarget(target);
     const builtins_path = objects.materializeKnown(embedded.builtins_extern, .{ .digest = embedded.builtins_extern_digest, .size = embedded.builtins_extern.len }) catch return error.BuiltinsExtractionFailed;
+    const hot_reload_generation_stub_path = objects.materializeKnown(embedded.hot_reload_generation_stub, .{ .digest = embedded.hot_reload_generation_stub_digest, .size = embedded.hot_reload_generation_stub.len }) catch return error.BuiltinsExtractionFailed;
 
-    var object_files = try std.array_list.Managed([]const u8).initCapacity(ctx.arena, 4);
+    var object_files = try std.array_list.Managed([]const u8).initCapacity(ctx.arena, 5);
     try object_files.append(obj_path);
     try object_files.append(builtins_path);
+    try object_files.append(hot_reload_generation_stub_path);
     if (facts.boxy_runtime) {
         const boxy_runtime = embedded.boxy_runtime orelse return error.UnsupportedTarget;
         try object_files.append(objects.materializeKnown(boxy_runtime, .{ .digest = embedded.boxy_runtime_digest.?, .size = boxy_runtime.len }) catch return error.BuiltinsExtractionFailed);

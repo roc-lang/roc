@@ -6504,6 +6504,9 @@ fn addMainExe(
     // links -lSystem (which provides libm) and `-fcompiler-rt` for a macOS
     // target crashes the Zig compiler under the build server (--listen).
     const builtins_extern_obj = addBuiltinsObject(b, roc_modules, "roc_builtins_extern", "src/builtins/extern_static_lib.zig", builtins_target, optimize, target.result.os.tag != .macos, false);
+    // Zero-returning `roc_hot_reload_generation` stub linked beside
+    // `roc_builtins_extern` in every shim-free dev build.
+    const hot_reload_generation_stub_obj = addBuiltinsObject(b, roc_modules, "roc_hot_reload_generation_stub", "src/builtins/hot_reload_generation_stub.zig", builtins_target, optimize, false, false);
 
     const shim_host_abi_module = b.createModule(.{
         .root_source_file = b.path("src/shim_host_abi.zig"),
@@ -6825,6 +6828,10 @@ fn addMainExe(
     _ = copy_builtins_extern.addCopyFile(builtins_extern_obj.getEmittedBin(), b.pathJoin(&.{ "", host_builtins_extern_filename }));
     embedded_digests.addArg("builtins_extern_native");
     embedded_digests.addFileArg(builtins_extern_obj.getEmittedBin());
+    const host_hot_reload_generation_stub_filename = if (target.result.os.tag == .windows) "roc_hot_reload_generation_stub.obj" else "roc_hot_reload_generation_stub.o";
+    _ = embedded_assets.addCopyFile(hot_reload_generation_stub_obj.getEmittedBin(), b.pathJoin(&.{ "", host_hot_reload_generation_stub_filename }));
+    embedded_digests.addArg("hot_reload_generation_stub_native");
+    embedded_digests.addFileArg(hot_reload_generation_stub_obj.getEmittedBin());
 
     // The Boxy runtime object a `--specialize=no` program compiled by the
     // dev backend links next to the builtins.
@@ -6916,6 +6923,15 @@ fn addMainExe(
         // `__stack_chk_guard`. Zig turns the protector on in safe build modes
         // for the targets it assumes always link libc, the BSDs among them.
         cross_builtins_extern_obj.root_module.stack_protector = false;
+        const cross_hot_reload_generation_stub_obj = addBuiltinsObject(b, roc_modules, b.fmt("roc_hot_reload_generation_stub_{s}", .{cross_target.name}), "src/builtins/hot_reload_generation_stub.zig", cross_resolved_target, optimize, false, false);
+        cross_hot_reload_generation_stub_obj.root_module.stack_protector = false;
+        const hot_reload_generation_stub_ext = if (cross_target.query.os_tag == .windows) "roc_hot_reload_generation_stub.obj" else "roc_hot_reload_generation_stub.o";
+        embedded_digests.addArg(b.fmt("hot_reload_generation_stub_{s}", .{cross_target.name}));
+        embedded_digests.addFileArg(cross_hot_reload_generation_stub_obj.getEmittedBin());
+        _ = embedded_assets.addCopyFile(
+            cross_hot_reload_generation_stub_obj.getEmittedBin(),
+            b.pathJoin(&.{ "targets", cross_target.name, hot_reload_generation_stub_ext }),
+        );
 
         const builtins_extern_ext = if (cross_target.query.os_tag == .windows) "roc_builtins_extern.obj" else "roc_builtins_extern.o";
         {
@@ -6940,6 +6956,12 @@ fn addMainExe(
                 convert.addFileArg(cross_builtins_extern_obj.getEmittedBin());
                 convert.addFileArg(cross_boxy_runtime_obj.getEmittedBin());
                 _ = embedded_assets.addCopyFile(image, b.pathJoin(&.{ "targets", cross_target.name, "roc_support.rbxu" }));
+                // Give the generation stub its own unit image so rooting it
+                // does not place `roc_support.rbxu`.
+                const convert_stub = b.addRunArtifact(support_image_tool);
+                const stub_image = convert_stub.addOutputFileArg("roc_hot_reload_generation_stub.rbxu");
+                convert_stub.addFileArg(cross_hot_reload_generation_stub_obj.getEmittedBin());
+                _ = embedded_assets.addCopyFile(stub_image, b.pathJoin(&.{ "targets", cross_target.name, "roc_hot_reload_generation_stub.rbxu" }));
             }
         }
         const copy_cross_builtins_extern = embedded_assets;

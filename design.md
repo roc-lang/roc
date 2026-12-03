@@ -34383,9 +34383,9 @@ object Roc emits uses, so one image serves every output kind.
 by composing images, with no LLD on the module path (`wasm_link.zig`). Two
 images join the units, each converted once from a `wasm-ld -r` composition
 (`backend.wasm.ObjectImage`) and filed under the `prelinked_host` family as
-a wasm record (`wasm_host_image.zig`): the support image (compiler-rt, the
-builtins, the Boxy runtime and the stack support functions for the target
-and stack-check mode, keyed by those and the objects' digests) and, for a
+a wasm record (`wasm_host_image.zig`): the support image (compiler-rt,
+builtins, Boxy runtime, `roc_hot_reload_generation` stub, and stack support
+functions, keyed by target, stack-check mode, and object digests) and, for a
 module, the host image (the platform's link inputs, keyed by the target, the
 link items, the inputs' digests or bundle hash and the platform's declared
 link configuration). Object images may define globals with constant initial
@@ -34842,6 +34842,16 @@ From then on, a hot-reload session always reports at least the generation of
 every image the shim has loaded, so a nonzero reading after the first
 entrypoint call confirms that hot reloading is active. Hosts declare the
 function with a plain `extern`, because every build defines it.
+
+Shim builds get `roc_hot_reload_generation` from the shim, and LLVM
+builds emit the zero-returning stub in the app object. Shim-free dev
+builds link a separate embedded stub object
+(`src/builtins/hot_reload_generation_stub.zig`) beside the extern
+builtins, and native fast dev links place its `UnitImage` as a separate
+unit. Every link roots `roc_hot_reload_generation`, while the native
+support image is placed whole; keeping the stub out of the builtins
+avoids placing unused builtins and forcing the host to satisfy their
+system imports.
 
 The shim attempts to adopt the newest published image at each entrypoint
 boundary. A host that retains boxed Roc closures reads
