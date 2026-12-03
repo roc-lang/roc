@@ -6,7 +6,10 @@ const TestCase = @import("parallel_runner.zig").TestCase;
 pub const tests = regression_cases ++
     underEachStrategy(var_reassigned_in_if_condition) ++
     underEachStrategy(var_reassigned_in_else_if_conditions) ++
-    underEachStrategy(var_reassigned_in_tail_if_condition);
+    underEachStrategy(var_reassigned_in_tail_if_condition) ++
+    underEachStrategy(var_reassigned_in_match_scrutinee) ++
+    underEachStrategy(var_reassigned_in_match_scrutinee_read_by_guard_and_shared_arm) ++
+    underEachStrategy(var_reassigned_in_tail_match_scrutinee);
 
 /// `case` lowered with specialization, then without (`--specialize=no`).
 /// The wasm evaluator runs a module without the Boxy runtime object that a
@@ -79,6 +82,77 @@ const var_reassigned_in_tail_if_condition: TestCase = .{
     \\        $x = $x * 3
     \\        $x > 5
     \\    } { $x } else { $x + 100 }
+    \\}
+    \\
+    \\main = (g(1), g(2))
+    ,
+    .expected = .{ .inspect_str = "(103, 6)" },
+};
+
+// A match scrutinee runs before every guard and branch, so they and the code
+// after the match read a variable the scrutinee reassigns at the version it
+// leaves.
+const var_reassigned_in_match_scrutinee: TestCase = .{
+    .name = "a var reassigned in a match scrutinee keeps that value in the branches and after",
+    .source_kind = .module,
+    .source =
+    \\f : I64 -> I64
+    \\f = |n| {
+    \\    var $x = n
+    \\    y = match {
+    \\        $x = $x + 1
+    \\        $x == 2
+    \\    } {
+    \\        True => $x
+    \\        False => $x + 100
+    \\    }
+    \\    y * 1000 + $x
+    \\}
+    \\
+    \\main = (f(1), f(5))
+    ,
+    .expected = .{ .inspect_str = "(2002, 106006)" },
+};
+
+// Alternatives sharing one body, and a guard, read the scrutinee's version
+// too.
+const var_reassigned_in_match_scrutinee_read_by_guard_and_shared_arm: TestCase = .{
+    .name = "a var reassigned in a match scrutinee keeps that value in guards and shared arms",
+    .source_kind = .module,
+    .source =
+    \\f : I64 -> I64
+    \\f = |n| {
+    \\    var $x = n
+    \\    y = match {
+    \\        $x = $x * 2
+    \\        if $x > 4 Red else if $x > 2 Green else Blue
+    \\    } {
+    \\        Red | Green => $x
+    \\        Blue if $x > 0 => $x + 100
+    \\        Blue => 7
+    \\    }
+    \\    y * 1000 + $x
+    \\}
+    \\
+    \\main = (f(1), f(3), f(0))
+    ,
+    .expected = .{ .inspect_str = "(102002, 6006, 7000)" },
+};
+
+const var_reassigned_in_tail_match_scrutinee: TestCase = .{
+    .name = "a var reassigned in a tail match scrutinee keeps that value in the branches",
+    .source_kind = .module,
+    .source =
+    \\g : I64 -> I64
+    \\g = |n| {
+    \\    var $x = n
+    \\    match {
+    \\        $x = $x * 3
+    \\        $x > 5
+    \\    } {
+    \\        True => $x
+    \\        False => $x + 100
+    \\    }
     \\}
     \\
     \\main = (g(1), g(2))

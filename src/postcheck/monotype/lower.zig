@@ -34802,6 +34802,19 @@ const BodyContext = struct {
         merge_binders: []MergeBinder = &.{},
         /// The state tuple cell unwrapped into the value once the `match` is built.
         unwrap_state: ?DraftTypeCell = null,
+        /// For each binder the match merges, the local its guards, branch
+        /// bodies, and shared arms read: the version its scrutinee leaves.
+        /// Owned.
+        scrutinee_versions: []ScrutineeVersion = &.{},
+    };
+
+    /// A local reserved for the version of a merged binder that a match's
+    /// scrutinee leaves. The branches lower before the scrutinee, so they
+    /// read this local, which the match binds once its scrutinee is lowered.
+    const ScrutineeVersion = struct {
+        binder: BinderId,
+        local: DraftLocalId,
+        ty: DraftTypeCell,
     };
 
     const MatchPendingBranch = struct {
@@ -34847,6 +34860,72 @@ const BodyContext = struct {
         task.branches = &.{};
         self.allocator.free(task.merge_binders);
         task.merge_binders = &.{};
+        self.allocator.free(task.scrutinee_versions);
+        task.scrutinee_versions = &.{};
+    }
+
+    /// Reserve a local for the version after the scrutinee of each merged
+    /// binder the scrutinee reassigns (its checked state merge plan). The
+    /// scrutinee runs before every guard and branch; the branches lower
+    /// before it, so they read these reserved locals rather than the versions
+    /// bound before it. A match whose scrutinee reassigns no merged binder
+    /// reserves none.
+    fn reserveScrutineeVersions(self: *BodyContext, task: *MatchTask) Allocator.Error!void {
+        const merge_binders: []const MergeBinder = switch (task.output.?) {
+            .value => &.{},
+            inline .state_result, .state_only => |state| state.merge_binders,
+        };
+        if (merge_binders.len == 0) return;
+        const reassigned = try self.exprStateMergeBinders(task.match.cond);
+        var versions = std.ArrayList(ScrutineeVersion).empty;
+        errdefer versions.deinit(self.allocator);
+        for (merge_binders) |merge| {
+            if (std.mem.findScalar(BinderId, reassigned, merge.binder) == null) continue;
+            const local = try self.addLocalWithBinderCell(self.builder.symbols.fresh(), merge.ty, merge.binder);
+            try self.bindLocalName(local, merge.binder);
+            try versions.append(self.allocator, .{ .binder = merge.binder, .local = local, .ty = merge.ty });
+        }
+        task.scrutinee_versions = try versions.toOwnedSlice(self.allocator);
+    }
+
+    /// A context for one of a match's branches or shared arms, reading each
+    /// merged binder at the version the scrutinee leaves.
+    fn createMatchBranchContext(self: *BodyContext, task: *const MatchTask) Allocator.Error!*BodyContext {
+        const branch_ctx = try self.createBranchContext();
+        errdefer {
+            branch_ctx.deinit();
+            self.builder.task_storage.contexts.destroy(self.allocator, branch_ctx);
+        }
+        for (task.scrutinee_versions) |version| try branch_ctx.binders.put(version.binder, version.local);
+        return branch_ctx;
+    }
+
+    /// The statements that bind the lowered scrutinee to `scrutinee_local`
+    /// and then each reserved version to the binder's version the scrutinee
+    /// left. They precede the match and its shared arms' joins, so every
+    /// branch and arm reads those versions in scope.
+    fn bindScrutineeVersions(
+        self: *BodyContext,
+        task: *const MatchTask,
+        scrutinee: DraftExprId,
+        scrutinee_local: DraftLocalId,
+    ) Allocator.Error!DraftSpan(DraftStmtId) {
+        const stmts = try self.allocator.alloc(DraftStmtId, task.scrutinee_versions.len + 1);
+        defer self.allocator.free(stmts);
+        const scrutinee_cell = self.localTypeCell(scrutinee_local);
+        stmts[0] = try self.addStmt(.{ .let_ = .{
+            .pat = try self.addPatWithTypeCell(scrutinee_cell, .{ .bind = scrutinee_local }),
+            .value = scrutinee,
+        } });
+        for (task.scrutinee_versions, stmts[1..]) |version, *stmt| {
+            const current = self.binders.get(version.binder) orelse
+                Common.invariant("a binder a match merges was unbound after its scrutinee");
+            stmt.* = try self.addStmt(.{ .let_ = .{
+                .pat = try self.addPatWithTypeCell(version.ty, .{ .bind = version.local }),
+                .value = try self.addExprWithTypeCell(version.ty, .{ .local = current }),
+            } });
+        }
+        return try self.addStmtSpan(stmts);
     }
 
     fn stepMatch(self: *BodyContext, task: *MatchTask, input: ?LowerResult) Allocator.Error!LowerStep {
@@ -34879,6 +34958,7 @@ const BodyContext = struct {
                         .selected = task.result_cell,
                     };
                 }
+                try self.reserveScrutineeVersions(task);
                 try self.beginMatchBranches(task);
             },
             .guard => {
@@ -34952,7 +35032,7 @@ const BodyContext = struct {
                 const pattern = branch.patterns.at(self.view, pattern_index);
                 if (try self.checkedPatternIsProvenUninhabited(pattern.pattern)) continue;
                 try task.pending.ensureUnusedCapacity(self.allocator, 1);
-                const branch_ctx = try self.createBranchContext();
+                const branch_ctx = try self.createMatchBranchContext(task);
                 task.pending.appendAssumeCapacity(.{
                     .ctx = branch_ctx,
                     .pattern = pattern,
@@ -35020,7 +35100,7 @@ const BodyContext = struct {
             if (valid_count < 2) continue;
 
             try task.shared_arms.ensureUnusedCapacity(self.allocator, 1);
-            const ctx = try self.createBranchContext();
+            const ctx = try self.createMatchBranchContext(task);
             errdefer {
                 ctx.deinit();
                 self.builder.task_storage.contexts.destroy(self.allocator, ctx);
@@ -35183,8 +35263,16 @@ const BodyContext = struct {
             };
             index += 1;
         }
+        var scrutinee_read = scrutinee;
+        var scrutinee_bindings: ?DraftSpan(DraftStmtId) = null;
+        if (task.scrutinee_versions.len != 0) {
+            const scrutinee_cell = self.exprTypeCell(scrutinee);
+            const scrutinee_local = try self.addLocalWithBinderCell(self.builder.symbols.fresh(), scrutinee_cell, null);
+            scrutinee_bindings = try self.bindScrutineeVersions(task, scrutinee, scrutinee_local);
+            scrutinee_read = try self.addExprWithTypeCell(scrutinee_cell, .{ .local = scrutinee_local });
+        }
         const data: BodyExprData = .{ .match_ = .{
-            .scrutinee = scrutinee,
+            .scrutinee = scrutinee_read,
             .branches = try self.addBranchSpan(task.branches[0..index]),
             .comptime_site = task.comptime_site,
         } };
@@ -35200,6 +35288,12 @@ const BodyContext = struct {
             self.draft.exprs.items[@backingInt(arm.join)].ty = cell;
             try self.completeDraftJoinPoint(arm.join, arm.params, .empty(), arm.body.?, expr);
             expr = arm.join;
+        }
+        if (scrutinee_bindings) |statements| {
+            expr = try self.addExprWithTypeCell(cell, .{ .block = .{
+                .statements = statements,
+                .final_expr = expr,
+            } });
         }
         if (task.unwrap_state) |state_cell| {
             expr = try self.unwrapStateResultAtTypeCells(expr, state_cell, task.result_cell, task.merge_binders);
