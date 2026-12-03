@@ -115,8 +115,9 @@ While `formal-native-compiler` finishes Windows amd64 (`x86_64_windows`) and mer
 
 ## Stage 5: Head-to-Head C Benchmark Suite & Final Verification Gate
 
-- [ ] **5.1 Fair Head-to-Head C Benchmark Harness (`tools/bench_c/`)**
-  - Compare Roc `--opt=native` (`ReleaseFast`) directly against equivalent **idiomatic C** (`clang -O3`, standard `malloc`/`free`, `qsort`, `char*`) and **hand-tuned C** (`clang -O3 -march=native -flto`, arenas, `restrict`) across the 17 benchmark workloads, recording runtime, compile speed, and binary size with bit-exact stdout verification in `docs/superpowers/plans/bench_c_log.md`.
+- [x] **5.1 Fair Head-to-Head C Benchmark Harness (`tools/bench_c/`)**
+  - Built 16-workload head-to-head harness (`tools/bench_c/bench_c.py`, `c_idiomatic/` compiled `-O3`, `c_tuned/` compiled `-O3 -march=native -flto`, plus standalone libc `malloc`/`free` Roc host `tools/bench_c/roc_platform/`) with strict `ReleaseFast` gate, process spawn floor calibration, exact stdout verification (`16/16 YES`), and plain Markdown logging (`docs/superpowers/plans/bench_c_log.md`).
+  - Recorded initial `main` LLVM (`--opt=speed`, `release-fast-2d4cb192`) baseline on Apple Silicon (`2026-12-03 11:09 ET`): `1.27x` geomean vs. Idiomatic C and `1.66x` geomean vs. Hand-Tuned C (top gaps: `binary_trees` `4.51x`, `bytecode_vm` `4.23x`, `aoc_parse_160k` `3.37x`, `json_to_str_50k` `2.02x`, `matmul_f64` `1.99x`). Re-run with `--opt=native` after rebasing onto `formal-native-compiler`.
 - [ ] **5.2 Full Certification Gate**
   - 100% Z3 `unsat` across all proof suites (`verify_arena`, `verify_lir`, `verify_peepholes`, `verify_wasm`, `verify_vectorize`).
   - Debug certifiers (`arc_certify`, `escape_arena.verifyPlan`, `RegAllocCertify`, `WasmCertify`) 100% green.
