@@ -174,6 +174,7 @@ pub fn hasherU64Width(op: LowLevel) u8 {
 test "lir tests" {
     _ = @import("proc_passes_test.zig");
     _ = @import("arc_parallel_test.zig");
+    _ = @import("escape_arena_fuzz_test.zig");
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(LIR);
     std.testing.refAllDecls(LirStore);

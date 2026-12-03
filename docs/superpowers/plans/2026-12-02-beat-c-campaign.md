@@ -31,12 +31,17 @@ While `formal-native-compiler` finishes Windows amd64 (`x86_64_windows`) and mer
 
 ### Track A (Conflict-Free: Build Now)
 
-- [x] **1A.1 Formal Z3 Arena & Escape Proof Suite (`tools/verify_arena/verify_arena.py`)**
-  - Modeled the 2-bit escape summary lattice (`none`, `returns_only`, `external`, `top`) and proved all **10/10 Z3 proofs (`A1`–`A10`)** covering lattice monotonicity, fixed-size `Box` stack promotion, scoped arena O(1) reset soundness, callee-into-caller arena promotion (`check(make(depth))`), loop-iteration bounded arena reset, negative rejections (return escape, escaping-param store, loop-carried unbounded growth, indirect/erased call), and bump-pointer alignment/monotonicity.
+- [x] **1A.1 Non-Vacuous Formal Z3 Proof Suite (`tools/verify_arena/verify_arena.py`)**
+  - Exact 32-bit (Wasm32) and 64-bit (native) bitvector proofs of `ScopedArena.alloc` fast-path and `checkedMinSlab` / `allocSlow` payload placement, plus symbolic operational proofs (`OP1`–`OP4`) of escape propagation, `ptr_store`, `frame_call`, bidirectional `heap_tainted` storage-class isolation, loop backedge + exit liveness, and caller-arena purity.
+  - Paired with **11 mandatory mutation self-checks** proving that weakening any guard (C1, C2, PadUnder on 32/64-bit; C3, C5, C6, C7, C8 operationally) produces a concrete `sat` counterexample.
 - [x] **1A.2 Scoped Bump-Arena Runtime Primitive (`src/builtins/scoped_arena.zig`)**
-  - Implemented freestanding `ScopedArena` backed strictly by `RocOps.alloc`/`RocOps.dealloc` (16B backing slabs with intra-slab padding for arbitrary power-of-two alignments up to 64B+, geometric slab chaining up to 1 MiB, O(1) `mark`/`reset`, zero-leak `deinit`), wired in `src/builtins/mod.zig` and verified with unit tests.
-- [x] **1A.3 Exact Interprocedural LIR Escape & Arena Inference Pass (`src/lir/escape_arena.zig`)**
-  - Implemented monotone interprocedural fixpoint (`analyze`), 3-color DFS loop-header & loop-carried backedge detection, explicit `LowLevel.RcEffect` + `layout.Store` classification (`.stack_promote`, `.proc_scoped_arena`, `.loop_iter_arena`, `.callee_return_arena_candidate`, `.heap`), `CallerArenaCall` discovery, independent structural certifier (`verifyPlan`), and 6 unit tests (all passing under `run-test-zig-module-lir`).
+  - Implemented freestanding `ScopedArena` backed strictly by `RocOps.alloc`/`RocOps.dealloc` (16B backing slabs with exact `alignment - slab_alignment` intra-slab padding, checked address-space overflow crashing cleanly via `roc_ops.crash`, geometric slab chaining up to 1 MiB, O(1) `mark`/`reset`, `resetRetainingFirstSlab` warm-slab retention across loop iterations, and zero-leak `deinit`).
+  - Verified with C1/C2/M1 regression tests (including POSIX fork trap verification of `allocSlow` overflow) and a 400-seed randomized property oracle checking alignment, slab bounds, non-overlap, byte-pattern integrity, warm retention, and zero leaks.
+- [x] **1A.3 Exact Interprocedural LIR Escape & Arena Inference Pass (`src/lir/escape_arena.zig` + `src/lir/escape_arena_fuzz_test.zig`)**
+  - Exact execution flow CFG (`BodyClone.forEachFlowSuccessor` + `jump -> join.body`), iterative Tarjan SCC natural-loop detection, backward bitset liveness across loop backedges and exit edges, recursive pointer-carrying layout inspection, explicit allowlist of arena-compatible `LowLevel` ops, bidirectional `heap_tainted` equivalence propagation, two-phase strictly monotone call-graph SCC fixpoint (`O(P + S + E)`), CSR-indexed `Plan` lookups, and a genuinely independent structural certifier (`verifyPlan`) with negative mutation tests covering every `VerifyError` variant.
+  - Verified against a compositional typed LIR fuzzer and independent tagged-pointer reference interpreter (`src/lir/escape_arena_fuzz_test.zig`, 500 random multi-procedure programs checking exact semantic equivalence, zero UAF, zero RC/mutating ops on stack/arena, zero interior heap leaks, and zero caller-arena heap leaks).
+- [ ] **1A.4 Mechanized Lean 4 Soundness Model (`models/arena/`, pre-Stage 1B)**
+  - Following `compiler-models:models/arc/` (reusing `tools/optable.zig` to auto-extract `src/base/LowLevel.zig` into `OpTable.lean`), mechanize small-step operational soundness of scoped stack/arena promotion + RC elision over the real `LowLevel` table before wiring Stage 1B into `arc.zig`.
 
 ### Track B (Post-Rebase on `formal-native-compiler`)
 
@@ -52,7 +57,7 @@ While `formal-native-compiler` finishes Windows amd64 (`x86_64_windows`) and mer
 
 ## Stage 2: Exact Post-`RangeProve` Auto-Vectorization
 
-**Target Compile-Time Cost:** `~2–5%` post-check (`O(1)` rejection on 95%+ of functions; capped loop size `<= 64` LIR stmts).
+**Target Compile-Time Cost:** `~2–5%` post-check (`O(1)` rejection on non-matching procedures via explicit `ProcShapes`).
 **Target Runtime Impact:** `2x–8x` on contiguous numeric, array, string-scan, hash, and crypto loops.
 
 ### Track A (Conflict-Free: Can Build Analysis & Planner Now)
@@ -64,7 +69,7 @@ While `formal-native-compiler` finishes Windows amd64 (`x86_64_windows`) and mer
     - Overflow-safe integer vectorization (vector overflow flag + scalar trap fallback),
     - Strict IEEE-754 non-reassociating float vectorization (elementwise & independent-lane broadcast-FMA).
 - [ ] **2A.2 Exact Counted-Loop Vectorizer Planner (`src/lir/loop_vectorize.zig`)**
-  - Exact post-`RangeProve` counted-loop recognizer (`i = start; i < end; i += 1`, `<= 64` stmts, no calls, proven bounds & unique destination buffer, zero loop-carried dependences except associative reductions).
+  - Exact post-`RangeProve` counted-loop recognizer (`i = start; i < end; i += 1`, single-block pure vectorizable body with no calls, proven bounds & unique destination buffer, zero loop-carried dependences except associative reductions).
   - Emits exact 128-bit vector main loop + scalar epilogue directly in LIR using existing `simd_*` low-level ops (so AArch64 NEON, x86-64 SSE2/AVX2, and later Wasm SIMD128 all benefit from one pass!).
 
 ### Track B (Post-Rebase on `formal-native-compiler`)

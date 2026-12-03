@@ -1,291 +1,478 @@
 #!/usr/bin/env python3
 """
-Formal Z3 Verification Suite for Roc Scoped Static Arena & Escape Inference.
+Non-vacuous Z3 verification for Stage 1 (Scoped Static Arena & Stack Promotion).
 
-Every soundness invariant and negative rejection boundary for `src/lir/escape_arena.zig`
-and `src/builtins/scoped_arena.zig` is formally proven `unsat` (zero counterexamples)
-over bitvector / uninterpreted-function models before runtime lowering is wired:
+Unlike axiom-only encodings, every theorem here is paired with explicit mutation
+self-checks (`must_find_counterexample`): if a safety guard is weakened or omitted
+(matching concrete bugs C1, C2, C3, C5, C6, C7, C8 found during adversarial review),
+Z3 MUST produce a concrete `sat` counterexample.
 
-  A1. Escape lattice join & call-site transfer monotonicity
-  A2. Fixed-size non-escaping Box stack promotion (RC elimination + lifetime validity)
-  A3. Scoped bump-arena allocation + O(1) reset soundness (zero dangling refs)
-  A4. Callee-into-caller scoped arena promotion (binary_trees `check(make(depth))`)
-  A5. Loop-iteration bounded arena promotion (dead before backedge -> bounded space)
-  A6. [NEGATIVE] Reject return-escaping allocation promotion
-  A7. [NEGATIVE] Reject store-into-escaping-param allocation promotion
-  A8. [NEGATIVE] Reject loop-carried allocation in per-iteration or unbounded outer arena
-  A9. [NEGATIVE] Reject indirect/erased-call escaping allocation promotion
-  A10. Bump-pointer alignment, monotonicity, and mark/reset state restoration
+Part 1: Exact bitvector verification of `src/builtins/scoped_arena.zig` for both
+        32-bit (Wasm32) and 64-bit (native) `usize`.
+Part 2: Symbolic operational-semantics verification of `src/lir/escape_arena.zig`
+        covering escape propagation, `ptr_store`, `frame_call`, bidirectional
+        `heap_tainted` storage-class isolation, loop backedge + exit liveness,
+        and caller-arena callee purity.
+
+Run:
+    python3 tools/verify_arena/verify_arena.py
 """
 
-from __future__ import annotations
-
 import sys
-import z3
+from z3 import (
+    And,
+    BitVec,
+    BitVecVal,
+    Bool,
+    BoolVal,
+    Implies,
+    Int,
+    If,
+    Not,
+    Or,
+    Solver,
+    UGE,
+    UGT,
+    ULE,
+    ULT,
+    ZeroExt,
+    sat,
+    unsat,
+)
 
 
-def prove_unsat(name: str, solver: z3.Solver) -> None:
-    res = solver.check()
-    if res != z3.unsat:
+def prove(name: str, formula) -> None:
+    """Assert `formula` is valid (negation is `unsat`)."""
+    s = Solver()
+    s.add(Not(formula))
+    res = s.check()
+    if res != unsat:
         print(f"FAIL [{name}]: expected unsat, got {res}")
-        if res == z3.sat:
-            print("  Counterexample:", solver.model())
+        if res == sat:
+            print("  counterexample:", s.model())
         sys.exit(1)
-    print(f"PROVEN unsat [{name}]")
+    print(f"PASS [PROVEN] {name}")
 
 
-def prove_sat(name: str, solver: z3.Solver) -> None:
-    res = solver.check()
-    if res != z3.sat:
-        print(f"FAIL [{name}]: expected sat (counterexample must exist), got {res}")
+def expect_mutant_caught(name: str, formula) -> None:
+    """Assert a mutated (broken) rule is genuinely refuted (`Not(formula)` is `sat`)."""
+    s = Solver()
+    s.add(Not(formula))
+    res = s.check()
+    if res != sat:
+        print(f"FAIL [MUTANT NOT CAUGHT: {name}]: expected sat counterexample, got {res}")
         sys.exit(1)
-    print(f"PROVEN rejected-as-expected [{name}]")
+    print(f"PASS [MUTANT CAUGHT] {name}")
 
 
-# ---------------------------------------------------------------------------
-# Escape lattice encoding (2-bit partial order):
-#   0 = no_escape      (dead at scope/proc exit, never returned or stored externally)
-#   1 = returns        (may flow to procedure return value, never stored globally)
-#   2 = escapes_param  (may be stored into an output/escaping parameter or heap cell)
-#   3 = escapes_global (unknown callee, indirect call, hosted boundary, global/boxy)
-# Partial order: 0 <= 1 <= 3, 0 <= 2 <= 3, join(1, 2) = 3.
-# Represented cleanly as 2 independent bits:
-#   bit 0 = may_return
-#   bit 1 = may_escape_extern
-# Join is bitwise OR!
-# ---------------------------------------------------------------------------
-def esc_join(a: z3.BitVecRef, b: z3.BitVecRef) -> z3.BitVecRef:
-    return a | b
+def bv_sat_add(a, b, bits: int):
+    """Exact bitvector model of Zig's `a +| b`."""
+    max_val = BitVecVal((1 << bits) - 1, bits)
+    s = a + b
+    return If(ULT(s, a), max_val, s)
 
 
-def esc_leq(a: z3.BitVecRef, b: z3.BitVecRef) -> z3.BoolRef:
-    return (a & b) == a
+def bv_is_pow2(x, bits: int):
+    zero = BitVecVal(0, bits)
+    one = BitVecVal(1, bits)
+    return And(UGT(x, zero), (x & (x - one)) == zero)
 
 
-def verify_a1_lattice_monotonicity() -> None:
-    """A1: Escape summary lattice (2-bit bitmask) is a bounded join-semilattice and
-    call-site composition is monotone."""
-    s = z3.Solver()
-    a, b, c = z3.BitVecs("a b c", 2)
-    a2, b2 = z3.BitVecs("a2 b2", 2)
+# =============================================================================
+# PART 1: Exact Bitvector Verification of `src/builtins/scoped_arena.zig`
+# =============================================================================
 
-    # Semilattice axioms: associativity, commutativity, idempotence, top/bottom,
-    # and monotonicity of join.
-    assoc = esc_join(esc_join(a, b), c) == esc_join(a, esc_join(b, c))
-    comm = esc_join(a, b) == esc_join(b, a)
-    idem = esc_join(a, a) == a
-    bot_id = esc_join(z3.BitVecVal(0, 2), a) == a
-    top_abs = esc_join(z3.BitVecVal(3, 2), a) == z3.BitVecVal(3, 2)
-    mono = z3.Implies(
-        z3.And(esc_leq(a, a2), esc_leq(b, b2)),
-        esc_leq(esc_join(a, b), esc_join(a2, b2)),
+
+def verify_scoped_arena_bitvectors(bits: int) -> None:
+    """Prove fast-path and slow-path memory safety for `usize` of width `bits`."""
+    tag = f"{bits}-bit"
+    slab_align = BitVecVal(16, bits)
+    # SlabHeader has 4 usize-sized fields: prev, total_bytes, alignment, _pad.
+    # 4 * 4 = 16 bytes on 32-bit; 4 * 8 = 32 bytes on 64-bit.
+    header_bytes = BitVecVal(4 * (bits // 8), bits)
+    zero = BitVecVal(0, bits)
+    one = BitVecVal(1, bits)
+
+    # --- BV1: Fast-path allocation safety ---
+    slab_start = BitVec(f"slab_start_{bits}", bits)
+    cursor = BitVec(f"cursor_{bits}", bits)
+    limit = BitVec(f"limit_{bits}", bits)
+    size = BitVec(f"size_{bits}", bits)
+    align = BitVec(f"align_{bits}", bits)
+
+    mask = align - one
+    aligned = bv_sat_add(cursor, mask, bits) & (~mask)
+
+    valid_state = And(
+        bv_is_pow2(align, bits),
+        UGT(size, zero),
+        ULE(slab_start, cursor),
+        ULE(cursor, limit),
     )
 
-    s.add(z3.Not(z3.And(assoc, comm, idem, bot_id, top_abs, mono)))
-    prove_unsat("A1.escape_lattice_monotonicity", s)
-
-
-def verify_a2_stack_box_promotion() -> None:
-    """A2: A fixed-size Box allocation with escape == no_escape (0), single-scope
-    lifetime (never crosses a loop backedge), and static size S has identical
-    observable payload reads and post-scope live-heap state whether heap-boxed+RC'd
-    or stack-promoted with zero RC."""
-    s = z3.Solver()
-    payload = z3.BitVec("payload", 64)
-    heap_rc_before = z3.BitVec("heap_rc_before", 64)
-    escape_state = z3.BitVecVal(0, 2)  # proven no_escape
-    crosses_backedge = z3.BoolVal(False)
-
-    # Heap semantics: alloc(rc=1, payload), read payload, decref(rc -> 0) -> freed.
-    heap_read = payload
-    heap_rc_after = heap_rc_before  # alloc (+1) and scope-end decref (-1) cancel
-
-    # Stack-promoted semantics: store payload in frame slot, read payload, zero RC.
-    can_stack_promote = z3.And(escape_state == 0, z3.Not(crosses_backedge))
-    stack_read = payload
-    stack_rc_after = heap_rc_before
-
-    # Observable equivalence: identical read value and net heap live-object count.
-    s.add(can_stack_promote)
-    s.add(z3.Or(heap_read != stack_read, heap_rc_after != stack_rc_after))
-    prove_unsat("A2.stack_box_promotion_equivalence", s)
-
-
-def verify_a3_scoped_arena_reset_soundness() -> None:
-    """A3: Every live pointer surviving scope exit points outside [mark, cursor),
-    so resetting cursor := mark cannot dangle any surviving reference."""
-    s = z3.Solver()
-    mark, cursor, alloc_addr, alloc_size, surviving_ptr = z3.BitVecs(
-        "mark cursor alloc_addr alloc_size surviving_ptr", 64
-    )
-    # Well-formed bump region: mark <= alloc_addr, alloc_addr + alloc_size <= cursor, no wrap.
-    s.add(z3.ULE(mark, alloc_addr))
-    s.add(z3.UGT(alloc_size, 0))
-    s.add(z3.ULE(alloc_addr, alloc_addr + alloc_size))
-    s.add(z3.ULE(alloc_addr + alloc_size, cursor))
-
-    # Escape invariant: no pointer into [mark, cursor) escapes the scope.
-    in_arena = z3.And(z3.ULE(mark, surviving_ptr), z3.ULT(surviving_ptr, cursor))
-    s.add(z3.Not(in_arena))
-
-    # After reset(mark), freed bytes are [mark, cursor). Assert surviving_ptr overlaps alloc.
-    overlaps_freed = z3.And(
-        z3.ULE(alloc_addr, surviving_ptr),
-        z3.ULT(surviving_ptr, alloc_addr + alloc_size),
-    )
-    s.add(overlaps_freed)
-    prove_unsat("A3.scoped_arena_reset_no_dangling", s)
-
-
-def verify_a4_callee_into_caller_arena() -> None:
-    """A4: When callee `make` has escape summary `returns` (bit 0 only, bit 1 == 0)
-    and caller `check(make(depth))` does NOT let the returned value escape caller
-    (caller escape == 0), allocating `make`'s nodes in caller's scoped arena keeps
-    every node live throughout `check` and safely bulk-freed at caller exit."""
-    s = z3.Solver()
-    callee_esc = z3.BitVec("callee_esc", 2)
-    caller_use_esc = z3.BitVec("caller_use_esc", 2)
-
-    # Callee only returns its allocation (no external/global escape: bit 1 == 0).
-    s.add((callee_esc & z3.BitVecVal(2, 2)) == 0)
-    # Caller consumes callee's return value without escaping it (caller_use_esc == 0).
-    s.add(caller_use_esc == 0)
-
-    # Effective escape of callee's allocation inside caller's scope:
-    # if callee returned it (bit 0 == 1), it inherits caller_use_esc;
-    # if callee didn't return it (bit 0 == 0), it stays 0.
-    effective_esc = z3.If(
-        (callee_esc & z3.BitVecVal(1, 2)) != 0,
-        caller_use_esc,
-        z3.BitVecVal(0, 2),
+    # Exact fast-path condition from `ScopedArena.alloc`:
+    fast_guard = And(
+        ULE(cursor, limit),
+        UGE(aligned, cursor),
+        ULE(aligned, limit),
+        ULE(size, limit - aligned),
     )
 
-    # Must prove effective_esc == 0 (safe in caller's scoped arena).
-    s.add(effective_esc != 0)
-    prove_unsat("A4.callee_into_caller_arena_soundness", s)
-
-
-def verify_a5_loop_iteration_bounded_arena() -> None:
-    """A5: When a loop-body allocation is dead before the loop backedge (does not
-    flow into any loop-carried join parameter and does not escape the loop),
-    resetting the arena mark at the end of every iteration bounds peak arena
-    usage to a single iteration regardless of trip count N."""
-    s = z3.Solver()
-    iter_bytes, n_iters = z3.BitVecs("iter_bytes n_iters", 64)
-    mark = z3.BitVec("mark", 64)
-    flows_to_backedge = z3.BoolVal(False)
-    escapes_loop = z3.BoolVal(False)
-
-    s.add(z3.ULE(iter_bytes, 1 << 20))
-    s.add(z3.UGT(n_iters, 0))
-    s.add(z3.ULE(mark, mark + iter_bytes))
-
-    # Per-iteration reset: cursor at start of iteration k is always `mark`,
-    # peak during iteration k is `mark + iter_bytes`.
-    can_reset_per_iter = z3.And(z3.Not(flows_to_backedge), z3.Not(escapes_loop))
-    peak_bytes_above_mark = iter_bytes  # independent of n_iters!
-
-    s.add(can_reset_per_iter)
-    s.add(z3.UGT(peak_bytes_above_mark, iter_bytes))
-    prove_unsat("A5.loop_iteration_bounded_arena", s)
-
-
-def verify_a6_negative_return_escape_rejected() -> None:
-    """A6 [NEGATIVE]: An allocation that flows to `ret` (escape bit 0 set) MUST be
-    rejected for callee-local stack/arena promotion because the caller dereferences
-    it after callee's frame/arena has been torn down."""
-    s = z3.Solver()
-    ret_ptr, mark, cursor = z3.BitVecs("ret_ptr mark cursor", 64)
-    # Suppose an unsound compiler promoted a returned allocation into [mark, cursor).
-    s.add(z3.ULE(mark, ret_ptr))
-    s.add(z3.ULT(ret_ptr, cursor))
-    # After callee returns and resets cursor := mark, ret_ptr dangles inside freed range!
-    dangles = z3.And(z3.ULE(mark, ret_ptr), z3.ULT(ret_ptr, cursor))
-    s.add(dangles)
-    prove_sat("A6.negative_return_escape_dangles", s)
-
-
-def verify_a7_negative_store_into_escaping_param_rejected() -> None:
-    """A7 [NEGATIVE]: Storing a local allocation into an escaping struct/parameter
-    sets bit 1 (`escapes_param`), which MUST forbid local stack/arena promotion."""
-    s = z3.Solver()
-    param_esc = z3.BitVecVal(2, 2)  # param is observable by caller after return
-    alloc_esc = esc_join(z3.BitVecVal(0, 2), param_esc)
-    # An unsound rule ignoring bit 1 would allow promotion while alloc_esc != 0.
-    s.add(alloc_esc != 0)
-    prove_sat("A7.negative_escaping_param_store_rejected", s)
-
-
-def verify_a8_negative_loop_carried_escape_rejected() -> None:
-    """A8 [NEGATIVE]: If an allocation in iteration k flows across the backedge into
-    a loop-carried join parameter (read in iteration k+1), per-iteration reset would
-    dangle the previous iteration's value, and outer-scope arena without reset grows
-    unboundedly as O(N * iter_bytes)."""
-    s = z3.Solver()
-    iter_bytes, n_iters = z3.BitVecs("iter_bytes n_iters", 64)
-    s.add(z3.UGT(iter_bytes, 0))
-    s.add(z3.ULE(iter_bytes, 1 << 16))
-    s.add(z3.UGT(n_iters, 1024))
-    s.add(z3.ULE(n_iters, 1 << 20))
-    # Without per-iteration reset, outer arena usage exceeds any fixed constant bound.
-    total_outer_bytes = iter_bytes * n_iters
-    s.add(z3.UGT(total_outer_bytes, iter_bytes * 1024))
-    prove_sat("A8.negative_loop_carried_unbounded_growth", s)
-
-
-def verify_a9_negative_indirect_call_escape_rejected() -> None:
-    """A9 [NEGATIVE]: Passing a local allocation to an unknown/indirect/erased callee
-    whose escape summary is top (3) forces alloc_esc == 3 (must remain heap)."""
-    s = z3.Solver()
-    alloc_esc = z3.BitVec("alloc_esc", 2)
-    unknown_callee_param_esc = z3.BitVecVal(3, 2)
-    post_call_esc = esc_join(alloc_esc, unknown_callee_param_esc)
-    # Prove post_call_esc can NEVER be 0 (safe to promote).
-    s.add(post_call_esc == 0)
-    prove_unsat("A9.negative_indirect_call_cannot_promote", s)
-
-
-def verify_a10_bump_alignment_and_mark_reset() -> None:
-    """A10: For any power-of-two alignment A in {1,2,4,8,16,32,64} and non-overflowing
-    bump `(cursor + (A - 1)) & ~(A - 1)`, the returned address is A-aligned, >= cursor,
-    disjoint from earlier allocations (< cursor), and fits within [aligned, aligned+size)."""
-    s = z3.Solver()
-    cursor, size, limit = z3.BitVecs("cursor size limit", 64)
-    align_shift = z3.BitVec("align_shift", 64)
-    s.add(z3.ULE(align_shift, 6))  # A in {1, 2, 4, 8, 16, 32, 64}
-    align = z3.BitVecVal(1, 64) << align_shift
-    mask = align - 1
-
-    # No overflow in alignForward or aligned + size
-    s.add(z3.ULE(cursor, cursor + mask))
-    aligned = (cursor + mask) & (~mask)
-    s.add(z3.ULE(aligned, aligned + size))
     next_cursor = aligned + size
-    s.add(z3.ULE(next_cursor, limit))
+    fast_post = And(
+        (aligned & mask) == zero,          # Properly aligned
+        UGE(aligned, slab_start),          # Never before slab payload start
+        ULE(aligned, limit),               # Aligned address within slab
+        UGE(next_cursor, aligned),         # `aligned + size` does not wrap
+        ULE(next_cursor, limit),           # Entire `[aligned, aligned + size)` fits in slab
+        UGE(next_cursor, cursor),          # Monotonic cursor bump
+    )
+    prove(
+        f"BV1 ({tag}): ScopedArena.alloc fast-path alignment, bounds, no-wrap, monotonicity",
+        Implies(And(valid_state, fast_guard), fast_post),
+    )
 
-    # Properties that must hold for ALL valid inputs:
-    is_aligned = (aligned & mask) == 0
-    monotone_start = z3.ULE(cursor, aligned)
-    monotone_end = z3.ULE(aligned, next_cursor)
-    within_limit = z3.ULE(next_cursor, limit)
-    pad_bounded = z3.ULT(aligned - cursor, align)
+    # Mutant C1: omit `ULE(aligned, limit)` (the original bug in commit 2ee33eaea7).
+    buggy_c1_guard = And(
+        ULE(cursor, limit),
+        UGE(aligned, cursor),
+        ULE(size, limit - aligned),
+    )
+    expect_mutant_caught(
+        f"Mutant C1 ({tag}): omitting `aligned <= limit` breaks fast-path bounds",
+        Implies(And(valid_state, buggy_c1_guard), fast_post),
+    )
 
-    s.add(z3.Not(z3.And(is_aligned, monotone_start, monotone_end, within_limit, pad_bounded)))
-    prove_unsat("A10.bump_alignment_and_monotonicity", s)
+    # --- BV2: Slow-path checkedMinSlab and payload placement ---
+    base_addr = BitVec(f"base_addr_{bits}", bits)
+    slab_bytes = BitVec(f"slab_bytes_{bits}", bits)
+
+    max_pad = If(UGT(align, slab_align), align - slab_align, zero)
+    # Exact checked addition in `ScopedArena.checkedMinSlab`:
+    header_and_pad = header_bytes + max_pad
+    no_ovf_1 = UGE(header_and_pad, header_bytes)
+    min_slab = header_and_pad + size
+    no_ovf_2 = UGE(min_slab, header_and_pad)
+    checked_ok = And(no_ovf_1, no_ovf_2)
+
+    # True mathematical sum in wider bitvector (bits + 2) cannot overflow:
+    w = bits + 2
+    math_sum = ZeroExt(2, header_bytes) + ZeroExt(2, max_pad) + ZeroExt(2, size)
+    max_usize_wide = BitVecVal((1 << bits) - 1, w)
+
+    prove(
+        f"BV2a ({tag}): checkedMinSlab accepts iff true sum <= MAX_USIZE",
+        Implies(
+            And(bv_is_pow2(align, bits), UGT(size, zero)),
+            checked_ok == ULE(math_sum, max_usize_wide),
+        ),
+    )
+
+    # Mutant C2: saturating `+` with `min_slab < size` check (original bug).
+    buggy_min_slab = bv_sat_add(bv_sat_add(header_bytes, max_pad, bits), size, bits)
+    buggy_c2_accepts = Not(ULT(buggy_min_slab, size))
+    expect_mutant_caught(
+        f"Mutant C2 ({tag}): saturating `+|` with `min_slab < size` misses overflow",
+        Implies(
+            And(bv_is_pow2(align, bits), UGT(size, zero)),
+            Implies(buggy_c2_accepts, ULE(math_sum, max_usize_wide)),
+        ),
+    )
+
+    # Backing slab returned by `roc_ops.alloc(slab_alignment, slab_bytes)`:
+    # aligned to 16 bytes, at least `min_slab` bytes, non-wrapping in address space.
+    slab_end = base_addr + slab_bytes
+    backing_valid = And(
+        bv_is_pow2(align, bits),
+        UGT(size, zero),
+        checked_ok,
+        (base_addr & (slab_align - one)) == zero,
+        UGE(slab_bytes, min_slab),
+        UGE(slab_end, base_addr),
+    )
+
+    payload_start = base_addr + header_bytes
+    payload_addr = If(
+        ULE(align, slab_align),
+        payload_start,
+        (payload_start + max_pad) & (~mask),
+    )
+    payload_end = payload_addr + size
+
+    slow_post = And(
+        UGE(payload_start, base_addr),                     # `base + header` no wrap
+        UGE(payload_start + max_pad, payload_start),       # `payload_start + max_pad` no wrap
+        UGE(payload_addr, payload_start),                  # Never overlaps SlabHeader
+        (payload_addr & mask) == zero,                     # Exact requested alignment
+        UGE(payload_end, payload_addr),                    # `payload_addr + size` no wrap
+        ULE(payload_end, slab_end),                        # Fits inside allocated slab
+    )
+    prove(
+        f"BV2b ({tag}): allocSlow placement is aligned, preserves SlabHeader, never wraps or overflows",
+        Implies(backing_valid, slow_post),
+    )
+
+    # Mutant PadUnder: under-reserving `max_pad = align - 2 * slab_align` fails for align >= 32.
+    bad_pad = If(UGT(align, BitVecVal(32, bits)), align - BitVecVal(32, bits), zero)
+    bad_min = header_bytes + bad_pad + size
+    bad_backing = And(
+        bv_is_pow2(align, bits),
+        UGT(align, BitVecVal(32, bits)),
+        UGT(size, zero),
+        UGE(header_bytes + bad_pad, header_bytes),
+        UGE(bad_min, header_bytes + bad_pad),
+        (base_addr & (slab_align - one)) == zero,
+        slab_bytes == bad_min,
+        UGE(base_addr + slab_bytes, base_addr),
+    )
+    bad_payload_addr = (payload_start + (align - slab_align)) & (~mask)
+    expect_mutant_caught(
+        f"Mutant PadUnder ({tag}): smaller max_pad causes payload_addr + size > slab_end",
+        Implies(bad_backing, ULE(bad_payload_addr + size, base_addr + slab_bytes)),
+    )
+
+
+# =============================================================================
+# PART 2: Symbolic Operational Model of `src/lir/escape_arena.zig`
+# =============================================================================
+
+# Storage classes
+SC_HEAP = 0
+SC_STACK = 1
+SC_PROC_ARENA = 2
+SC_LOOP_ARENA = 3
+
+
+def verify_escape_arena_operational(
+    *,
+    drop_ptr_store: bool = False,
+    drop_bidir_taint: bool = False,
+    drop_loop_exit_liveness: bool = False,
+    drop_frame_tail_call: bool = False,
+    allow_mixed_caller_arena: bool = False,
+):
+    """
+    Build a 4-node symbolic LIR program and verify our analysis rules against
+    actual runtime reachability of bad states (UAF, RC-on-non-heap, storage
+    disagreement, or caller-arena heap leak).
+
+    Nodes 0..3 represent locals in a procedure (or caller/callee pair).
+    Each boolean relation is universally quantified by Z3 across all possible
+    CFGs/dataflow graphs of size 4!
+    """
+    N = 4
+
+    # Symbolic program graph:
+    # `flow[u][v]`: value flows from local u to local v (copy, struct/tag/box wrap,
+    #               ptr_load/ptr_cast, join-param init, etc.)
+    flow = [[Bool(f"flow_{u}_{v}") for v in range(N)] for u in range(N)]
+    # `is_alloc[u]`: local u is defined by an arena-eligible flat-interior allocation
+    is_alloc = [Bool(f"is_alloc_{u}") for u in range(N)]
+    # `is_heap_source[u]`: local u originates from a heap source (param, external call, literal, non-flat alloc)
+    is_heap_source = [Bool(f"is_heap_src_{u}") for u in range(N)]
+    # `is_rc_op[u]`: local u is consumed by an RC/uniqueness/dealloc/retain builtin
+    is_rc_op = [Bool(f"is_rc_op_{u}") for u in range(N)]
+    # `is_ptr_store[u]`: local u is stored into external/out-pointer memory via `ptr_store`
+    is_ptr_store = [Bool(f"is_ptr_store_{u}") for u in range(N)]
+    # `is_ret[u]`: local u is returned by the procedure
+    is_ret = [Bool(f"is_ret_{u}") for u in range(N)]
+    # `is_frame_tail_arg[u]`: local u is passed as an argument to a frame-replacing tail call
+    is_frame_tail_arg = [Bool(f"is_frame_tail_arg_{u}") for u in range(N)]
+    # `in_loop[u]`: allocation u is inside loop L
+    in_loop = [Bool(f"in_loop_{u}") for u in range(N)]
+    # `live_backedge[u]`: local u is live across loop L's backedge (e.g. loop-carried join param)
+    live_backedge = [Bool(f"live_backedge_{u}") for u in range(N)]
+    # `live_exit[u]`: local u is live across an exit edge of loop L (e.g. used after loop)
+    live_exit = [Bool(f"live_exit_{u}") for u in range(N)]
+
+    # --- Ground-truth runtime reachability (`reach[a][v]`: alloc/source `a` can reach local `v`) ---
+    # Transitive reflexive closure of `flow` (length <= N-1 is exact on N nodes).
+    reach = [[BoolVal(u == v) for v in range(N)] for u in range(N)]
+    for _ in range(N):
+        nxt = []
+        for u in range(N):
+            row = []
+            for v in range(N):
+                step = Or(reach[u][v], *[And(reach[u][k], flow[k][v]) for k in range(N)])
+                row.append(step)
+            nxt.append(row)
+        reach = nxt
+
+    # --- Analysis pass equations (exact least fixpoint in N rounds, exact for N=4) ---
+    lfp_ext = [
+        Or(
+            *(
+                ([is_ptr_store[u]] if not drop_ptr_store else [])
+                + ([is_frame_tail_arg[u]] if not drop_frame_tail_call else [])
+            )
+        )
+        if (not drop_ptr_store or not drop_frame_tail_call)
+        else BoolVal(False)
+        for u in range(N)
+    ]
+    lfp_ret = [is_ret[u] for u in range(N)]
+    lfp_loop = [
+        live_backedge[u] if drop_loop_exit_liveness else Or(live_backedge[u], live_exit[u])
+        for u in range(N)
+    ]
+    lfp_taint = [Or(is_heap_source[u], is_rc_op[u]) for u in range(N)]
+
+    for _ in range(N):
+        lfp_ext = [
+            Or(lfp_ext[u], *[And(flow[u][v], lfp_ext[v]) for v in range(N)])
+            for u in range(N)
+        ]
+        lfp_ret = [
+            Or(lfp_ret[u], *[And(flow[u][v], lfp_ret[v]) for v in range(N)])
+            for u in range(N)
+        ]
+        lfp_loop = [
+            Or(lfp_loop[u], *[And(flow[u][v], lfp_loop[v]) for v in range(N)])
+            for u in range(N)
+        ]
+        lfp_taint = [
+            Or(
+                lfp_taint[u],
+                *[And(flow[k][u], lfp_taint[k]) for k in range(N)],
+                *(
+                    [And(flow[u][v], lfp_taint[v]) for v in range(N)]
+                    if not drop_bidir_taint
+                    else []
+                ),
+            )
+            for u in range(N)
+        ]
+
+    # Placement decision for each allocation node `a` (mirroring `escape_arena.zig`):
+    # - Inside a loop: ONLY eligible for `SC_LOOP_ARENA` (or loop-local stack slot)
+    #   when NOT `lfp_loop[a]`, NOT `lfp_taint[a]`, NOT `lfp_ext[a]`, NOT `lfp_ret[a]`.
+    #   Loop-escaping allocations NEVER fall back to `SC_PROC_ARENA` (stays `SC_HEAP`).
+    # - Outside a loop (`Not(in_loop[a])`): eligible for `SC_STACK`/`SC_PROC_ARENA`
+    #   when NOT `lfp_taint[a]`, NOT `lfp_ext[a]`, NOT `lfp_ret[a]`.
+    placed_loop_arena = [
+        And(is_alloc[a], in_loop[a], Not(lfp_taint[a]), Not(lfp_ext[a]), Not(lfp_ret[a]), Not(lfp_loop[a]))
+        for a in range(N)
+    ]
+    placed_proc_local = [
+        And(
+            is_alloc[a],
+            Not(in_loop[a]),
+            Not(lfp_taint[a]),
+            Not(lfp_ext[a]),
+            Not(lfp_ret[a]),
+        )
+        for a in range(N)
+    ]
+    placed_non_heap = [Or(placed_loop_arena[a], placed_proc_local[a]) for a in range(N)]
+
+    # Caller-arena callee eligibility:
+    # A callee is caller-arena eligible iff:
+    # - at least one local alloc reaches `is_ret`
+    # - no local alloc reaching `is_ret` escapes externally or is heap-tainted
+    # - AND (unless mutated) NO `is_heap_source` can reach `is_ret`!
+    any_alloc_returns = Or(*[And(is_alloc[a], lfp_ret[a]) for a in range(N)])
+    all_ret_allocs_clean = And(*[
+        Implies(And(is_alloc[a], lfp_ret[a]), And(Not(lfp_ext[a]), Not(lfp_taint[a])))
+        for a in range(N)
+    ])
+    no_heap_source_returns = And(*[
+        Implies(is_heap_source[h], Not(lfp_ret[h])) for h in range(N)
+    ])
+    if allow_mixed_caller_arena:
+        is_caller_arena_callee = And(any_alloc_returns, all_ret_allocs_clean)
+    else:
+        is_caller_arena_callee = And(any_alloc_returns, all_ret_allocs_clean, no_heap_source_returns)
+
+    # --- Runtime Safety Properties (ground truth via `reach`) ---
+    # OP1: No UAF at return, frame-replacing tail call, or external `ptr_store`
+    op1 = And(*[
+        Implies(
+            And(placed_non_heap[a], reach[a][v]),
+            And(Not(is_ret[v]), Not(is_ptr_store[v]), Not(is_frame_tail_arg[v])),
+        )
+        for a in range(N)
+        for v in range(N)
+    ])
+
+    # OP2: No RC/uniqueness op on non-heap cell AND no storage-class disagreement
+    # (no join node `v` can receive BOTH a non-heap alloc `a` and a heap source `h`).
+    op2 = And(
+        *[
+            Implies(And(placed_non_heap[a], reach[a][v]), Not(is_rc_op[v]))
+            for a in range(N)
+            for v in range(N)
+        ],
+        *[
+            Implies(
+                And(placed_non_heap[a], is_heap_source[h], reach[a][v], reach[h][v]),
+                BoolVal(False),
+            )
+            for a in range(N)
+            for h in range(N)
+            for v in range(N)
+        ],
+    )
+
+    # OP3: No loop-arena UAF across backedge OR loop exit.
+    op3 = And(*[
+        Implies(
+            And(placed_loop_arena[a], reach[a][v]),
+            And(Not(live_backedge[v]), Not(live_exit[v])),
+        )
+        for a in range(N)
+        for v in range(N)
+    ])
+
+    # OP4: Caller-arena purity: if a callee is caller-arena eligible, NO heap
+    # source can reach any return local (otherwise the caller skips decref on a
+    # heap-allocated branch and leaks it).
+    op4 = Implies(
+        is_caller_arena_callee,
+        And(*[
+            Implies(And(is_heap_source[h], is_ret[v]), Not(reach[h][v]))
+            for h in range(N)
+            for v in range(N)
+        ]),
+    )
+
+    return op1, op2, op3, op4
 
 
 def main() -> None:
-    verify_a1_lattice_monotonicity()
-    verify_a2_stack_box_promotion()
-    verify_a3_scoped_arena_reset_soundness()
-    verify_a4_callee_into_caller_arena()
-    verify_a5_loop_iteration_bounded_arena()
-    verify_a6_negative_return_escape_rejected()
-    verify_a7_negative_store_into_escaping_param_rejected()
-    verify_a8_negative_loop_carried_escape_rejected()
-    verify_a9_negative_indirect_call_escape_rejected()
-    verify_a10_bump_alignment_and_mark_reset()
-    print("\nALL 10/10 ARENA & ESCAPE Z3 PROOFS PASSED!")
+    print("=== Part 1: Exact Bitvector Proofs of ScopedArena (32-bit & 64-bit) ===")
+    verify_scoped_arena_bitvectors(32)
+    verify_scoped_arena_bitvectors(64)
+
+    print("\n=== Part 2: Symbolic Operational Proofs of EscapeArena + Mutation Checks ===")
+    op1, op2, op3, op4 = verify_escape_arena_operational()
+    prove("OP1: No UAF via return, ptr_store, or frame-replacing tail call", op1)
+    prove("OP2: No RC-op on non-heap cell and no join storage-class disagreement", op2)
+    prove("OP3: No loop-iter-arena UAF across backedge or loop exit", op3)
+    prove("OP4: Caller-arena callee never leaks a mixed heap branch", op4)
+
+    # Mandatory mutation self-checks proving OP1-OP4 are non-vacuous:
+    m_c3_op1, _, _, _ = verify_escape_arena_operational(drop_ptr_store=True)
+    expect_mutant_caught("Mutant C3: dropping ptr_store escape breaks OP1 (UAF)", m_c3_op1)
+
+    _, m_c5_op2, _, _ = verify_escape_arena_operational(drop_bidir_taint=True)
+    expect_mutant_caught(
+        "Mutant C5: dropping backward heap_tainted propagation breaks OP2 (storage disagreement)",
+        m_c5_op2,
+    )
+
+    _, _, m_c6_op3, _ = verify_escape_arena_operational(drop_loop_exit_liveness=True)
+    expect_mutant_caught("Mutant C6: ignoring loop-exit liveness breaks OP3 (loop-exit UAF)", m_c6_op3)
+
+    m_c7_op1, _, _, _ = verify_escape_arena_operational(drop_frame_tail_call=True)
+    expect_mutant_caught("Mutant C7: ignoring frame-replacing tail call breaks OP1 (UAF)", m_c7_op1)
+
+    _, _, _, m_c8_op4 = verify_escape_arena_operational(allow_mixed_caller_arena=True)
+    expect_mutant_caught(
+        "Mutant C8: allowing mixed heap+local branch in caller-arena callee breaks OP4 (leak)",
+        m_c8_op4,
+    )
+
+    print("\nAll Stage 1 bitvector proofs, operational proofs, and mutation self-checks passed!")
 
 
 if __name__ == "__main__":
