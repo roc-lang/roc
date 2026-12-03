@@ -22948,6 +22948,16 @@ of its shared arms' joins, so all of them have those bindings in scope. A
 match whose scrutinee reassigns no binder it merges reserves and binds
 nothing, and lowers exactly as it would without this rule.
 
+A guard runs before its branch body, so the body reads a variable the guard
+reassigns, and carries it out of the match, at the version the guard leaves.
+Monotype lowers each guard before its body, in the branch's context. Boxy's
+decision tree lowers a guarded body before its guard, so for each guarded
+branch it reserves one local per binder the match merges that the guard's
+plan names, starts the body from those locals instead of the versions the
+scrutinee left, and assigns them on the guard's path once the guard is
+lowered, ahead of the guard's test. A guard that reassigns nothing the match
+merges reserves nothing.
+
 Monotype normally preserves source control structure, but compiler-generated
 algorithms may introduce typed `join_point` and `jump` expressions when their
 sharing is part of the producer's correctness or complexity contract. A join's

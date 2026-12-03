@@ -148,6 +148,9 @@ pub const Task = union(enum) {
     for_start: struct { loop: u32, pattern: PatternId, body: ExprId, plan: static_dispatch.IteratorForPlanId },
     /// Rebind a merge's binders to their values where its branches start.
     restore_merge: MergeId,
+    /// Rebind the binders a match guard reassigns to their versions after
+    /// it, where its branch body starts.
+    bind_guard_versions: []const GuardVersion,
     /// Rebind a merge's binders to its join's parameters.
     enter_merge: MergeId,
     /// Pop a loop condition: enter the body or leave the loop.
@@ -266,7 +269,7 @@ pub const Task = union(enum) {
     /// answers its outstanding request (null on its first step).
     match_advance: struct { state: *Match.State, input: ?CFStmtId },
     /// Pop a match guard's value into `cond`, continuing at `next`.
-    match_guard_done: struct { cond: LocalId, next: CFStmtId },
+    match_guard_done: struct { cond: LocalId, next: CFStmtId, versions: []const GuardVersion },
 };
 
 /// A literal conversion the compile-time evaluator runs where the literal
@@ -298,6 +301,14 @@ pub const Merge = struct {
     /// before both of its sides, records the values it leaves.
     pre: []LocalId,
     params: []LocalId,
+};
+
+/// A local holding the version a match guard leaves of a binder its match
+/// merges. The guarded body lowers before its guard, so it reads this local,
+/// which the guard's path assigns once the guard is lowered.
+pub const GuardVersion = struct {
+    binder: BinderId,
+    local: LocalId,
 };
 
 /// Names a `Merge` by its index among the builder's merges.
@@ -1388,13 +1399,7 @@ pub const Builder = struct {
             .tail => &.{},
             .joined => blk: {
                 const params = try arena.alloc(LocalId, binders.len);
-                for (pre, params) |before, *param| {
-                    var local = self.store.getLocal(before);
-                    if (local.dyn) |*dyn| {
-                        dyn.storage = .frame;
-                    }
-                    param.* = try self.addLocal(local);
-                }
+                for (pre, params) |before, *param| param.* = try self.mergedVersionLocal(before);
                 break :blk params;
             },
         };
@@ -1414,6 +1419,36 @@ pub const Builder = struct {
         while (self.join_infos.items.len <= index) try self.join_infos.append(self.allocator, .{ .value = .none, .merge = .none });
         self.join_infos.items[index] = .{ .value = .of(value), .merge = .of(merge) };
         return try self.declareJoin(id, params.items);
+    }
+
+    /// A fresh frame local for another version of a merged binder whose
+    /// version `before` is.
+    fn mergedVersionLocal(self: *Builder, before: LocalId) Allocator.Error!LocalId {
+        var local = self.store.getLocal(before);
+        if (local.dyn) |*dyn| {
+            dyn.storage = .frame;
+        }
+        return try self.addLocal(local);
+    }
+
+    /// For each guarded branch of a match merging `merge`, a local per merged
+    /// binder its guard reassigns (the guard's checked state merge plan).
+    fn reserveGuardVersions(self: *Builder, state: *Match.State, match: @FieldType(bodies_mod.ExprData, "match_"), merge: MergeId) Allocator.Error!void {
+        const m = self.merges.items[merge];
+        const arena = state.arena.allocator();
+        for (match.branches) |branch_idx| {
+            const branch = self.bodies().matchBranch(branch_idx);
+            const guard = branch.guard orelse continue;
+            const reassigned = try self.bodies().stateMergeBinders(guard);
+            var versions: std.ArrayList(GuardVersion) = .empty;
+            for (m.binders, m.pre) |binder, before| {
+                if (std.mem.findScalar(BinderId, reassigned, binder) == null) continue;
+                try versions.append(arena, .{ .binder = binder, .local = try self.mergedVersionLocal(before) });
+            }
+            if (versions.items.len == 0) continue;
+            try state.guard_versions.put(arena, guard, versions.items);
+            try state.guard_versions.put(arena, branch.value, versions.items);
+        }
     }
 
     /// Record the merge's binders' current values as where its next
@@ -3550,6 +3585,7 @@ pub const Builder = struct {
             .jump => |join| try self.emitJump(join, self.popValue()),
             .jump_without_value => |join| try self.emitJump(join, null),
             .restore_merge => |merge| try self.restoreMerge(merge),
+            .bind_guard_versions => |versions| for (versions) |version| try self.binders.put(self.allocator, version.binder, version.local),
             .enter_merge => |merge| try self.enterMerge(merge),
             .loop_test => |loop| try self.loopTest(loop.body, loop.head, loop.exit),
             .fill_recursive_slots => |pattern| try self.fillRecursiveSlots(pattern),
@@ -3755,6 +3791,10 @@ pub const Builder = struct {
             .match_advance => |advance| try self.matchAdvance(advance.state, advance.input),
             .match_guard_done => |done| {
                 const value = self.popValue();
+                for (done.versions) |version| {
+                    const current = self.binders.get(version.binder) orelse invariant("a binder a match merges went out of scope in a guard");
+                    try self.emitLinear(.{ .assign_ref = .{ .target = version.local, .op = LIR.RefOp.local(current), .next = undefined } });
+                }
                 try self.fill(try self.currentHole(), .{ .assign_ref = .{ .target = done.cond, .op = LIR.RefOp.local(value), .next = done.next } }, .source);
                 self.hole = null;
             },
@@ -10543,6 +10583,7 @@ pub const Builder = struct {
             if (state.merge) |m| try self.push(.{ .enter_merge = m });
             try self.push(.{ .resume_at = after });
         }
+        if (state.merge) |m| try self.reserveGuardVersions(state, match, m);
         state.remainder = try self.currentHole();
         self.hole = null;
 
@@ -10609,13 +10650,15 @@ pub const Builder = struct {
                     try self.push(.{ .match_advance = .{ .state = state, .input = answer } });
                     try self.pushBranchEnd(if (state.tail) null else state.done);
                     try self.push(.{ .expr = requested.body });
+                    // A guarded body starts from the versions its guard leaves.
+                    if (state.guard_versions.get(requested.body)) |versions| try self.push(.{ .bind_guard_versions = versions });
                     if (state.merge) |m| try self.push(.{ .restore_merge = m });
                     try self.push(.{ .resume_at = body_hole });
                 },
                 .guard => |guard| {
                     const guard_hole = try self.newHole();
                     try self.push(.{ .match_advance = .{ .state = state, .input = guard_hole } });
-                    try self.push(.{ .match_guard_done = .{ .cond = guard.cond, .next = guard.next } });
+                    try self.push(.{ .match_guard_done = .{ .cond = guard.cond, .next = guard.next, .versions = state.guard_versions.get(guard.guard) orelse &.{} } });
                     try self.push(.{ .expr = guard.guard });
                     if (state.merge) |m| try self.push(.{ .restore_merge = m });
                     try self.push(.{ .resume_at = guard_hole });
@@ -10626,7 +10669,7 @@ pub const Builder = struct {
                     try self.binders.put(self.allocator, guard.pat, guard.value);
                     const guard_hole = try self.newHole();
                     try self.push(.{ .match_advance = .{ .state = state, .input = guard_hole } });
-                    try self.push(.{ .match_guard_done = .{ .cond = guard.cond, .next = guard.next } });
+                    try self.push(.{ .match_guard_done = .{ .cond = guard.cond, .next = guard.next, .versions = &.{} } });
                     try self.push(.{ .literal_pattern_guard = guard.pat });
                     try self.push(.{ .resume_at = guard_hole });
                 },

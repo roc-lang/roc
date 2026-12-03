@@ -9,7 +9,9 @@ pub const tests = regression_cases ++
     underEachStrategy(var_reassigned_in_tail_if_condition) ++
     underEachStrategy(var_reassigned_in_match_scrutinee) ++
     underEachStrategy(var_reassigned_in_match_scrutinee_read_by_guard_and_shared_arm) ++
-    underEachStrategy(var_reassigned_in_tail_match_scrutinee);
+    underEachStrategy(var_reassigned_in_tail_match_scrutinee) ++
+    underEachStrategy(var_reassigned_in_match_guard) ++
+    underEachStrategy(refcounted_var_reassigned_in_guard_of_alternatives);
 
 /// `case` lowered with specialization, then without (`--specialize=no`).
 /// The wasm evaluator runs a module without the Boxy runtime object that a
@@ -158,6 +160,55 @@ const var_reassigned_in_tail_match_scrutinee: TestCase = .{
     \\main = (g(1), g(2))
     ,
     .expected = .{ .inspect_str = "(103, 6)" },
+};
+
+// A guard runs before its branch body, which reads a variable the guard
+// reassigns at the version it leaves.
+const var_reassigned_in_match_guard: TestCase = .{
+    .name = "a var reassigned in a match guard keeps that value in its branch and after",
+    .source_kind = .module,
+    .source =
+    \\f : I64 -> I64
+    \\f = |n| {
+    \\    var $x = n
+    \\    y = match n {
+    \\        k if {
+    \\            $x = $x + 1
+    \\            k > 0
+    \\        } => $x
+    \\        _ => 100
+    \\    }
+    \\    y * 1000 + $x
+    \\}
+    \\
+    \\main = (f(1), f(5))
+    ,
+    .expected = .{ .inspect_str = "(2002, 6006)" },
+};
+
+// A guard of several alternatives sharing one body, reassigning a
+// reference-counted var.
+const refcounted_var_reassigned_in_guard_of_alternatives: TestCase = .{
+    .name = "a refcounted var reassigned in a guard of alternatives keeps that value in their body and after",
+    .source_kind = .module,
+    .source =
+    \\f : List(Str), Str -> Str
+    \\f = |items, sep| {
+    \\    var $acc = Str.concat("start", sep)
+    \\    tag = match items {
+    \\        [first, ..] | [_, first] if {
+    \\            $acc = Str.concat($acc, first)
+    \\            Str.count_utf8_bytes(first) > 2
+    \\        } => Str.concat($acc, "!")
+    \\        [] => "none"
+    \\        _ => "other"
+    \\    }
+    \\    "${tag}|${$acc}"
+    \\}
+    \\
+    \\main = (f(["hello", "x"], ":"), f([], ":"))
+    ,
+    .expected = .{ .inspect_str = "(\"start:hello!|start:hello\", \"none|start:\")" },
 };
 
 const regression_cases = [_]TestCase{
