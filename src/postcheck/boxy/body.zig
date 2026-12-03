@@ -146,7 +146,7 @@ pub const Task = union(enum) {
     numeral_arg: struct { literal: NumeralLiteral, ty: TypeId },
     /// Pop a `for` loop's iterable and run the loop.
     for_start: struct { loop: u32, pattern: PatternId, body: ExprId, plan: static_dispatch.IteratorForPlanId },
-    /// Rebind a merge's binders to their values before its construct.
+    /// Rebind a merge's binders to their values where its branches start.
     restore_merge: MergeId,
     /// Rebind a merge's binders to its join's parameters.
     enter_merge: MergeId,
@@ -289,10 +289,13 @@ pub const LiteralAt = union(enum) {
 };
 
 /// A control-flow construct's merge of the binders it reassigns (a checked
-/// state merge plan): their values before it, and the join parameters that
-/// carry their values after it.
+/// state merge plan): their values where its branches start, and the join
+/// parameters that carry their values after it.
 pub const Merge = struct {
     binders: []const BinderId,
+    /// The binders' values where the branches lowered next start: those the
+    /// construct starts with, until an `if` level's condition, which runs
+    /// before both of its sides, records the values it leaves.
     pre: []LocalId,
     params: []LocalId,
 };
@@ -1411,6 +1414,15 @@ pub const Builder = struct {
         while (self.join_infos.items.len <= index) try self.join_infos.append(self.allocator, .{ .value = .none, .merge = .none });
         self.join_infos.items[index] = .{ .value = .of(value), .merge = .of(merge) };
         return try self.declareJoin(id, params.items);
+    }
+
+    /// Record the merge's binders' current values as where its next
+    /// branches start.
+    pub fn markMergeStart(self: *Builder, merge: MergeId) void {
+        const m = self.merges.items[merge];
+        for (m.binders, m.pre) |binder, *start| {
+            start.* = self.binders.get(binder) orelse invariant("a merged binder went out of scope inside its construct");
+        }
     }
 
     pub fn restoreMerge(self: *Builder, merge: MergeId) Allocator.Error!void {
@@ -4193,7 +4205,7 @@ pub const Builder = struct {
                     try self.tail_exprs.put(self.allocator, if_.final_else, {});
                     // Each branch returns; nothing reads the construct's
                     // own value, and each branch starts from the binder
-                    // values the construct started with.
+                    // values its condition leaves.
                     const merge = try self.beginMerge(try self.bodies().stateMergeBinders(expr_id), .tail);
                     try self.push(.unreachable_or_unit);
                     try self.push(.{ .if_test = .{ .expr = expr_id, .index = 0, .join = null, .merge = merge } });
@@ -10468,9 +10480,11 @@ pub const Builder = struct {
         const if_ = self.bodies().exprDataOf(expr_id, .if_);
         const cond = self.popValue();
         const holes = try self.emitBoolSwitch(cond);
+        // The condition runs before either side, so each side starts from the
+        // binder values it leaves, not those the construct started with.
+        if (merge) |m| self.markMergeStart(m);
         // Pushed in reverse execution order: the then-branch runs first, then
-        // the else side continues at its own hole. Each side starts from the
-        // binder values the construct started with.
+        // the else side continues at its own hole.
         if (index + 1 < if_.branches.len) {
             try self.push(.{ .if_test = .{ .expr = expr_id, .index = index + 1, .join = join, .merge = merge } });
             try self.push(.{ .expr = self.bodies().ifBranch(if_.branches[index + 1]).cond });

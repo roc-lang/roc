@@ -22925,6 +22925,15 @@ statement over control flow shares that expression's plan. Monotype reads
 these plans and keeps no memo of its own, so parallel lanes never each
 recompute them.
 
+A construct's branches start from the binder versions its earlier parts
+leave. An `if` condition runs before both of its sides, so a variable the
+condition reassigns is read in either side, and carried out of the `if`, at
+the version the condition leaves, never the one the `if` started with. Each
+later level of an `if` chain starts from the versions its own condition
+leaves. Boxy declares an `if`'s join and records its merge before lowering the
+first condition, so it records the merge's starting versions again once each
+level's condition is lowered, and starts both of that level's sides from them.
+
 Monotype normally preserves source control structure, but compiler-generated
 algorithms may introduce typed `join_point` and `jump` expressions when their
 sharing is part of the producer's correctness or complexity contract. A join's

@@ -3,7 +3,90 @@
 const TestCase = @import("parallel_runner.zig").TestCase;
 
 /// Eval regression cases.
-pub const tests = [_]TestCase{
+pub const tests = regression_cases ++
+    underEachStrategy(var_reassigned_in_if_condition) ++
+    underEachStrategy(var_reassigned_in_else_if_conditions) ++
+    underEachStrategy(var_reassigned_in_tail_if_condition);
+
+/// `case` lowered with specialization, then without (`--specialize=no`).
+/// The wasm evaluator runs a module without the Boxy runtime object that a
+/// `roc build` links in, so the unspecialized variant runs on the native
+/// backends.
+fn underEachStrategy(comptime case: TestCase) [2]TestCase {
+    var boxy = case;
+    boxy.name = case.name ++ " (specialize=no)";
+    boxy.specialization_strategy = .boxy;
+    boxy.skip.wasm = true;
+    return .{ case, boxy };
+}
+
+// An `if` condition runs before both of its sides, so the branches and the
+// code after the `if` read a variable the condition reassigns at the version
+// it leaves.
+const var_reassigned_in_if_condition: TestCase = .{
+    .name = "a var reassigned in an if condition keeps that value in the branches and after",
+    .source_kind = .module,
+    .source =
+    \\f : I64 -> I64
+    \\f = |n| {
+    \\    var $x = n
+    \\    y = if {
+    \\        $x = $x + 1
+    \\        $x == 2
+    \\    } { $x } else { $x + 100 }
+    \\    y * 1000 + $x
+    \\}
+    \\
+    \\main = (f(1), f(5))
+    ,
+    .expected = .{ .inspect_str = "(2002, 106006)" },
+};
+
+// Each later level of an `if` chain starts from the versions every earlier
+// condition left.
+const var_reassigned_in_else_if_conditions: TestCase = .{
+    .name = "a var reassigned in each condition of an else-if chain keeps each value",
+    .source_kind = .module,
+    .source =
+    \\f : I64 -> I64
+    \\f = |n| {
+    \\    var $x = n
+    \\    y = if {
+    \\        $x = $x + 1
+    \\        $x == 5
+    \\    } { $x } else if {
+    \\        $x = $x * 10
+    \\        $x == 20
+    \\    } { $x + 1 } else { $x + 100 }
+    \\    y * 1000 + $x
+    \\}
+    \\
+    \\main = (f(4), f(1), f(2))
+    ,
+    .expected = .{ .inspect_str = "(5005, 21020, 130030)" },
+};
+
+// In tail position every branch returns, and still starts from the version
+// the condition leaves.
+const var_reassigned_in_tail_if_condition: TestCase = .{
+    .name = "a var reassigned in a tail if condition keeps that value in the branches",
+    .source_kind = .module,
+    .source =
+    \\g : I64 -> I64
+    \\g = |n| {
+    \\    var $x = n
+    \\    if {
+    \\        $x = $x * 3
+    \\        $x > 5
+    \\    } { $x } else { $x + 100 }
+    \\}
+    \\
+    \\main = (g(1), g(2))
+    ,
+    .expected = .{ .inspect_str = "(103, 6)" },
+};
+
+const regression_cases = [_]TestCase{
     .{
         // `Str.from_utf8_lossy` returns independently owned storage. The Wasm
         // lowering must not reinterpret the consumed List allocation as the
