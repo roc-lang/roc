@@ -94,6 +94,8 @@ pub const FrameCallables = @import("frame_callables.zig");
 pub const EscapeArena = @import("escape_arena.zig");
 /// Exact post-RangeProve counted-loop auto-vectorization planner, certifier, and SIMD rewriter.
 pub const LoopVectorize = @import("loop_vectorize.zig");
+/// Exact 2-3 level perfect-nest loop interchange planner, certifier, and LIR rewriter.
+pub const LoopInterchange = @import("loop_interchange.zig");
 /// Final immutable failure-image guards and explicit completion.
 pub const ComptimeValueGuards = @import("comptime_value_guards.zig");
 
@@ -178,6 +180,7 @@ test "lir tests" {
     _ = @import("arc_parallel_test.zig");
     _ = @import("escape_arena_fuzz_test.zig");
     _ = @import("loop_vectorize_fuzz_test.zig");
+    _ = @import("loop_interchange_fuzz_test.zig");
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(LIR);
     std.testing.refAllDecls(LirStore);
@@ -212,6 +215,7 @@ test "lir tests" {
     std.testing.refAllDecls(PureGvnLicm);
     std.testing.refAllDecls(EscapeArena);
     std.testing.refAllDecls(LoopVectorize);
+    std.testing.refAllDecls(LoopInterchange);
 }
 
 /// Canonical packed product data and committed-layout copy plans.

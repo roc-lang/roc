@@ -91,9 +91,10 @@ While `formal-native-compiler` finishes Windows amd64 (`x86_64_windows`) and mer
 
 ### Track A / B
 
-- [ ] **3.1 Exact 2–3 Level Perfect-Nest Interchange (`src/lir/loop_interchange.zig` + Z3 proof)**
-  - Recognize exact perfectly nested pure counted loops (`i, j, k`) with invariant outer bounds and stride-N inner reads / stride-1 middle writes, proving exact iteration-order equivalence (including IEEE-754 order preservation when `j` lanes are independent).
-  - Reorder to `i, k, j` so Stage 2's counted-loop vectorizer emits contiguous broadcast-FMA (`C[i, j..j+W] += A[i, k] * B[k, j..j+W]`).
+- [x] **3.1 Exact 2–3 Level Perfect-Nest Interchange (`src/lir/loop_interchange.zig`, `src/lir/loop_interchange_fuzz_test.zig`, `tools/verify_lir/verify_interchange.py`)**
+  - Proved **102 `unsat` Z3 theorems** (`I0`–`I4`) + **9/9 `sat` mutation self-checks** (`M1`–`M9`) covering O(1) zero-trip guard equivalence, universal 64-bit modular 2D affine injectivity, distinct-cell 2D map & transpose array-memory equivalence (`u8`/`u32`/`u64` + IEEE-754 `f32`/`f64` + arbitrary uninterpreted pure functions), per-outer-slice accumulation `(j, k) -> (k, j)` exact non-reassociating IEEE-754 bit-pattern preservation for 3-level matmul, and 2D associative+commutative integer reductions (including simultaneous slice-store + reduction multi-carry nests).
+  - Implemented exact 2–3 level perfect-nest recognizer (`analyzeProc`), genuinely independent iterative-bitset-dominator structural certifier (`verifyPlan`), and linear ARC-clean single-parent-tree rewriter (`rewritePlan`) with strict `proven_no_wrap` store injectivity, signed `add nsw` reduction rejection, and deterministic locality profitability scoring.
+  - Hardened across **two independent adversarial reviews** (closing 8 P0s, 3 P1s, and 4 P2s); verified with **100% passing LIR tests (`0 leaks`)**, a **300-seed compositional typed LIR differential fuzzer** (random depth 1–3 pure DAGs + multi-carry nests + strict IEEE-754 `f32`/`f64` + real `Arc.insert` + debug `ArcCertify`), 3-level `f64` matmul `(i, j, k) -> (i, k, j)`, and end-to-end `LoopInterchange -> LoopVectorize` 128-bit SIMD synergy.
 
 ---
 
