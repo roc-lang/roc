@@ -1786,7 +1786,7 @@ fn decBinaryWrapper(comptime op: anytype) fn (*u64, *u64, u64, u64, u64, u64) ca
         fn wrapper(out_low: *u64, out_high: *u64, a_low: u64, a_high: u64, b_low: u64, b_high: u64) callconv(.c) void {
             const a: i128 = @bitCast(i128h.from_u64_pair(a_low, a_high));
             const b: i128 = @bitCast(i128h.from_u64_pair(b_low, b_high));
-            const raw = op(dec.RocDec{ .num = a }, dec.RocDec{ .num = b }, in_process_host.ops());
+            const raw = @call(.always_inline, op, .{ dec.RocDec{ .num = a }, dec.RocDec{ .num = b }, in_process_host.ops() });
             const result: u128 = @bitCast(if (@TypeOf(raw) == dec.RocDec) raw.num else raw);
             out_low.* = @truncate(result);
             out_high.* = i128h.hi64(result);
