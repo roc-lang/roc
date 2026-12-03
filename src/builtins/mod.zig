@@ -25,6 +25,8 @@ pub const linux_static_pie = @import("linux_static_pie.zig");
 pub const num = @import("num.zig");
 pub const numeric_conversions = @import("numeric_conversions.zig");
 pub const rc_callback_abi = @import("rc_callback_abi.zig");
+/// Deterministic scoped bump-arena allocator for non-escaping LIR allocations.
+pub const scoped_arena = @import("scoped_arena.zig");
 pub const simd = @import("simd.zig");
 pub const str = @import("str.zig");
 pub const delimiter = @import("delimiter.zig");
@@ -57,6 +59,7 @@ test "builtins tests" {
     std.testing.refAllDecls(@import("num.zig"));
     std.testing.refAllDecls(@import("numeric_conversions.zig"));
     std.testing.refAllDecls(@import("rc_callback_abi.zig"));
+    std.testing.refAllDecls(@import("scoped_arena.zig"));
     std.testing.refAllDecls(@import("sha256.zig"));
     std.testing.refAllDecls(@import("simd.zig"));
     std.testing.refAllDecls(@import("str.zig"));

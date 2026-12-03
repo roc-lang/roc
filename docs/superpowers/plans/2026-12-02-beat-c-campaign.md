@@ -1,0 +1,118 @@
+# Campaign: Beat C Runtime Performance While Preserving Fast Compilation
+
+**Worktree:** `/Users/jack/code/roc/.claude/worktrees/beat-c-campaign` (branch `beat-c-campaign`, branched off `upstream/main` at `4962c6b3f1`, `2026-12-02 22:03 ET`)
+**Prerequisite Milestone (in `formal-native-compiler`):** `--opt=native` outperforms LLVM (`--opt=speed`) on 17/17 native benchmarks (`0.86x` geomean, `2.6x` faster builds) and 17/17 Wasm benchmarks (`0.80x` geomean, `2.3x–2.4x` faster builds), with 381/381 Z3 `unsat` proofs and 105/105 `minici` green.
+**Campaign Goal:** Close the remaining semantic and codegen gaps between Roc `--opt=native` and optimized C (`clang -O3`), decisively outperforming idiomatic/production C and reaching `~0.95x–1.05x` parity with hand-tuned C across allocation-heavy, numeric/array, and call-heavy workloads, while staying within a **`<= +8%` total post-check compile-time budget** (preserving `>= 2x–4x` faster builds than LLVM).
+
+## Non-Negotiable Compiler Invariants (`AGENTS.md` & `design.md`)
+
+- **Zero heuristics, fallbacks, or workarounds:** Every analysis and transformation consumes explicit compiler data (`LowLevel.RcEffect`, `RangeProve` facts, `layout.Store`, `LirStore` CFG/call-graph) via exact dataflow or exact structural checks. No cost-model heuristics.
+- **Strict RC boundary:** Backends never invent reference-counting policy. Stack/arena promotion and RC elision happen explicitly in LIR with an independent Debug verifier; backends only lower explicit LIR statements mechanically.
+- **No Debug benchmarks:** Never benchmark or report timings, instruction counts, or memory stats from a Debug compiler. Always build and verify `ReleaseFast` before benchmarking.
+- **Formal verification & certification:** Every new rewrite rule is proven `unsat` in Z3 (`tools/verify_arena/`, `tools/verify_lir/`, `tools/isle_zig/`), and every new IR transform ships with an independent Debug certifier.
+- **Fast compilation budget:** Every pass must be strictly linear or near-linear (`O(P + S)` per call-graph wave), parallelizable, and O(1)-fast to skip on non-matching procedures.
+- **Timestamps:** Report all clock times in US Eastern Time (`America/New_York`), explicitly labeled `ET`.
+
+---
+
+## Merge & Conflict Strategy (Track A vs. Track B)
+
+While `formal-native-compiler` finishes Windows amd64 (`x86_64_windows`) and merges/rebases, this campaign separates work into two tracks:
+
+- **Track A (Conflict-Free: execute now in `beat-c-campaign` off `upstream/main`):** Brand-new standalone modules, runtime primitives, Z3 proof suites, LIR analysis/planning passes, and unit tests that touch **zero** files modified by `formal-native-compiler`.
+- **Track B (Post-Rebase on `formal-native-compiler`):** Pipeline wiring into `checked_pipeline.zig`, `LirStore.zig`, `arc.zig`, `LirToMach.zig`, `MachIR.zig`, `InternalAbi.zig`, `EmitPipeline.zig`, `LirCodeGen.zig`, and `WasmCodeGen.zig`.
+
+---
+
+## Stage 1: Scoped Static Arena & Stack Promotion (Start Here)
+
+**Target Compile-Time Cost:** `~1–3%` post-check (expected net `~0%` or faster downstream because eliminating RC calls shrinks `RegAlloc` and code size).
+**Target Runtime Impact:** `2x–5x` on allocation-heavy tree/AST/parser workloads (`binary_trees`, `json_parse_20k`, `dict_100k`), `~1.0x` parity with manual-arena C.
+
+### Track A (Conflict-Free: Build Now)
+
+- [x] **1A.1 Formal Z3 Arena & Escape Proof Suite (`tools/verify_arena/verify_arena.py`)**
+  - Modeled the 2-bit escape summary lattice (`none`, `returns_only`, `external`, `top`) and proved all **10/10 Z3 proofs (`A1`–`A10`)** covering lattice monotonicity, fixed-size `Box` stack promotion, scoped arena O(1) reset soundness, callee-into-caller arena promotion (`check(make(depth))`), loop-iteration bounded arena reset, negative rejections (return escape, escaping-param store, loop-carried unbounded growth, indirect/erased call), and bump-pointer alignment/monotonicity.
+- [x] **1A.2 Scoped Bump-Arena Runtime Primitive (`src/builtins/scoped_arena.zig`)**
+  - Implemented freestanding `ScopedArena` backed strictly by `RocOps.alloc`/`RocOps.dealloc` (16B backing slabs with intra-slab padding for arbitrary power-of-two alignments up to 64B+, geometric slab chaining up to 1 MiB, O(1) `mark`/`reset`, zero-leak `deinit`), wired in `src/builtins/mod.zig` and verified with unit tests.
+- [x] **1A.3 Exact Interprocedural LIR Escape & Arena Inference Pass (`src/lir/escape_arena.zig`)**
+  - Implemented monotone interprocedural fixpoint (`analyze`), 3-color DFS loop-header & loop-carried backedge detection, explicit `LowLevel.RcEffect` + `layout.Store` classification (`.stack_promote`, `.proc_scoped_arena`, `.loop_iter_arena`, `.callee_return_arena_candidate`, `.heap`), `CallerArenaCall` discovery, independent structural certifier (`verifyPlan`), and 6 unit tests (all passing under `run-test-zig-module-lir`).
+
+### Track B (Post-Rebase on `formal-native-compiler`)
+
+- [ ] **1B.1 Explicit LIR Arena Region & Stack-Box Representation (`LIR.zig`, `LirStore.zig`, `arc.zig`, `arc_certify.zig`)**
+  - Add explicit LIR statements `arena_enter` / `arena_exit` (paired with scope/loop-iteration boundaries and crash cleanup) and allocation-storage metadata consumed by ARC (arena/stack-promoted allocations emit zero `incref`/`decref`/`free` and keep `arc_certify` 100% sound).
+  - Add explicit callee-arena-parameter specialization (`make_in_arena(arena, depth)`) so helper-built non-escaping trees (`binary_trees` `check(make(depth))`) allocate directly into the caller's scoped arena!
+- [ ] **1B.2 Mechanical Backend Lowering (`LirToMach.zig`, `EmitPipeline.zig`, `LirCodeGen.zig`, `WasmCodeGen.zig`)**
+  - Lower `.stack_promote` to `ptr_alloca` / `stack_addr` and `.scoped_arena` to inline bump pointer + cold slab-grow call (`preserve_most` in Stage 4), keeping zero ownership policy in any backend.
+- [ ] **1B.3 Verify & Benchmark (`ReleaseFast`)**
+  - Verify `binary_trees`, `json_parse_20k`, `dict_100k`, `alloc-count`, Exercism, Debug `arc_certify` + `RegAllocCertify`, and `zig build minici`.
+
+---
+
+## Stage 2: Exact Post-`RangeProve` Auto-Vectorization
+
+**Target Compile-Time Cost:** `~2–5%` post-check (`O(1)` rejection on 95%+ of functions; capped loop size `<= 64` LIR stmts).
+**Target Runtime Impact:** `2x–8x` on contiguous numeric, array, string-scan, hash, and crypto loops.
+
+### Track A (Conflict-Free: Can Build Analysis & Planner Now)
+
+- [ ] **2A.1 Formal Z3 Vectorization Proof Suite (`tools/verify_lir/verify_vectorize.py`)**
+  - Prove lane-wise equivalence for:
+    - Contiguous stride-1 `u8`/`i32`/`u32`/`i64`/`u64`/`f32`/`f64` elementwise maps,
+    - Associative integer/bitwise reductions (`+`, `^`, `|`, `&`, `min`, `max`),
+    - Overflow-safe integer vectorization (vector overflow flag + scalar trap fallback),
+    - Strict IEEE-754 non-reassociating float vectorization (elementwise & independent-lane broadcast-FMA).
+- [ ] **2A.2 Exact Counted-Loop Vectorizer Planner (`src/lir/loop_vectorize.zig`)**
+  - Exact post-`RangeProve` counted-loop recognizer (`i = start; i < end; i += 1`, `<= 64` stmts, no calls, proven bounds & unique destination buffer, zero loop-carried dependences except associative reductions).
+  - Emits exact 128-bit vector main loop + scalar epilogue directly in LIR using existing `simd_*` low-level ops (so AArch64 NEON, x86-64 SSE2/AVX2, and later Wasm SIMD128 all benefit from one pass!).
+
+### Track B (Post-Rebase on `formal-native-compiler`)
+
+- [ ] **2B.1 Wire `loop_vectorize` after `RangeProve` + Add Floating-Point `vec128` Ops in `MachIR` / `SimdEmit.zig`**
+  - Add `f32x4` and `f64x2` (`vadd`/`vsub`/`vmul`/`vfma`/`vdiv`/`vsqrt`/`vsplat`/`vload128`/`vstore128`) to `MachIR` and `SimdEmit.zig` (AArch64 NEON + x86-64 SSE2/AVX2/FMA) with Z3 encoding & semantic proofs.
+  - Add local adjacent-offset 2x/4x `f64`/`f32`/`i64` SLP pairing for straight-line blocks (`nbody_f64`).
+
+---
+
+## Stage 3: Perfect-Nest Loop Interchange & Register Blocking
+
+**Target Compile-Time Cost:** `< 1%` post-check (only triggers on perfectly nested 2–3 deep pure scalar counted loops).
+**Target Runtime Impact:** `2x–6x` on 2D/3D numeric kernels (`matmul_f64`, stencils, image filters).
+
+### Track A / B
+
+- [ ] **3.1 Exact 2–3 Level Perfect-Nest Interchange (`src/lir/loop_interchange.zig` + Z3 proof)**
+  - Recognize exact perfectly nested pure counted loops (`i, j, k`) with invariant outer bounds and stride-N inner reads / stride-1 middle writes, proving exact iteration-order equivalence (including IEEE-754 order preservation when `j` lanes are independent).
+  - Reorder to `i, k, j` so Stage 2's counted-loop vectorizer emits contiguous broadcast-FMA (`C[i, j..j+W] += A[i, k] * B[k, j..j+W]`).
+
+---
+
+## Stage 4: Closed-World Internal ABI Beyond C (`~0%` Compile-Time Cost)
+
+**All Stage 4 work is Track B (Post-Rebase on `formal-native-compiler`, touching `InternalAbi.zig`, `LirToMach.zig`, `EmitPipeline.zig`, `RegAlloc.zig`, `LirCodeGen.zig`).**
+
+- [ ] **4.1 `preserve_most` Cold/Slow-Path Calling Convention**
+  - Mark slow-path runtime/RC/grow helpers (`list_append` grow stub, `roc_alloc`, `box_drop_queued`, cold `decref` slow paths, arena slab-grow) as `preserve_most` so cold calls inside hot loops impose **zero** register clobbers on the hot path.
+- [ ] **4.2 Direct FPR / `vec128` Argument & Return Passing in `roc_internal`**
+  - Pass and return `f32`, `f64`, and `vec128` directly in FPR/SIMD registers (`D0..D7` / `XMM0..XMM7`) on internal `.roc` calls instead of bitcasting through GPRs.
+- [ ] **4.3 Multi-Register Returns & Shadow-Space-Free Internal ABI on x86-64 / Windows amd64**
+  - Lift x86-64 internal register returns from 16B to 24B–32B (`RAX, RDX, RCX, R8`), matching AArch64's zero-`sret` `RocStr`/`RocList` returns.
+  - On Windows amd64 internal `.roc` calls: 7–8 GPR args + 6+ XMM args, **0 bytes shadow space**, and 24B–32B register returns (keeping Win64 C ABI strictly at C/builtin/host/exported boundaries).
+- [ ] **4.4 Unpacked `Try` / Tag-Union Returns & Scalarized Mixed-Class Struct Passing**
+  - Return `Try(T, E)` payload words in `R0..R2` and discriminant in a dedicated register (zero stack packing / `sret` for `Try(Str, E)` / `Try(List, E)`).
+  - Pass small-to-medium structs unpacked directly across GPRs + FPRs.
+- [ ] **4.5 Pinned Scoped-Arena Pointer Integration**
+  - Keep active scoped-arena state accessible with minimal register pressure alongside pinned `roc_ops` (`X20`/`R12`).
+
+---
+
+## Stage 5: Head-to-Head C Benchmark Suite & Final Verification Gate
+
+- [ ] **5.1 Fair Head-to-Head C Benchmark Harness (`tools/bench_c/`)**
+  - Compare Roc `--opt=native` (`ReleaseFast`) directly against equivalent **idiomatic C** (`clang -O3`, standard `malloc`/`free`, `qsort`, `char*`) and **hand-tuned C** (`clang -O3 -march=native -flto`, arenas, `restrict`) across the 17 benchmark workloads, recording runtime, compile speed, and binary size with bit-exact stdout verification in `docs/superpowers/plans/bench_c_log.md`.
+- [ ] **5.2 Full Certification Gate**
+  - 100% Z3 `unsat` across all proof suites (`verify_arena`, `verify_lir`, `verify_peepholes`, `verify_wasm`, `verify_vectorize`).
+  - Debug certifiers (`arc_certify`, `escape_arena.verifyPlan`, `RegAllocCertify`, `WasmCertify`) 100% green.
+  - Full `zig build minici` 100% green (`0 failed, 0 crashed`).
+  - Verified `ReleaseFast` compile-time budget (`<= +8%` post-check vs pre-campaign baseline; still `>= 2x` faster than LLVM).

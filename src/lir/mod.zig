@@ -90,6 +90,8 @@ pub const ImmortalLocals = @import("immortal_locals.zig");
 pub const TailDrive = @import("tail_drive.zig");
 /// Function values built in their caller's frame.
 pub const FrameCallables = @import("frame_callables.zig");
+/// Exact interprocedural escape and scoped bump-arena inference over LIR.
+pub const EscapeArena = @import("escape_arena.zig");
 /// Final immutable failure-image guards and explicit completion.
 pub const ComptimeValueGuards = @import("comptime_value_guards.zig");
 
@@ -204,6 +206,7 @@ test "lir tests" {
     std.testing.refAllDecls(LirImage);
     std.testing.refAllDecls(FrameCallables);
     std.testing.refAllDecls(PureGvnLicm);
+    std.testing.refAllDecls(EscapeArena);
 }
 
 /// Canonical packed product data and committed-layout copy plans.
