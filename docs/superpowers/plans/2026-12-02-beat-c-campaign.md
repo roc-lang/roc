@@ -63,20 +63,23 @@ While `formal-native-compiler` finishes Windows amd64 (`x86_64_windows`) and mer
 
 ### Track A (Conflict-Free: Can Build Analysis & Planner Now)
 
-- [ ] **2A.1 Formal Z3 Vectorization Proof Suite (`tools/verify_lir/verify_vectorize.py`)**
-  - Prove lane-wise equivalence for:
-    - Contiguous stride-1 `u8`/`i32`/`u32`/`i64`/`u64`/`f32`/`f64` elementwise maps,
-    - Associative integer/bitwise reductions (`+`, `^`, `|`, `&`, `min`, `max`),
-    - Overflow-safe integer vectorization (vector overflow flag + scalar trap fallback),
-    - Strict IEEE-754 non-reassociating float vectorization (elementwise & independent-lane broadcast-FMA).
-- [ ] **2A.2 Exact Counted-Loop Vectorizer Planner (`src/lir/loop_vectorize.zig`)**
-  - Exact post-`RangeProve` counted-loop recognizer (`i = start; i < end; i += 1`, single-block pure vectorizable body with no calls, proven bounds & unique destination buffer, zero loop-carried dependences except associative reductions).
-  - Emits exact 128-bit vector main loop + scalar epilogue directly in LIR using existing `simd_*` low-level ops (so AArch64 NEON, x86-64 SSE2/AVX2, and later Wasm SIMD128 all benefit from one pass!).
+- [x] **2A.1 Formal Z3 Vectorization Proof Suite (`tools/verify_lir/verify_vectorize.py`)**
+  - Proved **198 `unsat` array-memory theorems** (`V1`–`V5`) + **10/10 `sat` mutation self-checks** (`M1`–`M10`) in ~15s covering:
+    - `V1`: 64-bit unsigned trip-count guard (`start < end`), overflow-free `vec_end = end - ((end - start) % W)` partition, and non-wrapping `iv * elem_bytes` byte-offset addressing (`M1` catches naive `i + W <= end` wrap).
+    - `V2`: Genuine Z3 `Array` memory proofs for contiguous stride-1 binary and unary elementwise maps (`8x16`, `16x8`, `32x4`, `64x2`, separate and same-index in-place; `M2` catches cross-index dependence, `M9` catches signed `simd_abs_wrap` misapplied to unsigned `u8`).
+    - `V3`: Commutative-monoid horizontal reductions (`add_wrap`, `xor`, `or`, `and`, `umin`, `umax`, `smin`, `smax`) with exact identities and arbitrary initial accumulators (`M3` catches non-associative subtraction, `M4` catches wrong `0` AND identity).
+    - `V4`: Checked integer overflow flags, guarded-store/trap equivalence (`uadd`, `usub`, `sadd`, `ssub`), and unsigned checked addition reduction equivalence (`M5`/`M6` catch missing check and store-before-check; `M10` catches signed checked `i8` reduction silently missing overflow).
+    - `V5`: Genuine IEEE-754 `f32x4` and `f64x2` (`RNE`) packed 128-bit bitvector array-memory equivalence (`add`, `sub`, `mul`, `div`, `sqrt`, `broadcast_mul_add`, `broadcast_fma`; `M7` catches float horizontal reduction reassociation, `M8` catches FMA vs unfused `mul+add`).
+- [x] **2A.2 Exact Counted-Loop Vectorizer Planner, Independent Certifier, and 128-bit SIMD Rewriter (`src/lir/loop_vectorize.zig`, `src/lir/loop_vectorize_fuzz_test.zig`)**
+  - Implemented exact post-`RangeProve` counted-loop recognizer with full-CFG kill-aware dominance (supporting `switch_stmt` guards like `LoopAppendPromote` and 2D nested inner loops while killing outer-loop backedge redefinitions), strict execution-order def-before-use, exit-region liveness checks, non-aliasing, strict IEEE-754 float-reduction rejection, signed checked-reduction rejection, and cross-backend SIMD op/width gating (`LLVM` + `Dev` + `Wasm` + `ARC`).
+  - Implemented genuinely independent structural certifier (`verifyPlan`) using iterative bitset dominator fixpoint + full 27-field candidate re-derivation and equality checking, plus linear ARC-clean 128-bit SIMD rewriter (`rewritePlan`) maintaining `proc.frame_locals` and leaving the original scalar loop verbatim as the `< W` epilogue.
+  - Hardened across **two independent adversarial reviews** (closing 15 P0s + 1 latent P1); verified with **771/771 LIR tests** (`0 leaks`), a **500-seed compositional typed LIR differential fuzzer** running bit-exact scalar vs. 128-bit SIMD oracle + real `Arc.insert` + debug `ArcCertify` on every rewritten loop, and explicit regression tests for every adversarial P0/P1 exploit.
 
 ### Track B (Post-Rebase on `formal-native-compiler`)
 
-- [ ] **2B.1 Wire `loop_vectorize` after `RangeProve` + Add Floating-Point `vec128` Ops in `MachIR` / `SimdEmit.zig`**
+- [ ] **2B.1 Wire `loop_vectorize` after `RangeProve` + Extend SIMD Ops (`MachIR`, `SimdEmit.zig`, `LirCodeGen.zig`, `LowLevel.zig`)**
   - Add `f32x4` and `f64x2` (`vadd`/`vsub`/`vmul`/`vfma`/`vdiv`/`vsqrt`/`vsplat`/`vload128`/`vstore128`) to `MachIR` and `SimdEmit.zig` (AArch64 NEON + x86-64 SSE2/AVX2/FMA) with Z3 encoding & semantic proofs.
+  - Lift `elem_size == 8` in `LirCodeGen.generateSimdLoad` and add unconditional in-place `simd_store_16_in_place_unchecked` (unlocking immediate `u16..i64` and float stores in `loop_vectorize.zig`).
   - Add local adjacent-offset 2x/4x `f64`/`f32`/`i64` SLP pairing for straight-line blocks (`nbody_f64`).
 
 ---

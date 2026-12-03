@@ -92,6 +92,8 @@ pub const TailDrive = @import("tail_drive.zig");
 pub const FrameCallables = @import("frame_callables.zig");
 /// Exact interprocedural escape and scoped bump-arena inference over LIR.
 pub const EscapeArena = @import("escape_arena.zig");
+/// Exact post-RangeProve counted-loop auto-vectorization planner, certifier, and SIMD rewriter.
+pub const LoopVectorize = @import("loop_vectorize.zig");
 /// Final immutable failure-image guards and explicit completion.
 pub const ComptimeValueGuards = @import("comptime_value_guards.zig");
 
@@ -175,6 +177,7 @@ test "lir tests" {
     _ = @import("proc_passes_test.zig");
     _ = @import("arc_parallel_test.zig");
     _ = @import("escape_arena_fuzz_test.zig");
+    _ = @import("loop_vectorize_fuzz_test.zig");
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(LIR);
     std.testing.refAllDecls(LirStore);
@@ -208,6 +211,7 @@ test "lir tests" {
     std.testing.refAllDecls(FrameCallables);
     std.testing.refAllDecls(PureGvnLicm);
     std.testing.refAllDecls(EscapeArena);
+    std.testing.refAllDecls(LoopVectorize);
 }
 
 /// Canonical packed product data and committed-layout copy plans.
