@@ -14,6 +14,7 @@ const num = @import("num.zig");
 const utils = @import("utils.zig");
 const erased_callable = @import("erased_callable.zig");
 const native_callable = @import("native_callable.zig");
+const scoped_arena = @import("scoped_arena.zig");
 const rc_callback_abi = @import("rc_callback_abi.zig");
 const dec = @import("dec.zig");
 const hash = @import("hash.zig");
@@ -2590,4 +2591,101 @@ pub noinline fn roc_builtins_native_callable_drive(pending: *native_callable.Pen
 /// The trampoline's pending cell, when the trampoline invoked this callable.
 pub fn roc_builtins_native_callable_caller_cell(out: ?*anyopaque) callconv(.c) ?*native_callable.Pending {
     return native_callable.callerCell(out);
+}
+
+/// Allocate `size` bytes aligned to `alignment` from a scoped bump arena.
+/// Used directly by backends and as the cold slow path after inline bump checks.
+pub fn roc_builtins_scoped_arena_alloc(
+    arena: *scoped_arena.ScopedArena,
+    size: usize,
+    alignment: usize,
+) callconv(.c) [*]u8 {
+    return arena.alloc(size, alignment, in_process_host.ops());
+}
+
+/// Restore a scoped arena to `saved_mark`, releasing any overflow slabs created
+/// after the mark (keeping at most one warm spare slab).
+pub fn roc_builtins_scoped_arena_reset(
+    arena: *scoped_arena.ScopedArena,
+    saved_mark: *const scoped_arena.Mark,
+) callconv(.c) void {
+    arena.reset(saved_mark.*, in_process_host.ops());
+}
+
+/// Loop-backedge rewind of a scoped arena to `saved_mark`, keeping at most one
+/// root slab warm across iterations while freeing any overflow slabs.
+pub fn roc_builtins_scoped_arena_reset_retaining_first_slab(
+    arena: *scoped_arena.ScopedArena,
+    saved_mark: *const scoped_arena.Mark,
+) callconv(.c) void {
+    arena.resetRetainingFirstSlab(saved_mark.*, in_process_host.ops());
+}
+
+/// Release every active slab and any spare slab owned by a scoped arena.
+pub fn roc_builtins_scoped_arena_deinit(arena: *scoped_arena.ScopedArena) callconv(.c) void {
+    arena.deinit(in_process_host.ops());
+}
+
+/// Initialize an empty `RocList` with capacity `capacity` backed by a scoped arena
+/// (no refcount header; lifetime managed by the enclosing arena scope).
+pub fn roc_builtins_scoped_arena_list_with_capacity(
+    out: *RocList,
+    arena: *scoped_arena.ScopedArena,
+    capacity: u64,
+    alignment: u32,
+    element_width: usize,
+) callconv(.c) void {
+    if (capacity == 0) {
+        out.* = RocList.empty();
+        return;
+    }
+    if (element_width == 0) {
+        const cap: usize = @intCast(@min(capacity, @as(u64, RocList.max_zero_sized_capacity)));
+        out.* = RocList.zeroSized(0, cap);
+        return;
+    }
+    const roc_ops = in_process_host.ops();
+    const cap_usize = std.math.cast(usize, capacity) orelse {
+        roc_ops.crash("List capacity overflowed address space");
+    };
+    if (cap_usize > RocList.max_zero_sized_capacity) {
+        roc_ops.crash("List capacity overflowed capacity word");
+    }
+    const total_bytes = std.math.mul(usize, cap_usize, element_width) catch {
+        roc_ops.crash("List allocation size overflowed address space");
+    };
+    const align_usize: usize = @max(@as(usize, alignment), @alignOf(usize));
+    const bytes = arena.alloc(total_bytes, align_usize, roc_ops);
+    out.* = .{
+        .bytes = bytes,
+        .length = 0,
+        .capacity_or_alloc_ptr = RocList.encodeCapacity(cap_usize),
+    };
+}
+
+/// Initialize an empty `RocStr` with capacity `capacity` backed by a scoped arena
+/// (small capacities remain inline small strings; big capacities have no refcount header).
+pub fn roc_builtins_scoped_arena_str_with_capacity(
+    out: *RocStr,
+    arena: *scoped_arena.ScopedArena,
+    capacity: u64,
+) callconv(.c) void {
+    if (capacity < @sizeOf(RocStr)) {
+        out.* = RocStr.empty();
+        return;
+    }
+    const roc_ops = in_process_host.ops();
+    const cap_usize = std.math.cast(usize, capacity) orelse {
+        roc_ops.crash("Str capacity overflowed address space");
+    };
+    const max_str_capacity: usize = std.math.maxInt(usize) >> 1;
+    if (cap_usize > max_str_capacity) {
+        roc_ops.crash("Str capacity overflowed capacity word");
+    }
+    const bytes = arena.alloc(cap_usize, @sizeOf(usize), roc_ops);
+    out.* = .{
+        .bytes = bytes,
+        .capacity_or_alloc_ptr = RocStr.encodeCapacity(cap_usize),
+        .length = 0,
+    };
 }

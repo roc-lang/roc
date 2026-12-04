@@ -106,9 +106,12 @@ pub const Builder = struct {
     pending_cell_vr: ?MachIR.VReg = null,
     caller_drives_vr: ?MachIR.VReg = null,
     hot_reload_code_ref_vr: ?MachIR.VReg = null,
+    arena_ptr_vr: ?MachIR.VReg = null,
+    arena_mark_slots: []u32 = &.{},
     local_to_vreg: collections.DenseMapUnmanaged(LIR.LocalId, MachIR.VReg) = .{},
     local_to_vreg_hi: collections.DenseMapUnmanaged(LIR.LocalId, MachIR.VReg) = .{},
     local_to_stack_slot: collections.DenseMapUnmanaged(LIR.LocalId, u32) = .{},
+    stack_box_slots: collections.DenseMapUnmanaged(LIR.CFStmtId, u32) = .{},
     join_to_block: collections.DenseMapUnmanaged(LIR.JoinPointId, MachIR.BlockId) = .{},
     pred_counts: collections.DenseMapUnmanaged(LIR.CFStmtId, u32) = .{},
     shared_stmt_to_block: collections.DenseMapUnmanaged(LIR.CFStmtId, MachIR.BlockId) = .{},
@@ -190,6 +193,7 @@ pub const Builder = struct {
         self.local_to_vreg.deinit(self.allocator);
         self.local_to_vreg_hi.deinit(self.allocator);
         self.local_to_stack_slot.deinit(self.allocator);
+        self.stack_box_slots.deinit(self.allocator);
         self.join_to_block.deinit(self.allocator);
         self.pred_counts.deinit(self.allocator);
         self.shared_stmt_to_block.deinit(self.allocator);
@@ -222,7 +226,116 @@ pub const Builder = struct {
         self.direct_sret_locals.deinit(self.allocator);
         self.readonly_ptr_params.deinit(self.allocator);
         self.trap_blocks.deinit(self.allocator);
+        if (self.arena_mark_slots.len > 0) self.allocator.free(self.arena_mark_slots);
         self.func.deinit();
+    }
+
+    /// Reserve (or reuse) a fixed stack slot for a `.stack_frame`-promoted box
+    /// statement and emit its address into `dst`.
+    fn emitStackFrameBoxSlot(
+        self: *Builder,
+        block: MachIR.BlockId,
+        stmt_id: LIR.CFStmtId,
+        elem_size: u32,
+        elem_align: u32,
+        dst: MachIR.VReg,
+    ) LowerError!void {
+        const entry = try self.stack_box_slots.getOrPut(self.allocator, stmt_id);
+        if (!entry.found_existing) {
+            const slot_bytes = @max((elem_size + 7) & ~@as(u32, 7), 8);
+            const slot_align = @max(elem_align, 8);
+            entry.value_ptr.* = try self.func.allocStackSlot(slot_bytes, slot_align);
+        }
+        try self.func.appendInst(block, .{ .stack_addr = .{ .dst = dst, .slot_offset = entry.value_ptr.* } });
+    }
+
+    /// Mechanical inline bump-pointer fast path for a `.scoped_arena` allocation of
+    /// compile-time-known `(size, alignment)`, falling back to `scoped_arena_alloc`
+    /// on slab miss. Exact match to the Z3/Lean-4-proven `ScopedArena.alloc` contract.
+    fn emitScopedArenaAllocConst(
+        self: *Builder,
+        block_ptr: *MachIR.BlockId,
+        size: u64,
+        alignment: u64,
+        dst: MachIR.VReg,
+    ) LowerError!void {
+        const arena_ptr = self.arena_ptr_vr orelse return error.UnsupportedStmt;
+        const align_eff: u64 = @max(alignment, 1);
+        std.debug.assert((align_eff & (align_eff - 1)) == 0);
+        if (size == 0) {
+            try self.func.appendInst(block_ptr.*, .{ .const_i64 = .{ .dst = dst, .value = @bitCast(align_eff) } });
+            return;
+        }
+
+        const start_blk = block_ptr.*;
+        const fast_blk = try self.func.newBlock(false);
+        const cold_blk = try self.func.newBlock(true);
+        const join_blk = try self.func.newBlock(false);
+
+        const cursor_vr = self.func.newVReg();
+        const limit_vr = self.func.newVReg();
+        try self.func.appendInst(start_blk, .{ .load_mem = .{ .dst = cursor_vr, .base = arena_ptr, .offset_bytes = 0, .kind = .u64 } });
+        try self.func.appendInst(start_blk, .{ .load_mem = .{ .dst = limit_vr, .base = arena_ptr, .offset_bytes = 8, .kind = .u64 } });
+
+        var check_blk = start_blk;
+        var aligned_vr = cursor_vr;
+        if (align_eff > 1) {
+            const mask: u64 = align_eff - 1;
+            const mask_vr = try self.emitConstI64(check_blk, @bitCast(mask));
+            const inv_mask_vr = try self.emitConstI64(check_blk, @bitCast(~mask));
+            const plus_mask = self.func.newVReg();
+            const aligned = self.func.newVReg();
+            try self.func.appendInst(check_blk, .{ .add_wrap = .{ .dst = plus_mask, .lhs = cursor_vr, .rhs = mask_vr } });
+            try self.func.appendInst(check_blk, .{ .bit_and = .{ .dst = aligned, .lhs = plus_mask, .rhs = inv_mask_vr } });
+
+            const no_wrap_blk = try self.func.newBlock(false);
+            self.func.setTerm(check_blk, .{ .branch_cmp = .{
+                .cond = .ge_u,
+                .lhs = aligned,
+                .rhs = cursor_vr,
+                .if_true = no_wrap_blk,
+                .if_false = cold_blk,
+            } });
+
+            const in_limit_blk = try self.func.newBlock(false);
+            self.func.setTerm(no_wrap_blk, .{ .branch_cmp = .{
+                .cond = .le_u,
+                .lhs = aligned,
+                .rhs = limit_vr,
+                .if_true = in_limit_blk,
+                .if_false = cold_blk,
+            } });
+
+            check_blk = in_limit_blk;
+            aligned_vr = aligned;
+        }
+
+        const avail_vr = self.func.newVReg();
+        const size_vr = try self.emitConstI64(check_blk, @bitCast(size));
+        try self.func.appendInst(check_blk, .{ .sub_wrap = .{ .dst = avail_vr, .lhs = limit_vr, .rhs = aligned_vr } });
+        self.func.setTerm(check_blk, .{ .branch_cmp = .{
+            .cond = .ge_u,
+            .lhs = avail_vr,
+            .rhs = size_vr,
+            .if_true = fast_blk,
+            .if_false = cold_blk,
+        } });
+
+        // Fast path: advance cursor and yield `aligned_vr`.
+        const next_cursor = self.func.newVReg();
+        const fast_size_vr = try self.emitConstI64(fast_blk, @bitCast(size));
+        try self.func.appendInst(fast_blk, .{ .add_wrap = .{ .dst = next_cursor, .lhs = aligned_vr, .rhs = fast_size_vr } });
+        try self.func.appendInst(fast_blk, .{ .store_mem = .{ .base = arena_ptr, .offset_bytes = 0, .value = next_cursor, .kind = .u64 } });
+        try self.func.appendInst(fast_blk, .{ .mov = .{ .dst = dst, .src = aligned_vr } });
+        self.func.setTerm(fast_blk, .{ .jump = join_blk });
+
+        // Cold path: grow slab via `roc_builtins_scoped_arena_alloc`.
+        const cold_size_vr = try self.emitConstI64(cold_blk, @bitCast(size));
+        const cold_align_vr = try self.emitConstI64(cold_blk, @bitCast(align_eff));
+        try self.emitCallBuiltin(cold_blk, .scoped_arena_alloc, &.{ arena_ptr, cold_size_vr, cold_align_vr }, &.{dst});
+        self.func.setTerm(cold_blk, .{ .jump = join_blk });
+
+        block_ptr.* = join_blk;
     }
 
     fn updateModeImm(unique_args: u64) i64 {
@@ -5513,7 +5626,9 @@ pub const Builder = struct {
 
             const args = store.getLocalSpan(proc.args);
             const takes_pending = proc.takesPendingCell();
-            const total_params = args.len + @intFromBool(takes_pending);
+            const arena_info = store.procArenaInfo(proc_id);
+            const takes_arena = arena_info.takes_caller_arena;
+            const total_params = args.len + @intFromBool(takes_pending) + @intFromBool(takes_arena);
             const arg_layouts = try allocator.alloc(layout_mod.Idx, total_params);
             defer allocator.free(arg_layouts);
             const pass_by_ptr = try allocator.alloc(bool, total_params);
@@ -5527,6 +5642,9 @@ pub const Builder = struct {
             }
             if (takes_pending) {
                 arg_layouts[args.len] = .opaque_ptr;
+            }
+            if (takes_arena) {
+                arg_layouts[args.len + @intFromBool(takes_pending)] = .opaque_ptr;
             }
 
             const initial_reg_idx: u8 = if (b.sret_ptr_vr != null) 1 else 0;
@@ -5542,9 +5660,10 @@ pub const Builder = struct {
             var stack_arg_off: u32 = 0;
             for (0..total_params) |i| {
                 const is_hidden_pending = takes_pending and i == args.len;
+                const is_hidden_arena = takes_arena and i == args.len + @intFromBool(takes_pending);
                 const arg_layout = arg_layouts[i];
                 const nr = b.paramRegCount(arg_layout);
-                if (is_hidden_pending) {
+                if (is_hidden_pending or is_hidden_arena) {
                     const p_vr = b.func.newVReg();
                     if (effective_cc != .roc_internal or reg_idx < b.max_reg_args) {
                         try b.func.params.append(allocator, p_vr);
@@ -5554,7 +5673,11 @@ pub const Builder = struct {
                         stack_arg_off += 8;
                         reg_idx = b.max_reg_args;
                     }
-                    b.pending_cell_vr = p_vr;
+                    if (is_hidden_pending) {
+                        b.pending_cell_vr = p_vr;
+                    } else {
+                        b.arena_ptr_vr = p_vr;
+                    }
                     continue;
                 }
                 const arg_local = GuardedList.at(args, i);
@@ -5674,6 +5797,22 @@ pub const Builder = struct {
         }
         if (proc.uses_pending_cell and !proc.takesPendingCell()) {
             try b.emitOwnPendingCell(entry_block, invocation_vr);
+        }
+        {
+            const proc_arena = store.procArenaInfo(proc_id);
+            if (!proc_arena.takes_caller_arena and proc_arena.mark_count > 0) {
+                const arena_slot = try b.func.allocStackSlot(32, 8);
+                const arena_vr = b.func.newVReg();
+                try b.func.appendInst(entry_block, .{ .stack_addr = .{ .dst = arena_vr, .slot_offset = arena_slot } });
+                try b.emitZeroBytes(entry_block, arena_vr, 32);
+                b.arena_ptr_vr = arena_vr;
+            }
+            if (proc_arena.mark_count > 0) {
+                b.arena_mark_slots = try allocator.alloc(u32, proc_arena.mark_count);
+                for (0..proc_arena.mark_count) |mi| {
+                    b.arena_mark_slots[mi] = try b.func.allocStackSlot(24, 8);
+                }
+            }
         }
         try b.analyzeLoops();
         // Hoist `bytes` and `len` extraction to `entry_block` for immutable `Str`
@@ -6799,11 +6938,19 @@ pub const Builder = struct {
                         try self.func.appendInst(block, .{ .store_mem = .{ .base = dst_ptr, .offset_bytes = list_cap_offset, .value = cap_vr, .kind = .u64 } });
                     } else {
                         const total_bytes: u64 = @as(u64, elem_size) * num_elems;
-                        const sz_vr = try self.emitConstI64(block, @intCast(total_bytes));
-                        const al_vr = try self.emitConstI64(block, @intCast(list_abi.elem_alignment));
-                        const rc_vr = try self.emitConstI64(block, if (list_abi.contains_refcounted) 1 else 0);
                         const heap_ptr = self.func.newVReg();
-                        try self.emitCallBuiltin(block, .allocate_with_refcount, &.{ sz_vr, al_vr, rc_vr }, &.{heap_ptr});
+                        switch (s.storage) {
+                            .heap => {
+                                const sz_vr = try self.emitConstI64(block, @intCast(total_bytes));
+                                const al_vr = try self.emitConstI64(block, @intCast(list_abi.elem_alignment));
+                                const rc_vr = try self.emitConstI64(block, if (list_abi.contains_refcounted) 1 else 0);
+                                try self.emitCallBuiltin(block, .allocate_with_refcount, &.{ sz_vr, al_vr, rc_vr }, &.{heap_ptr});
+                            },
+                            .scoped_arena => {
+                                try self.emitScopedArenaAllocConst(&block, total_bytes, @max(@as(u64, list_abi.elem_alignment), 8), heap_ptr);
+                            },
+                            .stack_frame => unreachable, // ArenaLower.verifyLowered rejects stack_frame on assign_list
+                        }
                         for (0..elems.len) |i| {
                             const elem_local = GuardedList.at(elems, i);
                             const elem_layout = self.runtimeLayout(self.store.getLocal(elem_local).layout_idx);
@@ -6877,7 +7024,11 @@ pub const Builder = struct {
                                 continue;
                             } else if (lv.tag == .box) {
                                 const box_abi = self.layouts.builtinBoxAbi(target_layout);
-                                try self.emitAllocWithRefcountConst(block, box_abi.elem_size, box_abi.elem_alignment, box_abi.contains_refcounted, dst);
+                                switch (extra.alloc_storage) {
+                                    .heap => try self.emitAllocWithRefcountConst(block, box_abi.elem_size, box_abi.elem_alignment, box_abi.contains_refcounted, dst),
+                                    .stack_frame => try self.emitStackFrameBoxSlot(block, current, box_abi.elem_size, box_abi.elem_alignment, dst),
+                                    .scoped_arena => try self.emitScopedArenaAllocConst(&block, box_abi.elem_size, box_abi.elem_alignment, dst),
+                                }
                                 try self.emitZeroBytes(block, dst, box_abi.elem_size);
                                 current = s.next;
                                 continue;
@@ -6964,7 +7115,11 @@ pub const Builder = struct {
                                 continue;
                             } else if (lv.tag == .box) {
                                 const box_abi = self.layouts.builtinBoxAbi(target_layout);
-                                try self.emitAllocWithRefcountConst(block, box_abi.elem_size, box_abi.elem_alignment, box_abi.contains_refcounted, dst);
+                                switch (extra.alloc_storage) {
+                                    .heap => try self.emitAllocWithRefcountConst(block, box_abi.elem_size, box_abi.elem_alignment, box_abi.contains_refcounted, dst),
+                                    .stack_frame => try self.emitStackFrameBoxSlot(block, current, box_abi.elem_size, box_abi.elem_alignment, dst),
+                                    .scoped_arena => try self.emitScopedArenaAllocConst(&block, box_abi.elem_size, box_abi.elem_alignment, dst),
+                                }
                                 if (self.isAggregateLayout(a0_layout)) {
                                     if (self.is_aarch64 and box_abi.elem_size >= 32) {
                                         try self.emitByteCopySimd(block, dst, a0, box_abi.elem_size);
@@ -6989,6 +7144,17 @@ pub const Builder = struct {
                         } else if (s.op == .list_with_capacity) {
                             const target_layout = self.runtimeLayout(self.store.getLocal(s.target).layout_idx);
                             const list_abi = self.layouts.builtinListAbi(target_layout);
+                            if (extra.alloc_storage == .scoped_arena) {
+                                const dst_ptr = try self.getOrCreateAggregateSlot(block, s.target);
+                                const arena_ptr = self.arena_ptr_vr orelse return error.UnsupportedStmt;
+                                const al_vr = try self.emitConstI64(block, @intCast(list_abi.elem_alignment));
+                                const sz_vr = try self.emitConstI64(block, @intCast(list_abi.elem_size));
+                                try self.emitCallBuiltin(block, .scoped_arena_list_with_capacity, &.{ dst_ptr, arena_ptr, a0, al_vr, sz_vr }, &.{});
+                                current = s.next;
+                                continue;
+                            } else if (extra.alloc_storage == .stack_frame) {
+                                unreachable; // ArenaLower.verifyLowered rejects stack_frame on list_with_capacity
+                            }
                             if (list_abi.elem_size == 0) {
                                 const dst_ptr = try self.getOrCreateAggregateSlot(block, s.target);
                                 const zero = try self.emitConstI64(block, 0);
@@ -7276,7 +7442,14 @@ pub const Builder = struct {
                             continue;
                         } else if (s.op == .str_with_capacity) {
                             const dst_ptr = try self.getOrCreateAggregateSlot(block, s.target);
-                            try self.emitCallBuiltin(block, LowLevelBuiltins.strOp(.str_with_capacity), &.{ dst_ptr, a0 }, &.{});
+                            switch (extra.alloc_storage) {
+                                .heap => try self.emitCallBuiltin(block, LowLevelBuiltins.strOp(.str_with_capacity), &.{ dst_ptr, a0 }, &.{}),
+                                .scoped_arena => {
+                                    const arena_ptr = self.arena_ptr_vr orelse return error.UnsupportedStmt;
+                                    try self.emitCallBuiltin(block, .scoped_arena_str_with_capacity, &.{ dst_ptr, arena_ptr, a0 }, &.{});
+                                },
+                                .stack_frame => unreachable, // ArenaLower.verifyLowered rejects stack_frame on str_with_capacity
+                            }
                             current = s.next;
                             continue;
                         } else if (s.op == .str_to_utf8) {
@@ -9488,7 +9661,9 @@ pub const Builder = struct {
                     const callee_params = self.store.getLocalSpan(callee.args);
                     if (args.len != callee_params.len) return error.UnsupportedStmt;
                     const takes_pending = callee.takesPendingCell();
-                    const total_args = args.len + @intFromBool(takes_pending);
+                    const takes_arena = self.store.procArenaInfo(s.proc).takes_caller_arena;
+                    std.debug.assert(extra.pass_arena == takes_arena);
+                    const total_args = args.len + @intFromBool(takes_pending) + @intFromBool(takes_arena);
 
                     const arg_layouts = try self.allocator.alloc(layout_mod.Idx, total_args);
                     defer self.allocator.free(arg_layouts);
@@ -9499,6 +9674,9 @@ pub const Builder = struct {
                     }
                     if (takes_pending) {
                         arg_layouts[args.len] = .opaque_ptr;
+                    }
+                    if (takes_arena) {
+                        arg_layouts[args.len + @intFromBool(takes_pending)] = .opaque_ptr;
                     }
 
                     const initial_reg_idx: u8 = if (use_sret) 1 else 0;
@@ -9525,8 +9703,9 @@ pub const Builder = struct {
 
                         for (0..total_args) |i| {
                             const is_hidden_pending = takes_pending and i == args.len;
-                            if (is_hidden_pending) {
-                                const p_vr = self.pending_cell_vr orelse return error.UnsupportedStmt;
+                            const is_hidden_arena = takes_arena and i == args.len + @intFromBool(takes_pending);
+                            if (is_hidden_pending or is_hidden_arena) {
+                                const p_vr = (if (is_hidden_pending) self.pending_cell_vr else self.arena_ptr_vr) orelse return error.UnsupportedStmt;
                                 if (tc_arg_count < self.max_reg_args) {
                                     tc_args[tc_arg_count] = p_vr;
                                     tc_arg_count += 1;
@@ -9694,8 +9873,9 @@ pub const Builder = struct {
                     var stack_word_off: u32 = 0;
                     for (0..total_args) |i| {
                         const is_hidden_pending = takes_pending and i == args.len;
-                        if (is_hidden_pending) {
-                            const p_vr = self.pending_cell_vr orelse return error.UnsupportedStmt;
+                        const is_hidden_arena = takes_arena and i == args.len + @intFromBool(takes_pending);
+                        if (is_hidden_pending or is_hidden_arena) {
+                            const p_vr = (if (is_hidden_pending) self.pending_cell_vr else self.arena_ptr_vr) orelse return error.UnsupportedStmt;
                             if (call_inst.call_direct.arg_count < self.max_reg_args) {
                                 call_inst.call_direct.args[call_inst.call_direct.arg_count] = p_vr;
                                 call_inst.call_direct.arg_count += 1;
@@ -9885,7 +10065,81 @@ pub const Builder = struct {
                     block = try self.emitRcHelperCall(block, s.value, s.rc, s.atomicity, 1, false);
                     current = s.next;
                 },
-                .arena_enter, .arena_exit => unreachable, // scoped arena native lowering is Stage 1B.2
+                .arena_enter => |s| {
+                    const arena_ptr = self.arena_ptr_vr orelse return error.UnsupportedStmt;
+                    std.debug.assert(s.mark_slot < self.arena_mark_slots.len);
+                    const mark_off = self.arena_mark_slots[s.mark_slot];
+                    const c_vr = self.func.newVReg();
+                    const l_vr = self.func.newVReg();
+                    const s_vr = self.func.newVReg();
+                    try self.func.appendInst(block, .{ .load_mem = .{ .dst = c_vr, .base = arena_ptr, .offset_bytes = 0, .kind = .u64 } });
+                    try self.func.appendInst(block, .{ .load_mem = .{ .dst = l_vr, .base = arena_ptr, .offset_bytes = 8, .kind = .u64 } });
+                    try self.func.appendInst(block, .{ .load_mem = .{ .dst = s_vr, .base = arena_ptr, .offset_bytes = 16, .kind = .u64 } });
+                    try self.func.appendInst(block, .{ .store_stack = .{ .slot_offset = mark_off, .value = c_vr, .kind = .u64 } });
+                    try self.func.appendInst(block, .{ .store_stack = .{ .slot_offset = mark_off + 8, .value = l_vr, .kind = .u64 } });
+                    try self.func.appendInst(block, .{ .store_stack = .{ .slot_offset = mark_off + 16, .value = s_vr, .kind = .u64 } });
+                    current = s.next;
+                },
+                .arena_exit => |s| {
+                    const arena_ptr = self.arena_ptr_vr orelse return error.UnsupportedStmt;
+                    std.debug.assert(s.mark_slot < self.arena_mark_slots.len);
+                    const mark_off = self.arena_mark_slots[s.mark_slot];
+                    switch (s.mode) {
+                        .reset => {
+                            const cur_slab = self.func.newVReg();
+                            const mark_slab = self.func.newVReg();
+                            try self.func.appendInst(block, .{ .load_mem = .{ .dst = cur_slab, .base = arena_ptr, .offset_bytes = 16, .kind = .u64 } });
+                            try self.func.appendInst(block, .{ .load_stack = .{ .dst = mark_slab, .slot_offset = mark_off + 16, .kind = .u64 } });
+                            const fast_blk = try self.func.newBlock(false);
+                            const cold_blk = try self.func.newBlock(true);
+                            const done_blk = try self.func.newBlock(false);
+                            self.func.setTerm(block, .{ .branch_cmp = .{
+                                .cond = .eq,
+                                .lhs = cur_slab,
+                                .rhs = mark_slab,
+                                .if_true = fast_blk,
+                                .if_false = cold_blk,
+                            } });
+                            const mc = self.func.newVReg();
+                            const ml = self.func.newVReg();
+                            try self.func.appendInst(fast_blk, .{ .load_stack = .{ .dst = mc, .slot_offset = mark_off, .kind = .u64 } });
+                            try self.func.appendInst(fast_blk, .{ .load_stack = .{ .dst = ml, .slot_offset = mark_off + 8, .kind = .u64 } });
+                            try self.func.appendInst(fast_blk, .{ .store_mem = .{ .base = arena_ptr, .offset_bytes = 0, .value = mc, .kind = .u64 } });
+                            try self.func.appendInst(fast_blk, .{ .store_mem = .{ .base = arena_ptr, .offset_bytes = 8, .value = ml, .kind = .u64 } });
+                            self.func.setTerm(fast_blk, .{ .jump = done_blk });
+
+                            const mark_ptr = self.func.newVReg();
+                            try self.func.appendInst(cold_blk, .{ .stack_addr = .{ .dst = mark_ptr, .slot_offset = mark_off } });
+                            try self.emitCallBuiltin(cold_blk, .scoped_arena_reset, &.{ arena_ptr, mark_ptr }, &.{});
+                            self.func.setTerm(cold_blk, .{ .jump = done_blk });
+                            block = done_blk;
+                        },
+                        .reset_retaining_first_slab => {
+                            const mark_ptr = self.func.newVReg();
+                            try self.func.appendInst(block, .{ .stack_addr = .{ .dst = mark_ptr, .slot_offset = mark_off } });
+                            try self.emitCallBuiltin(block, .scoped_arena_reset_retaining_first_slab, &.{ arena_ptr, mark_ptr }, &.{});
+                        },
+                        .deinit => {
+                            const cur_slab = self.func.newVReg();
+                            const spare_slab = self.func.newVReg();
+                            const any_slab = self.func.newVReg();
+                            try self.func.appendInst(block, .{ .load_mem = .{ .dst = cur_slab, .base = arena_ptr, .offset_bytes = 16, .kind = .u64 } });
+                            try self.func.appendInst(block, .{ .load_mem = .{ .dst = spare_slab, .base = arena_ptr, .offset_bytes = 24, .kind = .u64 } });
+                            try self.func.appendInst(block, .{ .bit_or = .{ .dst = any_slab, .lhs = cur_slab, .rhs = spare_slab } });
+                            const cold_blk = try self.func.newBlock(true);
+                            const done_blk = try self.func.newBlock(false);
+                            self.func.setTerm(block, .{ .branch_nz = .{
+                                .cond = any_slab,
+                                .if_nonzero = cold_blk,
+                                .if_zero = done_blk,
+                            } });
+                            try self.emitCallBuiltin(cold_blk, .scoped_arena_deinit, &.{arena_ptr}, &.{});
+                            self.func.setTerm(cold_blk, .{ .jump = done_blk });
+                            block = done_blk;
+                        },
+                    }
+                    current = s.next;
+                },
                 .switch_initialized_payload => |s| {
                     const cond_vr = try self.getOrCreateVReg(s.cond);
                     const mask_vr = self.func.newVReg();

@@ -1686,3 +1686,271 @@ test "tce emits an identity loop directly into the original call" {
     try std.testing.expectEqual(join.id, store.getCFStmtImmediate(call).jump.target);
     try std.testing.expect(store.getCFStmtImmediate(ret).* == .ret);
 }
+
+test "Stage 1B.2: interpreter crash unwind releases owned scoped-arena slabs with zero leaks" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layouts = try layout.Store.init(allocator, base.target.TargetUsize.native);
+    defer layouts.deinit();
+    var runtime_env = RuntimeHostEnv.init(allocator);
+    defer runtime_env.deinit();
+
+    const list_u64 = try layouts.insertList(.u64);
+    var b = ProcBuilder.init(&store);
+    defer b.deinit(allocator);
+    const cap = try b.addLocal(allocator, .u64);
+    const l1 = try b.addLocal(allocator, list_u64);
+    const l2 = try b.addLocal(allocator, list_u64);
+
+    // Allocate two 24 KiB lists inside a scoped arena (crossing slab boundary),
+    // then crash before `arena_exit(.deinit)` can run.
+    const crash_msg = try store.insertString("intentional arena crash");
+    const s_crash = try store.addCFStmt(.{ .crash = .{ .msg = .{ .literal = crash_msg } } }, .test_fixture);
+    const s_alloc2 = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = l2,
+        .op = .list_with_capacity,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{cap}),
+        .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .scoped_arena }),
+        .next = s_crash,
+    } }, .test_fixture);
+    const s_alloc1 = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = l1,
+        .op = .list_with_capacity,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{cap}),
+        .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .scoped_arena }),
+        .next = s_alloc2,
+    } }, .test_fixture);
+    const s_cap = try store.addCFStmt(.{ .assign_literal = .{
+        .target = cap,
+        .value = .{ .i64_literal = .{ .value = 3072, .layout_idx = .u64 } },
+        .next = s_alloc1,
+    } }, .test_fixture);
+    const s_enter = try store.addCFStmt(.{ .arena_enter = .{ .mark_slot = 0, .next = s_cap } }, .test_fixture);
+    const proc = try b.finishProc(&.{}, s_enter, .u64);
+    store.setProcArenaInfo(proc, .{ .takes_caller_arena = false, .mark_count = 1 });
+
+    var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &store);
+    defer static_strings.deinit();
+    var interp = try eval.Interpreter.init(allocator, &store, &layouts, static_strings.view(), runtime_env.get_ops());
+    defer interp.deinit();
+    try std.testing.expectError(error.Crash, interp.eval(.{ .proc_id = proc, .arg_layouts = &.{} }));
+    try runtime_env.checkForLeaks();
+}
+
+test "Stage 1B.2: interpreter erased-callable crash unwind drains owned arenas without UAF or leaks" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layouts = try layout.Store.init(allocator, base.target.TargetUsize.native);
+    defer layouts.deinit();
+    var runtime_env = RuntimeHostEnv.init(allocator);
+    defer runtime_env.deinit();
+
+    const list_u64 = try layouts.insertList(.u64);
+    const erased_fn_layout = try layouts.insertErasedCallable();
+
+    // 1. Arena-owning callee that allocates two 24 KiB lists (multiple slabs) then crashes via `roc_ops.crash`.
+    var b_crash = ProcBuilder.init(&store);
+    defer b_crash.deinit(allocator);
+    const c_cap = try b_crash.addLocal(allocator, .u64);
+    const c_l1 = try b_crash.addLocal(allocator, list_u64);
+    const c_l2 = try b_crash.addLocal(allocator, list_u64);
+    const crash_msg = try store.insertString("erased callable arena crash");
+    const c_boom = try store.addCFStmt(.{ .crash = .{ .msg = .{ .literal = crash_msg } } }, .test_fixture);
+    const c_a2 = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = c_l2,
+        .op = .list_with_capacity,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{c_cap}),
+        .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .scoped_arena }),
+        .next = c_boom,
+    } }, .test_fixture);
+    const c_a1 = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = c_l1,
+        .op = .list_with_capacity,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{c_cap}),
+        .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .scoped_arena }),
+        .next = c_a2,
+    } }, .test_fixture);
+    const c_lit = try store.addCFStmt(.{ .assign_literal = .{
+        .target = c_cap,
+        .value = .{ .i64_literal = .{ .value = 3072, .layout_idx = .u64 } },
+        .next = c_a1,
+    } }, .test_fixture);
+    const c_enter = try store.addCFStmt(.{ .arena_enter = .{ .mark_slot = 0, .next = c_lit } }, .test_fixture);
+    const crash_proc = try b_crash.finishProc(&.{}, c_enter, .u64);
+    store.setProcArenaInfo(crash_proc, .{ .takes_caller_arena = false, .mark_count = 1 });
+
+    // 2. Erased-callable worker `(capture_ptr, reuse_ptr) -> U64` invoking `crash_proc`.
+    const arg_plan = try store.internErasedCallArgsPlan(&layouts, &.{});
+    var b_worker = ProcBuilder.init(&store);
+    defer b_worker.deinit(allocator);
+    const w_cap = try b_worker.addLocal(allocator, .opaque_ptr);
+    const w_reuse = try b_worker.addLocal(allocator, erased_fn_layout);
+    const w_res = try b_worker.addLocal(allocator, .u64);
+    const w_ret = try store.addCFStmt(.{ .ret = .{ .value = w_res } }, .test_fixture);
+    const w_call = try store.addCFStmt(.{ .assign_call = .{
+        .target = w_res,
+        .proc = crash_proc,
+        .args = LIR.LocalSpan.empty(),
+        .next = w_ret,
+    } }, .test_fixture);
+    const worker_proc = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.programLocal("test", store.next_synthetic_symbol),
+        .args = try store.addLocalSpan(&.{ w_cap, w_reuse }),
+        .frame_locals = try store.addLocalSpan(b_worker.locals.items),
+        .body = .some(w_call),
+        .ret_layout = .u64,
+        .abi = .erased_callable,
+        .erased_call_args = .some(arg_plan),
+        .erased_capture_arg = .some(w_cap),
+        .erased_reuse_arg = .some(w_reuse),
+    }, .none);
+
+    // 3. Outer arena-owning caller that allocates its own arena slab, then invokes the erased callable.
+    var b_outer = ProcBuilder.init(&store);
+    defer b_outer.deinit(allocator);
+    const o_cap = try b_outer.addLocal(allocator, .u64);
+    const o_list = try b_outer.addLocal(allocator, list_u64);
+    const o_fn = try b_outer.addLocal(allocator, erased_fn_layout);
+    const o_res = try b_outer.addLocal(allocator, .u64);
+    const o_ret = try store.addCFStmt(.{ .ret = .{ .value = o_res } }, .test_fixture);
+    const o_exit = try store.addCFStmt(.{ .arena_exit = .{ .mark_slot = 0, .mode = .deinit, .next = o_ret } }, .test_fixture);
+    const o_call = try store.addCFStmt(.{ .assign_call_erased = .{
+        .target = o_res,
+        .data = try store.addStmtRow(LIR.ErasedCallData, .{
+            .closure = o_fn,
+            .args = LIR.LocalSpan.empty(),
+            .arg_plan = arg_plan,
+        }),
+        .next = o_exit,
+    } }, .test_fixture);
+    const o_pack = try store.addCFStmt(.{ .assign_packed_erased_fn = .{
+        .target = o_fn,
+        .data = try store.addStmtRow(LIR.PackedErasedFnData, .{
+            .proc = worker_proc,
+            .capture = .none,
+            .capture_layout = .none,
+            .on_drop = .none,
+            .frame = true,
+        }),
+        .next = o_call,
+    } }, .test_fixture);
+    const o_alloc = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = o_list,
+        .op = .list_with_capacity,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{o_cap}),
+        .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .scoped_arena }),
+        .next = o_pack,
+    } }, .test_fixture);
+    const o_lit = try store.addCFStmt(.{ .assign_literal = .{
+        .target = o_cap,
+        .value = .{ .i64_literal = .{ .value = 512, .layout_idx = .u64 } },
+        .next = o_alloc,
+    } }, .test_fixture);
+    const o_enter = try store.addCFStmt(.{ .arena_enter = .{ .mark_slot = 0, .next = o_lit } }, .test_fixture);
+    const outer_proc = try b_outer.finishProc(&.{}, o_enter, .u64);
+    store.getProcSpecPtr(outer_proc).shapes.erased_pack = true;
+    store.setProcArenaInfo(outer_proc, .{ .takes_caller_arena = false, .mark_count = 1 });
+
+    var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &store);
+    defer static_strings.deinit();
+    var interp = try eval.Interpreter.init(allocator, &store, &layouts, static_strings.view(), runtime_env.get_ops());
+    defer interp.deinit();
+    try std.testing.expectError(error.Crash, interp.eval(.{ .proc_id = outer_proc, .arg_layouts = &.{} }));
+    try runtime_env.checkForLeaks();
+}
+
+test "Stage 1B.2: interpreter .stack_frame box inside loop reuses O(1) frame slot" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layouts = try layout.Store.init(allocator, base.target.TargetUsize.native);
+    defer layouts.deinit();
+    var runtime_env = RuntimeHostEnv.init(allocator);
+    defer runtime_env.deinit();
+
+    const box_u64 = try layouts.insertBox(.u64);
+    var b = ProcBuilder.init(&store);
+    defer b.deinit(allocator);
+    const i_loc = try b.addLocal(allocator, .u64);
+    const acc = try b.addLocal(allocator, .u64);
+    const one = try b.addLocal(allocator, .u64);
+    const boxed = try b.addLocal(allocator, box_u64);
+    const unboxed = try b.addLocal(allocator, .u64);
+    const next_acc = try b.addLocal(allocator, .u64);
+    const next_i = try b.addLocal(allocator, .u64);
+    const init_i = try b.addLocal(allocator, .u64);
+    const init_acc = try b.addLocal(allocator, .u64);
+
+    var next_jp: u32 = 0;
+    const jp = freshJoinPointId(&next_jp);
+    const s_ret = try store.addCFStmt(.{ .ret = .{ .value = acc } }, .test_fixture);
+    const s_jump = try store.addCFStmt(.{ .jump = .{ .target = jp } }, .test_fixture);
+    const s_set_i = try store.addCFStmt(.{ .set_local = .{ .target = i_loc, .value = next_i, .mode = .replace_existing, .next = s_jump } }, .test_fixture);
+    const s_set_acc = try store.addCFStmt(.{ .set_local = .{ .target = acc, .value = next_acc, .mode = .replace_existing, .next = s_set_i } }, .test_fixture);
+    const s_sub = try lowLevelStmt(&store, next_i, .num_int_sub_wrap, &.{ i_loc, one }, s_set_acc);
+    const s_add = try lowLevelStmt(&store, next_acc, .num_int_add_wrap, &.{ acc, unboxed }, s_sub);
+    const s_unbox = try lowLevelStmt(&store, unboxed, .box_unbox_borrowed, &.{boxed}, s_add);
+    const s_box = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = boxed,
+        .op = .box_box,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{i_loc}),
+        .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .stack_frame }),
+        .next = s_unbox,
+    } }, .test_fixture);
+    const s_sw = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = i_loc,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = s_ret }}),
+        .default_branch = s_box,
+    } }, .test_fixture);
+    const s_enter = try store.addCFStmt(.{ .jump = .{ .target = jp } }, .test_fixture);
+    const s_join = try store.addCFStmt(.{ .join = .{
+        .id = jp,
+        .params = try store.addLocalSpan(&.{ i_loc, acc }),
+        .body = s_sw,
+        .remainder = s_enter,
+    } }, .test_fixture);
+    const s_init_acc_set = try store.addCFStmt(.{ .set_local = .{ .target = acc, .value = init_acc, .mode = .initialize_join_param, .next = s_join } }, .test_fixture);
+    const s_init_i_set = try store.addCFStmt(.{ .set_local = .{ .target = i_loc, .value = init_i, .mode = .initialize_join_param, .next = s_init_acc_set } }, .test_fixture);
+    const s_lit_one = try store.addCFStmt(.{ .assign_literal = .{
+        .target = one,
+        .value = .{ .i64_literal = .{ .value = 1, .layout_idx = .u64 } },
+        .next = s_init_i_set,
+    } }, .test_fixture);
+    const s_lit_acc = try store.addCFStmt(.{ .assign_literal = .{
+        .target = init_acc,
+        .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u64 } },
+        .next = s_lit_one,
+    } }, .test_fixture);
+    const s_lit_i = try store.addCFStmt(.{ .assign_literal = .{
+        .target = init_i,
+        .value = .{ .i64_literal = .{ .value = 20_000, .layout_idx = .u64 } },
+        .next = s_lit_acc,
+    } }, .test_fixture);
+    const proc = try b.finishProc(&.{}, s_lit_i, .u64);
+    store.getProcSpecPtr(proc).join_points = try store.addJoinPointSpan(&.{.{
+        .id = jp,
+        .body = s_sw,
+        .params = try store.addLocalSpan(&.{ i_loc, acc }),
+    }});
+
+    // Sum_{k=1..20000} k = 200010000. 20000 x 8 B = 160 KiB > ValueStack.min_chunk_size (64 KiB),
+    // so O(N) frame_stack growth would allocate >= 2 chunks; reusing the single pre-reserved
+    // frame slot keeps `interp.frame_stack.chunks.items.len == 1`.
+    var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &store);
+    defer static_strings.deinit();
+    var interp = try eval.Interpreter.init(allocator, &store, &layouts, static_strings.view(), runtime_env.get_ops());
+    defer interp.deinit();
+    const res = try interp.eval(.{ .proc_id = proc, .arg_layouts = &.{} });
+    try std.testing.expectEqual(@as(u64, 200_010_000), res.value.read(u64));
+    try std.testing.expectEqual(@as(usize, 1), interp.frame_stack.chunks.items.len);
+    try runtime_env.checkForLeaks();
+}

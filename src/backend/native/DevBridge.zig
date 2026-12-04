@@ -1357,7 +1357,9 @@ pub fn Bridge(comptime CG: type) type {
                         if (key.op != .free or self.layout_store.rcHelperPlan(key) == .noop) return false;
                         try stack.append(self.allocator, s.next);
                     },
-                    .arena_enter, .arena_exit => return false,
+                    inline .arena_enter, .arena_exit => |s| {
+                        try stack.append(self.allocator, s.next);
+                    },
                     .crash => |c| {
                         switch (c.msg) {
                             .literal => {},

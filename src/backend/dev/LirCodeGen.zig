@@ -530,6 +530,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// the procedure's prescan: statement scratch slots are reused by
         /// later statements, and these cells outlive their statement.
         stack_alloca_slots: collections.DenseMap(LocalId, i32),
+        /// Permanent frame slots of `.stack_frame`-promoted box statements,
+        /// keyed by `@backingInt(CFStmtId)` so distinct allocation sites never
+        /// alias even when targeting the same local.
+        stack_box_slots: collections.DenseMap(u32, i32),
         /// Indexes `ensureStableLocationsForStmtLocals` plans through: borrowed
         /// from the worker running this generator when it lends them (see
         /// `borrowStackPlanIndexes`), otherwise this generator's own.
@@ -700,6 +704,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// The stack slot holding the address of the current procedure's
         /// pending cell (`LirProcSpec.uses_pending_cell`).
         pending_cell_slot: ?i32 = null,
+        arena_ptr_slot: ?i32 = null,
+        arena_marks_slot: ?i32 = null,
 
         /// Stack slot where early return value is stored during deferred-prologue proc compilation.
         early_return_result_slot: ?i32 = null,
@@ -1012,6 +1018,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         const ProcScope = struct {
             local_locations: collections.DenseMap(u32, ValueLocation),
             stack_alloca_slots: collections.DenseMap(LocalId, i32),
+            stack_box_slots: collections.DenseMap(u32, i32),
             local_location_undo: std.ArrayList(LocalLocationUndo) = .empty,
             stmt_locations: collections.DenseMap(u32, usize),
             join_point_jumps: collections.DenseMap(u32, JumpChain),
@@ -1022,6 +1029,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 return .{
                     .local_locations = .init(allocator),
                     .stack_alloca_slots = .init(allocator),
+                    .stack_box_slots = .init(allocator),
                     .stmt_locations = .init(allocator),
                     .join_point_jumps = .init(allocator),
                     .join_point_params = .init(allocator),
@@ -1031,6 +1039,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             fn deinit(scope: *ProcScope, allocator: Allocator) void {
                 scope.local_locations.deinit();
                 scope.stack_alloca_slots.deinit();
+                scope.stack_box_slots.deinit();
                 scope.local_location_undo.deinit(allocator);
                 scope.stmt_locations.deinit();
                 scope.join_point_jumps.deinit();
@@ -1041,6 +1050,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             fn clearRetainingCapacity(scope: *ProcScope) void {
                 scope.local_locations.clearRetainingCapacity();
                 scope.stack_alloca_slots.clearRetainingCapacity();
+                scope.stack_box_slots.clearRetainingCapacity();
                 scope.local_location_undo.clearRetainingCapacity();
                 scope.stmt_locations.clearRetainingCapacity();
                 scope.join_point_jumps.clearRetainingCapacity();
@@ -1272,6 +1282,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .erased_capture_prefix = erased_capture_prefix,
                 .local_locations = collections.DenseMap(u32, ValueLocation).init(allocator),
                 .stack_alloca_slots = collections.DenseMap(LocalId, i32).init(allocator),
+                .stack_box_slots = collections.DenseMap(u32, i32).init(allocator),
                 .local_location_undo = .empty,
                 .vector_local_by_reg = .initFill(null),
                 .vector_local_mask = 0,
@@ -1392,6 +1403,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             self.hosted_symbols.deinit();
             self.local_locations.deinit();
             self.stack_alloca_slots.deinit();
+            self.stack_box_slots.deinit();
             if (self.owns_stack_plan_indexes) {
                 self.stack_plan_indexes.?.deinit();
                 self.allocator.destroy(self.stack_plan_indexes.?);
@@ -1510,26 +1522,27 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         /// The fields `resetFragmentLane` returns to their initial state.
         const fragment_lane_reset_fields = [_][]const u8{
-            "codegen",                      "static_data_symbols",       "literal_symbols",            "builtin_symbols",
-            "hosted_symbols",               "local_locations",           "stack_alloca_slots",         "local_location_undo",
-            "vector_local_by_reg",          "vector_local_mask",         "current_proc_args",          "stmt_locations",
-            "line_entries",                 "failure_sites",             "last_call_return_offset",    "proc_registry",
-            "compiled_rc_helpers",          "compiled_rc_helper_log",    "shifted_rc_helpers",         "unwind_functions",
-            "rc_helper_worklist",           "rc_helper_scheduled",       "pending_rc_addrs",           "pending_rc_calls",
-            "compiling_rc_helpers",         "pending_calls",             "pending_proc_addrs",         "code_regions",
-            "code_refs",                    "spliced_helper_offsets",    "spliced_proc_starts",        "assembled_proc_sources",
-            "join_point_jumps",             "join_jump_records",         "join_point_params",          "spare_proc_scope",
-            "in_proc_scope",                "internal_call_patches",     "internal_addr_patches",      "early_return_patches",
-            "tail_exit_patches",            "stmt_states",               "cf_patches",                 "interchangeable_layouts",
-            "interchange_seen",             "interchange_pending",       "prologue_scratch",           "abi_arena",
-            "current_proc_arg_pop",         "caller_drives_slot",        "current_dyn_result",         "proc_has_dyn_region",
-            "carry_slot",                   "pending_cell_slot",         "early_return_result_slot",   "early_return_ret_layout",
-            "current_proc_name",            "current_proc_frame_locals", "current_stmt_id",            "pending_overflow_result_target",
-            "precomputed_overflow_results", "ret_ptr_slot",              "uses_caller_stack_arg_base", "message_pool",
-            "rc_queue_slot",                "message_pool_index",        "message_pool_runs",          "pending_message_addrs",
-            "message_pool_placed_len",      "image_finished",            "fragment_mode",              "fragment_source_mode",
-            "fragment_context",             "assembled_symbolic_refs",   "owned_symbol_names",         "scratch_arg_locs",
-            "scratch_arg_infos",            "scratch_pass_by_ptr",       "scratch_param_num_regs",     "last_compiled_clobbers",
+            "codegen",                   "static_data_symbols",        "literal_symbols",                "builtin_symbols",
+            "hosted_symbols",            "local_locations",            "stack_alloca_slots",             "stack_box_slots",
+            "local_location_undo",       "vector_local_by_reg",        "vector_local_mask",              "current_proc_args",
+            "stmt_locations",            "line_entries",               "failure_sites",                  "last_call_return_offset",
+            "proc_registry",             "compiled_rc_helpers",        "compiled_rc_helper_log",         "shifted_rc_helpers",
+            "unwind_functions",          "rc_helper_worklist",         "rc_helper_scheduled",            "pending_rc_addrs",
+            "pending_rc_calls",          "compiling_rc_helpers",       "pending_calls",                  "pending_proc_addrs",
+            "code_regions",              "code_refs",                  "spliced_helper_offsets",         "spliced_proc_starts",
+            "assembled_proc_sources",    "join_point_jumps",           "join_jump_records",              "join_point_params",
+            "spare_proc_scope",          "in_proc_scope",              "internal_call_patches",          "internal_addr_patches",
+            "early_return_patches",      "tail_exit_patches",          "stmt_states",                    "cf_patches",
+            "interchangeable_layouts",   "interchange_seen",           "interchange_pending",            "prologue_scratch",
+            "abi_arena",                 "current_proc_arg_pop",       "caller_drives_slot",             "current_dyn_result",
+            "proc_has_dyn_region",       "carry_slot",                 "pending_cell_slot",              "arena_ptr_slot",
+            "arena_marks_slot",          "early_return_result_slot",   "early_return_ret_layout",        "current_proc_name",
+            "current_proc_frame_locals", "current_stmt_id",            "pending_overflow_result_target", "precomputed_overflow_results",
+            "ret_ptr_slot",              "uses_caller_stack_arg_base", "message_pool",                   "rc_queue_slot",
+            "message_pool_index",        "message_pool_runs",          "pending_message_addrs",          "message_pool_placed_len",
+            "image_finished",            "fragment_mode",              "fragment_source_mode",           "fragment_context",
+            "assembled_symbolic_refs",   "owned_symbol_names",         "scratch_arg_locs",               "scratch_arg_infos",
+            "scratch_pass_by_ptr",       "scratch_param_num_regs",     "last_compiled_clobbers",
         };
 
         comptime {
@@ -1567,6 +1580,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             self.freeAssembledProcNames();
             self.assembled_proc_sources.clearRetainingCapacity();
             self.stack_alloca_slots.clearRetainingCapacity();
+            self.stack_box_slots.clearRetainingCapacity();
             self.vector_local_by_reg = .initFill(null);
             self.vector_local_mask = 0;
             self.current_proc_args = null;
@@ -1584,6 +1598,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             self.proc_has_dyn_region = false;
             self.carry_slot = null;
             self.pending_cell_slot = null;
+            self.arena_ptr_slot = null;
+            self.arena_marks_slot = null;
             self.early_return_result_slot = null;
             self.early_return_ret_layout = null;
             self.current_proc_name = null;
@@ -1608,6 +1624,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             const spare = &self.spare_proc_scope;
             std.mem.swap(@TypeOf(self.local_locations), &self.local_locations, &spare.local_locations);
             std.mem.swap(@TypeOf(self.stack_alloca_slots), &self.stack_alloca_slots, &spare.stack_alloca_slots);
+            std.mem.swap(@TypeOf(self.stack_box_slots), &self.stack_box_slots, &spare.stack_box_slots);
             std.mem.swap(@TypeOf(self.local_location_undo), &self.local_location_undo, &spare.local_location_undo);
             std.mem.swap(@TypeOf(self.stmt_locations), &self.stmt_locations, &spare.stmt_locations);
             std.mem.swap(@TypeOf(self.join_point_jumps), &self.join_point_jumps, &spare.join_point_jumps);
@@ -2136,16 +2153,33 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
                     const cap_reg = try self.ensureInGeneralReg(capacity_loc);
 
-                    // roc_builtins_list_with_capacity(out, capacity, alignment, element_width, elements_refcounted, roc_ops)
-                    var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-                    defer builder.deinit();
-                    try builder.addLeaArg(frame_ptr, result_offset);
-                    try builder.addRegArgWide64(cap_reg);
-                    self.codegen.freeGeneral(cap_reg);
-                    try builder.addImmArg(@intCast(list_abi.alignment_bytes));
-                    try builder.addImmArg(@intCast(list_abi.elem_size_align.size));
-                    try builder.addImmArg(if (list_abi.elements_refcounted) 1 else 0);
-                    try self.callBuiltin(&builder, LowLevelBuiltins.listOp(.list_with_capacity));
+                    switch (ll.alloc_storage) {
+                        .heap => {
+                            // roc_builtins_list_with_capacity(out, capacity, alignment, element_width, elements_refcounted)
+                            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                            defer builder.deinit();
+                            try builder.addLeaArg(frame_ptr, result_offset);
+                            try builder.addRegArgWide64(cap_reg);
+                            self.codegen.freeGeneral(cap_reg);
+                            try builder.addImmArg(@intCast(list_abi.alignment_bytes));
+                            try builder.addImmArg(@intCast(list_abi.elem_size_align.size));
+                            try builder.addImmArg(if (list_abi.elements_refcounted) 1 else 0);
+                            try self.callBuiltin(&builder, LowLevelBuiltins.listOp(.list_with_capacity));
+                        },
+                        .scoped_arena => {
+                            // roc_builtins_scoped_arena_list_with_capacity(out, arena, capacity, alignment, element_width)
+                            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                            defer builder.deinit();
+                            try builder.addLeaArg(frame_ptr, result_offset);
+                            try builder.addMemArg(frame_ptr, self.arena_ptr_slot.?);
+                            try builder.addRegArgWide64(cap_reg);
+                            self.codegen.freeGeneral(cap_reg);
+                            try builder.addImmArg(@intCast(list_abi.alignment_bytes));
+                            try builder.addImmArg(@intCast(list_abi.elem_size_align.size));
+                            try self.callBuiltin(&builder, .scoped_arena_list_with_capacity);
+                        },
+                        .stack_frame => unreachable, // ArenaLower.verifyLowered rejects stack_frame on list_with_capacity
+                    }
                     return listStackAt(result_offset);
                 },
                 .list_append_unsafe => {
@@ -3713,13 +3747,25 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     const result_offset = self.codegen.allocStackSlot(roc_str_size);
                     const cap_reg = try self.ensureInGeneralReg(cap_loc);
 
-                    {
-                        var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-                        defer builder.deinit();
-                        try builder.addLeaArg(frame_ptr, result_offset);
-                        try builder.addRegArgWide64(cap_reg);
-                        self.codegen.freeGeneral(cap_reg);
-                        try self.callBuiltin(&builder, LowLevelBuiltins.strOp(.str_with_capacity));
+                    switch (ll.alloc_storage) {
+                        .heap => {
+                            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                            defer builder.deinit();
+                            try builder.addLeaArg(frame_ptr, result_offset);
+                            try builder.addRegArgWide64(cap_reg);
+                            self.codegen.freeGeneral(cap_reg);
+                            try self.callBuiltin(&builder, LowLevelBuiltins.strOp(.str_with_capacity));
+                        },
+                        .scoped_arena => {
+                            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                            defer builder.deinit();
+                            try builder.addLeaArg(frame_ptr, result_offset);
+                            try builder.addMemArg(frame_ptr, self.arena_ptr_slot.?);
+                            try builder.addRegArgWide64(cap_reg);
+                            self.codegen.freeGeneral(cap_reg);
+                            try self.callBuiltin(&builder, .scoped_arena_str_with_capacity);
+                        },
+                        .stack_frame => unreachable, // ArenaLower.verifyLowered rejects stack_frame on str_with_capacity
                     }
                     return .{ .stack_str = result_offset };
                 },
@@ -4685,18 +4731,35 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         return .{ .general_reg = reg };
                     }
 
-                    // Allocate heap memory via allocateWithRefcountC
+                    // Allocate storage mechanically according to `ll.alloc_storage`.
                     const heap_ptr_slot: i32 = self.codegen.allocStackSlot(8);
-                    {
-                        var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-                        defer builder.deinit();
-                        try builder.addImmArg(@intCast(elem_size));
-                        try builder.addImmArg(@intCast(elem_alignment));
-                        try builder.addImmArg(if (box_abi.contains_refcounted) 1 else 0);
-                        try self.callBuiltin(&builder, .allocate_with_refcount);
+                    switch (ll.alloc_storage) {
+                        .heap => {
+                            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                            defer builder.deinit();
+                            try builder.addImmArg(@intCast(elem_size));
+                            try builder.addImmArg(@intCast(elem_alignment));
+                            try builder.addImmArg(if (box_abi.contains_refcounted) 1 else 0);
+                            try self.callBuiltin(&builder, .allocate_with_refcount);
+                            try self.emitStore(widths.word_width, frame_ptr, heap_ptr_slot, ret_reg_0);
+                        },
+                        .stack_frame => {
+                            const slot = self.stack_box_slots.get(@backingInt(ll.stmt_id)) orelse unreachable; // proc prescan reserves a per-statement slot for every stack_frame box
+                            const tmp = try self.allocTempGeneral();
+                            try self.emitLeaStack(tmp, slot);
+                            try self.emitStore(widths.word_width, frame_ptr, heap_ptr_slot, tmp);
+                            self.codegen.freeGeneral(tmp);
+                        },
+                        .scoped_arena => {
+                            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                            defer builder.deinit();
+                            try builder.addMemArg(frame_ptr, self.arena_ptr_slot.?);
+                            try builder.addImmArg(@intCast(elem_size));
+                            try builder.addImmArg(@intCast(@max(elem_alignment, 1)));
+                            try self.callBuiltin(&builder, .scoped_arena_alloc);
+                            try self.emitStore(widths.word_width, frame_ptr, heap_ptr_slot, ret_reg_0);
+                        },
                     }
-                    // Save heap pointer to stack (generating the value expression may clobber registers)
-                    try self.emitStore(widths.word_width, frame_ptr, heap_ptr_slot, ret_reg_0);
 
                     // Generate the value expression
                     const value_loc = try self.emitValueLocal(GuardedList.at(args, 0));
@@ -4955,19 +5018,32 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         return .{ .general_reg = reg };
                     }
 
-                    const heap_ptr_slot: i32 = self.codegen.allocStackSlot(8);
-                    {
-                        var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-                        defer builder.deinit();
-                        try builder.addImmArg(@intCast(elem_size));
-                        try builder.addImmArg(@intCast(box_abi.elem_alignment));
-                        try builder.addImmArg(if (box_abi.contains_refcounted) 1 else 0);
-                        try self.callBuiltin(&builder, .allocate_with_refcount);
-                    }
-                    try self.emitStore(widths.word_width, frame_ptr, heap_ptr_slot, ret_reg_0);
-
-                    const heap_ptr = try self.allocTempGeneral();
-                    try self.emitLoad(widths.word_width, heap_ptr, frame_ptr, heap_ptr_slot);
+                    const heap_ptr: GeneralReg = switch (ll.alloc_storage) {
+                        .heap => blk_h: {
+                            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                            defer builder.deinit();
+                            try builder.addImmArg(@intCast(elem_size));
+                            try builder.addImmArg(@intCast(box_abi.elem_alignment));
+                            try builder.addImmArg(if (box_abi.contains_refcounted) 1 else 0);
+                            try self.callBuiltin(&builder, .allocate_with_refcount);
+                            break :blk_h (try self.scalarRetReg()).general_reg;
+                        },
+                        .stack_frame => blk_s: {
+                            const slot = self.stack_box_slots.get(@backingInt(ll.stmt_id)) orelse unreachable; // proc prescan reserves a per-statement slot for every stack_frame box
+                            const reg = try self.allocTempGeneral();
+                            try self.emitLeaStack(reg, slot);
+                            break :blk_s reg;
+                        },
+                        .scoped_arena => blk_a: {
+                            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                            defer builder.deinit();
+                            try builder.addMemArg(frame_ptr, self.arena_ptr_slot.?);
+                            try builder.addImmArg(@intCast(elem_size));
+                            try builder.addImmArg(@intCast(@max(box_abi.elem_alignment, 1)));
+                            try self.callBuiltin(&builder, .scoped_arena_alloc);
+                            break :blk_a (try self.scalarRetReg()).general_reg;
+                        },
+                    };
                     try self.zeroMemAt(heap_ptr, elem_size);
                     return .{ .general_reg = heap_ptr };
                 },
@@ -8684,6 +8760,13 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 const stmt = self.store.getCFStmt(id);
                 const at = indexes.nodeOf(id).?;
                 if (stmt == .assign_low_level) {
+                    const s = stmt.assign_low_level;
+                    if ((s.op == .box_box or s.op == .box_alloc_zeroed) and self.store.stmtRowOrDefault(s.extra).alloc_storage == .stack_frame) {
+                        const box_abi = self.layout_store.builtinBoxAbi(self.localLayout(s.target));
+                        if (box_abi.elem_size > 0) {
+                            try self.stack_box_slots.put(@backingInt(id), self.codegen.allocStackSlot(box_abi.elem_size));
+                        }
+                    }
                     if (OverflowFusion.findResultConsumer(self.store, id)) |fusion| {
                         // The producer emits the consumer's result early. Keep
                         // those bytes live through its nominal definition site.
@@ -13637,12 +13720,25 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 try self.emitStore(widths.word_width, frame_ptr, heap_ptr_slot, null_reg);
                 self.codegen.freeGeneral(null_reg);
             } else {
-                var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-                defer builder.deinit();
-                try builder.addImmArg(@intCast(total_data_bytes));
-                try builder.addImmArg(@intCast(list_abi.alignment_bytes));
-                try builder.addImmArg(if (list_abi.elements_refcounted) 1 else 0);
-                try self.callBuiltin(&builder, .allocate_with_refcount);
+                switch (list.storage) {
+                    .heap => {
+                        var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                        defer builder.deinit();
+                        try builder.addImmArg(@intCast(total_data_bytes));
+                        try builder.addImmArg(@intCast(list_abi.alignment_bytes));
+                        try builder.addImmArg(if (list_abi.elements_refcounted) 1 else 0);
+                        try self.callBuiltin(&builder, .allocate_with_refcount);
+                    },
+                    .scoped_arena => {
+                        var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                        defer builder.deinit();
+                        try builder.addMemArg(frame_ptr, self.arena_ptr_slot.?);
+                        try builder.addImmArg(@intCast(total_data_bytes));
+                        try builder.addImmArg(@intCast(@max(list_abi.alignment_bytes, 8)));
+                        try self.callBuiltin(&builder, .scoped_arena_alloc);
+                    },
+                    .stack_frame => unreachable, // ArenaLower.verifyLowered rejects stack_frame on assign_list
+                }
 
                 try self.emitStore(widths.word_width, frame_ptr, heap_ptr_slot, ret_reg_0);
             }
@@ -14002,7 +14098,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// has a dynamic parameter or result, or the target is dynamic.
         fn callIsDynamic(self: *Self, proc_id: lir.LIR.LirProcSpecId, target_local: LocalId) bool {
             const callee = self.store.getProcSpec(proc_id);
-            if (callee.dyn_result != .none or callee.takesPendingCell() or self.localDyn(target_local) != null) return true;
+            if (callee.dyn_result != .none or callee.takesPendingCell() or self.store.procArenaInfo(proc_id).takes_caller_arena or self.localDyn(target_local) != null) return true;
             const params = self.store.getLocalSpan(callee.args);
             for (0..params.len) |i| {
                 if (self.localDyn(GuardedList.at(params, i)) != null) return true;
@@ -14027,7 +14123,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             );
             const carries = callee.takesTailCarry();
             const takes_pending = callee.takesPendingCell();
-            const count = arg_refs.len + @intFromBool(callee.dyn_result != .none) + @intFromBool(carries) + @intFromBool(takes_pending);
+            const takes_arena = self.store.procArenaInfo(proc_id).takes_caller_arena;
+            const count = arg_refs.len + @intFromBool(callee.dyn_result != .none) + @intFromBool(carries) + @intFromBool(takes_pending) + @intFromBool(takes_arena);
             const arg_locs = try self.allocator.alloc(ValueLocation, count);
             defer self.allocator.free(arg_locs);
             const arg_layouts = try self.allocator.alloc(layout.Idx, count);
@@ -14073,13 +14170,18 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             }
             if (carries) {
                 // An ordinary call's arguments stay in this frame: no carry.
-                const index = count - 1 - @intFromBool(takes_pending);
+                const index = count - 1 - @intFromBool(takes_pending) - @intFromBool(takes_arena);
                 arg_layouts[index] = .opaque_ptr;
                 arg_locs[index] = .{ .immediate_i64 = 0 };
             }
             if (takes_pending) {
+                const index = count - 1 - @intFromBool(takes_arena);
+                arg_layouts[index] = .opaque_ptr;
+                arg_locs[index] = self.stackLocationForLayout(.opaque_ptr, self.pendingCellSlot());
+            }
+            if (takes_arena) {
                 arg_layouts[count - 1] = .opaque_ptr;
-                arg_locs[count - 1] = self.stackLocationForLayout(.opaque_ptr, self.pendingCellSlot());
+                arg_locs[count - 1] = self.stackLocationForLayout(.opaque_ptr, self.arena_ptr_slot.?);
             }
 
             const value_loc = if (callee.linked)
@@ -14177,6 +14279,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 // The callee leaves its pending call where this procedure's
                 // caller waits for this procedure's.
                 try self.scratch_arg_infos.append(.{ .loc = self.stackLocationForLayout(.opaque_ptr, self.pendingCellSlot()), .layout_idx = .opaque_ptr, .num_regs = 1 });
+            }
+            if (self.store.procArenaInfo(call.proc).takes_caller_arena) {
+                try self.scratch_arg_infos.append(.{ .loc = self.stackLocationForLayout(.opaque_ptr, self.arena_ptr_slot.?), .layout_idx = .opaque_ptr, .num_regs = 1 });
             }
             const arg_infos = self.scratch_arg_infos.sliceFromStart(arg_infos_start);
 
@@ -19242,6 +19347,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             const saved_proc_has_dyn_region = self.proc_has_dyn_region;
             const saved_carry_slot = self.carry_slot;
             const saved_pending_cell_slot = self.pending_cell_slot;
+            const saved_arena_ptr_slot = self.arena_ptr_slot;
+            const saved_arena_marks_slot = self.arena_marks_slot;
             const saved_tail_exit_patches_len = self.tail_exit_patches.items.len;
             const saved_current_proc_name = self.current_proc_name;
             const saved_current_proc_frame_locals = self.current_proc_frame_locals;
@@ -19267,6 +19374,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             self.proc_has_dyn_region = false;
             self.carry_slot = null;
             self.pending_cell_slot = null;
+            self.arena_ptr_slot = null;
+            self.arena_marks_slot = null;
             self.current_proc_name = proc.name;
             self.current_proc_frame_locals = proc.frame_locals;
             self.current_proc_args = proc.args;
@@ -19335,7 +19444,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 self.proc_has_dyn_region = saved_proc_has_dyn_region;
                 self.carry_slot = saved_carry_slot;
                 self.pending_cell_slot = saved_pending_cell_slot;
-                self.pending_cell_slot = saved_pending_cell_slot;
+                self.arena_ptr_slot = saved_arena_ptr_slot;
+                self.arena_marks_slot = saved_arena_marks_slot;
                 self.tail_exit_patches.shrinkRetainingCapacity(saved_tail_exit_patches_len);
                 self.current_proc_name = saved_current_proc_name;
                 self.current_proc_frame_locals = saved_current_proc_frame_locals;
@@ -19381,7 +19491,24 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 // Bind parameters to argument registers. Large returns use a hidden
                 // first argument register for the return buffer.
                 const initial_param_reg_idx: u8 = if (needs_ret_ptr) 1 else 0;
-                try self.bindProcParams(proc.args, initial_param_reg_idx, proc.dyn_result.get(), proc.takesTailCarry(), proc.takesPendingCell());
+                const proc_arena = self.store.procArenaInfo(proc_id);
+                try self.bindProcParams(proc.args, initial_param_reg_idx, proc.dyn_result.get(), proc.takesTailCarry(), proc.takesPendingCell(), proc_arena.takes_caller_arena);
+            }
+            {
+                const proc_arena = self.store.procArenaInfo(proc_id);
+                if (!proc_arena.takes_caller_arena and proc_arena.mark_count > 0) {
+                    const arena_struct_slot = self.codegen.allocStackSlot(32);
+                    try self.zeroStackArea(arena_struct_slot, 32);
+                    const ptr_slot = self.codegen.allocStackSlot(8);
+                    const tmp = try self.allocTempGeneral();
+                    try self.emitLeaStack(tmp, arena_struct_slot);
+                    try self.emitStore(.w64, frame_ptr, ptr_slot, tmp);
+                    self.codegen.freeGeneral(tmp);
+                    self.arena_ptr_slot = ptr_slot;
+                }
+                if (proc_arena.mark_count > 0) {
+                    self.arena_marks_slot = self.codegen.allocStackSlot(@as(u32, proc_arena.mark_count) * 24);
+                }
             }
             if (proc.uses_pending_cell and !proc.takesPendingCell()) try self.emitOwnPendingCell(invocation_slot);
 
@@ -19560,6 +19687,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             self.proc_has_dyn_region = saved_proc_has_dyn_region;
             self.carry_slot = saved_carry_slot;
             self.pending_cell_slot = saved_pending_cell_slot;
+            self.arena_ptr_slot = saved_arena_ptr_slot;
+            self.arena_marks_slot = saved_arena_marks_slot;
             self.ret_ptr_slot = saved_ret_ptr_slot;
             self.current_proc_name = saved_current_proc_name;
             self.current_proc_frame_locals = saved_current_proc_frame_locals;
@@ -20406,9 +20535,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             /// procedure that receives frame-replacing calls with dynamic
             /// arguments (`LirProcSpec.takesTailCarry`).
             carry: bool,
-            /// Whether a last hidden parameter follows: the caller's pending
+            /// Whether a hidden parameter follows: the caller's pending
             /// cell (`LirProcSpec.takesPendingCell`).
             pending: bool,
+            /// Whether a last hidden parameter follows: the caller's active
+            /// scoped arena (`ProcArenaInfo.takes_caller_arena`).
+            arena: bool,
         ) Allocator.Error!void {
             // Incoming arguments remain live until every parameter has been
             // captured. Copy-loop temporaries must not overwrite later args.
@@ -20417,7 +20549,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             for (0..max_arg_regs) |index| self.codegen.markRegisterInUse(self.getArgumentRegister(@intCast(index)));
 
             const locals = self.store.getLocalSpan(params);
-            const param_count = locals.len + @intFromBool(trailing != null) + @intFromBool(carry) + @intFromBool(pending);
+            const param_count = locals.len + @intFromBool(trailing != null) + @intFromBool(carry) + @intFromBool(pending) + @intFromBool(arena);
             // Null names a hidden parameter no local holds.
             const ParamAt = struct {
                 locals: @TypeOf(locals),
@@ -20537,6 +20669,13 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     continue;
                 }
 
+                const hidden_kind: HiddenParamKind = if (arena and param_idx == param_count - 1)
+                    .caller_arena
+                else if (pending and param_idx == param_count - 1 - @intFromBool(arena))
+                    .pending_cell
+                else
+                    .carry;
+
                 if (param_pass_by_ptr[param_idx]) {
                     pointee_bytes += self.pointeeBlockBytes(self.paramLayout(local));
                     var ptr_reg: GeneralReg = undefined;
@@ -20557,7 +20696,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     const stack_offset = self.codegen.allocStackSlot(@intCast(size));
                     try self.copyChunked(temp_reg, ptr_reg, 0, frame_ptr, stack_offset, size);
                     const stable_loc = self.stackLocationForLayout(self.paramLayout(local), stack_offset);
-                    try self.bindParamLocation(local, stable_loc, pending and param_idx == param_count - 1);
+                    try self.bindParamLocation(local, stable_loc, hidden_kind);
                     continue;
                 }
 
@@ -20580,7 +20719,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         try self.codegen.emitStoreStack(widths.word_width, stack_offset + @as(i32, ri) * target_ptr_size, arg_reg);
                     }
                     const stable_loc = self.stackLocationForLayout(self.paramLayout(local), stack_offset);
-                    try self.bindParamLocation(local, stable_loc, pending and param_idx == param_count - 1);
+                    try self.bindParamLocation(local, stable_loc, hidden_kind);
                     reg_idx += num_regs;
                 } else {
                     const caller_base = self.callerStackArgBaseReg();
@@ -20588,23 +20727,29 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     const stack_offset = self.codegen.allocStackSlot(@intCast(size));
                     try self.copyFromCallerStack(caller_base, stack_arg_offset, stack_offset, num_regs);
                     const stable_loc = self.stackLocationForLayout(self.paramLayout(local), stack_offset);
-                    try self.bindParamLocation(local, stable_loc, pending and param_idx == param_count - 1);
+                    try self.bindParamLocation(local, stable_loc, hidden_kind);
                     stack_arg_offset += @as(i32, num_regs) * target_ptr_size;
                     reg_idx = max_arg_regs;
                 }
             }
         }
 
+        const HiddenParamKind = enum {
+            carry,
+            pending_cell,
+            caller_arena,
+        };
+
         fn paramLayout(self: *Self, local: ?LocalId) layout.Idx {
             return if (local) |l| self.localLayout(l) else .opaque_ptr;
         }
 
-        fn bindParamLocation(self: *Self, local: ?LocalId, loc: ValueLocation, is_pending_cell: bool) Allocator.Error!void {
+        fn bindParamLocation(self: *Self, local: ?LocalId, loc: ValueLocation, hidden_kind: HiddenParamKind) Allocator.Error!void {
             if (local) |l| return self.setLocalLocation(localKey(l), loc);
-            if (is_pending_cell) {
-                self.pending_cell_slot = stableLocationStackOffset(loc);
-            } else {
-                self.carry_slot = stableLocationStackOffset(loc);
+            switch (hidden_kind) {
+                .carry => self.carry_slot = stableLocationStackOffset(loc),
+                .pending_cell => self.pending_cell_slot = stableLocationStackOffset(loc),
+                .caller_arena => self.arena_ptr_slot = stableLocationStackOffset(loc),
             }
         }
 
@@ -21342,13 +21487,16 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                                 if (fusion) |matched| {
                                     self.pending_overflow_result_target = matched.result_target;
                                 }
+                                const ll_extra = self.store.stmtRowOrDefault(assign.extra);
                                 const value_loc = self.generateLowLevel(.{
+                                    .stmt_id = stmt_id,
                                     .op = assign.op,
                                     .args = assign.args,
                                     .target = assign.target,
                                     .ret_layout = self.localLayout(assign.target),
-                                    .unique_args = self.store.stmtRowOrDefault(assign.extra).unique_args,
-                                    .interchangeable = self.store.stmtRowOrDefault(assign.extra).interchangeable,
+                                    .unique_args = ll_extra.unique_args,
+                                    .interchangeable = ll_extra.interchangeable,
+                                    .alloc_storage = ll_extra.alloc_storage,
                                 }) catch |err| {
                                     self.pending_overflow_result_target = null;
                                     return err;
@@ -21366,6 +21514,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                             const value_loc = try self.generateList(.{
                                 .elems = assign.elems,
                                 .target_layout = self.localLayout(assign.target),
+                                .storage = assign.storage,
                             });
                             try self.bindAssignedLocal(assign.target, value_loc);
                             try work.append(wa, .{ .node = assign.next });
@@ -21733,7 +21882,35 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                             });
                             try work.append(wa, .{ .node = free_stmt.next });
                         },
-                        .arena_enter, .arena_exit => unreachable, // scoped arena dev-backend lowering is Stage 1B.2
+                        .arena_enter => |ae| {
+                            const arena_reg = try self.allocTempGeneral();
+                            const tmp = try self.allocTempGeneral();
+                            try self.emitLoad(widths.word_width, arena_reg, frame_ptr, self.arena_ptr_slot.?);
+                            const mark_off: i32 = self.arena_marks_slot.? + @as(i32, ae.mark_slot) * 24;
+                            try self.copyChunked(tmp, arena_reg, 0, frame_ptr, mark_off, 24);
+                            self.freeGenerals(.{ tmp, arena_reg });
+                            try work.append(wa, .{ .node = ae.next });
+                        },
+                        .arena_exit => |ax| {
+                            const mark_off: i32 = self.arena_marks_slot.? + @as(i32, ax.mark_slot) * 24;
+                            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                            defer builder.deinit();
+                            try builder.addMemArg(frame_ptr, self.arena_ptr_slot.?);
+                            switch (ax.mode) {
+                                .reset => {
+                                    try builder.addLeaArg(frame_ptr, mark_off);
+                                    try self.callBuiltin(&builder, .scoped_arena_reset);
+                                },
+                                .reset_retaining_first_slab => {
+                                    try builder.addLeaArg(frame_ptr, mark_off);
+                                    try self.callBuiltin(&builder, .scoped_arena_reset_retaining_first_slab);
+                                },
+                                .deinit => {
+                                    try self.callBuiltin(&builder, .scoped_arena_deinit);
+                                },
+                            }
+                            try work.append(wa, .{ .node = ax.next });
+                        },
 
                         .crash => |crash| {
                             switch (crash.msg) {
@@ -25383,7 +25560,7 @@ test "proc params and mutable list cells use distinct stack slots" {
         },
     }
 
-    try codegen.bindProcParams(args, 0, null, false, false);
+    try codegen.bindProcParams(args, 0, null, false, false, false);
     try codegen.ensureStableLocationsForStmtLocals(answer_stmt);
 
     const end_slot = try stackOffsetOfTestLocation(codegen.local_locations.get(@backingInt(end)).?);
@@ -25525,7 +25702,7 @@ test "Windows internal proc ABI reads stack arguments after shadow space" {
     const InnerCodeGen = @TypeOf(codegen.codegen);
     codegen.codegen.stack_offset = -InnerCodeGen.CALLEE_SAVED_AREA_SIZE;
 
-    try codegen.bindProcParams(args, 0, null, false, false);
+    try codegen.bindProcParams(args, 0, null, false, false, false);
 
     _ = codegen.local_locations.get(@backingInt(list)) orelse return error.TestUnexpectedResult;
     try std.testing.expect(codegen.codegen.getCode().len > 0);
@@ -25593,7 +25770,7 @@ test "AArch64 internal proc ABI uses caller stack arg base for stack arguments" 
     const InnerCodeGen = @TypeOf(codegen.codegen);
     codegen.codegen.stack_offset = 16 + InnerCodeGen.CALLEE_SAVED_AREA_SIZE;
 
-    try codegen.bindProcParams(args, 0, null, false, false);
+    try codegen.bindProcParams(args, 0, null, false, false, false);
 
     const x28_bit = @as(u32, 1) << @backingInt(aarch64.GeneralReg.X28);
     try std.testing.expect(codegen.uses_caller_stack_arg_base);
@@ -27072,5 +27249,494 @@ test "dev stores an I8 result as its own byte" {
         const proc = try addLiteralProc(&store, .{ .i64_literal = .{ .value = value, .layout_idx = .i8 } }, .i8);
         const expected: u8 = @bitCast(@as(i8, @intCast(value)));
         try std.testing.expectEqual(expected, try runRootU8(&store, &test_state.layout_store, proc, .i8));
+    }
+}
+
+test "Stage 1B.2: dev and native-opt execute scoped arenas, loop slab retention, and stack-frame boxes with zero leaks" {
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+
+    const box_u64 = try test_state.layout_store.insertBox(.u64);
+    const list_u64 = try test_state.layout_store.insertList(.u64);
+
+    // helper(n) [takes_caller_arena = true]:
+    //   if n == 0 return 0
+    //   b_stack = box_box(.stack_frame, n)
+    //   b_arena = box_box(.scoped_arena, n)
+    //   l_arena = [n, n] (.scoped_arena)
+    //   l_cap   = list_with_capacity(.scoped_arena, 256)
+    //   s_cap   = str_with_capacity(.scoped_arena, 64)
+    //   return unbox(b_stack) + unbox(b_arena) + list_len(l_arena) + helper(n - 1) [pass_arena]
+    const h_n = try addLocal(&store, .u64);
+    const h_zero = try addLocal(&store, .u64);
+    const h_one = try addLocal(&store, .u64);
+    const h_cap_l = try addLocal(&store, .u64);
+    const h_cap_s = try addLocal(&store, .u64);
+    const h_b_stack = try addLocal(&store, box_u64);
+    const h_b_arena = try addLocal(&store, box_u64);
+    const h_u_stack = try addLocal(&store, .u64);
+    const h_u_arena = try addLocal(&store, .u64);
+    const h_l_lit = try addLocal(&store, list_u64);
+    const h_l_len = try addLocal(&store, .u64);
+    const h_l_cap = try addLocal(&store, list_u64);
+    const h_s_cap = try addLocal(&store, .str);
+    const h_n_minus_1 = try addLocal(&store, .u64);
+    const h_rec = try addLocal(&store, .u64);
+    const h_t1 = try addLocal(&store, .u64);
+    const h_t2 = try addLocal(&store, .u64);
+    const h_total = try addLocal(&store, .u64);
+
+    const helper_proc = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(950),
+        .args = try store.addLocalSpan(&.{h_n}),
+        .frame_locals = try store.addLocalSpan(&.{
+            h_n,       h_zero,    h_one,   h_cap_l, h_cap_s, h_b_stack, h_b_arena,
+            h_u_stack, h_u_arena, h_l_lit, h_l_len, h_l_cap, h_s_cap,   h_n_minus_1,
+            h_rec,     h_t1,      h_t2,    h_total,
+        }),
+        .body = .none,
+        .ret_layout = .u64,
+    }, .none);
+    store.setProcArenaInfo(helper_proc, .{ .takes_caller_arena = true, .mark_count = 0 });
+
+    const h_ret0 = try store.addCFStmt(.{ .ret = .{ .value = h_zero } }, .test_fixture);
+    const h_lit0 = try store.addCFStmt(.{ .assign_literal = .{
+        .target = h_zero,
+        .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u64 } },
+        .next = h_ret0,
+    } }, .test_fixture);
+
+    const h_ret = try store.addCFStmt(.{ .ret = .{ .value = h_total } }, .test_fixture);
+    const h_add3 = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = h_total,
+        .op = .num_int_add_wrap,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{ h_t2, h_rec }),
+        .next = h_ret,
+    } }, .test_fixture);
+    const h_add2 = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = h_t2,
+        .op = .num_int_add_wrap,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{ h_t1, h_l_len }),
+        .next = h_add3,
+    } }, .test_fixture);
+    const h_add1 = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = h_t1,
+        .op = .num_int_add_wrap,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{ h_u_stack, h_u_arena }),
+        .next = h_add2,
+    } }, .test_fixture);
+    const h_call = try store.addCFStmt(.{ .assign_call = .{
+        .target = h_rec,
+        .proc = helper_proc,
+        .args = try store.addLocalSpan(&.{h_n_minus_1}),
+        .extra = try store.addOptionalStmtRow(LIR.CallExtra, .{ .pass_arena = true }),
+        .next = h_add1,
+    } }, .test_fixture);
+    const h_sub = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = h_n_minus_1,
+        .op = .num_int_sub_wrap,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{ h_n, h_one }),
+        .next = h_call,
+    } }, .test_fixture);
+    const h_lit1 = try store.addCFStmt(.{ .assign_literal = .{
+        .target = h_one,
+        .value = .{ .i64_literal = .{ .value = 1, .layout_idx = .u64 } },
+        .next = h_sub,
+    } }, .test_fixture);
+    const h_sc = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = h_s_cap,
+        .op = .str_with_capacity,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{h_cap_s}),
+        .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .scoped_arena }),
+        .next = h_lit1,
+    } }, .test_fixture);
+    const h_lc = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = h_l_cap,
+        .op = .list_with_capacity,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{h_cap_l}),
+        .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .scoped_arena }),
+        .next = h_sc,
+    } }, .test_fixture);
+    const h_lit_cs = try store.addCFStmt(.{ .assign_literal = .{
+        .target = h_cap_s,
+        .value = .{ .i64_literal = .{ .value = 64, .layout_idx = .u64 } },
+        .next = h_lc,
+    } }, .test_fixture);
+    const h_lit_cl = try store.addCFStmt(.{ .assign_literal = .{
+        .target = h_cap_l,
+        .value = .{ .i64_literal = .{ .value = 256, .layout_idx = .u64 } },
+        .next = h_lit_cs,
+    } }, .test_fixture);
+    const h_len = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = h_l_len,
+        .op = .list_len,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{h_l_lit}),
+        .next = h_lit_cl,
+    } }, .test_fixture);
+    const h_ll = try store.addCFStmt(.{ .assign_list = .{
+        .target = h_l_lit,
+        .elems = try store.addLocalSpan(&.{ h_n, h_n }),
+        .storage = .scoped_arena,
+        .next = h_len,
+    } }, .test_fixture);
+    const h_ua = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = h_u_arena,
+        .op = .box_unbox_borrowed,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{h_b_arena}),
+        .next = h_ll,
+    } }, .test_fixture);
+    const h_us = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = h_u_stack,
+        .op = .box_unbox_borrowed,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{h_b_stack}),
+        .next = h_ua,
+    } }, .test_fixture);
+    const h_ba = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = h_b_arena,
+        .op = .box_box,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{h_n}),
+        .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .scoped_arena }),
+        .next = h_us,
+    } }, .test_fixture);
+    const h_bs = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = h_b_stack,
+        .op = .box_box,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{h_n}),
+        .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .stack_frame }),
+        .next = h_ba,
+    } }, .test_fixture);
+    const h_sw = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = h_n,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = h_lit0 }}),
+        .default_branch = h_bs,
+    } }, .test_fixture);
+    store.setProcSpecBody(helper_proc, h_sw);
+
+    // root() [owns arena, mark_count = 2]:
+    //   arena_enter(0)
+    //   loop i from 20 down to 1:
+    //     arena_enter(1)
+    //     acc += helper(10) [pass_arena]  (each call allocates > 20 KiB, crossing 16 KiB slab!)
+    //     arena_exit(1, .reset_retaining_first_slab)
+    //   arena_exit(0, .deinit)
+    //   return acc
+    const r_acc = try addLocal(&store, .u64);
+    const r_iter = try addLocal(&store, .u64);
+    const r_one = try addLocal(&store, .u64);
+    const r_depth = try addLocal(&store, .u64);
+    const r_part = try addLocal(&store, .u64);
+    const r_next_acc = try addLocal(&store, .u64);
+    const r_next_iter = try addLocal(&store, .u64);
+    const jp_loop: LIR.JoinPointId = @fromBackingInt(1);
+
+    const r_ret = try store.addCFStmt(.{ .ret = .{ .value = r_acc } }, .test_fixture);
+    const r_deinit = try store.addCFStmt(.{ .arena_exit = .{ .mark_slot = 0, .mode = .deinit, .next = r_ret } }, .test_fixture);
+    const r_jump = try store.addCFStmt(.{ .jump = .{ .target = jp_loop } }, .test_fixture);
+    const r_reset = try store.addCFStmt(.{ .arena_exit = .{ .mark_slot = 1, .mode = .reset_retaining_first_slab, .next = r_jump } }, .test_fixture);
+    const r_set_iter = try store.addCFStmt(.{ .set_local = .{ .target = r_iter, .value = r_next_iter, .mode = .replace_existing, .next = r_reset } }, .test_fixture);
+    const r_sub_iter = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = r_next_iter,
+        .op = .num_int_sub_wrap,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{ r_iter, r_one }),
+        .next = r_set_iter,
+    } }, .test_fixture);
+    const r_set_acc = try store.addCFStmt(.{ .set_local = .{ .target = r_acc, .value = r_next_acc, .mode = .replace_existing, .next = r_sub_iter } }, .test_fixture);
+    const r_add_acc = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = r_next_acc,
+        .op = .num_int_add_wrap,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{ r_acc, r_part }),
+        .next = r_set_acc,
+    } }, .test_fixture);
+    const r_call = try store.addCFStmt(.{ .assign_call = .{
+        .target = r_part,
+        .proc = helper_proc,
+        .args = try store.addLocalSpan(&.{r_depth}),
+        .extra = try store.addOptionalStmtRow(LIR.CallExtra, .{ .pass_arena = true }),
+        .next = r_add_acc,
+    } }, .test_fixture);
+    const r_enter1 = try store.addCFStmt(.{ .arena_enter = .{ .mark_slot = 1, .next = r_call } }, .test_fixture);
+    const r_sw = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = r_iter,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = r_deinit }}),
+        .default_branch = r_enter1,
+    } }, .test_fixture);
+    const r_enter_loop = try store.addCFStmt(.{ .jump = .{ .target = jp_loop } }, .test_fixture);
+    const r_join = try store.addCFStmt(.{ .join = .{
+        .id = jp_loop,
+        .params = LocalSpan.empty(),
+        .body = r_sw,
+        .remainder = r_enter_loop,
+    } }, .test_fixture);
+    const r_enter0 = try store.addCFStmt(.{ .arena_enter = .{ .mark_slot = 0, .next = r_join } }, .test_fixture);
+    const r_lit_depth = try store.addCFStmt(.{ .assign_literal = .{
+        .target = r_depth,
+        .value = .{ .i64_literal = .{ .value = 10, .layout_idx = .u64 } },
+        .next = r_enter0,
+    } }, .test_fixture);
+    const r_lit_one = try store.addCFStmt(.{ .assign_literal = .{
+        .target = r_one,
+        .value = .{ .i64_literal = .{ .value = 1, .layout_idx = .u64 } },
+        .next = r_lit_depth,
+    } }, .test_fixture);
+    const r_lit_iter = try store.addCFStmt(.{ .assign_literal = .{
+        .target = r_iter,
+        .value = .{ .i64_literal = .{ .value = 20, .layout_idx = .u64 } },
+        .next = r_lit_one,
+    } }, .test_fixture);
+    const r_lit_acc = try store.addCFStmt(.{ .assign_literal = .{
+        .target = r_acc,
+        .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u64 } },
+        .next = r_lit_iter,
+    } }, .test_fixture);
+
+    const root_proc = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(951),
+        .args = LocalSpan.empty(),
+        .frame_locals = try store.addLocalSpan(&.{ r_acc, r_iter, r_one, r_depth, r_part, r_next_acc, r_next_iter }),
+        .body = .some(r_lit_acc),
+        .ret_layout = .u64,
+    }, .none);
+    store.setProcArenaInfo(root_proc, .{ .takes_caller_arena = false, .mark_count = 2 });
+
+    // Expected: helper(10) = sum_{k=1..10}(k + k + 2) = 2*55 + 20 = 130; 20 * 130 = 2600.
+    const expected: u64 = 2600;
+
+    for ([_]bool{ false, true }) |optimize_native| {
+        var codegen = try HostLirCodeGen.init(allocator, &store, &test_state.layout_store, .{}, roc_target_mod.host_cpu.level());
+        defer codegen.deinit();
+        codegen.optimize_native = optimize_native;
+        try codegen.compileAllProcSpecs(store.getProcSpecs());
+        const result = try codegen.generateCode(root_proc, .u64);
+        defer allocator.free(result.code);
+        var executable = try ExecutableMemory.initWithEntryOffsetAndUnwindInfo(result.code, result.entry_offset, codegen.getUnwindFunctions());
+        defer executable.deinit();
+
+        var test_ops = TestRocOps.init(allocator);
+        const saved_host = builtins.in_process_host.enter(test_ops.getOps(), null);
+        defer builtins.in_process_host.leave(saved_host);
+        var out: u64 = 0;
+        const func: *const fn (*anyopaque) callconv(.c) void = @ptrCast(@alignCast(executable.entryPtr()));
+        func(@ptrCast(&out));
+        try std.testing.expectEqual(expected, out);
+    }
+}
+
+test "Stage 1B.2: dev and native-opt handle per-stmt stack boxes, arena_exit(.reset), and stack-spilled caller arena" {
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+
+    var store = lir.LirStore.init(allocator);
+    defer store.deinit();
+
+    const box_u64 = try test_state.layout_store.insertBox(.u64);
+    const list_u64 = try test_state.layout_store.insertList(.u64);
+
+    // 9-arg caller-arena helper so hidden `arena_ptr` (10th param) spills onto the caller
+    // stack on both AArch64 (max_reg_args = 8) and SysV x86-64 (max_reg_args = 6).
+    var h_args: [9]LIR.LocalId = undefined;
+    for (0..9) |i| h_args[i] = try store.addLocal(.{ .layout_idx = .u64 });
+    const h_b = try store.addLocal(.{ .layout_idx = box_u64 });
+    const h_alias = try store.addLocal(.{ .layout_idx = box_u64 });
+    const h_u1 = try store.addLocal(.{ .layout_idx = .u64 });
+    const h_u2 = try store.addLocal(.{ .layout_idx = .u64 });
+    const h_arena_b = try store.addLocal(.{ .layout_idx = box_u64 });
+    const h_arena_u = try store.addLocal(.{ .layout_idx = .u64 });
+    var h_sums: [11]LIR.LocalId = undefined;
+    for (0..11) |i| h_sums[i] = try store.addLocal(.{ .layout_idx = .u64 });
+
+    // Sum all 9 args + unbox(alias) + unbox(b) + unbox(arena_box).
+    var h_stmt = try store.addCFStmt(.{ .ret = .{ .value = h_sums[10] } }, .test_fixture);
+    h_stmt = try store.addLowLevelStmt(h_sums[10], .num_int_add_wrap, &.{ h_sums[9], h_arena_u }, h_stmt, .test_fixture);
+    h_stmt = try store.addLowLevelStmt(h_sums[9], .num_int_add_wrap, &.{ h_sums[8], h_u2 }, h_stmt, .test_fixture);
+    h_stmt = try store.addLowLevelStmt(h_sums[8], .num_int_add_wrap, &.{ h_sums[7], h_u1 }, h_stmt, .test_fixture);
+    var idx: usize = 8;
+    while (idx > 0) : (idx -= 1) {
+        const prev = if (idx == 1) h_args[0] else h_sums[idx - 2];
+        h_stmt = try store.addLowLevelStmt(h_sums[idx - 1], .num_int_add_wrap, &.{ prev, h_args[idx] }, h_stmt, .test_fixture);
+    }
+    h_stmt = try store.addLowLevelStmt(h_arena_u, .box_unbox_borrowed, &.{h_arena_b}, h_stmt, .test_fixture);
+    h_stmt = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = h_arena_b,
+        .op = .box_box,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{h_args[8]}),
+        .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .scoped_arena }),
+        .next = h_stmt,
+    } }, .test_fixture);
+    h_stmt = try store.addLowLevelStmt(h_u2, .box_unbox_borrowed, &.{h_b}, h_stmt, .test_fixture);
+    h_stmt = try store.addLowLevelStmt(h_u1, .box_unbox_borrowed, &.{h_alias}, h_stmt, .test_fixture);
+    // Second `.stack_frame` box targeting the SAME `LocalId` (`h_b`) while `h_alias`
+    // holds the first box: must occupy a distinct frame slot so `h_alias` keeps `h_args[0]`.
+    h_stmt = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = h_b,
+        .op = .box_box,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{h_args[1]}),
+        .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .stack_frame }),
+        .next = h_stmt,
+    } }, .test_fixture);
+    h_stmt = try store.addCFStmt(.{ .assign_ref = .{
+        .target = h_alias,
+        .op = .{ .kind = .local, .source = h_b },
+        .next = h_stmt,
+    } }, .test_fixture);
+    h_stmt = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = h_b,
+        .op = .box_box,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{h_args[0]}),
+        .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .stack_frame }),
+        .next = h_stmt,
+    } }, .test_fixture);
+
+    var h_frame = std.ArrayList(LIR.LocalId).empty;
+    defer h_frame.deinit(allocator);
+    try h_frame.appendSlice(allocator, &h_args);
+    try h_frame.appendSlice(allocator, &.{ h_b, h_alias, h_u1, h_u2, h_arena_b, h_arena_u });
+    try h_frame.appendSlice(allocator, &h_sums);
+    const helper_proc = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(952),
+        .args = try store.addLocalSpan(&h_args),
+        .frame_locals = try store.addLocalSpan(h_frame.items),
+        .body = .some(h_stmt),
+        .ret_layout = .u64,
+    }, .none);
+    store.setProcArenaInfo(helper_proc, .{ .takes_caller_arena = true, .mark_count = 0 });
+
+    // Root owns arena (mark_count = 2):
+    //   mark 0: outer lifetime (.deinit at return)
+    //   mark 1: inner `.reset` exercised first on same-slab fast path, then on overflow-slab slow path.
+    var r_vals: [9]LIR.LocalId = undefined;
+    for (0..9) |i| r_vals[i] = try store.addLocal(.{ .layout_idx = .u64 });
+    const r_cap = try store.addLocal(.{ .layout_idx = .u64 });
+    const r_seed_box = try store.addLocal(.{ .layout_idx = box_u64 });
+    const r_big1 = try store.addLocal(.{ .layout_idx = list_u64 });
+    const r_big2 = try store.addLocal(.{ .layout_idx = list_u64 });
+    const r_res1 = try store.addLocal(.{ .layout_idx = .u64 });
+    const r_res2 = try store.addLocal(.{ .layout_idx = .u64 });
+    const r_total = try store.addLocal(.{ .layout_idx = .u64 });
+
+    var r_stmt = try store.addCFStmt(.{ .ret = .{ .value = r_total } }, .test_fixture);
+    r_stmt = try store.addCFStmt(.{ .arena_exit = .{ .mark_slot = 0, .mode = .deinit, .next = r_stmt } }, .test_fixture);
+    r_stmt = try store.addLowLevelStmt(r_total, .num_int_add_wrap, &.{ r_res1, r_res2 }, r_stmt, .test_fixture);
+    // Slow-path `.reset`: crosses 16 KiB slab boundary (2 x 24 KiB lists) before `.reset`.
+    r_stmt = try store.addCFStmt(.{ .arena_exit = .{ .mark_slot = 1, .mode = .reset, .next = r_stmt } }, .test_fixture);
+    r_stmt = try store.addCFStmt(.{ .assign_call = .{
+        .target = r_res2,
+        .proc = helper_proc,
+        .args = try store.addLocalSpan(&r_vals),
+        .extra = try store.addOptionalStmtRow(LIR.CallExtra, .{ .pass_arena = true }),
+        .next = r_stmt,
+    } }, .test_fixture);
+    r_stmt = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = r_big2,
+        .op = .list_with_capacity,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{r_cap}),
+        .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .scoped_arena }),
+        .next = r_stmt,
+    } }, .test_fixture);
+    r_stmt = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = r_big1,
+        .op = .list_with_capacity,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{r_cap}),
+        .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .scoped_arena }),
+        .next = r_stmt,
+    } }, .test_fixture);
+    r_stmt = try store.addCFStmt(.{ .arena_enter = .{ .mark_slot = 1, .next = r_stmt } }, .test_fixture);
+    // Fast-path `.reset`: stays within the same slab before `.reset`.
+    r_stmt = try store.addCFStmt(.{ .arena_exit = .{ .mark_slot = 1, .mode = .reset, .next = r_stmt } }, .test_fixture);
+    r_stmt = try store.addCFStmt(.{ .assign_call = .{
+        .target = r_res1,
+        .proc = helper_proc,
+        .args = try store.addLocalSpan(&r_vals),
+        .extra = try store.addOptionalStmtRow(LIR.CallExtra, .{ .pass_arena = true }),
+        .next = r_stmt,
+    } }, .test_fixture);
+    r_stmt = try store.addCFStmt(.{ .arena_enter = .{ .mark_slot = 1, .next = r_stmt } }, .test_fixture);
+    // Prime the arena's first slab BEFORE `arena_enter(1)` so `mark[1].slab == S1 != null`.
+    // Then `helper_proc`'s 8-byte allocation stays inside `S1` and the first `arena_exit(1, .reset)`
+    // hits `LirToMach`'s inline `cur_slab == mark_slab` fast path, while the second overflows into
+    // new slabs and hits `cold_blk` (`scoped_arena_reset`).
+    r_stmt = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = r_seed_box,
+        .op = .box_box,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{r_vals[0]}),
+        .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .scoped_arena }),
+        .next = r_stmt,
+    } }, .test_fixture);
+    r_stmt = try store.addCFStmt(.{ .arena_enter = .{ .mark_slot = 0, .next = r_stmt } }, .test_fixture);
+    r_stmt = try store.addCFStmt(.{ .assign_literal = .{
+        .target = r_cap,
+        .value = .{ .i64_literal = .{ .value = 3072, .layout_idx = .u64 } },
+        .next = r_stmt,
+    } }, .test_fixture);
+    var v_idx: usize = 9;
+    while (v_idx > 0) : (v_idx -= 1) {
+        r_stmt = try store.addCFStmt(.{ .assign_literal = .{
+            .target = r_vals[v_idx - 1],
+            .value = .{ .i64_literal = .{ .value = @intCast(v_idx * 10), .layout_idx = .u64 } },
+            .next = r_stmt,
+        } }, .test_fixture);
+    }
+
+    var r_frame = std.ArrayList(LIR.LocalId).empty;
+    defer r_frame.deinit(allocator);
+    try r_frame.appendSlice(allocator, &r_vals);
+    try r_frame.appendSlice(allocator, &.{ r_cap, r_seed_box, r_big1, r_big2, r_res1, r_res2, r_total });
+    const root_proc = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(953),
+        .args = LocalSpan.empty(),
+        .frame_locals = try store.addLocalSpan(r_frame.items),
+        .body = .some(r_stmt),
+        .ret_layout = .u64,
+    }, .none);
+    store.setProcArenaInfo(root_proc, .{ .takes_caller_arena = false, .mark_count = 2 });
+
+    // Args are 10..90 (sum = 450); h_u1 = 10, h_u2 = 20, h_arena_u = 90 => each call = 570; total = 1140.
+    const expected: u64 = 1140;
+    for ([_]bool{ false, true }) |optimize_native| {
+        var codegen = try HostLirCodeGen.init(allocator, &store, &test_state.layout_store, .{}, roc_target_mod.host_cpu.level());
+        defer codegen.deinit();
+        codegen.optimize_native = optimize_native;
+        try codegen.compileAllProcSpecs(store.getProcSpecs());
+        const result = try codegen.generateCode(root_proc, .u64);
+        defer allocator.free(result.code);
+        var executable = try ExecutableMemory.initWithEntryOffsetAndUnwindInfo(result.code, result.entry_offset, codegen.getUnwindFunctions());
+        defer executable.deinit();
+
+        var test_ops = TestRocOps.init(allocator);
+        const saved_host = builtins.in_process_host.enter(test_ops.getOps(), null);
+        defer builtins.in_process_host.leave(saved_host);
+        var out: u64 = 0;
+        const func: *const fn (*anyopaque) callconv(.c) void = @ptrCast(@alignCast(executable.entryPtr()));
+        func(@ptrCast(&out));
+        try std.testing.expectEqual(expected, out);
     }
 }

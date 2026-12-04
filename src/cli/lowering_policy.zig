@@ -211,6 +211,7 @@ pub fn checkedRuntimeLoweringConfig(
             .thread_confined_rc = optimizeLirForOpt(opt),
             .prove_uniqueness = optimizeLirForOpt(opt),
             .immortal_string_literals = optimizeLirForOpt(opt),
+            .enable_scoped_arenas = optimizeLirForOpt(opt),
         },
     };
 }

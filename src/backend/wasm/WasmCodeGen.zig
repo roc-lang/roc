@@ -474,6 +474,12 @@ carry: ?Storage.LocalInfo = null,
 /// The address of the pending cell of the procedure being compiled
 /// (`LirProcSpec.uses_pending_cell`).
 pending_cell: ?Storage.LocalInfo = null,
+/// Pointer to the active `ScopedArena` for this procedure (either passed as a
+/// hidden parameter when `takes_caller_arena` or pointing to the proc's own
+/// 16-byte persistent shadow-stack `ScopedArena`).
+arena_ptr: ?Storage.LocalInfo = null,
+/// Frame-pointer-relative offset of `Mark[mark_count]` (12 bytes each on wasm32).
+arena_marks_offset: ?u32 = null,
 /// Undefined `__stack_pointer` symbol used only while emitting relocatable app objects.
 stack_pointer_symbol: ?SymbolIndex = null,
 /// Undefined `__indirect_function_table` symbol used only while emitting relocatable app objects.
@@ -2193,7 +2199,7 @@ pub fn generateEntrypointWrapper(
 
     const entry_spec = self.store.getProcSpec(entry_proc);
     const entry_params = self.store.getLocalSpan(entry_spec.args);
-    const stored = try self.beginStoredArgs(entry_spec);
+    const stored = try self.beginStoredArgs(entry_proc, entry_spec);
     for (arg_values, 0..) |value, i| {
         const in_memory = if (stored) |s| s.holds(i) else false;
         if (in_memory) try self.emitLocalGet(stored.?.base_local);
@@ -8210,7 +8216,7 @@ fn tailDriverIndex(self: *const Self, proc: LirProcSpec) Allocator.Error!?usize 
 /// Offset of each argument, then of each hidden parameter
 /// (`hiddenParams`), in the tail area's argument region, and the region's
 /// total size, for one callee signature.
-fn tailArgOffsets(self: *Self, proc: LirProcSpec, offsets: ?[]u32) Allocator.Error!u32 {
+fn tailArgOffsets(self: *Self, proc_id: LIR.LirProcSpecId, proc: LirProcSpec, offsets: ?[]u32) Allocator.Error!u32 {
     const args = self.store.getLocalSpan(proc.args);
     var offset: u32 = 0;
     for (0..args.len) |i| {
@@ -8222,7 +8228,7 @@ fn tailArgOffsets(self: *Self, proc: LirProcSpec, offsets: ?[]u32) Allocator.Err
         if (offsets) |out| out[i] = offset;
         offset += std.mem.alignForward(u32, size, 16);
     }
-    const hidden_count = hiddenParams(proc).count();
+    const hidden_count = self.hiddenParams(proc_id, proc).count();
     for (0..hidden_count) |i| {
         if (offsets) |out| out[args.len + i] = offset;
         offset += 16;
@@ -8235,8 +8241,9 @@ fn registerTailDrivers(self: *Self, proc_specs: []const LirProcSpec) Allocator.E
     var stored_size: u32 = 0;
     for (proc_specs, 0..) |proc, i| {
         if (!isTailGroupMember(proc)) continue;
-        area_size = @max(area_size, try self.tailArgOffsets(proc, null));
-        stored_size = @max(stored_size, @as(u32, @intCast(self.store.getLocalSpan(proc.args).len - self.directArgCount(proc))) * stored_arg_slot_size);
+        const member: LIR.LirProcSpecId = @fromBackingInt(@as(u32, @intCast(i)));
+        area_size = @max(area_size, try self.tailArgOffsets(member, proc, null));
+        stored_size = @max(stored_size, @as(u32, @intCast(self.store.getLocalSpan(proc.args).len - self.directArgCount(member, proc))) * stored_arg_slot_size);
         const driver = if (try self.tailDriverIndex(proc)) |index| &self.tail_drivers.items[index] else blk: {
             const result = try self.resolveValType(proc.ret_layout);
             const type_idx = try self.internFuncType(&.{result}, &.{result});
@@ -8245,10 +8252,9 @@ fn registerTailDrivers(self: *Self, proc_specs: []const LirProcSpec) Allocator.E
             try self.tail_drivers.append(self.allocator, .{ .group = proc.tail_group.get().?, .result = result, .defined = defined });
             break :blk &self.tail_drivers.items[self.tail_drivers.items.len - 1];
         };
-        const member: LIR.LirProcSpecId = @fromBackingInt(@as(u32, @intCast(i)));
         try driver.members.append(self.allocator, member);
         if (proc.exported) {
-            const entry = self.module.addDefinedFunction(try self.procFuncType(proc)) catch return error.OutOfMemory;
+            const entry = self.module.addDefinedFunction(try self.procFuncType(member, proc)) catch return error.OutOfMemory;
             _ = try self.addLirProcFunctionSymbol(entry, proc.identity, true);
             try driver.entries.append(self.allocator, .{ .member = member, .defined = entry });
         }
@@ -8334,11 +8340,11 @@ fn compileTailDrivers(self: *Self) Allocator.Error!void {
             self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
             const proc = self.store.getProcSpec(member);
             const args = self.store.getLocalSpan(proc.args);
-            const hidden_count = hiddenParams(proc).count();
+            const hidden_count = self.hiddenParams(member, proc).count();
             const offsets = try self.allocator.alloc(u32, args.len + hidden_count);
             defer self.allocator.free(offsets);
-            _ = try self.tailArgOffsets(proc, offsets);
-            const direct_count = self.directArgCount(proc);
+            _ = try self.tailArgOffsets(member, proc, offsets);
+            const direct_count = self.directArgCount(member, proc);
             for (0..args.len) |i| {
                 const arg_layout = self.procLocalLayoutIdx(GuardedList.at(args, i));
                 const in_memory = i >= direct_count;
@@ -8387,7 +8393,7 @@ fn compileTailEntry(self: *Self, driver: *const TailDriver, entry: TailEntry) Al
     self.current_proc_id = null;
 
     const proc = self.store.getProcSpec(entry.member);
-    const param_count = self.rocParamCount(proc);
+    const param_count = self.rocParamCount(entry.member, proc);
     var param: u32 = 0;
     while (param < param_count) : (param += 1) try self.emitLocalGet(param);
     try self.emitCall(self.registered_procs.get(@backingInt(entry.member)) orelse unreachable); // pass 1 registered every tail-group member
@@ -8426,13 +8432,13 @@ fn generateFrameReplacingCall(self: *Self, proc_id: LIR.LirProcSpecId, call_args
     const args = self.store.getLocalSpan(call_args);
     const params = self.store.getLocalSpan(proc.args);
     if (args.len != params.len) wasmInvariantFmt("WASM/codegen invariant violated: frame-replacing call arity mismatch", .{});
-    const hidden = hiddenParams(proc);
+    const hidden = self.hiddenParams(proc_id, proc);
     var offsets_buffer: [16 * @sizeOf(u32)]u8 align(@alignOf(u32)) = undefined;
     var offsets_sfa = std.heap.BufferFirstAllocator.init(&offsets_buffer, self.allocator);
     const offsets_alloc = offsets_sfa.allocator();
     const offsets = try offsets_alloc.alloc(u32, params.len + hidden.count());
     defer offsets_alloc.free(offsets);
-    _ = try self.tailArgOffsets(proc, offsets);
+    _ = try self.tailArgOffsets(proc_id, proc, offsets);
 
     const moved = try offsets_alloc.alloc(u32, if (plan == .relocate) params.len else 0);
     defer offsets_alloc.free(moved);
@@ -8485,6 +8491,12 @@ fn generateFrameReplacingCall(self: *Self, proc_id: LIR.LirProcSpecId, call_args
         // waits for this procedure's.
         try self.emitDataAddressConst(area, @intCast(tail_area_args_offset + offsets[hidden_index]));
         try self.emitPendingCell();
+        try self.emitStoreOp(.i32, 0);
+        hidden_index += 1;
+    }
+    if (hidden.arena) {
+        try self.emitDataAddressConst(area, @intCast(tail_area_args_offset + offsets[hidden_index]));
+        try self.emitBindingGet(self.arena_ptr orelse wasmInvariantFmt("WASM/codegen invariant violated: frame-replacing call to caller-arena proc {d} without active arena", .{@backingInt(proc_id)}));
         try self.emitStoreOp(.i32, 0);
     }
     try self.emitDataAddressConst(area, 0);
@@ -8557,7 +8569,7 @@ fn buildProcArgCountsTable(self: *Self, proc_specs: []const LirProcSpec) Allocat
 /// Does NOT compile the body—that's done by compileProcSpecBody.
 fn registerProcSpec(self: *Self, proc_id: LIR.LirProcSpecId, proc: LirProcSpec) Allocator.Error!void {
     const key: u32 = @backingInt(proc_id);
-    const type_idx = try self.procFuncType(proc);
+    const type_idx = try self.procFuncType(proc_id, proc);
     const defined = self.module.addDefinedFunction(type_idx) catch return error.OutOfMemory;
     const func_idx = defined.function.raw();
     if (proc.exported and isTailGroupMember(proc)) {
@@ -8575,7 +8587,7 @@ fn registerProcSpec(self: *Self, proc_id: LIR.LirProcSpecId, proc: LirProcSpec) 
 
 /// The wasm type of a procedure under its ABI: the erased ABI's, or the Roc
 /// convention's for its arguments, hidden parameters and result.
-fn procFuncType(self: *Self, proc: LirProcSpec) Allocator.Error!u32 {
+fn procFuncType(self: *Self, proc_id: LIR.LirProcSpecId, proc: LirProcSpec) Allocator.Error!u32 {
     if (proc.abi == .erased_callable or proc.abi == .erased_record) {
         // Matches `builtins.erased_callable.ErasedCallableFn`: pointers for
         // ops, ret, args, capture, reuse, and out_desc.
@@ -8586,19 +8598,20 @@ fn procFuncType(self: *Self, proc: LirProcSpec) Allocator.Error!u32 {
     var param_types: std.ArrayList(ValType) = .empty;
     defer param_types.deinit(self.allocator);
 
-    const direct_count = self.directArgCount(proc);
+    const direct_count = self.directArgCount(proc_id, proc);
     for (0..direct_count) |i| {
         const arg = GuardedList.at(args, i);
         const vt = try self.resolveValType(self.store.getLocal(arg).layout_idx);
         param_types.append(self.allocator, vt) catch return error.OutOfMemory;
     }
     if (direct_count < args.len) param_types.append(self.allocator, .i32) catch return error.OutOfMemory;
-    // The hidden result pointer, tail carry, and pending cell follow the
-    // explicit arguments.
-    const hidden = hiddenParams(proc);
+    // The hidden result pointer, tail carry, pending cell, and caller arena
+    // follow the explicit arguments.
+    const hidden = self.hiddenParams(proc_id, proc);
     if (hidden.result) param_types.append(self.allocator, .i32) catch return error.OutOfMemory;
     if (hidden.carry) param_types.append(self.allocator, .i32) catch return error.OutOfMemory;
     if (hidden.pending) param_types.append(self.allocator, .i32) catch return error.OutOfMemory;
+    if (hidden.arena) param_types.append(self.allocator, .i32) catch return error.OutOfMemory;
     const ret_vt = try self.resolveValType(proc.ret_layout);
     return try self.internFuncType(param_types.items, &.{ret_vt});
 }
@@ -8716,6 +8729,12 @@ fn emitProcSpecBody(
     const saved_pending_cell = self.pending_cell;
     defer self.pending_cell = saved_pending_cell;
     self.pending_cell = null;
+    const saved_arena_ptr = self.arena_ptr;
+    defer self.arena_ptr = saved_arena_ptr;
+    self.arena_ptr = null;
+    const saved_arena_marks_offset = self.arena_marks_offset;
+    defer self.arena_marks_offset = saved_arena_marks_offset;
+    self.arena_marks_offset = null;
     // The erased ABI's last argument, once it is bound.
     var erased_invocation: ?u32 = null;
 
@@ -8745,16 +8764,17 @@ fn emitProcSpecBody(
         break :blk ret_ptr;
     } else blk: {
         // Bind parameters to locals.
-        const direct_count = self.directArgCount(proc);
+        const direct_count = self.directArgCount(proc_id, proc);
         for (0..direct_count) |i| {
             const arg = GuardedList.at(args, i);
             _ = try self.bindProcParamLocal(arg);
         }
         const stored_args: ?u32 = if (direct_count < args.len) self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory else null;
-        const hidden = hiddenParams(proc);
+        const hidden = self.hiddenParams(proc_id, proc);
         if (hidden.result) _ = try self.bindProcParamLocal(proc.dyn_result.get().?);
         if (hidden.carry) self.carry = .{ .idx = self.storage.allocPersistentLocal(.i32) catch return error.OutOfMemory, .val_type = .i32 };
         if (hidden.pending) self.pending_cell = .{ .idx = self.storage.allocPersistentLocal(.i32) catch return error.OutOfMemory, .val_type = .i32 };
+        if (hidden.arena) self.arena_ptr = .{ .idx = self.storage.allocPersistentLocal(.i32) catch return error.OutOfMemory, .val_type = .i32 };
         if (stored_args) |base_local| {
             for (direct_count..args.len) |i| {
                 const binding = try self.bindProcParamLocal(GuardedList.at(args, i));
@@ -8765,6 +8785,21 @@ fn emitProcSpecBody(
         }
         break :blk null;
     };
+
+    {
+        const proc_arena = self.store.procArenaInfo(proc_id);
+        if (!proc_arena.takes_caller_arena and proc_arena.mark_count > 0) {
+            const arena_off = try self.allocPersistentStackMemory(16, 4);
+            const arena_local = self.storage.allocPersistentLocal(.i32) catch return error.OutOfMemory;
+            try self.emitFpOffset(arena_off);
+            try self.emitLocalSet(arena_local);
+            try self.emitZeroInit(arena_local, 16);
+            self.arena_ptr = .{ .idx = arena_local, .val_type = .i32 };
+        }
+        if (proc_arena.mark_count > 0) {
+            self.arena_marks_offset = try self.allocPersistentStackMemory(@as(u32, proc_arena.mark_count) * 12, 4);
+        }
+    }
 
     if (proc.uses_pending_cell and self.pending_cell == null) {
         const cell_offset = try self.allocStackMemory(builtins.native_callable.pendingByteSize(wasm_word_size), builtins.native_callable.pendingAlignment(wasm_word_size));
@@ -8881,7 +8916,7 @@ fn emitProcSpecBody(
     }
 
     // Locals declaration (beyond function parameters).
-    const param_count: u32 = if (erased_abi) 6 else self.rocParamCount(proc);
+    const param_count: u32 = if (erased_abi) 6 else self.rocParamCount(proc_id, proc);
     try self.encodeLocalsDecl(&self.currentBody().preamble, param_count);
 
     // Prologue (if stack memory used)
@@ -8951,6 +8986,7 @@ fn spillProcStateToFrame(self: *Self, scope: Storage.Scope) Allocator.Error!void
     if (self.carry) |carry| self.carry = try self.spillBindingToFrame(carry);
     if (self.caller_drives) |flag| self.caller_drives = try self.spillBindingToFrame(flag);
     if (self.pending_cell) |cell| self.pending_cell = try self.spillBindingToFrame(cell);
+    if (self.arena_ptr) |ap| self.arena_ptr = try self.spillBindingToFrame(ap);
 }
 
 fn requireProcBody(proc_id: LIR.LirProcSpecId, proc: LirProcSpec) LIR.CFStmtId {
@@ -9124,7 +9160,7 @@ pub fn registerUnitImports(self: *Self, proc_specs: []const LIR.LirProcSpec, wit
             errdefer self.allocator.free(name);
             try self.function_symbol_names.append(self.allocator, name);
         }
-        const imported = try self.module.addFunctionImportWithSymbol("env", name, try self.procFuncType(proc));
+        const imported = try self.module.addFunctionImportWithSymbol("env", name, try self.procFuncType(@fromBackingInt(@as(u32, @intCast(i))), proc));
         const func_idx = imported.function.raw();
         try self.recordFunctionSymbol(func_idx, imported.symbol);
         const table_idx = self.module.addTableElement(func_idx) catch return error.OutOfMemory;
@@ -9950,13 +9986,15 @@ fn generateCFStmtNode(self: *Self, work: *std.ArrayList(StmtWork), wa: Allocator
                 if (fusion) |matched| {
                     self.pending_overflow_result_target = matched.result_target;
                 }
+                const extra = self.store.stmtRowOrDefault(assign.extra);
                 self.generateLowLevel(.{
                     .op = assign.op,
                     .args = assign.args,
                     .target = assign.target,
                     .ret_layout = self.procLocalLayoutIdx(assign.target),
-                    .unique_args = self.store.stmtRowOrDefault(assign.extra).unique_args,
-                    .interchangeable = self.store.stmtRowOrDefault(assign.extra).interchangeable,
+                    .unique_args = extra.unique_args,
+                    .interchangeable = extra.interchangeable,
+                    .alloc_storage = extra.alloc_storage,
                 }) catch |err| {
                     self.pending_overflow_result_target = null;
                     return err;
@@ -9974,6 +10012,7 @@ fn generateCFStmtNode(self: *Self, work: *std.ArrayList(StmtWork), wa: Allocator
                 .elems = assign.elems,
                 .list_layout = self.procLocalLayoutIdx(assign.target),
                 .elem_layout = self.listElemLayout(self.procLocalLayoutIdx(assign.target)),
+                .storage = assign.storage,
             });
             try self.bindAssignedLocal(assign.target);
             try work.append(wa, .{ .node = .{ .stmt_id = assign.next, .stop = stop } });
@@ -10376,7 +10415,35 @@ fn generateCFStmtNode(self: *Self, work: *std.ArrayList(StmtWork), wa: Allocator
             try self.generateRcStmt(free_stmt.value, self.store.rcHelper(free_stmt.rc), free_stmt.atomicity, 1);
             try work.append(wa, .{ .node = .{ .stmt_id = free_stmt.next, .stop = stop } });
         },
-        .arena_enter, .arena_exit => unreachable, // scoped arena WASM lowering is Stage 1B.2
+        .arena_enter => |ae| {
+            const arena_ptr = self.arena_ptr orelse wasmInvariantFmt("WASM/codegen invariant violated: arena_enter without active arena", .{});
+            const marks_off = self.arena_marks_offset orelse wasmInvariantFmt("WASM/codegen invariant violated: arena_enter without marks slot", .{});
+            try self.emitBindingGet(arena_ptr);
+            const src_local = try self.emitSetNewLocal(.i32);
+            const dst_local = try self.emitFpOffsetToNewLocal(marks_off + @as(u32, ae.mark_slot) * 12);
+            try self.emitMemCopy(dst_local, 0, src_local, 12);
+            try work.append(wa, .{ .node = .{ .stmt_id = ae.next, .stop = stop } });
+        },
+        .arena_exit => |ax| {
+            const arena_ptr = self.arena_ptr orelse wasmInvariantFmt("WASM/codegen invariant violated: arena_exit without active arena", .{});
+            try self.emitBindingGet(arena_ptr);
+            switch (ax.mode) {
+                .reset => {
+                    const marks_off = self.arena_marks_offset orelse wasmInvariantFmt("WASM/codegen invariant violated: arena_exit reset without marks slot", .{});
+                    try self.emitFpOffset(marks_off + @as(u32, ax.mark_slot) * 12);
+                    try self.emitBuiltinCall(.scoped_arena_reset);
+                },
+                .reset_retaining_first_slab => {
+                    const marks_off = self.arena_marks_offset orelse wasmInvariantFmt("WASM/codegen invariant violated: arena_exit reset_retaining_first_slab without marks slot", .{});
+                    try self.emitFpOffset(marks_off + @as(u32, ax.mark_slot) * 12);
+                    try self.emitBuiltinCall(.scoped_arena_reset_retaining_first_slab);
+                },
+                .deinit => {
+                    try self.emitBuiltinCall(.scoped_arena_deinit);
+                },
+            }
+            try work.append(wa, .{ .node = .{ .stmt_id = ax.next, .stop = stop } });
+        },
         .runtime_error => {
             var msg_buf: [64]u8 = undefined;
             const proc_id = self.current_proc_id orelse {
@@ -10826,9 +10893,9 @@ const stored_arg_slot_size: u32 = 16;
 /// How many of `proc`'s explicit arguments are wasm parameters. A signature
 /// past `layout.abi.wasm_max_function_params` passes the rest in memory (see
 /// "Wasm Calling Convention" in design.md).
-fn directArgCount(self: *const Self, proc: LirProcSpec) usize {
+fn directArgCount(self: *const Self, proc_id: LIR.LirProcSpecId, proc: LirProcSpec) usize {
     const arg_count = self.store.getLocalSpan(proc.args).len;
-    const hidden_count = hiddenParams(proc).count();
+    const hidden_count = self.hiddenParams(proc_id, proc).count();
     if (arg_count + hidden_count <= layout.abi.wasm_max_function_params) return arg_count;
     return layout.abi.wasm_max_function_params - 1 - hidden_count;
 }
@@ -10836,9 +10903,9 @@ fn directArgCount(self: *const Self, proc: LirProcSpec) usize {
 /// How many wasm parameters a Roc-convention procedure takes: its direct
 /// arguments, the address of the ones passed in memory when there are any,
 /// and its hidden parameters.
-fn rocParamCount(self: *const Self, proc: LirProcSpec) u32 {
-    const direct_count = self.directArgCount(proc);
-    return @intCast(direct_count + @intFromBool(direct_count < self.store.getLocalSpan(proc.args).len) + hiddenParams(proc).count());
+fn rocParamCount(self: *const Self, proc_id: LIR.LirProcSpecId, proc: LirProcSpec) u32 {
+    const direct_count = self.directArgCount(proc_id, proc);
+    return @intCast(direct_count + @intFromBool(direct_count < self.store.getLocalSpan(proc.args).len) + self.hiddenParams(proc_id, proc).count());
 }
 
 const StoredArgs = struct {
@@ -10855,8 +10922,8 @@ const StoredArgs = struct {
 };
 
 /// Reserve this frame's slots for the arguments a call passes in memory.
-fn beginStoredArgs(self: *Self, proc: LirProcSpec) Allocator.Error!?StoredArgs {
-    const start = self.directArgCount(proc);
+fn beginStoredArgs(self: *Self, proc_id: LIR.LirProcSpecId, proc: LirProcSpec) Allocator.Error!?StoredArgs {
+    const start = self.directArgCount(proc_id, proc);
     const arg_count = self.store.getLocalSpan(proc.args).len;
     if (start == arg_count) return null;
     const offset = try self.allocStackMemory(@intCast((arg_count - start) * stored_arg_slot_size), stored_arg_slot_size);
@@ -10865,22 +10932,25 @@ fn beginStoredArgs(self: *Self, proc: LirProcSpec) Allocator.Error!?StoredArgs {
 
 /// The hidden trailing parameters of a `.roc` procedure's wasm signature,
 /// after its explicit arguments: the address of its dynamic result's
-/// storage, then its tail carry, then its caller's pending cell.
+/// storage, then its tail carry, then its caller's pending cell, then its
+/// caller's scoped arena pointer.
 const HiddenParams = struct {
     result: bool,
     carry: bool,
     pending: bool,
+    arena: bool,
 
     fn count(self: HiddenParams) usize {
-        return @as(usize, @intFromBool(self.result)) + @intFromBool(self.carry) + @intFromBool(self.pending);
+        return @as(usize, @intFromBool(self.result)) + @intFromBool(self.carry) + @intFromBool(self.pending) + @intFromBool(self.arena);
     }
 };
 
-fn hiddenParams(proc: LirProcSpec) HiddenParams {
+fn hiddenParams(self: *const Self, proc_id: LIR.LirProcSpecId, proc: LirProcSpec) HiddenParams {
     return .{
         .result = proc.abi == .roc and proc.dyn_result != .none,
         .carry = proc.takesTailCarry(),
         .pending = proc.takesPendingCell(),
+        .arena = proc.abi == .roc and self.store.procArenaInfo(proc_id).takes_caller_arena,
     };
 }
 
@@ -11166,7 +11236,7 @@ fn bindErasedRecordParams(self: *Self, proc: LirProcSpec, ret_ptr: u32, args_ptr
 /// dynamic parameter or result, or the target is dynamic.
 fn callIsDynamic(self: *const Self, proc_id: LIR.LirProcSpecId, target: ProcLocalId) bool {
     const callee = self.store.getProcSpec(proc_id);
-    if (callee.dyn_result != .none or callee.takesPendingCell() or self.localDyn(target) != null) return true;
+    if (callee.dyn_result != .none or callee.takesPendingCell() or self.store.procArenaInfo(proc_id).takes_caller_arena or self.localDyn(target) != null) return true;
     const params = self.store.getLocalSpan(callee.args);
     for (0..params.len) |i| {
         if (self.localDyn(GuardedList.at(params, i)) != null) return true;
@@ -11190,7 +11260,7 @@ fn generateDynCall(self: *Self, proc_id: LIR.LirProcSpecId, args: ProcLocalSpan,
     const func_idx = self.tables().registered_procs.get(@backingInt(proc_id)) orelse
         wasmInvariantFmt("WASM/codegen invariant violated: unresolved proc call target {d}", .{@backingInt(proc_id)});
 
-    const stored = try self.beginStoredArgs(callee);
+    const stored = try self.beginStoredArgs(proc_id, callee);
     for (0..arg_refs.len) |i| {
         const arg = GuardedList.at(arg_refs, i);
         const in_memory = if (stored) |s| s.holds(i) else false;
@@ -11217,6 +11287,10 @@ fn generateDynCall(self: *Self, proc_id: LIR.LirProcSpecId, args: ProcLocalSpan,
     // An ordinary call's arguments stay in this frame: no carry.
     if (callee.takesTailCarry()) try self.emitI32Const(0);
     if (callee.takesPendingCell()) try self.emitPendingCell();
+    if (self.store.procArenaInfo(proc_id).takes_caller_arena) {
+        const arena_ptr = self.arena_ptr orelse wasmInvariantFmt("WASM/codegen invariant violated: pass_arena call to proc {d} without active arena", .{@backingInt(proc_id)});
+        try self.emitBindingGet(arena_ptr);
+    }
     try self.emitCall(func_idx);
     try self.emitTailDrive(callee);
 
@@ -11877,7 +11951,7 @@ fn generateCall(self: *Self, c: anytype) Allocator.Error!void {
         base.invariant("generateCall: unresolved proc call target {d}", .{@backingInt(c.proc)});
     };
 
-    const stored = try self.beginStoredArgs(proc);
+    const stored = try self.beginStoredArgs(c.proc, proc);
     try self.emitCallArgs(c.args, stored);
     try self.emitCall(func_idx);
     try self.emitTailDrive(proc);
@@ -13046,7 +13120,17 @@ fn generateList(self: *Self, l: anytype) Allocator.Error!void {
     const elements_refcounted = ls.layoutContainsRefcounted(ls.getLayout(l.elem_layout));
     const data_base = self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory;
     if (total_data_size > 0) {
-        try self.emitHeapAllocWithRefcountConst(total_data_size, elem_align, elements_refcounted);
+        switch (l.storage) {
+            .heap => try self.emitHeapAllocWithRefcountConst(total_data_size, elem_align, elements_refcounted),
+            .scoped_arena => {
+                const arena_ptr = self.arena_ptr orelse wasmInvariantFmt("WASM/codegen invariant violated: scoped_arena list without active arena", .{});
+                try self.emitBindingGet(arena_ptr);
+                try self.emitI32Const(@intCast(total_data_size));
+                try self.emitI32Const(@intCast(@max(elem_align, wasm_word_size)));
+                try self.emitBuiltinCall(.scoped_arena_alloc);
+            },
+            .stack_frame => unreachable, // arena_lower never assigns .stack_frame to assign_list
+        }
         try self.emitLocalSet(data_base);
 
         // Zero-initialize element data for consistent padding
@@ -13897,7 +13981,7 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
         },
         // list_with_capacity(capacity) -> empty list with given capacity
         .list_with_capacity => {
-            try self.generateLLListWithCapacity(args, ll.ret_layout);
+            try self.generateLLListWithCapacity(args, ll.ret_layout, ll.alloc_storage);
         },
         // list_set(list, index, value) -> list with value at index
         .list_set => {
@@ -14447,9 +14531,21 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
         .str_with_capacity => {
             const int_local = try self.emitU64ArgToNewLocal(GuardedList.at(args, 0));
             const result_offset = try self.allocStackMemory(roc_str_size, wasm_word_size);
-            try self.emitFpOffset(result_offset);
-            try self.emitLocalGet(int_local);
-            try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.strOp(.str_with_capacity)));
+            switch (ll.alloc_storage) {
+                .heap => {
+                    try self.emitFpOffset(result_offset);
+                    try self.emitLocalGet(int_local);
+                    try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.strOp(.str_with_capacity)));
+                },
+                .scoped_arena => {
+                    const arena_ptr = self.arena_ptr orelse wasmInvariantFmt("WASM/codegen invariant violated: scoped_arena str_with_capacity without active arena", .{});
+                    try self.emitFpOffset(result_offset);
+                    try self.emitBindingGet(arena_ptr);
+                    try self.emitLocalGet(int_local);
+                    try self.emitBuiltinCall(.scoped_arena_str_with_capacity);
+                },
+                .stack_frame => unreachable, // arena_lower never assigns .stack_frame to str_with_capacity
+            }
             try self.emitFpOffset(result_offset);
         },
         .str_caseless_ascii_equals => {
@@ -14688,7 +14784,20 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
                     };
                     const alignment: u32 = box_abi.elem_alignment;
 
-                    try self.emitHeapAllocWithRefcountConst(value_size, alignment, box_abi.contains_refcounted);
+                    switch (ll.alloc_storage) {
+                        .heap => try self.emitHeapAllocWithRefcountConst(value_size, alignment, box_abi.contains_refcounted),
+                        .stack_frame => {
+                            const slot_offset = try self.allocPersistentStackMemory(@max(value_size, 1), @max(alignment, 4));
+                            try self.emitFpOffset(slot_offset);
+                        },
+                        .scoped_arena => {
+                            const arena_ptr = self.arena_ptr orelse wasmInvariantFmt("WASM/codegen invariant violated: scoped_arena box_box without active arena", .{});
+                            try self.emitBindingGet(arena_ptr);
+                            try self.emitI32Const(@intCast(value_size));
+                            try self.emitI32Const(@intCast(@max(alignment, 1)));
+                            try self.emitBuiltinCall(.scoped_arena_alloc);
+                        },
+                    }
                     const box_ptr = try self.emitSetNewLocal(.i32);
 
                     try self.emitProcLocal(value_expr);
@@ -14924,7 +15033,20 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
                 if (elem_size == 0) {
                     try self.emitI32Const(0);
                 } else {
-                    try self.emitHeapAllocWithRefcountConst(elem_size, box_abi.elem_alignment, box_abi.contains_refcounted);
+                    switch (ll.alloc_storage) {
+                        .heap => try self.emitHeapAllocWithRefcountConst(elem_size, box_abi.elem_alignment, box_abi.contains_refcounted),
+                        .stack_frame => {
+                            const slot_offset = try self.allocPersistentStackMemory(@max(elem_size, 1), @max(box_abi.elem_alignment, 4));
+                            try self.emitFpOffset(slot_offset);
+                        },
+                        .scoped_arena => {
+                            const arena_ptr = self.arena_ptr orelse wasmInvariantFmt("WASM/codegen invariant violated: scoped_arena box_alloc_zeroed without active arena", .{});
+                            try self.emitBindingGet(arena_ptr);
+                            try self.emitI32Const(@intCast(elem_size));
+                            try self.emitI32Const(@intCast(@max(box_abi.elem_alignment, 1)));
+                            try self.emitBuiltinCall(.scoped_arena_alloc);
+                        },
+                    }
                     const box_ptr = try self.emitSetNewLocal(.i32);
                     try self.emitZeroInit(box_ptr, elem_size);
                     try self.emitLocalGet(box_ptr);
@@ -20296,7 +20418,7 @@ fn buildRocListWithCap(self: *Self, data_local: u32, len_local: u32, cap_local: 
 }
 
 /// Generate list_with_capacity: create empty list with given capacity
-fn generateLLListWithCapacity(self: *Self, args: anytype, ret_layout: layout.Idx) Allocator.Error!void {
+fn generateLLListWithCapacity(self: *Self, args: anytype, ret_layout: layout.Idx, alloc_storage: LIR.AllocStorage) Allocator.Error!void {
     const list_abi = self.builtinInternalListAbi("wasm.generateLLListWithCapacity.builtin_list_abi", ret_layout);
     const elem_size = list_abi.elem_size;
 
@@ -20310,6 +20432,24 @@ fn generateLLListWithCapacity(self: *Self, args: anytype, ret_layout: layout.Idx
         const count_local = try self.emitSetNewLocal(.i32);
         try self.emitZstListWithCapacity(zero_len, count_local);
         return;
+    }
+
+    switch (alloc_storage) {
+        .heap => {},
+        .scoped_arena => {
+            const arena_ptr = self.arena_ptr orelse wasmInvariantFmt("WASM/codegen invariant violated: scoped_arena list_with_capacity without active arena", .{});
+            const cap64 = try self.emitU64ArgToNewLocal(GuardedList.at(args, 0));
+            const result_offset = try self.allocStackMemory(roc_list_size, wasm_word_size);
+            try self.emitFpOffset(result_offset);
+            try self.emitBindingGet(arena_ptr);
+            try self.emitLocalGet(cap64);
+            try self.emitI32Const(@intCast(list_abi.elem_align));
+            try self.emitI32Const(@intCast(elem_size));
+            try self.emitBuiltinCall(.scoped_arena_list_with_capacity);
+            try self.emitFpOffset(result_offset);
+            return;
+        },
+        .stack_frame => unreachable, // arena_lower never assigns .stack_frame to list_with_capacity
     }
 
     const elem_align = list_abi.elem_align;
@@ -23101,6 +23241,210 @@ test "a ref.local of a record that is written again is a copy of the bytes it sa
     var returns = [_]@import("bytebox").Val{.{ .I64 = 0 }};
     try instance.invoke(handle, &params, &returns, .{});
     try std.testing.expectEqual(@as(i64, 5), returns[0].I64);
+}
+
+test "Stage 1B.2: wasm executes stack-frame boxes and encodes valid scoped-arena modules" {
+    const allocator = std.testing.allocator;
+
+    // 1. Live Bytebox execution of `.stack_frame` `box_box` + `box_alloc_zeroed` + `ptr_store` + `box_unbox`.
+    {
+        var store = LirStore.init(allocator);
+        defer store.deinit();
+        var layouts = try layout.Store.init(allocator, .u32);
+        defer layouts.deinit();
+
+        const box_u64 = try layouts.insertBox(.u64);
+        const x = try store.addLocal(.{ .layout_idx = .u64 });
+        const b1 = try store.addLocal(.{ .layout_idx = box_u64 });
+        const b2 = try store.addLocal(.{ .layout_idx = box_u64 });
+        const unit = try store.addLocal(.{ .layout_idx = .zst });
+        const v1 = try store.addLocal(.{ .layout_idx = .u64 });
+        const v2 = try store.addLocal(.{ .layout_idx = .u64 });
+        const sum = try store.addLocal(.{ .layout_idx = .u64 });
+
+        const s_ret = try store.addCFStmt(.{ .ret = .{ .value = sum } }, .test_fixture);
+        const s_add = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = sum,
+            .op = .num_int_add_wrap,
+            .rc_effect = .none,
+            .args = try store.addLocalSpan(&.{ v1, v2 }),
+            .next = s_ret,
+        } }, .test_fixture);
+        const s_u2 = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = v2,
+            .op = .box_unbox_borrowed,
+            .rc_effect = .none,
+            .args = try store.addLocalSpan(&.{b2}),
+            .next = s_add,
+        } }, .test_fixture);
+        const s_u1 = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = v1,
+            .op = .box_unbox_borrowed,
+            .rc_effect = .none,
+            .args = try store.addLocalSpan(&.{b1}),
+            .next = s_u2,
+        } }, .test_fixture);
+        const s_store = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = unit,
+            .op = .ptr_store,
+            .rc_effect = .none,
+            .args = try store.addLocalSpan(&.{ b2, x }),
+            .next = s_u1,
+        } }, .test_fixture);
+        const s_b2 = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = b2,
+            .op = .box_alloc_zeroed,
+            .rc_effect = .none,
+            .args = LIR.LocalSpan.empty(),
+            .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .stack_frame }),
+            .next = s_store,
+        } }, .test_fixture);
+        const s_b1 = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = b1,
+            .op = .box_box,
+            .rc_effect = .none,
+            .args = try store.addLocalSpan(&.{x}),
+            .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .stack_frame }),
+            .next = s_b2,
+        } }, .test_fixture);
+        _ = try store.addProcSpec(.{
+            .name = store.freshSyntheticSymbol(),
+            .identity = LIR.ProcIdentity.forTest(960),
+            .args = try store.addLocalSpan(&.{x}),
+            .body = .some(s_b1),
+            .ret_layout = .u64,
+        }, .none);
+
+        var codegen = Self.init(allocator, &store, &layouts, .default);
+        defer codegen.deinit();
+        try codegen.compileAllProcSpecs(store.getProcSpecs());
+        try codegen.flushPendingBodies();
+        try codegen.module.addExport("f", .func, codegen.registered_procs.get(0).?);
+        try codegen.module.finalizeMemoryAndTableWithConfig(.{ .stack_bytes = 65536, .export_memory = true });
+        try codegen.module.materializeFuncBodies();
+        const bytes = try codegen.module.encode(allocator);
+        defer allocator.free(bytes);
+
+        var arena_impl = std.heap.ArenaAllocator.init(allocator);
+        defer arena_impl.deinit();
+        const instance = try instantiateForTest(allocator, arena_impl.allocator(), bytes);
+        defer instance.destroy();
+        const handle = try instance.getFunctionHandle("f");
+        var params = [_]@import("bytebox").Val{.{ .I64 = 21 }};
+        var returns = [_]@import("bytebox").Val{.{ .I64 = 0 }};
+        try instance.invoke(handle, &params, &returns, .{});
+        try std.testing.expectEqual(@as(i64, 42), returns[0].I64);
+    }
+
+    // 2. Full scoped-arena + pass_arena + arena_enter/exit + list/str_with_capacity + assign_list Wasm module decode validation.
+    {
+        var store = LirStore.init(allocator);
+        defer store.deinit();
+        var layouts = try layout.Store.init(allocator, .u32);
+        defer layouts.deinit();
+
+        const box_u64 = try layouts.insertBox(.u64);
+        const list_u64 = try layouts.insertList(.u64);
+
+        const hx = try store.addLocal(.{ .layout_idx = .u64 });
+        const hbox = try store.addLocal(.{ .layout_idx = box_u64 });
+        const hlist = try store.addLocal(.{ .layout_idx = list_u64 });
+        const hcap = try store.addLocal(.{ .layout_idx = .u64 });
+        const hlcap = try store.addLocal(.{ .layout_idx = list_u64 });
+        const hscap = try store.addLocal(.{ .layout_idx = .str });
+        const hout = try store.addLocal(.{ .layout_idx = .u64 });
+        const h_ret = try store.addCFStmt(.{ .ret = .{ .value = hout } }, .test_fixture);
+        const h_unbox = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = hout,
+            .op = .box_unbox_borrowed,
+            .rc_effect = .none,
+            .args = try store.addLocalSpan(&.{hbox}),
+            .next = h_ret,
+        } }, .test_fixture);
+        const h_sc = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = hscap,
+            .op = .str_with_capacity,
+            .rc_effect = .none,
+            .args = try store.addLocalSpan(&.{hcap}),
+            .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .scoped_arena }),
+            .next = h_unbox,
+        } }, .test_fixture);
+        const h_lc = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = hlcap,
+            .op = .list_with_capacity,
+            .rc_effect = .none,
+            .args = try store.addLocalSpan(&.{hcap}),
+            .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .scoped_arena }),
+            .next = h_sc,
+        } }, .test_fixture);
+        const h_lit = try store.addCFStmt(.{ .assign_literal = .{
+            .target = hcap,
+            .value = .{ .i64_literal = .{ .value = 32, .layout_idx = .u64 } },
+            .next = h_lc,
+        } }, .test_fixture);
+        const h_list = try store.addCFStmt(.{ .assign_list = .{
+            .target = hlist,
+            .elems = try store.addLocalSpan(&.{hx}),
+            .storage = .scoped_arena,
+            .next = h_lit,
+        } }, .test_fixture);
+        const h_box = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = hbox,
+            .op = .box_box,
+            .rc_effect = .none,
+            .args = try store.addLocalSpan(&.{hx}),
+            .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .scoped_arena }),
+            .next = h_list,
+        } }, .test_fixture);
+        const helper = try store.addProcSpec(.{
+            .name = store.freshSyntheticSymbol(),
+            .identity = LIR.ProcIdentity.forTest(961),
+            .args = try store.addLocalSpan(&.{hx}),
+            .body = .some(h_box),
+            .ret_layout = .u64,
+        }, .none);
+        store.setProcArenaInfo(helper, .{ .takes_caller_arena = true, .mark_count = 0 });
+
+        const rx = try store.addLocal(.{ .layout_idx = .u64 });
+        const rres = try store.addLocal(.{ .layout_idx = .u64 });
+        const r_ret = try store.addCFStmt(.{ .ret = .{ .value = rres } }, .test_fixture);
+        const r_deinit = try store.addCFStmt(.{ .arena_exit = .{ .mark_slot = 0, .mode = .deinit, .next = r_ret } }, .test_fixture);
+        const r_reset = try store.addCFStmt(.{ .arena_exit = .{ .mark_slot = 1, .mode = .reset_retaining_first_slab, .next = r_deinit } }, .test_fixture);
+        const r_call = try store.addCFStmt(.{ .assign_call = .{
+            .target = rres,
+            .proc = helper,
+            .args = try store.addLocalSpan(&.{rx}),
+            .extra = try store.addOptionalStmtRow(LIR.CallExtra, .{ .pass_arena = true }),
+            .next = r_reset,
+        } }, .test_fixture);
+        const r_enter1 = try store.addCFStmt(.{ .arena_enter = .{ .mark_slot = 1, .next = r_call } }, .test_fixture);
+        const r_enter0 = try store.addCFStmt(.{ .arena_enter = .{ .mark_slot = 0, .next = r_enter1 } }, .test_fixture);
+        const root = try store.addProcSpec(.{
+            .name = store.freshSyntheticSymbol(),
+            .identity = LIR.ProcIdentity.forTest(962),
+            .args = try store.addLocalSpan(&.{rx}),
+            .body = .some(r_enter0),
+            .ret_layout = .u64,
+        }, .none);
+        store.setProcArenaInfo(root, .{ .takes_caller_arena = false, .mark_count = 2 });
+
+        var codegen = Self.init(allocator, &store, &layouts, .default);
+        defer codegen.deinit();
+        try codegen.registerUnitImports(store.getProcSpecs(), false);
+        try codegen.compileAllProcSpecs(store.getProcSpecs());
+        try codegen.flushPendingBodies();
+        try codegen.module.addExport("root", .func, codegen.registered_procs.get(@backingInt(root)).?);
+        try codegen.module.finalizeMemoryAndTableWithConfig(.{ .stack_bytes = 65536, .export_memory = true });
+        try codegen.module.materializeFuncBodies();
+        const bytes = try codegen.module.encode(allocator);
+        defer allocator.free(bytes);
+
+        var arena_impl = std.heap.ArenaAllocator.init(allocator);
+        defer arena_impl.deinit();
+        const bytebox = @import("bytebox");
+        var definition = try bytebox.createModuleDefinition(arena_impl.allocator(), .{});
+        try definition.decode(bytes);
+    }
 }
 
 /// Run `op` on a 128-bit source holding `value` and return the Try result's

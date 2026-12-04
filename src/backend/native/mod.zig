@@ -6643,6 +6643,267 @@ test "inline str_from_parts folds literals, skips str_from_parts builtin for <= 
     }
 }
 
+test "Stage 1B.2: scoped arenas, caller-passed arenas, loop slab retention, and stack-frame boxes dual-ISA" {
+    const allocator = std.testing.allocator;
+    const LIR = lir.LIR;
+
+    var layouts = try layout_mod.Store.init(allocator, .u64);
+    defer layouts.deinit();
+
+    var store = lir.LirStore.init(allocator);
+    defer store.deinit();
+
+    const box_u64 = try layouts.insertBox(.u64);
+    const list_u64 = try layouts.insertList(.u64);
+
+    // 1. Pure `.stack_frame` box_box + box_unbox emits ZERO builtin calls on both AArch64 and x86-64.
+    {
+        const x = try store.addLocal(.{ .layout_idx = .u64 });
+        const boxed = try store.addLocal(.{ .layout_idx = box_u64 });
+        const unboxed = try store.addLocal(.{ .layout_idx = .u64 });
+        const s_ret = try store.addCFStmt(.{ .ret = .{ .value = unboxed } }, .test_fixture);
+        const s_unbox = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = unboxed,
+            .op = .box_unbox_borrowed,
+            .rc_effect = .none,
+            .args = try store.addLocalSpan(&.{boxed}),
+            .next = s_ret,
+        } }, .test_fixture);
+        const s_box = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = boxed,
+            .op = .box_box,
+            .rc_effect = .none,
+            .args = try store.addLocalSpan(&.{x}),
+            .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .stack_frame }),
+            .next = s_unbox,
+        } }, .test_fixture);
+        const stack_proc = try store.addProcSpec(.{
+            .name = store.freshSyntheticSymbol(),
+            .identity = LIR.ProcIdentity.forTest(920),
+            .args = try store.addLocalSpan(&.{x}),
+            .frame_locals = try store.addLocalSpan(&.{ x, boxed, unboxed }),
+            .body = .some(s_box),
+            .ret_layout = .u64,
+        }, .none);
+
+        for ([_]MachIR.NativeIsa{ .aarch64, .x86_64 }) |isa| {
+            var compiled = try EmitPipeline.compileLirProcWithOptions(allocator, isa, &store, &layouts, stack_proc, .roc_internal, .{});
+            defer compiled.deinit();
+            try std.testing.expectEqual(@as(usize, 0), compiled.builtin_call_patches.len);
+        }
+    }
+
+    // 2. Caller-passed recursive helper + arena-owning caller with loop reset_retaining_first_slab + deinit.
+    {
+        const h_n = try store.addLocal(.{ .layout_idx = .u64 });
+        const h_zero = try store.addLocal(.{ .layout_idx = .u64 });
+        const h_one = try store.addLocal(.{ .layout_idx = .u64 });
+        const h_box = try store.addLocal(.{ .layout_idx = box_u64 });
+        const h_unbox = try store.addLocal(.{ .layout_idx = .u64 });
+        const h_list = try store.addLocal(.{ .layout_idx = list_u64 });
+        const h_cap_list = try store.addLocal(.{ .layout_idx = list_u64 });
+        const h_cap_str = try store.addLocal(.{ .layout_idx = .str });
+        const h_cap_const = try store.addLocal(.{ .layout_idx = .u64 });
+        const h_next_n = try store.addLocal(.{ .layout_idx = .u64 });
+        const h_rec = try store.addLocal(.{ .layout_idx = .u64 });
+        const h_sum = try store.addLocal(.{ .layout_idx = .u64 });
+        const helper_proc = try store.addProcSpec(.{
+            .name = store.freshSyntheticSymbol(),
+            .identity = LIR.ProcIdentity.forTest(921),
+            .args = try store.addLocalSpan(&.{h_n}),
+            .frame_locals = try store.addLocalSpan(&.{ h_n, h_zero, h_one, h_box, h_unbox, h_list, h_cap_list, h_cap_str, h_cap_const, h_next_n, h_rec, h_sum }),
+            .body = .none,
+            .ret_layout = .u64,
+        }, .none);
+        store.setProcArenaInfo(helper_proc, .{ .takes_caller_arena = true, .mark_count = 0 });
+
+        const h_ret_zero = try store.addCFStmt(.{ .ret = .{ .value = h_zero } }, .test_fixture);
+        const h_set_zero = try store.addCFStmt(.{ .assign_literal = .{
+            .target = h_zero,
+            .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u64 } },
+            .next = h_ret_zero,
+        } }, .test_fixture);
+        const h_ret_sum = try store.addCFStmt(.{ .ret = .{ .value = h_sum } }, .test_fixture);
+        const h_add = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = h_sum,
+            .op = .num_int_add_wrap,
+            .rc_effect = .none,
+            .args = try store.addLocalSpan(&.{ h_unbox, h_rec }),
+            .next = h_ret_sum,
+        } }, .test_fixture);
+        const h_call = try store.addCFStmt(.{ .assign_call = .{
+            .target = h_rec,
+            .proc = helper_proc,
+            .args = try store.addLocalSpan(&.{h_next_n}),
+            .extra = try store.addOptionalStmtRow(LIR.CallExtra, .{ .pass_arena = true }),
+            .next = h_add,
+        } }, .test_fixture);
+        const h_sub = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = h_next_n,
+            .op = .num_int_sub_wrap,
+            .rc_effect = .none,
+            .args = try store.addLocalSpan(&.{ h_n, h_one }),
+            .next = h_call,
+        } }, .test_fixture);
+        const h_lit_one = try store.addCFStmt(.{ .assign_literal = .{
+            .target = h_one,
+            .value = .{ .i64_literal = .{ .value = 1, .layout_idx = .u64 } },
+            .next = h_sub,
+        } }, .test_fixture);
+        const h_str_cap = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = h_cap_str,
+            .op = .str_with_capacity,
+            .rc_effect = .none,
+            .args = try store.addLocalSpan(&.{h_cap_const}),
+            .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .scoped_arena }),
+            .next = h_lit_one,
+        } }, .test_fixture);
+        const h_list_cap = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = h_cap_list,
+            .op = .list_with_capacity,
+            .rc_effect = .none,
+            .args = try store.addLocalSpan(&.{h_cap_const}),
+            .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .scoped_arena }),
+            .next = h_str_cap,
+        } }, .test_fixture);
+        const h_lit_cap = try store.addCFStmt(.{ .assign_literal = .{
+            .target = h_cap_const,
+            .value = .{ .i64_literal = .{ .value = 64, .layout_idx = .u64 } },
+            .next = h_list_cap,
+        } }, .test_fixture);
+        const h_mk_list = try store.addCFStmt(.{ .assign_list = .{
+            .target = h_list,
+            .elems = try store.addLocalSpan(&.{ h_n, h_unbox }),
+            .storage = .scoped_arena,
+            .next = h_lit_cap,
+        } }, .test_fixture);
+        const h_do_unbox = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = h_unbox,
+            .op = .box_unbox_borrowed,
+            .rc_effect = .none,
+            .args = try store.addLocalSpan(&.{h_box}),
+            .next = h_mk_list,
+        } }, .test_fixture);
+        const h_mk_box = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = h_box,
+            .op = .box_box,
+            .rc_effect = .none,
+            .args = try store.addLocalSpan(&.{h_n}),
+            .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .scoped_arena }),
+            .next = h_do_unbox,
+        } }, .test_fixture);
+        const h_sw = try store.addCFStmt(.{ .switch_stmt = .{
+            .cond = h_n,
+            .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = h_set_zero }}),
+            .default_branch = h_mk_box,
+        } }, .test_fixture);
+        store.setProcSpecBody(helper_proc, h_sw);
+
+        const r_n = try store.addLocal(.{ .layout_idx = .u64 });
+        const r_res = try store.addLocal(.{ .layout_idx = .u64 });
+        const r_ret = try store.addCFStmt(.{ .ret = .{ .value = r_res } }, .test_fixture);
+        const r_deinit = try store.addCFStmt(.{ .arena_exit = .{ .mark_slot = 0, .mode = .deinit, .next = r_ret } }, .test_fixture);
+        const r_reset = try store.addCFStmt(.{ .arena_exit = .{ .mark_slot = 1, .mode = .reset_retaining_first_slab, .next = r_deinit } }, .test_fixture);
+        const r_call = try store.addCFStmt(.{ .assign_call = .{
+            .target = r_res,
+            .proc = helper_proc,
+            .args = try store.addLocalSpan(&.{r_n}),
+            .extra = try store.addOptionalStmtRow(LIR.CallExtra, .{ .pass_arena = true }),
+            .next = r_reset,
+        } }, .test_fixture);
+        const r_enter1 = try store.addCFStmt(.{ .arena_enter = .{ .mark_slot = 1, .next = r_call } }, .test_fixture);
+        const r_enter0 = try store.addCFStmt(.{ .arena_enter = .{ .mark_slot = 0, .next = r_enter1 } }, .test_fixture);
+        const root_proc = try store.addProcSpec(.{
+            .name = store.freshSyntheticSymbol(),
+            .identity = LIR.ProcIdentity.forTest(922),
+            .args = try store.addLocalSpan(&.{r_n}),
+            .frame_locals = try store.addLocalSpan(&.{ r_n, r_res }),
+            .body = .some(r_enter0),
+            .ret_layout = .u64,
+        }, .none);
+        store.setProcArenaInfo(root_proc, .{ .takes_caller_arena = false, .mark_count = 2 });
+
+        for ([_]MachIR.NativeIsa{ .aarch64, .x86_64 }) |isa| {
+            var c_helper = try EmitPipeline.compileLirProcWithOptions(allocator, isa, &store, &layouts, helper_proc, .roc_internal, .{});
+            defer c_helper.deinit();
+            var c_root = try EmitPipeline.compileLirProcWithOptions(allocator, isa, &store, &layouts, root_proc, .roc_internal, .{});
+            defer c_root.deinit();
+            try std.testing.expect(c_helper.code.len > 0);
+            try std.testing.expect(c_root.code.len > 0);
+        }
+    }
+
+    // 3. Explicit `arena_exit(.reset)` + 9-arg `takes_caller_arena` (stack-spilled `arena_ptr`) dual-ISA.
+    {
+        var s_args: [9]LIR.LocalId = undefined;
+        for (0..9) |i| s_args[i] = try store.addLocal(.{ .layout_idx = .u64 });
+        const s_box = try store.addLocal(.{ .layout_idx = box_u64 });
+        const s_unbox = try store.addLocal(.{ .layout_idx = .u64 });
+        var s_body = try store.addCFStmt(.{ .ret = .{ .value = s_unbox } }, .test_fixture);
+        s_body = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = s_unbox,
+            .op = .box_unbox_borrowed,
+            .rc_effect = .none,
+            .args = try store.addLocalSpan(&.{s_box}),
+            .next = s_body,
+        } }, .test_fixture);
+        s_body = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = s_box,
+            .op = .box_box,
+            .rc_effect = .none,
+            .args = try store.addLocalSpan(&.{s_args[8]}),
+            .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .scoped_arena }),
+            .next = s_body,
+        } }, .test_fixture);
+        var s_frame = std.ArrayList(LIR.LocalId).empty;
+        defer s_frame.deinit(allocator);
+        try s_frame.appendSlice(allocator, &s_args);
+        try s_frame.appendSlice(allocator, &.{ s_box, s_unbox });
+        const spilled_helper = try store.addProcSpec(.{
+            .name = store.freshSyntheticSymbol(),
+            .identity = LIR.ProcIdentity.forTest(923),
+            .args = try store.addLocalSpan(&s_args),
+            .frame_locals = try store.addLocalSpan(s_frame.items),
+            .body = .some(s_body),
+            .ret_layout = .u64,
+        }, .none);
+        store.setProcArenaInfo(spilled_helper, .{ .takes_caller_arena = true, .mark_count = 0 });
+
+        const c_x = try store.addLocal(.{ .layout_idx = .u64 });
+        const c_res = try store.addLocal(.{ .layout_idx = .u64 });
+        var c_body = try store.addCFStmt(.{ .ret = .{ .value = c_res } }, .test_fixture);
+        c_body = try store.addCFStmt(.{ .arena_exit = .{ .mark_slot = 0, .mode = .deinit, .next = c_body } }, .test_fixture);
+        c_body = try store.addCFStmt(.{ .arena_exit = .{ .mark_slot = 1, .mode = .reset, .next = c_body } }, .test_fixture);
+        c_body = try store.addCFStmt(.{ .assign_call = .{
+            .target = c_res,
+            .proc = spilled_helper,
+            .args = try store.addLocalSpan(&.{ c_x, c_x, c_x, c_x, c_x, c_x, c_x, c_x, c_x }),
+            .extra = try store.addOptionalStmtRow(LIR.CallExtra, .{ .pass_arena = true }),
+            .next = c_body,
+        } }, .test_fixture);
+        c_body = try store.addCFStmt(.{ .arena_enter = .{ .mark_slot = 1, .next = c_body } }, .test_fixture);
+        c_body = try store.addCFStmt(.{ .arena_enter = .{ .mark_slot = 0, .next = c_body } }, .test_fixture);
+        const reset_caller = try store.addProcSpec(.{
+            .name = store.freshSyntheticSymbol(),
+            .identity = LIR.ProcIdentity.forTest(924),
+            .args = try store.addLocalSpan(&.{c_x}),
+            .frame_locals = try store.addLocalSpan(&.{ c_x, c_res }),
+            .body = .some(c_body),
+            .ret_layout = .u64,
+        }, .none);
+        store.setProcArenaInfo(reset_caller, .{ .takes_caller_arena = false, .mark_count = 2 });
+
+        for ([_]MachIR.NativeIsa{ .aarch64, .x86_64 }) |isa| {
+            var c_spilled = try EmitPipeline.compileLirProcWithOptions(allocator, isa, &store, &layouts, spilled_helper, .roc_internal, .{});
+            defer c_spilled.deinit();
+            var c_caller = try EmitPipeline.compileLirProcWithOptions(allocator, isa, &store, &layouts, reset_caller, .roc_internal, .{});
+            defer c_caller.deinit();
+            try std.testing.expect(c_spilled.code.len > 0);
+            try std.testing.expect(c_caller.code.len > 0);
+        }
+    }
+}
+
 test "native backend tests" {
     _ = @import("fuzz_test.zig");
     std.testing.refAllDecls(MachIR);

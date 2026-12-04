@@ -934,6 +934,8 @@ pub const InspectedCompileOptions = struct {
     /// The strategy the program is published and lowered under.
     specialization_strategy: base.SpecializationStrategy = .lss,
     wasm: WasmLowering = .lower,
+    /// Whether to run scoped-arena lowering (`lir/arena_lower.zig`) on the lowered LIR.
+    enable_scoped_arenas: bool = false,
 };
 
 /// Compile a program with inspect wrapping so the main proc returns a Str.
@@ -982,7 +984,7 @@ pub fn compileInspectedProgramWithOptions(
         .strategy = options.specialization_strategy,
         .roc_ctx = options.roc_ctx,
     });
-    return lowerInspected(allocator, io, resources, options.specialization_strategy, options.wasm);
+    return lowerInspected(allocator, io, resources, options.specialization_strategy, options.wasm, options.enable_scoped_arenas);
 }
 
 /// Parse, check, and publish an inspect-wrapped program without lowering it.
@@ -1024,7 +1026,7 @@ pub fn lowerInspectedProgram(
     io: std.Io,
     resources: ParsedResources,
 ) Error!CompiledProgram {
-    return lowerInspected(allocator, io, resources, .lss, .lower);
+    return lowerInspected(allocator, io, resources, .lss, .lower, false);
 }
 
 fn lowerInspected(
@@ -1033,12 +1035,14 @@ fn lowerInspected(
     resources: ParsedResources,
     specialization_strategy: base.SpecializationStrategy,
     wasm: WasmLowering,
+    enable_scoped_arenas: bool,
 ) Error!CompiledProgram {
     var owned_resources = resources;
     errdefer cleanupParseAndCanonical(allocator, owned_resources);
 
     const lowered = try lowerParsedProgramToLirWithOptions(allocator, io, &owned_resources, .native, .{
         .specialization_strategy = specialization_strategy,
+        .enable_scoped_arenas = enable_scoped_arenas,
     });
     errdefer {
         var owned = lowered;
@@ -1048,6 +1052,7 @@ fn lowerInspected(
     const wasm_lowered: ?LoweredProgram = switch (wasm) {
         .lower => try lowerParsedProgramToLirWithOptions(allocator, io, &owned_resources, .u32, .{
             .specialization_strategy = specialization_strategy,
+            .enable_scoped_arenas = enable_scoped_arenas,
         }),
         .skip => null,
     };
@@ -1628,6 +1633,7 @@ pub const LowerToLirOptions = struct {
     inline_mode: lir.CheckedPipeline.InlineMode = .none,
     tag_reachability: bool = false,
     prove_ranges: bool = false,
+    enable_scoped_arenas: bool = false,
     /// Match optimized builds so every backend exercises the in-place
     /// List.map and List.update paths; the copy paths are still covered by
     /// shared-list, slice, and layout-mismatch cases.
@@ -1671,6 +1677,7 @@ fn lowerToLirTarget(target_usize: base.target.TargetUsize, options: LowerToLirOp
         .inline_expects = options.inline_expects,
         .tag_reachability = options.tag_reachability,
         .prove_ranges = options.prove_ranges,
+        .enable_scoped_arenas = options.enable_scoped_arenas,
     };
 }
 
@@ -3477,4 +3484,150 @@ test "devEvalSharedBoolRootModulesWithOptions engages MachIR iff optimize_native
     try std.testing.expectEqual(@as(usize, 1), native_batch.results.len);
     try std.testing.expectEqual(BoolRootEvalOutcome{ .passed = true }, native_batch.results[0].outcome);
     try std.testing.expect(native_timing.snapshot().mach_ir_procedures > 0);
+}
+
+test "Stage 1B.2: real Roc scoped-arena program matches across interpreter, dev, wasm, and llvm with zero leaks" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const expr_source =
+        \\{
+        \\    Tree := [Leaf, Node(Tree, Tree)]
+        \\
+        \\    make_tree : U64 -> Tree
+        \\    make_tree = |depth| {
+        \\        if depth == 0 {
+        \\            Tree.Leaf
+        \\        } else {
+        \\            Tree.Node(make_tree(depth - 1), make_tree(depth - 1))
+        \\        }
+        \\    }
+        \\
+        \\    check_tree : Tree -> U64
+        \\    check_tree = |tree| match tree {
+        \\        Leaf => 1
+        \\        Node(l, r) => 1 + check_tree(l) + check_tree(r)
+        \\    }
+        \\
+        \\    run_trees : U64, U64 -> U64
+        \\    run_trees = |iters, depth| {
+        \\        var $acc = 0.U64
+        \\        var $i = 0.U64
+        \\        while $i < iters {
+        \\            t = make_tree(depth)
+        \\            $acc = $acc + check_tree(t)
+        \\            $i = $i + 1
+        \\        }
+        \\        $acc
+        \\    }
+        \\
+        \\    local_scratch : U64 -> U64
+        \\    local_scratch = |n| {
+        \\        b = Box.box(n + 5)
+        \\        xs = [1.U64, 2.U64, 3.U64, n]
+        \\        buf : List(U64)
+        \\        buf = List.with_capacity(64)
+        \\        s = Str.with_capacity(64)
+        \\        Box.unbox(b) + List.len(xs) + List.len(buf) + Str.count_utf8_bytes(s)
+        \\    }
+        \\
+        \\    iters = {
+        \\        dbg 8.U64
+        \\        8.U64
+        \\    }
+        \\    depth = {
+        \\        dbg 5.U64
+        \\        5.U64
+        \\    }
+        \\    n = {
+        \\        dbg 10.U64
+        \\        10.U64
+        \\    }
+        \\    run_trees(iters, depth) + local_scratch(n)
+        \\}
+    ;
+
+    var baseline = try compileInspectedProgramWithOptions(allocator, io, .expr, expr_source, &.{}, .{
+        .enable_scoped_arenas = false,
+        .wasm = .skip,
+    });
+    defer baseline.deinit(allocator);
+    try std.testing.expect(!try parsedResourcesHaveErrorDiagnostics(allocator, &baseline.resources));
+
+    var arena_prog = try compileInspectedProgramWithOptions(allocator, io, .expr, expr_source, &.{}, .{
+        .enable_scoped_arenas = true,
+        .wasm = .lower,
+    });
+    defer arena_prog.deinit(allocator);
+    try std.testing.expect(!try parsedResourcesHaveErrorDiagnostics(allocator, &arena_prog.resources));
+
+    var saw_arena_stmt = false;
+    var saw_non_heap_alloc = false;
+    const arena_store = &arena_prog.lowered.view.store;
+    for (0..arena_store.cfStmtCount()) |idx| {
+        const stmt = arena_store.getCFStmt(@fromBackingInt(@as(u32, @intCast(idx))));
+        if (stmt == .arena_enter or stmt == .arena_exit) {
+            saw_arena_stmt = true;
+        } else if (stmt == .assign_low_level) {
+            if (arena_store.stmtRowOrDefault(stmt.assign_low_level.extra).alloc_storage != .heap) {
+                saw_non_heap_alloc = true;
+            }
+        } else if (stmt == .assign_list) {
+            if (stmt.assign_list.storage != .heap) saw_non_heap_alloc = true;
+        }
+    }
+    try std.testing.expect(saw_arena_stmt);
+    try std.testing.expect(saw_non_heap_alloc);
+
+    const runProgram = struct {
+        fn exec(
+            alloc: Allocator,
+            comptime backend_kind: InspectedRun.Backend,
+            lowered: *const LoweredProgram,
+        ) ![]u8 {
+            const program: InspectedRun.Program = .{
+                .store = &lowered.view.store,
+                .layouts = &lowered.view.layouts,
+                .erased_capture_prefix = 0,
+                .main_proc = lowered.mainProc(),
+                .static_data = lowered.view.static_data,
+                .static_data_value_count = lowered.view.static_data_value_count,
+            };
+            var res = try InspectedRun.run(alloc, backend_kind, program, if (backend_kind == .interpreter) .reject else {});
+            defer res.deinit(alloc);
+            return switch (res.outcome) {
+                .returned => |bytes| try alloc.dupe(u8, bytes),
+                .crashed => return error.TestUnexpectedResult,
+            };
+        }
+    }.exec;
+
+    const expected = try runProgram(allocator, .interpreter, &baseline.lowered);
+    defer allocator.free(expected);
+    try std.testing.expectEqualStrings("523", expected);
+
+    // Interpreter
+    {
+        const actual = try runProgram(allocator, .interpreter, &arena_prog.lowered);
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+    // Dev
+    if (backend.host_lir_codegen_available) {
+        const actual = try runProgram(allocator, .dev, &arena_prog.lowered);
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+    // Wasm (live Bytebox execution with real wasm32_builtins!)
+    {
+        const actual = try runProgram(allocator, .wasm, &arena_prog.wasm_lowered.?);
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+    // LLVM (live compiled dylib linked with real LLVM bitcode!)
+    if (builtin.target.os.tag != .freestanding) {
+        const actual = try runProgram(allocator, .llvm, &arena_prog.lowered);
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
 }

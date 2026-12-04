@@ -362,6 +362,8 @@ pub const MonoLlvmCodeGen = struct {
     /// The address of the pending cell of the procedure being compiled
     /// (`LirProcSpec.uses_pending_cell`).
     pending_cell: ?LlvmBuilder.Value = null,
+    current_arena_ptr: ?LlvmBuilder.Value = null,
+    current_arena_marks: ?LlvmBuilder.Value = null,
     /// The `result` dynamic local of the procedure being compiled, when its
     /// result is dynamic (`LirProcSpec.dyn_result`).
     current_dyn_result: ?LocalId = null,
@@ -2035,6 +2037,9 @@ pub const MonoLlvmCodeGen = struct {
         /// Parameter index of the caller's pending cell
         /// (`LirProcSpec.takesPendingCell`).
         pending_index: ?u32,
+        /// Parameter index of the caller's active scoped arena
+        /// (`ProcArenaInfo.takes_caller_arena`).
+        arena_index: ?u32,
         /// Parameter index of the tail group's shared argument storage, and
         /// that storage's shape, if the group passes any argument in memory.
         scratch_index: ?u32,
@@ -2072,14 +2077,15 @@ pub const MonoLlvmCodeGen = struct {
         _ = self.abi_arena.reset(.retain_capacity);
     }
 
-    fn computeFastSignature(self: *MonoLlvmCodeGen, arena: std.mem.Allocator, proc: LirProcSpec) Error!FastSignature {
+    fn computeFastSignature(self: *MonoLlvmCodeGen, arena: std.mem.Allocator, proc_id: LirProcSpecId, proc: LirProcSpec) Error!FastSignature {
         const owned = try self.procArgLayoutsIn(arena, proc, .explicit);
         const lowered = layout.abi.lower(arena, self.layouts(), self.abiTarget(), owned, fastRetLayout(proc), false) catch return error.OutOfMemory;
         const group_scratch: TailScratch = if (proc.tail_group.get()) |group| blk: {
             if (@backingInt(group) >= self.tail_scratch.items.len) llvmInvariantFmt("tail group {d} has no recorded argument storage", .{@backingInt(group)});
             break :blk self.tail_scratch.items[@backingInt(group)];
         } else .{};
-        const tail_args = try self.tailArgs(arena, proc, lowered, owned, group_scratch.size > 0);
+        const takes_arena = self.store.procArenaInfo(proc_id).takes_caller_arena;
+        const tail_args = try self.tailArgs(arena, proc, takes_arena, lowered, owned, group_scratch.size > 0);
         // Under tail drivers, and for a procedure outside every tail group,
         // each call's stored arguments live in storage its caller owns, sized
         // for this procedure alone.
@@ -2101,6 +2107,10 @@ pub const MonoLlvmCodeGen = struct {
             cursor += 1;
             break :blk cursor - 1;
         } else null;
+        const arena_index: ?u32 = if (takes_arena) blk: {
+            cursor += 1;
+            break :blk cursor - 1;
+        } else null;
         return .{
             .lowered = lowered,
             .arg_layouts = owned,
@@ -2108,6 +2118,7 @@ pub const MonoLlvmCodeGen = struct {
             .dyn_result_index = dyn_result_index,
             .carry_index = carry_index,
             .pending_index = pending_index,
+            .arena_index = arena_index,
             .scratch_index = if (scratch.size > 0) cursor else null,
             .scratch = scratch,
             .tail_args = tail_args,
@@ -2126,6 +2137,7 @@ pub const MonoLlvmCodeGen = struct {
         self: *MonoLlvmCodeGen,
         arena: std.mem.Allocator,
         proc: LirProcSpec,
+        takes_arena: bool,
         lowered: layout.abi.LoweredCall,
         arg_layouts: []const layout.Idx,
         group_storage: bool,
@@ -2134,10 +2146,10 @@ pub const MonoLlvmCodeGen = struct {
         @memset(offsets, 0);
         const stored = try arena.alloc(bool, lowered.args.len);
         @memset(stored, false);
-        // The dynamic result address, the tail carry, the pending cell, and
-        // the storage pointer follow the arguments, so their registers are
-        // reserved up front.
-        const trailing_pointers: u32 = @as(u32, @intFromBool(proc.dyn_result != .none)) + @intFromBool(proc.takesTailCarry()) + @intFromBool(proc.takesPendingCell());
+        // The dynamic result address, the tail carry, the pending cell, the
+        // caller arena, and the storage pointer follow the arguments, so their
+        // registers are reserved up front.
+        const trailing_pointers: u32 = @as(u32, @intFromBool(proc.dyn_result != .none)) + @intFromBool(proc.takesTailCarry()) + @intFromBool(proc.takesPendingCell()) + @intFromBool(takes_arena);
         if (self.usesTailDrivers()) {
             // Only a signature past the wasm parameter limit takes a storage
             // pointer, which then counts against the limit too.
@@ -2204,7 +2216,7 @@ pub const MonoLlvmCodeGen = struct {
         var arena_state = Base.SingleThreadArena.init(self.allocator);
         defer arena_state.deinit();
         for ([_]bool{ false, true }) |group_storage| {
-            for (procs) |proc| {
+            for (procs, 0..) |proc, pi| {
                 const group = proc.tail_group.get() orelse continue;
                 if (proc.is_static_initializer or !fastAbiEligible(proc)) continue;
                 if (group_storage and !needs_storage[@backingInt(group)]) continue;
@@ -2213,7 +2225,8 @@ pub const MonoLlvmCodeGen = struct {
                 const arg_layouts = try self.procArgLayouts(proc, .explicit);
                 defer self.allocator.free(arg_layouts);
                 const lowered = layout.abi.lower(arena, self.layouts(), self.abiTarget(), arg_layouts, fastRetLayout(proc), false) catch return error.OutOfMemory;
-                const tail_args = try self.tailArgs(arena, proc, lowered, arg_layouts, group_storage);
+                const takes_arena = self.store.procArenaInfo(@fromBackingInt(@as(u32, @intCast(pi)))).takes_caller_arena;
+                const tail_args = try self.tailArgs(arena, proc, takes_arena, lowered, arg_layouts, group_storage);
                 if (!group_storage) {
                     if (tail_args.scratch.size > 0) needs_storage[@backingInt(group)] = true;
                     continue;
@@ -2290,7 +2303,7 @@ pub const MonoLlvmCodeGen = struct {
             if (!isTailDriverMember(proc)) continue;
             const arg_layouts = try self.procArgLayouts(proc, .explicit);
             defer self.allocator.free(arg_layouts);
-            area_size = @max(area_size, self.tailArgOffsets(arg_layouts, null) + 2 * self.targetWordSize());
+            area_size = @max(area_size, self.tailArgOffsets(arg_layouts, null) + 3 * self.targetWordSize());
             const driver = self.tailDriverFor(proc) orelse blk: {
                 const fn_ty = builder.fnType(.void, &.{ptr_ty}, .normal) catch return error.OutOfMemory;
                 const name = builder.strtabStringFmt("{s}roc_tail_driver.{d}", .{ self.static_symbol_prefix, self.tail_drivers.items.len }) catch return error.OutOfMemory;
@@ -2425,6 +2438,10 @@ pub const MonoLlvmCodeGen = struct {
                 try param_types.append(self.allocator, ptr_ty);
                 try call_args.append(self.allocator, try self.loadPointer(try self.offsetPtr(args_ptr, carry_offset + self.targetWordSize())));
             }
+            if (sig.arena_index != null) {
+                try param_types.append(self.allocator, ptr_ty);
+                try call_args.append(self.allocator, try self.loadPointer(try self.offsetPtr(args_ptr, carry_offset + 2 * self.targetWordSize())));
+            }
             if (scratch) |storage| {
                 try param_types.append(self.allocator, ptr_ty);
                 try call_args.append(self.allocator, storage);
@@ -2484,6 +2501,8 @@ pub const MonoLlvmCodeGen = struct {
         if (carry) |storage| try self.storePointer(try self.offsetPtr(self.tail_args_ptr.?, carry_offset), storage);
         if (proc.takesPendingCell()) try self.storePointer(try self.offsetPtr(self.tail_args_ptr.?, carry_offset + self.targetWordSize()), self.pending_cell orelse
             llvmInvariantFmt("frame-replacing call to proc {d} without a pending cell", .{@backingInt(proc_id)}));
+        if (self.store.procArenaInfo(proc_id).takes_caller_arena) try self.storePointer(try self.offsetPtr(self.tail_args_ptr.?, carry_offset + 2 * self.targetWordSize()), self.current_arena_ptr orelse
+            llvmInvariantFmt("frame-replacing call to caller-arena proc {d} without an active arena", .{@backingInt(proc_id)}));
         if (plan != .transfer) try self.emitFreeCarry();
         _ = wip.store(.normal, try self.intValue(.i32, tailMemberNumber(driver, proc_id)), self.tail_pending_ptr.?, LlvmBuilder.Alignment.fromByteUnits(4)) catch return error.OutOfMemory;
         if (self.fast_ret_registers) |registers| {
@@ -2586,7 +2605,7 @@ pub const MonoLlvmCodeGen = struct {
         if (self.fast_signatures.items.len <= index) {
             try self.fast_signatures.appendNTimes(self.allocator, null, index + 1 - self.fast_signatures.items.len);
         }
-        self.fast_signatures.items[index] = try self.computeFastSignature(self.abi_arena.allocator(), proc);
+        self.fast_signatures.items[index] = try self.computeFastSignature(self.abi_arena.allocator(), proc_id, proc);
         const sig = self.fastSignatureOf(proc_id);
 
         var param_types = std.ArrayList(LlvmBuilder.Type).empty;
@@ -2622,6 +2641,7 @@ pub const MonoLlvmCodeGen = struct {
         if (sig.dyn_result_index != null) try param_types.append(self.allocator, ptr_ty);
         if (sig.carry_index != null) try param_types.append(self.allocator, ptr_ty);
         if (sig.pending_index != null) try param_types.append(self.allocator, ptr_ty);
+        if (sig.arena_index != null) try param_types.append(self.allocator, ptr_ty);
         if (sig.scratch_index != null) try param_types.append(self.allocator, ptr_ty);
 
         const fn_ty = builder.fnType(ret_ty, param_types.items, .normal) catch return error.OutOfMemory;
@@ -2727,6 +2747,13 @@ pub const MonoLlvmCodeGen = struct {
         const entry = wip.block(0, "entry") catch return error.OutOfMemory;
         wip.cursor = .{ .block = entry };
         if (self.stack_checks) try self.emitStackCheck(packed_fn);
+        if (self.fastSignatureOf(proc_id).arena_index != null) {
+            // `takes_caller_arena` clones are never exported or escaped as values
+            // (`ArenaLower.verifyLowered`); they are only entered via direct fast calls.
+            _ = wip.@"unreachable"() catch return error.OutOfMemory;
+            try self.finishCurrentWipFunction();
+            return;
+        }
 
         const sig = self.fastSignatureOf(proc_id);
         const offsets = try self.computeArgOffsets(sig.arg_layouts, true);
@@ -2862,6 +2889,8 @@ pub const MonoLlvmCodeGen = struct {
         const outer_tail_group = self.current_tail_group;
         const outer_caller_drives_flag = self.caller_drives_flag;
         const outer_pending_cell = self.pending_cell;
+        const outer_arena_ptr = self.current_arena_ptr;
+        const outer_arena_marks = self.current_arena_marks;
         const outer_dyn_result = self.current_dyn_result;
         const outer_carry = self.current_carry;
         const outer_frame_locals = self.current_frame_locals;
@@ -2880,6 +2909,8 @@ pub const MonoLlvmCodeGen = struct {
             self.current_tail_group = outer_tail_group;
             self.caller_drives_flag = outer_caller_drives_flag;
             self.pending_cell = outer_pending_cell;
+            self.current_arena_ptr = outer_arena_ptr;
+            self.current_arena_marks = outer_arena_marks;
             self.current_dyn_result = outer_dyn_result;
             self.current_carry = outer_carry;
             self.current_frame_locals = outer_frame_locals;
@@ -2967,6 +2998,24 @@ pub const MonoLlvmCodeGen = struct {
                 _ = wip.store(.normal, caller_drives, flag_ptr, LlvmBuilder.Alignment.fromByteUnits(1)) catch return error.OutOfMemory;
                 self.caller_drives_flag = flag_ptr;
                 self.pending_cell = wip.select(.normal, caller_drives, caller_cell, own_cell, "") catch return error.OutOfMemory;
+            }
+        }
+        {
+            const proc_arena = self.store.procArenaInfo(proc_id);
+            self.current_arena_ptr = null;
+            self.current_arena_marks = null;
+            if (fast_sig) |sig| {
+                if (sig.arena_index) |index| self.current_arena_ptr = wip.arg(index);
+            }
+            const word_size = self.targetWordSize();
+            const word_align = LlvmBuilder.Alignment.fromByteUnits(word_size);
+            if (!proc_arena.takes_caller_arena and proc_arena.mark_count > 0) {
+                const own_arena = try self.allocEntryBlockSlot(.i8, 4 * word_size, word_align, "scoped_arena");
+                try self.zeroBytes(own_arena, 4 * word_size);
+                self.current_arena_ptr = own_arena;
+            }
+            if (proc_arena.mark_count > 0) {
+                self.current_arena_marks = try self.allocEntryBlockSlot(.i8, @as(u32, proc_arena.mark_count) * 3 * word_size, word_align, "arena_marks");
             }
         }
 
@@ -5169,11 +5218,12 @@ pub const MonoLlvmCodeGen = struct {
                 try self.emitDynElemLowLevel(assign.target, assign.op, assign.args, self.store.stmtRowOrDefault(assign.extra));
                 try work.append(wa, .{ .node = assign.next });
             } else {
-                try self.emitLowLevel(assign.target, assign.op, assign.args, self.store.stmtRowOrDefault(assign.extra).unique_args, self.store.stmtRowOrDefault(assign.extra).interchangeable, self.store.stmtRowOrDefault(assign.extra).simd_concat_count);
+                const extra = self.store.stmtRowOrDefault(assign.extra);
+                try self.emitLowLevel(assign.target, assign.op, assign.args, extra.unique_args, extra.interchangeable, extra.simd_concat_count, extra.alloc_storage);
                 try work.append(wa, .{ .node = assign.next });
             },
             .assign_list => |assign| {
-                try self.emitListLiteral(assign.target, assign.elems);
+                try self.emitListLiteral(assign.target, assign.elems, assign.storage);
                 try work.append(wa, .{ .node = assign.next });
             },
             .assign_struct => |assign| {
@@ -5241,7 +5291,28 @@ pub const MonoLlvmCodeGen = struct {
                 try self.emitExplicitRcStmt(self.store.rcHelper(free_stmt.rc), free_stmt.value, 1, free_stmt.atomicity);
                 try work.append(wa, .{ .node = free_stmt.next });
             },
-            .arena_enter, .arena_exit => unreachable, // scoped arena LLVM lowering is Stage 1B.2
+            .arena_enter => |ae| {
+                const word_size = self.targetWordSize();
+                const word_align = LlvmBuilder.Alignment.fromByteUnits(word_size);
+                const arena_ptr = self.current_arena_ptr orelse llvmInvariantFmt("arena_enter without active scoped arena", .{});
+                const marks_ptr = self.current_arena_marks orelse llvmInvariantFmt("arena_enter without arena mark slots", .{});
+                const mark_ptr = try self.offsetPtr(marks_ptr, @as(u32, ae.mark_slot) * 3 * word_size);
+                try self.copyBytes(mark_ptr, arena_ptr, 3 * word_size, word_align);
+                try work.append(wa, .{ .node = ae.next });
+            },
+            .arena_exit => |ax| {
+                const ptr_ty = try self.ptrType();
+                const word_size = self.targetWordSize();
+                const arena_ptr = self.current_arena_ptr orelse llvmInvariantFmt("arena_exit without active scoped arena", .{});
+                const marks_ptr = self.current_arena_marks orelse llvmInvariantFmt("arena_exit without arena mark slots", .{});
+                const mark_ptr = try self.offsetPtr(marks_ptr, @as(u32, ax.mark_slot) * 3 * word_size);
+                switch (ax.mode) {
+                    .reset => try self.callBuiltinVoid(.scoped_arena_reset, &.{ ptr_ty, ptr_ty }, &.{ arena_ptr, mark_ptr }),
+                    .reset_retaining_first_slab => try self.callBuiltinVoid(.scoped_arena_reset_retaining_first_slab, &.{ ptr_ty, ptr_ty }, &.{ arena_ptr, mark_ptr }),
+                    .deinit => try self.callBuiltinVoid(.scoped_arena_deinit, &.{ptr_ty}, &.{arena_ptr}),
+                }
+                try work.append(wa, .{ .node = ax.next });
+            },
             .switch_stmt => |sw| try self.emitSwitch(sw, wa, work),
             .switch_initialized_payload => |sw| try self.emitInitializedPayloadSwitch(sw, wa, work),
             .str_match => |str_match| try self.emitStrMatch(str_match, wa, work),
@@ -5637,6 +5708,11 @@ pub const MonoLlvmCodeGen = struct {
             try param_types.append(self.allocator, ptr_ty);
             try call_args.append(self.allocator, try self.pendingCell());
         }
+        if (sig.arena_index != null) {
+            try param_types.append(self.allocator, ptr_ty);
+            try call_args.append(self.allocator, self.current_arena_ptr orelse
+                llvmInvariantFmt("call to caller-arena proc {d} without active arena", .{@backingInt(proc_id)}));
+        }
         if (scratch) |storage| {
             try param_types.append(self.allocator, ptr_ty);
             try call_args.append(self.allocator, storage);
@@ -5734,6 +5810,11 @@ pub const MonoLlvmCodeGen = struct {
             // caller waits for this procedure's.
             try param_types.append(self.allocator, ptr_ty);
             try call_args.append(self.allocator, try self.pendingCell());
+        }
+        if (sig.arena_index != null) {
+            try param_types.append(self.allocator, ptr_ty);
+            try call_args.append(self.allocator, self.current_arena_ptr orelse
+                llvmInvariantFmt("frame-replacing call to caller-arena proc {d} without active arena", .{@backingInt(proc_id)}));
         }
         if (sig.scratch_index != null) {
             try param_types.append(self.allocator, ptr_ty);
@@ -5959,7 +6040,7 @@ pub const MonoLlvmCodeGen = struct {
         try self.storePointer(self.slot(target).ptr, data_ptr);
     }
 
-    fn emitListLiteral(self: *MonoLlvmCodeGen, target: LocalId, elems: LocalSpan) Error!void {
+    fn emitListLiteral(self: *MonoLlvmCodeGen, target: LocalId, elems: LocalSpan, storage: lir.LIR.AllocStorage) Error!void {
         try self.prepareLocalWrite(target);
         const builder = self.builder orelse return error.CompilationFailed;
         const elem_locals = self.store.getLocalSpan(elems);
@@ -5975,24 +6056,50 @@ pub const MonoLlvmCodeGen = struct {
             try self.storeListFields(target_ptr, builder.nullValue(try self.ptrType()) catch return error.OutOfMemory, elem_locals.len, RocList.encodeCapacityForWidth(elem_locals.len));
             return;
         }
-        try self.callBuiltinVoid(
-            LowLevelBuiltins.listOp(.list_with_capacity),
-            &.{ try self.ptrType(), .i64, .i32, self.ptrSizedIntType(), .i1 },
-            &.{
-                target_ptr,
-                builder.intValue(.i64, elem_locals.len) catch return error.OutOfMemory,
-                builder.intValue(.i32, abi.elem_alignment) catch return error.OutOfMemory,
-                builder.intValue(self.ptrSizedIntType(), abi.elem_size) catch return error.OutOfMemory,
-                builder.intValue(.i1, @intFromBool(abi.contains_refcounted)) catch return error.OutOfMemory,
+        const bytes_ptr = switch (storage) {
+            .heap => blk_h: {
+                try self.callBuiltinVoid(
+                    LowLevelBuiltins.listOp(.list_with_capacity),
+                    &.{ try self.ptrType(), .i64, .i32, self.ptrSizedIntType(), .i1 },
+                    &.{
+                        target_ptr,
+                        builder.intValue(.i64, elem_locals.len) catch return error.OutOfMemory,
+                        builder.intValue(.i32, abi.elem_alignment) catch return error.OutOfMemory,
+                        builder.intValue(self.ptrSizedIntType(), abi.elem_size) catch return error.OutOfMemory,
+                        builder.intValue(.i1, @intFromBool(abi.contains_refcounted)) catch return error.OutOfMemory,
+                    },
+                );
+                break :blk_h try self.loadPointer(target_ptr);
             },
-        );
-        const bytes_ptr = try self.loadPointer(target_ptr);
+            .scoped_arena => blk_a: {
+                const ptr_ty = try self.ptrType();
+                const usize_ty = self.ptrSizedIntType();
+                const total_bytes: u64 = @as(u64, elem_locals.len) * @as(u64, abi.elem_size);
+                const alloc_align: u64 = @max(@as(u64, abi.elem_alignment), self.targetWordSize());
+                const arena_ptr = self.current_arena_ptr orelse llvmInvariantFmt("scoped_arena list literal without active arena", .{});
+                const ptr = try self.callBuiltin(
+                    .scoped_arena_alloc,
+                    ptr_ty,
+                    &.{ ptr_ty, usize_ty, usize_ty },
+                    &.{
+                        arena_ptr,
+                        builder.intValue(usize_ty, total_bytes) catch return error.OutOfMemory,
+                        builder.intValue(usize_ty, alloc_align) catch return error.OutOfMemory,
+                    },
+                );
+                try self.storeListFields(target_ptr, ptr, elem_locals.len, RocList.encodeCapacityForWidth(elem_locals.len));
+                break :blk_a ptr;
+            },
+            .stack_frame => unreachable, // ArenaLower.verifyLowered rejects stack_frame on assign_list
+        };
         for (0..elem_locals.len) |i| {
             const elem_local = GuardedList.at(elem_locals, i);
             const dst = try self.offsetPtr(bytes_ptr, @as(u32, @intCast(i)) * abi.elem_size);
             try self.storeLocalToMemory(dst, elem_local, abi.elem_size, self.alignmentForLayout(abi.elem_layout_idx.?));
         }
-        try self.storeListLen(target_ptr, builder.intValue(self.ptrSizedIntType(), elem_locals.len) catch return error.OutOfMemory);
+        if (storage == .heap) {
+            try self.storeListLen(target_ptr, builder.intValue(self.ptrSizedIntType(), elem_locals.len) catch return error.OutOfMemory);
+        }
     }
 
     fn emitStructLiteral(self: *MonoLlvmCodeGen, target: LocalId, fields: LocalSpan) Error!void {
@@ -6198,7 +6305,7 @@ pub const MonoLlvmCodeGen = struct {
         return .{ .ptr = storage.ptr, .layout_idx = storage.layout_idx };
     }
 
-    fn emitLowLevel(self: *MonoLlvmCodeGen, target: LocalId, op: lir.LowLevel, args: LocalSpan, unique_args: u64, interchangeable: layout.WidthValues(bool), simd_concat_count: ?u5) Error!void {
+    fn emitLowLevel(self: *MonoLlvmCodeGen, target: LocalId, op: lir.LowLevel, args: LocalSpan, unique_args: u64, interchangeable: layout.WidthValues(bool), simd_concat_count: ?u5, alloc_storage: lir.LIR.AllocStorage) Error!void {
         try self.prepareLocalWrite(target);
         const arg_locals = self.store.getLocalSpan(args);
         if (!op.acceptsStrViewArgs()) {
@@ -6338,7 +6445,7 @@ pub const MonoLlvmCodeGen = struct {
             .list_capacity => try self.emitListCapacity(target, GuardedList.at(arg_locals, 0)),
             .list_get_unsafe => try self.emitListGetUnsafe(target, arg_locals),
             .list_prefetch => try self.emitListPrefetch(arg_locals),
-            .list_with_capacity => try self.emitListWithCapacity(target, arg_locals),
+            .list_with_capacity => try self.emitListWithCapacity(target, arg_locals, alloc_storage),
             .list_append_unsafe => try self.emitListAppendUnsafe(target, arg_locals),
             .list_concat => try self.emitListConcat(target, arg_locals, unique_args),
             .list_append_range_within => try self.emitListAppendRangeWithin(target, arg_locals, unique_args),
@@ -6395,7 +6502,7 @@ pub const MonoLlvmCodeGen = struct {
             .str_join_with => try self.emitStrJoinWith(target, arg_locals),
             .str_from_parts => try self.emitStrFromParts(target, arg_locals),
             .str_repeat => try self.emitStrRepeat(target, arg_locals),
-            .str_with_capacity => try self.emitStrWithCapacity(target, GuardedList.at(arg_locals, 0)),
+            .str_with_capacity => try self.emitStrWithCapacity(target, GuardedList.at(arg_locals, 0), alloc_storage),
             .str_reserve => try self.emitStrReserve(target, arg_locals, unique_args),
             .str_release_excess_capacity => try self.emitStrUnaryRetBuiltin(target, LowLevelBuiltins.strOp(.str_release_excess_capacity), GuardedList.at(arg_locals, 0), unique_args),
             .str_to_utf8 => try self.emitStrToUtf8(target, GuardedList.at(arg_locals, 0)),
@@ -6480,7 +6587,7 @@ pub const MonoLlvmCodeGen = struct {
             .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits => try self.emitFloatBitCast(target, op, GuardedList.at(arg_locals, 0)),
             .dec_from_attos, .dec_to_attos => try self.emitDecAttosMove(target, GuardedList.at(arg_locals, 0)),
             .dec_to_str => try self.emitDecToStr(target, GuardedList.at(arg_locals, 0)),
-            .box_box => try self.emitBoxBox(target, GuardedList.at(arg_locals, 0)),
+            .box_box => try self.emitBoxBox(target, GuardedList.at(arg_locals, 0), alloc_storage),
             .box_unbox => unreachable, // ARC normalizes consuming Box.unbox into box_unbox_borrowed plus explicit payload incref and box decref
             .box_unbox_borrowed => try self.emitBoxUnbox(target, GuardedList.at(arg_locals, 0)),
             .box_prepare_update => try self.emitBoxPrepareUpdate(target, GuardedList.at(arg_locals, 0), unique_args),
@@ -6498,7 +6605,7 @@ pub const MonoLlvmCodeGen = struct {
                 try self.copyBytes(self.slot(target).ptr, capture, self.slot(target).size, self.slot(target).alignment);
             },
             .ptr_alloca => try self.emitPtrAlloca(target),
-            .box_alloc_zeroed => try self.emitBoxAllocZeroed(target),
+            .box_alloc_zeroed => try self.emitBoxAllocZeroed(target, alloc_storage),
             .ptr_store => try self.emitPtrStore(GuardedList.at(arg_locals, 0), GuardedList.at(arg_locals, 1)),
             .ptr_load => try self.emitPtrLoad(target, GuardedList.at(arg_locals, 0)),
             .ptr_cast => try self.emitPtrCast(target, GuardedList.at(arg_locals, 0)),
@@ -11600,9 +11707,17 @@ pub const MonoLlvmCodeGen = struct {
         try self.callBuiltinVoid(LowLevelBuiltins.strOp(.str_repeat), call_args.types.items, call_args.values.items);
     }
 
-    fn emitStrWithCapacity(self: *MonoLlvmCodeGen, target: LocalId, capacity: LocalId) Error!void {
+    fn emitStrWithCapacity(self: *MonoLlvmCodeGen, target: LocalId, capacity: LocalId, storage: lir.LIR.AllocStorage) Error!void {
         const cap = try self.coerceScalar(try self.loadLocalScalar(capacity, self.localLayout(capacity)), .i64, false);
-        try self.callBuiltinVoid(LowLevelBuiltins.strOp(.str_with_capacity), &.{ try self.ptrType(), .i64 }, &.{ self.slot(target).ptr, cap });
+        const ptr_ty = try self.ptrType();
+        switch (storage) {
+            .heap => try self.callBuiltinVoid(LowLevelBuiltins.strOp(.str_with_capacity), &.{ ptr_ty, .i64 }, &.{ self.slot(target).ptr, cap }),
+            .scoped_arena => {
+                const arena_ptr = self.current_arena_ptr orelse llvmInvariantFmt("scoped_arena str_with_capacity without active arena", .{});
+                try self.callBuiltinVoid(.scoped_arena_str_with_capacity, &.{ ptr_ty, ptr_ty, .i64 }, &.{ self.slot(target).ptr, arena_ptr, cap });
+            },
+            .stack_frame => unreachable, // ArenaLower.verifyLowered rejects stack_frame on str_with_capacity
+        }
     }
 
     fn emitStrReserve(self: *MonoLlvmCodeGen, target: LocalId, args: anytype, unique_args: u64) Error!void {
@@ -12144,7 +12259,7 @@ pub const MonoLlvmCodeGen = struct {
         try self.copyBytes(self.slot(target).ptr, self.slot(GuardedList.at(args, 0)).ptr, self.slot(target).size, self.slot(target).alignment);
     }
 
-    fn emitListWithCapacity(self: *MonoLlvmCodeGen, target: LocalId, args: anytype) Error!void {
+    fn emitListWithCapacity(self: *MonoLlvmCodeGen, target: LocalId, args: anytype, storage: lir.LIR.AllocStorage) Error!void {
         const builder = self.builder orelse return error.CompilationFailed;
         const abi = self.layouts().builtinListAbi(self.localLayout(target));
         // Reserving room for zero-sized elements needs no memory: the list
@@ -12157,13 +12272,27 @@ pub const MonoLlvmCodeGen = struct {
             return self.storeZstListWithCapacity(target, zero, try self.boundZstCapacity(requested));
         }
         const cap = try self.coerceScalar(try self.loadLocalScalar(GuardedList.at(args, 0), self.localLayout(GuardedList.at(args, 0))), .i64, false);
-        try self.callBuiltinVoid(LowLevelBuiltins.listOp(.list_with_capacity), &.{ try self.ptrType(), .i64, .i32, self.ptrSizedIntType(), .i1 }, &.{
-            self.slot(target).ptr,
-            cap,
-            builder.intValue(.i32, abi.elem_alignment) catch return error.OutOfMemory,
-            builder.intValue(self.ptrSizedIntType(), abi.elem_size) catch return error.OutOfMemory,
-            builder.intValue(.i1, @intFromBool(abi.contains_refcounted)) catch return error.OutOfMemory,
-        });
+        const ptr_ty = try self.ptrType();
+        switch (storage) {
+            .heap => try self.callBuiltinVoid(LowLevelBuiltins.listOp(.list_with_capacity), &.{ ptr_ty, .i64, .i32, self.ptrSizedIntType(), .i1 }, &.{
+                self.slot(target).ptr,
+                cap,
+                builder.intValue(.i32, abi.elem_alignment) catch return error.OutOfMemory,
+                builder.intValue(self.ptrSizedIntType(), abi.elem_size) catch return error.OutOfMemory,
+                builder.intValue(.i1, @intFromBool(abi.contains_refcounted)) catch return error.OutOfMemory,
+            }),
+            .scoped_arena => {
+                const arena_ptr = self.current_arena_ptr orelse llvmInvariantFmt("scoped_arena list_with_capacity without active arena", .{});
+                try self.callBuiltinVoid(.scoped_arena_list_with_capacity, &.{ ptr_ty, ptr_ty, .i64, .i32, self.ptrSizedIntType() }, &.{
+                    self.slot(target).ptr,
+                    arena_ptr,
+                    cap,
+                    builder.intValue(.i32, abi.elem_alignment) catch return error.OutOfMemory,
+                    builder.intValue(self.ptrSizedIntType(), abi.elem_size) catch return error.OutOfMemory,
+                });
+            },
+            .stack_frame => unreachable, // ArenaLower.verifyLowered rejects stack_frame on list_with_capacity
+        }
     }
 
     fn emitListCapacity(self: *MonoLlvmCodeGen, target: LocalId, arg: LocalId) Error!void {
@@ -12887,9 +13016,54 @@ pub const MonoLlvmCodeGen = struct {
         try self.callBuiltinVoid(LowLevelBuiltins.listOp(.list_reverse), call_args.types.items, call_args.values.items);
     }
 
-    fn emitBoxBox(self: *MonoLlvmCodeGen, target: LocalId, arg: LocalId) Error!void {
-        const allocated = try self.allocAggregateTarget(target);
-        try self.copyBytes(allocated.ptr, self.slot(arg).ptr, self.slot(arg).size, self.slot(arg).alignment);
+    fn allocBoxTarget(self: *MonoLlvmCodeGen, target: LocalId, storage: lir.LIR.AllocStorage, zero_payload: bool) Error!ResolvedBase {
+        switch (storage) {
+            .heap => return if (zero_payload) try self.allocAggregateTarget(target) else blk_h: {
+                const st = try self.allocAggregateStorage(target);
+                break :blk_h .{ .ptr = st.ptr, .layout_idx = st.layout_idx };
+            },
+            .stack_frame => {
+                const target_layout = self.localLayout(target);
+                const abi = self.layouts().builtinBoxAbi(target_layout);
+                const slot_ptr = try self.allocEntryBlockSlot(
+                    .i8,
+                    @max(abi.elem_size, 1),
+                    LlvmBuilder.Alignment.fromByteUnits(@max(abi.elem_alignment, 1)),
+                    "stack_box",
+                );
+                if (zero_payload and abi.elem_size > 0) try self.zeroBytes(slot_ptr, abi.elem_size);
+                try self.storePointer(self.slot(target).ptr, slot_ptr);
+                return .{ .ptr = slot_ptr, .layout_idx = abi.elem_layout_idx orelse .zst };
+            },
+            .scoped_arena => {
+                const builder = self.builder orelse return error.CompilationFailed;
+                const target_layout = self.localLayout(target);
+                const abi = self.layouts().builtinBoxAbi(target_layout);
+                const ptr_ty = try self.ptrType();
+                const usize_ty = self.ptrSizedIntType();
+                const arena_ptr = self.current_arena_ptr orelse llvmInvariantFmt("scoped_arena box alloc without active arena", .{});
+                const data_ptr = try self.callBuiltin(
+                    .scoped_arena_alloc,
+                    ptr_ty,
+                    &.{ ptr_ty, usize_ty, usize_ty },
+                    &.{
+                        arena_ptr,
+                        builder.intValue(usize_ty, abi.elem_size) catch return error.OutOfMemory,
+                        builder.intValue(usize_ty, @max(abi.elem_alignment, 1)) catch return error.OutOfMemory,
+                    },
+                );
+                if (zero_payload and abi.elem_size > 0) try self.zeroBytes(data_ptr, abi.elem_size);
+                try self.storePointer(self.slot(target).ptr, data_ptr);
+                return .{ .ptr = data_ptr, .layout_idx = abi.elem_layout_idx orelse .zst };
+            },
+        }
+    }
+
+    fn emitBoxBox(self: *MonoLlvmCodeGen, target: LocalId, arg: LocalId, storage: lir.LIR.AllocStorage) Error!void {
+        const allocated = try self.allocBoxTarget(target, storage, false);
+        if (self.slot(arg).size > 0) {
+            try self.copyBytes(allocated.ptr, self.slot(arg).ptr, self.slot(arg).size, self.slot(arg).alignment);
+        }
     }
 
     fn emitBoxUnbox(self: *MonoLlvmCodeGen, target: LocalId, arg: LocalId) Error!void {
@@ -12954,11 +13128,10 @@ pub const MonoLlvmCodeGen = struct {
         try self.storePointer(self.slot(target).ptr, slot_ptr);
     }
 
-    /// box_alloc_zeroed: () -> Box(T). allocAggregateTarget's box branch is
-    /// exactly this op: allocate_with_refcount + zero payload + store the data
-    /// pointer into the target slot.
-    fn emitBoxAllocZeroed(self: *MonoLlvmCodeGen, target: LocalId) Error!void {
-        _ = try self.allocAggregateTarget(target);
+    /// box_alloc_zeroed: () -> Box(T). Allocate box storage per `storage`,
+    /// zero-fill its payload, and store the data pointer into the target slot.
+    fn emitBoxAllocZeroed(self: *MonoLlvmCodeGen, target: LocalId, storage: lir.LIR.AllocStorage) Error!void {
+        _ = try self.allocBoxTarget(target, storage, true);
     }
 
     /// ptr_store: (Ptr(T), T) -> {}. Copy sizeOf(T) bytes into *ptr.
@@ -17792,5 +17965,140 @@ test "wasm C-ABI classification follows the target's SIMD support" {
         var codegen = MonoLlvmCodeGen.initForLinkedObject(allocator, &store, target);
         defer codegen.deinit();
         try std.testing.expectEqual(case.abi, codegen.abiTarget());
+    }
+}
+
+test "Stage 1B.2: LLVM lowers scoped arenas, pass_arena, and stack-frame boxes on 64-bit and wasm32" {
+    const gpa = std.testing.allocator;
+    const LIR = lir.LIR;
+
+    const cases = [_]struct { target: roc_target.RocTarget, width: @import("base").target.TargetUsize }{
+        .{ .target = .arm64mac, .width = .u64 },
+        .{ .target = .wasm32, .width = .u32 },
+    };
+
+    for (cases) |case| {
+        var store = lir.LirStore.init(gpa);
+        defer store.deinit();
+        var layouts = try layout.Store.init(gpa, case.width);
+        defer layouts.deinit();
+
+        const box_u64 = try layouts.insertBox(.u64);
+        const list_u64 = try layouts.insertList(.u64);
+
+        const hx = try store.addLocal(.{ .layout_idx = .u64 });
+        const hb_stack = try store.addLocal(.{ .layout_idx = box_u64 });
+        const hb_arena = try store.addLocal(.{ .layout_idx = box_u64 });
+        const hl = try store.addLocal(.{ .layout_idx = list_u64 });
+        const hcap = try store.addLocal(.{ .layout_idx = .u64 });
+        const hlcap = try store.addLocal(.{ .layout_idx = list_u64 });
+        const hscap = try store.addLocal(.{ .layout_idx = .str });
+        const hv1 = try store.addLocal(.{ .layout_idx = .u64 });
+        const hv2 = try store.addLocal(.{ .layout_idx = .u64 });
+        const hsum = try store.addLocal(.{ .layout_idx = .u64 });
+
+        var hb = try store.addCFStmt(.{ .ret = .{ .value = hsum } }, .test_fixture);
+        hb = try store.addLowLevelStmt(hsum, .num_int_add_wrap, &.{ hv1, hv2 }, hb, .test_fixture);
+        hb = try store.addLowLevelStmt(hv2, .box_unbox_borrowed, &.{hb_arena}, hb, .test_fixture);
+        hb = try store.addLowLevelStmt(hv1, .box_unbox_borrowed, &.{hb_stack}, hb, .test_fixture);
+        hb = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = hscap,
+            .op = .str_with_capacity,
+            .rc_effect = .none,
+            .args = try store.addLocalSpan(&.{hcap}),
+            .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .scoped_arena }),
+            .next = hb,
+        } }, .test_fixture);
+        hb = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = hlcap,
+            .op = .list_with_capacity,
+            .rc_effect = .none,
+            .args = try store.addLocalSpan(&.{hcap}),
+            .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .scoped_arena }),
+            .next = hb,
+        } }, .test_fixture);
+        hb = try store.addCFStmt(.{ .assign_literal = .{
+            .target = hcap,
+            .value = .{ .i64_literal = .{ .value = 32, .layout_idx = .u64 } },
+            .next = hb,
+        } }, .test_fixture);
+        hb = try store.addCFStmt(.{ .assign_list = .{
+            .target = hl,
+            .elems = try store.addLocalSpan(&.{hx}),
+            .storage = .scoped_arena,
+            .next = hb,
+        } }, .test_fixture);
+        hb = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = hb_arena,
+            .op = .box_box,
+            .rc_effect = .none,
+            .args = try store.addLocalSpan(&.{hx}),
+            .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .scoped_arena }),
+            .next = hb,
+        } }, .test_fixture);
+        hb = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = hb_stack,
+            .op = .box_box,
+            .rc_effect = .none,
+            .args = try store.addLocalSpan(&.{hx}),
+            .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .stack_frame }),
+            .next = hb,
+        } }, .test_fixture);
+
+        const helper = try store.addProcSpec(.{
+            .name = .fromRaw(1),
+            .identity = LIR.ProcIdentity.forTest(970),
+            .args = try store.addLocalSpan(&.{hx}),
+            .frame_locals = try store.addLocalSpan(&.{ hx, hb_stack, hb_arena, hl, hcap, hlcap, hscap, hv1, hv2, hsum }),
+            .body = .some(hb),
+            .ret_layout = .u64,
+        }, .none);
+        store.setProcArenaInfo(helper, .{ .takes_caller_arena = true, .mark_count = 0 });
+
+        const rx = try store.addLocal(.{ .layout_idx = .u64 });
+        const rres = try store.addLocal(.{ .layout_idx = .u64 });
+        var rb = try store.addCFStmt(.{ .ret = .{ .value = rres } }, .test_fixture);
+        rb = try store.addCFStmt(.{ .arena_exit = .{ .mark_slot = 0, .mode = .deinit, .next = rb } }, .test_fixture);
+        rb = try store.addCFStmt(.{ .arena_exit = .{ .mark_slot = 1, .mode = .reset_retaining_first_slab, .next = rb } }, .test_fixture);
+        rb = try store.addCFStmt(.{ .assign_call = .{
+            .target = rres,
+            .proc = helper,
+            .args = try store.addLocalSpan(&.{rx}),
+            .extra = try store.addOptionalStmtRow(LIR.CallExtra, .{ .pass_arena = true }),
+            .next = rb,
+        } }, .test_fixture);
+        rb = try store.addCFStmt(.{ .arena_enter = .{ .mark_slot = 1, .next = rb } }, .test_fixture);
+        rb = try store.addCFStmt(.{ .arena_enter = .{ .mark_slot = 0, .next = rb } }, .test_fixture);
+
+        const root = try store.addProcSpec(.{
+            .name = .fromRaw(2),
+            .identity = LIR.ProcIdentity.forTest(971),
+            .args = try store.addLocalSpan(&.{rx}),
+            .frame_locals = try store.addLocalSpan(&.{ rx, rres }),
+            .body = .some(rb),
+            .ret_layout = .u64,
+        }, .none);
+        store.setProcArenaInfo(root, .{ .takes_caller_arena = false, .mark_count = 2 });
+
+        const target = try std.zig.system.resolveTargetQuery(std.testing.io, case.target.llvmTargetQuery());
+        var codegen = MonoLlvmCodeGen.initForLinkedObject(gpa, &store, target);
+        defer codegen.deinit();
+        codegen.layout_store = &layouts;
+        var builder = try codegen.createBuilder("scoped_arena_test");
+        defer builder.deinit();
+        codegen.builder = &builder;
+        defer codegen.builder = null;
+        try codegen.compileAllProcSpecs(store.getProcSpecs());
+
+        var ir: std.Io.Writer.Allocating = .init(gpa);
+        defer ir.deinit();
+        try builder.print(&ir.writer);
+        const text = ir.written();
+
+        try std.testing.expect(std.mem.find(u8, text, "roc_builtins_scoped_arena_alloc") != null);
+        try std.testing.expect(std.mem.find(u8, text, "roc_builtins_scoped_arena_reset_retaining_first_slab") != null);
+        try std.testing.expect(std.mem.find(u8, text, "roc_builtins_scoped_arena_deinit") != null);
+        try std.testing.expect(std.mem.find(u8, text, "roc_builtins_scoped_arena_list_with_capacity") != null);
+        try std.testing.expect(std.mem.find(u8, text, "roc_builtins_scoped_arena_str_with_capacity") != null);
     }
 }

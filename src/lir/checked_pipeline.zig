@@ -1563,6 +1563,7 @@ pub const LirPolicy = struct {
     sink_pure: bool,
     reads_branch_expectations: bool,
     prove_ranges: bool,
+    enable_scoped_arenas: bool,
 
     pub fn fromTarget(target: TargetConfig) LirPolicy {
         var policy: LirPolicy = undefined;
