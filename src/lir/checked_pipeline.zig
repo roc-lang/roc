@@ -205,9 +205,25 @@ pub const dev_inline_mode: InlineMode = .procedures;
 /// evaluation.
 pub const dev_spec_constr_clone_inlining: SpecConstrCloneInlining = .no_calls;
 
+/// Optional in-process sink collecting self-describing structural observation
+/// frames emitted at pipeline boundaries (`base.structural_observe.Stream`).
+/// Compiled out when developer diagnostics are unavailable.
+pub const StructuralSink = struct {
+    stream: base.structural_observe.Stream,
+
+    pub fn init(allocator: Allocator) StructuralSink {
+        return .{ .stream = .{ .allocator = allocator } };
+    }
+
+    pub fn deinit(self: *StructuralSink) void {
+        self.stream.deinit();
+    }
+};
+
 /// Target settings and checked module state for the checked-to-LIR pipeline.
 pub const TargetConfig = struct {
     work_metrics: ?*WorkMetrics = null,
+    structural_sink: ?*StructuralSink = null,
     target_usize: base.target.TargetUsize = base.target.TargetUsize.native,
     /// Bytes the consumer's erased callable values reserve at the start of
     /// their captures (`LirProgram.Result.erased_capture_prefix`).
@@ -1490,6 +1506,7 @@ pub const RootTestPlanMetadata = postcheck.Common.RootTestPlanMetadata;
 /// and workers back to whoever asked for this continuation.
 pub const Observers = struct {
     work_metrics: ?*WorkMetrics = null,
+    structural_sink: ?*StructuralSink = null,
     timing: ?*Timing = null,
     post_check_executor: ?base.post_check_task_executor.Executor = null,
     solved_lir_parallel_metrics_out: ?*SolvedLirParallelMetrics = null,
@@ -1994,7 +2011,18 @@ pub fn prepareMonotypeToSolved(prepared: PreparedMonotype) Allocator.Error!Prepa
     var lifted_owned = true;
     errdefer if (lifted_owned) lifted.deinit();
     lift_timing_scope.end();
+    const obs_run: u64 = if (comptime base.dev_diagnostics.available)
+        if (target.structural_sink != null or base.structural_observe.fileSinkEnabled()) base.structural_observe.beginRun() else 0
+    else
+        0;
     const lifted_export_number = try postcheck.MonotypeLifted.IrExport.exportLifted(allocator, &lifted, .after_lift, null);
+    if (comptime base.dev_diagnostics.available) {
+        const obs_meta: base.structural_observe.Meta = .{ .run = obs_run, .stage = if (obs_run != 0) base.structural_observe.nextStage() else 0 };
+        if (target.structural_sink) |sink| {
+            try postcheck.MonotypeLifted.Observe.emitProgramViewToStream(&sink.stream, "lifted.after_lift", obs_meta, "after_lift", lifted.view());
+        }
+        try postcheck.MonotypeLifted.Observe.emitProgramViewToFileSink(allocator, "lifted.after_lift", obs_meta, "after_lift", lifted.view());
+    }
 
     var local_spec_constr_metrics: SpecConstrParallelMetrics = .{};
     const spec_constr_metrics = specConstrMetricsOutput(target, &local_spec_constr_metrics);
@@ -2012,6 +2040,13 @@ pub fn prepareMonotypeToSolved(prepared: PreparedMonotype) Allocator.Error!Prepa
     defer procedure_usage.deinit();
     if (target.timing) |timing| timing.addSpecConstrParallel(spec_constr_metrics.?.*);
     _ = try postcheck.MonotypeLifted.IrExport.exportLifted(allocator, &lifted, .after_spec_constr, lifted_export_number);
+    if (comptime base.dev_diagnostics.available) {
+        const obs_meta: base.structural_observe.Meta = .{ .run = obs_run, .stage = if (obs_run != 0) base.structural_observe.nextStage() else 0 };
+        if (target.structural_sink) |sink| {
+            try postcheck.MonotypeLifted.Observe.emitProgramViewToStream(&sink.stream, "lifted.after_spec_constr", obs_meta, "after_spec_constr", lifted.view());
+        }
+        try postcheck.MonotypeLifted.Observe.emitProgramViewToFileSink(allocator, "lifted.after_spec_constr", obs_meta, "after_spec_constr", lifted.view());
+    }
 
     const lifted_expr_count = lifted.exprCount();
     if (target.lifted_expr_count_out) |slot| slot.* = lifted_expr_count;
@@ -2308,6 +2343,18 @@ const PendingSegment = struct {
     }
 };
 
+fn emitLirCheckpoint(
+    allocator: Allocator,
+    obs_run: u64,
+    label: []const u8,
+    result: *const LirProgram.Result,
+) Allocator.Error!void {
+    if (comptime !base.dev_diagnostics.available) return;
+    if (!base.structural_observe.fileSinkEnabledFor("lir.checkpoint")) return;
+    const meta: base.structural_observe.Meta = .{ .run = obs_run, .stage = base.structural_observe.nextStage() };
+    try core.Observe.emitProgramToFileSink(allocator, "lir.checkpoint", meta, label, result);
+}
+
 fn finishLoweredOutput(
     allocator: Allocator,
     root_count: usize,
@@ -2317,7 +2364,12 @@ fn finishLoweredOutput(
 ) LowerResourceError!LoweredProgram {
     verifyArithmeticBoundary(&lowered.lir_result.store);
     PassDump.beginRun();
+    const obs_lir_run: u64 = if (comptime base.dev_diagnostics.available)
+        if (target.structural_sink != null or base.structural_observe.fileSinkEnabled()) base.structural_observe.beginRun() else 0
+    else
+        0;
     PassDump.program(&lowered.lir_result, "lowered");
+    try emitLirCheckpoint(allocator, obs_lir_run, "lowered", &lowered.lir_result);
     var lir_passes_timing_scope = PipelineStageScope.begin(target.timing, .lir_passes);
     defer lir_passes_timing_scope.end();
     var local_pass_metrics: LirPassParallelMetrics = .{};
@@ -2350,8 +2402,10 @@ fn finishLoweredOutput(
     if (target.fuse_tag_cases) {
         try segment.flush(allocator, &lowered.lir_result, pass_target, pass_timing);
         PassDump.program(&lowered.lir_result, "after_trmc_segment");
+        try emitLirCheckpoint(allocator, obs_lir_run, "after_trmc_segment", &lowered.lir_result);
         try runProcedurePass(allocator, &lowered.lir_result, pass_target, .tag_fusion, pass_timing);
         PassDump.program(&lowered.lir_result, "after_tag_fusion");
+        try emitLirCheckpoint(allocator, obs_lir_run, "after_tag_fusion", &lowered.lir_result);
     }
     // Every mode: a join parameter nothing reads still keeps its written
     // value alive past any consuming call on the entry path. Scalarization
@@ -2370,18 +2424,22 @@ fn finishLoweredOutput(
         // calls, so it runs after every procedure's earlier phases committed.
         try segment.flushGuarded(allocator, &lowered.lir_result, pass_target, pass_timing, if (guarded_reads) |*set| set else null);
         PassDump.program(&lowered.lir_result, "after_scalarize_prune");
+        try emitLirCheckpoint(allocator, obs_lir_run, "after_scalarize_prune", &lowered.lir_result);
     }
     if (target.promote_loop_appends.enabled()) {
         try runProcedurePass(allocator, &lowered.lir_result, pass_target, .loop_append, pass_timing);
         PassDump.program(&lowered.lir_result, "after_loop_append");
+        try emitLirCheckpoint(allocator, obs_lir_run, "after_loop_append", &lowered.lir_result);
     }
     if (target.prove_ranges) {
         try runProcedurePass(allocator, &lowered.lir_result, pass_target, .range, pass_timing);
         PassDump.program(&lowered.lir_result, "after_range");
+        try emitLirCheckpoint(allocator, obs_lir_run, "after_range", &lowered.lir_result);
     }
     if (target.reuse_boxes) {
         try runProcedurePass(allocator, &lowered.lir_result, pass_target, .box_reuse, pass_timing);
         PassDump.program(&lowered.lir_result, "after_box_reuse");
+        try emitLirCheckpoint(allocator, obs_lir_run, "after_box_reuse", &lowered.lir_result);
     }
     // No procedure-local rewrite runs after this, and the steps below append
     // and replace rows without recording body chunks.
@@ -2390,15 +2448,18 @@ fn finishLoweredOutput(
     try ReturnSlot.run(&lowered.lir_result.store, &lowered.lir_result.layouts);
     return_slot_scope.end();
     PassDump.program(&lowered.lir_result, "after_return_slot");
+    try emitLirCheckpoint(allocator, obs_lir_run, "after_return_slot", &lowered.lir_result);
     var str_append_scope = PassStepScope.begin(target.timing, .str_append);
     try StrAppend.run(&lowered.lir_result.store, &lowered.lir_result.layouts);
     str_append_scope.end();
     PassDump.program(&lowered.lir_result, "after_str_append");
+    try emitLirCheckpoint(allocator, obs_lir_run, "after_str_append", &lowered.lir_result);
     if (target.tag_reachability) {
         var tag_reachability_scope = PassStepScope.begin(target.timing, .tag_reachability);
         try TagReachability.run(&lowered.lir_result);
         tag_reachability_scope.end();
         PassDump.program(&lowered.lir_result, "after_tag_reachability");
+        try emitLirCheckpoint(allocator, obs_lir_run, "after_tag_reachability", &lowered.lir_result);
     }
     var reachable_scope = PassStepScope.begin(target.timing, .reachable_procs_before_arc);
     if (frozen.*) |*data| {
@@ -2543,6 +2604,13 @@ fn finishLoweredOutput(
 
     var guards_scope = PassStepScope.begin(target.timing, .comptime_value_guards);
     try @import("comptime_value_guards.zig").insert(allocator, &lowered.lir_result, if (frozen.*) |*data| data else null);
+    if (comptime base.dev_diagnostics.available) {
+        const obs_meta: base.structural_observe.Meta = .{ .run = obs_lir_run, .stage = if (obs_lir_run != 0) base.structural_observe.nextStage() else 0 };
+        if (target.structural_sink) |sink| {
+            try core.Observe.emitProgramToStream(&sink.stream, "lir.final", obs_meta, "final", &lowered.lir_result);
+        }
+        try core.Observe.emitProgramToFileSink(allocator, "lir.final", obs_meta, "final", &lowered.lir_result);
+    }
     guards_scope.end();
 
     var diagnostics_scope = PassStepScope.begin(target.timing, .lir_diagnostics);

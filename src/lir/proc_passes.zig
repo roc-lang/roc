@@ -223,12 +223,55 @@ const TaskContext = struct {
             if (!admitted and (builtin.mode != .debug or changed)) continue;
             const started: i96 = if (self.timing) |active| active.now() else 0;
             const dump_pre: ?[]u8 = if (PassDump.enabled()) PassDump.procText(std.heap.page_allocator, &shard, self.layouts, self.proc) else null;
+            var obs_pre_buf: std.ArrayList(u8) = .empty;
+            defer obs_pre_buf.deinit(scratch_allocator);
+            const obs_pre: ?base.structural_observe.PreEncoded(core.Observe.ProcSnapshot) = if (comptime base.dev_diagnostics.available)
+                if (admitted and base.structural_observe.fileSinkEnabledFor("lir.pass"))
+                    try core.Observe.encodeProcSnapshot(
+                        scratch_allocator,
+                        &shard,
+                        self.proc,
+                        self.source.procDebugName(self.proc),
+                        phaseBody(&shard, phase, self.proc).?,
+                        &obs_pre_buf,
+                    )
+                else
+                    null
+            else
+                null;
             try self.runPhase(&shard, phase, &next_join, scratch_allocator, lane);
             if (dump_pre) |pre| {
                 defer std.heap.page_allocator.free(pre);
                 if (PassDump.procText(std.heap.page_allocator, &shard, self.layouts, self.proc)) |post| {
                     defer std.heap.page_allocator.free(post);
                     PassDump.phase(@tagName(phase), self.proc, pre, post);
+                }
+            }
+            if (comptime base.dev_diagnostics.available) {
+                if (obs_pre) |pre_encoded| {
+                    if (phaseBody(&shard, phase, self.proc)) |post_entry| {
+                        var obs_post_buf: std.ArrayList(u8) = .empty;
+                        defer obs_post_buf.deinit(scratch_allocator);
+                        const post_encoded = try core.Observe.encodeProcSnapshot(
+                            scratch_allocator,
+                            &shard,
+                            self.proc,
+                            self.source.procDebugName(self.proc),
+                            post_entry,
+                            &obs_post_buf,
+                        );
+                        if (!std.mem.eql(u8, pre_encoded.bytes, post_encoded.bytes)) {
+                            try core.Observe.emitPassPairToFileSink(
+                                scratch_allocator,
+                                base.structural_observe.activeMeta(),
+                                @tagName(phase),
+                                &shard,
+                                self.layouts,
+                                pre_encoded,
+                                post_encoded,
+                            );
+                        }
+                    }
                 }
             }
             if (self.timing) |active| active.lanes[lane_id].ns[@backingInt(phase)] +|= active.since(started);
