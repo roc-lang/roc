@@ -341,6 +341,9 @@ pub const Store = struct {
     /// The digest engine's lists between runs, kept for their capacity. A
     /// borrowed store never computes a digest, so it never touches these.
     digest_storage: DigestEngine.Storage = .{},
+    /// Reusable scratch arena for `commitTransaction`. A borrowed store never
+    /// commits transactions, so it leaves this null.
+    commit_scratch: ?collections.SingleThreadArena = null,
     read_sharing_prepared: bool = false,
     /// The lowest type count a rollback has truncated to since
     /// `takeRollbackFloor` last ran. A rollback frees the ids at and above
@@ -471,6 +474,7 @@ pub const Store = struct {
         result.digest_stats = null;
         result.borrowed_read_only = true;
         result.digest_storage = .{};
+        result.commit_scratch = null;
         result.containment_pending = .empty;
         result.containment_visited = .empty;
         result.containment_visit_epochs = .{};
@@ -482,6 +486,7 @@ pub const Store = struct {
             self.* = undefined;
             return;
         }
+        if (self.commit_scratch) |*arena| arena.deinit();
         self.digest_storage.deinit(self.allocator);
         self.declared_fields.deinit(self.allocator);
         self.tags.deinit(self.allocator);
@@ -1396,9 +1401,16 @@ pub const Store = struct {
             self.active_transaction = null;
         }
 
-        // The seal's own working state lives in one scratch arena.
-        var scratch = collections.SingleThreadArena.init(self.allocator);
-        defer scratch.deinit();
+        // The seal's own working state lives in one reusable scratch arena.
+        var scratch = self.commit_scratch orelse collections.SingleThreadArena.init(self.allocator);
+        self.commit_scratch = null;
+        defer {
+            if (scratch.queryCapacity() <= 256 * 1024 and scratch.reset(.retain_capacity)) {
+                self.commit_scratch = scratch;
+            } else {
+                scratch.deinit();
+            }
+        }
         const temp = scratch.allocator();
         const interned_original = try temp.alloc(TypeId, suffix_len);
         const digests = try temp.alloc(names.TypeDigest, suffix_len);
@@ -2978,6 +2990,11 @@ pub const Store = struct {
                 return digest;
             }
         }
+        if (self.tryComputeAcyclicSingleDigest(name_store, digest_ty, mode, stats)) |digest| {
+            try self.setCachedDigest(digest_ty, mode, digest);
+            if (digest_ty != ty) try self.setCachedDigest(ty, mode, digest);
+            return digest;
+        }
         var engine = DigestEngine.init(self, name_store, stats);
         defer engine.deinit();
         const digest = try engine.run(digest_ty, mode);
@@ -2985,6 +3002,81 @@ pub const Store = struct {
         // too, so repeated specialization requests need no alias traversal.
         if (digest_ty != ty) try self.setCachedDigest(ty, mode, digest);
         return digest;
+    }
+
+    /// Zero-allocation fast path for a single uncached node whose children are
+    /// all already cached in the required mode (the common case during
+    /// post-order transaction commit and interning). Returns null if any child
+    /// is uncached or exceeds the stack buffer, letting `DigestEngine` handle
+    /// the general multi-node / cyclic case.
+    fn tryComputeAcyclicSingleDigest(
+        self: *const Store,
+        name_store: *const names.NameStore,
+        ty: TypeId,
+        mode: NamedDigestMode,
+        stats: ?*DigestStats,
+    ) ?names.TypeDigest {
+        const SingleSink = struct {
+            store: *const Store,
+            hasher: TypeDigestHasher = TypeDigestHasher.init(),
+            buf: [512]u8 = undefined,
+            buf_len: usize = 0,
+            child_digests: [16]recursive_digest.Identity = undefined,
+            child_count: usize = 0,
+            bail: bool = false,
+
+            fn appendRaw(sink: *@This(), bytes: []const u8) void {
+                if (sink.bail) return;
+                if (sink.buf_len + bytes.len > sink.buf.len) {
+                    sink.bail = true;
+                    return;
+                }
+                @memcpy(sink.buf[sink.buf_len..][0..bytes.len], bytes);
+                sink.buf_len += bytes.len;
+            }
+
+            fn writeU32(sink: *@This(), value: u32) std.mem.Allocator.Error!void {
+                const little = std.mem.nativeToLittle(u32, value);
+                sink.appendRaw(std.mem.asBytes(&little));
+            }
+
+            fn writeBytes(sink: *@This(), bytes: []const u8) std.mem.Allocator.Error!void {
+                try sink.writeU32(@intCast(bytes.len));
+                sink.appendRaw(bytes);
+            }
+
+            fn child(sink: *@This(), raw_ty: TypeId, child_mode: NamedDigestMode) std.mem.Allocator.Error!void {
+                if (sink.bail) return;
+                const child_ty = sink.store.digestType(raw_ty, child_mode);
+                sink.store.requireConstructed(child_ty);
+                const cached = sink.store.cachedDigest(child_ty, child_mode) orelse {
+                    sink.bail = true;
+                    return;
+                };
+                if (sink.child_count == sink.child_digests.len) {
+                    sink.bail = true;
+                    return;
+                }
+                hashBytes(&sink.hasher, sink.buf[0..sink.buf_len]);
+                sink.buf_len = 0;
+                hashBytes(&sink.hasher, "child");
+                sink.child_digests[sink.child_count] = cached.bytes;
+                sink.child_count += 1;
+            }
+        };
+
+        var sink: SingleSink = .{ .store = self };
+        self.encodeTypeNode(name_store, &sink, ty, mode) catch unreachable; // SingleSink never allocates and never returns OutOfMemory
+        if (sink.bail) return null;
+        hashBytes(&sink.hasher, sink.buf[0..sink.buf_len]);
+        const content = sink.hasher.finalResult();
+        const resolved = self.recursive_digests.resolveAcyclicSingle(content, sink.child_digests[0..sink.child_count]);
+        if (stats) |s| {
+            s.cache_misses += 1;
+            s.nodes_visited += 1;
+            s.cache_hits += sink.child_count;
+        }
+        return .{ .bytes = resolved };
     }
 
     /// The digest byte encoding of one type node in one digest mode.

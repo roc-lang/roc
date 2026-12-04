@@ -158,6 +158,18 @@ pub fn Cache(comptime Key: type, comptime Node: type) type {
             self.dependency_bytes = 0;
             self.dependent_capacity_bytes = 0;
         }
+        /// Clear all proofs and detach from any producer mutation index so the
+        /// empty backing storage can be reused by a fresh body context.
+        pub fn resetForReuse(self: *Self, gpa: Allocator) void {
+            self.clear(gpa);
+            if (self.proven.capacity() > 128) self.proven.clearAndFree(gpa);
+            if (self.notifications) |state| state.* = .{};
+            self.changes = null;
+            self.epoch = 0;
+            self.invalidations = 0;
+            self.changed_nodes = 0;
+            self.invalidation_edges = 0;
+        }
         fn freeProof(_: *Self, gpa: Allocator, proof: *Proof) void {
             proof.dependents.deinit(gpa);
             gpa.free(proof.dependencies);
