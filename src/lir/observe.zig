@@ -11,6 +11,7 @@ const std = @import("std");
 const base = @import("base");
 const collections = @import("collections");
 const layout_mod = @import("layout");
+const types_mod = @import("types");
 const LIR = @import("LIR.zig");
 const LirStore = @import("LirStore.zig");
 const Program = @import("program.zig");
@@ -57,11 +58,70 @@ pub const LocalEntry = struct {
     local: LIR.Local,
 };
 
+/// One non-padding field of a struct layout, in semantic field order.
+pub const LayoutField = struct {
+    index: u32,
+    layout: layout_mod.Idx,
+};
+
+/// Structural payload of an interned `layout.Layout`.
+pub const LayoutDetail = union(enum) {
+    str: void,
+    int: types_mod.Int.Precision,
+    frac: types_mod.Frac.Precision,
+    opaque_ptr: void,
+    vector: layout_mod.Vector,
+    box: layout_mod.Idx,
+    list: layout_mod.Idx,
+    ptr: layout_mod.Idx,
+    closure: layout_mod.Idx,
+    struct_: []const LayoutField,
+    tag_union: struct {
+        discriminant_size: u8,
+        variants: []const layout_mod.Idx,
+    },
+    box_of_zst: void,
+    list_of_zst: void,
+    zst: void,
+    erased_callable: void,
+    hole: void,
+    dynamic: void,
+};
+
 /// Summary of one interned layout entry referenced by LIR locals or statements.
 pub const LayoutEntry = struct {
     id: layout_mod.Idx,
     tag: layout_mod.LayoutTag,
     contains_refcounted: bool,
+    detail: LayoutDetail,
+};
+
+/// Explicit parts kind for a compiler-assembled static data slot.
+pub const StaticDataPartsKind = union(enum) {
+    word: u64,
+    product: void,
+    list: u64,
+    box: void,
+    tag: u64,
+    callable: LIR.LirProcSpecId,
+};
+
+/// Representation of one static data slot in a lowered `Program.Result`.
+pub const StaticDataKind = union(enum) {
+    parts: struct {
+        kind: StaticDataPartsKind,
+        children: []const LIR.StaticDataId,
+    },
+    initializer: LIR.LirProcSpecId,
+    callable: LIR.LirProcSpecId,
+    opaque_: void,
+};
+
+/// One static data slot entry in `ProgramSnapshot`.
+pub const StaticDataEntry = struct {
+    slot: u32,
+    layout_idx: layout_mod.Idx,
+    kind: StaticDataKind,
 };
 
 /// Complete observation payload for `lir.final` and `lir.checkpoint`.
@@ -70,6 +130,7 @@ pub const ProgramSnapshot = struct {
     procedures: []const ProcSnapshot,
     locals: []const LocalEntry,
     layouts: []const LayoutEntry,
+    static_data: []const StaticDataEntry,
     root_procs: []const LIR.LirProcSpecId,
     exported_procs: []const LIR.LirProcSpecId,
     root_metadata: []const RootMetadata.RootMetadata,
@@ -78,14 +139,22 @@ pub const ProgramSnapshot = struct {
 /// Transient observation payload for a single procedure-local pass execution.
 pub const PassPairEvent = struct {
     pass_name: observe.Str,
-    proc_id: LIR.LirProcSpecId,
-    debug_name: ?observe.Str,
-    args: LIR.LocalSpan,
-    ret_layout: layout_mod.Idx,
-    before: observe.PreEncoded([]const StmtEntry),
-    after: observe.PreEncoded([]const StmtEntry),
+    before: observe.PreEncoded(ProcSnapshot),
+    after: observe.PreEncoded(ProcSnapshot),
     locals: []const LocalEntry,
     layouts: []const LayoutEntry,
+};
+
+/// One proof-driven rewrite recorded during a `range_prove` round.
+pub const RangeRewrite = union(enum) {
+    cmp: struct { stmt: LIR.CFStmtId, truth: u8 },
+    ovf: struct { stmt: LIR.CFStmtId, truth: u8 },
+    proven: struct { stmt: LIR.CFStmtId },
+    div: struct { stmt: LIR.CFStmtId },
+    switch_fold: struct { stmt: LIR.CFStmtId, value: u64 },
+    crash: struct { stmt: LIR.CFStmtId },
+    chain: struct { stmt: LIR.CFStmtId, inner: LIR.CFStmtId, literal: LIR.CFStmtId },
+    simd: struct { stmt: LIR.CFStmtId, count: u64 },
 };
 
 /// Transient observation payload for one `range_prove` round that applied at least one rewrite.
@@ -94,8 +163,10 @@ pub const RangeRoundEvent = struct {
     debug_name: ?observe.Str,
     args: LIR.LocalSpan,
     ret_layout: layout_mod.Idx,
+    body: LIR.CFStmtId,
     round: u32,
     rewrites: u32,
+    events: []const RangeRewrite,
     before: observe.PreEncoded([]const StmtEntry),
     after: observe.PreEncoded([]const StmtEntry),
     locals: []const LocalEntry,
@@ -241,20 +312,148 @@ pub fn collectReachableStmts(
     return entries.toOwnedSlice(allocator);
 }
 
+const OwnedTables = struct {
+    arena: std.heap.ArenaAllocator,
+    locals: []LocalEntry,
+    layouts: []LayoutEntry,
+
+    fn deinit(self: *OwnedTables) void {
+        self.arena.deinit();
+    }
+};
+
+fn buildLayoutDetail(
+    arena_alloc: Allocator,
+    layout_store: *const layout_mod.Store,
+    l: layout_mod.Layout,
+) Allocator.Error!LayoutDetail {
+    return switch (l.tag) {
+        .scalar => blk: {
+            const s = l.getScalar();
+            break :blk switch (s.tag) {
+                .str => .str,
+                .int => .{ .int = s.getInt() },
+                .frac => .{ .frac = s.getFrac() },
+                .opaque_ptr => .opaque_ptr,
+                .vector => .{ .vector = s.getVector() },
+            };
+        },
+        .box => .{ .box = l.getIdx() },
+        .list => .{ .list = l.getIdx() },
+        .ptr => .{ .ptr = l.getIdx() },
+        .closure => .{ .closure = l.getClosure().captures_layout_idx },
+        .struct_ => blk: {
+            const info = layout_store.getStructInfo(l);
+            var fields: std.ArrayList(LayoutField) = .empty;
+            for (0..info.fields.len) |fi| {
+                const field = info.fields.get(@intCast(fi));
+                if (field.is_padding) continue;
+                try fields.append(arena_alloc, .{ .index = field.index, .layout = field.layout });
+            }
+            break :blk .{ .struct_ = fields.items };
+        },
+        .tag_union => blk: {
+            const data = layout_store.getTagUnionData(l.getTagUnion().idx);
+            const raw_variants = layout_store.getTagUnionVariants(data);
+            const variants = try arena_alloc.alloc(layout_mod.Idx, raw_variants.len);
+            for (0..raw_variants.len) |vi| {
+                variants[vi] = raw_variants.get(@intCast(vi)).payload_layout;
+            }
+            break :blk .{ .tag_union = .{
+                .discriminant_size = data.discriminant_size,
+                .variants = variants,
+            } };
+        },
+        .box_of_zst => .box_of_zst,
+        .list_of_zst => .list_of_zst,
+        .zst => .zst,
+        .erased_callable => .erased_callable,
+        .hole => .hole,
+        .dynamic => .dynamic,
+    };
+}
+
+fn collectLocalsAndLayouts(
+    allocator: Allocator,
+    store: *const LirStore,
+    layout_store: *const layout_mod.Store,
+) Allocator.Error!OwnedTables {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const aa = arena.allocator();
+
+    const local_count = store.localCount();
+    const locals = try aa.alloc(LocalEntry, local_count);
+    for (0..local_count) |idx| {
+        const lid: LIR.LocalId = @fromBackingInt(@as(u32, @intCast(idx)));
+        locals[idx] = .{ .id = lid, .local = store.getLocal(lid) };
+    }
+
+    const layout_count = layout_store.layoutCount();
+    const layouts = try aa.alloc(LayoutEntry, layout_count);
+    for (0..layout_count) |idx| {
+        const lid: layout_mod.Idx = @fromBackingInt(@as(u28, @intCast(idx)));
+        const l = layout_store.getLayout(lid);
+        layouts[idx] = .{
+            .id = lid,
+            .tag = l.tag,
+            .contains_refcounted = layout_store.layoutContainsRefcounted(l),
+            .detail = try buildLayoutDetail(aa, layout_store, l),
+        };
+    }
+    return .{ .arena = arena, .locals = locals, .layouts = layouts };
+}
+
 const OwnedProgramSnapshot = struct {
     allocator: Allocator,
     procs: []ProcSnapshot,
-    locals: []LocalEntry,
-    layouts: []LayoutEntry,
+    tables: OwnedTables,
+    static_data: []StaticDataEntry,
     snapshot: ProgramSnapshot,
 
     fn deinit(self: *OwnedProgramSnapshot) void {
         for (self.procs) |p| self.allocator.free(p.stmts);
         self.allocator.free(self.procs);
-        self.allocator.free(self.locals);
-        self.allocator.free(self.layouts);
+        self.allocator.free(self.static_data);
+        self.tables.deinit();
     }
 };
+
+fn buildStaticData(
+    allocator: Allocator,
+    result: *const Program.Result,
+) Allocator.Error![]StaticDataEntry {
+    const items = result.static_data_values.items;
+    const out = try allocator.alloc(StaticDataEntry, items.len);
+    for (items, 0..) |value, slot| {
+        const kind: StaticDataKind = if (value.compile_time_root != null or value.stored != null or value.representation_of != null)
+            .opaque_
+        else if (value.parts) |parts|
+            .{ .parts = .{
+                .kind = switch (parts.kind) {
+                    .word => |w| .{ .word = w },
+                    .product => .product,
+                    .list => |cap| .{ .list = cap },
+                    .box => .box,
+                    .tag => |disc| .{ .tag = disc },
+                    .callable => |c| .{ .callable = c.proc },
+                },
+                .children = parts.children,
+            } }
+        else if (value.initializer.get()) |proc|
+            .{ .initializer = proc }
+        else if (value.callable.get()) |proc|
+            .{ .callable = proc }
+        else
+            .opaque_;
+        out[slot] = .{
+            .slot = @intCast(slot),
+            .layout_idx = value.layout_idx,
+            .kind = kind,
+        };
+    }
+    return out;
+}
 
 fn buildProgramSnapshot(
     allocator: Allocator,
@@ -286,37 +485,23 @@ fn buildProgramSnapshot(
         initialized_procs = idx + 1;
     }
 
-    const local_count = store.localCount();
-    const locals = try allocator.alloc(LocalEntry, local_count);
-    errdefer allocator.free(locals);
-    for (0..local_count) |idx| {
-        const lid: LIR.LocalId = @fromBackingInt(@as(u32, @intCast(idx)));
-        locals[idx] = .{ .id = lid, .local = store.getLocal(lid) };
-    }
+    var tables = try collectLocalsAndLayouts(allocator, store, &result.layouts);
+    errdefer tables.deinit();
 
-    const layout_count = result.layouts.layoutCount();
-    const layouts = try allocator.alloc(LayoutEntry, layout_count);
-    errdefer allocator.free(layouts);
-    for (0..layout_count) |idx| {
-        const lid: layout_mod.Idx = @fromBackingInt(@as(u28, @intCast(idx)));
-        const l = result.layouts.getLayout(lid);
-        layouts[idx] = .{
-            .id = lid,
-            .tag = l.tag,
-            .contains_refcounted = result.layouts.layoutContainsRefcounted(l),
-        };
-    }
+    const static_data = try buildStaticData(allocator, result);
+    errdefer allocator.free(static_data);
 
     return .{
         .allocator = allocator,
         .procs = procs,
-        .locals = locals,
-        .layouts = layouts,
+        .tables = tables,
+        .static_data = static_data,
         .snapshot = .{
             .label = .{ .bytes = label },
             .procedures = procs,
-            .locals = locals,
-            .layouts = layouts,
+            .locals = tables.locals,
+            .layouts = tables.layouts,
+            .static_data = static_data,
             .root_procs = result.root_procs.items,
             .exported_procs = result.exported_procs.items,
             .root_metadata = result.root_metadata.items,
@@ -367,34 +552,6 @@ pub fn emitProgramToFileSink(
     try observe.emitToFileSink(allocator, point, meta, &ctx, ProgramSnapshot, owned.snapshot);
 }
 
-fn collectLocalsAndLayouts(
-    allocator: Allocator,
-    store: *const LirStore,
-    layout_store: *const layout_mod.Store,
-) Allocator.Error!struct { locals: []LocalEntry, layouts: []LayoutEntry } {
-    const local_count = store.localCount();
-    const locals = try allocator.alloc(LocalEntry, local_count);
-    errdefer allocator.free(locals);
-    for (0..local_count) |idx| {
-        const lid: LIR.LocalId = @fromBackingInt(@as(u32, @intCast(idx)));
-        locals[idx] = .{ .id = lid, .local = store.getLocal(lid) };
-    }
-
-    const layout_count = layout_store.layoutCount();
-    const layouts = try allocator.alloc(LayoutEntry, layout_count);
-    errdefer allocator.free(layouts);
-    for (0..layout_count) |idx| {
-        const lid: layout_mod.Idx = @fromBackingInt(@as(u28, @intCast(idx)));
-        const l = layout_store.getLayout(lid);
-        layouts[idx] = .{
-            .id = lid,
-            .tag = l.tag,
-            .contains_refcounted = layout_store.layoutContainsRefcounted(l),
-        };
-    }
-    return .{ .locals = locals, .layouts = layouts };
-}
-
 /// Capture and pre-encode the reachable statements of `entry` before an
 /// in-place pass rewrite so mutated out-of-line rows cannot corrupt `before`.
 pub fn encodeReachableStmts(
@@ -409,31 +566,47 @@ pub fn encodeReachableStmts(
     return observe.preEncode(allocator, &ctx, []const StmtEntry, stmts, out);
 }
 
+/// Capture and pre-encode a full `ProcSnapshot` (spec + reachable statements)
+/// before or after an in-place pass rewrite so mutated `LirProcSpec` fields
+/// (such as `args` or `body` rewritten by TRMC) and out-of-line rows cannot
+/// corrupt `before`.
+pub fn encodeProcSnapshot(
+    allocator: Allocator,
+    store: *const LirStore,
+    proc_id: LIR.LirProcSpecId,
+    debug_name: ?[]const u8,
+    entry: LIR.CFStmtId,
+    out: *std.ArrayList(u8),
+) Allocator.Error!observe.PreEncoded(ProcSnapshot) {
+    const stmts = try collectReachableStmts(allocator, store, entry);
+    defer allocator.free(stmts);
+    const dbg_name: ?observe.Str = if (debug_name orelse store.procDebugName(proc_id)) |name| .{ .bytes = name } else null;
+    const snap: ProcSnapshot = .{
+        .id = proc_id,
+        .debug_name = dbg_name,
+        .spec = store.getProcSpecImmediate(proc_id).*,
+        .stmts = stmts,
+    };
+    const ctx: LirContext = .{ .store = store };
+    return observe.preEncode(allocator, &ctx, ProcSnapshot, snap, out);
+}
+
 /// Append a `lir.pass` pre/post procedure rewrite observation to `ROC_OBSERVE` if enabled.
 pub fn emitPassPairToFileSink(
     allocator: Allocator,
     meta: observe.Meta,
     pass_name: []const u8,
-    proc_id: LIR.LirProcSpecId,
-    debug_name: ?[]const u8,
     store: *const LirStore,
     layout_store: *const layout_mod.Store,
-    before: observe.PreEncoded([]const StmtEntry),
-    after: observe.PreEncoded([]const StmtEntry),
+    before: observe.PreEncoded(ProcSnapshot),
+    after: observe.PreEncoded(ProcSnapshot),
 ) Allocator.Error!void {
     if (!observe.fileSinkEnabledFor("lir.pass")) return;
-    const tables = try collectLocalsAndLayouts(allocator, store, layout_store);
-    defer allocator.free(tables.locals);
-    defer allocator.free(tables.layouts);
+    var tables = try collectLocalsAndLayouts(allocator, store, layout_store);
+    defer tables.deinit();
 
-    const spec = store.getProcSpecImmediate(proc_id);
-    const dbg_name: ?observe.Str = if (debug_name orelse store.procDebugName(proc_id)) |name| .{ .bytes = name } else null;
     const event: PassPairEvent = .{
         .pass_name = .{ .bytes = pass_name },
-        .proc_id = proc_id,
-        .debug_name = dbg_name,
-        .args = spec.args,
-        .ret_layout = spec.ret_layout,
         .before = before,
         .after = after,
         .locals = tables.locals,
@@ -448,17 +621,18 @@ pub fn emitRangeRoundToFileSink(
     allocator: Allocator,
     meta: observe.Meta,
     proc_id: LIR.LirProcSpecId,
+    body: LIR.CFStmtId,
     round: u32,
     rewrites: u32,
+    events: []const RangeRewrite,
     store: *const LirStore,
     layout_store: *const layout_mod.Store,
     before: observe.PreEncoded([]const StmtEntry),
     after: observe.PreEncoded([]const StmtEntry),
 ) Allocator.Error!void {
     if (!observe.fileSinkEnabledFor("range.round")) return;
-    const tables = try collectLocalsAndLayouts(allocator, store, layout_store);
-    defer allocator.free(tables.locals);
-    defer allocator.free(tables.layouts);
+    var tables = try collectLocalsAndLayouts(allocator, store, layout_store);
+    defer tables.deinit();
 
     const spec = store.getProcSpecImmediate(proc_id);
     const dbg_name: ?observe.Str = if (store.procDebugName(proc_id)) |name| .{ .bytes = name } else null;
@@ -467,8 +641,10 @@ pub fn emitRangeRoundToFileSink(
         .debug_name = dbg_name,
         .args = spec.args,
         .ret_layout = spec.ret_layout,
+        .body = body,
         .round = round,
         .rewrites = rewrites,
+        .events = events,
         .before = before,
         .after = after,
         .locals = tables.locals,

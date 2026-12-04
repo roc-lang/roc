@@ -251,23 +251,26 @@ pub fn emitToFileSink(
     Sha256.hash(schema_buf.items, &digest, .{});
     const hash_hex = std.fmt.bytesToHex(digest, .lower);
 
-    var include_schema = false;
     {
         file_sink_state.lock();
         defer file_sink_state.mutex.unlock();
         const gop = file_sink_state.emitted_schemas.getOrPut(std.heap.page_allocator, digest) catch return;
-        include_schema = !gop.found_existing;
+        if (!gop.found_existing) {
+            var schema_record: std.ArrayList(u8) = .empty;
+            defer schema_record.deinit(allocator);
+            try schema_record.appendSlice(allocator, "(roc-schema 1\n  (hash \"");
+            try schema_record.appendSlice(allocator, &hash_hex);
+            try schema_record.appendSlice(allocator, "\")\n");
+            try schema_record.appendSlice(allocator, schema_buf.items);
+            try schema_record.appendSlice(allocator, ")\n");
+            // Write the schema before releasing the lock so no sibling worker
+            // can append a `(roc-obs ...)` referencing `digest` ahead of it.
+            appendBytesToFile(spec.path, schema_record.items);
+        }
     }
 
     var record: std.ArrayList(u8) = .empty;
     defer record.deinit(allocator);
-    if (include_schema) {
-        try record.appendSlice(allocator, "(roc-schema 1\n  (hash \"");
-        try record.appendSlice(allocator, &hash_hex);
-        try record.appendSlice(allocator, "\")\n");
-        try record.appendSlice(allocator, schema_buf.items);
-        try record.appendSlice(allocator, ")\n");
-    }
     try record.appendSlice(allocator, "(roc-obs 1\n  (point ");
     try writeQuotedString(allocator, &record, point);
     try record.print(allocator, ")\n  (meta (run {d}) (stage {d}))\n  (schema \"", .{ meta.run, meta.stage });

@@ -2350,6 +2350,9 @@ const Pass = struct {
     analysis: *BodyClone.AnalysisScratch,
     /// Identity source for the joins Bool-flag threading splits off.
     joins: *BodyClone.JoinParamIndex,
+    /// Per-round rewrite events recorded when `ROC_OBSERVE` enables `range.round`.
+    obs_events: std.ArrayList(core.Observe.RangeRewrite) = .empty,
+    obs_recording: bool = false,
 
     /// Empty prover storage; `attach` names the store a procedure is proved in.
     fn init(allocator: Allocator) Pass {
@@ -2656,7 +2659,14 @@ const Pass = struct {
         self.proof_records.deinit(self.allocator);
         self.proof_facts.deinit(self.allocator);
         self.incomplete_heads.deinit();
+        self.obs_events.deinit(self.allocator);
         if (self.read_counts) |*counts| counts.deinit();
+    }
+
+    fn recordObsRewrite(self: *Pass, event: core.Observe.RangeRewrite) ResourceError!void {
+        if (comptime !base_mod.dev_diagnostics.available) return;
+        if (!self.obs_recording) return;
+        try self.obs_events.append(self.allocator, event);
     }
 
     fn invalidatePrescan(self: *Pass) void {
@@ -7788,10 +7798,13 @@ const Pass = struct {
                         null
                 else
                     null;
+                self.obs_events.clearRetainingCapacity();
+                self.obs_recording = obs_before != null;
+                defer self.obs_recording = false;
                 try self.walkRegions(body);
                 if (comptime base_mod.dev_diagnostics.available) {
                     if (obs_before) |before_encoded| {
-                        if (self.rewrites > 0) {
+                        if (self.rewrites > 0 or self.obs_events.items.len > 0) {
                             var obs_after_buf: std.ArrayList(u8) = .empty;
                             defer obs_after_buf.deinit(self.allocator);
                             const after_encoded = try core.Observe.encodeReachableStmts(self.allocator, self.store, body, &obs_after_buf);
@@ -7799,8 +7812,10 @@ const Pass = struct {
                                 self.allocator,
                                 base_mod.structural_observe.activeMeta(),
                                 proc_id,
+                                body,
                                 @intCast(self.work.rounds),
                                 self.rewrites,
+                                self.obs_events.items,
                                 self.store,
                                 self.layouts,
                                 before_encoded,
@@ -9181,6 +9196,7 @@ const Pass = struct {
         }
         const replacement = self.store.getCFStmt(survivor);
         self.store.getCFStmtPtr(stmt).* = replacement;
+        try self.recordObsRewrite(.{ .switch_fold = .{ .stmt = stmt, .value = @intCast(value) } });
         self.rewrites += 1;
         self.invalidatePrescan();
         return true;
@@ -9268,6 +9284,7 @@ const Pass = struct {
                             extra.simd_concat_count = @intCast(count);
                             const row = try self.store.addStmtRow(LIR.LowLevelExtra, extra);
                             self.store.getCFStmtPtr(stmt).assign_low_level.extra = row;
+                            try self.recordObsRewrite(.{ .simd = .{ .stmt = stmt, .count = @intCast(count) } });
                         }
                     }
                 }
@@ -10015,6 +10032,7 @@ const Pass = struct {
                 .payload = null,
                 .next = s.next,
             } };
+            try self.recordObsRewrite(.{ .cmp = .{ .stmt = stmt, .truth = @intCast(truth) } });
             self.rewrites += 1;
             self.invalidateReads();
             try self.bind(s.target, .{ .node = try self.constNode(truth) });
@@ -10080,6 +10098,7 @@ const Pass = struct {
                     .payload = null,
                     .next = s.next,
                 } };
+                try self.recordObsRewrite(.{ .ovf = .{ .stmt = stmt, .truth = @intCast(truth) } });
                 self.rewrites += 1;
                 self.invalidateReads();
                 try self.bind(s.target, .{ .node = try self.constNode(truth) });
@@ -10107,6 +10126,7 @@ const Pass = struct {
                 const ptr = &self.store.getCFStmtPtr(stmt).assign_low_level;
                 ptr.op = proven;
                 ptr.rc_effect = rc_effect;
+                try self.recordObsRewrite(.{ .proven = .{ .stmt = stmt } });
                 self.rewrites += 1;
             }
         }
@@ -10283,6 +10303,7 @@ const Pass = struct {
         const ptr = &self.store.getCFStmtPtr(stmt).assign_low_level;
         ptr.op = plain;
         ptr.rc_effect = try self.store.addRcEffect(plain.rcEffect());
+        try self.recordObsRewrite(.{ .div = .{ .stmt = stmt } });
         self.rewrites += 1;
     }
 
@@ -10398,6 +10419,7 @@ const Pass = struct {
         self.store.getCFStmtPtr(outer_literal_stmt).assign_literal.value = .{ .i128_literal = combined_literal };
         const combined_args = try self.store.addLocalSpan(&.{ chain.base, outer_constant_local });
         self.store.getCFStmtPtr(stmt).assign_low_level.args = combined_args;
+        try self.recordObsRewrite(.{ .chain = .{ .stmt = stmt, .inner = chain.stmt, .literal = outer_literal_stmt } });
         self.rewrites += 1;
         self.invalidateReads();
 
@@ -10564,6 +10586,7 @@ const Pass = struct {
         self.store.getCFStmtPtr(stmt).* = .{ .crash = .{
             .msg = .{ .literal = try self.store.insertString(message) },
         } };
+        try self.recordObsRewrite(.{ .crash = .{ .stmt = stmt } });
         self.rewrites += 1;
         self.invalidatePrescan();
     }

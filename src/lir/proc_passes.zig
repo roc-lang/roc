@@ -225,9 +225,16 @@ const TaskContext = struct {
             const dump_pre: ?[]u8 = if (PassDump.enabled()) PassDump.procText(std.heap.page_allocator, &shard, self.layouts, self.proc) else null;
             var obs_pre_buf: std.ArrayList(u8) = .empty;
             defer obs_pre_buf.deinit(scratch_allocator);
-            const obs_pre: ?base.structural_observe.PreEncoded([]const core.Observe.StmtEntry) = if (comptime base.dev_diagnostics.available)
+            const obs_pre: ?base.structural_observe.PreEncoded(core.Observe.ProcSnapshot) = if (comptime base.dev_diagnostics.available)
                 if (admitted and base.structural_observe.fileSinkEnabledFor("lir.pass"))
-                    try core.Observe.encodeReachableStmts(scratch_allocator, &shard, phaseBody(&shard, phase, self.proc).?, &obs_pre_buf)
+                    try core.Observe.encodeProcSnapshot(
+                        scratch_allocator,
+                        &shard,
+                        self.proc,
+                        self.source.procDebugName(self.proc),
+                        phaseBody(&shard, phase, self.proc).?,
+                        &obs_pre_buf,
+                    )
                 else
                     null
             else
@@ -245,14 +252,19 @@ const TaskContext = struct {
                     if (phaseBody(&shard, phase, self.proc)) |post_entry| {
                         var obs_post_buf: std.ArrayList(u8) = .empty;
                         defer obs_post_buf.deinit(scratch_allocator);
-                        const post_encoded = try core.Observe.encodeReachableStmts(scratch_allocator, &shard, post_entry, &obs_post_buf);
+                        const post_encoded = try core.Observe.encodeProcSnapshot(
+                            scratch_allocator,
+                            &shard,
+                            self.proc,
+                            self.source.procDebugName(self.proc),
+                            post_entry,
+                            &obs_post_buf,
+                        );
                         if (!std.mem.eql(u8, pre_encoded.bytes, post_encoded.bytes)) {
                             try core.Observe.emitPassPairToFileSink(
                                 scratch_allocator,
                                 base.structural_observe.activeMeta(),
                                 @tagName(phase),
-                                self.proc,
-                                self.source.procDebugName(self.proc),
                                 &shard,
                                 self.layouts,
                                 pre_encoded,
