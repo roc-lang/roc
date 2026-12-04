@@ -2259,14 +2259,16 @@ pub fn Bridge(comptime CG: type) type {
                         try s.codegen.emit.sturRegMem(.w64, .X2, .X0, -8);
                         break :blk_st try ShortBr.cbz(&s.codegen, .X2);
                     } else if (comptime machine_abi == .aarch64_apple) blk_lse: {
+                        // Release-only atomic decrement on the hot path; the acquire fence (`DMB ISH`)
+                        // runs only on the cold `old_rc == 1` free path below.
                         try s.codegen.emit.subRegRegImm12(.w64, .X3, .X0, 8);
                         try ShortBr.word(&s.codegen, 0x9280_0002); // MOV X2, #-1
-                        try ShortBr.word(&s.codegen, 0xF8E2_0062); // LDADDAL X2, X2, [X3]
+                        try ShortBr.word(&s.codegen, 0xF862_0062); // LDADDL X2, X2, [X3]
                         try s.codegen.emit.cmpRegImm12(.w64, .X2, 1);
                         break :blk_lse try ShortBr.bcond(&s.codegen, .eq);
                     } else blk_llsc: {
                         try s.codegen.emit.subRegRegImm12(.w64, .X3, .X0, 8);
-                        try ShortBr.word(&s.codegen, 0xC85F_FC62); // LDAXR X2, [X3]
+                        try ShortBr.word(&s.codegen, 0xC85F_7C62); // LDXR X2, [X3]
                         try s.codegen.emit.subRegRegImm12(.w64, .X4, .X2, 1);
                         try ShortBr.word(&s.codegen, 0xC805_FC64); // STLXR W5, X4, [X3]
                         try ShortBr.word(&s.codegen, 0x35FF_FFA5); // CBNZ W5, -12
@@ -2280,6 +2282,9 @@ pub fn Bridge(comptime CG: type) type {
                     ShortBr.patch(&s.codegen, imm_ret, ro);
                     try s.codegen.emit.ret();
                     ShortBr.patch(&s.codegen, free_jmp, s.codegen.currentOffset());
+                    if (!is_single_thread) {
+                        try ShortBr.word(&s.codegen, 0xD503_3BBF); // DMB ISH
+                    }
                     try s.codegen.emitLoadImm(.X1, 1);
                     try s.codegen.emitLoadImm(.X2, 0);
                     try emitA64BuiltinTailCall(s, LowLevelBuiltins.rcHelper(.data_ptr_free, atom_ll));

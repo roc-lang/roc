@@ -6195,6 +6195,26 @@ test "compact AArch64 composite RC helpers unwrap, flatten, and execute live" {
                 const sw = (try Bridge.tryEmitAArch64ShrinkwrapRcHelper(&cg, .{ .key = key, .atomicity = atom }, layouts.rcHelperPlan(key))) orelse return error.TestUnexpectedResult;
                 try std.testing.expectEqual(@as(u32, 0), sw.sw_callee_mask);
                 try std.testing.expectEqual(@as(usize, 0), cg.pending_rc_calls.items.len);
+                if (op == .decref) {
+                    const code = cg.codegen.emit.buf.items;
+                    var saw_ldaddl = false;
+                    var saw_ldaddal = false;
+                    var saw_dmb_hot = false;
+                    var saw_dmb_cold = false;
+                    var off: usize = 0;
+                    while (off + 4 <= code.len) : (off += 4) {
+                        const word = std.mem.readInt(u32, code[off..][0..4], .little);
+                        if (word == 0xF862_0062) saw_ldaddl = true;
+                        if (word == 0xF8E2_0062) saw_ldaddal = true;
+                        if (word == 0xD503_3BBF) {
+                            if (off < sw.ret_off) saw_dmb_hot = true else saw_dmb_cold = true;
+                        }
+                    }
+                    try std.testing.expect(!saw_ldaddal);
+                    try std.testing.expect(!saw_dmb_hot);
+                    try std.testing.expectEqual(atom == .atomic, saw_ldaddl);
+                    try std.testing.expectEqual(atom == .atomic, saw_dmb_cold);
+                }
             }
             // 1-RC-field struct wrapper with non-zero offset -> zero-frame inline leaf
             {
@@ -6205,6 +6225,26 @@ test "compact AArch64 composite RC helpers unwrap, flatten, and execute live" {
                 const sw = (try Bridge.tryEmitAArch64ShrinkwrapRcHelper(&cg, .{ .key = key, .atomicity = atom }, layouts.rcHelperPlan(key))) orelse return error.TestUnexpectedResult;
                 try std.testing.expectEqual(@as(u32, 0), sw.sw_callee_mask);
                 try std.testing.expectEqual(@as(usize, 0), cg.pending_rc_calls.items.len);
+                if (op == .decref) {
+                    const code = cg.codegen.emit.buf.items;
+                    var saw_ldaddl = false;
+                    var saw_ldaddal = false;
+                    var saw_dmb_hot = false;
+                    var saw_dmb_cold = false;
+                    var off: usize = 0;
+                    while (off + 4 <= code.len) : (off += 4) {
+                        const word = std.mem.readInt(u32, code[off..][0..4], .little);
+                        if (word == 0xF862_0062) saw_ldaddl = true;
+                        if (word == 0xF8E2_0062) saw_ldaddal = true;
+                        if (word == 0xD503_3BBF) {
+                            if (off < sw.ret_off) saw_dmb_hot = true else saw_dmb_cold = true;
+                        }
+                    }
+                    try std.testing.expect(!saw_ldaddal);
+                    try std.testing.expect(!saw_dmb_hot);
+                    try std.testing.expectEqual(atom == .atomic, saw_ldaddl);
+                    try std.testing.expectEqual(atom == .atomic, saw_dmb_cold);
+                }
             }
             // Result (Str, Str) Str -> Err inlined zero-frame, Ok flattened directly to 2 Str calls (no pair_str call!)
             {
