@@ -1908,7 +1908,8 @@ fn runDifferentialFuzz(seed: u64, n_programs: usize, c: *FuzzCounters) (Allocato
         var simd = try runProgram(allocator, &built, data, .static);
         defer simd.deinit(allocator);
 
-        const vector_iterations_expected = start_val < list_len and (list_len - start_val) >= spec.ek.lanes();
+        const step_elems: usize = spec.ek.lanes() * @as(usize, plan.candidates[0].unrollFactor());
+        const vector_iterations_expected = start_val < list_len and (list_len - start_val) >= step_elems;
         if (vector_iterations_expected) try testing.expect(simd.res.simd_loads_executed > 0);
         if (simd.res.simd_loads_executed > 0) {
             c.executed_simd_load += 1;
@@ -2761,18 +2762,25 @@ test "Stage 2B.1: guarded unsigned checked_add reduction (non-overflow, vector o
         init_acc: u64,
         vals: []const u64,
         expect_overflow: bool,
+        min_simd_loads: usize = 0,
     };
     const cases = [_]Case{
-        // Normal sum (odd length exercises both SIMD loop and scalar epilogue).
-        .{ .init_acc = 10, .vals = &.{ 1, 2, 3, 4, 5, 6, 7 }, .expect_overflow = false },
-        // Vector-loop lane overflow -> triggers `ovf_replay_jump` into scalar crash.
-        .{ .init_acc = 0, .vals = &.{ std.math.maxInt(u64) - 2, 1, 5, 1 }, .expect_overflow = true },
-        // No vector-loop lane overflow, but horizontal fold (`lane0 + lane1`) overflows!
-        .{ .init_acc = 0, .vals = &.{ std.math.maxInt(u64) - 5, 10 }, .expect_overflow = true },
-        // No vector-loop or lane0+lane1 overflow, but `init_acc + lane0` overflows!
-        .{ .init_acc = std.math.maxInt(u64) - 1, .vals = &.{ 3, 0 }, .expect_overflow = true },
-        // Vector loop + horizontal fold succeed, epilogue element overflows!
-        .{ .init_acc = 0, .vals = &.{ 10, 20, std.math.maxInt(u64) - 10 }, .expect_overflow = true },
+        // Short input (< 8 elems) cleanly runs scalar epilogue only.
+        .{ .init_acc = 10, .vals = &.{ 1, 2, 3, 4, 5, 6, 7 }, .expect_overflow = false, .min_simd_loads = 0 },
+        // Normal sum (11 elems exercises 4x-unrolled SIMD loop + scalar epilogue).
+        .{ .init_acc = 10, .vals = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 }, .expect_overflow = false, .min_simd_loads = 4 },
+        // In-loop vector lane overflow on trip 2 -> triggers `ovf_replay_jump` into scalar crash.
+        .{ .init_acc = 0, .vals = &.{ std.math.maxInt(u64) - 2, 1, 0, 0, 0, 0, 0, 0, 5, 1, 0, 0, 0, 0, 0, 0 }, .expect_overflow = true },
+        // No in-loop lane overflow, but post-loop tree combine (`acc0 + acc1`) overflows!
+        .{ .init_acc = 0, .vals = &.{ std.math.maxInt(u64) - 2, 0, 5, 0, 0, 0, 0, 0 }, .expect_overflow = true },
+        // No in-loop or first-level combine overflow, but top-level tree combine (`s01 + s23`) overflows!
+        .{ .init_acc = 0, .vals = &.{ 0, 0, std.math.maxInt(u64) - 3, 0, 0, 0, 10, 0 }, .expect_overflow = true },
+        // No vector-loop or tree-combine overflow, but horizontal fold (`lane0 + lane1`) overflows!
+        .{ .init_acc = 0, .vals = &.{ std.math.maxInt(u64) - 5, 10, 0, 0, 0, 0, 0, 0 }, .expect_overflow = true },
+        // No vector-loop/combine/lane0+lane1 overflow, but `init_acc + lane0` overflows!
+        .{ .init_acc = std.math.maxInt(u64) - 1, .vals = &.{ 3, 0, 0, 0, 0, 0, 0, 0 }, .expect_overflow = true },
+        // Vector loop + combine + horizontal fold succeed, epilogue element overflows!
+        .{ .init_acc = 0, .vals = &.{ 1, 2, 3, 4, 5, 6, 7, 8, std.math.maxInt(u64) - 10 }, .expect_overflow = true },
     };
 
     for (cases) |tc| {
@@ -2818,7 +2826,7 @@ test "Stage 2B.1: guarded unsigned checked_add reduction (non-overflow, vector o
             const sr = try scalar_res;
             const vr = try simd_res;
             try testing.expectEqual(sr.ret_bits, vr.ret_bits);
-            try testing.expect(vr.simd_loads_executed >= 3);
+            try testing.expect(vr.simd_loads_executed >= tc.min_simd_loads);
         }
     }
 }
@@ -2957,8 +2965,8 @@ test "Stage 2B.1a: multi-reduction checked_add horizontal fold replays scalar lo
     }
     try testing.expectEqual(@as(usize, 2), checked_add_count);
 
-    // Execute non-overflow and horizontal-fold overflow cases against the rewritten IR.
-    const ok_vals = [_]u32{ 1, 2, 3, 4, 5 };
+    // Execute non-overflow and horizontal-fold/combine overflow cases (9 elems exercises 2x-unrolled u32x4 + epilogue).
+    const ok_vals = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
     var lists_ok: std.ArrayList(InterpList) = .empty;
     defer {
         for (lists_ok.items) |l| allocator.free(l.bytes);
@@ -2966,11 +2974,12 @@ test "Stage 2B.1a: multi-reduction checked_add horizontal fold replays scalar lo
     }
     try lists_ok.append(allocator, .{ .elem_kind = .u32, .bytes = try allocator.dupe(u8, std.mem.sliceAsBytes(&ok_vals)), .len = ok_vals.len, .rc = 1 });
     const r_ok = try evalProc(allocator, &store, &layouts, proc_id, &.{.{ .list_idx = 0 }}, &lists_ok, .static);
-    const expected_a0: u32 = 15;
-    const expected_a1: u32 = 0x80000000 +% 15;
+    const expected_a0: u32 = 45;
+    const expected_a1: u32 = 0x80000000 +% 45;
     try testing.expectEqual(@as(u64, expected_a0 ^ expected_a1), r_ok.ret_bits);
+    try testing.expect(r_ok.simd_loads_executed >= 2);
 
-    const ovf_vals = [_]u32{ 0x80000000, 0, 0x80000000, 0 };
+    const ovf_vals = [_]u32{ 0x80000000, 0, 0x80000000, 0, 0, 0, 0, 0 };
     var lists_ovf: std.ArrayList(InterpList) = .empty;
     defer {
         for (lists_ovf.items) |l| allocator.free(l.bytes);

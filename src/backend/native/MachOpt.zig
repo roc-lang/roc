@@ -6358,8 +6358,6 @@ fn fuseIdiomsAndAddressing(
                 .call_indirect,
                 .vmov,
                 .vconst,
-                .vload128,
-                .vstore128,
                 .mem_copy,
                 .vsplat,
                 .vfrom_u128,
@@ -6373,6 +6371,18 @@ fn fuseIdiomsAndAddressing(
                 .vext_imm,
                 .vshift,
                 => {},
+                .vload128 => |*vl| {
+                    if (foldVectorBaseOffset(insts, idx, blk_def_idx, def_count, vl.base, vl.offset_bytes)) |folded| {
+                        vl.base = folded.base;
+                        vl.offset_bytes = folded.offset_bytes;
+                    }
+                },
+                .vstore128 => |*vs| {
+                    if (foldVectorBaseOffset(insts, idx, blk_def_idx, def_count, vs.base, vs.offset_bytes)) |folded| {
+                        vs.base = folded.base;
+                        vs.offset_bytes = folded.offset_bytes;
+                    }
+                },
             }
 
             // Record block-local definition indices for subsequent instructions in this block.
@@ -6383,6 +6393,111 @@ fn fuseIdiomsAndAddressing(
             }
         }
     }
+}
+
+const VectorBaseFold = struct {
+    base: MachIR.VReg,
+    offset_bytes: i32,
+};
+
+fn isFastVecOffset(off: i64) bool {
+    return (off >= 0 and (off & 15) == 0 and off <= 4095 * 16) or (off >= -256 and off <= 255);
+}
+
+/// Exact Z/(2^64)Z ring-distributivity base+offset folding for 128-bit vector loads/stores:
+/// 1) `base = add_imm(p, imm)` -> `(p, cur_off + imm)`
+/// 2) `base = add_shl_imm(ptr, add_imm(iv, c), s)` when an earlier live `p0 = add_shl_imm(ptr, iv, s)`
+///    exists in the same block -> `(p0, cur_off + (c << s))`
+/// 3) `base = add_wrap(ptr, add_imm(iv, c))` (scale 0) when an earlier live `p0 = add_wrap(ptr, iv)`
+///    exists in the same block -> `(p0, cur_off + c)`.
+/// Valid unconditionally for all 64-bit `ptr`, `iv`, `c`, and `s <= 3` because
+/// `(ptr +% ((iv +% c) << s)) == ((ptr +% (iv << s)) +% (c << s))` mod 2^64.
+fn foldVectorBaseOffset(
+    insts: []const MachIR.Inst,
+    cur_idx: usize,
+    blk_def_idx: []const u32,
+    def_count: []const u32,
+    base_vr: MachIR.VReg,
+    cur_off: i32,
+) ?VectorBaseFold {
+    const no_idx: u32 = std.math.maxInt(u32);
+    if (base_vr == .none or base_vr.index() >= def_count.len) return null;
+    if (def_count[base_vr.index()] != 1) return null;
+    const ai = blk_def_idx[base_vr.index()];
+    if (ai == no_idx or ai >= cur_idx) return null;
+
+    if (insts[ai] == .add_imm) {
+        const add = insts[ai].add_imm;
+        const new_off: i64 = @as(i64, cur_off) + @as(i64, add.imm);
+        if (!isFastVecOffset(new_off)) return null;
+        if (vregRedefinedAfter(insts[0..cur_idx], ai, add.lhs)) return null;
+        return .{ .base = add.lhs, .offset_bytes = @intCast(new_off) };
+    }
+    if (insts[ai] == .add_shl_imm) {
+        const ash = insts[ai].add_shl_imm;
+        if (ash.shift > 3) return null;
+        if (ash.rhs == .none or ash.rhs.index() >= def_count.len) return null;
+        if (def_count[ash.rhs.index()] != 1) return null;
+        const ii = blk_def_idx[ash.rhs.index()];
+        if (ii == no_idx or ii >= ai) return null;
+        if (insts[ii] != .add_imm) return null;
+        const idx_add = insts[ii].add_imm;
+        const delta: i64 = @as(i64, idx_add.imm) << @intCast(ash.shift);
+        const new_off: i64 = @as(i64, cur_off) + delta;
+        if (!isFastVecOffset(new_off)) return null;
+        for (0..ai) |pi| {
+            if (insts[pi] != .add_shl_imm) continue;
+            const prev = insts[pi].add_shl_imm;
+            if (prev.lhs == ash.lhs and prev.rhs == idx_add.lhs and prev.shift == ash.shift) {
+                const iv_lo: usize = @min(pi, @as(usize, ii));
+                const iv_hi: usize = @max(pi, @as(usize, ii));
+                if (!vregRedefinedAfter(insts[0..cur_idx], pi + 1, prev.dst) and
+                    !vregRedefinedAfter(insts[0..ai], pi, ash.lhs) and
+                    !vregRedefinedAfter(insts[0..iv_hi], iv_lo, idx_add.lhs))
+                {
+                    return .{ .base = prev.dst, .offset_bytes = @intCast(new_off) };
+                }
+            }
+        }
+        return null;
+    }
+    if (insts[ai] == .add_wrap) {
+        const aw = insts[ai].add_wrap;
+        const sides = [_][2]MachIR.VReg{
+            .{ aw.lhs, aw.rhs },
+            .{ aw.rhs, aw.lhs },
+        };
+        for (sides) |pair| {
+            const ptr_v = pair[0];
+            const idx_v = pair[1];
+            if (idx_v == .none or idx_v.index() >= def_count.len) continue;
+            if (def_count[idx_v.index()] != 1) continue;
+            const ii = blk_def_idx[idx_v.index()];
+            if (ii == no_idx or ii >= ai) continue;
+            if (insts[ii] != .add_imm) continue;
+            const idx_add = insts[ii].add_imm;
+            const new_off: i64 = @as(i64, cur_off) + @as(i64, idx_add.imm);
+            if (!isFastVecOffset(new_off)) continue;
+            for (0..ai) |pi| {
+                if (insts[pi] != .add_wrap) continue;
+                const prev = insts[pi].add_wrap;
+                const matches = (prev.lhs == ptr_v and prev.rhs == idx_add.lhs) or
+                    (prev.lhs == idx_add.lhs and prev.rhs == ptr_v);
+                if (matches) {
+                    const iv_lo: usize = @min(pi, @as(usize, ii));
+                    const iv_hi: usize = @max(pi, @as(usize, ii));
+                    if (!vregRedefinedAfter(insts[0..cur_idx], pi + 1, prev.dst) and
+                        !vregRedefinedAfter(insts[0..ai], pi, ptr_v) and
+                        !vregRedefinedAfter(insts[0..iv_hi], iv_lo, idx_add.lhs))
+                    {
+                        return .{ .base = prev.dst, .offset_bytes = @intCast(new_off) };
+                    }
+                }
+            }
+        }
+        return null;
+    }
+    return null;
 }
 
 const IndexedAddrMatch = struct {

@@ -288,7 +288,7 @@ fn a64ClmulSoft(
     try emit32(buf, allocator, a64_enc.cbnz(1, @bitCast(@as(i19, -7)), ip0));
 }
 
-/// Emit `vbinop` on AArch64 (`dst` is early-clobber, disjoint from `lhs` and `rhs`).
+/// Emit `vbinop` on AArch64 (multi-instruction ops have early-clobber `dst`; single-op variants allow `dst` to alias `lhs`/`rhs`).
 pub fn a64VBinop(
     buf: *std.ArrayList(u8),
     allocator: Allocator,
@@ -1189,7 +1189,7 @@ fn x64GtLanes(buf: *std.ArrayList(u8), allocator: Allocator, is_v1: bool, dst: u
     }
 }
 
-/// Emit `vbinop` on x86-64 (`dst` is early-clobber, disjoint from `lhs` and `rhs`).
+/// Emit `vbinop` on x86-64 (multi-instruction ops have early-clobber `dst`; `x64PackedBin`-lowered variants allow `dst` to alias `lhs`/`rhs`).
 pub fn x64VBinop(
     buf: *std.ArrayList(u8),
     allocator: Allocator,

@@ -1038,7 +1038,45 @@ pub const Inst = union(enum) {
                 out.uses[0] = i.lhs;
                 out.uses[1] = i.rhs;
                 out.use_count = 2;
-                out.early_clobber_defs = true;
+                // Only ops whose AArch64 or x86-64 lowering writes `dst` before its
+                // final read of `lhs`/`rhs` require `early_clobber_defs = true`.
+                // Single-instruction / `x64PackedBin`-lowered ops allow `dst` to
+                // coalesce with a dying `lhs` or `rhs` (eliminating loop `vmov`s).
+                out.early_clobber_defs = switch (i.op) {
+                    .add_wrap,
+                    .sub_wrap,
+                    .add_sat,
+                    .sub_sat,
+                    .avg_rounded,
+                    .and_,
+                    .or_,
+                    .xor_,
+                    .eq_lanes,
+                    .interleave_lo,
+                    .interleave_hi,
+                    => false,
+                    .min,
+                    .max,
+                    .abs_diff,
+                    .gt_lanes,
+                    .gte_lanes,
+                    .even_lanes,
+                    .odd_lanes,
+                    .mul_wrap,
+                    .mul_high,
+                    .mul_q15_sat,
+                    .mul_wide_lo,
+                    .mul_wide_hi,
+                    .dot_pairs,
+                    .dot_pairs_sat,
+                    .sad,
+                    .narrow_wrap,
+                    .narrow_sat,
+                    .table_lookup,
+                    .clmul_lo,
+                    .clmul_hi,
+                    => true,
+                };
             },
             .vbit_select => |i| {
                 out.defs[0] = i.dst;

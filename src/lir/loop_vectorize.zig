@@ -353,6 +353,17 @@ pub const VectorLoopCandidate = struct {
     body_ops: []BodyOp,
     param_inits: []LocalId,
 
+    /// Multi-accumulator SIMD unroll factor emitted for this candidate (1, 2, or 4).
+    pub fn unrollFactor(self: *const VectorLoopCandidate) u8 {
+        if (self.stores.len == 0 and self.reductions.len == 1 and self.body_ops.len <= 12) {
+            return if (self.lanes <= 4) 4 else 2;
+        }
+        if (self.stores.len == 0 and self.reductions.len == 2 and self.body_ops.len <= 12) {
+            return 2;
+        }
+        return 1;
+    }
+
     /// Free all owned slices on this candidate.
     pub fn deinit(self: *VectorLoopCandidate, allocator: Allocator) void {
         allocator.free(self.loads);
@@ -4476,14 +4487,17 @@ fn rewriteIntegerLoop(
     const vec_join_id: JoinPointId = @fromBackingInt(state.next_join);
     state.next_join += 1;
 
+    const unroll_factor: usize = cand.unrollFactor();
+    const step_elems: u64 = lanes * @as(u64, @intCast(unroll_factor));
+
     const iv_vec = try store.addLocal(.{ .layout_idx = .u64 });
     var vec_params: std.ArrayList(LocalId) = .empty;
     defer vec_params.deinit(allocator);
     try vec_params.append(allocator, iv_vec);
 
-    const red_vec_params = try allocator.alloc(LocalId, cand.reductions.len);
+    const red_vec_params = try allocator.alloc(LocalId, cand.reductions.len * unroll_factor);
     defer allocator.free(red_vec_params);
-    for (0..cand.reductions.len) |ri| {
+    for (0..cand.reductions.len * unroll_factor) |ri| {
         red_vec_params[ri] = try store.addLocal(.{ .layout_idx = vec_layout });
         try vec_params.append(allocator, red_vec_params[ri]);
     }
@@ -4555,13 +4569,86 @@ fn rewriteIntegerLoop(
         }
     }
 
+    // Plan post-loop multi-accumulator vector tree combine (when `unroll_factor > 1`).
+    // For checked unsigned additions, any carry during vector combine is ORed into
+    // `final_ovf_vec` BEFORE the `simd_bitmask == 0` check and horizontal scalar fold.
+    const CombineOp = struct {
+        target: LocalId,
+        op: LowLevel,
+        a0: LocalId,
+        a1: LocalId,
+        carry_ovf_in: ?LocalId,
+        carry_ovf_out: ?LocalId,
+    };
+    var combine_ops: std.ArrayList(CombineOp) = .empty;
+    defer combine_ops.deinit(allocator);
+    const final_red_vecs = try allocator.alloc(LocalId, cand.reductions.len);
+    defer allocator.free(final_red_vecs);
+    var final_ovf_vec: ?LocalId = ovf_vec_param;
+
+    for (cand.reductions, 0..) |red, ri| {
+        if (unroll_factor == 1) {
+            final_red_vecs[ri] = red_vec_params[ri];
+            continue;
+        }
+        const red_stmt = store.getCFStmt(red.update_stmt);
+        const red_is_checked = is_checked_add_red and
+            red_stmt == .assign_low_level and
+            red_stmt.assign_low_level.op == .num_int_add_crash_on_overflow;
+        const combine_ll: LowLevel = if (red_is_checked) .simd_add_wrap else red.op.toSimdOp();
+        std.debug.assert(unroll_factor <= 4);
+        var layer: [4]LocalId = undefined;
+        for (0..unroll_factor) |u| {
+            layer[u] = red_vec_params[ri * unroll_factor + u];
+        }
+        var layer_len: usize = unroll_factor;
+        while (layer_len > 1) {
+            var next_len: usize = 0;
+            var p: usize = 0;
+            while (p + 1 < layer_len) : (p += 2) {
+                const sum_v = try store.addLocal(.{ .layout_idx = vec_layout });
+                if (red_is_checked) {
+                    const next_ovf = try store.addLocal(.{ .layout_idx = vec_layout });
+                    try combine_ops.append(allocator, .{
+                        .target = sum_v,
+                        .op = .simd_add_wrap,
+                        .a0 = layer[p],
+                        .a1 = layer[p + 1],
+                        .carry_ovf_in = final_ovf_vec,
+                        .carry_ovf_out = next_ovf,
+                    });
+                    final_ovf_vec = next_ovf;
+                } else {
+                    try combine_ops.append(allocator, .{
+                        .target = sum_v,
+                        .op = combine_ll,
+                        .a0 = layer[p],
+                        .a1 = layer[p + 1],
+                        .carry_ovf_in = null,
+                        .carry_ovf_out = null,
+                    });
+                }
+                layer[next_len] = sum_v;
+                next_len += 1;
+            }
+            if (p < layer_len) {
+                layer[next_len] = layer[p];
+                next_len += 1;
+            }
+            layer_len = next_len;
+        }
+        final_red_vecs[ri] = layer[0];
+    }
+
     // Build SIMD exit tail:
-    // 1) If checked reductions are present, check `simd_bitmask(ovf_vec_param) == 0`
+    // 1) Combine `unroll_factor` vector accumulators per reduction into `final_red_vecs[ri]`
+    //    (accumulating any unsigned combine carries into `final_ovf_vec`).
+    // 2) If checked reductions are present, check `simd_bitmask(final_ovf_vec) == 0`
     //    and compute every horizontal fold into fresh temporaries BEFORE mutating any
-    //    `red.param_local` or `cand.iv_local`. Any lane wrap or fold carry replays the
-    //    original scalar loop from untouched `(start_local, init_accs...)`, preserving
-    //    exact scalar trap ordering and `StmtOrigin` even with multiple checked reductions.
-    // 2) Commit `red.param_local`, `cand.iv_local`, and `st.param_local`, then jump to
+    //    `red.param_local` or `cand.iv_local`. Any lane wrap, combine wrap, or fold carry
+    //    replays the original scalar loop from untouched `(start_local, init_accs...)`,
+    //    preserving exact scalar trap ordering and `StmtOrigin` even with multiple checked reductions.
+    // 3) Commit `red.param_local`, `cand.iv_local`, and `st.param_local`, then jump to
     //    the original scalar epilogue `cand.join_id`.
     const combined_locals = try allocator.alloc(LocalId, cand.reductions.len);
     defer allocator.free(combined_locals);
@@ -4628,7 +4715,7 @@ fn rewriteIntegerLoop(
                 exit_tail = try store.addLowLevelStmt(
                     hsum,
                     .simd_sum_lanes_wrap,
-                    &.{red_vec_params[ri]},
+                    &.{final_red_vecs[ri]},
                     exit_tail,
                     origin,
                 );
@@ -4671,7 +4758,7 @@ fn rewriteIntegerLoop(
                     exit_tail = try store.addLowLevelStmt(
                         lane_val_local,
                         .simd_get_lane_unchecked,
-                        &.{ red_vec_params[ri], lane_idx_local },
+                        &.{ final_red_vecs[ri], lane_idx_local },
                         exit_tail,
                         origin,
                     );
@@ -4685,10 +4772,10 @@ fn rewriteIntegerLoop(
         }
     }
 
-    if (ovf_vec_param) |ovf_p| {
-        // If any lane overflowed during the vector loop, replay the original scalar loop
-        // from `(start_local, acc_init)` (still intact in `cand.iv_local` and `red.param_local`)
-        // so the exact original checked-add crash fires with its original `StmtOrigin`.
+    if (final_ovf_vec) |ovf_p| {
+        // If any lane overflowed during the vector loop or tree combine, replay the original
+        // scalar loop from `(start_local, acc_init)` (still intact in `cand.iv_local` and
+        // `red.param_local`) so the exact original checked-add crash fires with its original `StmtOrigin`.
         const ovf_replay_jump = try store.addCFStmt(.{ .jump = .{ .target = cand.join_id } }, origin);
         const mask_layout: layout_mod.Idx = if (cand.elem_kind == .u8) .u16 else .u8;
         const ovf_mask = try store.addLocal(.{ .layout_idx = mask_layout });
@@ -4700,10 +4787,24 @@ fn rewriteIntegerLoop(
         exit_tail = try store.addLowLevelStmt(ovf_mask, .simd_bitmask, &.{ovf_p}, ovf_switch, origin);
     }
 
+    {
+        var ci: usize = combine_ops.items.len;
+        while (ci > 0) {
+            ci -= 1;
+            const cop = combine_ops.items[ci];
+            if (cop.carry_ovf_out) |ovf_out| {
+                const v_carry = try store.addLocal(.{ .layout_idx = vec_layout });
+                exit_tail = try store.addLowLevelStmt(ovf_out, .simd_or, &.{ cop.carry_ovf_in.?, v_carry }, exit_tail, origin);
+                exit_tail = try store.addLowLevelStmt(v_carry, .simd_gt_lanes, &.{ cop.a1, cop.target }, exit_tail, origin);
+            }
+            exit_tail = try store.addLowLevelStmt(cop.target, cop.op, &.{ cop.a0, cop.a1 }, exit_tail, origin);
+        }
+    }
+
     var vec_map = std.AutoHashMap(u32, LocalId).init(allocator);
     defer vec_map.deinit();
 
-    const red_next_locals = try allocator.alloc(LocalId, cand.reductions.len);
+    const red_next_locals = try allocator.alloc(LocalId, cand.reductions.len * unroll_factor);
     defer allocator.free(red_next_locals);
     const dst_next_locals = try allocator.alloc(LocalId, cand.stores.len);
     defer allocator.free(dst_next_locals);
@@ -4713,6 +4814,7 @@ fn rewriteIntegerLoop(
 
     const VecEmitted = struct {
         kind: enum {
+            iv_offset,
             load,
             store,
             unary,
@@ -4726,144 +4828,200 @@ fn rewriteIntegerLoop(
         target: LocalId,
         a0: LocalId,
         a1: ?LocalId,
-        ovf_in: ?LocalId = null,
-        ovf_out: ?LocalId = null,
+        carry_out: ?LocalId = null,
         lit_val: ?LIR.LiteralValue,
     };
     var emitted: std.ArrayList(VecEmitted) = .empty;
     defer emitted.deinit(allocator);
-    var ovf_running: ?LocalId = ovf_vec_param;
+    var carry_locals: std.ArrayList(LocalId) = .empty;
+    defer carry_locals.deinit(allocator);
 
-    for (cand.body_ops) |op| {
-        switch (op.kind) {
-            .load => {
-                const v_dst = try store.addLocal(.{ .layout_idx = vec_layout });
-                try vec_map.put(@backingInt(op.target), v_dst);
-                var list_src = op.arg0.?;
-                for (cand.stores, 0..) |st, si| {
-                    if (@backingInt(list_src) == @backingInt(st.param_local)) {
-                        list_src = dst_vec_params[si];
-                        break;
+    for (0..unroll_factor) |u| {
+        vec_map.clearRetainingCapacity();
+        const iv_u: LocalId = if (u == 0) iv_vec else blk_ivu: {
+            const lid = try store.addLocal(.{ .layout_idx = .u64 });
+            try emitted.append(allocator, .{
+                .kind = .iv_offset,
+                .op = .num_int_add_proven_cannot_overflow,
+                .target = lid,
+                .a0 = iv_vec,
+                .a1 = null,
+                .lit_val = .{ .i64_literal = .{ .value = @intCast(u * lanes), .layout_idx = .u64 } },
+            });
+            break :blk_ivu lid;
+        };
+
+        for (cand.body_ops) |op| {
+            switch (op.kind) {
+                .load => {
+                    const v_dst = try store.addLocal(.{ .layout_idx = vec_layout });
+                    try vec_map.put(@backingInt(op.target), v_dst);
+                    var list_src = op.arg0.?;
+                    for (cand.stores, 0..) |st, si| {
+                        if (@backingInt(list_src) == @backingInt(st.param_local)) {
+                            list_src = dst_vec_params[si];
+                            break;
+                        }
                     }
-                }
-                try emitted.append(allocator, .{
-                    .kind = .load,
-                    .op = .simd_load_16_unchecked,
-                    .target = v_dst,
-                    .a0 = list_src,
-                    .a1 = iv_vec,
-                    .lit_val = null,
-                });
-            },
-            .literal => {
-                const v_dst = try store.addLocal(.{ .layout_idx = vec_layout });
-                try vec_map.put(@backingInt(op.target), v_dst);
-                try emitted.append(allocator, .{
-                    .kind = .literal_splat,
-                    .op = .simd_splat,
-                    .target = v_dst,
-                    .a0 = op.target,
-                    .a1 = null,
-                    .lit_val = op.literal_value,
-                });
-            },
-            .copy_local => {
-                const v_src = vec_map.get(@backingInt(op.arg0.?)) orelse inv_splats.get(@backingInt(op.arg0.?)).?;
-                const v_dst = try store.addLocal(.{ .layout_idx = vec_layout });
-                try vec_map.put(@backingInt(op.target), v_dst);
-                try emitted.append(allocator, .{
-                    .kind = .copy,
-                    .op = .simd_splat,
-                    .target = v_dst,
-                    .a0 = v_src,
-                    .a1 = null,
-                    .lit_val = null,
-                });
-            },
-            .unary => {
-                const v_src = vec_map.get(@backingInt(op.arg0.?)) orelse inv_splats.get(@backingInt(op.arg0.?)).?;
-                const v_dst = try store.addLocal(.{ .layout_idx = vec_layout });
-                try vec_map.put(@backingInt(op.target), v_dst);
-                try emitted.append(allocator, .{
-                    .kind = .unary,
-                    .op = mapScalarUnaryToSimd(op.op.?, cand.elem_kind).?,
-                    .target = v_dst,
-                    .a0 = v_src,
-                    .a1 = null,
-                    .lit_val = null,
-                });
-            },
-            .binary => {
-                const va0 = vec_map.get(@backingInt(op.arg0.?)) orelse inv_splats.get(@backingInt(op.arg0.?)).?;
-                const va1 = vec_map.get(@backingInt(op.arg1.?)) orelse inv_splats.get(@backingInt(op.arg1.?)).?;
-                const v_dst = try store.addLocal(.{ .layout_idx = vec_layout });
-                try vec_map.put(@backingInt(op.target), v_dst);
+                    try emitted.append(allocator, .{
+                        .kind = .load,
+                        .op = .simd_load_16_unchecked,
+                        .target = v_dst,
+                        .a0 = list_src,
+                        .a1 = iv_u,
+                        .lit_val = null,
+                    });
+                },
+                .literal => {
+                    const v_dst = try store.addLocal(.{ .layout_idx = vec_layout });
+                    try vec_map.put(@backingInt(op.target), v_dst);
+                    try emitted.append(allocator, .{
+                        .kind = .literal_splat,
+                        .op = .simd_splat,
+                        .target = v_dst,
+                        .a0 = op.target,
+                        .a1 = null,
+                        .lit_val = op.literal_value,
+                    });
+                },
+                .copy_local => {
+                    const v_src = vec_map.get(@backingInt(op.arg0.?)) orelse inv_splats.get(@backingInt(op.arg0.?)).?;
+                    const v_dst = try store.addLocal(.{ .layout_idx = vec_layout });
+                    try vec_map.put(@backingInt(op.target), v_dst);
+                    try emitted.append(allocator, .{
+                        .kind = .copy,
+                        .op = .simd_splat,
+                        .target = v_dst,
+                        .a0 = v_src,
+                        .a1 = null,
+                        .lit_val = null,
+                    });
+                },
+                .unary => {
+                    const v_src = vec_map.get(@backingInt(op.arg0.?)) orelse inv_splats.get(@backingInt(op.arg0.?)).?;
+                    const v_dst = try store.addLocal(.{ .layout_idx = vec_layout });
+                    try vec_map.put(@backingInt(op.target), v_dst);
+                    try emitted.append(allocator, .{
+                        .kind = .unary,
+                        .op = mapScalarUnaryToSimd(op.op.?, cand.elem_kind).?,
+                        .target = v_dst,
+                        .a0 = v_src,
+                        .a1 = null,
+                        .lit_val = null,
+                    });
+                },
+                .binary => {
+                    const va0 = vec_map.get(@backingInt(op.arg0.?)) orelse inv_splats.get(@backingInt(op.arg0.?)).?;
+                    const va1 = vec_map.get(@backingInt(op.arg1.?)) orelse inv_splats.get(@backingInt(op.arg1.?)).?;
+                    const v_dst = try store.addLocal(.{ .layout_idx = vec_layout });
+                    try vec_map.put(@backingInt(op.target), v_dst);
+                    try emitted.append(allocator, .{
+                        .kind = .binary,
+                        .op = mapScalarBinaryToSimd(op.op.?, cand.elem_kind).?,
+                        .target = v_dst,
+                        .a0 = va0,
+                        .a1 = va1,
+                        .lit_val = null,
+                    });
+                },
+                .reduction_update => {
+                    var r_idx: usize = 0;
+                    for (cand.reductions, 0..) |r, idx| {
+                        if (@backingInt(r.update_stmt) == @backingInt(op.stmt)) {
+                            r_idx = idx;
+                            break;
+                        }
+                    }
+                    const acc_slot = r_idx * unroll_factor + u;
+                    const v_rhs = vec_map.get(@backingInt(op.arg1.?)) orelse inv_splats.get(@backingInt(op.arg1.?)).?;
+                    const v_next = try store.addLocal(.{ .layout_idx = vec_layout });
+                    red_next_locals[acc_slot] = v_next;
+                    if (is_checked_add_red and op.op.? == .num_int_add_crash_on_overflow) {
+                        const v_carry = try store.addLocal(.{ .layout_idx = vec_layout });
+                        try emitted.append(allocator, .{
+                            .kind = .checked_reduction,
+                            .op = .simd_add_wrap,
+                            .target = v_next,
+                            .a0 = red_vec_params[acc_slot],
+                            .a1 = v_rhs,
+                            .carry_out = v_carry,
+                            .lit_val = null,
+                        });
+                        try carry_locals.append(allocator, v_carry);
+                    } else {
+                        try emitted.append(allocator, .{
+                            .kind = .reduction,
+                            .op = cand.reductions[r_idx].op.toSimdOp(),
+                            .target = v_next,
+                            .a0 = red_vec_params[acc_slot],
+                            .a1 = v_rhs,
+                            .lit_val = null,
+                        });
+                    }
+                },
+                .store => {
+                    var s_idx: usize = 0;
+                    for (cand.stores, 0..) |st, idx| {
+                        if (@backingInt(st.store_stmt) == @backingInt(op.stmt)) {
+                            s_idx = idx;
+                            break;
+                        }
+                    }
+                    const v_val = vec_map.get(@backingInt(op.arg1.?)) orelse inv_splats.get(@backingInt(op.arg1.?)).?;
+                    const list_lay = store.getLocal(cand.stores[s_idx].param_local).layout_idx;
+                    const dst_next = try store.addLocal(.{ .layout_idx = list_lay });
+                    dst_next_locals[s_idx] = dst_next;
+                    try emitted.append(allocator, .{
+                        .kind = .store,
+                        .op = .simd_store_16_in_place_unchecked,
+                        .target = dst_next,
+                        .a0 = v_val,
+                        .a1 = dst_vec_params[s_idx],
+                        .lit_val = null,
+                    });
+                },
+            }
+        }
+    }
+
+    // Balanced tree-OR all in-loop checked-add carries and merge into `ovf_vec_param` once per trip.
+    var ovf_running: ?LocalId = ovf_vec_param;
+    if (carry_locals.items.len > 0) {
+        var layer: std.ArrayList(LocalId) = .empty;
+        defer layer.deinit(allocator);
+        try layer.appendSlice(allocator, carry_locals.items);
+        var next_layer: std.ArrayList(LocalId) = .empty;
+        defer next_layer.deinit(allocator);
+        while (layer.items.len > 1) {
+            next_layer.clearRetainingCapacity();
+            var p: usize = 0;
+            while (p + 1 < layer.items.len) : (p += 2) {
+                const or_v = try store.addLocal(.{ .layout_idx = vec_layout });
                 try emitted.append(allocator, .{
                     .kind = .binary,
-                    .op = mapScalarBinaryToSimd(op.op.?, cand.elem_kind).?,
-                    .target = v_dst,
-                    .a0 = va0,
-                    .a1 = va1,
+                    .op = .simd_or,
+                    .target = or_v,
+                    .a0 = layer.items[p],
+                    .a1 = layer.items[p + 1],
                     .lit_val = null,
                 });
-            },
-            .reduction_update => {
-                var r_idx: usize = 0;
-                for (cand.reductions, 0..) |r, idx| {
-                    if (@backingInt(r.update_stmt) == @backingInt(op.stmt)) {
-                        r_idx = idx;
-                        break;
-                    }
-                }
-                const v_rhs = vec_map.get(@backingInt(op.arg1.?)) orelse inv_splats.get(@backingInt(op.arg1.?)).?;
-                const v_next = try store.addLocal(.{ .layout_idx = vec_layout });
-                red_next_locals[r_idx] = v_next;
-                if (is_checked_add_red and op.op.? == .num_int_add_crash_on_overflow) {
-                    const v_ovf_next = try store.addLocal(.{ .layout_idx = vec_layout });
-                    try emitted.append(allocator, .{
-                        .kind = .checked_reduction,
-                        .op = .simd_add_wrap,
-                        .target = v_next,
-                        .a0 = red_vec_params[r_idx],
-                        .a1 = v_rhs,
-                        .ovf_in = ovf_running,
-                        .ovf_out = v_ovf_next,
-                        .lit_val = null,
-                    });
-                    ovf_running = v_ovf_next;
-                } else {
-                    try emitted.append(allocator, .{
-                        .kind = .reduction,
-                        .op = cand.reductions[r_idx].op.toSimdOp(),
-                        .target = v_next,
-                        .a0 = red_vec_params[r_idx],
-                        .a1 = v_rhs,
-                        .lit_val = null,
-                    });
-                }
-            },
-            .store => {
-                var s_idx: usize = 0;
-                for (cand.stores, 0..) |st, idx| {
-                    if (@backingInt(st.store_stmt) == @backingInt(op.stmt)) {
-                        s_idx = idx;
-                        break;
-                    }
-                }
-                const v_val = vec_map.get(@backingInt(op.arg1.?)) orelse inv_splats.get(@backingInt(op.arg1.?)).?;
-                const list_lay = store.getLocal(cand.stores[s_idx].param_local).layout_idx;
-                const dst_next = try store.addLocal(.{ .layout_idx = list_lay });
-                dst_next_locals[s_idx] = dst_next;
-                try emitted.append(allocator, .{
-                    .kind = .store,
-                    .op = .simd_store_16_in_place_unchecked,
-                    .target = dst_next,
-                    .a0 = v_val,
-                    .a1 = dst_vec_params[s_idx],
-                    .lit_val = null,
-                });
-            },
+                try next_layer.append(allocator, or_v);
+            }
+            if (p < layer.items.len) {
+                try next_layer.append(allocator, layer.items[p]);
+            }
+            std.mem.swap(std.ArrayList(LocalId), &layer, &next_layer);
         }
+        const ovf_next = try store.addLocal(.{ .layout_idx = vec_layout });
+        try emitted.append(allocator, .{
+            .kind = .binary,
+            .op = .simd_or,
+            .target = ovf_next,
+            .a0 = ovf_vec_param.?,
+            .a1 = layer.items[0],
+            .lit_val = null,
+        });
+        ovf_running = ovf_next;
     }
 
     var vbody: CFStmtId = try store.addCFStmt(.{ .jump = .{ .target = vec_join_id } }, origin);
@@ -4884,7 +5042,7 @@ fn rewriteIntegerLoop(
             .next = vbody,
         } }, origin);
     }
-    for (0..cand.reductions.len) |ri| {
+    for (0..cand.reductions.len * unroll_factor) |ri| {
         vbody = try store.addCFStmt(.{ .set_local = .{
             .target = red_vec_params[ri],
             .value = red_next_locals[ri],
@@ -4907,7 +5065,7 @@ fn rewriteIntegerLoop(
     );
     vbody = try store.addCFStmt(.{ .assign_literal = .{
         .target = iv_vec_step,
-        .value = .{ .i64_literal = .{ .value = @intCast(lanes), .layout_idx = .u64 } },
+        .value = .{ .i64_literal = .{ .value = @intCast(step_elems), .layout_idx = .u64 } },
         .next = vbody,
     } }, origin);
 
@@ -4916,13 +5074,23 @@ fn rewriteIntegerLoop(
         ei -= 1;
         const em = emitted.items[ei];
         switch (em.kind) {
+            .iv_offset => {
+                const off_lit = try store.addLocal(.{ .layout_idx = .u64 });
+                vbody = try store.addLowLevelStmt(em.target, .num_int_add_proven_cannot_overflow, &.{ em.a0, off_lit }, vbody, origin);
+                vbody = try store.addCFStmt(.{ .assign_literal = .{
+                    .target = off_lit,
+                    .value = em.lit_val.?,
+                    .next = vbody,
+                } }, origin);
+            },
             .load, .binary, .reduction => {
                 vbody = try store.addLowLevelStmt(em.target, em.op, &.{ em.a0, em.a1.? }, vbody, origin);
             },
             .checked_reduction => {
-                const v_carry = try store.addLocal(.{ .layout_idx = vec_layout });
-                vbody = try store.addLowLevelStmt(em.ovf_out.?, .simd_or, &.{ em.ovf_in.?, v_carry }, vbody, origin);
-                vbody = try store.addLowLevelStmt(v_carry, .simd_gt_lanes, &.{ em.a0, em.target }, vbody, origin);
+                // Exact unsigned overflow identity: `a + b >= 2^W  <=>  b > (a +% b)`.
+                // Reading `em.a1` (rhs) instead of `em.a0` (acc) kills `acc` at `simd_add_wrap`,
+                // allowing register allocation to update `acc` in place without a loop `vmov`.
+                vbody = try store.addLowLevelStmt(em.carry_out.?, .simd_gt_lanes, &.{ em.a1.?, em.target }, vbody, origin);
                 vbody = try store.addLowLevelStmt(em.target, .simd_add_wrap, &.{ em.a0, em.a1.? }, vbody, origin);
             },
             .unary => {
@@ -4948,6 +5116,7 @@ fn rewriteIntegerLoop(
                 // `simd_store_16_in_place_unchecked` writes 16 bytes directly at
                 // `index * elem_size` into the proven-unique destination list,
                 // matching the unconditional in-place contract of `list_set_in_place_unsafe`.
+                std.debug.assert(unroll_factor == 1);
                 std.debug.assert(elem_bytes == 1 or elem_bytes == 2 or elem_bytes == 4 or elem_bytes == 8);
                 vbody = try store.addLowLevelStmt(
                     em.target,
@@ -4999,12 +5168,14 @@ fn rewriteIntegerLoop(
     for (cand.reductions, 0..) |red, ri| {
         const id_scalar = try store.addLocal(.{ .layout_idx = scalar_layout });
         const id_vec = try store.addLocal(.{ .layout_idx = vec_layout });
-        enter_vec = try store.addCFStmt(.{ .set_local = .{
-            .target = red_vec_params[ri],
-            .value = id_vec,
-            .mode = .initialize_join_param,
-            .next = enter_vec,
-        } }, origin);
+        for (0..unroll_factor) |u| {
+            enter_vec = try store.addCFStmt(.{ .set_local = .{
+                .target = red_vec_params[ri * unroll_factor + u],
+                .value = id_vec,
+                .mode = .initialize_join_param,
+                .next = enter_vec,
+            } }, origin);
+        }
         enter_vec = try store.addLowLevelStmt(id_vec, .simd_splat, &.{id_scalar}, enter_vec, origin);
         enter_vec = try store.addCFStmt(.{ .assign_literal = .{
             .target = id_scalar,
@@ -5034,7 +5205,7 @@ fn rewriteIntegerLoop(
     enter_vec = try store.addLowLevelStmt(rem_local, .num_bitwise_and, &.{ count_local, mask_local }, enter_vec, origin);
     enter_vec = try store.addCFStmt(.{ .assign_literal = .{
         .target = mask_local,
-        .value = .{ .i64_literal = .{ .value = @intCast(lanes - 1), .layout_idx = .u64 } },
+        .value = .{ .i64_literal = .{ .value = @intCast(step_elems - 1), .layout_idx = .u64 } },
         .next = enter_vec,
     } }, origin);
     enter_vec = try store.addLowLevelStmt(count_local, .num_int_sub_wrap, &.{ cand.limit_local, cand.iv_local }, enter_vec, origin);

@@ -6904,6 +6904,212 @@ test "Stage 1B.2: scoped arenas, caller-passed arenas, loop slab retention, and 
     }
 }
 
+test "Stage 2B.1a: vbinop accumulator coalescing and vector base+offset folding" {
+    const allocator = std.testing.allocator;
+
+    // 1. `vload128(add_shl_imm(base, add_imm(iv, 2), 3), 0)` folds onto existing
+    //    `addr0 = add_shl_imm(base, iv, 3)` with `offset_bytes = 16`, and `vbinop(.add_wrap)`
+    //    / `vbinop(.or_)` coalesce their results into loop accumulators with zero `mov.16b`.
+    var func = MachIR.Func.init(allocator, .c_abi);
+    defer func.deinit();
+
+    const entry = try func.newBlock(false);
+    const loop_blk = try func.newBlock(false);
+    const exit_blk = try func.newBlock(false);
+
+    const base_vr = func.newVReg();
+    const len_vr = func.newVReg();
+    try func.params.append(allocator, base_vr);
+    try func.params.append(allocator, len_vr);
+
+    const iv = func.newVReg();
+    const acc0 = try func.newVecReg();
+    const acc1 = try func.newVecReg();
+    const ovf = try func.newVecReg();
+
+    try func.appendInst(entry, .{ .const_i64 = .{ .dst = iv, .value = 0 } });
+    try func.appendInst(entry, .{ .vconst = .{ .dst = acc0, .lo = 0, .hi = 0 } });
+    try func.appendInst(entry, .{ .vconst = .{ .dst = acc1, .lo = 0, .hi = 0 } });
+    try func.appendInst(entry, .{ .vconst = .{ .dst = ovf, .lo = 0, .hi = 0 } });
+    func.setTerm(entry, .{ .branch_cmp = .{ .cond = .lt_u, .lhs = iv, .rhs = len_vr, .if_true = loop_blk, .if_false = exit_blk } });
+
+    // Load 0 at `base + (iv << 3)`
+    const sh0 = func.newVReg();
+    const addr0 = func.newVReg();
+    const v0 = try func.newVecReg();
+    try func.appendInst(loop_blk, .{ .shl_imm = .{ .dst = sh0, .lhs = iv, .shift = 3 } });
+    try func.appendInst(loop_blk, .{ .add_wrap = .{ .dst = addr0, .lhs = base_vr, .rhs = sh0 } });
+    try func.appendInst(loop_blk, .{ .vload128 = .{ .dst = v0, .base = addr0, .offset_bytes = 0 } });
+
+    // Load 1 at `base + ((iv + 2) << 3)` -> must fold to `vload128(addr0, 16)`
+    const iv1 = func.newVReg();
+    const sh1 = func.newVReg();
+    const addr1 = func.newVReg();
+    const v1 = try func.newVecReg();
+    try func.appendInst(loop_blk, .{ .add_imm = .{ .dst = iv1, .lhs = iv, .imm = 2 } });
+    try func.appendInst(loop_blk, .{ .shl_imm = .{ .dst = sh1, .lhs = iv1, .shift = 3 } });
+    try func.appendInst(loop_blk, .{ .add_wrap = .{ .dst = addr1, .lhs = base_vr, .rhs = sh1 } });
+    try func.appendInst(loop_blk, .{ .vload128 = .{ .dst = v1, .base = addr1, .offset_bytes = 0 } });
+
+    // Accumulate + carry check reading rhs (not acc!) + tree OR into ovf
+    const next0 = try func.newVecReg();
+    const c0 = try func.newVecReg();
+    const next1 = try func.newVecReg();
+    const c1 = try func.newVecReg();
+    const c01 = try func.newVecReg();
+    const ovf_next = try func.newVecReg();
+    const iv_next = func.newVReg();
+    try func.appendInst(loop_blk, .{ .vbinop = .{ .op = .add_wrap, .dst = next0, .lhs = acc0, .rhs = v0, .kind = .u64x2, .dst_kind = .u64x2 } });
+    try func.appendInst(loop_blk, .{ .vbinop = .{ .op = .gt_lanes, .dst = c0, .lhs = v0, .rhs = next0, .kind = .u64x2, .dst_kind = .u64x2 } });
+    try func.appendInst(loop_blk, .{ .vbinop = .{ .op = .add_wrap, .dst = next1, .lhs = acc1, .rhs = v1, .kind = .u64x2, .dst_kind = .u64x2 } });
+    try func.appendInst(loop_blk, .{ .vbinop = .{ .op = .gt_lanes, .dst = c1, .lhs = v1, .rhs = next1, .kind = .u64x2, .dst_kind = .u64x2 } });
+    try func.appendInst(loop_blk, .{ .vbinop = .{ .op = .or_, .dst = c01, .lhs = c0, .rhs = c1, .kind = .u64x2, .dst_kind = .u64x2 } });
+    try func.appendInst(loop_blk, .{ .vbinop = .{ .op = .or_, .dst = ovf_next, .lhs = ovf, .rhs = c01, .kind = .u64x2, .dst_kind = .u64x2 } });
+    try func.appendInst(loop_blk, .{ .vmov = .{ .dst = acc0, .src = next0 } });
+    try func.appendInst(loop_blk, .{ .vmov = .{ .dst = acc1, .src = next1 } });
+    try func.appendInst(loop_blk, .{ .vmov = .{ .dst = ovf, .src = ovf_next } });
+    try func.appendInst(loop_blk, .{ .add_imm = .{ .dst = iv_next, .lhs = iv, .imm = 4 } });
+    try func.appendInst(loop_blk, .{ .mov = .{ .dst = iv, .src = iv_next } });
+    func.setTerm(loop_blk, .{ .branch_cmp = .{ .cond = .lt_u, .lhs = iv, .rhs = len_vr, .if_true = loop_blk, .if_false = exit_blk } });
+
+    // Exit: combine `acc0 + acc1`, sum lanes, return sum ^ bitmask(ovf)
+    const sum_vec = try func.newVecReg();
+    const hsum = func.newVReg();
+    const mask = func.newVReg();
+    const ret_vr = func.newVReg();
+    try func.appendInst(exit_blk, .{ .vbinop = .{ .op = .add_wrap, .dst = sum_vec, .lhs = acc0, .rhs = acc1, .kind = .u64x2, .dst_kind = .u64x2 } });
+    try func.appendInst(exit_blk, .{ .vsum_lanes = .{ .dst = hsum, .src = sum_vec, .kind = .u64x2 } });
+    try func.appendInst(exit_blk, .{ .vbitmask = .{ .dst = mask, .src = ovf, .kind = .u64x2 } });
+    try func.appendInst(exit_blk, .{ .bit_xor = .{ .dst = ret_vr, .lhs = hsum, .rhs = mask } });
+    func.setTerm(exit_blk, .{ .ret = .{ .values = .{ ret_vr, .none, .none }, .count = 1 } });
+
+    try MachOpt.optimize(allocator, &func);
+
+    // Verify `vload128` at `iv + 2` folded onto `addr0` with `offset_bytes = 16`.
+    var folded_off16 = false;
+    for (func.blocks.items) |blk| {
+        for (blk.insts.items) |inst| {
+            if (inst == .vload128 and inst.vload128.offset_bytes == 16) {
+                folded_off16 = true;
+            }
+        }
+    }
+    try std.testing.expect(folded_off16);
+
+    // Verify RegAlloc coalesces `acc0 == next0`, `acc1 == next1`, `ovf == ovf_next` on all 4 ISAs.
+    var sched = try Schedule.orderBlocks(allocator, &func);
+    defer sched.deinit(allocator);
+    for ([_]MachIR.NativeIsa{ .aarch64, .aarch64_windows, .x86_64, .x86_64_windows }) |isa| {
+        var plan = try RegAlloc.allocate(allocator, isa, &func, sched.block_order);
+        defer plan.deinit();
+        try RegAllocCertify.certify(isa, &func, &plan);
+        try std.testing.expectEqual(plan.locationOf(acc0), plan.locationOf(next0));
+        try std.testing.expectEqual(plan.locationOf(acc1), plan.locationOf(next1));
+        try std.testing.expectEqual(plan.locationOf(ovf), plan.locationOf(ovf_next));
+
+        var compiled = try EmitPipeline.compileMachFunc(allocator, isa, &func);
+        defer compiled.deinit();
+        try std.testing.expect(compiled.code.len > 0);
+    }
+
+    // Execute compiled AArch64 code on host and verify exact sum + overflow detection.
+    if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag != .freestanding) {
+        var compiled = try EmitPipeline.compileMachFunc(allocator, .aarch64, &func);
+        defer compiled.deinit();
+        var exec_mem = try dev.ExecutableMemory.init(compiled.code);
+        defer exec_mem.deinit();
+        const FnPtr = *const fn ([*]const u64, u64) callconv(.c) u64;
+        const sumFn: FnPtr = @ptrCast(@alignCast(exec_mem.entryPtr()));
+
+        const ok_data = [_]u64{ 10, 20, 30, 40, 50, 60, 70, 80 };
+        try std.testing.expectEqual(@as(u64, 360), sumFn(&ok_data, ok_data.len));
+
+        const ovf_data = [_]u64{ std.math.maxInt(u64) - 1, 0, 0, 0, 5, 0, 0, 0 };
+        // Lane 0 wraps to 3, bitmask has bit 0 set (`1`) -> `3 ^ 1 == 2`.
+        try std.testing.expectEqual(@as(u64, 2), sumFn(&ovf_data, ovf_data.len));
+    }
+
+    // 2. Regression: `add_imm(iv, 2)` BEFORE `add_shl_imm(base, iv, 3)` (`ii < pi < ai`)
+    //    must never slice out of bounds and must fold to `offset_bytes = 16`.
+    {
+        var f2 = MachIR.Func.init(allocator, .c_abi);
+        defer f2.deinit();
+        const b0 = try f2.newBlock(false);
+        const base_vr2 = f2.newVReg();
+        const iv2 = f2.newVReg();
+        try f2.params.append(allocator, base_vr2);
+        try f2.params.append(allocator, iv2);
+
+        const iv_plus = f2.newVReg();
+        const a0 = f2.newVReg();
+        const a1 = f2.newVReg();
+        const v0_2 = try f2.newVecReg();
+        const v1_2 = try f2.newVecReg();
+        const vsum = try f2.newVecReg();
+        const ret2 = f2.newVReg();
+        try f2.appendInst(b0, .{ .add_imm = .{ .dst = iv_plus, .lhs = iv2, .imm = 2 } });
+        try f2.appendInst(b0, .{ .add_shl_imm = .{ .dst = a0, .lhs = base_vr2, .rhs = iv2, .shift = 3 } });
+        try f2.appendInst(b0, .{ .add_shl_imm = .{ .dst = a1, .lhs = base_vr2, .rhs = iv_plus, .shift = 3 } });
+        try f2.appendInst(b0, .{ .vload128 = .{ .dst = v0_2, .base = a0, .offset_bytes = 0 } });
+        try f2.appendInst(b0, .{ .vload128 = .{ .dst = v1_2, .base = a1, .offset_bytes = 0 } });
+        try f2.appendInst(b0, .{ .vbinop = .{ .op = .add_wrap, .dst = vsum, .lhs = v0_2, .rhs = v1_2, .kind = .u64x2, .dst_kind = .u64x2 } });
+        try f2.appendInst(b0, .{ .vsum_lanes = .{ .dst = ret2, .src = vsum, .kind = .u64x2 } });
+        f2.setTerm(b0, .{ .ret = .{ .values = .{ ret2, .none, .none }, .count = 1 } });
+
+        try MachOpt.optimize(allocator, &f2);
+        var saw_off16 = false;
+        for (f2.blocks.items[0].insts.items) |inst| {
+            if (inst == .vload128 and inst.vload128.offset_bytes == 16) saw_off16 = true;
+        }
+        try std.testing.expect(saw_off16);
+    }
+
+    // 3. Regression: self-redefining `ptr = add_shl_imm(ptr, iv, 3)` at `pi` must NOT fold
+    //    a subsequent `addr1 = add_shl_imm(ptr, iv + 2, 3)` onto `ptr + 16`.
+    {
+        var f3 = MachIR.Func.init(allocator, .c_abi);
+        defer f3.deinit();
+        const b0 = try f3.newBlock(false);
+        const ptr_vr = f3.newVReg();
+        const iv3 = f3.newVReg();
+        try f3.params.append(allocator, ptr_vr);
+        try f3.params.append(allocator, iv3);
+
+        const iv_plus = f3.newVReg();
+        const a1 = f3.newVReg();
+        const v0_3 = try f3.newVecReg();
+        const v1_3 = try f3.newVecReg();
+        const vsum = try f3.newVecReg();
+        const ret3 = f3.newVReg();
+        try f3.appendInst(b0, .{ .add_shl_imm = .{ .dst = ptr_vr, .lhs = ptr_vr, .rhs = iv3, .shift = 3 } });
+        try f3.appendInst(b0, .{ .add_imm = .{ .dst = iv_plus, .lhs = iv3, .imm = 2 } });
+        try f3.appendInst(b0, .{ .add_shl_imm = .{ .dst = a1, .lhs = ptr_vr, .rhs = iv_plus, .shift = 3 } });
+        try f3.appendInst(b0, .{ .vload128 = .{ .dst = v0_3, .base = ptr_vr, .offset_bytes = 0 } });
+        try f3.appendInst(b0, .{ .vload128 = .{ .dst = v1_3, .base = a1, .offset_bytes = 0 } });
+        try f3.appendInst(b0, .{ .vbinop = .{ .op = .add_wrap, .dst = vsum, .lhs = v0_3, .rhs = v1_3, .kind = .u64x2, .dst_kind = .u64x2 } });
+        try f3.appendInst(b0, .{ .vsum_lanes = .{ .dst = ret3, .src = vsum, .kind = .u64x2 } });
+        f3.setTerm(b0, .{ .ret = .{ .values = .{ ret3, .none, .none }, .count = 1 } });
+
+        try MachOpt.optimize(allocator, &f3);
+        for (f3.blocks.items[0].insts.items) |inst| {
+            if (inst == .vload128) {
+                try std.testing.expectEqual(@as(i32, 0), inst.vload128.offset_bytes);
+            }
+        }
+        if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag != .freestanding) {
+            var compiled = try EmitPipeline.compileMachFunc(allocator, .aarch64, &f3);
+            defer compiled.deinit();
+            var exec_mem = try dev.ExecutableMemory.init(compiled.code);
+            defer exec_mem.deinit();
+            const FnPtr = *const fn ([*]const u64, u64) callconv(.c) u64;
+            const fn3: FnPtr = @ptrCast(@alignCast(exec_mem.entryPtr()));
+            // `iv = 1`: `ptr` becomes `base + 8` (`[1..3)`), `a1` becomes `ptr + 24 = base + 32` (`[4..6)`).
+            const data = [_]u64{ 100, 1, 2, 200, 30, 40 };
+            try std.testing.expectEqual(@as(u64, 1 + 2 + 30 + 40), fn3(&data, 1));
+        }
+    }
+}
+
 test "native backend tests" {
     _ = @import("fuzz_test.zig");
     std.testing.refAllDecls(MachIR);
