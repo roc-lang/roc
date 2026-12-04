@@ -168,6 +168,7 @@ pub fn emitProgramView(
 pub fn emitProgramViewToStream(
     stream: *observe.Stream,
     point: []const u8,
+    meta: observe.Meta,
     stage: []const u8,
     view: Lifted.ProgramView,
 ) Allocator.Error!void {
@@ -175,23 +176,99 @@ pub fn emitProgramViewToStream(
     const snapshot = try buildSnapshot(stream.allocator, stage, view, &decoded_types);
     defer stream.allocator.free(decoded_types);
     const ctx: LiftedContext = .{ .view = view };
-    try stream.emit(point, &ctx, LiftedProgramSnapshot, snapshot);
+    try stream.emitWithMeta(point, meta, &ctx, LiftedProgramSnapshot, snapshot);
 }
 
 /// Append a `Lifted.ProgramView` observation to the `ROC_OBSERVE` file sink if enabled.
 pub fn emitProgramViewToFileSink(
     allocator: Allocator,
     point: []const u8,
+    meta: observe.Meta,
     stage: []const u8,
     view: Lifted.ProgramView,
 ) Allocator.Error!void {
-    if (!observe.fileSinkEnabled()) return;
+    if (!observe.fileSinkEnabledFor(point)) return;
     var decoded_types: []Type.Content = &.{};
     const snapshot = try buildSnapshot(allocator, stage, view, &decoded_types);
     defer allocator.free(decoded_types);
     const ctx: LiftedContext = .{ .view = view };
-    try observe.emitToFileSink(allocator, point, &ctx, LiftedProgramSnapshot, snapshot);
+    try observe.emitToFileSink(allocator, point, meta, &ctx, LiftedProgramSnapshot, snapshot);
 }
+
+/// Lowered target shape chosen for one value call site in direct LIR lowering.
+pub const ValueCallTarget = union(enum) {
+    finite: []const Lifted.FnId,
+    erased: void,
+};
+
+/// One value-call lowering decision recorded during direct LIR lowering.
+pub const ValueCallDecision = struct {
+    callee: Lifted.ExprId,
+    target: ValueCallTarget,
+};
+
+/// Complete observation payload for `lambda_sets.solved`: the Lifted program
+/// Lambda Solved consumed together with every lowered value-call decision.
+pub const LambdaSetsSnapshot = struct {
+    program: LiftedProgramSnapshot,
+    value_calls: []const ValueCallDecision,
+};
+
+/// Thread-safe collector of value-call lowering decisions for `lambda_sets.solved`.
+pub const LambdaSetCollector = struct {
+    mutex: std.atomic.Mutex = .unlocked,
+    decisions: std.ArrayList(ValueCallDecision) = .empty,
+
+    /// Whether `ROC_OBSERVE` matches `lambda_sets.solved`.
+    pub fn enabled() bool {
+        return observe.fileSinkEnabledFor("lambda_sets.solved");
+    }
+
+    /// Release all recorded decision slices.
+    pub fn deinit(self: *LambdaSetCollector) void {
+        const gpa = std.heap.page_allocator;
+        for (self.decisions.items) |decision| {
+            switch (decision.target) {
+                .finite => |members| gpa.free(members),
+                .erased => {},
+            }
+        }
+        self.decisions.deinit(gpa);
+    }
+
+    /// Record a finite callable variant set for `callee`.
+    pub fn recordFinite(self: *LambdaSetCollector, callee: Lifted.ExprId, members: []const Lifted.FnId) Allocator.Error!void {
+        while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
+        defer self.mutex.unlock();
+        const gpa = std.heap.page_allocator;
+        const owned = try gpa.dupe(Lifted.FnId, members);
+        errdefer gpa.free(owned);
+        try self.decisions.append(gpa, .{ .callee = callee, .target = .{ .finite = owned } });
+    }
+
+    /// Record an erased value call for `callee`.
+    pub fn recordErased(self: *LambdaSetCollector, callee: Lifted.ExprId) Allocator.Error!void {
+        while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
+        defer self.mutex.unlock();
+        try self.decisions.append(std.heap.page_allocator, .{ .callee = callee, .target = .erased });
+    }
+
+    /// Emit the recorded `lambda_sets.solved` observation to `ROC_OBSERVE`.
+    pub fn flush(self: *LambdaSetCollector, allocator: Allocator, program: *const Lifted.Program) Allocator.Error!void {
+        if (!observe.fileSinkEnabledFor("lambda_sets.solved")) return;
+        const view = program.view();
+        var decoded_types: []Type.Content = &.{};
+        const prog_snapshot = try buildSnapshot(allocator, "lambda_solved", view, &decoded_types);
+        defer allocator.free(decoded_types);
+        const snapshot: LambdaSetsSnapshot = .{
+            .program = prog_snapshot,
+            .value_calls = self.decisions.items,
+        };
+        const ctx: LiftedContext = .{ .view = view };
+        const meta: observe.Meta = .{ .run = observe.activeMeta().run, .stage = observe.nextStage() };
+        try observe.emitToFileSink(allocator, "lambda_sets.solved", meta, &ctx, LambdaSetsSnapshot, snapshot);
+    }
+};
 
 test "observe.emitProgramView reflects full Mono.ExprData, PatData, Stmt, and Type.Content schemas" {
     const allocator = std.testing.allocator;

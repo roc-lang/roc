@@ -17079,6 +17079,8 @@ test "structural observation emits self-describing Lifted IR and final LIR frame
     try std.testing.expect(std.mem.find(u8, stream, "(point \"lifted.after_lift\")") != null);
     try std.testing.expect(std.mem.find(u8, stream, "(point \"lifted.after_spec_constr\")") != null);
     try std.testing.expect(std.mem.find(u8, stream, "(point \"lir.final\")") != null);
+    try std.testing.expect(std.mem.find(u8, stream, "(meta (run ") != null);
+    try std.testing.expect(std.mem.find(u8, stream, "(debug_name ") != null);
     // No unstable compiler-generated anonymous struct names or raw LocalIdentity bitfields leak.
     try std.testing.expect(std.mem.find(u8, stream, "__struct_") == null);
     try std.testing.expect(std.mem.find(u8, stream, "binder_raw") == null);

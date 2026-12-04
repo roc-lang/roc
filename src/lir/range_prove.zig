@@ -7779,7 +7779,36 @@ const Pass = struct {
             if (threaded != 0) {
                 self.work.thread_rounds += 1;
             } else {
+                var obs_before_buf: std.ArrayList(u8) = .empty;
+                defer obs_before_buf.deinit(self.allocator);
+                const obs_before: ?base_mod.structural_observe.PreEncoded([]const core.Observe.StmtEntry) = if (comptime base_mod.dev_diagnostics.available)
+                    if (base_mod.structural_observe.fileSinkEnabledFor("range.round"))
+                        try core.Observe.encodeReachableStmts(self.allocator, self.store, body, &obs_before_buf)
+                    else
+                        null
+                else
+                    null;
                 try self.walkRegions(body);
+                if (comptime base_mod.dev_diagnostics.available) {
+                    if (obs_before) |before_encoded| {
+                        if (self.rewrites > 0) {
+                            var obs_after_buf: std.ArrayList(u8) = .empty;
+                            defer obs_after_buf.deinit(self.allocator);
+                            const after_encoded = try core.Observe.encodeReachableStmts(self.allocator, self.store, body, &obs_after_buf);
+                            try core.Observe.emitRangeRoundToFileSink(
+                                self.allocator,
+                                base_mod.structural_observe.activeMeta(),
+                                proc_id,
+                                @intCast(self.work.rounds),
+                                self.rewrites,
+                                self.store,
+                                self.layouts,
+                                before_encoded,
+                                after_encoded,
+                            );
+                        }
+                    }
+                }
                 try self.certifyRound(body);
                 try self.persistLoopBounds();
                 const persist_grew = self.seeds_grew;

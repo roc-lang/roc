@@ -36,10 +36,11 @@ pub const TailCallView = union(enum) {
     next: LIR.CFStmtId,
 };
 
-/// One procedure snapshot: its ID, full `LirProcSpec`, and its reachable
-/// statements (preserving graph sharing by `CFStmtId`).
+/// One procedure snapshot: its ID, optional debug name, full `LirProcSpec`,
+/// and reachable statements (preserving graph sharing by `CFStmtId`).
 pub const ProcSnapshot = struct {
     id: LIR.LirProcSpecId,
+    debug_name: ?observe.Str,
     spec: LIR.LirProcSpec,
     stmts: []const StmtEntry,
 };
@@ -75,12 +76,30 @@ pub const ProgramSnapshot = struct {
 };
 
 /// Transient observation payload for a single procedure-local pass execution.
-/// Demonstrates emitting transient pass events with zero custom serialization.
 pub const PassPairEvent = struct {
     pass_name: observe.Str,
     proc_id: LIR.LirProcSpecId,
-    before: []const StmtEntry,
-    after: []const StmtEntry,
+    debug_name: ?observe.Str,
+    args: LIR.LocalSpan,
+    ret_layout: layout_mod.Idx,
+    before: observe.PreEncoded([]const StmtEntry),
+    after: observe.PreEncoded([]const StmtEntry),
+    locals: []const LocalEntry,
+    layouts: []const LayoutEntry,
+};
+
+/// Transient observation payload for one `range_prove` round that applied at least one rewrite.
+pub const RangeRoundEvent = struct {
+    proc_id: LIR.LirProcSpecId,
+    debug_name: ?observe.Str,
+    args: LIR.LocalSpan,
+    ret_layout: layout_mod.Idx,
+    round: u32,
+    rewrites: u32,
+    before: observe.PreEncoded([]const StmtEntry),
+    after: observe.PreEncoded([]const StmtEntry),
+    locals: []const LocalEntry,
+    layouts: []const LayoutEntry,
 };
 
 /// Storage resolver passed to `base.structural_observe.emitFrame`.
@@ -159,7 +178,7 @@ pub fn collectReachableStmts(
     store: *const LirStore,
     entry: LIR.CFStmtId,
 ) Allocator.Error![]StmtEntry {
-    var visited = try std.DynamicBitSetUnmanaged.initEmpty(allocator, store.getCFStmts().len);
+    var visited = try std.DynamicBitSetUnmanaged.initEmpty(allocator, store.cfStmtCount());
     defer visited.deinit(allocator);
     var stack: std.ArrayList(LIR.CFStmtId) = .empty;
     defer stack.deinit(allocator);
@@ -252,22 +271,25 @@ fn buildProgramSnapshot(
     }
 
     for (raw_procs, 0..) |spec, idx| {
+        const proc_id: LIR.LirProcSpecId = @fromBackingInt(@as(u32, @intCast(idx)));
         const stmts = if (spec.body.get()) |entry|
             try collectReachableStmts(allocator, store, entry)
         else
             try allocator.alloc(StmtEntry, 0);
+        const dbg_name: ?observe.Str = if (store.procDebugName(proc_id)) |name| .{ .bytes = name } else null;
         procs[idx] = .{
-            .id = @fromBackingInt(@as(u32, @intCast(idx))),
+            .id = proc_id,
+            .debug_name = dbg_name,
             .spec = spec,
             .stmts = stmts,
         };
         initialized_procs = idx + 1;
     }
 
-    const raw_locals = store.getLocals();
-    const locals = try allocator.alloc(LocalEntry, raw_locals.len);
+    const local_count = store.localCount();
+    const locals = try allocator.alloc(LocalEntry, local_count);
     errdefer allocator.free(locals);
-    for (0..raw_locals.len) |idx| {
+    for (0..local_count) |idx| {
         const lid: LIR.LocalId = @fromBackingInt(@as(u32, @intCast(idx)));
         locals[idx] = .{ .id = lid, .local = store.getLocal(lid) };
     }
@@ -320,27 +342,140 @@ pub fn emitProgram(
 pub fn emitProgramToStream(
     stream: *observe.Stream,
     point: []const u8,
+    meta: observe.Meta,
     label: []const u8,
     result: *const Program.Result,
 ) Allocator.Error!void {
     var owned = try buildProgramSnapshot(stream.allocator, label, result);
     defer owned.deinit();
     const ctx: LirContext = .{ .store = &result.store };
-    try stream.emit(point, &ctx, ProgramSnapshot, owned.snapshot);
+    try stream.emitWithMeta(point, meta, &ctx, ProgramSnapshot, owned.snapshot);
 }
 
 /// Append a `Program.Result` observation to the `ROC_OBSERVE` file sink if enabled.
 pub fn emitProgramToFileSink(
     allocator: Allocator,
     point: []const u8,
+    meta: observe.Meta,
     label: []const u8,
     result: *const Program.Result,
 ) Allocator.Error!void {
-    if (!observe.fileSinkEnabled()) return;
+    if (!observe.fileSinkEnabledFor(point)) return;
     var owned = try buildProgramSnapshot(allocator, label, result);
     defer owned.deinit();
     const ctx: LirContext = .{ .store = &result.store };
-    try observe.emitToFileSink(allocator, point, &ctx, ProgramSnapshot, owned.snapshot);
+    try observe.emitToFileSink(allocator, point, meta, &ctx, ProgramSnapshot, owned.snapshot);
+}
+
+fn collectLocalsAndLayouts(
+    allocator: Allocator,
+    store: *const LirStore,
+    layout_store: *const layout_mod.Store,
+) Allocator.Error!struct { locals: []LocalEntry, layouts: []LayoutEntry } {
+    const local_count = store.localCount();
+    const locals = try allocator.alloc(LocalEntry, local_count);
+    errdefer allocator.free(locals);
+    for (0..local_count) |idx| {
+        const lid: LIR.LocalId = @fromBackingInt(@as(u32, @intCast(idx)));
+        locals[idx] = .{ .id = lid, .local = store.getLocal(lid) };
+    }
+
+    const layout_count = layout_store.layoutCount();
+    const layouts = try allocator.alloc(LayoutEntry, layout_count);
+    errdefer allocator.free(layouts);
+    for (0..layout_count) |idx| {
+        const lid: layout_mod.Idx = @fromBackingInt(@as(u28, @intCast(idx)));
+        const l = layout_store.getLayout(lid);
+        layouts[idx] = .{
+            .id = lid,
+            .tag = l.tag,
+            .contains_refcounted = layout_store.layoutContainsRefcounted(l),
+        };
+    }
+    return .{ .locals = locals, .layouts = layouts };
+}
+
+/// Capture and pre-encode the reachable statements of `entry` before an
+/// in-place pass rewrite so mutated out-of-line rows cannot corrupt `before`.
+pub fn encodeReachableStmts(
+    allocator: Allocator,
+    store: *const LirStore,
+    entry: LIR.CFStmtId,
+    out: *std.ArrayList(u8),
+) Allocator.Error!observe.PreEncoded([]const StmtEntry) {
+    const stmts = try collectReachableStmts(allocator, store, entry);
+    defer allocator.free(stmts);
+    const ctx: LirContext = .{ .store = store };
+    return observe.preEncode(allocator, &ctx, []const StmtEntry, stmts, out);
+}
+
+/// Append a `lir.pass` pre/post procedure rewrite observation to `ROC_OBSERVE` if enabled.
+pub fn emitPassPairToFileSink(
+    allocator: Allocator,
+    meta: observe.Meta,
+    pass_name: []const u8,
+    proc_id: LIR.LirProcSpecId,
+    debug_name: ?[]const u8,
+    store: *const LirStore,
+    layout_store: *const layout_mod.Store,
+    before: observe.PreEncoded([]const StmtEntry),
+    after: observe.PreEncoded([]const StmtEntry),
+) Allocator.Error!void {
+    if (!observe.fileSinkEnabledFor("lir.pass")) return;
+    const tables = try collectLocalsAndLayouts(allocator, store, layout_store);
+    defer allocator.free(tables.locals);
+    defer allocator.free(tables.layouts);
+
+    const spec = store.getProcSpecImmediate(proc_id);
+    const dbg_name: ?observe.Str = if (debug_name orelse store.procDebugName(proc_id)) |name| .{ .bytes = name } else null;
+    const event: PassPairEvent = .{
+        .pass_name = .{ .bytes = pass_name },
+        .proc_id = proc_id,
+        .debug_name = dbg_name,
+        .args = spec.args,
+        .ret_layout = spec.ret_layout,
+        .before = before,
+        .after = after,
+        .locals = tables.locals,
+        .layouts = tables.layouts,
+    };
+    const ctx: LirContext = .{ .store = store };
+    try observe.emitToFileSink(allocator, "lir.pass", meta, &ctx, PassPairEvent, event);
+}
+
+/// Append a `range.round` before/after rewrite observation to `ROC_OBSERVE` if enabled.
+pub fn emitRangeRoundToFileSink(
+    allocator: Allocator,
+    meta: observe.Meta,
+    proc_id: LIR.LirProcSpecId,
+    round: u32,
+    rewrites: u32,
+    store: *const LirStore,
+    layout_store: *const layout_mod.Store,
+    before: observe.PreEncoded([]const StmtEntry),
+    after: observe.PreEncoded([]const StmtEntry),
+) Allocator.Error!void {
+    if (!observe.fileSinkEnabledFor("range.round")) return;
+    const tables = try collectLocalsAndLayouts(allocator, store, layout_store);
+    defer allocator.free(tables.locals);
+    defer allocator.free(tables.layouts);
+
+    const spec = store.getProcSpecImmediate(proc_id);
+    const dbg_name: ?observe.Str = if (store.procDebugName(proc_id)) |name| .{ .bytes = name } else null;
+    const event: RangeRoundEvent = .{
+        .proc_id = proc_id,
+        .debug_name = dbg_name,
+        .args = spec.args,
+        .ret_layout = spec.ret_layout,
+        .round = round,
+        .rewrites = rewrites,
+        .before = before,
+        .after = after,
+        .locals = tables.locals,
+        .layouts = tables.layouts,
+    };
+    const ctx: LirContext = .{ .store = store };
+    try observe.emitToFileSink(allocator, "range.round", meta, &ctx, RangeRoundEvent, event);
 }
 
 test "observe.emitProgram reflects real LIR CFStmt, StmtRowId extras, spans, and ProcSpec with zero variant switches" {

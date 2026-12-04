@@ -40,6 +40,66 @@ pub const Bytes = struct {
     bytes: []const u8,
 };
 
+/// Pre-serialized value of type `T`, captured before an in-place store
+/// mutation and embedded transparently into a later event with `T`'s schema.
+pub fn PreEncoded(comptime T: type) type {
+    return struct {
+        /// Underlying schema type represented by `bytes`.
+        pub const structural_pre_encoded_payload = T;
+        bytes: []const u8,
+    };
+}
+
+/// Serialize `value: T` into `out` using `ctx` so the encoded snapshot can be
+/// embedded later as `PreEncoded(T)` without reading mutated store rows.
+pub fn preEncode(
+    allocator: Allocator,
+    ctx: anytype,
+    comptime T: type,
+    value: T,
+    out: *std.ArrayList(u8),
+) Allocator.Error!PreEncoded(T) {
+    const start = out.items.len;
+    var emitter: DataEmitter(@TypeOf(ctx)) = .{ .allocator = allocator, .ctx = ctx, .out = out };
+    try emitter.emit(T, value);
+    return .{ .bytes = out.items[start..] };
+}
+
+/// Correlation metadata carried on every emitted observation frame.
+pub const Meta = struct {
+    run: u64 = 0,
+    stage: u32 = 0,
+};
+
+var next_run_id: std.atomic.Value(u64) = .init(0);
+var next_stage_id: std.atomic.Value(u32) = .init(0);
+var active_run_id: std.atomic.Value(u64) = .init(0);
+var active_stage_id: std.atomic.Value(u32) = .init(0);
+
+/// Allocate a fresh monotonic lowering-run identifier for correlating
+/// observations emitted across stages of one lowering.
+pub fn beginRun() u64 {
+    const id = next_run_id.fetchAdd(1, .monotonic) + 1;
+    active_run_id.store(id, .monotonic);
+    return id;
+}
+
+/// Allocate a fresh monotonic stage ordinal within a process.
+pub fn nextStage() u32 {
+    const id = next_stage_id.fetchAdd(1, .monotonic) + 1;
+    active_stage_id.store(id, .monotonic);
+    return id;
+}
+
+/// The most recent run and stage ordinals started in this process, for
+/// worker-lane events such as `lir.pass` and `range.round`.
+pub fn activeMeta() Meta {
+    return .{
+        .run = active_run_id.load(.monotonic),
+        .stage = active_stage_id.load(.monotonic),
+    };
+}
+
 /// Empty context for plain Zig types that need no storage resolution.
 pub const PlainContext = struct {};
 
@@ -65,6 +125,18 @@ pub const Stream = struct {
         comptime T: type,
         value: T,
     ) Allocator.Error!void {
+        return self.emitWithMeta(point, .{}, ctx, T, value);
+    }
+
+    /// Emit one observation with explicit correlation metadata (`Meta`).
+    pub fn emitWithMeta(
+        self: *Stream,
+        point: []const u8,
+        meta: Meta,
+        ctx: anytype,
+        comptime T: type,
+        value: T,
+    ) Allocator.Error!void {
         const Ctx = @TypeOf(ctx);
 
         var schema_buf: std.ArrayList(u8) = .empty;
@@ -86,7 +158,7 @@ pub const Stream = struct {
 
         try self.out.appendSlice(self.allocator, "(roc-obs 1\n  (point ");
         try writeQuotedString(self.allocator, &self.out, point);
-        try self.out.appendSlice(self.allocator, ")\n  (schema \"");
+        try self.out.print(self.allocator, ")\n  (meta (run {d}) (stage {d}))\n  (schema \"", .{ meta.run, meta.stage });
         try self.out.appendSlice(self.allocator, &hash_hex);
         try self.out.appendSlice(self.allocator, "\")\n  (data ");
 
@@ -96,13 +168,53 @@ pub const Stream = struct {
     }
 };
 
+/// Parsed `ROC_OBSERVE` specification: either `<path>` (observe all points) or
+/// `<filter>@<path>` where `<filter>` is a comma-separated list of exact point
+/// names or trailing-`*` prefixes (e.g. `lir.final,lifted.*@/tmp/out.obs`).
+pub const ObserveSpec = struct {
+    filter: ?[]const u8,
+    path: []const u8,
+
+    /// Parse a `ROC_OBSERVE` environment value into its optional point filter and path.
+    pub fn parse(raw: []const u8) ObserveSpec {
+        if (std.mem.findScalar(u8, raw, '@')) |at| {
+            return .{ .filter = raw[0..at], .path = raw[at + 1 ..] };
+        }
+        return .{ .filter = null, .path = raw };
+    }
+
+    /// Report whether `point` matches this specification's filter.
+    pub fn matches(self: ObserveSpec, point: []const u8) bool {
+        const filter = self.filter orelse return true;
+        if (filter.len == 0) return true;
+        var it = std.mem.splitScalar(u8, filter, ',');
+        while (it.next()) |pat| {
+            if (pat.len == 0) continue;
+            if (pat[pat.len - 1] == '*') {
+                if (std.mem.startsWith(u8, point, pat[0 .. pat.len - 1])) return true;
+            } else if (std.mem.eql(u8, point, pat)) {
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
 /// Whether `ROC_OBSERVE` file output is supported on this host (uses libc `open`).
 const file_sink_supported = builtin.os.tag != .windows;
 
-/// Whether the process-wide `ROC_OBSERVE` developer diagnostic is enabled.
+/// Whether the process-wide `ROC_OBSERVE` developer diagnostic is enabled for any point.
 pub fn fileSinkEnabled() bool {
     if (comptime !dev_diagnostics.available or !file_sink_supported) return false;
     return dev_diagnostics.get(.observe) != null;
+}
+
+/// Whether `ROC_OBSERVE` is enabled and its point filter matches `point`.
+pub fn fileSinkEnabledFor(point: []const u8) bool {
+    if (comptime !dev_diagnostics.available or !file_sink_supported) return false;
+    const raw = dev_diagnostics.get(.observe) orelse return false;
+    const spec = ObserveSpec.parse(raw);
+    return spec.path.len > 0 and spec.matches(point);
 }
 
 const file_sink_state = struct {
@@ -120,12 +232,15 @@ const file_sink_state = struct {
 pub fn emitToFileSink(
     allocator: Allocator,
     point: []const u8,
+    meta: Meta,
     ctx: anytype,
     comptime T: type,
     value: T,
 ) Allocator.Error!void {
     if (comptime !dev_diagnostics.available or !file_sink_supported) return;
-    const path = dev_diagnostics.get(.observe) orelse return;
+    const raw = dev_diagnostics.get(.observe) orelse return;
+    const spec = ObserveSpec.parse(raw);
+    if (spec.path.len == 0 or !spec.matches(point)) return;
     const Ctx = @TypeOf(ctx);
 
     var schema_buf: std.ArrayList(u8) = .empty;
@@ -155,7 +270,7 @@ pub fn emitToFileSink(
     }
     try record.appendSlice(allocator, "(roc-obs 1\n  (point ");
     try writeQuotedString(allocator, &record, point);
-    try record.appendSlice(allocator, ")\n  (schema \"");
+    try record.print(allocator, ")\n  (meta (run {d}) (stage {d}))\n  (schema \"", .{ meta.run, meta.stage });
     try record.appendSlice(allocator, &hash_hex);
     try record.appendSlice(allocator, "\")\n  (data ");
 
@@ -163,7 +278,7 @@ pub fn emitToFileSink(
     try emitter.emit(T, value);
     try record.appendSlice(allocator, ")\n)\n");
 
-    appendBytesToFile(path, record.items);
+    appendBytesToFile(spec.path, record.items);
 }
 
 fn appendBytesToFile(path: []const u8, bytes: []const u8) void {
@@ -241,6 +356,13 @@ fn compactOptionalPayload(comptime T: type) ?type {
     return collections.CompactOptionalPayload(T);
 }
 
+fn preEncodedPayload(comptime T: type) ?type {
+    if (@typeInfo(T) == .@"struct" and @hasDecl(T, "structural_pre_encoded_payload")) {
+        return T.structural_pre_encoded_payload;
+    }
+    return null;
+}
+
 fn isByteSlice(comptime T: type) bool {
     const info = @typeInfo(T);
     return info == .pointer and info.pointer.size == .slice and info.pointer.child == u8;
@@ -257,6 +379,7 @@ fn isByteArray(comptime T: type) bool {
 /// `schema-hash` stays stable across unrelated source edits and builds.
 fn isNamedSchemaType(comptime Ctx: type, comptime T: type) bool {
     if (T == Str or T == Bytes) return false;
+    if (preEncodedPayload(T) != null) return false;
     if (mappedType(Ctx, T) != null) return false;
     if (compactOptionalPayload(T) != null) return false;
     return switch (@typeInfo(T)) {
@@ -282,6 +405,9 @@ fn SchemaCollector(comptime Ctx: type) type {
         fn ensureType(self: *Self, comptime T: type) Allocator.Error!void {
             @setEvalBranchQuota(200_000);
             if (comptime T == Str or T == Bytes) return;
+            if (comptime preEncodedPayload(T)) |Payload| {
+                return self.ensureType(Payload);
+            }
             if (comptime mappedType(Ctx, T)) |Mapped| {
                 return self.ensureType(Mapped);
             }
@@ -406,6 +532,9 @@ fn SchemaCollector(comptime Ctx: type) type {
         fn writeTypeRef(self: *Self, comptime T: type) Allocator.Error!void {
             if (comptime T == Str) return self.out.appendSlice(self.allocator, "str");
             if (comptime T == Bytes) return self.out.appendSlice(self.allocator, "bytes");
+            if (comptime preEncodedPayload(T)) |Payload| {
+                return self.writeTypeRef(Payload);
+            }
             if (comptime mappedType(Ctx, T)) |Mapped| {
                 return self.writeTypeRef(Mapped);
             }
@@ -488,6 +617,9 @@ pub fn DataEmitter(comptime Ctx: type) type {
             @setEvalBranchQuota(200_000);
             if (comptime T == Str) return self.emitStr(value.bytes);
             if (comptime T == Bytes) return self.emitBytes(value.bytes);
+            if (comptime preEncodedPayload(T) != null) {
+                return self.out.appendSlice(self.allocator, value.bytes);
+            }
             if (comptime mappedType(Ctx, T) != null) {
                 return self.ctx.emitMapped(T, value, self);
             }
@@ -648,6 +780,55 @@ test "structural_observe Stream emits each schema once per unique hash" {
 
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, stream.out.items, "(roc-schema 1"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, stream.out.items, "(roc-obs 1"));
+}
+
+test "ObserveSpec parses optional point filter and matches exact and prefix patterns" {
+    const all = ObserveSpec.parse("/tmp/all.obs");
+    try std.testing.expect(all.filter == null);
+    try std.testing.expectEqualStrings("/tmp/all.obs", all.path);
+    try std.testing.expect(all.matches("lir.final"));
+    try std.testing.expect(all.matches("lifted.after_lift"));
+
+    const filtered = ObserveSpec.parse("lir.final,lifted.*@/tmp/sub.obs");
+    try std.testing.expectEqualStrings("/tmp/sub.obs", filtered.path);
+    try std.testing.expect(filtered.matches("lir.final"));
+    try std.testing.expect(filtered.matches("lifted.after_lift"));
+    try std.testing.expect(filtered.matches("lifted.after_spec_constr"));
+    try std.testing.expect(!filtered.matches("lir.pass"));
+    try std.testing.expect(!filtered.matches("range.round"));
+}
+
+test "PreEncoded preserves schema identity while freezing pre-mutation snapshots" {
+    const allocator = std.testing.allocator;
+    const Direct = struct { before: []const u32, after: []const u32 };
+    const Frozen = struct { before: PreEncoded([]const u32), after: PreEncoded([]const u32) };
+
+    var before_buf: std.ArrayList(u8) = .empty;
+    defer before_buf.deinit(allocator);
+    var after_buf: std.ArrayList(u8) = .empty;
+    defer after_buf.deinit(allocator);
+    var values = [_]u32{ 1, 2, 3 };
+    const before = try preEncode(allocator, PlainContext{}, []const u32, &values, &before_buf);
+    values[1] = 99;
+    const after = try preEncode(allocator, PlainContext{}, []const u32, &values, &after_buf);
+
+    var direct_schema: std.ArrayList(u8) = .empty;
+    defer direct_schema.deinit(allocator);
+    try writeSchemaDefs(allocator, PlainContext, Direct, &direct_schema);
+
+    var frozen_schema: std.ArrayList(u8) = .empty;
+    defer frozen_schema.deinit(allocator);
+    try writeSchemaDefs(allocator, PlainContext, Frozen, &frozen_schema);
+
+    try std.testing.expect(std.mem.find(u8, frozen_schema.items, "PreEncoded(") == null);
+    try std.testing.expect(std.mem.find(u8, frozen_schema.items, "(field \"before\" (list u32))") != null);
+    try std.testing.expect(std.mem.find(u8, direct_schema.items, "(field \"before\" (list u32))") != null);
+
+    var frame: std.ArrayList(u8) = .empty;
+    defer frame.deinit(allocator);
+    try emitFrame(allocator, "test.freeze", PlainContext{}, Frozen, .{ .before = before, .after = after }, &frame);
+    try std.testing.expect(std.mem.find(u8, frame.items, "(before (1 2 3))") != null);
+    try std.testing.expect(std.mem.find(u8, frame.items, "(after (1 99 3))") != null);
 }
 
 test "structural_observe context maps storage spans inline and detects schema evolution via schema-hash" {
