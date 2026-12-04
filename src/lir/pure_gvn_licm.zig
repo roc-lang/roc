@@ -6670,7 +6670,72 @@ fn runPostArcScalarPipelineProc(
         total_rewrites += try elimDeadPureScalarCyclesProc(store, layouts, proc_id, allocator);
     }
     try eliminateRedundantListReserves(store, proc_id, allocator);
+    if (total_rewrites > 0) {
+        try rebuildProcJoinPoints(allocator, store, proc_id);
+    }
     return total_rewrites;
+}
+
+/// Rebuild `LirProcSpec.join_points` from live `.join` statements reachable from
+/// `proc_id`'s body so post-ARC rewrites (`sinkPureStrBytePastJoinProc`,
+/// `scalarizePureStructJoinParamsProc`, edge rewrites) keep `join_points` in exact
+/// lockstep with every `CFStmt.join.body` and `CFStmt.join.params`.
+fn rebuildProcJoinPoints(
+    allocator: Allocator,
+    store: *LirStore,
+    proc_id: LIR.LirProcSpecId,
+) Allocator.Error!void {
+    const root = store.getProcSpecImmediate(proc_id).body.get() orelse {
+        store.getProcSpecPtr(proc_id).join_points = LIR.JoinPointSpan.empty();
+        return;
+    };
+    var seen = collections.DenseMap(LIR.CFStmtId, void).init(allocator);
+    defer seen.deinit();
+    var work = std.ArrayList(LIR.CFStmtId).empty;
+    defer work.deinit(allocator);
+    var joins = std.ArrayList(LIR.JoinPoint).empty;
+    defer joins.deinit(allocator);
+
+    try seen.put(root, {});
+    try work.append(allocator, root);
+    const PushCtx = struct {
+        seen: *collections.DenseMap(LIR.CFStmtId, void),
+        work: *std.ArrayList(LIR.CFStmtId),
+        allocator: Allocator,
+        err: ?Allocator.Error = null,
+        fn visit(self: *@This(), succ: LIR.CFStmtId) void {
+            if (self.err != null) return;
+            const gop = self.seen.getOrPut(succ) catch |e| {
+                self.err = e;
+                return;
+            };
+            if (!gop.found_existing) {
+                self.work.append(self.allocator, succ) catch |e| {
+                    self.err = e;
+                };
+            }
+        }
+    };
+    while (work.pop()) |sid| {
+        const sp = store.getCFStmtImmediate(sid);
+        if (sp.* == .join) {
+            try joins.append(allocator, .{ .id = sp.join.id, .params = sp.join.params, .body = sp.join.body });
+        }
+        var pctx: PushCtx = .{ .seen = &seen, .work = &work, .allocator = allocator };
+        body_clone.forEachSuccessor(store, sp, .{ .switch_edges = .arms_only, .join_body = true }, &pctx, PushCtx.visit);
+        if (pctx.err) |e| return e;
+    }
+    if (joins.items.len == 0) {
+        store.getProcSpecPtr(proc_id).join_points = LIR.JoinPointSpan.empty();
+        return;
+    }
+    std.mem.sort(LIR.JoinPoint, joins.items, {}, struct {
+        fn lt(_: void, a: LIR.JoinPoint, b: LIR.JoinPoint) bool {
+            return @backingInt(a.id) < @backingInt(b.id);
+        }
+    }.lt);
+    const span = try store.addJoinPointSpan(joins.items);
+    store.getProcSpecPtr(proc_id).join_points = span;
 }
 
 /// Z3-proven (`verify_peepholes.py` #121) post-ARC specialization of non-unique

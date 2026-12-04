@@ -4380,3 +4380,158 @@ test "Stage 2B.1b: real Roc F64 and F32 elementwise maps auto-vectorize and floa
         }
     }
 }
+
+test "Stage 2B.1c: real Roc 2D affine F64 i-k-j matmul auto-vectorizes and matches across all backends" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const expr_source =
+        \\{
+        \\    matmul_ikj : List(F64), List(F64), U64 -> F64
+        \\    matmul_ikj = |a, b, n| {
+        \\        nn = n * n
+        \\        var $c = List.repeat(0.0.F64, nn)
+        \\        var $i = 0.U64
+        \\        while $i < n {
+        \\            row_c = $i * n
+        \\            var $k = 0.U64
+        \\            while $k < n {
+        \\                a_ik = match List.get(a, row_c + $k) { Ok(v) => v, Err(_) => 0.0.F64 }
+        \\                row_b = $k * n
+        \\                if row_c + n <= List.len($c) and row_b + n <= List.len(b) {
+        \\                    var $j = 0.U64
+        \\                    while $j < n {
+        \\                        cv = match List.get($c, row_c + $j) { Ok(v) => v, Err(_) => 0.0.F64 }
+        \\                        bv = match List.get(b, row_b + $j) { Ok(v) => v, Err(_) => 0.0.F64 }
+        \\                        $c = match List.set($c, row_c + $j, cv + a_ik * bv) { Ok(nc) => nc, Err(_) => $c }
+        \\                        $j = $j + 1
+        \\                    }
+        \\                }
+        \\                $k = $k + 1
+        \\            }
+        \\            $i = $i + 1
+        \\        }
+        \\        var $acc = 0.0.F64
+        \\        var $m = 0.U64
+        \\        len_c = List.len($c)
+        \\        while $m < len_c {
+        \\            v = match List.get($c, $m) { Ok(x) => x, Err(_) => 0.0.F64 }
+        \\            $acc = $acc + v
+        \\            $m = $m + 1
+        \\        }
+        \\        $acc
+        \\    }
+        \\
+        \\    n = {
+        \\        dbg 7.U64
+        \\        7.U64
+        \\    }
+        \\    nn = n * n
+        \\    var $a = List.with_capacity(nn)
+        \\    var $b = List.with_capacity(nn)
+        \\    var $t = 0.U64
+        \\    while $t < nn {
+        \\        $a = List.append($a, ($t.to_f64() - 11.0.F64) * 0.25.F64)
+        \\        $b = List.append($b, ($t.to_f64() - 17.0.F64) * 0.125.F64)
+        \\        $t = $t + 1
+        \\    }
+        \\    matmul_ikj($a, $b, n)
+        \\}
+    ;
+
+    var baseline = try compileInspectedProgramWithOptions(allocator, io, .expr, expr_source, &.{}, .{
+        .prove_ranges = true,
+        .inline_mode = .wrappers_and_small,
+        .enable_loop_interchange = false,
+        .enable_loop_vectorize = false,
+        .native_opt_flags = true,
+        .wasm = .skip,
+    });
+    defer baseline.deinit(allocator);
+    try std.testing.expect(!try parsedResourcesHaveErrorDiagnostics(allocator, &baseline.resources));
+
+    var vec_prog = try compileInspectedProgramWithOptions(allocator, io, .expr, expr_source, &.{}, .{
+        .prove_ranges = true,
+        .inline_mode = .wrappers_and_small,
+        .enable_loop_interchange = true,
+        .enable_loop_vectorize = true,
+        .enable_scoped_arenas = true,
+        .sink_pure = true,
+        .native_opt_flags = true,
+        .wasm = .lower,
+    });
+    defer vec_prog.deinit(allocator);
+    try std.testing.expect(!try parsedResourcesHaveErrorDiagnostics(allocator, &vec_prog.resources));
+
+    const vec_store = &vec_prog.lowered.view.store;
+    var saw_simd_load = false;
+    var saw_simd_store = false;
+    var saw_fmul = false;
+    var saw_fadd = false;
+    for (0..vec_store.cfStmtCount()) |idx| {
+        const stmt = vec_store.getCFStmt(@fromBackingInt(@as(u32, @intCast(idx))));
+        if (stmt == .assign_low_level) {
+            const op = stmt.assign_low_level.op;
+            if (op == .simd_load_16_unchecked) {
+                saw_simd_load = true;
+            } else if (op == .simd_store_16_in_place_unchecked) {
+                saw_simd_store = true;
+            } else if (op == .simd_fmul) {
+                saw_fmul = true;
+            } else if (op == .simd_fadd) {
+                saw_fadd = true;
+            }
+        }
+    }
+    try std.testing.expect(saw_simd_load);
+    try std.testing.expect(saw_simd_store);
+    try std.testing.expect(saw_fmul);
+    try std.testing.expect(saw_fadd);
+
+    const runProgram = struct {
+        fn exec(
+            alloc: Allocator,
+            comptime backend_kind: InspectedRun.Backend,
+            lowered: *const LoweredProgram,
+        ) (Error || error{TestUnexpectedResult})![]u8 {
+            const program: InspectedRun.Program = .{
+                .store = &lowered.view.store,
+                .layouts = &lowered.view.layouts,
+                .erased_capture_prefix = 0,
+                .main_proc = lowered.mainProc(),
+                .static_data = lowered.view.static_data,
+                .static_data_value_count = lowered.view.static_data_value_count,
+            };
+            var res = try InspectedRun.run(alloc, backend_kind, program, if (backend_kind == .interpreter) .reject else {});
+            defer res.deinit(alloc);
+            return switch (res.outcome) {
+                .returned => |bytes| try alloc.dupe(u8, bytes),
+                .crashed => return error.TestUnexpectedResult,
+            };
+        }
+    }.exec;
+
+    const expected = try runProgram(allocator, .interpreter, &baseline.lowered);
+    defer allocator.free(expected);
+
+    {
+        const actual = try runProgram(allocator, .interpreter, &vec_prog.lowered);
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+    if (backend.host_lir_codegen_available) {
+        const actual = try runProgram(allocator, .dev, &vec_prog.lowered);
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+    {
+        const actual = try runProgram(allocator, .wasm, &vec_prog.wasm_lowered.?);
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+    if (builtin.target.os.tag != .freestanding) {
+        const actual = try runProgram(allocator, .llvm, &vec_prog.lowered);
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+}

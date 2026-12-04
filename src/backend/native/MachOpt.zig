@@ -5306,140 +5306,155 @@ fn hoistLoopInvariants(allocator: Allocator, func: *MachIR.Func) Allocator.Error
             @memset(reaches_loop, false);
             bfs_queue.clearRetainingCapacity();
             var loop_has_call = false;
+            var loop_has_mem_write = false;
             for (sched.block_order) |bid| {
                 if (in_this_loop[bid.index()]) {
                     reaches_loop[bid.index()] = true;
                     try bfs_queue.append(allocator, @intCast(bid.index()));
                     for (func.blocks.items[bid.index()].insts.items) |inst| {
-                        if (inst.operands().is_call) {
-                            loop_has_call = true;
-                            break;
+                        if (inst.operands().is_call) loop_has_call = true;
+                        if (inst.writesMemory()) loop_has_mem_write = true;
+                    }
+                    if (func.blocks.items[bid.index()].term == .tail_call) {
+                        loop_has_call = true;
+                        loop_has_mem_write = true;
+                    }
+                }
+            }
+            if (!loop_has_call and !loop_has_mem_write) {
+                // A loop with zero calls and zero memory writes cannot mutate any
+                // stack slot on any path, so every `load_stack` in `L` is invariant.
+                @memset(slot_unsafe, false);
+            } else {
+                var q_head: usize = 0;
+                while (q_head < bfs_queue.items.len) : (q_head += 1) {
+                    const cur = bfs_queue.items[q_head];
+                    for (preds[pred_offs[cur]..pred_offs[cur + 1]]) |p_idx| {
+                        if (!reaches_loop[p_idx]) {
+                            reaches_loop[p_idx] = true;
+                            try bfs_queue.append(allocator, p_idx);
                         }
                     }
                 }
-            }
-            var q_head: usize = 0;
-            while (q_head < bfs_queue.items.len) : (q_head += 1) {
-                const cur = bfs_queue.items[q_head];
-                for (preds[pred_offs[cur]..pred_offs[cur + 1]]) |p_idx| {
-                    if (!reaches_loop[p_idx]) {
-                        reaches_loop[p_idx] = true;
-                        try bfs_queue.append(allocator, p_idx);
-                    }
-                }
-            }
 
-            // Track VRegs derived from `stack_addr` (for call-free loop alias precision).
-            const vr_slot = try allocator.alloc(i32, vreg_count);
-            defer allocator.free(vr_slot);
-            @memset(vr_slot, -1); // -1 = none, >=0 = slot index, -2 = unknown/multiple
-            if (!loop_has_call) {
-                while (true) {
-                    var ch = false;
-                    for (sched.block_order) |bid| {
-                        if (!reaches_loop[bid.index()]) continue;
-                        for (func.blocks.items[bid.index()].insts.items) |inst| {
-                            if (inst == .stack_addr) {
-                                const di = inst.stack_addr.dst.index();
-                                if (di >= vreg_count) continue;
-                                const sid: i32 = if (func.stackSlotContaining(inst.stack_addr.slot_offset)) |si| @intCast(si) else -2;
-                                const next: i32 = if (vr_slot[di] == -1) sid else if (vr_slot[di] == sid) sid else -2;
-                                if (vr_slot[di] != next) {
-                                    vr_slot[di] = next;
-                                    ch = true;
-                                }
-                            } else {
-                                const ops = inst.operands();
-                                if (ops.def_count == 0) continue;
-                                var src_sid: i32 = -1;
-                                for (ops.useSlice()) |u| {
-                                    if (u.index() < vreg_count and vr_slot[u.index()] != -1) {
-                                        const us = vr_slot[u.index()];
-                                        src_sid = if (src_sid == -1) us else if (src_sid == us) us else -2;
+                // Track VRegs derived from `stack_addr` (for call-free loop alias precision).
+                const vr_slot = try allocator.alloc(i32, vreg_count);
+                defer allocator.free(vr_slot);
+                @memset(vr_slot, -1); // -1 = none, >=0 = slot index, -2 = unknown/multiple
+                if (!loop_has_call) {
+                    while (true) {
+                        var ch = false;
+                        for (sched.block_order) |bid| {
+                            if (!reaches_loop[bid.index()]) continue;
+                            for (func.blocks.items[bid.index()].insts.items) |inst| {
+                                if (inst == .stack_addr) {
+                                    const di = inst.stack_addr.dst.index();
+                                    if (di >= vreg_count) continue;
+                                    const sid: i32 = if (func.stackSlotContaining(inst.stack_addr.slot_offset)) |si| @intCast(si) else -2;
+                                    const next: i32 = if (vr_slot[di] == -1) sid else if (vr_slot[di] == sid) sid else -2;
+                                    if (vr_slot[di] != next) {
+                                        vr_slot[di] = next;
+                                        ch = true;
                                     }
-                                }
-                                if (src_sid != -1) {
-                                    for (ops.defSlice()) |d| {
-                                        const di = d.index();
-                                        if (di >= vreg_count) continue;
-                                        const next: i32 = if (vr_slot[di] == -1) src_sid else if (vr_slot[di] == src_sid) src_sid else -2;
-                                        if (vr_slot[di] != next) {
-                                            vr_slot[di] = next;
-                                            ch = true;
+                                } else if (inst == .load_mem or inst == .load_mem_idx or inst == .load64 or inst == .load_stack or inst == .vload128) {
+                                    // Loading a value FROM a stack-derived pointer reads the slot's
+                                    // data, not its address (any slot whose address was stored into
+                                    // memory is already marked unsafe by `stored_val` below).
+                                } else {
+                                    const ops = inst.operands();
+                                    if (ops.def_count == 0) continue;
+                                    var src_sid: i32 = -1;
+                                    for (ops.useSlice()) |u| {
+                                        if (u.index() < vreg_count and vr_slot[u.index()] != -1) {
+                                            const us = vr_slot[u.index()];
+                                            src_sid = if (src_sid == -1) us else if (src_sid == us) us else -2;
+                                        }
+                                    }
+                                    if (src_sid != -1) {
+                                        for (ops.defSlice()) |d| {
+                                            const di = d.index();
+                                            if (di >= vreg_count) continue;
+                                            const next: i32 = if (vr_slot[di] == -1) src_sid else if (vr_slot[di] == src_sid) src_sid else -2;
+                                            if (vr_slot[di] != next) {
+                                                vr_slot[di] = next;
+                                                ch = true;
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
+                        if (!ch) break;
                     }
-                    if (!ch) break;
                 }
-            }
 
-            @memset(slot_unsafe, false);
-            for (sched.block_order) |bid| {
-                const b_in = in_this_loop[bid.index()];
-                const b_reach = reaches_loop[bid.index()];
-                if (!b_reach) continue;
-                for (func.blocks.items[bid.index()].insts.items) |inst| {
-                    if (inst == .stack_addr) {
-                        if (loop_has_call or b_in) {
-                            if (func.stackSlotContaining(inst.stack_addr.slot_offset)) |si| {
+                @memset(slot_unsafe, false);
+                for (sched.block_order) |bid| {
+                    const b_in = in_this_loop[bid.index()];
+                    const b_reach = reaches_loop[bid.index()];
+                    if (!b_reach) continue;
+                    for (func.blocks.items[bid.index()].insts.items) |inst| {
+                        if (inst == .stack_addr) {
+                            if (loop_has_call or b_in) {
+                                if (func.stackSlotContaining(inst.stack_addr.slot_offset)) |si| {
+                                    slot_unsafe[si] = true;
+                                } else {
+                                    @memset(slot_unsafe, true);
+                                }
+                            }
+                        } else if (inst == .call_direct and inst.call_direct.stack_args_word_count > 0) {
+                            if (func.stackSlotContaining(inst.call_direct.stack_args_slot_offset)) |si| {
+                                slot_unsafe[si] = true;
+                            } else {
+                                @memset(slot_unsafe, true);
+                            }
+                        } else if (b_in and inst == .store_stack) {
+                            const st = inst.store_stack;
+                            if (func.stackSlotContaining(st.slot_offset)) |si| {
                                 slot_unsafe[si] = true;
                             } else {
                                 @memset(slot_unsafe, true);
                             }
                         }
-                    } else if (inst == .call_direct and inst.call_direct.stack_args_word_count > 0) {
-                        if (func.stackSlotContaining(inst.call_direct.stack_args_slot_offset)) |si| {
-                            slot_unsafe[si] = true;
-                        } else {
-                            @memset(slot_unsafe, true);
-                        }
-                    } else if (b_in and inst == .store_stack) {
-                        const st = inst.store_stack;
-                        if (func.stackSlotContaining(st.slot_offset)) |si| {
-                            slot_unsafe[si] = true;
-                        } else {
-                            @memset(slot_unsafe, true);
-                        }
-                    }
-                    if (!loop_has_call) {
-                        // Mark slot unsafe if any stack-derived pointer is stored as a value to memory
-                        // (before or inside `L`) OR used by ANY instruction inside `L`.
-                        const stored_val: ?MachIR.VReg = if (inst == .store_mem)
-                            inst.store_mem.value
-                        else if (inst == .store_mem_idx)
-                            inst.store_mem_idx.value
-                        else if (inst == .store64)
-                            inst.store64.value
-                        else if (inst == .store_stack)
-                            inst.store_stack.value
-                        else
-                            null;
-                        if (stored_val) |sv| {
-                            if (sv.index() < vreg_count and vr_slot[sv.index()] != -1) {
-                                const sid = vr_slot[sv.index()];
-                                if (sid >= 0) slot_unsafe[@intCast(sid)] = true else @memset(slot_unsafe, true);
-                            }
-                        }
-                        if (b_in) {
-                            for (inst.operands().useSlice()) |u| {
-                                if (u.index() < vreg_count and vr_slot[u.index()] != -1) {
-                                    const sid = vr_slot[u.index()];
+                        if (!loop_has_call) {
+                            // Mark slot unsafe if any stack-derived pointer is stored as a value to memory
+                            // (before or inside `L`) OR used by ANY instruction inside `L`.
+                            const stored_val: ?MachIR.VReg = if (inst == .store_mem)
+                                inst.store_mem.value
+                            else if (inst == .store_mem_idx)
+                                inst.store_mem_idx.value
+                            else if (inst == .store64)
+                                inst.store64.value
+                            else if (inst == .store_stack)
+                                inst.store_stack.value
+                            else if (inst == .vstore128)
+                                inst.vstore128.value
+                            else
+                                null;
+                            if (stored_val) |sv| {
+                                if (sv.index() < vreg_count and vr_slot[sv.index()] != -1) {
+                                    const sid = vr_slot[sv.index()];
                                     if (sid >= 0) slot_unsafe[@intCast(sid)] = true else @memset(slot_unsafe, true);
+                                }
+                            }
+                            if (b_in) {
+                                for (inst.operands().useSlice()) |u| {
+                                    if (u.index() < vreg_count and vr_slot[u.index()] != -1) {
+                                        const sid = vr_slot[u.index()];
+                                        if (sid >= 0) slot_unsafe[@intCast(sid)] = true else @memset(slot_unsafe, true);
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                if (func.blocks.items[bid.index()].term == .tail_call) {
-                    const tc = func.blocks.items[bid.index()].term.tail_call;
-                    if (tc.copy_bytes > 0) {
-                        if (func.stackSlotContaining(tc.staging_slot_offset)) |si| {
-                            slot_unsafe[si] = true;
-                        } else {
-                            @memset(slot_unsafe, true);
+                    if (func.blocks.items[bid.index()].term == .tail_call) {
+                        const tc = func.blocks.items[bid.index()].term.tail_call;
+                        if (tc.copy_bytes > 0) {
+                            if (func.stackSlotContaining(tc.staging_slot_offset)) |si| {
+                                slot_unsafe[si] = true;
+                            } else {
+                                @memset(slot_unsafe, true);
+                            }
                         }
                     }
                 }
@@ -8909,23 +8924,36 @@ fn hoistLoopBoundsChecks(allocator: Allocator, func: *MachIR.Func) Allocator.Err
             }
         }
 
-        // Z3 #312: Also detect affine `idx = uadd_trap(base, iv)` (or `add_wrap(base, iv)`) where `base`
-        // is loop-invariant and `idx` is bounds-checked against loop-invariant `len`s (e.g. `dijkstra_512`
-        // 8-iter relax loop `u * 8 + e < adj_to.len` / `adj_w.len`!).
+        // Z3 #312: Also detect all affine `idx = uadd_trap(base, iv)` (or `add_wrap(base, iv)`) where
+        // `base` is loop-invariant and `idx` is bounds-checked against loop-invariant `len`s
+        // (e.g. `matmul_f64` `row_a + k < len(a)` AND `row_b + k < len(bt)`, `dijkstra_512` `u*8 + e`).
         const AffineSpec = struct {
             base: MachIR.VReg,
             idx: MachIR.VReg,
+            def_bi: usize,
+            def_ii: usize,
             lens: [4]MachIR.VReg = undefined,
             len_count: usize = 0,
+
+            fn dominatesInst(self: @This(), loop_hdr: usize, use_bi: usize, use_ii: usize) bool {
+                return (use_bi == self.def_bi and use_ii > self.def_ii) or
+                    (self.def_bi == loop_hdr and use_bi != loop_hdr);
+            }
+
+            fn dominatesTerm(self: @This(), loop_hdr: usize, use_bi: usize) bool {
+                return use_bi == self.def_bi or (self.def_bi == loop_hdr and use_bi != loop_hdr);
+            }
         };
-        var affine_spec: ?AffineSpec = null;
+        const max_affine_specs = 8;
+        var affine_specs: [max_affine_specs]AffineSpec = undefined;
+        var affine_spec_count: usize = 0;
         if (!lg.is_le) {
             for (loop_blocks[0..loop_count]) |lbi| {
                 if (!iv_clean[lbi]) continue;
                 const b = &func.blocks.items[lbi];
                 var iv_mod_here = false;
-                for (b.insts.items) |inst| {
-                    if (!iv_mod_here and (inst == .uadd_trap or inst == .add_wrap)) {
+                for (b.insts.items, 0..) |inst, def_ii| {
+                    if (!iv_mod_here and affine_spec_count < max_affine_specs and (inst == .uadd_trap or inst == .add_wrap)) {
                         const dst = if (inst == .uadd_trap) inst.uadd_trap.dst else inst.add_wrap.dst;
                         const lhs = if (inst == .uadd_trap) inst.uadd_trap.lhs else inst.add_wrap.lhs;
                         const rhs = if (inst == .uadd_trap) inst.uadd_trap.rhs else inst.add_wrap.rhs;
@@ -8936,7 +8964,14 @@ fn hoistLoopBoundsChecks(allocator: Allocator, func: *MachIR.Func) Allocator.Err
                         else
                             null;
                         if (base_opt) |base_vr| {
-                            if (dst != lg.iv and dst != base_vr) {
+                            var already_seen = false;
+                            for (affine_specs[0..affine_spec_count]) |prev| {
+                                if (prev.idx == dst) {
+                                    already_seen = true;
+                                    break;
+                                }
+                            }
+                            if (!already_seen and dst != lg.iv and dst != base_vr) {
                                 // Check `base_vr` is loop-invariant and `dst` is defined only once inside `L`.
                                 var base_mod = false;
                                 var dst_defs: u32 = 0;
@@ -8949,11 +8984,18 @@ fn hoistLoopBoundsChecks(allocator: Allocator, func: *MachIR.Func) Allocator.Err
                                     }
                                 }
                                 if (!base_mod and dst_defs == 1) {
-                                    var spec = AffineSpec{ .base = base_vr, .idx = dst };
-                                    // Collect loop-invariant `len`s checked against `dst` in `L`.
+                                    var spec = AffineSpec{
+                                        .base = base_vr,
+                                        .idx = dst,
+                                        .def_bi = lbi,
+                                        .def_ii = def_ii,
+                                    };
+                                    // Collect loop-invariant `len`s checked against `dst` in `L` strictly
+                                    // after `dst` is defined in the same iteration.
                                     for (loop_blocks[0..loop_count]) |cb| {
                                         const cblk = &func.blocks.items[cb];
-                                        for (cblk.insts.items) |ci| {
+                                        for (cblk.insts.items, 0..) |ci, ci_idx| {
+                                            if (!spec.dominatesInst(hdr_i, cb, ci_idx)) continue;
                                             if (ci == .cmp_trap and ci.cmp_trap.cond == .ge_u and ci.cmp_trap.lhs == dst) {
                                                 const lv = ci.cmp_trap.rhs;
                                                 var lv_m = false;
@@ -8976,7 +9018,8 @@ fn hoistLoopBoundsChecks(allocator: Allocator, func: *MachIR.Func) Allocator.Err
                                                 }
                                             }
                                         }
-                                        if (cblk.term == .branch_cmp and cblk.term.branch_cmp.lhs == dst and
+                                        if (spec.dominatesTerm(hdr_i, cb) and
+                                            cblk.term == .branch_cmp and cblk.term.branch_cmp.lhs == dst and
                                             cblk.term.branch_cmp.if_true != cblk.term.branch_cmp.if_false)
                                         {
                                             const bc = cblk.term.branch_cmp;
@@ -9006,8 +9049,8 @@ fn hoistLoopBoundsChecks(allocator: Allocator, func: *MachIR.Func) Allocator.Err
                                         }
                                     }
                                     if (spec.len_count > 0) {
-                                        affine_spec = spec;
-                                        break;
+                                        affine_specs[affine_spec_count] = spec;
+                                        affine_spec_count += 1;
                                     }
                                 }
                             }
@@ -9017,10 +9060,10 @@ fn hoistLoopBoundsChecks(allocator: Allocator, func: *MachIR.Func) Allocator.Err
                         if (d == lg.iv) iv_mod_here = true;
                     }
                 }
-                if (affine_spec != null) break;
+                if (affine_spec_count >= max_affine_specs) break;
             }
         }
-        if (valid_len_count == 0 and affine_spec == null) continue;
+        if (valid_len_count == 0 and affine_spec_count == 0) continue;
 
         const isValidLen = struct {
             fn check(valid: []const MachIR.VReg, v: MachIR.VReg) bool {
@@ -9050,16 +9093,20 @@ fn hoistLoopBoundsChecks(allocator: Allocator, func: *MachIR.Func) Allocator.Err
                         skip = true;
                     }
                 }
-                if (affine_spec) |aff| {
-                    if (!iv_seen_def and inst == .uadd_trap and inst.uadd_trap.dst == aff.idx and
+                for (affine_specs[0..affine_spec_count]) |aff| {
+                    if (!iv_seen_def and lbi == aff.def_bi and ii == aff.def_ii and
+                        inst == .uadd_trap and inst.uadd_trap.dst == aff.idx and
                         ((inst.uadd_trap.lhs == aff.base and inst.uadd_trap.rhs == lg.iv) or
                             (inst.uadd_trap.rhs == aff.base and inst.uadd_trap.lhs == lg.iv)))
                     {
                         inst = .{ .add_wrap = .{ .dst = aff.idx, .lhs = aff.base, .rhs = lg.iv } };
-                    } else if (inst == .cmp_trap and inst.cmp_trap.cond == .ge_u and inst.cmp_trap.lhs == aff.idx and
+                        break;
+                    } else if (aff.dominatesInst(hdr_i, lbi, ii) and
+                        inst == .cmp_trap and inst.cmp_trap.cond == .ge_u and inst.cmp_trap.lhs == aff.idx and
                         isValidLen(aff.lens[0..aff.len_count], inst.cmp_trap.rhs))
                     {
                         skip = true;
+                        break;
                     }
                 }
                 if (!skip) try func.appendInst(dst_bid, inst);
@@ -9079,14 +9126,16 @@ fn hoistLoopBoundsChecks(allocator: Allocator, func: *MachIR.Func) Allocator.Err
                     }
                 }
             }
-            if (affine_spec) |aff| {
-                if (new_term == .branch_cmp) {
+            for (affine_specs[0..affine_spec_count]) |aff| {
+                if (aff.dominatesTerm(hdr_i, lbi) and new_term == .branch_cmp) {
                     const bc = new_term.branch_cmp;
                     if (bc.lhs == aff.idx and bc.if_true != bc.if_false and isValidLen(aff.lens[0..aff.len_count], bc.rhs)) {
                         if (bc.cond == .ge_u and bc.if_false.index() < orig_n and in_loop[bc.if_false.index()]) {
                             new_term = .{ .jump = bc.if_false };
+                            break;
                         } else if (bc.cond == .lt_u and bc.if_true.index() < orig_n and in_loop[bc.if_true.index()]) {
                             new_term = .{ .jump = bc.if_true };
+                            break;
                         }
                     }
                 }
@@ -9125,7 +9174,10 @@ fn hoistLoopBoundsChecks(allocator: Allocator, func: *MachIR.Func) Allocator.Err
         // and (if affine) `lim <=u U64_MAX - base` and `base + lim <=u aff_len`, enter `fast_map[hdr_i]`,
         // otherwise enter original checked `hdr_bid`.
         var next_ok = fast_map[hdr_i];
-        if (affine_spec) |aff| {
+        var aff_i: usize = affine_spec_count;
+        while (aff_i > 0) {
+            aff_i -= 1;
+            const aff = affine_specs[aff_i];
             // Compute `end_vr = base + lim` and check `end_vr <=u aff_len` for each `aff_len`,
             // preceded by overflow check `base <=u U64_MAX - lim` (Z3 #312).
             const end_vr = func.newVReg();

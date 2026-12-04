@@ -7308,6 +7308,184 @@ test "Stage 2B.1b: float SIMD f32x4 and f64x2 ops, dual-ISA v1/v2, live AArch64 
     }
 }
 
+test "Stage 2B.1c: multi-affine hoistLoopBoundsChecks and store-free load_stack LICM" {
+    const allocator = std.testing.allocator;
+
+    // Loop modeled directly on `matmul_f64`'s hot `k` dot-product loop:
+    //   - `ptr_a` stored into an escaped stack slot before the loop and reloaded inside the
+    //     store-free, call-free loop via `load_stack` (must be hoisted by `hoistLoopInvariants`).
+    //   - TWO distinct affine bounds checks inside the loop:
+    //       `idx_a = uadd_trap(row_a, k)` ; `cmp_trap(idx_a >= len_a)`
+    //       `idx_b = uadd_trap(row_b, k)` ; `cmp_trap(idx_b >= len_b)`
+    //     Both must be hoisted into preheader guards by multi-affine `hoistLoopBoundsChecks`!
+    var func = MachIR.Func.init(allocator, .c_abi);
+    defer func.deinit();
+
+    const p_a = func.newVReg();
+    const p_len_a = func.newVReg();
+    const p_row_a = func.newVReg();
+    const p_b = func.newVReg();
+    const p_len_b = func.newVReg();
+    const p_row_b = func.newVReg();
+    const p_n = func.newVReg();
+    try func.params.appendSlice(allocator, &.{ p_a, p_len_a, p_row_a, p_b, p_len_b, p_row_b, p_n });
+
+    const entry = try func.newBlock(false);
+    const loop_blk = try func.newBlock(false);
+    const exit_blk = try func.newBlock(false);
+    const trap_blk = try func.newBlock(true);
+
+    // Store `p_a` into a stack slot whose address escapes to a dummy `load_mem` in `entry`
+    // (simulating an outer loop/call that forced `list_slot` to remain a stack slot rather
+    // than being SROA'd). The inner loop itself has zero stores and zero calls.
+    const slot_a = try func.allocStackSlot(16, 8);
+    const slot_addr = func.newVReg();
+    const k = func.newVReg();
+    const acc = func.newVReg();
+    try func.appendInst(entry, .{ .stack_addr = .{ .dst = slot_addr, .slot_offset = slot_a } });
+    try func.appendInst(entry, .{ .store_mem = .{ .base = slot_addr, .offset_bytes = 0, .value = p_a, .kind = .u64 } });
+    try func.appendInst(entry, .{ .store_mem = .{ .base = slot_addr, .offset_bytes = 8, .value = p_len_a, .kind = .u64 } });
+    try func.appendInst(entry, .{ .const_i64 = .{ .dst = k, .value = 0 } });
+    try func.appendInst(entry, .{ .const_i64 = .{ .dst = acc, .value = 0 } });
+    func.setTerm(entry, .{ .branch_cmp = .{ .cond = .lt_u, .lhs = k, .rhs = p_n, .if_true = loop_blk, .if_false = exit_blk } });
+
+    const base_a_loop = func.newVReg();
+    const idx_a = func.newVReg();
+    const idx_b = func.newVReg();
+    const va = func.newVReg();
+    const vb = func.newVReg();
+    const prod = func.newVReg();
+    const acc_next = func.newVReg();
+    const k_next = func.newVReg();
+    try func.appendInst(loop_blk, .{ .load_stack = .{ .dst = base_a_loop, .slot_offset = slot_a, .kind = .u64 } });
+    try func.appendInst(loop_blk, .{ .uadd_trap = .{ .dst = idx_a, .lhs = p_row_a, .rhs = k, .trap_block = trap_blk } });
+    try func.appendInst(loop_blk, .{ .cmp_trap = .{ .cond = .ge_u, .lhs = idx_a, .rhs = p_len_a, .trap_block = trap_blk } });
+    try func.appendInst(loop_blk, .{ .load_mem_idx = .{ .dst = va, .base = base_a_loop, .index = idx_a, .scale = 3, .kind = .u64 } });
+    try func.appendInst(loop_blk, .{ .uadd_trap = .{ .dst = idx_b, .lhs = p_row_b, .rhs = k, .trap_block = trap_blk } });
+    try func.appendInst(loop_blk, .{ .cmp_trap = .{ .cond = .ge_u, .lhs = idx_b, .rhs = p_len_b, .trap_block = trap_blk } });
+    try func.appendInst(loop_blk, .{ .load_mem_idx = .{ .dst = vb, .base = p_b, .index = idx_b, .scale = 3, .kind = .u64 } });
+    try func.appendInst(loop_blk, .{ .mul_wrap = .{ .dst = prod, .lhs = va, .rhs = vb } });
+    try func.appendInst(loop_blk, .{ .add_wrap = .{ .dst = acc_next, .lhs = acc, .rhs = prod } });
+    try func.appendInst(loop_blk, .{ .mov = .{ .dst = acc, .src = acc_next } });
+    try func.appendInst(loop_blk, .{ .add_imm = .{ .dst = k_next, .lhs = k, .imm = 1 } });
+    try func.appendInst(loop_blk, .{ .mov = .{ .dst = k, .src = k_next } });
+    func.setTerm(loop_blk, .{ .branch_cmp = .{ .cond = .lt_u, .lhs = k, .rhs = p_n, .if_true = loop_blk, .if_false = exit_blk } });
+
+    func.setTerm(exit_blk, .{ .ret = .{ .values = .{ acc, .none, .none }, .count = 1 } });
+
+    // Trap block returns sentinel `0xDEAD` so live execution can verify every OOB/overflow guard!
+    const sentinel = func.newVReg();
+    try func.appendInst(trap_blk, .{ .const_i64 = .{ .dst = sentinel, .value = 0xDEAD } });
+    func.setTerm(trap_blk, .{ .ret = .{ .values = .{ sentinel, .none, .none }, .count = 1 } });
+
+    try MachOpt.optimize(allocator, &func);
+
+    // Locate the non-cold fast-path self-loop block and verify ZERO `uadd_trap`,
+    // ZERO `cmp_trap`, and ZERO `load_stack` remain inside it.
+    var saw_fast_loop = false;
+    for (func.blocks.items, 0..) |blk, bi| {
+        if (blk.is_cold) continue;
+        const loops_to_self = switch (blk.term) {
+            .branch_cmp => |bc| bc.if_true.index() == bi or bc.if_false.index() == bi,
+            .branch_cmp_imm => |bc| bc.if_true.index() == bi or bc.if_false.index() == bi,
+            .jump, .branch_nz, .branch_bit, .branch_fcmp, .jump_table, .ret, .tail_call, .trap => false,
+        };
+        if (!loops_to_self) continue;
+        saw_fast_loop = true;
+        for (blk.insts.items) |inst| {
+            try std.testing.expect(inst != .uadd_trap);
+            try std.testing.expect(inst != .cmp_trap);
+            try std.testing.expect(inst != .load_stack);
+        }
+    }
+    try std.testing.expect(saw_fast_loop);
+
+    // Certify RegAlloc and codegen on all 4 ISAs.
+    var sched = try Schedule.orderBlocks(allocator, &func);
+    defer sched.deinit(allocator);
+    for ([_]MachIR.NativeIsa{ .aarch64, .aarch64_windows, .x86_64, .x86_64_windows }) |isa| {
+        var plan = try RegAlloc.allocate(allocator, isa, &func, sched.block_order);
+        defer plan.deinit();
+        try RegAllocCertify.certify(isa, &func, &plan);
+        var compiled = try EmitPipeline.compileMachFuncWithOptions(allocator, isa, &func, .{ .run_mach_opt = false });
+        defer compiled.deinit();
+        try std.testing.expect(compiled.code.len > 0);
+    }
+
+    // Live execution on AArch64 verifying fast path AND all OOB/overflow fallback paths.
+    if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag != .freestanding) {
+        var compiled = try EmitPipeline.compileMachFuncWithOptions(allocator, .aarch64, &func, .{ .run_mach_opt = false });
+        defer compiled.deinit();
+        var exec_mem = try dev.ExecutableMemory.init(compiled.code);
+        defer exec_mem.deinit();
+        const FnPtr = *const fn ([*]const u64, u64, u64, [*]const u64, u64, u64, u64) callconv(.c) u64;
+        const dotFn: FnPtr = @ptrCast(@alignCast(exec_mem.entryPtr()));
+
+        const arr_a = [_]u64{ 10, 20, 30, 40, 50, 60, 70 };
+        const arr_b = [_]u64{ 1, 2, 3, 4, 5, 6, 7, 8 };
+        // In-bounds fast path: row_a=2 ([30,40,50,60,70]), row_b=1 ([2,3,4,5,6]), n=5
+        // 30*2 + 40*3 + 50*4 + 60*5 + 70*6 = 60 + 120 + 200 + 300 + 420 = 1100
+        try std.testing.expectEqual(@as(u64, 1100), dotFn(&arr_a, arr_a.len, 2, &arr_b, arr_b.len, 1, 5));
+        // Zero trip count: returns 0 even if row_a/row_b are large.
+        try std.testing.expectEqual(@as(u64, 0), dotFn(&arr_a, arr_a.len, 99, &arr_b, arr_b.len, 99, 0));
+        // OOB on first array (row_a=3, n=5 -> 3+5=8 > 7): hits cold fallback -> 0xDEAD.
+        try std.testing.expectEqual(@as(u64, 0xDEAD), dotFn(&arr_a, arr_a.len, 3, &arr_b, arr_b.len, 0, 5));
+        // OOB on second array (row_b=4, n=5 -> 4+5=9 > 8): hits cold fallback -> 0xDEAD.
+        try std.testing.expectEqual(@as(u64, 0xDEAD), dotFn(&arr_a, arr_a.len, 0, &arr_b, arr_b.len, 4, 5));
+        // Overflow on `row_a + n` (`maxInt(u64) - 1 + 4` wraps): hits cold fallback -> 0xDEAD.
+        try std.testing.expectEqual(@as(u64, 0xDEAD), dotFn(&arr_a, arr_a.len, std.math.maxInt(u64) - 1, &arr_b, arr_b.len, 0, 4));
+        // Overflow on `row_b + n`: hits cold fallback -> 0xDEAD.
+        try std.testing.expectEqual(@as(u64, 0xDEAD), dotFn(&arr_a, arr_a.len, 0, &arr_b, arr_b.len, std.math.maxInt(u64) - 1, 4));
+    }
+
+    // Regression: `cmp_trap(idx >= len)` BEFORE `idx = uadd_trap(base, iv)` in the same header
+    // reads the live-in `idx` on iteration 0 and MUST NOT be hoisted/deleted!
+    {
+        var f2 = MachIR.Func.init(allocator, .c_abi);
+        defer f2.deinit();
+        const p_base = f2.newVReg();
+        const p_len = f2.newVReg();
+        const p_n2 = f2.newVReg();
+        try f2.params.appendSlice(allocator, &.{ p_base, p_len, p_n2 });
+
+        const b_entry = try f2.newBlock(false);
+        const b_hdr = try f2.newBlock(false);
+        const b_exit = try f2.newBlock(false);
+        const b_trap = try f2.newBlock(true);
+
+        const idx_v = f2.newVReg();
+        const iv_v = f2.newVReg();
+        const iv_next = f2.newVReg();
+        try f2.appendInst(b_entry, .{ .const_i64 = .{ .dst = idx_v, .value = 999999 } });
+        try f2.appendInst(b_entry, .{ .const_i64 = .{ .dst = iv_v, .value = 0 } });
+        f2.setTerm(b_entry, .{ .branch_cmp = .{ .cond = .lt_u, .lhs = iv_v, .rhs = p_n2, .if_true = b_hdr, .if_false = b_exit } });
+
+        try f2.appendInst(b_hdr, .{ .cmp_trap = .{ .cond = .ge_u, .lhs = idx_v, .rhs = p_len, .trap_block = b_trap } });
+        try f2.appendInst(b_hdr, .{ .uadd_trap = .{ .dst = idx_v, .lhs = p_base, .rhs = iv_v, .trap_block = b_trap } });
+        try f2.appendInst(b_hdr, .{ .add_imm = .{ .dst = iv_next, .lhs = iv_v, .imm = 1 } });
+        try f2.appendInst(b_hdr, .{ .mov = .{ .dst = iv_v, .src = iv_next } });
+        f2.setTerm(b_hdr, .{ .branch_cmp = .{ .cond = .lt_u, .lhs = iv_v, .rhs = p_n2, .if_true = b_hdr, .if_false = b_exit } });
+
+        f2.setTerm(b_exit, .{ .ret = .{ .values = .{ idx_v, .none, .none }, .count = 1 } });
+        const trap_val = f2.newVReg();
+        try f2.appendInst(b_trap, .{ .const_i64 = .{ .dst = trap_val, .value = 0xDEAD } });
+        f2.setTerm(b_trap, .{ .ret = .{ .values = .{ trap_val, .none, .none }, .count = 1 } });
+
+        try MachOpt.optimize(allocator, &f2);
+
+        if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag != .freestanding) {
+            var compiled = try EmitPipeline.compileMachFuncWithOptions(allocator, .aarch64, &f2, .{ .run_mach_opt = false });
+            defer compiled.deinit();
+            var exec_mem = try dev.ExecutableMemory.init(compiled.code);
+            defer exec_mem.deinit();
+            const FnPtr = *const fn (u64, u64, u64) callconv(.c) u64;
+            const runFn: FnPtr = @ptrCast(@alignCast(exec_mem.entryPtr()));
+            // Even when `base + n <= len` (`0 + 4 <= 10`), iteration 0 checks `999999 >= 10` -> MUST trap (`0xDEAD`)!
+            try std.testing.expectEqual(@as(u64, 0xDEAD), runFn(0, 10, 4));
+        }
+    }
+}
+
 test "native backend tests" {
     _ = @import("fuzz_test.zig");
     std.testing.refAllDecls(MachIR);

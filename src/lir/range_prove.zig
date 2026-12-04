@@ -8608,10 +8608,18 @@ const Pass = struct {
                 const meet = findLocalMeet(state, param);
                 if (self.live_pending) {
                     // Assumption round: the walk ran under unverified seeds,
-                    // so nothing new is persisted; pending invariants that
-                    // this round re-derived on every edge are marked.
+                    // so no non-pending facts are persisted. Mark existing
+                    // pending invariants re-derived on every edge, and admit
+                    // newly visible nested-loop candidates as pending so outer
+                    // and inner loops verify together by simultaneous induction.
                     const met = meet orelse continue;
-                    const stored = self.loop_bounds.getPtr(join_id, key) orelse continue;
+                    const stored = self.loop_bounds.getPtr(join_id, key) orelse blk: {
+                        if (!self.hasLenCandidates(join_id, met)) continue;
+                        const slot = try self.loop_bounds.getOrPut(join_id, key);
+                        slot.value_ptr.* = .{};
+                        break :blk slot.value_ptr;
+                    };
+                    try stored.ensureCapacity(self.allocator, meet_bound_cap, meet_bound_cap, meet_bound_cap);
                     for (stored.len_items[0..stored.len_count]) |*item| {
                         if (item.status != .pending) continue;
                         switch (item.kind) {
@@ -8650,6 +8658,7 @@ const Pass = struct {
                             },
                         }
                     }
+                    self.admitLenCandidates(join_id, met, stored);
                     continue;
                 }
 
@@ -8826,7 +8835,7 @@ const Pass = struct {
     /// the rounds after a round that made progress reach their fixpoint,
     /// assumptions that died under an earlier epoch's facts are seeded
     /// again, since a failure only means unprovable under those facts.
-    fn resolvePendingInvariants(self: *Pass) InvariantResolution {
+    fn resolvePendingInvariants(self: *Pass, admitted_new: bool) InvariantResolution {
         if (!self.live_pending) {
             // A round that rewrote statements or seeds_grew the persisted
             // state opens a new epoch; the rounds after it run to their
@@ -8850,6 +8859,12 @@ const Pass = struct {
                 }
             }
             return .{ .revived = revived };
+        }
+        if (admitted_new) {
+            // New nested-loop candidates were admitted during this assumption
+            // round. Defer resolving the existing pending set so the next round
+            // seeds outer and inner candidates together for simultaneous induction.
+            return .{};
         }
         var any_pending = false;
         var it = self.loop_bounds.values();
@@ -10277,7 +10292,7 @@ const Pass = struct {
                 try self.certifyRound(body);
                 try self.persistLoopBounds();
                 const persist_grew = self.seeds_grew;
-                const resolution = self.resolvePendingInvariants();
+                const resolution = self.resolvePendingInvariants(persist_grew);
                 if (prev_revive_only) {
                     prev_revive_only = false;
                     if (self.live_pending and self.rewrites == 0 and !persist_grew and resolution.verified == 0 and resolution.still_pending == 0) {
