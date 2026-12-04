@@ -2871,3 +2871,627 @@ test "nested Box(Box(U64)) and paired {Box, Box} inside a loop promote to stack_
     try testing.expectEqual(@as(usize, 0), after_stats.heap_allocs);
     try testing.expectEqual(@as(usize, 0), after_stats.rc_ops);
 }
+
+test "Stage 1B.4: TRMC returning-loop builder, immortal static_data, and read-only RC-elided callee" {
+    const allocator = testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layouts = try layout_mod.Store.init(allocator, base.target.TargetUsize.native);
+    defer layouts.deinit();
+
+    const box_u64 = try layouts.insertBox(.u64);
+    const ptr_box_u64 = try layouts.insertPtr(box_u64);
+    const pair_box_u64 = try layouts.putNominalStructFields(&.{
+        .{ .index = 0, .layout = .u64 },
+        .{ .index = 1, .layout = box_u64 },
+    });
+    const box_pair = try layouts.insertBox(pair_box_u64);
+    const ptr_box_pair = try layouts.insertPtr(box_pair);
+    var b: Builder = .{ .store = &store, .layouts = &layouts };
+
+    // 1. Read-only `read_node(node: Box({U64, Box(U64)})) -> U64` with explicit ARC
+    // `incref`/`decref` on both `node` and its unboxed child box.
+    const read_node = blk: {
+        const p_node = try b.local(box_pair);
+        const un_pair = try b.local(pair_box_u64);
+        const f_val = try b.local(.u64);
+        const f_child = try b.local(box_u64);
+        const child_val = try b.local(.u64);
+        const total = try b.local(.u64);
+
+        const s_ret = try b.stmt(.{ .ret = .{ .value = total } });
+        const s_dec_node = try b.stmt(.{ .decref = .{ .value = p_node, .rc = .{ .concrete = .{ .op = .decref, .layout_idx = box_pair } }, .next = s_ret } });
+        const s_dec_child = try b.stmt(.{ .decref = .{ .value = f_child, .rc = .{ .concrete = .{ .op = .decref, .layout_idx = box_u64 } }, .next = s_dec_node } });
+        const s_sum = try b.ll(total, .num_int_add_wrap, &.{ f_val, child_val }, s_dec_child);
+        const s_un_child = try b.ll(child_val, .box_unbox_borrowed, &.{f_child}, s_sum);
+        const s_inc_child = try b.stmt(.{ .incref = .{ .value = f_child, .rc = .{ .concrete = .{ .op = .incref, .layout_idx = box_u64 } }, .count = 1, .next = s_un_child } });
+        const s_fc = try b.stmt(.{ .assign_ref = .{ .target = f_child, .op = .field(un_pair, 1), .next = s_inc_child } });
+        const s_fv = try b.stmt(.{ .assign_ref = .{ .target = f_val, .op = .field(un_pair, 0), .next = s_fc } });
+        const s_un = try b.ll(un_pair, .box_unbox_borrowed, &.{p_node}, s_fv);
+        const s_inc_node = try b.stmt(.{ .incref = .{ .value = p_node, .rc = .{ .concrete = .{ .op = .incref, .layout_idx = box_pair } }, .count = 1, .next = s_un } });
+        break :blk try b.addProc(
+            &.{p_node},
+            &.{ p_node, un_pair, f_val, f_child, child_val, total },
+            s_inc_node,
+            .u64,
+        );
+    };
+
+    // 2. TRMC-shaped returning-loop builder `make_node(n: U64) -> Box({U64, Box(U64)})`
+    // using `ptr_alloca`, `box_alloc_zeroed`, `ptr_cast`, `ptr_store`, `ptr_load`,
+    // and an immortal `.static_data` base case.
+    const make_node = blk: {
+        const jid: JoinPointId = @fromBackingInt(1);
+        const pn = try b.local(.u64);
+        const k = try b.local(.u64);
+        const c0 = try b.local(.u64);
+        const c1 = try b.local(.u64);
+        const cond = try b.local(.bool);
+        const k1 = try b.local(.u64);
+        const head = try b.local(ptr_box_pair);
+        const hole = try b.local(ptr_box_pair);
+        const cell = try b.local(box_pair);
+        const next_hole = try b.local(ptr_box_pair);
+        const leaf = try b.local(box_pair);
+        const final = try b.local(box_pair);
+        const st1 = try b.local(.zst);
+        const st2 = try b.local(.zst);
+
+        const s_ret = try b.stmt(.{ .ret = .{ .value = final } });
+        const s_load = try b.ll(final, .ptr_load, &.{head}, s_ret);
+        const s_store_leaf = try b.ll(st2, .ptr_store, &.{ hole, leaf }, s_load);
+        const s_leaf = try b.stmt(.{ .assign_literal = .{
+            .target = leaf,
+            .value = .{ .static_data = .{ .id = @fromBackingInt(1) } },
+            .next = s_store_leaf,
+        } });
+
+        const s_back = try b.stmt(.{ .jump = .{ .target = jid } });
+        const s_set_hole = try b.stmt(.{ .set_local = .{ .target = hole, .value = next_hole, .mode = .initialize_join_param, .next = s_back } });
+        const s_set_k = try b.stmt(.{ .set_local = .{ .target = k, .value = k1, .mode = .initialize_join_param, .next = s_set_hole } });
+        const s_store_node = try b.ll(st1, .ptr_store, &.{ hole, cell }, s_set_k);
+        const s_cast = try b.ll(next_hole, .ptr_cast, &.{cell}, s_store_node);
+        const s_cell = try b.ll(cell, .box_alloc_zeroed, &.{}, s_cast);
+        const s_k1 = try b.ll(k1, .num_int_add_wrap, &.{ k, c1 }, s_cell);
+
+        const s_sw = try b.stmt(.{ .switch_stmt = .{
+            .cond = cond,
+            .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = s_k1 }}),
+            .default_branch = s_leaf,
+        } });
+        const s_cmp = try b.ll(cond, .num_is_lt, &.{ k, pn }, s_sw);
+        const s_enter = try b.stmt(.{ .jump = .{ .target = jid } });
+        const s_init_hole = try b.stmt(.{ .set_local = .{ .target = hole, .value = head, .mode = .initialize_join_param, .next = s_enter } });
+        const s_init_k = try b.stmt(.{ .set_local = .{ .target = k, .value = c0, .mode = .initialize_join_param, .next = s_init_hole } });
+        const s_alloca = try b.ll(head, .ptr_alloca, &.{}, s_init_k);
+        const s_join = try b.stmt(.{ .join = .{
+            .id = jid,
+            .params = try store.addLocalSpan(&.{ k, hole }),
+            .body = s_cmp,
+            .remainder = s_alloca,
+        } });
+        const s_c1 = try b.litU64(c1, 1, s_join);
+        const s_c0 = try b.litU64(c0, 0, s_c1);
+        break :blk try b.addProc(
+            &.{pn},
+            &.{ pn, k, c0, c1, cond, k1, head, hole, cell, next_hole, leaf, final, st1, st2 },
+            s_c0,
+            box_pair,
+        );
+    };
+
+    // 3. Driver loop `run(iters, n)`: calls `node = make_node(n)` + `read_node(node)` per iter.
+    const root = blk: {
+        const jid: JoinPointId = @fromBackingInt(2);
+        const p_iters = try b.local(.u64);
+        const p_n = try b.local(.u64);
+        const i = try b.local(.u64);
+        const acc = try b.local(.u64);
+        const c0 = try b.local(.u64);
+        const c1 = try b.local(.u64);
+        const cond = try b.local(.bool);
+        const next_i = try b.local(.u64);
+        const node = try b.local(box_pair);
+        const val = try b.local(.u64);
+        const acc1 = try b.local(.u64);
+
+        const s_ret = try b.stmt(.{ .ret = .{ .value = acc } });
+        const s_back = try b.stmt(.{ .jump = .{ .target = jid } });
+        const s_set_i = try b.stmt(.{ .set_local = .{ .target = i, .value = next_i, .mode = .initialize_join_param, .next = s_back } });
+        const s_set_acc = try b.stmt(.{ .set_local = .{ .target = acc, .value = acc1, .mode = .initialize_join_param, .next = s_set_i } });
+        const s_dec = try b.stmt(.{ .decref = .{ .value = node, .rc = .{ .concrete = .{ .op = .decref, .layout_idx = box_pair } }, .next = s_set_acc } });
+        const s_add = try b.ll(acc1, .num_int_add_wrap, &.{ acc, val }, s_dec);
+        const s_read = try b.stmt(.{ .assign_call = .{
+            .target = val,
+            .proc = read_node,
+            .args = try store.addLocalSpan(&.{node}),
+            .next = s_add,
+        } });
+        const s_make = try b.stmt(.{ .assign_call = .{
+            .target = node,
+            .proc = make_node,
+            .args = try store.addLocalSpan(&.{p_n}),
+            .next = s_read,
+        } });
+        const s_next_i = try b.ll(next_i, .num_int_add_wrap, &.{ i, c1 }, s_make);
+        const s_sw = try b.stmt(.{ .switch_stmt = .{
+            .cond = cond,
+            .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = s_next_i }}),
+            .default_branch = s_ret,
+        } });
+        const s_cmp = try b.ll(cond, .num_is_lt, &.{ i, p_iters }, s_sw);
+        const s_enter = try b.stmt(.{ .jump = .{ .target = jid } });
+        const s_init_acc = try b.stmt(.{ .set_local = .{ .target = acc, .value = c0, .mode = .initialize_join_param, .next = s_enter } });
+        const s_init_i = try b.stmt(.{ .set_local = .{ .target = i, .value = c0, .mode = .initialize_join_param, .next = s_init_acc } });
+        const s_join = try b.stmt(.{ .join = .{
+            .id = jid,
+            .params = try store.addLocalSpan(&.{ i, acc }),
+            .body = s_cmp,
+            .remainder = s_init_i,
+        } });
+        const s_c1 = try b.litU64(c1, 1, s_join);
+        const s_c0 = try b.litU64(c0, 0, s_c1);
+        break :blk try b.addProc(
+            &.{ p_iters, p_n },
+            &.{ p_iters, p_n, i, acc, c0, c1, cond, next_i, node, val, acc1 },
+            s_c0,
+            .u64,
+        );
+    };
+    _ = ptr_box_u64;
+
+    const orig_procs = store.procSpecCount();
+    const stats = try ArenaLower.run(allocator, &store, &layouts);
+    try ArenaLower.verifyLowered(allocator, &store, &layouts);
+
+    // Both `make_node` (caller-arena clone) and `read_node` (read-only RC-elided clone)
+    // must be specialized, and `root` must pass its loop-scoped arena to `make_node`.
+    try testing.expectEqual(@as(u32, 2), stats.callee_arena_clones);
+    try testing.expect(stats.pass_arena_calls >= 1);
+    try testing.expect(stats.arena_enter_stmts >= 2);
+    try testing.expect(stats.elided_rc_stmts >= 5);
+
+    var saw_caller_arena_clone = false;
+    var saw_readonly_clone = false;
+    for (orig_procs..store.procSpecCount()) |pi| {
+        const pid: LirProcSpecId = @fromBackingInt(@intCast(pi));
+        const info = store.procArenaInfo(pid);
+        if (info.takes_caller_arena) {
+            saw_caller_arena_clone = true;
+            try testing.expectEqual(@as(u16, 0), info.mark_count);
+        } else {
+            saw_readonly_clone = true;
+            try testing.expectEqual(@as(u16, 0), info.mark_count);
+            // Verify ZERO RC statements survive in the read-only clone.
+            const BodyClone = @import("body_clone.zig");
+            var walk = try BodyClone.ReachableStmts.initWithAllocator(&store, store.getProcSpec(pid).body.get().?, allocator);
+            defer walk.deinit();
+            while (try walk.next()) |sid| {
+                switch (store.getCFStmt(sid)) {
+                    .incref, .decref, .decref_if_initialized, .free => return error.TestUnexpectedResult,
+                    .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .arena_enter, .arena_exit, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash, .dyn => {},
+                }
+            }
+        }
+    }
+    try testing.expect(saw_caller_arena_clone);
+    try testing.expect(saw_readonly_clone);
+    try testing.expect(store.procArenaInfo(root).mark_count >= 2);
+}
+
+test "Stage 1B.4: multi-param read-only callee specialization with mixed (arena, heap) and (arena, arena) calls" {
+    const allocator = testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layouts = try layout_mod.Store.init(allocator, base.target.TargetUsize.native);
+    defer layouts.deinit();
+
+    const box_u64 = try layouts.insertBox(.u64);
+    var b: Builder = .{ .store = &store, .layouts = &layouts };
+
+    // `read_pair(a: Box(U64), b: Box(U64)) -> U64`: independent read-only params, both with RC.
+    const read_pair = blk: {
+        const pa = try b.local(box_u64);
+        const pb = try b.local(box_u64);
+        const va = try b.local(.u64);
+        const vb = try b.local(.u64);
+        const sum = try b.local(.u64);
+
+        const s_ret = try b.stmt(.{ .ret = .{ .value = sum } });
+        const s_dec_b = try b.stmt(.{ .decref = .{ .value = pb, .rc = .{ .concrete = .{ .op = .decref, .layout_idx = box_u64 } }, .next = s_ret } });
+        const s_dec_a = try b.stmt(.{ .decref = .{ .value = pa, .rc = .{ .concrete = .{ .op = .decref, .layout_idx = box_u64 } }, .next = s_dec_b } });
+        const s_sum = try b.ll(sum, .num_int_add_wrap, &.{ va, vb }, s_dec_a);
+        const s_ub_b = try b.ll(vb, .box_unbox_borrowed, &.{pb}, s_sum);
+        const s_ub_a = try b.ll(va, .box_unbox_borrowed, &.{pa}, s_ub_b);
+        const s_inc_b = try b.stmt(.{ .incref = .{ .value = pb, .rc = .{ .concrete = .{ .op = .incref, .layout_idx = box_u64 } }, .count = 1, .next = s_ub_a } });
+        const s_inc_a = try b.stmt(.{ .incref = .{ .value = pa, .rc = .{ .concrete = .{ .op = .incref, .layout_idx = box_u64 } }, .count = 1, .next = s_inc_b } });
+        break :blk try b.addProc(&.{ pa, pb }, &.{ pa, pb, va, vb, sum }, s_inc_a, .u64);
+    };
+
+    // `caller(x: U64, y: U64, heap_b: Box(U64)) -> U64`:
+    // calls `read_pair(arena_a, heap_b)` (mask=1) AND `read_pair(arena_a, arena_b)` (mask=3).
+    const caller = blk: {
+        const px = try b.local(.u64);
+        const py = try b.local(.u64);
+        const p_heap_b = try b.local(box_u64);
+        const a = try b.local(box_u64);
+        const b2 = try b.local(box_u64);
+        const r1 = try b.local(.u64);
+        const r2 = try b.local(.u64);
+        const total = try b.local(.u64);
+
+        const s_ret = try b.stmt(.{ .ret = .{ .value = total } });
+        const s_dec_b2 = try b.stmt(.{ .decref = .{ .value = b2, .rc = .{ .concrete = .{ .op = .decref, .layout_idx = box_u64 } }, .next = s_ret } });
+        const s_dec_a = try b.stmt(.{ .decref = .{ .value = a, .rc = .{ .concrete = .{ .op = .decref, .layout_idx = box_u64 } }, .next = s_dec_b2 } });
+        const s_tot = try b.ll(total, .num_int_add_wrap, &.{ r1, r2 }, s_dec_a);
+        const s_c2 = try b.stmt(.{ .assign_call = .{
+            .target = r2,
+            .proc = read_pair,
+            .args = try store.addLocalSpan(&.{ a, b2 }),
+            .next = s_tot,
+        } });
+        const s_c1 = try b.stmt(.{ .assign_call = .{
+            .target = r1,
+            .proc = read_pair,
+            .args = try store.addLocalSpan(&.{ a, p_heap_b }),
+            .next = s_c2,
+        } });
+        const s_b2 = try b.ll(b2, .box_box, &.{py}, s_c1);
+        const s_a = try b.ll(a, .box_box, &.{px}, s_b2);
+        break :blk try b.addProc(&.{ px, py, p_heap_b }, &.{ px, py, p_heap_b, a, b2, r1, r2, total }, s_a, .u64);
+    };
+
+    // Non-analyzable root wrapper (`tail_carry = true`) keeps `h` on `.heap` while
+    // exercising `caller` (and both read-only clones of `read_pair`) in `ArenaLirVm`.
+    const root = blk: {
+        const px = try b.local(.u64);
+        const c7 = try b.local(.u64);
+        const c99 = try b.local(.u64);
+        const h = try b.local(box_u64);
+        const res = try b.local(.u64);
+
+        const s_ret = try b.stmt(.{ .ret = .{ .value = res } });
+        const s_dec_h = try b.stmt(.{ .decref = .{ .value = h, .rc = .{ .concrete = .{ .op = .decref, .layout_idx = box_u64 } }, .next = s_ret } });
+        const s_call = try b.stmt(.{ .assign_call = .{
+            .target = res,
+            .proc = caller,
+            .args = try store.addLocalSpan(&.{ px, c7, h }),
+            .next = s_dec_h,
+        } });
+        const s_h = try b.ll(h, .box_box, &.{c99}, s_call);
+        const s_c99 = try b.litU64(c99, 99, s_h);
+        const s_c7 = try b.litU64(c7, 7, s_c99);
+        const rid = try b.addProc(&.{px}, &.{ px, c7, c99, h, res }, s_c7, .u64);
+        store.getProcSpecPtr(rid).tail_carry = true;
+        break :blk rid;
+    };
+
+    var vm_before = ArenaLirVm.init(allocator, &store, &layouts);
+    defer vm_before.deinit();
+    const before_stats = try vm_before.runRootU64(root, &.{10});
+
+    const stats = try ArenaLower.run(allocator, &store, &layouts);
+    try ArenaLower.verifyLowered(allocator, &store, &layouts);
+
+    // Must specialize TWO distinct read-only variants of `read_pair` (mask=1 and mask=3),
+    // keeping `p_heap_b`'s RC intact in the mask=1 variant!
+    try testing.expectEqual(@as(u32, 2), stats.callee_arena_clones);
+    try testing.expectEqual(@as(u32, 2), stats.stack_promoted_allocs);
+
+    var vm_after = ArenaLirVm.init(allocator, &store, &layouts);
+    defer vm_after.deinit();
+    const after_stats = try vm_after.runRootU64(root, &.{10});
+    try testing.expectEqual(before_stats.result, after_stats.result);
+    try testing.expectEqual(@as(u64, (10 + 99) + (10 + 7)), after_stats.result);
+    // Only `h` in `root` remains on the heap (1 heap alloc, cleanly freed with 0 leaks!).
+    try testing.expectEqual(@as(usize, 1), after_stats.heap_allocs);
+}
+
+test "Stage 1B.4: adversarial TRMC pointer mutation, raw ptr return, and loop_forbids_reset soundness" {
+    const allocator = testing.allocator;
+
+    // 3a: `ptr_store` mutating a parameter-derived pointer MUST keep the stored box on `.heap`
+    // and `verifyLowered` MUST reject forged promotion.
+    {
+        var store = LirStore.init(allocator);
+        defer store.deinit();
+        var layouts = try layout_mod.Store.init(allocator, base.target.TargetUsize.native);
+        defer layouts.deinit();
+        const box_u64 = try layouts.insertBox(.u64);
+        const box_box = try layouts.insertBox(box_u64);
+        const ptr_box = try layouts.insertPtr(box_u64);
+        var b: Builder = .{ .store = &store, .layouts = &layouts };
+
+        const p_dst = try b.local(box_box);
+        const x = try b.local(.u64);
+        const raw = try b.local(ptr_box);
+        const loc = try b.local(box_u64);
+        const st = try b.local(.zst);
+
+        const s_ret = try b.stmt(.{ .ret = .{ .value = x } });
+        const s_store = try b.ll(st, .ptr_store, &.{ raw, loc }, s_ret);
+        const s_loc = try b.ll(loc, .box_box, &.{x}, s_store);
+        const s_cast = try b.ll(raw, .ptr_cast, &.{p_dst}, s_loc);
+        _ = try b.addProc(&.{ p_dst, x }, &.{ p_dst, x, raw, loc, st }, s_cast, .u64);
+
+        const stats = try ArenaLower.run(allocator, &store, &layouts);
+        try ArenaLower.verifyLowered(allocator, &store, &layouts);
+        try testing.expectEqual(@as(u32, 0), stats.stack_promoted_allocs);
+        try testing.expectEqual(@as(u32, 0), stats.proc_arena_allocs);
+
+        // Now forge `.stack_frame` on `s_loc` and confirm `verifyLowered` rejects it!
+        store.getCFStmtPtr(s_loc).assign_low_level.extra = try store.addStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .stack_frame });
+        try testing.expectError(error.PromotedComponentHeapTainted, ArenaLower.verifyLowered(allocator, &store, &layouts));
+    }
+
+    // 3b: Returning a raw `ptr_alloca` pointer MUST keep stored boxes on `.heap`
+    // and `verifyLowered` MUST reject forged promotion.
+    {
+        var store = LirStore.init(allocator);
+        defer store.deinit();
+        var layouts = try layout_mod.Store.init(allocator, base.target.TargetUsize.native);
+        defer layouts.deinit();
+        const box_u64 = try layouts.insertBox(.u64);
+        const ptr_box = try layouts.insertPtr(box_u64);
+        var b: Builder = .{ .store = &store, .layouts = &layouts };
+
+        const x = try b.local(.u64);
+        const p = try b.local(ptr_box);
+        const bx = try b.local(box_u64);
+        const st = try b.local(.zst);
+
+        const s_ret = try b.stmt(.{ .ret = .{ .value = p } });
+        const s_store = try b.ll(st, .ptr_store, &.{ p, bx }, s_ret);
+        const s_bx = try b.ll(bx, .box_box, &.{x}, s_store);
+        const s_alloca = try b.ll(p, .ptr_alloca, &.{}, s_bx);
+        const pid = try b.addProc(&.{x}, &.{ x, p, bx, st }, s_alloca, ptr_box);
+
+        const stats = try ArenaLower.run(allocator, &store, &layouts);
+        try ArenaLower.verifyLowered(allocator, &store, &layouts);
+        try testing.expectEqual(@as(u32, 0), stats.stack_promoted_allocs);
+        try testing.expectEqual(@as(u32, 0), stats.callee_arena_clones);
+
+        // Forge `takes_caller_arena` + `.scoped_arena` on `s_bx` -> certifier must reject!
+        store.setProcArenaInfo(pid, .{ .takes_caller_arena = true, .mark_count = 0 });
+        store.getCFStmtPtr(s_bx).assign_low_level.extra = try store.addStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .scoped_arena });
+        try testing.expectError(error.PromotedComponentHeapTainted, ArenaLower.verifyLowered(allocator, &store, &layouts));
+    }
+
+    // 3c: Returning loop with a paired non-returning `list_with_capacity` + `box_box`
+    // sharing a component inside the SAME loop: `loop_forbids_reset` MUST keep both
+    // non-returning allocs on `.heap` (no arena reset inside the returning loop and no
+    // heap/stack component mixing), while returning TRMC nodes still promote cleanly!
+    {
+        var store = LirStore.init(allocator);
+        defer store.deinit();
+        var layouts = try layout_mod.Store.init(allocator, base.target.TargetUsize.native);
+        defer layouts.deinit();
+        const box_u64 = try layouts.insertBox(.u64);
+        const ptr_box = try layouts.insertPtr(box_u64);
+        const list_box = try layouts.insertList(box_u64);
+        var b: Builder = .{ .store = &store, .layouts = &layouts };
+
+        const builder_proc = blk: {
+            const jid: JoinPointId = @fromBackingInt(1);
+            const pn = try b.local(.u64);
+            const k = try b.local(.u64);
+            const c0 = try b.local(.u64);
+            const c1 = try b.local(.u64);
+            const cond = try b.local(.bool);
+            const k1 = try b.local(.u64);
+            const head = try b.local(ptr_box);
+            const hole = try b.local(ptr_box);
+            const cell = try b.local(box_u64);
+            const next_hole = try b.local(ptr_box);
+            const final = try b.local(box_u64);
+            const st1 = try b.local(.zst);
+            const st2 = try b.local(.zst);
+            const tmp_box = try b.local(box_u64);
+            const tmp_list = try b.local(list_box);
+
+            const s_ret = try b.stmt(.{ .ret = .{ .value = final } });
+            const s_load = try b.ll(final, .ptr_load, &.{head}, s_ret);
+            const s_store_end = try b.ll(st2, .ptr_store, &.{ hole, cell }, s_load);
+
+            const s_back = try b.stmt(.{ .jump = .{ .target = jid } });
+            const s_set_hole = try b.stmt(.{ .set_local = .{ .target = hole, .value = next_hole, .mode = .initialize_join_param, .next = s_back } });
+            const s_set_k = try b.stmt(.{ .set_local = .{ .target = k, .value = k1, .mode = .initialize_join_param, .next = s_set_hole } });
+            // Non-returning `assign_list([tmp_box])` paired with `tmp_box = box_box(k)` in the same returning loop!
+            const s_tmp_list = try b.stmt(.{ .assign_list = .{
+                .target = tmp_list,
+                .elems = try store.addLocalSpan(&.{tmp_box}),
+                .next = s_set_k,
+            } });
+            const s_tmp_box = try b.ll(tmp_box, .box_box, &.{k}, s_tmp_list);
+            const s_store_node = try b.ll(st1, .ptr_store, &.{ hole, cell }, s_tmp_box);
+            const s_cast = try b.ll(next_hole, .ptr_cast, &.{cell}, s_store_node);
+            const s_cell = try b.ll(cell, .box_alloc_zeroed, &.{}, s_cast);
+            const s_k1 = try b.ll(k1, .num_int_add_wrap, &.{ k, c1 }, s_cell);
+
+            const s_sw = try b.stmt(.{ .switch_stmt = .{
+                .cond = cond,
+                .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = s_k1 }}),
+                .default_branch = s_store_end,
+            } });
+            const s_cmp = try b.ll(cond, .num_is_lt, &.{ k, pn }, s_sw);
+            const s_enter = try b.stmt(.{ .jump = .{ .target = jid } });
+            const s_init_cell = try b.ll(cell, .box_alloc_zeroed, &.{}, s_enter);
+            const s_init_hole = try b.stmt(.{ .set_local = .{ .target = hole, .value = head, .mode = .initialize_join_param, .next = s_init_cell } });
+            const s_init_k = try b.stmt(.{ .set_local = .{ .target = k, .value = c0, .mode = .initialize_join_param, .next = s_init_hole } });
+            const s_alloca = try b.ll(head, .ptr_alloca, &.{}, s_init_k);
+            const s_join = try b.stmt(.{ .join = .{
+                .id = jid,
+                .params = try store.addLocalSpan(&.{ k, hole }),
+                .body = s_cmp,
+                .remainder = s_alloca,
+            } });
+            const s_c1 = try b.litU64(c1, 1, s_join);
+            const s_c0 = try b.litU64(c0, 0, s_c1);
+            break :blk try b.addProc(
+                &.{pn},
+                &.{ pn, k, c0, c1, cond, k1, head, hole, cell, next_hole, final, st1, st2, tmp_box, tmp_list },
+                s_c0,
+                box_u64,
+            );
+        };
+
+        const driver = blk: {
+            const pn = try b.local(.u64);
+            const res = try b.local(box_u64);
+            const val = try b.local(.u64);
+            const s_ret = try b.stmt(.{ .ret = .{ .value = val } });
+            const s_ub = try b.ll(val, .box_unbox_borrowed, &.{res}, s_ret);
+            const s_call = try b.stmt(.{ .assign_call = .{
+                .target = res,
+                .proc = builder_proc,
+                .args = try store.addLocalSpan(&.{pn}),
+                .next = s_ub,
+            } });
+            break :blk try b.addProc(&.{pn}, &.{ pn, res, val }, s_call, .u64);
+        };
+        _ = driver;
+
+        const stats = try ArenaLower.run(allocator, &store, &layouts);
+        try ArenaLower.verifyLowered(allocator, &store, &layouts);
+        // `builder_proc` must still clone into caller's arena (mark_count = 0), and
+        // `tmp_box` must NOT promote to `.stack_frame` because `tmp_list` stayed `.heap`!
+        try testing.expectEqual(@as(u32, 1), stats.callee_arena_clones);
+        try testing.expectEqual(@as(u32, 0), stats.stack_promoted_allocs);
+        try testing.expectEqual(@as(u32, 0), stats.loop_arena_allocs);
+    }
+
+    // 3d: Forged `arena_exit(.reset_retaining_first_slab)` inside a returning TRMC loop
+    // MUST be rejected by `verifyLowered` as `PromotedValueLiveAcrossArenaReset`.
+    {
+        var store = LirStore.init(allocator);
+        defer store.deinit();
+        var layouts = try layout_mod.Store.init(allocator, base.target.TargetUsize.native);
+        defer layouts.deinit();
+        const box_u64 = try layouts.insertBox(.u64);
+        const ptr_box = try layouts.insertPtr(box_u64);
+        var b: Builder = .{ .store = &store, .layouts = &layouts };
+
+        const jid: JoinPointId = @fromBackingInt(1);
+        const pn = try b.local(.u64);
+        const k = try b.local(.u64);
+        const c0 = try b.local(.u64);
+        const c1 = try b.local(.u64);
+        const cond = try b.local(.bool);
+        const k1 = try b.local(.u64);
+        const head = try b.local(ptr_box);
+        const hole = try b.local(ptr_box);
+        const cell = try b.local(box_u64);
+        const next_hole = try b.local(ptr_box);
+        const final = try b.local(box_u64);
+        const st1 = try b.local(.zst);
+
+        const s_ret = try b.stmt(.{ .ret = .{ .value = final } });
+        const s_exit_loop = try b.stmt(.{ .arena_exit = .{ .mark_slot = 0, .depth = 0, .mode = .reset, .next = s_ret } });
+        const s_load = try b.ll(final, .ptr_load, &.{head}, s_exit_loop);
+
+        const s_back = try b.stmt(.{ .jump = .{ .target = jid } });
+        const s_reset_iter = try b.stmt(.{ .arena_exit = .{ .mark_slot = 0, .depth = 0, .mode = .reset_retaining_first_slab, .next = s_back } });
+        const s_set_hole = try b.stmt(.{ .set_local = .{ .target = hole, .value = next_hole, .mode = .initialize_join_param, .next = s_reset_iter } });
+        const s_set_k = try b.stmt(.{ .set_local = .{ .target = k, .value = k1, .mode = .initialize_join_param, .next = s_set_hole } });
+        const s_store = try b.ll(st1, .ptr_store, &.{ hole, cell }, s_set_k);
+        const s_cast = try b.ll(next_hole, .ptr_cast, &.{cell}, s_store);
+        const s_cell = try b.stmt(.{ .assign_low_level = .{
+            .target = cell,
+            .op = .box_alloc_zeroed,
+            .rc_effect = try store.addRcEffect(LIR.LowLevel.box_alloc_zeroed.rcEffect()),
+            .args = LIR.LocalSpan.empty(),
+            .extra = try store.addStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .scoped_arena }),
+            .next = s_cast,
+        } });
+        const s_k1 = try b.ll(k1, .num_int_add_wrap, &.{ k, c1 }, s_cell);
+
+        const s_sw = try b.stmt(.{ .switch_stmt = .{
+            .cond = cond,
+            .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = s_k1 }}),
+            .default_branch = s_load,
+        } });
+        const s_cmp = try b.ll(cond, .num_is_lt, &.{ k, pn }, s_sw);
+        const s_enter = try b.stmt(.{ .jump = .{ .target = jid } });
+        const s_enter_mark = try b.stmt(.{ .arena_enter = .{ .mark_slot = 0, .depth = 0, .next = s_enter } });
+        const s_init_hole = try b.stmt(.{ .set_local = .{ .target = hole, .value = head, .mode = .initialize_join_param, .next = s_enter_mark } });
+        const s_init_k = try b.stmt(.{ .set_local = .{ .target = k, .value = c0, .mode = .initialize_join_param, .next = s_init_hole } });
+        const s_alloca = try b.ll(head, .ptr_alloca, &.{}, s_init_k);
+        const s_join = try b.stmt(.{ .join = .{
+            .id = jid,
+            .params = try store.addLocalSpan(&.{ k, hole }),
+            .body = s_cmp,
+            .remainder = s_alloca,
+        } });
+        const s_c1 = try b.litU64(c1, 1, s_join);
+        const s_c0 = try b.litU64(c0, 0, s_c1);
+        const pid = try b.addProc(
+            &.{pn},
+            &.{ pn, k, c0, c1, cond, k1, head, hole, cell, next_hole, final, st1 },
+            s_c0,
+            box_u64,
+        );
+        store.setProcArenaInfo(pid, .{ .takes_caller_arena = true, .mark_count = 1 });
+
+        try testing.expectError(error.PromotedValueLiveAcrossArenaReset, ArenaLower.verifyLowered(allocator, &store, &layouts));
+    }
+
+    // 3e (P0-1a): `ptr_cast` pointer-to-int escape (`Box(U64) -> U64`) MUST keep the box on `.heap`
+    // and `verifyLowered` MUST reject forged `.stack_frame` promotion.
+    {
+        var store = LirStore.init(allocator);
+        defer store.deinit();
+        var layouts = try layout_mod.Store.init(allocator, base.target.TargetUsize.native);
+        defer layouts.deinit();
+        const box_u64 = try layouts.insertBox(.u64);
+        var b: Builder = .{ .store = &store, .layouts = &layouts };
+
+        const x = try b.local(.u64);
+        const bx = try b.local(box_u64);
+        const addr = try b.local(.u64);
+
+        const s_ret = try b.stmt(.{ .ret = .{ .value = addr } });
+        const s_cast = try b.ll(addr, .ptr_cast, &.{bx}, s_ret);
+        const s_bx = try b.ll(bx, .box_box, &.{x}, s_cast);
+        _ = try b.addProc(&.{x}, &.{ x, bx, addr }, s_bx, .u64);
+
+        const stats = try ArenaLower.run(allocator, &store, &layouts);
+        try ArenaLower.verifyLowered(allocator, &store, &layouts);
+        try testing.expectEqual(@as(u32, 0), stats.stack_promoted_allocs);
+        try testing.expectEqual(@as(u32, 0), stats.proc_arena_allocs);
+
+        store.getCFStmtPtr(s_bx).assign_low_level.extra = try store.addStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .stack_frame });
+        try testing.expectError(error.PromotedComponentHeapTainted, ArenaLower.verifyLowered(allocator, &store, &layouts));
+    }
+
+    // 3f (P0-1b): `ptr_cast` int-to-pointer forge (`U64 -> Ptr(Box(U64))`) followed by `ptr_store`
+    // MUST keep the stored box on `.heap` and `verifyLowered` MUST reject forged promotion.
+    {
+        var store = LirStore.init(allocator);
+        defer store.deinit();
+        var layouts = try layout_mod.Store.init(allocator, base.target.TargetUsize.native);
+        defer layouts.deinit();
+        const box_u64 = try layouts.insertBox(.u64);
+        const ptr_box = try layouts.insertPtr(box_u64);
+        var b: Builder = .{ .store = &store, .layouts = &layouts };
+
+        const addr = try b.local(.u64);
+        const x = try b.local(.u64);
+        const raw = try b.local(ptr_box);
+        const loc = try b.local(box_u64);
+        const st = try b.local(.zst);
+
+        const s_ret = try b.stmt(.{ .ret = .{ .value = x } });
+        const s_store = try b.ll(st, .ptr_store, &.{ raw, loc }, s_ret);
+        const s_loc = try b.ll(loc, .box_box, &.{x}, s_store);
+        const s_cast = try b.ll(raw, .ptr_cast, &.{addr}, s_loc);
+        _ = try b.addProc(&.{ addr, x }, &.{ addr, x, raw, loc, st }, s_cast, .u64);
+
+        const stats = try ArenaLower.run(allocator, &store, &layouts);
+        try ArenaLower.verifyLowered(allocator, &store, &layouts);
+        try testing.expectEqual(@as(u32, 0), stats.stack_promoted_allocs);
+        try testing.expectEqual(@as(u32, 0), stats.proc_arena_allocs);
+
+        store.getCFStmtPtr(s_loc).assign_low_level.extra = try store.addStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .stack_frame });
+        try testing.expectError(error.PromotedComponentHeapTainted, ArenaLower.verifyLowered(allocator, &store, &layouts));
+    }
+}

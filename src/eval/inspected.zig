@@ -3631,3 +3631,164 @@ test "Stage 1B.2: real Roc scoped-arena program matches across interpreter, dev,
         try std.testing.expectEqualStrings(expected, actual);
     }
 }
+
+test "Stage 1B.4: TRMC binary_trees promotes make_tree and read-only check_tree across all backends" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Pure recursive ADT benchmark shape (no scratch containers): tests TRMC pointer ops,
+    // immortal `.static_data` Leaf, long-lived proc-scoped tree + inner loop-reset trees,
+    // and read-only RC-elided `check_tree` specialization end-to-end.
+    const expr_source =
+        \\{
+        \\    Tree := [Leaf, Node(Tree, U64, Tree)]
+        \\
+        \\    make_tree : U64, U64 -> Tree
+        \\    make_tree = |depth, item| {
+        \\        if depth == 0 {
+        \\            Tree.Leaf
+        \\        } else {
+        \\            Tree.Node(make_tree(depth - 1, item), item, make_tree(depth - 1, item + 1))
+        \\        }
+        \\    }
+        \\
+        \\    check_tree : Tree -> U64
+        \\    check_tree = |tree| match tree {
+        \\        Leaf => 1
+        \\        Node(l, item, r) => item + check_tree(l) + check_tree(r)
+        \\    }
+        \\
+        \\    run_bench : U64, U64 -> U64
+        \\    run_bench = |iters, depth| {
+        \\        long_lived = make_tree(depth, 1)
+        \\        var $acc = 0.U64
+        \\        var $i = 0.U64
+        \\        while $i < iters {
+        \\            t = make_tree(depth, $i + 1)
+        \\            $acc = $acc + check_tree(t)
+        \\            $i = $i + 1
+        \\        }
+        \\        $acc + check_tree(long_lived)
+        \\    }
+        \\
+        \\    iters = {
+        \\        dbg 6.U64
+        \\        6.U64
+        \\    }
+        \\    depth = {
+        \\        dbg 5.U64
+        \\        5.U64
+        \\    }
+        \\    run_bench(iters, depth)
+        \\}
+    ;
+
+    var baseline = try compileInspectedProgramWithOptions(allocator, io, .expr, expr_source, &.{}, .{
+        .enable_scoped_arenas = false,
+        .wasm = .skip,
+    });
+    defer baseline.deinit(allocator);
+    try std.testing.expect(!try parsedResourcesHaveErrorDiagnostics(allocator, &baseline.resources));
+
+    var arena_prog = try compileInspectedProgramWithOptions(allocator, io, .expr, expr_source, &.{}, .{
+        .enable_scoped_arenas = true,
+        .wasm = .lower,
+    });
+    defer arena_prog.deinit(allocator);
+    try std.testing.expect(!try parsedResourcesHaveErrorDiagnostics(allocator, &arena_prog.resources));
+
+    const arena_store = &arena_prog.lowered.view.store;
+    var saw_caller_arena_proc = false;
+    var saw_pass_arena_call = false;
+    var saw_loop_reset = false;
+    var saw_readonly_clone = false;
+    for (0..arena_store.procSpecCount()) |pi| {
+        const pid: lir.LIR.LirProcSpecId = @fromBackingInt(@as(u32, @intCast(pi)));
+        const spec = arena_store.getProcSpec(pid);
+        const info = arena_store.procArenaInfo(pid);
+        if (info.takes_caller_arena) saw_caller_arena_proc = true;
+        if (!info.takes_caller_arena and info.mark_count == 0 and spec.body.get() != null) {
+            var walk = try lir.BodyClone.ReachableStmts.initWithAllocator(arena_store, spec.body.get().?, allocator);
+            defer walk.deinit();
+            var has_rc = false;
+            var has_unbox = false;
+            while (try walk.next()) |sid| {
+                switch (arena_store.getCFStmt(sid)) {
+                    .incref, .decref, .decref_if_initialized, .free => has_rc = true,
+                    .assign_low_level => |ll| {
+                        if (ll.op == .box_unbox_borrowed) has_unbox = true;
+                    },
+                    .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .arena_enter, .arena_exit, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash, .dyn => {},
+                }
+            }
+            if (has_unbox and !has_rc) saw_readonly_clone = true;
+        }
+    }
+    for (0..arena_store.cfStmtCount()) |idx| {
+        const stmt = arena_store.getCFStmt(@fromBackingInt(@as(u32, @intCast(idx))));
+        switch (stmt) {
+            .assign_call => |ac| {
+                if (arena_store.stmtRowOrDefault(ac.extra).pass_arena) saw_pass_arena_call = true;
+            },
+            .arena_exit => |ax| {
+                if (ax.mode == .reset_retaining_first_slab) saw_loop_reset = true;
+            },
+            .init_uninitialized, .assign_ref, .assign_literal, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .arena_enter, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash, .dyn => {},
+        }
+    }
+    try std.testing.expect(saw_caller_arena_proc);
+    try std.testing.expect(saw_pass_arena_call);
+    try std.testing.expect(saw_loop_reset);
+    try std.testing.expect(saw_readonly_clone);
+
+    const runProgram = struct {
+        fn exec(
+            alloc: Allocator,
+            comptime backend_kind: InspectedRun.Backend,
+            lowered: *const LoweredProgram,
+        ) (Error || error{TestUnexpectedResult})![]u8 {
+            const program: InspectedRun.Program = .{
+                .store = &lowered.view.store,
+                .layouts = &lowered.view.layouts,
+                .erased_capture_prefix = 0,
+                .main_proc = lowered.mainProc(),
+                .static_data = lowered.view.static_data,
+                .static_data_value_count = lowered.view.static_data_value_count,
+            };
+            var res = try InspectedRun.run(alloc, backend_kind, program, if (backend_kind == .interpreter) .reject else {});
+            defer res.deinit(alloc);
+            return switch (res.outcome) {
+                .returned => |bytes| try alloc.dupe(u8, bytes),
+                .crashed => return error.TestUnexpectedResult,
+            };
+        }
+    }.exec;
+
+    const expected = try runProgram(allocator, .interpreter, &baseline.lowered);
+    defer allocator.free(expected);
+
+    // Interpreter
+    {
+        const actual = try runProgram(allocator, .interpreter, &arena_prog.lowered);
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+    // Dev
+    if (backend.host_lir_codegen_available) {
+        const actual = try runProgram(allocator, .dev, &arena_prog.lowered);
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+    // Wasm
+    {
+        const actual = try runProgram(allocator, .wasm, &arena_prog.wasm_lowered.?);
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+    // LLVM
+    if (builtin.target.os.tag != .freestanding) {
+        const actual = try runProgram(allocator, .llvm, &arena_prog.lowered);
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+}

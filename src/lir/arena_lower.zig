@@ -64,7 +64,7 @@ pub const RunStats = struct {
     proc_arena_allocs: u32 = 0,
     /// Loop-iteration allocations stamped with `AllocStorage.scoped_arena`.
     loop_arena_allocs: u32 = 0,
-    /// Caller-arena callee clones created with `ProcArenaInfo.takes_caller_arena = true`.
+    /// Specialized callee clones created (caller-arena and read-only RC-elided variants).
     callee_arena_clones: u32 = 0,
     /// Direct calls rewritten to arena clones with `CallExtra.pass_arena = true`.
     pass_arena_calls: u32 = 0,
@@ -123,6 +123,11 @@ const ProcSummary = struct {
     is_analyzable: bool = false,
     param_escape: [max_tracked_params]EscapeState = @splat(EscapeState.top),
     param_heap_tainted: u64 = std.math.maxInt(u64),
+    /// Non-escaping, non-returning, non-hard-tainted pointer parameters whose
+    /// component has explicit RC statements (or forwards to another callee's
+    /// `param_rc_only_tainted` parameter). Safe to specialize into an RC-elided
+    /// read-only clone when called with proven arena/stack arguments.
+    param_rc_only_tainted: u64 = 0,
     return_alloc_escape: EscapeState = EscapeState.none,
     return_may_carry_non_param_heap: bool = true,
     return_may_carry_param: bool = true,
@@ -144,6 +149,13 @@ const ProcSummary = struct {
         return (self.param_heap_tainted & (@as(u64, 1) << @intCast(idx))) != 0;
     }
 
+    fn paramRcOnlyTainted(self: *const ProcSummary, idx: usize) bool {
+        if (!self.is_analyzable or idx >= max_tracked_params or idx >= self.param_count) {
+            return false;
+        }
+        return (self.param_rc_only_tainted & (@as(u64, 1) << @intCast(idx))) != 0;
+    }
+
     fn isCallerArenaCallee(self: *const ProcSummary) bool {
         return self.is_analyzable and
             self.has_return_arena_alloc and
@@ -156,6 +168,7 @@ const ProcSummary = struct {
     fn eql(a: ProcSummary, b: ProcSummary) bool {
         if (a.is_analyzable != b.is_analyzable or
             a.param_heap_tainted != b.param_heap_tainted or
+            a.param_rc_only_tainted != b.param_rc_only_tainted or
             !a.return_alloc_escape.eql(b.return_alloc_escape) or
             a.return_may_carry_non_param_heap != b.return_may_carry_non_param_heap or
             a.return_may_carry_param != b.return_may_carry_param or
@@ -329,11 +342,15 @@ fn isPostArcArenaCompatibleLowLevel(op: LIR.LowLevel, rc: LIR.LowLevel.RcEffect)
         op == .list_with_capacity or
         op == .str_with_capacity or
         op == .box_unbox_borrowed or
-        op == .list_get_unsafe)
+        op == .list_get_unsafe or
+        op == .ptr_alloca or
+        op == .ptr_cast or
+        op == .ptr_store or
+        op == .ptr_load)
     {
         return true;
     }
-    if (op == .ptr_alloca or op == .ptr_store or op == .ptr_load or op == .ptr_cast or op == .crash) {
+    if (op == .crash) {
         return false;
     }
     if (op.observesRefcount() or op.mutatesMemory()) return false;
@@ -424,6 +441,7 @@ const LoopInfo = struct {
     header_node: u32,
     is_natural: bool,
     member_count: u32,
+    parent_loop: ?u32 = null,
     live_at_boundary: []u64,
 };
 
@@ -503,7 +521,10 @@ const ProcGraph = struct {
     local_count: u32 = 0,
     local_ids: []LocalId = &.{},
     local_is_ptr: []bool = &.{},
+    local_is_raw_ptr: []bool = &.{},
     ret_locals: []u32 = &.{},
+    /// Destination dense locals written by TRMC `ptr_store(dest, val)`.
+    ptr_store_dests: []u32 = &.{},
 
     base_escape: []EscapeState = &.{},
     /// Local heap/incompatible taint (excludes explicit RC statements and own params).
@@ -526,7 +547,9 @@ const ProcGraph = struct {
     fn deinit(self: *ProcGraph, allocator: Allocator) void {
         allocator.free(self.local_ids);
         allocator.free(self.local_is_ptr);
+        allocator.free(self.local_is_raw_ptr);
         allocator.free(self.ret_locals);
+        allocator.free(self.ptr_store_dests);
         allocator.free(self.base_escape);
         allocator.free(self.base_taint_no_params);
         allocator.free(self.base_rc_touched);
@@ -952,6 +975,11 @@ fn buildProcGraph(
             for (loops.items) |lp| allocator.free(lp.live_at_boundary);
             loops.deinit(allocator);
         }
+        var loop_members = std.ArrayList([]bool).empty;
+        defer {
+            for (loop_members.items) |m| allocator.free(m);
+            loop_members.deinit(allocator);
+        }
 
         const edge_is_back = try allocator.alloc(bool, cfg_edges.items.len);
         defer allocator.free(edge_is_back);
@@ -1050,7 +1078,11 @@ fn buildProcGraph(
             }
 
             const loop_idx: u32 = @intCast(loops.items.len);
-            try loops.append(allocator, .{
+            try loop_members.ensureUnusedCapacity(allocator, 1);
+            try loops.ensureUnusedCapacity(allocator, 1);
+            const members_copy = try allocator.dupe(bool, in_this_loop);
+            loop_members.appendAssumeCapacity(members_copy);
+            loops.appendAssumeCapacity(.{
                 .join_id = hdr.join_id,
                 .header_node = h,
                 .is_natural = is_natural,
@@ -1104,12 +1136,30 @@ fn buildProcGraph(
                 lp.is_natural = false;
             }
         }
+        // Compute immediate enclosing natural loop (`parent_loop`) for each loop.
+        for (loops.items, 0..) |*lp, li| {
+            var best_parent: ?u32 = null;
+            var best_size: u32 = std.math.maxInt(u32);
+            for (loops.items, 0..) |outer, lj| {
+                if (li == lj) continue;
+                if (!loop_members.items[lj][lp.header_node]) continue;
+                if (outer.member_count > lp.member_count and outer.member_count < best_size) {
+                    best_size = outer.member_count;
+                    best_parent = @intCast(lj);
+                }
+            }
+            lp.parent_loop = best_parent;
+        }
 
         graph.loops = try loops.toOwnedSlice(allocator);
     }
 
     // Pass 4: Build value-flow edges and seed base escape, taint, heap sources, RC touches,
     // allocations, and direct calls.
+    graph.local_is_raw_ptr = try allocator.alloc(bool, local_count);
+    for (graph.local_ids, 0..) |lid, d| {
+        graph.local_is_raw_ptr[d] = layouts.getLayout(store.getLocal(lid).layout_idx).tag == .ptr;
+    }
     graph.base_escape = try allocator.alloc(EscapeState, local_count);
     graph.base_taint_no_params = try allocator.alloc(bool, local_count);
     graph.base_rc_touched = try allocator.alloc(bool, local_count);
@@ -1119,6 +1169,17 @@ fn buildProcGraph(
     @memset(graph.base_rc_touched, false);
     @memset(graph.base_non_param_heap_source, false);
 
+    // Raw `.ptr` parameters are never produced by user Roc code; taint them defensively.
+    for (0..@min(@as(usize, graph.param_count), max_tracked_params)) |pi| {
+        if (graph.param_dense[pi]) |pd| {
+            if (graph.local_is_raw_ptr[pd]) {
+                graph.base_escape[pd] = EscapeState.external;
+                graph.base_taint_no_params[pd] = true;
+                graph.base_non_param_heap_source[pd] = true;
+            }
+        }
+    }
+
     var fwd_flow_edges = std.ArrayList(FlowEdgeDense).empty;
     defer fwd_flow_edges.deinit(allocator);
     var rev_flow_edges = std.ArrayList(FlowEdgeDense).empty;
@@ -1127,6 +1188,8 @@ fn buildProcGraph(
     defer undir_flow_edges.deinit(allocator);
     var ret_locals_list = std.ArrayList(u32).empty;
     defer ret_locals_list.deinit(allocator);
+    var ptr_store_dests_list = std.ArrayList(u32).empty;
+    defer ptr_store_dests_list.deinit(allocator);
     var allocs_list = std.ArrayList(RawAllocSite).empty;
     defer allocs_list.deinit(allocator);
     var calls_list = std.ArrayList(DirectCallRecord).empty;
@@ -1150,6 +1213,11 @@ fn buildProcGraph(
             try self.undir.append(self.allocator, .{ .src = src, .dst = dst });
             try self.undir.append(self.allocator, .{ .src = dst, .dst = src });
         }
+
+        fn addBidir(self: *@This(), a: u32, b: u32) Allocator.Error!void {
+            try self.add(a, b);
+            try self.add(b, a);
+        }
     };
     var adder: EdgeAdder = .{
         .is_ptr = graph.local_is_ptr,
@@ -1158,6 +1226,15 @@ fn buildProcGraph(
         .undir = &undir_flow_edges,
         .allocator = allocator,
     };
+    const taintRawPtr = struct {
+        fn f(g: *ProcGraph, d: u32) void {
+            if (g.local_is_raw_ptr[d]) {
+                g.base_escape[d] = g.base_escape[d].join(EscapeState.external);
+                g.base_taint_no_params[d] = true;
+                g.base_non_param_heap_source[d] = true;
+            }
+        }
+    }.f;
 
     for (cfg_stmts.items, 0..) |stmt_id, ni| {
         const stmt = store.getCFStmt(stmt_id);
@@ -1168,34 +1245,50 @@ fn buildProcGraph(
             .assign_ref => |s| {
                 const src = interner.get(s.op.source).?;
                 const dst = interner.get(s.target).?;
-                try adder.add(src, dst);
+                if (s.op.kind == .local and (graph.local_is_raw_ptr[src] or graph.local_is_raw_ptr[dst])) {
+                    try adder.addBidir(src, dst);
+                } else {
+                    try adder.add(src, dst);
+                    taintRawPtr(&graph, src);
+                    taintRawPtr(&graph, dst);
+                }
             },
             .set_local => |s| {
                 const src = interner.get(s.value).?;
                 const dst = interner.get(s.target).?;
-                try adder.add(src, dst);
+                if (graph.local_is_raw_ptr[src] or graph.local_is_raw_ptr[dst]) {
+                    try adder.addBidir(src, dst);
+                } else {
+                    try adder.add(src, dst);
+                }
             },
             .assign_struct => |s| {
                 const dst = interner.get(s.target).?;
+                taintRawPtr(&graph, dst);
                 const fields = store.getLocalSpan(s.fields);
                 for (0..fields.len) |fi| {
                     const src = interner.get(GuardedList.at(fields, fi)).?;
                     try adder.add(src, dst);
+                    taintRawPtr(&graph, src);
                 }
             },
             .assign_tag => |s| {
+                const dst = interner.get(s.target).?;
+                taintRawPtr(&graph, dst);
                 if (s.payload) |payload| {
                     const src = interner.get(payload).?;
-                    const dst = interner.get(s.target).?;
                     try adder.add(src, dst);
+                    taintRawPtr(&graph, src);
                 }
             },
             .assign_list => |s| {
                 const dst = interner.get(s.target).?;
+                taintRawPtr(&graph, dst);
                 const elems = store.getLocalSpan(s.elems);
                 for (0..elems.len) |ei| {
                     const src = interner.get(GuardedList.at(elems, ei)).?;
                     try adder.add(src, dst);
+                    taintRawPtr(&graph, src);
                 }
                 const kind = classifyAllocStmt(store, layouts, stmt);
                 if (kind != .none) {
@@ -1214,7 +1307,10 @@ fn buildProcGraph(
             },
             .assign_literal => |s| {
                 const dst = interner.get(s.target).?;
-                if (graph.local_is_ptr[dst]) {
+                taintRawPtr(&graph, dst);
+                // Frozen `.static_data` literals (e.g. `Tree.Leaf`) are immortal (rc=0,
+                // zero heap allocation) and safely coexist with promoted arena/stack values.
+                if (graph.local_is_ptr[dst] and s.value != .static_data) {
                     graph.base_taint_no_params[dst] = true;
                     graph.base_non_param_heap_source[dst] = true;
                 }
@@ -1269,26 +1365,95 @@ fn buildProcGraph(
                     graph.base_non_param_heap_source[dst] = true;
                 }
 
-                if (s.op == .ptr_store) {
+                if (s.op == .ptr_alloca) {
+                    // Stack-local TRMC cell: zero heap allocation, zero refcount.
+                    if (!graph.local_is_raw_ptr[dst] and graph.local_is_ptr[dst]) {
+                        graph.base_taint_no_params[dst] = true;
+                        graph.base_non_param_heap_source[dst] = true;
+                    }
+                } else if (s.op == .ptr_cast) {
+                    if (args.len == 1) {
+                        const a0 = interner.get(GuardedList.at(args, 0)).?;
+                        if (graph.local_is_ptr[a0] and graph.local_is_ptr[dst]) {
+                            try adder.addBidir(a0, dst);
+                        } else {
+                            // Pointer-to-int escape or int-to-pointer forge: taint whichever side carries a pointer.
+                            if (graph.local_is_ptr[a0]) {
+                                graph.base_escape[a0] = graph.base_escape[a0].join(EscapeState.external);
+                                graph.base_taint_no_params[a0] = true;
+                            }
+                            if (graph.local_is_ptr[dst]) {
+                                graph.base_escape[dst] = graph.base_escape[dst].join(EscapeState.external);
+                                graph.base_taint_no_params[dst] = true;
+                                graph.base_non_param_heap_source[dst] = true;
+                            }
+                        }
+                    } else {
+                        for (0..args.len) |ai| {
+                            const a = interner.get(GuardedList.at(args, ai)).?;
+                            if (graph.local_is_ptr[a]) {
+                                graph.base_escape[a] = graph.base_escape[a].join(EscapeState.external);
+                                graph.base_taint_no_params[a] = true;
+                            }
+                        }
+                        if (graph.local_is_ptr[dst]) {
+                            graph.base_taint_no_params[dst] = true;
+                            graph.base_non_param_heap_source[dst] = true;
+                        }
+                    }
+                } else if (s.op == .ptr_store) {
+                    if (graph.local_is_ptr[dst]) {
+                        graph.base_escape[dst] = graph.base_escape[dst].join(EscapeState.external);
+                        graph.base_taint_no_params[dst] = true;
+                        graph.base_non_param_heap_source[dst] = true;
+                    }
                     if (args.len >= 2) {
                         const p_dest = interner.get(GuardedList.at(args, 0)).?;
                         const p_val = interner.get(GuardedList.at(args, 1)).?;
                         try adder.add(p_val, p_dest);
-                        if (graph.local_is_ptr[p_dest]) {
-                            graph.base_non_param_heap_source[p_dest] = true;
+                        try ptr_store_dests_list.append(allocator, p_dest);
+                        taintRawPtr(&graph, p_val);
+                        if (!graph.local_is_raw_ptr[p_dest]) {
+                            if (graph.local_is_ptr[p_dest]) {
+                                graph.base_escape[p_dest] = graph.base_escape[p_dest].join(EscapeState.external);
+                                graph.base_taint_no_params[p_dest] = true;
+                            }
+                            if (graph.local_is_ptr[p_val]) {
+                                graph.base_escape[p_val] = graph.base_escape[p_val].join(EscapeState.external);
+                                graph.base_taint_no_params[p_val] = true;
+                            }
+                        }
+                    } else {
+                        for (0..args.len) |ai| {
+                            const a = interner.get(GuardedList.at(args, ai)).?;
+                            if (graph.local_is_ptr[a]) {
+                                graph.base_escape[a] = graph.base_escape[a].join(EscapeState.external);
+                                graph.base_taint_no_params[a] = true;
+                            }
                         }
                     }
-                    for (0..args.len) |ai| {
-                        const a = interner.get(GuardedList.at(args, ai)).?;
-                        if (graph.local_is_ptr[a]) {
-                            graph.base_escape[a] = graph.base_escape[a].join(EscapeState.external);
-                            graph.base_taint_no_params[a] = true;
+                } else if (s.op == .ptr_load) {
+                    if (args.len >= 1) {
+                        const p_src = interner.get(GuardedList.at(args, 0)).?;
+                        try adder.add(p_src, dst);
+                        taintRawPtr(&graph, dst);
+                        if (!graph.local_is_raw_ptr[p_src]) {
+                            if (graph.local_is_ptr[p_src]) graph.base_taint_no_params[p_src] = true;
+                            if (graph.local_is_ptr[dst]) {
+                                graph.base_taint_no_params[dst] = true;
+                                graph.base_non_param_heap_source[dst] = true;
+                            }
                         }
+                    } else if (graph.local_is_ptr[dst]) {
+                        graph.base_taint_no_params[dst] = true;
+                        graph.base_non_param_heap_source[dst] = true;
                     }
                 } else {
                     const flow_mask = rc.retain_args | rc.result_aliases_consumed_args | rc.result_borrows_args | rc.result_shares_args;
+                    taintRawPtr(&graph, dst);
                     for (0..args.len) |ai| {
                         const a = interner.get(GuardedList.at(args, ai)).?;
+                        taintRawPtr(&graph, a);
                         if (!graph.local_is_ptr[a]) continue;
                         if (ai >= 64) {
                             graph.base_escape[a] = graph.base_escape[a].join(EscapeState.external);
@@ -1305,7 +1470,7 @@ fn buildProcGraph(
                     }
                     if (!arena_compat and graph.local_is_ptr[dst]) {
                         graph.base_taint_no_params[dst] = true;
-                        if (alloc_kind == .none and (rc.may_allocate or s.op == .ptr_alloca or s.op == .ptr_load or s.op == .ptr_cast)) {
+                        if (alloc_kind == .none and rc.may_allocate) {
                             graph.base_non_param_heap_source[dst] = true;
                         }
                     }
@@ -1313,11 +1478,13 @@ fn buildProcGraph(
             },
             .assign_call => |s| {
                 const dst = interner.get(s.target).?;
+                taintRawPtr(&graph, dst);
                 const ordinary = isDirectCallOrdinary(store, s);
                 const args = store.getLocalSpan(s.args);
                 const arg_start: u32 = @intCast(call_args_dense_list.items.len);
                 for (0..args.len) |ai| {
                     const ad = interner.get(GuardedList.at(args, ai)).?;
+                    taintRawPtr(&graph, ad);
                     try call_args_dense_list.append(allocator, ad);
                 }
                 try calls_list.append(allocator, .{
@@ -1428,6 +1595,7 @@ fn buildProcGraph(
             .jump => {},
             .ret => |s| {
                 const v = interner.get(s.value).?;
+                taintRawPtr(&graph, v);
                 try ret_locals_list.append(allocator, v);
                 if (graph.local_is_ptr[v]) {
                     graph.base_escape[v] = graph.base_escape[v].join(EscapeState.returns_only);
@@ -1491,6 +1659,7 @@ fn buildProcGraph(
     graph.rev_flow = try buildCsr(allocator, local_count, rev_flow_edges.items);
     graph.undir_flow = try buildCsr(allocator, local_count, undir_flow_edges.items);
     graph.ret_locals = try ret_locals_list.toOwnedSlice(allocator);
+    graph.ptr_store_dests = try ptr_store_dests_list.toOwnedSlice(allocator);
     graph.call_arg_dense = try call_args_dense_list.toOwnedSlice(allocator);
     graph.calls = try calls_list.toOwnedSlice(allocator);
     graph.allocs = try allocs_list.toOwnedSlice(allocator);
@@ -1667,12 +1836,14 @@ fn propagateForwardWithExtras(
 const ProcPhase1Result = struct {
     escape: []EscapeState,
     local_taint: []bool,
+    body_taint: []bool,
     extra_undir: CsrGraph,
     summary: ProcSummary,
 
     fn deinit(self: *ProcPhase1Result, allocator: Allocator) void {
         allocator.free(self.escape);
         allocator.free(self.local_taint);
+        allocator.free(self.body_taint);
         self.extra_undir.deinit(allocator);
     }
 };
@@ -1688,7 +1859,9 @@ fn solveProcPhase1(
     const local_taint = try allocator.alloc(bool, n);
     errdefer allocator.free(local_taint);
     const body_taint = try allocator.alloc(bool, n);
-    defer allocator.free(body_taint);
+    errdefer allocator.free(body_taint);
+    const rc_taint = try allocator.alloc(bool, n);
+    defer allocator.free(rc_taint);
     const from_non_param_heap = try allocator.alloc(bool, n);
     defer allocator.free(from_non_param_heap);
     const from_param = try allocator.alloc(bool, n);
@@ -1696,14 +1869,10 @@ fn solveProcPhase1(
 
     @memcpy(escape, graph.base_escape);
     @memcpy(local_taint, graph.base_taint_no_params);
+    @memcpy(body_taint, graph.base_taint_no_params);
+    @memcpy(rc_taint, graph.base_rc_touched);
     @memcpy(from_non_param_heap, graph.base_non_param_heap_source);
     @memset(from_param, false);
-    // Explicit RC touches taint `body_taint` (disqualifying callee parameters from
-    // receiving arena pointers), but do NOT taint `local_taint` (pure-promoted local
-    // components will have their RC statements elided).
-    for (0..n) |v| {
-        body_taint[v] = graph.base_taint_no_params[v] or graph.base_rc_touched[v];
-    }
 
     for (0..max_tracked_params) |pi| {
         if (graph.param_dense[pi]) |pd| {
@@ -1752,11 +1921,13 @@ fn solveProcPhase1(
             if (callee_sum.paramHeapTainted(ai)) {
                 body_taint[arg_d] = true;
                 local_taint[arg_d] = true;
+            } else if (callee_sum.paramRcOnlyTainted(ai)) {
+                rc_taint[arg_d] = true;
             }
         }
 
         if (graph.local_is_ptr[call.target_dense]) {
-            if (!callee_sum.is_analyzable or callee_sum.return_may_carry_non_param_heap or call.escapes_enclosing_loop) {
+            if (!callee_sum.is_analyzable or callee_sum.return_may_carry_non_param_heap) {
                 body_taint[call.target_dense] = true;
                 local_taint[call.target_dense] = true;
                 from_non_param_heap[call.target_dense] = true;
@@ -1776,7 +1947,12 @@ fn solveProcPhase1(
         extra_undir = try buildCsr(allocator, n, extra_undir_list.items);
     }
 
-    // Re-check loop boundary escape including `extra_undir` edges from parameter-returning calls.
+    try propagateEscapeWithExtras(allocator, graph, escape, &extra_rev);
+
+    try propagateForwardWithExtras(allocator, graph, from_param, &extra_fwd);
+
+    // Re-check loop boundary escape including `extra_undir` edges from parameter-returning calls,
+    // for non-returning allocations/calls only (returning sites allocate in caller's arena).
     var call_boundary_taint = try allocator.alloc(bool, n);
     defer allocator.free(call_boundary_taint);
     @memset(call_boundary_taint, false);
@@ -1792,14 +1968,14 @@ fn solveProcPhase1(
             try propagateUndirectedWithExtras(allocator, graph, call_boundary_taint, &extra_undir);
             const li_u32: u32 = @intCast(li);
             for (graph.allocs) |a| {
-                if (a.enclosing_loop == li_u32 and call_boundary_taint[a.target_dense]) {
+                if (a.enclosing_loop == li_u32 and !escape[a.target_dense].may_return and call_boundary_taint[a.target_dense]) {
                     local_taint[a.target_dense] = true;
                     body_taint[a.target_dense] = true;
                     from_non_param_heap[a.target_dense] = true;
                 }
             }
             for (graph.calls) |c| {
-                if (c.enclosing_loop == li_u32 and call_boundary_taint[c.target_dense]) {
+                if (c.enclosing_loop == li_u32 and !escape[c.target_dense].may_return and call_boundary_taint[c.target_dense]) {
                     local_taint[c.target_dense] = true;
                     body_taint[c.target_dense] = true;
                     from_non_param_heap[c.target_dense] = true;
@@ -1808,9 +1984,6 @@ fn solveProcPhase1(
         }
     }
 
-    try propagateEscapeWithExtras(allocator, graph, escape, &extra_rev);
-
-    try propagateForwardWithExtras(allocator, graph, from_param, &extra_fwd);
     var ret_has_param = false;
     for (graph.ret_locals) |rd| {
         if (graph.local_is_ptr[rd] and from_param[rd]) {
@@ -1827,8 +2000,29 @@ fn solveProcPhase1(
     try propagateUndirectedWithExtras(allocator, graph, touches_returning, &extra_undir);
 
     while (true) {
+        var changed = false;
+        // A `ptr_store` into a destination reachable from a parameter mutates caller-owned
+        // memory, so its destination (and everything stored into it) escapes externally and
+        // must remain heap-tainted.
+        for (graph.ptr_store_dests) |p_dest| {
+            if (from_param[p_dest]) {
+                if (!escape[p_dest].escapes_extern) {
+                    escape[p_dest] = escape[p_dest].join(EscapeState.external);
+                    try propagateEscapeWithExtras(allocator, graph, escape, &extra_rev);
+                    changed = true;
+                }
+                if (!local_taint[p_dest] or !body_taint[p_dest] or !from_non_param_heap[p_dest]) {
+                    local_taint[p_dest] = true;
+                    body_taint[p_dest] = true;
+                    from_non_param_heap[p_dest] = true;
+                    changed = true;
+                }
+            }
+        }
+
         try propagateUndirectedWithExtras(allocator, graph, local_taint, &extra_undir);
         try propagateUndirectedWithExtras(allocator, graph, body_taint, &extra_undir);
+        try propagateUndirectedWithExtras(allocator, graph, rc_taint, &extra_undir);
         try propagateForwardWithExtras(allocator, graph, from_non_param_heap, &extra_fwd);
 
         var ret_cannot_be_caller_arena = ret_has_param;
@@ -1841,14 +2035,13 @@ fn solveProcPhase1(
             }
         }
 
-        var changed = false;
         for (graph.allocs) |a| {
             const d = a.target_dense;
             const e = escape[d];
             const forced_heap = local_taint[d] or
                 e.escapes_extern or
-                a.escapes_enclosing_loop or
-                (e.may_return and (a.in_cycle or ret_cannot_be_caller_arena)) or
+                (!e.may_return and a.escapes_enclosing_loop) or
+                (e.may_return and ret_cannot_be_caller_arena) or
                 (!e.may_return and touches_returning[d]);
             if (forced_heap) {
                 if (!local_taint[d]) {
@@ -1872,8 +2065,8 @@ fn solveProcPhase1(
             const e = escape[d];
             const forced_heap = local_taint[d] or
                 e.escapes_extern or
-                c.escapes_enclosing_loop or
-                (e.may_return and (c.in_cycle or ret_cannot_be_caller_arena)) or
+                (!e.may_return and c.escapes_enclosing_loop) or
+                (e.may_return and ret_cannot_be_caller_arena) or
                 (!e.may_return and touches_returning[d]);
             if (forced_heap) {
                 if (!local_taint[d]) {
@@ -1944,6 +2137,7 @@ fn solveProcPhase1(
         .is_analyzable = true,
         .param_escape = @splat(EscapeState.none),
         .param_heap_tainted = param_comp_taint,
+        .param_rc_only_tainted = 0,
         .return_alloc_escape = EscapeState.none,
         .return_may_carry_non_param_heap = false,
         .return_may_carry_param = ret_has_param,
@@ -1956,14 +2150,21 @@ fn solveProcPhase1(
         if (graph.param_dense[pi]) |pd| {
             if (graph.local_is_ptr[pd]) {
                 sum.param_escape[pi] = escape[pd];
-                if (body_taint[pd]) {
-                    sum.param_heap_tainted |= (@as(u64, 1) << @intCast(pi));
+                const bit = @as(u64, 1) << @intCast(pi);
+                if (body_taint[pd] or
+                    escape[pd].escapes_extern or
+                    ((escape[pd].may_return or touches_returning[pd]) and rc_taint[pd]))
+                {
+                    sum.param_heap_tainted |= bit;
+                } else if (rc_taint[pd] and (sum.param_heap_tainted & bit) == 0) {
+                    sum.param_rc_only_tainted |= bit;
                 }
             }
         }
     }
     if (graph.param_count > max_tracked_params) {
         sum.param_heap_tainted = std.math.maxInt(u64);
+        sum.param_rc_only_tainted = 0;
     }
 
     for (graph.ret_locals) |rd| {
@@ -1975,14 +2176,14 @@ fn solveProcPhase1(
 
     for (graph.allocs) |a| {
         const d = a.target_dense;
-        if (!local_taint[d] and !a.in_cycle and escape[d].may_return) {
+        if (!local_taint[d] and escape[d].may_return) {
             sum.return_alloc_escape = sum.return_alloc_escape.join(escape[d]);
         }
     }
     for (graph.calls) |c| {
         if (!c.is_ordinary) continue;
         const d = c.target_dense;
-        if (graph.local_is_ptr[d] and !local_taint[d] and !c.in_cycle and escape[d].may_return) {
+        if (graph.local_is_ptr[d] and !local_taint[d] and escape[d].may_return) {
             sum.return_alloc_escape = sum.return_alloc_escape.join(escape[d]);
         }
     }
@@ -1990,6 +2191,7 @@ fn solveProcPhase1(
     return .{
         .escape = escape,
         .local_taint = local_taint,
+        .body_taint = body_taint,
         .extra_undir = extra_undir,
         .summary = sum,
     };
@@ -2051,35 +2253,74 @@ fn buildProcDecision(
     var loop_used_clone = try allocator.alloc(bool, graph.loops.len);
     defer allocator.free(loop_used_clone);
     @memset(loop_used_clone, false);
+    // Any loop containing a returning allocation/call (into the caller's arena)
+    // must NOT reset the arena on its backedge or exit, because that would destroy
+    // nodes of the value being returned.
+    var loop_forbids_reset = try allocator.alloc(bool, graph.loops.len);
+    defer allocator.free(loop_forbids_reset);
+    @memset(loop_forbids_reset, false);
 
+    // Pass A: Identify returning allocations and calls into the caller's arena
+    // (including TRMC returning-loop builders like `make_tree`).
     for (graph.allocs, 0..) |a, ai| {
         const d = a.target_dense;
         if (phase1.local_taint[d]) continue;
         const e = phase1.escape[d];
         if (e.escapes_extern) continue;
+        if (e.may_return and self_is_caller_arena) {
+            dec.alloc_classes[ai] = .callee_return_arena_candidate;
+            var cur = a.enclosing_loop;
+            while (cur) |li| : (cur = graph.loops[li].parent_loop) {
+                loop_forbids_reset[li] = true;
+            }
+        }
+    }
+    for (graph.calls, 0..) |c, ci| {
+        if (!c.is_ordinary) continue;
+        const d = c.target_dense;
+        if (!graph.local_is_ptr[d] or phase1.local_taint[d]) continue;
+        if (!summaries[@backingInt(c.callee)].isCallerArenaCallee()) continue;
+        const e = phase1.escape[d];
+        if (e.escapes_extern) continue;
+        if (e.may_return and self_is_caller_arena) {
+            dec.call_scopes[ci] = .caller_arena;
+            var cur = c.enclosing_loop;
+            while (cur) |li| : (cur = graph.loops[li].parent_loop) {
+                loop_forbids_reset[li] = true;
+            }
+        }
+    }
 
-        if (!e.may_return) {
-            if (!a.in_cycle) {
+    // Pass B: Classify non-returning allocations and calls.
+    var dec_heap_taint = try allocator.alloc(bool, n);
+    defer allocator.free(dec_heap_taint);
+    @memset(dec_heap_taint, false);
+    var any_dec_heap_taint = false;
+
+    for (graph.allocs, 0..) |a, ai| {
+        const d = a.target_dense;
+        if (phase1.local_taint[d]) continue;
+        const e = phase1.escape[d];
+        if (e.escapes_extern or e.may_return) continue;
+
+        if (!a.in_cycle) {
+            dec.alloc_classes[ai] = switch (a.kind) {
+                .fixed_box => .stack_promote,
+                .dynamic_container => .proc_scoped_arena,
+                .none => .heap,
+            };
+        } else if (!a.escapes_enclosing_loop) {
+            if (a.enclosing_loop) |li| {
                 dec.alloc_classes[ai] = switch (a.kind) {
                     .fixed_box => .stack_promote,
-                    .dynamic_container => .proc_scoped_arena,
+                    .dynamic_container => if (!loop_forbids_reset[li]) .loop_iter_arena else .heap,
                     .none => .heap,
                 };
-            } else if (!a.escapes_enclosing_loop) {
-                if (a.enclosing_loop) |li| {
-                    dec.alloc_classes[ai] = switch (a.kind) {
-                        .fixed_box => .stack_promote,
-                        .dynamic_container => .loop_iter_arena,
-                        .none => .heap,
-                    };
-                    if (dec.alloc_classes[ai] == .loop_iter_arena) {
-                        loop_used_orig[li] = true;
-                        loop_used_clone[li] = true;
-                    }
-                }
             }
-        } else if (!a.in_cycle and self_is_caller_arena) {
-            dec.alloc_classes[ai] = .callee_return_arena_candidate;
+        }
+        if (dec.alloc_classes[ai] == .heap) {
+            dec_heap_taint[d] = true;
+            any_dec_heap_taint = true;
         }
     }
 
@@ -2092,20 +2333,53 @@ fn buildProcDecision(
         if (!callee_sum.isCallerArenaCallee()) continue;
 
         const e = phase1.escape[d];
-        if (e.escapes_extern) continue;
+        if (e.escapes_extern or e.may_return) continue;
 
-        if (!e.may_return) {
-            if (!c.in_cycle) {
-                dec.call_scopes[ci] = .proc_scope;
-            } else if (!c.escapes_enclosing_loop) {
-                if (c.enclosing_loop) |li| {
+        if (!c.in_cycle) {
+            dec.call_scopes[ci] = .proc_scope;
+        } else if (!c.escapes_enclosing_loop) {
+            if (c.enclosing_loop) |li| {
+                if (!loop_forbids_reset[li]) {
                     dec.call_scopes[ci] = .loop_iter;
-                    loop_used_orig[li] = true;
-                    loop_used_clone[li] = true;
                 }
             }
-        } else if (!c.in_cycle and self_is_caller_arena) {
-            dec.call_scopes[ci] = .caller_arena;
+        }
+        if (dec.call_scopes[ci] == .none) {
+            dec_heap_taint[d] = true;
+            any_dec_heap_taint = true;
+        }
+    }
+
+    // If any non-returning alloc/call fell back to `.heap`/`.none` (e.g. due to
+    // `loop_forbids_reset`), demote every other site in its undirected component
+    // so promoted storage never mixes with heap values.
+    if (any_dec_heap_taint) {
+        try propagateUndirectedWithExtras(allocator, graph, dec_heap_taint, &phase1.extra_undir);
+        for (graph.allocs, 0..) |a, ai| {
+            if (dec_heap_taint[a.target_dense] and dec.alloc_classes[ai] != .callee_return_arena_candidate) {
+                dec.alloc_classes[ai] = .heap;
+            }
+        }
+        for (graph.calls, 0..) |c, ci| {
+            if (dec_heap_taint[c.target_dense] and dec.call_scopes[ci] != .caller_arena) {
+                dec.call_scopes[ci] = .none;
+            }
+        }
+    }
+
+    // Record active loops only for surviving `.loop_iter_arena` / `.loop_iter` sites.
+    for (graph.allocs, 0..) |a, ai| {
+        if (dec.alloc_classes[ai] == .loop_iter_arena) {
+            const li = a.enclosing_loop.?;
+            loop_used_orig[li] = true;
+            loop_used_clone[li] = true;
+        }
+    }
+    for (graph.calls, 0..) |c, ci| {
+        if (dec.call_scopes[ci] == .loop_iter) {
+            const li = c.enclosing_loop.?;
+            loop_used_orig[li] = true;
+            loop_used_clone[li] = true;
         }
     }
 
@@ -2176,15 +2450,60 @@ fn stampLowLevelStorage(store: *LirStore, stmt_id: CFStmtId, storage: LIR.AllocS
     store.getCFStmtPtr(stmt_id).assign_low_level.extra = new_extra;
 }
 
-/// Rewrite an `assign_call` statement to target `new_callee` with `CallExtra.pass_arena = true`.
-fn stampPassArenaCall(store: *LirStore, stmt_id: CFStmtId, new_callee: LirProcSpecId) Allocator.Error!void {
-    const old_extra = store.getCFStmtImmediate(stmt_id).assign_call.extra;
-    var extra = store.stmtRowOrDefault(old_extra);
-    extra.pass_arena = true;
-    const new_extra = try store.addStmtRow(LIR.CallExtra, extra);
+/// Key identifying a demanded specialized variant of an original procedure:
+/// - `takes_caller_arena`: receives the caller's active `ScopedArena` pointer and
+///   allocates returning objects directly into it (`make_tree__arena`).
+/// - `arena_param_mask`: bitmask of `param_rc_only_tainted` pointer parameters
+///   guaranteed non-heap at every call site to this variant, whose explicit RC
+///   statements are elided (`check_tree__arena_read`).
+const VariantKey = struct {
+    proc: u32,
+    takes_caller_arena: bool,
+    arena_param_mask: u64,
+};
+
+const CallRewrite = struct {
+    target: LirProcSpecId,
+    pass_arena: bool,
+};
+
+/// Rewrite an `assign_call` statement to target `new_callee`, setting
+/// `CallExtra.pass_arena = true` when `pass_arena` is true.
+fn stampArenaCall(store: *LirStore, stmt_id: CFStmtId, new_callee: LirProcSpecId, pass_arena: bool) Allocator.Error!void {
     const call_ptr = &store.getCFStmtPtr(stmt_id).assign_call;
     call_ptr.proc = new_callee;
-    call_ptr.extra = new_extra;
+    if (pass_arena) {
+        var extra = store.stmtRowOrDefault(call_ptr.extra);
+        extra.pass_arena = true;
+        call_ptr.extra = try store.addStmtRow(LIR.CallExtra, extra);
+    }
+}
+
+fn computeVariantElideLocals(
+    allocator: Allocator,
+    graph: *const ProcGraph,
+    phase1: *const ProcPhase1Result,
+    dec: *const ProcDecision,
+    takes_caller_arena: bool,
+    arena_param_mask: u64,
+) Allocator.Error![]bool {
+    const base_elide = if (takes_caller_arena) dec.elide_local_clone else dec.elide_local_orig;
+    const elide = try allocator.dupe(bool, base_elide);
+    errdefer allocator.free(elide);
+    if (arena_param_mask != 0) {
+        const p_limit = @min(@as(usize, graph.param_count), max_tracked_params);
+        for (0..p_limit) |pi| {
+            if ((arena_param_mask & (@as(u64, 1) << @intCast(pi))) == 0) continue;
+            if (graph.param_dense[pi]) |pd| {
+                elide[pd] = true;
+            }
+        }
+        try propagateUndirectedWithExtras(allocator, graph, elide, &phase1.extra_undir);
+    }
+    for (0..graph.local_count) |v| {
+        std.debug.assert(!elide[v] or !phase1.body_taint[v]);
+    }
+    return elide;
 }
 
 fn localIdLessThan(_: void, a: LocalId, b: LocalId) bool {
@@ -2205,11 +2524,11 @@ fn uniqueSortedLocals(locals: []LocalId) usize {
 
 const ArenaCloneRewriter = struct {
     alloc_storage_by_stmt: *const collections.DenseMap(CFStmtId, LIR.AllocStorage),
-    call_target_by_stmt: *const collections.DenseMap(CFStmtId, LirProcSpecId),
+    call_rewrite_by_stmt: *const collections.DenseMap(CFStmtId, CallRewrite),
     elide_rc_stmts: *const collections.DenseMap(CFStmtId, void),
     stats: *RunStats,
 
-    /// Intercept elided RC statements, promoted allocations, and caller-arena calls during cloning.
+    /// Intercept elided RC statements, promoted allocations, and rewritten calls during cloning.
     pub fn interceptStmt(
         self: *ArenaCloneRewriter,
         _: anytype,
@@ -2223,7 +2542,7 @@ const ArenaCloneRewriter = struct {
         if (self.alloc_storage_by_stmt.contains(stmt_id)) {
             return BodyClone.Intercept.one(BodyClone.linearNext(stmt));
         }
-        if (self.call_target_by_stmt.contains(stmt_id)) {
+        if (self.call_rewrite_by_stmt.contains(stmt_id)) {
             return BodyClone.Intercept.one(BodyClone.linearNext(stmt));
         }
         return .none;
@@ -2300,23 +2619,26 @@ const ArenaCloneRewriter = struct {
                 => unreachable, // alloc_storage_by_stmt only contains assign_low_level or assign_list
             }
         }
-        if (self.call_target_by_stmt.get(stmt_id)) |new_callee| {
+        if (self.call_rewrite_by_stmt.get(stmt_id)) |rw| {
             var new_origin = origin;
             new_origin.kind = .arena_lower;
             const s = stmt.assign_call;
-            var extra = cloner.store.stmtRowOrDefault(s.extra);
-            extra.pass_arena = true;
-            self.stats.pass_arena_calls += 1;
+            const new_extra = if (rw.pass_arena) blk: {
+                var extra = cloner.store.stmtRowOrDefault(s.extra);
+                extra.pass_arena = true;
+                self.stats.pass_arena_calls += 1;
+                break :blk try cloner.store.addStmtRow(LIR.CallExtra, extra);
+            } else s.extra;
             return try cloner.store.addCFStmt(.{ .assign_call = .{
                 .target = try cloner.mapLocal(s.target),
-                .proc = new_callee,
+                .proc = rw.target,
                 .args = try cloner.mapLocalSpan(s.args),
                 .tail_call = s.tail_call,
-                .extra = try cloner.store.addStmtRow(LIR.CallExtra, extra),
+                .extra = new_extra,
                 .next = cloned[0],
             } }, new_origin);
         }
-        unreachable; // interceptStmt only returns children for elided RC, stamped alloc, or pass_arena call
+        unreachable; // interceptStmt only returns children for elided RC, stamped alloc, or rewritten call
     }
 };
 
@@ -2384,22 +2706,61 @@ fn collectProcJoinPoints(
     return try store.addJoinPointSpan(joins.items);
 }
 
-fn cloneCallerArenaProc(
-    allocator: Allocator,
-    store: *LirStore,
-    source_id: LirProcSpecId,
-    variant_id: LirProcSpecId,
+fn calleeVariantKeyForCall(
     graph: *const ProcGraph,
     dec: *const ProcDecision,
-    clone_map: []const ?LirProcSpecId,
+    summaries: []const ProcSummary,
+    elide_locals: []const bool,
+    takes_caller_arena: bool,
+    call_idx: usize,
+) ?VariantKey {
+    const c = graph.calls[call_idx];
+    if (!c.is_ordinary) return null;
+    const callee_takes_arena = switch (dec.call_scopes[call_idx]) {
+        .proc_scope, .loop_iter => true,
+        .caller_arena => takes_caller_arena,
+        .none => false,
+    };
+    const callee_sum = &summaries[@backingInt(c.callee)];
+    var callee_mask: u64 = 0;
+    if (callee_sum.param_rc_only_tainted != 0) {
+        const call_args = graph.call_arg_dense[c.arg_start .. c.arg_start + c.arg_len];
+        for (call_args, 0..) |arg_d, ai| {
+            if (ai < max_tracked_params and elide_locals[arg_d] and callee_sum.paramRcOnlyTainted(ai)) {
+                callee_mask |= (@as(u64, 1) << @intCast(ai));
+            }
+        }
+    }
+    if (!callee_takes_arena and callee_mask == 0) return null;
+    return .{
+        .proc = @backingInt(c.callee),
+        .takes_caller_arena = callee_takes_arena,
+        .arena_param_mask = callee_mask,
+    };
+}
+
+fn cloneVariantProc(
+    allocator: Allocator,
+    store: *LirStore,
+    key: VariantKey,
+    variant_id: LirProcSpecId,
+    graph: *const ProcGraph,
+    phase1: *const ProcPhase1Result,
+    dec: *const ProcDecision,
+    summaries: []const ProcSummary,
+    variant_map: *const std.AutoArrayHashMapUnmanaged(VariantKey, LirProcSpecId),
     stats: *RunStats,
 ) Allocator.Error!void {
+    const source_id: LirProcSpecId = @fromBackingInt(key.proc);
     var alloc_storage_by_stmt = collections.DenseMap(CFStmtId, LIR.AllocStorage).init(allocator);
     defer alloc_storage_by_stmt.deinit();
-    var call_target_by_stmt = collections.DenseMap(CFStmtId, LirProcSpecId).init(allocator);
-    defer call_target_by_stmt.deinit();
+    var call_rewrite_by_stmt = collections.DenseMap(CFStmtId, CallRewrite).init(allocator);
+    defer call_rewrite_by_stmt.deinit();
     var elide_rc_stmts = collections.DenseMap(CFStmtId, void).init(allocator);
     defer elide_rc_stmts.deinit();
+
+    const elide_locals = try computeVariantElideLocals(allocator, graph, phase1, dec, key.takes_caller_arena, key.arena_param_mask);
+    defer allocator.free(elide_locals);
 
     for (graph.allocs, 0..) |a, ai| {
         switch (dec.alloc_classes[ai]) {
@@ -2417,19 +2778,24 @@ fn cloneCallerArenaProc(
                 stats.loop_arena_allocs += 1;
             },
             .callee_return_arena_candidate => {
-                try alloc_storage_by_stmt.put(a.stmt, .scoped_arena);
-                stats.proc_arena_allocs += 1;
+                if (key.takes_caller_arena) {
+                    try alloc_storage_by_stmt.put(a.stmt, .scoped_arena);
+                    stats.proc_arena_allocs += 1;
+                }
             },
         }
     }
     for (graph.calls, 0..) |c, ci| {
-        if (dec.call_scopes[ci] != .none) {
-            const target_clone = clone_map[@backingInt(c.callee)].?;
-            try call_target_by_stmt.put(c.stmt, target_clone);
+        if (calleeVariantKeyForCall(graph, dec, summaries, elide_locals, key.takes_caller_arena, ci)) |ckey| {
+            const target_clone = variant_map.get(ckey).?;
+            try call_rewrite_by_stmt.put(c.stmt, .{
+                .target = target_clone,
+                .pass_arena = ckey.takes_caller_arena,
+            });
         }
     }
     for (graph.rc_stmts) |rc| {
-        if (dec.elide_local_clone[rc.value_dense]) {
+        if (elide_locals[rc.value_dense]) {
             try elide_rc_stmts.put(rc.stmt, {});
         }
     }
@@ -2445,7 +2811,7 @@ fn cloneCallerArenaProc(
         store,
         .{
             .alloc_storage_by_stmt = &alloc_storage_by_stmt,
-            .call_target_by_stmt = &call_target_by_stmt,
+            .call_rewrite_by_stmt = &call_rewrite_by_stmt,
             .elide_rc_stmts = &elide_rc_stmts,
             .stats = stats,
         },
@@ -3301,7 +3667,7 @@ pub fn run(
     }
 
     // Phase 2: Monotone least fixpoint for `has_return_arena_alloc` (discovering pure
-    // returning arena callees, including recursive builders like `make_tree`).
+    // returning arena callees, including recursive and TRMC returning-loop builders like `make_tree`).
     while (true) {
         var changed = false;
         for (0..orig_proc_count) |pi| {
@@ -3311,7 +3677,7 @@ pub fn run(
             var has_ret_alloc = false;
             for (graphs[pi].allocs) |a| {
                 const d = a.target_dense;
-                if (!res.local_taint[d] and !a.in_cycle and res.escape[d].may_return and !res.escape[d].escapes_extern) {
+                if (!res.local_taint[d] and res.escape[d].may_return and !res.escape[d].escapes_extern) {
                     has_ret_alloc = true;
                     break;
                 }
@@ -3322,7 +3688,6 @@ pub fn run(
                     const d = c.target_dense;
                     if (graphs[pi].local_is_ptr[d] and
                         !res.local_taint[d] and
-                        !c.in_cycle and
                         res.escape[d].may_return and
                         !res.escape[d].escapes_extern and
                         summaries[@backingInt(c.callee)].isCallerArenaCallee())
@@ -3352,33 +3717,35 @@ pub fn run(
         decisions[pi] = try buildProcDecision(allocator, &graphs[pi], &phase1_results[pi].?, summaries);
     }
 
-    // Phase 4: Transitive demand for caller-arena callee clones.
-    const needs_clone = try allocator.alloc(bool, orig_proc_count);
-    defer allocator.free(needs_clone);
-    @memset(needs_clone, false);
-    var clone_work = std.ArrayList(u32).empty;
-    defer clone_work.deinit(allocator);
+    // Phase 4: Transitive demand for specialized variants `(proc, takes_caller_arena, arena_param_mask)`.
+    var variant_map = std.AutoArrayHashMapUnmanaged(VariantKey, LirProcSpecId){};
+    defer variant_map.deinit(allocator);
+    var variant_work = std.ArrayList(VariantKey).empty;
+    defer variant_work.deinit(allocator);
 
     for (0..orig_proc_count) |pi| {
         if (!graphs[pi].is_analyzable) continue;
-        for (graphs[pi].calls, 0..) |c, ci| {
-            const sc = decisions[pi].call_scopes[ci];
-            if (sc == .proc_scope or sc == .loop_iter) {
-                const cid = @backingInt(c.callee);
-                if (!needs_clone[cid]) {
-                    needs_clone[cid] = true;
-                    try clone_work.append(allocator, cid);
+        for (0..graphs[pi].calls.len) |ci| {
+            if (calleeVariantKeyForCall(&graphs[pi], &decisions[pi], summaries, decisions[pi].elide_local_orig, false, ci)) |ckey| {
+                decisions[pi].has_any_change_orig = true;
+                const gop = try variant_map.getOrPut(allocator, ckey);
+                if (!gop.found_existing) {
+                    gop.value_ptr.* = undefined; // reserved below before Phase 5
+                    try variant_work.append(allocator, ckey);
                 }
             }
         }
     }
-    while (clone_work.pop()) |pi| {
-        for (graphs[pi].calls, 0..) |c, ci| {
-            if (decisions[pi].call_scopes[ci] != .none) {
-                const cid = @backingInt(c.callee);
-                if (!needs_clone[cid]) {
-                    needs_clone[cid] = true;
-                    try clone_work.append(allocator, cid);
+    while (variant_work.pop()) |vkey| {
+        const pi = vkey.proc;
+        const elide = try computeVariantElideLocals(allocator, &graphs[pi], &phase1_results[pi].?, &decisions[pi], vkey.takes_caller_arena, vkey.arena_param_mask);
+        defer allocator.free(elide);
+        for (0..graphs[pi].calls.len) |ci| {
+            if (calleeVariantKeyForCall(&graphs[pi], &decisions[pi], summaries, elide, vkey.takes_caller_arena, ci)) |ckey| {
+                const gop = try variant_map.getOrPut(allocator, ckey);
+                if (!gop.found_existing) {
+                    gop.value_ptr.* = undefined; // reserved below before Phase 5
+                    try variant_work.append(allocator, ckey);
                 }
             }
         }
@@ -3386,18 +3753,18 @@ pub fn run(
 
     // Reserve LirProcSpecIds for all demanded clones before cloning bodies so recursive
     // and mutually recursive arena calls resolve in a single pass.
-    const clone_map = try allocator.alloc(?LirProcSpecId, orig_proc_count);
-    defer allocator.free(clone_map);
-    @memset(clone_map, null);
-
-    for (0..orig_proc_count) |pi| {
-        if (!needs_clone[pi]) continue;
-        const src_id: LirProcSpecId = @fromBackingInt(@intCast(pi));
+    for (variant_map.keys(), variant_map.values()) |vkey, *slot| {
+        const src_id: LirProcSpecId = @fromBackingInt(vkey.proc);
         const src_spec = store.getProcSpec(src_id);
+        var tag_buf: [32]u8 = undefined;
+        const tag = std.fmt.bufPrint(&tag_buf, "a{d}_m{x}", .{
+            @intFromBool(vkey.takes_caller_arena),
+            vkey.arena_param_mask,
+        }) catch unreachable; // "a0_m" + up to 16 hex digits <= 20 bytes < 32
         const variant_id = try store.addProcSpec(.{
             .name = store.freshSyntheticSymbol(),
-            .identity = src_spec.identity.derived("scoped-arena", "v1"),
-            .code_key = if (src_spec.code_key) |k| (LIR.ProcIdentity{ .bytes = k }).derived("scoped-arena", "v1").bytes else null,
+            .identity = src_spec.identity.derived("scoped-arena", tag),
+            .code_key = if (src_spec.code_key) |k| (LIR.ProcIdentity{ .bytes = k }).derived("scoped-arena", tag).bytes else null,
             .args = src_spec.args,
             .frame_locals = src_spec.frame_locals,
             .body = .none,
@@ -3409,22 +3776,23 @@ pub fn run(
             .stack_probe = src_spec.stack_probe,
         }, store.procLoc(src_id));
         try store.copyProcDebugInfo(variant_id, src_id);
-        clone_map[pi] = variant_id;
+        slot.* = variant_id;
         stats.callee_arena_clones += 1;
     }
 
-    // Phase 5: Clone demanded caller-arena callees BEFORE mutating original procedures.
-    for (0..orig_proc_count) |pi| {
-        const variant_id = clone_map[pi] orelse continue;
-        const src_id: LirProcSpecId = @fromBackingInt(@intCast(pi));
-        try cloneCallerArenaProc(
+    // Phase 5: Clone demanded specialized variants BEFORE mutating original procedures.
+    for (variant_map.keys(), variant_map.values()) |vkey, variant_id| {
+        const pi = vkey.proc;
+        try cloneVariantProc(
             allocator,
             store,
-            src_id,
+            vkey,
             variant_id,
             &graphs[pi],
+            &phase1_results[pi].?,
             &decisions[pi],
-            clone_map,
+            summaries,
+            &variant_map,
             &stats,
         );
         var added_stack_bytes: usize = 0;
@@ -3433,16 +3801,19 @@ pub fn run(
                 added_stack_bytes +|= boxPayloadByteSize(store, layouts, a.target_local);
             }
         }
-        try insertArenaScopesInProc(
-            allocator,
-            store,
-            variant_id,
-            true,
-            decisions[pi].active_loops_clone,
-            &stats,
-        );
-        const clone_info = store.procArenaInfo(variant_id);
-        added_stack_bytes +|= @as(usize, clone_info.mark_count) * 24;
+        if (vkey.takes_caller_arena or decisions[pi].uses_arena_orig) {
+            try insertArenaScopesInProc(
+                allocator,
+                store,
+                variant_id,
+                vkey.takes_caller_arena,
+                if (vkey.takes_caller_arena) decisions[pi].active_loops_clone else decisions[pi].active_loops_orig,
+                &stats,
+            );
+            const clone_info = store.procArenaInfo(variant_id);
+            if (!vkey.takes_caller_arena) added_stack_bytes +|= 40;
+            added_stack_bytes +|= @as(usize, clone_info.mark_count) * 24;
+        }
         if (added_stack_bytes >= LIR.stack_probe_page_size) {
             store.getProcSpecPtr(variant_id).stack_probe = .required;
         }
@@ -3549,11 +3920,10 @@ pub fn run(
         }
 
         for (graphs[pi].calls, 0..) |c, ci| {
-            const sc = decisions[pi].call_scopes[ci];
-            if (sc == .proc_scope or sc == .loop_iter) {
-                const target_clone = clone_map[@backingInt(c.callee)].?;
-                try stampPassArenaCall(store, c.stmt, target_clone);
-                stats.pass_arena_calls += 1;
+            if (calleeVariantKeyForCall(&graphs[pi], &decisions[pi], summaries, decisions[pi].elide_local_orig, false, ci)) |ckey| {
+                const target_clone = variant_map.get(ckey).?;
+                try stampArenaCall(store, c.stmt, target_clone, ckey.takes_caller_arena);
+                if (ckey.takes_caller_arena) stats.pass_arena_calls += 1;
             }
         }
 
@@ -3789,11 +4159,15 @@ fn certLowLevelArenaSafe(op: LIR.LowLevel, rc: LIR.LowLevel.RcEffect) bool {
         op == .list_with_capacity or
         op == .str_with_capacity or
         op == .box_unbox_borrowed or
-        op == .list_get_unsafe)
+        op == .list_get_unsafe or
+        op == .ptr_alloca or
+        op == .ptr_cast or
+        op == .ptr_store or
+        op == .ptr_load)
     {
         return true;
     }
-    if (op == .ptr_alloca or op == .ptr_store or op == .ptr_load or op == .ptr_cast or op == .crash) {
+    if (op == .crash) {
         return false;
     }
     if (op.observesRefcount() or op.mutatesMemory()) return false;
@@ -3827,8 +4201,10 @@ const CertProcData = struct {
     node_stacks: [][]CertMark = &.{},
     local_ids: []LocalId = &.{},
     local_is_ptr: []bool = &.{},
+    local_is_raw_ptr: []bool = &.{},
     param_dense: [max_tracked_params]?u32 = @splat(null),
     ret_locals: []u32 = &.{},
+    ptr_store_dests: []u32 = &.{},
     base_extern: []bool = &.{},
     base_ret: []bool = &.{},
     base_taint: []bool = &.{},
@@ -3859,7 +4235,9 @@ const CertProcData = struct {
         allocator.free(self.node_stacks);
         allocator.free(self.local_ids);
         allocator.free(self.local_is_ptr);
+        allocator.free(self.local_is_raw_ptr);
         allocator.free(self.ret_locals);
+        allocator.free(self.ptr_store_dests);
         allocator.free(self.base_extern);
         allocator.free(self.base_ret);
         allocator.free(self.base_taint);
@@ -4269,6 +4647,11 @@ pub fn verifyLowered(
         }
 
         const n_locals = lids.items.len;
+        const local_is_raw_ptr = try allocator.alloc(bool, n_locals);
+        errdefer if (!committed) allocator.free(local_is_raw_ptr);
+        for (lids.items, 0..) |lid, li| {
+            local_is_raw_ptr[li] = layouts.getLayout(store.localLayout(lid)).tag == .ptr;
+        }
         const base_extern = try allocator.alloc(bool, n_locals);
         errdefer if (!committed) allocator.free(base_extern);
         const base_ret = try allocator.alloc(bool, n_locals);
@@ -4285,12 +4668,24 @@ pub fn verifyLowered(
         @memset(base_rc, false);
         @memset(base_heap_src, false);
 
+        for (0..@min(@as(usize, procs[pi].param_count), max_tracked_params)) |ai| {
+            if (procs[pi].param_dense[ai]) |pd| {
+                if (local_is_raw_ptr[pd]) {
+                    base_extern[pd] = true;
+                    base_taint[pd] = true;
+                    base_heap_src[pd] = true;
+                }
+            }
+        }
+
         var undir_edges = std.ArrayList(FlowEdgeDense).empty;
         errdefer undir_edges.deinit(allocator);
         var fwd_edges = std.ArrayList(FlowEdgeDense).empty;
         errdefer fwd_edges.deinit(allocator);
         var ret_locals = std.ArrayList(u32).empty;
         errdefer ret_locals.deinit(allocator);
+        var ptr_store_dests = std.ArrayList(u32).empty;
+        errdefer ptr_store_dests.deinit(allocator);
         var prom_sites = std.ArrayList(@TypeOf(procs[pi].promoted_sites[0])).empty;
         errdefer prom_sites.deinit(allocator);
         var call_list = std.ArrayList(@TypeOf(procs[pi].calls[0])).empty;
@@ -4306,24 +4701,73 @@ pub fn verifyLowered(
                 try undir.append(alloc, .{ .src = d, .dst = s });
             }
         }.f;
+        const addBidirFlow = struct {
+            fn f(alloc: Allocator, lp: []const bool, fwd: *std.ArrayList(FlowEdgeDense), undir: *std.ArrayList(FlowEdgeDense), a: u32, b: u32) Allocator.Error!void {
+                try addFlow(alloc, lp, fwd, undir, a, b);
+                try addFlow(alloc, lp, fwd, undir, b, a);
+            }
+        }.f;
+        const certTaintRawPtr = struct {
+            fn f(raw: []const bool, ext_s: []bool, taint_s: []bool, heap_s: []bool, d: u32) void {
+                if (raw[d]) {
+                    ext_s[d] = true;
+                    taint_s[d] = true;
+                    heap_s[d] = true;
+                }
+            }
+        }.f;
 
         for (cfg_stmts.items, 0..) |sid, ni| {
             const stmt = store.getCFStmt(sid);
             switch (stmt) {
-                .assign_ref => |s| try addFlow(allocator, lptr.items, &fwd_edges, &undir_edges, lmap.get(s.op.source).?, lmap.get(s.target).?),
-                .set_local => |s| try addFlow(allocator, lptr.items, &fwd_edges, &undir_edges, lmap.get(s.value).?, lmap.get(s.target).?),
+                .assign_ref => |s| {
+                    const src = lmap.get(s.op.source).?;
+                    const dst = lmap.get(s.target).?;
+                    if (s.op.kind == .local and (local_is_raw_ptr[src] or local_is_raw_ptr[dst])) {
+                        try addBidirFlow(allocator, lptr.items, &fwd_edges, &undir_edges, src, dst);
+                    } else {
+                        try addFlow(allocator, lptr.items, &fwd_edges, &undir_edges, src, dst);
+                        certTaintRawPtr(local_is_raw_ptr, base_extern, base_taint, base_heap_src, src);
+                        certTaintRawPtr(local_is_raw_ptr, base_extern, base_taint, base_heap_src, dst);
+                    }
+                },
+                .set_local => |s| {
+                    const src = lmap.get(s.value).?;
+                    const dst = lmap.get(s.target).?;
+                    if (local_is_raw_ptr[src] or local_is_raw_ptr[dst]) {
+                        try addBidirFlow(allocator, lptr.items, &fwd_edges, &undir_edges, src, dst);
+                    } else {
+                        try addFlow(allocator, lptr.items, &fwd_edges, &undir_edges, src, dst);
+                    }
+                },
                 .assign_struct => |s| {
                     const dst = lmap.get(s.target).?;
+                    certTaintRawPtr(local_is_raw_ptr, base_extern, base_taint, base_heap_src, dst);
                     const flds = store.getLocalSpan(s.fields);
-                    for (0..flds.len) |fi| try addFlow(allocator, lptr.items, &fwd_edges, &undir_edges, lmap.get(GuardedList.at(flds, fi)).?, dst);
+                    for (0..flds.len) |fi| {
+                        const fd = lmap.get(GuardedList.at(flds, fi)).?;
+                        try addFlow(allocator, lptr.items, &fwd_edges, &undir_edges, fd, dst);
+                        certTaintRawPtr(local_is_raw_ptr, base_extern, base_taint, base_heap_src, fd);
+                    }
                 },
                 .assign_tag => |s| {
-                    if (s.payload) |p| try addFlow(allocator, lptr.items, &fwd_edges, &undir_edges, lmap.get(p).?, lmap.get(s.target).?);
+                    const dst = lmap.get(s.target).?;
+                    certTaintRawPtr(local_is_raw_ptr, base_extern, base_taint, base_heap_src, dst);
+                    if (s.payload) |p| {
+                        const pd = lmap.get(p).?;
+                        try addFlow(allocator, lptr.items, &fwd_edges, &undir_edges, pd, dst);
+                        certTaintRawPtr(local_is_raw_ptr, base_extern, base_taint, base_heap_src, pd);
+                    }
                 },
                 .assign_list => |s| {
                     const dst = lmap.get(s.target).?;
+                    certTaintRawPtr(local_is_raw_ptr, base_extern, base_taint, base_heap_src, dst);
                     const elems = store.getLocalSpan(s.elems);
-                    for (0..elems.len) |ei| try addFlow(allocator, lptr.items, &fwd_edges, &undir_edges, lmap.get(GuardedList.at(elems, ei)).?, dst);
+                    for (0..elems.len) |ei| {
+                        const ed = lmap.get(GuardedList.at(elems, ei)).?;
+                        try addFlow(allocator, lptr.items, &fwd_edges, &undir_edges, ed, dst);
+                        certTaintRawPtr(local_is_raw_ptr, base_extern, base_taint, base_heap_src, ed);
+                    }
                     if (s.storage != .heap) {
                         try prom_sites.append(allocator, .{ .node = @intCast(ni), .target_dense = dst, .storage = s.storage, .is_call = false });
                     } else if (lptr.items[dst]) {
@@ -4333,7 +4777,8 @@ pub fn verifyLowered(
                 },
                 .assign_literal => |s| {
                     const dst = lmap.get(s.target).?;
-                    if (lptr.items[dst]) {
+                    certTaintRawPtr(local_is_raw_ptr, base_extern, base_taint, base_heap_src, dst);
+                    if (lptr.items[dst] and s.value != .static_data) {
                         base_taint[dst] = true;
                         base_heap_src[dst] = true;
                     }
@@ -4379,24 +4824,94 @@ pub fn verifyLowered(
                         base_taint[dst] = true;
                         base_heap_src[dst] = true;
                     }
-                    if (s.op == .ptr_store) {
+                    if (s.op == .ptr_alloca) {
+                        if (!local_is_raw_ptr[dst] and lptr.items[dst]) {
+                            base_taint[dst] = true;
+                            base_heap_src[dst] = true;
+                        }
+                    } else if (s.op == .ptr_cast) {
+                        if (args.len == 1) {
+                            const a0 = lmap.get(GuardedList.at(args, 0)).?;
+                            if (lptr.items[a0] and lptr.items[dst]) {
+                                try addBidirFlow(allocator, lptr.items, &fwd_edges, &undir_edges, a0, dst);
+                            } else {
+                                if (lptr.items[a0]) {
+                                    base_extern[a0] = true;
+                                    base_taint[a0] = true;
+                                }
+                                if (lptr.items[dst]) {
+                                    base_extern[dst] = true;
+                                    base_taint[dst] = true;
+                                    base_heap_src[dst] = true;
+                                }
+                            }
+                        } else {
+                            for (0..args.len) |ai| {
+                                const a = lmap.get(GuardedList.at(args, ai)).?;
+                                if (lptr.items[a]) {
+                                    base_extern[a] = true;
+                                    base_taint[a] = true;
+                                }
+                            }
+                            if (lptr.items[dst]) {
+                                base_taint[dst] = true;
+                                base_heap_src[dst] = true;
+                            }
+                        }
+                    } else if (s.op == .ptr_store) {
+                        if (lptr.items[dst]) {
+                            base_extern[dst] = true;
+                            base_taint[dst] = true;
+                            base_heap_src[dst] = true;
+                        }
                         if (args.len >= 2) {
                             const p_dest = lmap.get(GuardedList.at(args, 0)).?;
                             const p_val = lmap.get(GuardedList.at(args, 1)).?;
                             try addFlow(allocator, lptr.items, &fwd_edges, &undir_edges, p_val, p_dest);
-                            if (lptr.items[p_dest]) base_heap_src[p_dest] = true;
-                        }
-                        for (0..args.len) |ai| {
-                            const a = lmap.get(GuardedList.at(args, ai)).?;
-                            if (lptr.items[a]) {
-                                base_extern[a] = true;
-                                base_taint[a] = true;
+                            try ptr_store_dests.append(allocator, p_dest);
+                            certTaintRawPtr(local_is_raw_ptr, base_extern, base_taint, base_heap_src, p_val);
+                            if (!local_is_raw_ptr[p_dest]) {
+                                if (lptr.items[p_dest]) {
+                                    base_extern[p_dest] = true;
+                                    base_taint[p_dest] = true;
+                                    base_heap_src[p_dest] = true;
+                                }
+                                if (lptr.items[p_val]) {
+                                    base_extern[p_val] = true;
+                                    base_taint[p_val] = true;
+                                }
                             }
+                        } else {
+                            for (0..args.len) |ai| {
+                                const a = lmap.get(GuardedList.at(args, ai)).?;
+                                if (lptr.items[a]) {
+                                    base_extern[a] = true;
+                                    base_taint[a] = true;
+                                }
+                            }
+                        }
+                    } else if (s.op == .ptr_load) {
+                        if (args.len >= 1) {
+                            const p_src = lmap.get(GuardedList.at(args, 0)).?;
+                            try addFlow(allocator, lptr.items, &fwd_edges, &undir_edges, p_src, dst);
+                            certTaintRawPtr(local_is_raw_ptr, base_extern, base_taint, base_heap_src, dst);
+                            if (!local_is_raw_ptr[p_src]) {
+                                if (lptr.items[p_src]) base_taint[p_src] = true;
+                                if (lptr.items[dst]) {
+                                    base_taint[dst] = true;
+                                    base_heap_src[dst] = true;
+                                }
+                            }
+                        } else if (lptr.items[dst]) {
+                            base_taint[dst] = true;
+                            base_heap_src[dst] = true;
                         }
                     } else {
                         const flow_mask = rc.retain_args | rc.result_aliases_consumed_args | rc.result_borrows_args | rc.result_shares_args;
+                        certTaintRawPtr(local_is_raw_ptr, base_extern, base_taint, base_heap_src, dst);
                         for (0..args.len) |ai| {
                             const a = lmap.get(GuardedList.at(args, ai)).?;
+                            certTaintRawPtr(local_is_raw_ptr, base_extern, base_taint, base_heap_src, a);
                             if (!lptr.items[a]) continue;
                             if (ai >= 64) {
                                 base_extern[a] = true;
@@ -4411,7 +4926,7 @@ pub fn verifyLowered(
                         }
                         if (!safe and lptr.items[dst]) {
                             base_taint[dst] = true;
-                            if (rc.may_allocate or s.op == .ptr_alloca or s.op == .ptr_load or s.op == .ptr_cast) {
+                            if (rc.may_allocate) {
                                 base_heap_src[dst] = true;
                             }
                         }
@@ -4419,11 +4934,16 @@ pub fn verifyLowered(
                 },
                 .assign_call => |s| {
                     const dst = lmap.get(s.target).?;
+                    certTaintRawPtr(local_is_raw_ptr, base_extern, base_taint, base_heap_src, dst);
                     const extra = store.stmtRowOrDefault(s.extra);
                     const ordinary = !s.tail_call.isSite() and extra.frame_call == .ordinary and extra.drive == .none;
                     const args = store.getLocalSpan(s.args);
                     const a_start: u32 = @intCast(call_args.items.len);
-                    for (0..args.len) |ai| try call_args.append(allocator, lmap.get(GuardedList.at(args, ai)).?);
+                    for (0..args.len) |ai| {
+                        const ad = lmap.get(GuardedList.at(args, ai)).?;
+                        certTaintRawPtr(local_is_raw_ptr, base_extern, base_taint, base_heap_src, ad);
+                        try call_args.append(allocator, ad);
+                    }
                     try call_list.append(allocator, .{
                         .callee = s.proc,
                         .target_dense = dst,
@@ -4526,6 +5046,7 @@ pub fn verifyLowered(
                 .jump => {},
                 .ret => |s| {
                     const v = lmap.get(s.value).?;
+                    certTaintRawPtr(local_is_raw_ptr, base_extern, base_taint, base_heap_src, v);
                     try ret_locals.append(allocator, v);
                     if (lptr.items[v]) base_ret[v] = true;
                 },
@@ -4571,6 +5092,8 @@ pub fn verifyLowered(
         errdefer if (!committed) allocator.free(owned_local_is_ptr);
         const owned_ret_locals = try ret_locals.toOwnedSlice(allocator);
         errdefer if (!committed) allocator.free(owned_ret_locals);
+        const owned_ptr_store_dests = try ptr_store_dests.toOwnedSlice(allocator);
+        errdefer if (!committed) allocator.free(owned_ptr_store_dests);
         const owned_undir_edges = try undir_edges.toOwnedSlice(allocator);
         errdefer if (!committed) allocator.free(owned_undir_edges);
         const owned_fwd_edges = try fwd_edges.toOwnedSlice(allocator);
@@ -4590,7 +5113,9 @@ pub fn verifyLowered(
         procs[pi].node_stacks = final_stacks;
         procs[pi].local_ids = owned_local_ids;
         procs[pi].local_is_ptr = owned_local_is_ptr;
+        procs[pi].local_is_raw_ptr = local_is_raw_ptr;
         procs[pi].ret_locals = owned_ret_locals;
+        procs[pi].ptr_store_dests = owned_ptr_store_dests;
         procs[pi].base_extern = base_extern;
         procs[pi].base_ret = base_ret;
         procs[pi].base_taint = base_taint;
@@ -4690,6 +5215,22 @@ pub fn verifyLowered(
             var pchanged = true;
             while (pchanged) {
                 pchanged = false;
+                for (p.ptr_store_dests) |p_dest| {
+                    if (param_src[p_dest]) {
+                        if (!ext[p_dest]) {
+                            ext[p_dest] = true;
+                            pchanged = true;
+                        }
+                        if (!taint[p_dest]) {
+                            taint[p_dest] = true;
+                            pchanged = true;
+                        }
+                        if (!heap_src[p_dest]) {
+                            heap_src[p_dest] = true;
+                            pchanged = true;
+                        }
+                    }
+                }
                 for (p.fwd_edges) |e| {
                     if (ext[e.dst] and !ext[e.src]) {
                         ext[e.src] = true;
@@ -4777,7 +5318,11 @@ pub fn verifyLowered(
                 }
             }
             if (p.param_count > max_tracked_params) {
+                new_sum.param_extern = std.math.maxInt(u64);
+                new_sum.param_returns = std.math.maxInt(u64);
                 new_sum.param_tainted = std.math.maxInt(u64);
+                new_sum.ret_has_heap = true;
+                new_sum.ret_has_param = true;
             }
             for (p.ret_locals) |rd| {
                 if (p.local_is_ptr[rd] and heap_src[rd]) {
@@ -4819,10 +5364,16 @@ pub fn verifyLowered(
         defer allocator.free(heap_taint);
         const rc_in_comp = try allocator.dupe(bool, p.base_rc);
         defer allocator.free(rc_in_comp);
+        const param_src = try allocator.alloc(bool, n);
+        defer allocator.free(param_src);
+        @memset(param_src, false);
 
         for (0..@min(@as(usize, p.param_count), max_tracked_params)) |i| {
             if (p.param_dense[i]) |pd| {
-                if (p.local_is_ptr[pd]) heap_taint[pd] = true;
+                if (p.local_is_ptr[pd]) {
+                    heap_taint[pd] = true;
+                    param_src[pd] = true;
+                }
             }
         }
         if (p.param_count > max_tracked_params) {
@@ -4868,6 +5419,18 @@ pub fn verifyLowered(
         var pchanged = true;
         while (pchanged) {
             pchanged = false;
+            for (p.ptr_store_dests) |p_dest| {
+                if (param_src[p_dest]) {
+                    if (!ext[p_dest]) {
+                        ext[p_dest] = true;
+                        pchanged = true;
+                    }
+                    if (!heap_taint[p_dest]) {
+                        heap_taint[p_dest] = true;
+                        pchanged = true;
+                    }
+                }
+            }
             for (p.fwd_edges) |e| {
                 if (ext[e.dst] and !ext[e.src]) {
                     ext[e.src] = true;
@@ -4875,6 +5438,10 @@ pub fn verifyLowered(
                 }
                 if (retf[e.dst] and !retf[e.src]) {
                     retf[e.src] = true;
+                    pchanged = true;
+                }
+                if (param_src[e.src] and !param_src[e.dst]) {
+                    param_src[e.dst] = true;
                     pchanged = true;
                 }
             }
@@ -4885,6 +5452,10 @@ pub fn verifyLowered(
                 }
                 if (retf[e.dst] and !retf[e.src]) {
                     retf[e.src] = true;
+                    pchanged = true;
+                }
+                if (param_src[e.src] and !param_src[e.dst]) {
+                    param_src[e.dst] = true;
                     pchanged = true;
                 }
             }
