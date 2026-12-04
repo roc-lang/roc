@@ -205,9 +205,25 @@ pub const dev_inline_mode: InlineMode = .procedures;
 /// evaluation.
 pub const dev_spec_constr_clone_inlining: SpecConstrCloneInlining = .no_calls;
 
+/// Optional in-process sink collecting self-describing structural observation
+/// frames emitted at pipeline boundaries (`base.structural_observe.Stream`).
+/// Compiled out when developer diagnostics are unavailable.
+pub const StructuralSink = struct {
+    stream: base.structural_observe.Stream,
+
+    pub fn init(allocator: Allocator) StructuralSink {
+        return .{ .stream = .{ .allocator = allocator } };
+    }
+
+    pub fn deinit(self: *StructuralSink) void {
+        self.stream.deinit();
+    }
+};
+
 /// Target settings and checked module state for the checked-to-LIR pipeline.
 pub const TargetConfig = struct {
     work_metrics: ?*WorkMetrics = null,
+    structural_sink: ?*StructuralSink = null,
     target_usize: base.target.TargetUsize = base.target.TargetUsize.native,
     /// Bytes the consumer's erased callable values reserve at the start of
     /// their captures (`LirProgram.Result.erased_capture_prefix`).
@@ -1490,6 +1506,7 @@ pub const RootTestPlanMetadata = postcheck.Common.RootTestPlanMetadata;
 /// and workers back to whoever asked for this continuation.
 pub const Observers = struct {
     work_metrics: ?*WorkMetrics = null,
+    structural_sink: ?*StructuralSink = null,
     timing: ?*Timing = null,
     post_check_executor: ?base.post_check_task_executor.Executor = null,
     solved_lir_parallel_metrics_out: ?*SolvedLirParallelMetrics = null,
@@ -1995,6 +2012,12 @@ pub fn prepareMonotypeToSolved(prepared: PreparedMonotype) Allocator.Error!Prepa
     errdefer if (lifted_owned) lifted.deinit();
     lift_timing_scope.end();
     const lifted_export_number = try postcheck.MonotypeLifted.IrExport.exportLifted(allocator, &lifted, .after_lift, null);
+    if (comptime base.dev_diagnostics.available) {
+        if (target.structural_sink) |sink| {
+            try postcheck.MonotypeLifted.Observe.emitProgramViewToStream(&sink.stream, "lifted.after_lift", "after_lift", lifted.view());
+        }
+        try postcheck.MonotypeLifted.Observe.emitProgramViewToFileSink(allocator, "lifted.after_lift", "after_lift", lifted.view());
+    }
 
     var local_spec_constr_metrics: SpecConstrParallelMetrics = .{};
     const spec_constr_metrics = specConstrMetricsOutput(target, &local_spec_constr_metrics);
@@ -2012,6 +2035,12 @@ pub fn prepareMonotypeToSolved(prepared: PreparedMonotype) Allocator.Error!Prepa
     defer procedure_usage.deinit();
     if (target.timing) |timing| timing.addSpecConstrParallel(spec_constr_metrics.?.*);
     _ = try postcheck.MonotypeLifted.IrExport.exportLifted(allocator, &lifted, .after_spec_constr, lifted_export_number);
+    if (comptime base.dev_diagnostics.available) {
+        if (target.structural_sink) |sink| {
+            try postcheck.MonotypeLifted.Observe.emitProgramViewToStream(&sink.stream, "lifted.after_spec_constr", "after_spec_constr", lifted.view());
+        }
+        try postcheck.MonotypeLifted.Observe.emitProgramViewToFileSink(allocator, "lifted.after_spec_constr", "after_spec_constr", lifted.view());
+    }
 
     const lifted_expr_count = lifted.exprCount();
     if (target.lifted_expr_count_out) |slot| slot.* = lifted_expr_count;
@@ -2543,6 +2572,12 @@ fn finishLoweredOutput(
 
     var guards_scope = PassStepScope.begin(target.timing, .comptime_value_guards);
     try @import("comptime_value_guards.zig").insert(allocator, &lowered.lir_result, if (frozen.*) |*data| data else null);
+    if (comptime base.dev_diagnostics.available) {
+        if (target.structural_sink) |sink| {
+            try core.Observe.emitProgramToStream(&sink.stream, "lir.final", "final", &lowered.lir_result);
+        }
+        try core.Observe.emitProgramToFileSink(allocator, "lir.final", "final", &lowered.lir_result);
+    }
     guards_scope.end();
 
     var diagnostics_scope = PassStepScope.begin(target.timing, .lir_diagnostics);
