@@ -126,6 +126,10 @@ pub const Walk = struct {
                 const saved: *const usize = @ptrFromInt(cfa +% @as(usize, @bitCast(@as(isize, offset))));
                 caller.set(register, saved.*);
             },
+            .at_reg => |place| if (frame.get(place.reg)) |base| {
+                const saved: *const usize = @ptrFromInt(base +% @as(usize, @bitCast(@as(isize, place.offset))));
+                caller.set(register, saved.*);
+            } else caller.known.unset(register),
             .reg => |other| if (frame.get(other)) |value| caller.set(register, value) else caller.known.unset(register),
         };
         caller.known = caller.known.differenceWith(row.lost);
