@@ -406,6 +406,8 @@ pub const BoolRootModule = struct {
 /// Options for compiling native test procedures with the shared executor.
 pub const DevTestOptions = struct {
     executor: ?base.post_check_task_executor.Executor = null,
+    /// Enable the optimizing `MachIR` native codegen pipeline (`--opt=native`).
+    optimize_native: bool = false,
 };
 
 /// Timings for JIT-compiling and running boolean test roots with the dev backend.
@@ -421,6 +423,7 @@ pub const DevBoolRootTimingSnapshot = struct {
     executable_memory_ns: u64 = 0,
     root_execution_ns: u64 = 0,
     procedures_emitted: u64 = 0,
+    mach_ir_procedures: u64 = 0,
     root_codegen_count: u64 = 0,
     root_execution_count: u64 = 0,
 };
@@ -2423,8 +2426,9 @@ pub fn devEvalSharedBoolRootModulesWithOptions(allocator: Allocator, modules: []
             roc_target.host_cpu.level(),
         );
         defer codegen.deinit();
-        if (artifacts != null) {
+        if (artifacts) |options| {
             codegen.generation_mode = .object_file;
+            codegen.optimize_native = options.optimize_native;
             try codegen.setStaticDataSymbols(module.static_data.exports);
         } else codegen.setNativeStaticData(static_addresses.?);
         var splice = backend.dev.HostSplice.init(allocator);
@@ -2460,6 +2464,7 @@ pub fn devEvalSharedBoolRootModulesWithOptions(allocator: Allocator, modules: []
             try splice.addDataItems(carried);
             if (timing) |timings| {
                 timings.snapshot_value.procedures_emitted += metrics.procedures_emitted;
+                timings.snapshot_value.mach_ir_procedures += metrics.mach_ir_procedures;
             }
         } else {
             base.dev_diagnostics.countTestWork(.native_test_procedures, demand.items.len);
@@ -3417,4 +3422,59 @@ pub fn wasmRunAt(allocator: Allocator, lowered: *const LoweredProgram, cpu_level
             return error.Crash;
         },
     };
+}
+
+test "devEvalSharedBoolRootModulesWithOptions engages MachIR iff optimize_native is set" {
+    if (comptime !backend.host_lir_codegen_available) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    var store = lir.LirStore.init(allocator);
+    defer store.deinit();
+    var layouts = try LayoutStore.init(allocator, .u64);
+    defer layouts.deinit();
+
+    // Build a minimal `.roc` procedure returning `Bool` (`true`).
+    const result_local = try store.addLocal(.{ .layout_idx = .bool });
+    const ret_stmt = try store.addCFStmt(.{ .ret = .{ .value = result_local } }, .test_fixture);
+    const body_stmt = try store.addCFStmt(.{ .assign_literal = .{
+        .target = result_local,
+        .value = .{ .i64_literal = .{ .value = 1, .layout_idx = .bool } },
+        .next = ret_stmt,
+    } }, .test_fixture);
+    const empty_args = try store.addLocalSpan(&.{});
+    const proc_id = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = lir.LIR.ProcIdentity.forTest(1),
+        .args = empty_args,
+        .body = .some(body_stmt),
+        .ret_layout = .bool,
+        .abi = .roc,
+    }, .none);
+
+    const roots = [_]BoolRoot{.{
+        .symbol_name = "roc_test_opt_native_root",
+        .proc = proc_id,
+        .arg_layouts = &.{},
+        .ret_layout = .bool,
+    }};
+    const module = BoolRootModule{
+        .store = &store,
+        .layouts = &layouts,
+        .erased_capture_prefix = 0,
+        .roots = &roots,
+    };
+
+    var dev_timing = DevBoolRootTiming.init(std.testing.io);
+    var dev_batch = try devEvalSharedBoolRootModulesWithOptions(allocator, &.{module}, &dev_timing, 1, .{ .optimize_native = false });
+    defer dev_batch.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), dev_batch.results.len);
+    try std.testing.expectEqual(BoolRootEvalOutcome{ .passed = true }, dev_batch.results[0].outcome);
+    try std.testing.expectEqual(@as(u64, 0), dev_timing.snapshot().mach_ir_procedures);
+
+    var native_timing = DevBoolRootTiming.init(std.testing.io);
+    var native_batch = try devEvalSharedBoolRootModulesWithOptions(allocator, &.{module}, &native_timing, 1, .{ .optimize_native = true });
+    defer native_batch.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), native_batch.results.len);
+    try std.testing.expectEqual(BoolRootEvalOutcome{ .passed = true }, native_batch.results[0].outcome);
+    try std.testing.expect(native_timing.snapshot().mach_ir_procedures > 0);
 }

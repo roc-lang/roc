@@ -113,6 +113,14 @@ pub const IndexedRelocation = union(enum) {
             .retired => {},
         }
     }
+
+    /// Replace the relocation's byte offset directly (used by post-emission code compaction).
+    pub fn setOffset(self: *IndexedRelocation, new_offset: u64) void {
+        switch (self.*) {
+            inline .linked_function, .linked_data, .local_data => |*r| r.offset = new_offset,
+            .retired => {},
+        }
+    }
 };
 
 /// Function that resolves a symbol name to its address.
@@ -252,7 +260,7 @@ fn patchAarch64Call26(code: []u8, inst_offset: usize, inst_addr: usize, target_a
     // word displacement directly, without a debug-build i128 division libcall.
     const rel_words_i128 = rel_bytes_i128 >> 2;
 
-    std.debug.assert((inst >> 26) == 0b100101);
+    std.debug.assert((inst >> 26) == 0b100101 or (inst >> 26) == 0b000101);
     if (!fitsSignedBits(rel_words_i128, 26)) return error.BranchOutOfRange;
     const rel_words_i26: i26 = @intCast(rel_words_i128);
     const imm26: u26 = @bitCast(rel_words_i26);

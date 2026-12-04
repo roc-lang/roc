@@ -39,6 +39,8 @@ const GuardedList = lir.LirStore.GuardedList;
 
 const x86_64 = @import("x86_64/mod.zig");
 const aarch64 = @import("aarch64/mod.zig");
+const NativeRegAlloc = @import("../native/RegAlloc.zig");
+const NativeDevBridgeMod = @import("../native/DevBridge.zig");
 const CallingConventionMod = @import("CallingConvention.zig");
 const roc_target_mod = @import("roc_target");
 const RocTarget = roc_target_mod.RocTarget;
@@ -146,8 +148,16 @@ const RcHelperVariant = struct {
     /// Pack the variant into a stable integer for the helper caches.
     /// `RcHelperKey.encode` occupies its low `encoded_bits` bits, so the atomicity bit is
     /// placed above it.
-    fn encode(self: RcHelperVariant) u64 {
+    pub fn encode(self: RcHelperVariant) u64 {
         return (@as(u64, @backingInt(self.atomicity)) << RcHelperKey.encoded_bits) | self.key.encode();
+    }
+
+    /// Unpack a helper-cache key back into its `(RcHelperKey, RcAtomicity)` variant.
+    pub fn decode(cache_key: u64) RcHelperVariant {
+        return .{
+            .key = RcHelperKey.decode(cache_key),
+            .atomicity = @fromBackingInt(@as(u1, @intCast((cache_key >> RcHelperKey.encoded_bits) & 1))),
+        };
     }
 };
 
@@ -434,6 +444,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
     return struct {
         const Self = @This();
+        const NativeBridge = NativeDevBridgeMod.Bridge(Self);
         const call_stack_alignment: u32 = switch (isa) {
             .aarch64 => aarch64.Call.STACK_ALIGNMENT,
             .x86_64 => if (machine_abi.isWindows())
@@ -754,6 +765,14 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// - native_execution: Code runs in-process (dev evaluator), direct function pointers work
         /// - object_file: Generating relocatable object files, use symbol references for builtins
         generation_mode: GenerationMode = .native_execution,
+        /// Enables `--opt=native` optimizing native code generation (`MachIR`).
+        optimize_native: bool = false,
+        /// Optional read-only bottom-up IPRA clobber masks from completed parallel
+        /// waves (indexed by `@backingInt(LirProcSpecId)`), borrowed from `NativeProcCompiler`.
+        external_ipra_clobbers: []const ?NativeRegAlloc.ClobberMasks = &.{},
+        /// Exact caller-visible GPR/FPR clobber masks produced by the most recent
+        /// `MachIR` procedure emission (`null` when emitted by the dev backend).
+        last_compiled_clobbers: ?NativeRegAlloc.ClobberMasks = null,
         /// Set by `finishImage`; the code and relocations are complete only after it.
         image_finished: bool = false,
 
@@ -835,6 +854,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             epilogue_offset: u32 = 0,
             /// Whether this procedure uses the platform frame pointer.
             uses_frame_pointer: bool = true,
+            /// Exact caller-visible clobbered physical GPR bitmask when compiled
+            /// by `src/backend/native/` (used for bottom-up IPRA).
+            clobbered_gpr_mask: ?u32 = null,
+            /// Exact caller-visible clobbered physical FPR bitmask when compiled
+            /// by `src/backend/native/` (used for bottom-up IPRA).
+            clobbered_fpr_mask: ?u32 = null,
         };
 
         /// Object-file symbol metadata for one compiled LIR procedure.
@@ -1067,7 +1092,13 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             }
         };
 
-        const StaticDataSymbol = struct { name: []const u8, symbol: ?SymbolTable.Id = null };
+        const StaticDataSymbol = struct {
+            name: []const u8,
+            symbol: ?SymbolTable.Id = null,
+            is_all_zero: bool = false,
+            word1_const: ?u64 = null,
+            word2_const: ?u64 = null,
+        };
 
         const FloatLocation = struct {
             reg: FloatReg,
@@ -1295,7 +1326,52 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             std.debug.assert(self.codegen.symbols.names.items.len == 0);
             self.static_data_symbols.clearRetainingCapacity();
             for (exports) |data_export| {
-                if (data_export.value_id) |id| try self.static_data_symbols.putNoClobber(id, .{ .name = data_export.symbol_name });
+                if (data_export.value_id) |id| {
+                    var all_zero = data_export.relocations.len == 0 and data_export.symbol_offset <= data_export.bytes.len;
+                    if (all_zero) {
+                        for (data_export.bytes[data_export.symbol_offset..]) |b| {
+                            if (b != 0) {
+                                all_zero = false;
+                                break;
+                            }
+                        }
+                    }
+                    var w1_const: ?u64 = null;
+                    var w2_const: ?u64 = null;
+                    if (comptime (isa == .aarch64 or isa == .x86_64)) {
+                        const base_off = data_export.symbol_offset;
+                        if (base_off + 16 <= data_export.bytes.len) {
+                            var reloc_w1 = false;
+                            for (data_export.relocations) |r| {
+                                if (r.offset + 8 > base_off + 8 and r.offset < base_off + 16) {
+                                    reloc_w1 = true;
+                                    break;
+                                }
+                            }
+                            if (!reloc_w1) {
+                                w1_const = std.mem.readInt(u64, data_export.bytes[base_off + 8 ..][0..8], .little);
+                            }
+                        }
+                        if (base_off + 24 <= data_export.bytes.len) {
+                            var reloc_w2 = false;
+                            for (data_export.relocations) |r| {
+                                if (r.offset + 8 > base_off + 16 and r.offset < base_off + 24) {
+                                    reloc_w2 = true;
+                                    break;
+                                }
+                            }
+                            if (!reloc_w2) {
+                                w2_const = std.mem.readInt(u64, data_export.bytes[base_off + 16 ..][0..8], .little);
+                            }
+                        }
+                    }
+                    try self.static_data_symbols.putNoClobber(id, .{
+                        .name = data_export.symbol_name,
+                        .is_all_zero = all_zero,
+                        .word1_const = w1_const,
+                        .word2_const = w2_const,
+                    });
+                }
             }
         }
 
@@ -1428,7 +1504,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             "allocator",                "cpu_level",              "store",                        "layout_store",
             "static_strings",           "native_static_data",     "stack_plan_indexes",           "owns_stack_plan_indexes",
             "stmt_histogram",           "generation_mode",        "erased_capture_prefix",        "enable_default_platform_runtime",
-            "relocatable_expect_sites", "hosted_symbol_resolver", "borrowed_static_data_symbols",
+            "relocatable_expect_sites", "hosted_symbol_resolver", "borrowed_static_data_symbols", "optimize_native",
+            "external_ipra_clobbers",
         };
 
         /// The fields `resetFragmentLane` returns to their initial state.
@@ -1452,7 +1529,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             "rc_queue_slot",                "message_pool_index",        "message_pool_runs",          "pending_message_addrs",
             "message_pool_placed_len",      "image_finished",            "fragment_mode",              "fragment_source_mode",
             "fragment_context",             "assembled_symbolic_refs",   "owned_symbol_names",         "scratch_arg_locs",
-            "scratch_arg_infos",            "scratch_pass_by_ptr",       "scratch_param_num_regs",
+            "scratch_arg_infos",            "scratch_pass_by_ptr",       "scratch_param_num_regs",     "last_compiled_clobbers",
         };
 
         comptime {
@@ -1515,6 +1592,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             self.ret_ptr_slot = null;
             self.rc_queue_slot = null;
             self.uses_caller_stack_arg_base = false;
+            self.last_compiled_clobbers = null;
         }
 
         fn clearSymbolCaches(self: *Self) void {
@@ -13042,6 +13120,34 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 self.uses_caller_stack_arg_base = saved_uses_caller_stack_arg_base;
             }
 
+            if (try NativeBridge.tryEmitAArch64ShrinkwrapRcHelper(self, payload, helper_plan)) |sw| {
+                try self.recordUnwindFunction(
+                    body_start,
+                    self.codegen.currentOffset(),
+                    0,
+                    0,
+                    0,
+                    sw.sw_callee_mask,
+                    @intCast(sw.ret_off - body_start),
+                    false,
+                );
+                self.codegen.stack_offset = saved_stack_offset;
+                self.codegen.callee_saved_used = saved_callee_saved_used;
+                self.codegen.callee_saved_available = saved_callee_saved_available;
+                self.codegen.free_general = saved_free_general;
+                self.codegen.free_float = saved_free_float;
+                self.ret_ptr_slot = saved_ret_ptr_slot;
+                self.uses_caller_stack_arg_base = saved_uses_caller_stack_arg_base;
+                try self.codegen.patchJump(skip_jump, self.codegen.currentOffset());
+                try self.code_regions.append(self.allocator, .{
+                    .start = helper_region_start,
+                    .end = self.codegen.currentOffset(),
+                    .entry = body_start - helper_region_start,
+                    .kind = .{ .rc_helper = cache_key },
+                });
+                return body_start;
+            }
+
             const ptr_slot = self.codegen.allocStackSlot(8);
             const ptr_arg_reg = self.getArgumentRegister(0);
             try self.codegen.emitStoreStack(widths.word_width, ptr_slot, ptr_arg_reg);
@@ -18974,25 +19080,51 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 });
             }
 
-            for (proc_specs, 0..) |proc, i| {
-                if (proc.is_static_initializer) continue;
-                if (self.proc_registry.get(@intCast(i))) |registered| {
-                    if (registered.code_start != .none) continue;
+            if (self.optimize_native and proc_specs.len > 1) {
+                const order = try NativeBridge.computeBottomUpProcOrder(self, proc_specs);
+                defer self.allocator.free(order);
+                for (order) |idx| {
+                    const proc = proc_specs[idx];
+                    if (proc.is_static_initializer) continue;
+                    if (self.proc_registry.get(idx)) |registered| {
+                        if (registered.code_start != .none) continue;
+                    }
+                    if (proc.linked) {
+                        base.invariant("Dev/codegen invariant violated: an image compiles procedure {d}, which another object of a link defines", .{idx});
+                    }
+                    if (proc.external) {
+                        base.invariant("Dev/codegen invariant violated: external proc {d} had no object-cache entry spliced before compilation", .{idx});
+                    }
+                    switch (isa) {
+                        .aarch64 => {
+                            try self.emitBranchIslandIfNeeded();
+                            try self.codegen.compactBranchSites();
+                        },
+                        .x86_64 => {},
+                    }
+                    try self.compileProcSpec(@fromBackingInt(idx), proc);
                 }
-                if (proc.linked) {
-                    base.invariant("Dev/codegen invariant violated: an image compiles procedure {d}, which another object of a link defines", .{i});
+            } else {
+                for (proc_specs, 0..) |proc, i| {
+                    if (proc.is_static_initializer) continue;
+                    if (self.proc_registry.get(@intCast(i))) |registered| {
+                        if (registered.code_start != .none) continue;
+                    }
+                    if (proc.linked) {
+                        base.invariant("Dev/codegen invariant violated: an image compiles procedure {d}, which another object of a link defines", .{i});
+                    }
+                    if (proc.external) {
+                        base.invariant("Dev/codegen invariant violated: external proc {d} had no object-cache entry spliced before compilation", .{i});
+                    }
+                    switch (isa) {
+                        .aarch64 => {
+                            try self.emitBranchIslandIfNeeded();
+                            try self.codegen.compactBranchSites();
+                        },
+                        .x86_64 => {},
+                    }
+                    try self.compileProcSpec(@fromBackingInt(@intCast(i)), proc);
                 }
-                if (proc.external) {
-                    base.invariant("Dev/codegen invariant violated: external proc {d} had no object-cache entry spliced before compilation", .{i});
-                }
-                switch (isa) {
-                    .aarch64 => {
-                        try self.emitBranchIslandIfNeeded();
-                        try self.codegen.compactBranchSites();
-                    },
-                    .x86_64 => {},
-                }
-                try self.compileProcSpec(@fromBackingInt(@intCast(i)), proc);
             }
 
             try self.patchPendingCalls();
@@ -19090,6 +19222,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             const ice = base.ice_context.enter(.{ .phase = .codegen, .stage = "dev backend", .proc = self.store.iceContextProc(proc_id) });
             defer ice.leave();
             const key: u32 = @backingInt(proc_id);
+            if (self.optimize_native and try NativeBridge.isPureScalarNativePipelineEligible(self, proc)) {
+                return NativeBridge.compileProcWithNativeMachPipeline(self, proc_id, proc);
+            }
             const stack_probe_required = proc.stack_probe == .required;
             // Save current state - procedure has its own scope that shouldn't pollute caller
             const saved_stack_offset = self.codegen.stack_offset;
@@ -19512,7 +19647,11 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             const ls = self.layout_store;
             const runtime_layout_idx = self.runtimeRepresentationLayoutIdx(ret_layout);
             const runtime_layout = ls.getLayout(runtime_layout_idx);
-            return ls.layoutSizeAlign(runtime_layout).size > max_internal_return_size;
+            const limit: u32 = if (comptime isa == .aarch64)
+                (if (self.optimize_native) 24 else max_internal_return_size)
+            else
+                max_internal_return_size;
+            return ls.layoutSizeAlign(runtime_layout).size > limit;
         }
 
         /// Save the return value from a call into a stack-based ValueLocation.
@@ -24000,6 +24139,128 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 base.invariant("code was emitted after finishImage", .{});
             }
         }
+
+        /// Minimal lexical-scope bridge exposing private `LirCodeGen` helpers to
+        /// `src/backend/native/DevBridge.zig` without altering visibility across the driver.
+        pub const NativeBridgeHooks = struct {
+            /// Target-specific machine code generator type.
+            pub const TargetCodeGen = CodeGen;
+            /// Target-specific general-purpose register enum.
+            pub const TargetGeneralReg = GeneralReg;
+            /// Compiled procedure registry entry type.
+            pub const TargetCompiledProc = Self.CompiledProc;
+            /// Static data symbol cache entry type.
+            pub const TargetStaticDataSymbol = Self.StaticDataSymbol;
+            /// RC helper cache-key variant type.
+            pub const TargetRcHelperVariant = RcHelperVariant;
+
+            /// Forward `builtinInternalListAbi`.
+            pub fn getBuiltinInternalListAbi(ls: *const LayoutStore, comptime name: []const u8, list_layout_idx: layout.Idx) BuiltinListAbi {
+                return builtinInternalListAbi(ls, name, list_layout_idx);
+            }
+            /// Forward `verifyStaticStringBytes`.
+            pub fn verifyStaticStringBytes(str_bytes: []const u8) void {
+                Self.verifyStaticStringBytes(str_bytes);
+            }
+            /// Forward `emitPendingRcCall`.
+            pub fn emitPendingRcCall(self: *Self, helper: TargetRcHelperVariant) Allocator.Error!void {
+                return self.emitPendingRcCall(helper);
+            }
+            /// Forward `assertImageOpen`.
+            pub fn assertImageOpen(self: *const Self) void {
+                self.assertImageOpen();
+            }
+            /// Forward `builtinSymbol`.
+            pub fn builtinSymbol(self: *Self, function: BuiltinFn) Allocator.Error!SymbolTable.Id {
+                return self.builtinSymbol(function);
+            }
+            /// Forward `compiledProcForId`.
+            pub fn compiledProcForId(self: *Self, proc_id: lir.LIR.LirProcSpecId) Allocator.Error!TargetCompiledProc {
+                return self.compiledProcForId(proc_id);
+            }
+            /// Forward `compiledStaticDataRcHelperOffset`.
+            pub fn compiledStaticDataRcHelperOffset(self: *const Self, helper_key: RcHelperKey) ?usize {
+                return self.compiledStaticDataRcHelperOffset(helper_key);
+            }
+            /// Forward `emitCheckedErrorCrash`.
+            pub fn emitCheckedErrorCrash(self: *Self, msg: []const u8) Allocator.Error!void {
+                return self.emitCheckedErrorCrash(msg);
+            }
+            /// Forward `emitLoad`.
+            pub fn emitLoad(self: *Self, comptime width: anytype, dst: GeneralReg, base_reg: GeneralReg, offset: i32) Allocator.Error!void {
+                return self.emitLoad(width, dst, base_reg, offset);
+            }
+            /// Forward `emitRocCrash`.
+            pub fn emitRocCrash(self: *Self, msg: []const u8) Allocator.Error!void {
+                return self.emitRocCrash(msg);
+            }
+            /// Forward `emitTrap`.
+            pub fn emitTrap(self: *Self) Allocator.Error!void {
+                return self.emitTrap();
+            }
+            /// Forward `internMessage`.
+            pub fn internMessage(self: *Self, msg: []const u8) Allocator.Error!u32 {
+                return self.internMessage(msg);
+            }
+            /// Forward `linkedProcSymbol`.
+            pub fn linkedProcSymbol(self: *Self, identity: lir.ProcIdentity) Allocator.Error!SymbolTable.Id {
+                return self.linkedProcSymbol(identity);
+            }
+            /// Forward `localDyn`.
+            pub fn localDyn(self: *Self, local: LocalId) ?LIR.DynLocal {
+                return self.localDyn(local);
+            }
+            /// Forward `localLayout`.
+            pub fn localLayout(self: *Self, local: LocalId) layout.Idx {
+                return self.localLayout(local);
+            }
+            /// Forward `maybeDrainRcHelpers`.
+            pub fn maybeDrainRcHelpers(self: *Self) Allocator.Error!void {
+                return self.maybeDrainRcHelpers();
+            }
+            /// Forward `nativeStaticDataAddress`.
+            pub fn nativeStaticDataAddress(self: *const Self, id: lir.LIR.StaticDataId) usize {
+                return self.nativeStaticDataAddress(id);
+            }
+            /// Forward `patchCallTarget`.
+            pub fn patchCallTarget(self: *Self, call_site: usize, target_offset: usize) Allocator.Error!void {
+                return self.patchCallTarget(call_site, target_offset);
+            }
+            /// Forward `recordUnwindFunction`.
+            pub fn recordUnwindFunction(
+                self: *Self,
+                start_offset: usize,
+                end_offset: usize,
+                prologue_size: u32,
+                stack_alloc: u32,
+                frame_size: u32,
+                callee_saved_mask: u32,
+                epilogue_offset: u32,
+                uses_frame_pointer: bool,
+            ) Allocator.Error!void {
+                return self.recordUnwindFunction(start_offset, end_offset, prologue_size, stack_alloc, frame_size, callee_saved_mask, epilogue_offset, uses_frame_pointer);
+            }
+            /// Forward `registerAssembledProc`.
+            pub fn registerAssembledProc(self: *Self, identity: lir.ProcIdentity, entry: usize) Allocator.Error!void {
+                return self.registerAssembledProc(identity, entry);
+            }
+            /// Forward `runtimeRepresentationLayoutIdx`.
+            pub fn runtimeRepresentationLayoutIdx(self: *Self, layout_idx: layout.Idx) layout.Idx {
+                return self.runtimeRepresentationLayoutIdx(layout_idx);
+            }
+            /// Forward `scheduleRcHelper`.
+            pub fn scheduleRcHelper(self: *Self, helper: TargetRcHelperVariant) Allocator.Error!void {
+                return self.scheduleRcHelper(helper);
+            }
+            /// Forward `staticStringEntry`.
+            pub fn staticStringEntry(self: *Self, str_idx: base.StringLiteral.Idx) StaticStringData.Entry {
+                return self.staticStringEntry(str_idx);
+            }
+            /// Forward `staticStringSymbol`.
+            pub fn staticStringSymbol(self: *Self, str_idx: base.StringLiteral.Idx) Allocator.Error!SymbolTable.Id {
+                return self.staticStringSymbol(str_idx);
+            }
+        };
     };
 }
 

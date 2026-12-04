@@ -1,0 +1,74 @@
+;; Verified declarative lowering rules for AArch64 (ARMv8-A)
+;; Every rule is formally proven `unsat` against AArch64 bitvector semantics by
+;; `tools/isle_zig/isle_verify_gen.py` before generating `generated/lower.zig`.
+
+(isa aarch64)
+
+;; Wrapping / proven-safe arithmetic
+(rule add_wrap64 (a b)
+  (let ((dst (a64_add a b)))
+    (ret dst)))
+
+(rule sub_wrap64 (a b)
+  (let ((dst (a64_sub a b)))
+    (ret dst)))
+
+(rule mul_wrap64 (a b)
+  (let ((dst (a64_mul a b)))
+    (ret dst)))
+
+;; Checked signed 64-bit add + overflow trap fusion (ADDS + B.VS)
+(rule sadd_trap64 (a b)
+  (let ((dst (a64_adds a b)))
+    (trap_if (a64_flag_vs))
+    (ret dst)))
+
+;; Checked unsigned 64-bit add + overflow trap fusion (ADDS + B.CS)
+(rule uadd_trap64 (a b)
+  (let ((dst (a64_adds a b)))
+    (trap_if (a64_flag_cs))
+    (ret dst)))
+
+;; Checked signed 64-bit sub + overflow trap fusion (SUBS + B.VS)
+(rule ssub_trap64 (a b)
+  (let ((dst (a64_subs a b)))
+    (trap_if (a64_flag_vs))
+    (ret dst)))
+
+;; Checked unsigned 64-bit sub + underflow trap fusion (SUBS + B.CC)
+(rule usub_trap64 (a b)
+  (let ((dst (a64_subs a b)))
+    (trap_if (a64_flag_cc))
+    (ret dst)))
+
+;; Checked unsigned 64-bit mul + overflow trap (MUL + UMULH + CBNZ)
+(rule umul_trap64 (a b)
+  (let ((lo (a64_mul a b))
+        (hi (a64_umulh a b)))
+    (trap_if (a64_nz hi))
+    (ret lo)))
+
+;; Checked signed 64-bit mul + overflow trap (MUL + SMULH + ASR #63 + CMP + B.NE)
+(rule smul_trap64 (a b)
+  (let ((lo (a64_mul a b))
+        (hi (a64_smulh a b))
+        (sign (a64_asr_imm lo 63)))
+    (trap_if (a64_ne hi sign))
+    (ret lo)))
+
+;; 128-bit Dec / I128 checked signed add (ADDS lo + ADCS hi + B.VS)
+(rule sadd_trap128 (alo ahi blo bhi)
+  (let ((rlo (a64_adds alo blo))
+        (rhi (a64_adcs ahi bhi)))
+    (trap_if (a64_flag_vs))
+    (ret2 rlo rhi)))
+
+;; Roc small-Str (<= 23 bytes) branchless inline flag check: MSB of word 2 is 1
+(rule small_str_is_inline (w2)
+  (let ((bit (a64_lsr_imm w2 63)))
+    (ret bit)))
+
+;; Roc small-Str branchless length extraction: (w2 >> 56) & 0x7F via single UBFX!
+(rule small_str_len (w2)
+  (let ((len (a64_ubfx w2 56 7)))
+    (ret len)))

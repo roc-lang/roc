@@ -14,6 +14,7 @@ const RocTarget = @import("roc_target").RocTarget;
 /// The optimization strategy for the compilation of a Roc program
 pub const OptLevel = enum {
     dev,
+    native,
     interpreter,
     speed,
     size,
@@ -22,6 +23,7 @@ pub const OptLevel = enum {
     pub fn description(self: OptLevel) []const u8 {
         return switch (self) {
             .dev => "native dev backend, fast compilation",
+            .native => "optimized native backend, full LIR opts + register allocation (no LLVM)",
             .interpreter => "interpreted, no code generation",
             .speed => "LLVM, optimized for execution speed",
             .size => "LLVM, optimized for binary size",
@@ -32,7 +34,7 @@ pub const OptLevel = enum {
     pub fn toBackend(self: OptLevel) @import("eval").EvalBackend {
         return switch (self) {
             .interpreter => .interpreter,
-            .dev => .dev,
+            .dev, .native => .dev,
             .size, .speed => .llvm,
         };
     }
@@ -42,6 +44,7 @@ pub const OptLevel = enum {
 pub fn postCheckInlineModeForOpt(opt: OptLevel) lir.CheckedPipeline.InlineMode {
     return switch (opt) {
         .size, .speed => .wrappers,
+        .native => .wrappers_and_small,
         .dev => lir.CheckedPipeline.dev_inline_mode,
         .interpreter => .none,
     };
@@ -54,7 +57,7 @@ pub fn postCheckInlineModeForOpt(opt: OptLevel) lir.CheckedPipeline.InlineMode {
 /// SpecConstr (its inline mode is `.none`), so its value here is inert.
 pub fn specConstrCloneInliningForOpt(opt: OptLevel) postcheck.MonotypeLifted.SpecConstr.CloneInlining {
     return switch (opt) {
-        .size, .speed => .all_calls,
+        .size, .speed, .native => .all_calls,
         .dev, .interpreter => lir.CheckedPipeline.dev_spec_constr_clone_inlining,
     };
 }
@@ -63,7 +66,7 @@ pub fn specConstrCloneInliningForOpt(opt: OptLevel) postcheck.MonotypeLifted.Spe
 /// seed (`TargetConfig.zero_dict_seed`).
 pub fn zeroDictSeedForOpt(opt: OptLevel) bool {
     return switch (opt) {
-        .size, .speed => false,
+        .size, .speed, .native => false,
         .dev, .interpreter => true,
     };
 }
@@ -72,7 +75,7 @@ pub fn zeroDictSeedForOpt(opt: OptLevel) bool {
 pub fn siteCodeKeysForOpt(opt: OptLevel) bool {
     return switch (opt) {
         .dev => true,
-        .size, .speed, .interpreter => false,
+        .size, .speed, .native, .interpreter => false,
     };
 }
 
@@ -80,17 +83,16 @@ pub fn siteCodeKeysForOpt(opt: OptLevel) bool {
 /// (`TargetConfig.list_in_place_map`).
 pub fn listInPlaceMapForOpt(opt: OptLevel) bool {
     return switch (opt) {
-        .size, .speed => true,
+        .size, .speed, .native => true,
         .dev, .interpreter => false,
     };
 }
 
-/// Only `--opt=speed` and `--opt=size` hand their LIR to the LLVM backend,
-/// the one consumer of branch expectations
-/// (`TargetConfig.reads_branch_expectations`).
+/// Only `--opt=speed`, `--opt=size`, and `--opt=native` consume branch
+/// expectations (`TargetConfig.reads_branch_expectations`).
 pub fn readsBranchExpectationsForOpt(opt: OptLevel) bool {
     return switch (opt) {
-        .size, .speed => true,
+        .size, .speed, .native => true,
         .dev, .interpreter => false,
     };
 }
@@ -99,17 +101,17 @@ pub fn readsBranchExpectationsForOpt(opt: OptLevel) bool {
 /// (`TargetConfig.tag_reachability`).
 pub fn tagReachabilityForOpt(opt: OptLevel) bool {
     return switch (opt) {
-        .size, .speed => true,
+        .size, .speed, .native => true,
         .dev, .interpreter => false,
     };
 }
 
 /// Whether the LIR rewrites that only speed up the produced program run.
-/// Dev builds exist to compile fast; `--opt=speed` and `--opt=size` are where
-/// the program's own speed is bought.
+/// Dev builds exist to compile fast; `--opt=speed`, `--opt=size`, and `--opt=native`
+/// are where the program's own speed is bought.
 pub fn optimizeLirForOpt(opt: OptLevel) bool {
     return switch (opt) {
-        .size, .speed => true,
+        .size, .speed, .native => true,
         .dev, .interpreter => false,
     };
 }
@@ -118,7 +120,7 @@ pub fn optimizeLirForOpt(opt: OptLevel) bool {
 /// (`TargetConfig.prove_ranges`).
 pub fn proveRangesForOpt(opt: OptLevel) bool {
     return switch (opt) {
-        .size, .speed => true,
+        .size, .speed, .native => true,
         .dev, .interpreter => false,
     };
 }
@@ -126,7 +128,7 @@ pub fn proveRangesForOpt(opt: OptLevel) bool {
 /// Whether inline expects are compiled in at `opt`.
 pub fn inlineExpectModeForOpt(opt: OptLevel) lir.CheckedPipeline.InlineExpectMode {
     return switch (opt) {
-        .size, .speed => .omit,
+        .size, .speed, .native => .omit,
         .dev, .interpreter => .run,
     };
 }
