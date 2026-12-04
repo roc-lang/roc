@@ -801,12 +801,26 @@ pub fn boxDropQueued(
     comptime dropPayload: fn (@TypeOf(context), [*]u8, *DropQueue) void,
     roc_ops: *RocOps,
 ) void {
-    stack_guard.check();
-    switch (mode) {
-        .decref_atomic => if (!releaseDataPtr(payload_ptr, .atomic, roc_ops)) return,
-        .decref_single_thread => if (!releaseDataPtr(payload_ptr, .single_thread, roc_ops)) return,
-        .free => {},
+    if (mode == .decref_single_thread) {
+        @branchHint(.likely);
+        if (!releaseDataPtr(payload_ptr, .single_thread, roc_ops)) return;
+    } else if (mode == .decref_atomic) {
+        if (!releaseDataPtr(payload_ptr, .atomic, roc_ops)) return;
     }
+    @call(.never_inline, boxDropQueuedSlow, .{ payload_ptr, alignment, child, outer, context, dropPayload, roc_ops });
+}
+
+fn boxDropQueuedSlow(
+    payload_ptr: ?[*]u8,
+    alignment: u32,
+    child: usize,
+    outer: ?*DropQueue,
+    context: anytype,
+    comptime dropPayload: fn (@TypeOf(context), [*]u8, *DropQueue) void,
+    roc_ops: *RocOps,
+) void {
+    @branchHint(.cold);
+    stack_guard.check();
     const data: [*]u8 = @ptrFromInt(@intFromPtr(payload_ptr) & ~DATA_PTR_TAG_MASK);
     if (@intFromPtr(data) == 0) return;
     const teardown: DropQueue.Teardown = .{ .child = child, .element_width = 0, .alignment = alignment, .kind = .box };
