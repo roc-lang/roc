@@ -491,6 +491,56 @@ pub fn roc_builtins_str_from_parts(out: *RocStr, parts: [*]const RocStr, count: 
     out.* = str.strFromParts(parts[0..count], in_process_host.ops());
 }
 
+noinline fn strFromParts2BigWrapper(out: *RocStr, a: *const RocStr, b: *const RocStr, len_a: usize, len_b: usize, total: usize) void {
+    str.strFromParts2Big(out, a, b, len_a, len_b, total, in_process_host.ops());
+}
+
+noinline fn strFromParts3BigWrapper(out: *RocStr, a: *const RocStr, b: *const RocStr, c: *const RocStr, len_a: usize, len_b: usize, len_c: usize, total: usize) void {
+    str.strFromParts3Big(out, a, b, c, len_a, len_b, len_c, total, in_process_host.ops());
+}
+
+/// Wrapper: strFromParts2(*const RocStr, *const RocStr, *RocOps) -> RocStr.
+/// Zero-frame leaf fast path for small strings (< 24B); tail-calls the heap path on >= 24B.
+pub fn roc_builtins_str_from_parts_2(out: *RocStr, a: *const RocStr, b: *const RocStr) callconv(.c) void {
+    const len_a = a.len();
+    const len_b = b.len();
+    const total = len_a +| len_b;
+    if (total >= @sizeOf(RocStr)) {
+        @branchHint(.cold);
+        return strFromParts2BigWrapper(out, a, b, len_a, len_b, total);
+    }
+    out.* = RocStr{
+        .bytes = null,
+        .capacity_or_alloc_ptr = 0,
+        .length = @as(usize, RocStr.smallStrFlagByte(total)) << (@bitSizeOf(usize) - 8),
+    };
+    const dest = out.asU8ptrMut();
+    str.copyStrBytesSmall(dest, a.asU8ptr(), len_a);
+    str.copyStrBytesSmall(dest + len_a, b.asU8ptr(), len_b);
+}
+
+/// Wrapper: strFromParts3(*const RocStr, *const RocStr, *const RocStr, *RocOps) -> RocStr.
+/// Zero-frame leaf fast path for small strings (< 24B); tail-calls the heap path on >= 24B.
+pub fn roc_builtins_str_from_parts_3(out: *RocStr, a: *const RocStr, b: *const RocStr, c: *const RocStr) callconv(.c) void {
+    const len_a = a.len();
+    const len_b = b.len();
+    const len_c = c.len();
+    const total = len_a +| len_b +| len_c;
+    if (total >= @sizeOf(RocStr)) {
+        @branchHint(.cold);
+        return strFromParts3BigWrapper(out, a, b, c, len_a, len_b, len_c, total);
+    }
+    out.* = RocStr{
+        .bytes = null,
+        .capacity_or_alloc_ptr = 0,
+        .length = @as(usize, RocStr.smallStrFlagByte(total)) << (@bitSizeOf(usize) - 8),
+    };
+    const dest = out.asU8ptrMut();
+    str.copyStrBytesSmall(dest, a.asU8ptr(), len_a);
+    str.copyStrBytesSmall(dest + len_a, b.asU8ptr(), len_b);
+    str.copyStrBytesSmall(dest + len_a + len_b, c.asU8ptr(), len_c);
+}
+
 /// Wrapper: reserveC(RocStr, u64, UpdateMode, *RocOps) -> RocStr. The update
 /// mode is forwarded to the builtin's uniqueness check; `.InPlace` skips it.
 pub fn roc_builtins_str_reserve(out: *RocStr, str_bytes: ?[*]u8, str_len: usize, str_cap: usize, spare: u64, update_mode: utils.UpdateMode) callconv(.c) void {

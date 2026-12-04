@@ -6473,6 +6473,176 @@ test "compact AArch64 composite RC helpers unwrap, flatten, and execute live" {
     }
 }
 
+test "inline str_from_parts folds literals, skips str_from_parts builtin for <= 5 parts, and executes live" {
+    const allocator = std.testing.allocator;
+    const builtins_mod = @import("builtins");
+    const RocStr = builtins_mod.str.RocStr;
+
+    var layouts = try layout_mod.Store.init(allocator, .u64);
+    defer layouts.deinit();
+    var store = lir.LirStore.init(allocator);
+    defer store.deinit();
+
+    // 1. count == 0: empty small Str, zero builtin calls across all 4 ISAs.
+    {
+        const res_l = try store.addLocal(.{ .layout_idx = .str });
+        const s_ret = try store.addCFStmt(.{ .ret = .{ .value = res_l } }, .test_fixture);
+        const s_fp = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = res_l,
+            .op = .str_from_parts,
+            .rc_effect = .none,
+            .args = try store.addLocalSpan(&.{}),
+            .next = s_ret,
+        } }, .test_fixture);
+        const proc_id = try store.addProcSpec(.{
+            .name = store.freshSyntheticSymbol(),
+            .identity = lir.LIR.ProcIdentity.forTest(920),
+            .args = try store.addLocalSpan(&.{}),
+            .ret_layout = .str,
+            .body = .some(s_fp),
+        }, .none);
+        for ([_]MachIR.NativeIsa{ .aarch64, .aarch64_windows, .x86_64, .x86_64_windows }) |isa| {
+            var c = try EmitPipeline.compileLirProcWithOptions(allocator, isa, &store, &layouts, proc_id, .roc_internal, .{ .max_in_reg_ret_bytes = 16 });
+            defer c.deinit();
+            try std.testing.expectEqual(@as(usize, 0), c.builtin_call_patches.len);
+        }
+        if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag == .macos) {
+            var c = try EmitPipeline.compileLirProcWithOptions(allocator, .aarch64, &store, &layouts, proc_id, .roc_internal, .{ .max_in_reg_ret_bytes = 16 });
+            defer c.deinit();
+            var exec = try dev.ExecutableMemory.init(c.code);
+            defer exec.deinit();
+            const Fn = *const fn (*RocStr) callconv(.c) void;
+            const f: Fn = @ptrCast(@alignCast(exec.entryPtr()));
+            var out: RocStr = undefined;
+            f(&out);
+            try std.testing.expect(out.isSmallStr());
+            try std.testing.expectEqualStrings("", out.asSlice());
+        }
+    }
+
+    // 2. All-literal small str_from_parts ("abc" + ":" + "123"): constant-folded (zero calls, single block).
+    {
+        const p0 = try store.addLocal(.{ .layout_idx = .str });
+        const p1 = try store.addLocal(.{ .layout_idx = .str });
+        const p2 = try store.addLocal(.{ .layout_idx = .str });
+        const res_l = try store.addLocal(.{ .layout_idx = .str });
+        const s_ret = try store.addCFStmt(.{ .ret = .{ .value = res_l } }, .test_fixture);
+        const s_fp = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = res_l,
+            .op = .str_from_parts,
+            .rc_effect = .none,
+            .args = try store.addLocalSpan(&.{ p0, p1, p2 }),
+            .next = s_ret,
+        } }, .test_fixture);
+        const s_p2 = try store.addCFStmt(.{ .assign_literal = .{
+            .target = p2,
+            .value = .{ .str_literal = try store.insertStringView("123", 0, 3) },
+            .next = s_fp,
+        } }, .test_fixture);
+        const s_p1 = try store.addCFStmt(.{ .assign_literal = .{
+            .target = p1,
+            .value = .{ .str_literal = try store.insertStringView(":", 0, 1) },
+            .next = s_p2,
+        } }, .test_fixture);
+        const s_p0 = try store.addCFStmt(.{ .assign_literal = .{
+            .target = p0,
+            .value = .{ .str_literal = try store.insertStringView("abc", 0, 3) },
+            .next = s_p1,
+        } }, .test_fixture);
+        const proc_id = try store.addProcSpec(.{
+            .name = store.freshSyntheticSymbol(),
+            .identity = lir.LIR.ProcIdentity.forTest(921),
+            .args = try store.addLocalSpan(&.{}),
+            .ret_layout = .str,
+            .body = .some(s_p0),
+        }, .none);
+        for ([_]MachIR.NativeIsa{ .aarch64, .aarch64_windows, .x86_64, .x86_64_windows }) |isa| {
+            var c = try EmitPipeline.compileLirProcWithOptions(allocator, isa, &store, &layouts, proc_id, .roc_internal, .{ .max_in_reg_ret_bytes = 16 });
+            defer c.deinit();
+            try std.testing.expectEqual(@as(usize, 0), c.builtin_call_patches.len);
+        }
+        if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag == .macos) {
+            var c = try EmitPipeline.compileLirProcWithOptions(allocator, .aarch64, &store, &layouts, proc_id, .roc_internal, .{ .max_in_reg_ret_bytes = 16 });
+            defer c.deinit();
+            var exec = try dev.ExecutableMemory.init(c.code);
+            defer exec.deinit();
+            const Fn = *const fn (*RocStr) callconv(.c) void;
+            const f: Fn = @ptrCast(@alignCast(exec.entryPtr()));
+            var out: RocStr = undefined;
+            f(&out);
+            try std.testing.expect(out.isSmallStr());
+            try std.testing.expectEqualStrings("abc:123", out.asSlice());
+        }
+    }
+
+    // 3. Dynamic + literal ("${ns}.capture"): lowers directly to `str_from_parts_2` across all 4 ISAs.
+    {
+        const p_ns = try store.addLocal(.{ .layout_idx = .str });
+        const p_lit = try store.addLocal(.{ .layout_idx = .str });
+        const res_l = try store.addLocal(.{ .layout_idx = .str });
+        const s_ret = try store.addCFStmt(.{ .ret = .{ .value = res_l } }, .test_fixture);
+        const s_fp = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = res_l,
+            .op = .str_from_parts,
+            .rc_effect = .none,
+            .args = try store.addLocalSpan(&.{ p_ns, p_lit }),
+            .next = s_ret,
+        } }, .test_fixture);
+        const s_lit = try store.addCFStmt(.{ .assign_literal = .{
+            .target = p_lit,
+            .value = .{ .str_literal = try store.insertStringView(".capture", 0, 8) },
+            .next = s_fp,
+        } }, .test_fixture);
+        const proc_id = try store.addProcSpec(.{
+            .name = store.freshSyntheticSymbol(),
+            .identity = lir.LIR.ProcIdentity.forTest(922),
+            .args = try store.addLocalSpan(&.{p_ns}),
+            .ret_layout = .str,
+            .body = .some(s_lit),
+        }, .none);
+        for ([_]MachIR.NativeIsa{ .aarch64, .aarch64_windows, .x86_64, .x86_64_windows }) |isa| {
+            var c = try EmitPipeline.compileLirProcWithOptions(allocator, isa, &store, &layouts, proc_id, .roc_internal, .{ .max_in_reg_ret_bytes = 16 });
+            defer c.deinit();
+            try std.testing.expectEqual(@as(usize, 1), c.builtin_call_patches.len);
+            try std.testing.expectEqual(builtins_mod.builtin_registry.BuiltinFn.str_from_parts_2, c.builtin_call_patches[0].builtin_fn);
+        }
+    }
+
+    // 4. 3-part dynamic + literal + dynamic ("${a}:${b}"): lowers directly to `str_from_parts_3` across all 4 ISAs.
+    {
+        const p_a = try store.addLocal(.{ .layout_idx = .str });
+        const p_sep = try store.addLocal(.{ .layout_idx = .str });
+        const p_b = try store.addLocal(.{ .layout_idx = .str });
+        const res_l = try store.addLocal(.{ .layout_idx = .str });
+        const s_ret = try store.addCFStmt(.{ .ret = .{ .value = res_l } }, .test_fixture);
+        const s_fp = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = res_l,
+            .op = .str_from_parts,
+            .rc_effect = .none,
+            .args = try store.addLocalSpan(&.{ p_a, p_sep, p_b }),
+            .next = s_ret,
+        } }, .test_fixture);
+        const s_sep = try store.addCFStmt(.{ .assign_literal = .{
+            .target = p_sep,
+            .value = .{ .str_literal = try store.insertStringView(":", 0, 1) },
+            .next = s_fp,
+        } }, .test_fixture);
+        const proc_id = try store.addProcSpec(.{
+            .name = store.freshSyntheticSymbol(),
+            .identity = lir.LIR.ProcIdentity.forTest(923),
+            .args = try store.addLocalSpan(&.{ p_a, p_b }),
+            .ret_layout = .str,
+            .body = .some(s_sep),
+        }, .none);
+        for ([_]MachIR.NativeIsa{ .aarch64, .aarch64_windows, .x86_64, .x86_64_windows }) |isa| {
+            var c = try EmitPipeline.compileLirProcWithOptions(allocator, isa, &store, &layouts, proc_id, .roc_internal, .{ .max_in_reg_ret_bytes = 16 });
+            defer c.deinit();
+            try std.testing.expectEqual(@as(usize, 1), c.builtin_call_patches.len);
+            try std.testing.expectEqual(builtins_mod.builtin_registry.BuiltinFn.str_from_parts_3, c.builtin_call_patches[0].builtin_fn);
+        }
+    }
+}
+
 test "native backend tests" {
     _ = @import("fuzz_test.zig");
     std.testing.refAllDecls(MachIR);

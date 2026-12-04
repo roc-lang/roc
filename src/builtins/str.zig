@@ -1747,8 +1747,29 @@ fn joinedLength(strs: []const RocStr, separator_len: usize) usize {
 
 /// An interpolated literal's parts written once: the lengths summed, one
 /// small or heap string allocated, each part copied in. Every part is
-/// borrowed. The length saturates so an impossible total reaches the
-/// allocation guard instead of wrapping to a buffer the copies overrun.
+pub inline fn copyStrBytesSmall(dest: [*]u8, src: [*]const u8, len: usize) void {
+    var i: usize = 0;
+    while (i + @sizeOf(u64) <= len) : (i += @sizeOf(u64)) {
+        const word = mem.readInt(u64, src[i..][0..@sizeOf(u64)], .little);
+        mem.writeInt(u64, dest[i..][0..@sizeOf(u64)], word, .little);
+    }
+    while (i < len) : (i += 1) {
+        dest[i] = src[i];
+    }
+}
+
+inline fn copyStrBytesFast(dest: [*]u8, src: [*]const u8, len: usize) void {
+    if (len <= 64) {
+        copyStrBytesSmall(dest, src, len);
+    } else {
+        @memcpy(dest[0..len], src[0..len]);
+    }
+}
+
+/// Concatenate a slice of parts into one freshly allocated `RocStr`.
+/// Every part is borrowed. The length saturates so an impossible total
+/// reaches the allocation guard instead of wrapping to a buffer the copies
+/// overrun.
 pub fn strFromParts(parts: []const RocStr, roc_ops: *RocOps) RocStr {
     var total: usize = 0;
     for (parts) |part| total +|= part.len();
@@ -1756,10 +1777,88 @@ pub fn strFromParts(parts: []const RocStr, roc_ops: *RocOps) RocStr {
     const dest = result.asU8ptrMut();
     var offset: usize = 0;
     for (parts) |part| {
-        part.memcpy(dest + offset);
-        offset += part.len();
+        const part_len = part.len();
+        copyStrBytesFast(dest + offset, part.asU8ptr(), part_len);
+        offset += part_len;
     }
     return result;
+}
+
+/// Heap allocation path for `strFromParts2` when `total >= @sizeOf(RocStr)`.
+pub noinline fn strFromParts2Big(
+    out: *RocStr,
+    a: *const RocStr,
+    b: *const RocStr,
+    len_a: usize,
+    len_b: usize,
+    total: usize,
+    roc_ops: *RocOps,
+) void {
+    const result = RocStr.allocateBig(total, total, roc_ops);
+    const dest = result.bytes.?;
+    copyStrBytesFast(dest, a.asU8ptr(), len_a);
+    copyStrBytesFast(dest + len_a, b.asU8ptr(), len_b);
+    out.* = result;
+}
+
+/// Heap allocation path for `strFromParts3` when `total >= @sizeOf(RocStr)`.
+pub noinline fn strFromParts3Big(
+    out: *RocStr,
+    a: *const RocStr,
+    b: *const RocStr,
+    c: *const RocStr,
+    len_a: usize,
+    len_b: usize,
+    len_c: usize,
+    total: usize,
+    roc_ops: *RocOps,
+) void {
+    const result = RocStr.allocateBig(total, total, roc_ops);
+    const dest = result.bytes.?;
+    copyStrBytesFast(dest, a.asU8ptr(), len_a);
+    copyStrBytesFast(dest + len_a, b.asU8ptr(), len_b);
+    copyStrBytesFast(dest + len_a + len_b, c.asU8ptr(), len_c);
+    out.* = result;
+}
+
+/// Concatenate 2 borrowed `RocStr` parts directly by pointer without copying
+/// them into a temporary stack array.
+pub fn strFromParts2(a: *const RocStr, b: *const RocStr, roc_ops: *RocOps) RocStr {
+    var out: RocStr = undefined;
+    const len_a = a.len();
+    const len_b = b.len();
+    const total = len_a +| len_b;
+    if (total >= SMALL_STRING_SIZE) {
+        strFromParts2Big(&out, a, b, len_a, len_b, total, roc_ops);
+        return out;
+    }
+    out = RocStr.empty();
+    const dest = out.asU8ptrMut();
+    copyStrBytesSmall(dest, a.asU8ptr(), len_a);
+    copyStrBytesSmall(dest + len_a, b.asU8ptr(), len_b);
+    dest[SMALL_STRING_SIZE - 1] = RocStr.smallStrFlagByte(total);
+    return out;
+}
+
+/// Concatenate 3 borrowed `RocStr` parts directly by pointer without copying
+/// them into a temporary stack array.
+pub fn strFromParts3(a: *const RocStr, b: *const RocStr, c: *const RocStr, roc_ops: *RocOps) RocStr {
+    var out: RocStr = undefined;
+    const len_a = a.len();
+    const len_b = b.len();
+    const len_c = c.len();
+    const total = len_a +| len_b +| len_c;
+    if (total >= SMALL_STRING_SIZE) {
+        strFromParts3Big(&out, a, b, c, len_a, len_b, len_c, total, roc_ops);
+        return out;
+    }
+    out = RocStr.empty();
+    const dest = out.asU8ptrMut();
+    copyStrBytesSmall(dest, a.asU8ptr(), len_a);
+    copyStrBytesSmall(dest + len_a, b.asU8ptr(), len_b);
+    copyStrBytesSmall(dest + len_a + len_b, c.asU8ptr(), len_c);
+    dest[SMALL_STRING_SIZE - 1] = RocStr.smallStrFlagByte(total);
+    return out;
 }
 
 test "strFromParts: small, big and empty parts, none and one" {
@@ -1795,6 +1894,43 @@ test "strFromParts: small, big and empty parts, none and one" {
     const one = [_]RocStr{RocStr.fromSliceSmall("only")};
     const one_result = strFromParts(&one, ops);
     try std.testing.expectEqualStrings("only", one_result.asSlice());
+
+    // strFromParts2 / strFromParts3: small, 23/24B boundary, big (>64B), and empty parts.
+    {
+        const ns = RocStr.fromSliceSmall("analytics");
+        const suf = RocStr.fromSliceSmall(".capture");
+        const r2_small = strFromParts2(&ns, &suf, ops);
+        defer r2_small.decref(ops);
+        try std.testing.expect(r2_small.isSmallStr());
+        try std.testing.expectEqualStrings("analytics.capture", r2_small.asSlice());
+
+        const b15 = RocStr.fromSliceSmall("123456789012345");
+        const r2_23 = strFromParts2(&b15, &suf, ops);
+        defer r2_23.decref(ops);
+        try std.testing.expect(r2_23.isSmallStr());
+        try std.testing.expectEqualStrings("123456789012345.capture", r2_23.asSlice());
+
+        const b16 = RocStr.fromSliceSmall("1234567890123456");
+        const r2_24 = strFromParts2(&b16, &suf, ops);
+        defer r2_24.decref(ops);
+        try std.testing.expect(!r2_24.isSmallStr());
+        try std.testing.expectEqualStrings("1234567890123456.capture", r2_24.asSlice());
+
+        const sep = RocStr.fromSliceSmall(":");
+        const p3 = RocStr.fromSliceSmall("42");
+        const r3_small = strFromParts3(&ns, &sep, &p3, ops);
+        defer r3_small.decref(ops);
+        try std.testing.expect(r3_small.isSmallStr());
+        try std.testing.expectEqualStrings("analytics:42", r3_small.asSlice());
+
+        const long_text = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+        const long_part = RocStr.fromSlice(long_text, ops);
+        defer long_part.decref(ops);
+        const r3_big = strFromParts3(&long_part, &sep, &long_part, ops);
+        defer r3_big.decref(ops);
+        try std.testing.expect(!r3_big.isSmallStr());
+        try std.testing.expectEqualStrings(long_text ++ ":" ++ long_text, r3_big.asSlice());
+    }
 }
 
 /// Str.toUtf8 - converts a string to a list of UTF-8 bytes.

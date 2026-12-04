@@ -1219,6 +1219,106 @@ pub const Builder = struct {
         return after_cap;
     }
 
+    fn emitStrFromParts(
+        self: *Builder,
+        start_block: MachIR.BlockId,
+        target: LIR.LocalId,
+        args_span: LIR.LocalSpan,
+    ) LowerError!MachIR.BlockId {
+        const args = self.store.getLocalSpan(args_span);
+        const count: usize = args.len;
+        const dst_ptr = try self.getOrCreateAggregateSlot(start_block, target);
+
+        if (count == 0) {
+            const zero = try self.emitConstI64(start_block, 0);
+            const empty_w2 = try self.emitConstI64(start_block, @bitCast(@as(u64, RocStr.small_str_flag) << 56));
+            try self.func.appendInst(start_block, .{ .store_mem = .{ .base = dst_ptr, .offset_bytes = str_bytes_offset, .value = zero, .kind = .u64 } });
+            try self.func.appendInst(start_block, .{ .store_mem = .{ .base = dst_ptr, .offset_bytes = str_cap_offset, .value = zero, .kind = .u64 } });
+            try self.func.appendInst(start_block, .{ .store_mem = .{ .base = dst_ptr, .offset_bytes = str_len_offset, .value = empty_w2, .kind = .u64 } });
+            return start_block;
+        }
+
+        // Fold all-literal concatenations that fit in a small Str (<= 23 bytes)
+        // into 3 constant 64-bit stores (zero calls, zero branches).
+        {
+            var all_lit = true;
+            var const_total: usize = 0;
+            for (0..count) |pi| {
+                const part_local = GuardedList.at(args, pi);
+                if (self.strLiteralOf(part_local)) |lit| {
+                    const lb = self.store.getStringLiteral(lit);
+                    const_total +|= lb.len;
+                    if (const_total >= @sizeOf(RocStr)) {
+                        all_lit = false;
+                        break;
+                    }
+                } else {
+                    all_lit = false;
+                    break;
+                }
+            }
+            if (all_lit) {
+                var buf: [@sizeOf(RocStr)]u8 = @splat(0);
+                var pos: usize = 0;
+                for (0..count) |pi| {
+                    const lb = self.store.getStringLiteral(self.strLiteralOf(GuardedList.at(args, pi)).?);
+                    @memcpy(buf[pos..][0..lb.len], lb);
+                    pos += lb.len;
+                }
+                buf[@sizeOf(RocStr) - 1] = RocStr.small_str_flag | @as(u8, @intCast(const_total));
+                const w0 = try self.emitConstI64(start_block, @bitCast(std.mem.readInt(u64, buf[0..8], .little)));
+                const w1 = try self.emitConstI64(start_block, @bitCast(std.mem.readInt(u64, buf[8..16], .little)));
+                const w2 = try self.emitConstI64(start_block, @bitCast(std.mem.readInt(u64, buf[16..24], .little)));
+                try self.func.appendInst(start_block, .{ .store_mem = .{ .base = dst_ptr, .offset_bytes = str_bytes_offset, .value = w0, .kind = .u64 } });
+                try self.func.appendInst(start_block, .{ .store_mem = .{ .base = dst_ptr, .offset_bytes = str_cap_offset, .value = w1, .kind = .u64 } });
+                try self.func.appendInst(start_block, .{ .store_mem = .{ .base = dst_ptr, .offset_bytes = str_len_offset, .value = w2, .kind = .u64 } });
+                return start_block;
+            }
+        }
+
+        // For 2- and 3-part concatenations, pass part pointers directly to the
+        // specialized builtins (skips copying 48B/72B of RocStr structs into a
+        // stack array while keeping callers compact and branch-free).
+        if (count == 2 or count == 3) {
+            var aliased = false;
+            var part_ptrs: [3]MachIR.VReg = undefined;
+            for (0..count) |pi| {
+                const part_local = GuardedList.at(args, pi);
+                if (part_local == target) aliased = true;
+                part_ptrs[pi] = try self.getOrCreateVReg(part_local);
+            }
+            const result_ptr = if (aliased) blk_tmp: {
+                const tmp_slot = try self.func.allocStackSlot(@sizeOf(RocStr), 8);
+                const p = self.func.newVReg();
+                try self.func.appendInst(start_block, .{ .stack_addr = .{ .dst = p, .slot_offset = tmp_slot } });
+                break :blk_tmp p;
+            } else dst_ptr;
+
+            if (count == 2) {
+                try self.emitCallBuiltin(start_block, .str_from_parts_2, &.{ result_ptr, part_ptrs[0], part_ptrs[1] }, &.{});
+            } else {
+                try self.emitCallBuiltin(start_block, .str_from_parts_3, &.{ result_ptr, part_ptrs[0], part_ptrs[1], part_ptrs[2] }, &.{});
+            }
+            if (aliased) {
+                try self.emitByteCopy(start_block, dst_ptr, result_ptr, @sizeOf(RocStr));
+            }
+            return start_block;
+        }
+
+        const region_bytes: u32 = @max(@as(u32, @intCast(count)) * 24, 8);
+        const region_slot = try self.func.allocStackSlot(region_bytes, 8);
+        const region_ptr = self.func.newVReg();
+        try self.func.appendInst(start_block, .{ .stack_addr = .{ .dst = region_ptr, .slot_offset = region_slot } });
+        for (0..count) |pi| {
+            const part_ptr = try self.getOrCreateVReg(GuardedList.at(args, pi));
+            const slot_dst = try self.emitPtrOffset(start_block, region_ptr, @intCast(pi * 24));
+            try self.emitByteCopy(start_block, slot_dst, part_ptr, 24);
+        }
+        const cnt_vr = try self.emitConstI64(start_block, @intCast(count));
+        try self.emitCallBuiltin(start_block, LowLevelBuiltins.strOp(.str_from_parts), &.{ dst_ptr, region_ptr, cnt_vr }, &.{});
+        return start_block;
+    }
+
     fn emitCompareLiteralBytes(
         self: *Builder,
         start_block: MachIR.BlockId,
@@ -6722,19 +6822,7 @@ pub const Builder = struct {
                         continue;
                     }
                     if (s.op == .str_from_parts) {
-                        const count: u32 = @intCast(args.len);
-                        const dst_ptr = try self.getOrCreateAggregateSlot(block, s.target);
-                        const region_bytes: u32 = @max(count * 24, 8);
-                        const region_slot = try self.func.allocStackSlot(region_bytes, 8);
-                        const region_ptr = self.func.newVReg();
-                        try self.func.appendInst(block, .{ .stack_addr = .{ .dst = region_ptr, .slot_offset = region_slot } });
-                        for (0..count) |pi| {
-                            const part_ptr = try self.getOrCreateVReg(GuardedList.at(args, pi));
-                            const slot_dst = try self.emitPtrOffset(block, region_ptr, @intCast(pi * 24));
-                            try self.emitByteCopy(block, slot_dst, part_ptr, 24);
-                        }
-                        const cnt_vr = try self.emitConstI64(block, @intCast(count));
-                        try self.emitCallBuiltin(block, LowLevelBuiltins.strOp(.str_from_parts), &.{ dst_ptr, region_ptr, cnt_vr }, &.{});
+                        block = try self.emitStrFromParts(block, s.target, s.args);
                         current = s.next;
                         continue;
                     }
