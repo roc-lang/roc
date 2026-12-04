@@ -75,18 +75,42 @@ pub const Rule = union(enum) {
     at_cfa: i32,
     /// Held in this other register (a DWARF register number).
     reg: u8,
+    /// Saved in memory at an offset from this frame's value of a register,
+    /// for a place at no fixed distance from the CFA.
+    at_reg: RegisterOffset,
 
     fn eql(a: Rule, b: Rule) bool {
         return switch (a) {
             .same => b == .same,
             .at_cfa => |offset| b == .at_cfa and b.at_cfa == offset,
             .reg => |reg| b == .reg and b.reg == reg,
+            .at_reg => |place| b == .at_reg and b.at_reg.reg == place.reg and b.at_reg.offset == place.offset,
         };
     }
 };
 
+/// A byte offset from a register's value.
+pub const RegisterOffset = struct {
+    /// DWARF register number, below 32.
+    reg: u8,
+    offset: i32,
+};
+
 /// The register the CFA is computed from.
-pub const CfaBase = enum(u8) { sp, fp };
+pub const CfaBase = union(enum) {
+    sp,
+    fp,
+    /// This other register (a DWARF register number).
+    reg: u8,
+
+    fn eql(a: CfaBase, b: CfaBase) bool {
+        return switch (a) {
+            .sp => b == .sp,
+            .fp => b == .fp,
+            .reg => |reg| b == .reg and b.reg == reg,
+        };
+    }
+};
 
 /// The frame state at one instruction boundary of a function.
 pub const FrameState = struct {
@@ -111,7 +135,7 @@ pub const FrameState = struct {
     }
 
     pub fn eql(a: FrameState, b: FrameState) bool {
-        return a.cfa_base == b.cfa_base and a.cfa_offset == b.cfa_offset and a.fp.eql(b.fp) and a.ra.eql(b.ra) and a.callee_saved == b.callee_saved;
+        return a.cfa_base.eql(b.cfa_base) and a.cfa_offset == b.cfa_offset and a.fp.eql(b.fp) and a.ra.eql(b.ra) and a.callee_saved == b.callee_saved;
     }
 };
 
@@ -504,8 +528,9 @@ pub const Encoder = struct {
         const base_reg: u8 = switch (to.cfa_base) {
             .sp => isa.sp(),
             .fp => isa.fp(),
+            .reg => |reg| reg,
         };
-        const base_changed = from == null or from.?.cfa_base != to.cfa_base;
+        const base_changed = from == null or !from.?.cfa_base.eql(to.cfa_base);
         const offset_changed = from == null or from.?.cfa_offset != to.cfa_offset;
         if (base_changed or offset_changed) {
             if (to.cfa_offset >= 0) {
@@ -621,7 +646,26 @@ fn writeRule(bytes: Bytes, isa: Isa, reg: u8, rule: Rule, initial: bool) void {
             bytes.uleb(reg);
             bytes.uleb(holder);
         },
+        .at_reg => |place| {
+            bytes.byte(cfaOp(.expression));
+            bytes.uleb(reg);
+            writeRegisterOffset(bytes, place);
+        },
     }
+}
+
+/// The DWARF operations that push a register's value plus an offset,
+/// `DW_OP_breg0` to `DW_OP_breg31`.
+const DW_OP_breg0: u8 = 0x70;
+
+/// Write a DWARF expression, with its length, for the address `place` names.
+fn writeRegisterOffset(bytes: Bytes, place: RegisterOffset) void {
+    std.debug.assert(place.reg < 32);
+    const length_at = bytes.list.items.len;
+    bytes.byte(0);
+    bytes.byte(DW_OP_breg0 + place.reg);
+    bytes.sleb(place.offset);
+    bytes.list.items[length_at] = @intCast(bytes.list.items.len - length_at - 1);
 }
 
 fn writeAdvance(bytes: Bytes, delta: u32) void {
@@ -1276,6 +1320,10 @@ fn runInstructions(bytes: []const u8, span: Span, cie: Cie, row: *Row, location:
                     const reg = try reader.uleb();
                     setRule(row, reg, .{ .reg = @intCast(try reader.uleb()) });
                 },
+                .expression => {
+                    const reg = try reader.uleb();
+                    setRule(row, reg, .{ .at_reg = try readRegisterOffset(&reader) });
+                },
                 .remember_state => {
                     if (depth == stack.len) return error.UnsupportedEhFrame;
                     stack[depth] = row.*;
@@ -1298,7 +1346,7 @@ fn runInstructions(bytes: []const u8, span: Span, cie: Cie, row: *Row, location:
                 .def_cfa_offset => row.cfa_offset = @intCast(try reader.uleb()),
                 .def_cfa_offset_sf => row.cfa_offset = try reader.sleb() * cie.data_align,
                 .GNU_args_size => _ = try reader.uleb(),
-                .def_cfa_expression, .expression, .val_offset, .val_offset_sf, .val_expression, _ => return error.UnsupportedEhFrame,
+                .def_cfa_expression, .val_offset, .val_offset_sf, .val_expression, _ => return error.UnsupportedEhFrame,
             },
         }
         if (advance) |delta| {
@@ -1306,6 +1354,18 @@ fn runInstructions(bytes: []const u8, span: Span, cie: Cie, row: *Row, location:
             location.* += delta;
         }
     }
+}
+
+/// Read an expression `writeRegisterOffset` writes; any other is
+/// `UnsupportedEhFrame`.
+fn readRegisterOffset(reader: *Reader) ReadError!RegisterOffset {
+    const length = try reader.uleb();
+    const start = reader.at;
+    const op = try reader.byte();
+    if (op < DW_OP_breg0 or op >= DW_OP_breg0 + 32) return error.UnsupportedEhFrame;
+    const offset = std.math.cast(i32, try reader.sleb()) orelse return error.UnsupportedEhFrame;
+    if (reader.at - start != length) return error.UnsupportedEhFrame;
+    return .{ .reg = op - DW_OP_breg0, .offset = offset };
 }
 
 fn setRule(row: *Row, reg: u64, rule: Rule) void {
@@ -1376,6 +1436,48 @@ test "x86_64 frame rows follow the marks at every instruction" {
     const after = try rowAt(encoder.out.items, fde, 50);
     try testing.expectEqual(@as(u64, 6), after.cfa_reg);
     try testing.expectEqual(Rule{ .at_cfa = -24 }, after.regs[3]);
+}
+
+test "arm32 rows give a CFA on any register and registers saved relative to one" {
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+
+    // A tail call: the caller's fp and the return address are the two words
+    // at sp, then are popped while r12 is the callee's entry sp.
+    const moving: FrameState = .{
+        .cfa_base = .fp,
+        .cfa_offset = 8,
+        .fp = .{ .at_reg = .{ .reg = 13, .offset = 0 } },
+        .ra = .{ .at_reg = .{ .reg = 13, .offset = 4 } },
+        .callee_saved = false,
+    };
+    const popped: FrameState = .{ .cfa_base = .{ .reg = 12 }, .cfa_offset = -200, .fp = .same, .ra = .same, .callee_saved = false };
+    const marks = [_]FrameMark{
+        .{ .offset = 4, .state = moving },
+        .{ .offset = 8, .state = popped },
+        .{ .offset = 12, .state = FrameState.entry(.arm32) },
+    };
+    const functions = [_]Function{.{ .start = 0, .end = 16, .marks = &marks, .saved = SavedRegisters.of(.arm32, 0, 0) }};
+    var encoder: Encoder = .{ .isa = .arm32 };
+    defer encoder.deinit(gpa);
+    _ = try testFunctions(&encoder, gpa, arena_state.allocator(), &functions);
+    // DW_CFA_expression r14, 2 bytes: DW_OP_breg13 4
+    try testing.expect(std.mem.find(u8, encoder.out.items, &.{ 0x10, 14, 2, 0x7d, 4 }) != null);
+
+    var it: Iterator = .{ .bytes = encoder.out.items };
+    _ = (try it.next()).?; // CIE
+    const fde = (try it.next()).?.kind.fde;
+    const Want = struct { offset: u64, cfa_reg: u64, cfa_offset: i64, fp: Rule, lr: Rule };
+    for ([_]Want{
+        .{ .offset = 0, .cfa_reg = 13, .cfa_offset = 0, .fp = .same, .lr = .same },
+        .{ .offset = 4, .cfa_reg = 11, .cfa_offset = 8, .fp = moving.fp, .lr = moving.ra },
+        .{ .offset = 8, .cfa_reg = 12, .cfa_offset = -200, .fp = .same, .lr = .same },
+        .{ .offset = 12, .cfa_reg = 13, .cfa_offset = 0, .fp = .same, .lr = .same },
+    }) |want| {
+        const row = try rowAt(encoder.out.items, fde, want.offset);
+        try testing.expectEqual(want, Want{ .offset = want.offset, .cfa_reg = row.cfa_reg, .cfa_offset = row.cfa_offset, .fp = row.regs[11], .lr = row.regs[14] });
+    }
 }
 
 test "a function nested in another's range splits it into fragments" {

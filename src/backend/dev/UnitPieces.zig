@@ -25,7 +25,7 @@ const Allocator = std.mem.Allocator;
 
 const magic = "RUPC";
 /// Format version; bump whenever the encoding or its contents change.
-pub const format_version: u32 = 9;
+pub const format_version: u32 = 10;
 
 /// One source file the pieces' lines name, in the order the set indexes them.
 pub const SourceFile = struct {
@@ -629,12 +629,24 @@ fn writeRule(writer: *Writer, rule: eh_frame.Rule) Allocator.Error!void {
             try writer.byte(2);
             try writer.byte(reg);
         },
+        .at_reg => |place| {
+            try writer.byte(3);
+            try writer.byte(place.reg);
+            try writer.word(@bitCast(place.offset));
+        },
     }
 }
 
 fn writeFrameMark(writer: *Writer, frame_mark: eh_frame.FrameMark) Allocator.Error!void {
     try writer.word(frame_mark.offset);
-    try writer.byte(@backingInt(frame_mark.state.cfa_base));
+    switch (frame_mark.state.cfa_base) {
+        .sp => try writer.byte(0),
+        .fp => try writer.byte(1),
+        .reg => |reg| {
+            try writer.byte(2);
+            try writer.byte(reg);
+        },
+    }
     try writer.word(@bitCast(frame_mark.state.cfa_offset));
     try writeRule(writer, frame_mark.state.fp);
     try writeRule(writer, frame_mark.state.ra);
@@ -646,6 +658,7 @@ fn readRule(reader: *Reader) ReadError!eh_frame.Rule {
         0 => .same,
         1 => .{ .at_cfa = @bitCast(try reader.word()) },
         2 => .{ .reg = try reader.byte() },
+        3 => .{ .at_reg = .{ .reg = try reader.byte(), .offset = @bitCast(try reader.word()) } },
         else => if (checks) error.MalformedPieces else unreachable, // only this compiler writes these bytes, which only Debug builds check
     };
 }
@@ -655,6 +668,7 @@ fn readFrameMark(reader: *Reader) ReadError!eh_frame.FrameMark {
     const cfa_base: eh_frame.CfaBase = switch (try reader.byte()) {
         0 => .sp,
         1 => .fp,
+        2 => .{ .reg = try reader.byte() },
         else => if (checks) return error.MalformedPieces else unreachable, // only this compiler writes these bytes, which only Debug builds check
     };
     return .{ .offset = offset, .state = .{
@@ -709,7 +723,11 @@ test "pieces round-trip through their encoding" {
         .kind = .{ .proc = identity },
         .code = try sa.dupe(u8, "\x01\x02\x03\x04"),
         .entry = 0,
-        .frame = .{ .prologue_size = 4, .stack_alloc = 16, .frame_size = 32, .callee_saved_mask = 3, .epilogue_offset = 2, .uses_frame_pointer = true, .marks = &.{} },
+        .frame = .{ .prologue_size = 4, .stack_alloc = 16, .frame_size = 32, .callee_saved_mask = 3, .epilogue_offset = 2, .uses_frame_pointer = true, .marks = &.{
+            .{ .offset = 1, .state = .{ .cfa_base = .sp, .cfa_offset = 8, .fp = .same, .ra = .{ .at_cfa = -4 }, .callee_saved = false } },
+            .{ .offset = 2, .state = .{ .cfa_base = .fp, .cfa_offset = 8, .fp = .{ .reg = 12 }, .ra = .{ .at_reg = .{ .reg = 13, .offset = 4 } }, .callee_saved = true } },
+            .{ .offset = 3, .state = .{ .cfa_base = .{ .reg = 12 }, .cfa_offset = -8, .fp = .same, .ra = .same, .callee_saved = false } },
+        } },
         .refs = try sa.dupe(CodeExcerpt.Reference, &.{.{ .site = 0, .form = .call, .target = 1, .delta = 0, .veneer = .none }}),
         .symbolic_refs = try sa.dupe(CodeExcerpt.SymbolicReference, &.{.{ .site = 2, .form = .addr, .target = .{ .rc_helper = try sa.dupe(u8, "roc__helper") } }}),
         .lines = try sa.dupe(CodeExcerpt.LineEntry, &.{.{ .offset = 0, .loc = .{ .file = .some(0), .line = 3, .column = 1 }, .region = base.Region.from_raw_offsets(5, 9) }}),
@@ -752,6 +770,7 @@ test "pieces round-trip through their encoding" {
     try std.testing.expectEqual(@as(usize, 2), decoded.set.excerpts.len);
     try std.testing.expectEqualStrings("roc__main", decoded.set.excerpts[1].kind.entrypoint);
     try std.testing.expectEqualStrings("Main.answer", decoded.set.excerpts[0].name);
+    try std.testing.expect(decoded.set.excerpts[0].frame.?.eql(excerpts[0].frame.?));
     try std.testing.expectEqual(@as(u32, 16), decoded.erased_capture_prefix);
     try std.testing.expectEqualStrings("Main.roc", decoded.source_files[0].name);
     try std.testing.expectEqualStrings("roc_answer", decoded.exported_data[0].name);
