@@ -270,7 +270,7 @@ fn certifyStoreWithWorkStats(
     var maybe_uninitialized = try MaybeUninitializedConditions.init(allocator, store, diag);
     defer maybe_uninitialized.deinit();
 
-    try certifyRcAtomicity(allocator, store, rc_local, roots, diag);
+    try certifyRcAtomicity(allocator, store, layouts, roots, diag);
     try certifyUniqueArgs(allocator, store, layouts, rc_local, sigs, diag);
 
     var certifier = Certifier.initStore(allocator, store, layouts, sigs, rc_local, &maybe_uninitialized, diag, work_stats);
@@ -460,13 +460,13 @@ fn certifyErasedCallArgsPlan(
 fn certifyRcAtomicity(
     allocator: Allocator,
     store: *const LirStore,
-    rc_local: []const bool,
+    layouts: *const layout_mod.Store,
     roots: []const LIR.LirProcSpecId,
     diag: *Diagnostic,
 ) CertifyError!void {
     var pinned = try arc_solve.computePinnedProcs(allocator, store, roots);
     defer pinned.deinit(allocator);
-    var visible = try arc_solve.computeVisibility(allocator, store, rc_local, &pinned);
+    var visible = try arc_solve.computeVisibility(allocator, store, layouts, &pinned);
     defer visible.deinit(allocator);
 
     for (0..store.cfStmtCount()) |stmt_index| {
@@ -592,8 +592,8 @@ fn certifyUniqueArgs(
                         (uniqueness.conds[@backingInt(dense_id)] & ~sig.unique_params) == 0) continue;
                     // A check that only reads its argument reads the count
                     // of the value the argument aliases, so the birth may
-                    // hold at the end of its chain of single alias
-                    // definitions.
+                    // hold at the end of its chain of single-source
+                    // aliases.
                     if ((store.stmtRow(assign.rc_effect).consume_args & bit) == 0) {
                         var cursor: u32 = @backingInt(dense_id);
                         var steps: usize = 0;

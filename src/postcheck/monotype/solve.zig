@@ -2867,16 +2867,76 @@ pub const InstGraph = struct {
     /// named type whose backing has not been recorded) answers `true`
     /// conservatively.
     pub fn mayFinalizeAsUninhabited(self: *InstGraph, raw_node: NodeId) Allocator.Error!bool {
+        const node = self.find(raw_node);
+        switch (self.nodes.items[@backingInt(node)]) {
+            .redirect => unreachable, // find returns a union-find root, never a redirect
+            .primitive, .list, .func, .empty_record, .erased, .zst, .hole => return false,
+            .empty_tag_union => return true,
+            .unresolved => |variable| return variable.numeric_default_phase == null,
+            .leaf => |leaf| return try self.typeProvenUninhabited(leaf.ty, .may),
+            .named => |named| if (named.backing.get() == null) return true,
+            .tag_union => |tag_union| {
+                for (tag_union.tags) |tag| {
+                    if (tag.payloads.len == 0) return false;
+                }
+            },
+            .box, .tuple, .record => {},
+        }
+        if (self.never_uninhabited.contains(node)) return false;
         var visiting = self.node_set_pool.acquire();
         defer self.node_set_pool.release(&visiting);
-        return try self.mayFinalizeAsUninhabitedInner(self.find(raw_node), &visiting);
+        return try self.mayFinalizeAsUninhabitedInner(node, &visiting);
     }
 
     /// Whether a finished type is proven uninhabited under `policy`.
+    /// Fast-path inhabitation answer for a root node whose content is
+    /// immediately decided with no child traversal, without expanding leaves.
+    pub fn peekTrivialUninhabited(self: *const InstGraph, root: NodeId, policy: UninhabitedPolicy) ?bool {
+        return switch (self.nodes.items[@backingInt(root)]) {
+            .leaf => |leaf| self.peekTrivialTypeUninhabited(leaf.ty, policy),
+            .empty_tag_union => true,
+            .unresolved, .primitive, .list, .func, .empty_record, .erased, .zst, .hole => false,
+            .named => |named| blk: {
+                const backing = named.backing.get() orelse break :blk false;
+                if (backing.use != .inspectable and policy != .runtime_layout) break :blk false;
+                break :blk null;
+            },
+            .tag_union => |tag_union| blk: {
+                for (tag_union.tags) |tag| if (tag.payloads.len == 0) break :blk false;
+                break :blk null;
+            },
+            .redirect, .box, .tuple, .record => null,
+        };
+    }
+
+    fn peekTrivialTypeUninhabited(self: *const InstGraph, ty: Type.TypeId, policy: UninhabitedPolicy) ?bool {
+        const types = self.types;
+        return switch (types.get(ty)) {
+            .primitive, .list, .func, .erased, .zst, .hole => false,
+            .record => |fields| if (fields.len == 0) false else null,
+            .tuple => |elems| if (elems.len == 0) false else null,
+            .tag_union => |tags| blk: {
+                if (tags.len == 0) break :blk true;
+                const tag_span = types.tagSpan(tags);
+                for (0..GuardedList.borrowLen(tag_span)) |tag_index| {
+                    if (GuardedList.at(tag_span, tag_index).payloads.len == 0) break :blk false;
+                }
+                break :blk null;
+            },
+            .named => |named| blk: {
+                const backing = named.backing.get() orelse break :blk policy == .may;
+                if (policy == .inspectable_only and backing.use != .inspectable) break :blk false;
+                break :blk null;
+            },
+            .box => null,
+        };
+    }
+
     pub fn typeProvenUninhabited(self: *InstGraph, ty: Type.TypeId, policy: UninhabitedPolicy) Allocator.Error!bool {
         if (base.dev_diagnostics.isSet(.fresh_type_analysis)) {
             for (&self.proven_uninhabited_types) |*memo| memo.clearRetainingCapacity();
         }
+        if (self.peekTrivialTypeUninhabited(ty, policy)) |answer| return answer;
         const answers = &self.proven_uninhabited_types[@backingInt(policy)];
         if (answers.get(ty)) |cached| return cached;
         var scan = TypeUninhabitedScan{ .graph = self, .policy = policy };
@@ -2920,9 +2980,30 @@ pub const InstGraph = struct {
     /// while lowering a branch; it never manufactures a durable type view.
     pub fn finalizesAsUninhabited(self: *InstGraph, raw_node: NodeId) Allocator.Error!bool {
         self.requireFrozenRelations();
+        const node = self.find(raw_node);
+        switch (self.nodes.items[@backingInt(node)]) {
+            .redirect => unreachable, // find returns a union-find root, never a redirect
+            .primitive, .list, .func, .empty_record, .erased, .zst, .hole => return false,
+            .empty_tag_union => return true,
+            .leaf => |leaf| return try self.typeProvenUninhabited(leaf.ty, .inspectable_only),
+            .unresolved => |variable| {
+                if (variable.numeric_default_phase != null) return false;
+                if (variable.row_default) |row_default| return row_default == .empty_tag_union;
+                return switch (variable.origin) {
+                    .checked_variable => true,
+                    .row_extension => Common.invariant("row extension reached final inhabitance validation without row default"),
+                    .placeholder, .field_slot, .interface_parameter => Common.invariant("instantiation placeholder reached final inhabitance validation"),
+                };
+            },
+            .named => |named| {
+                const backing = named.backing.get() orelse return false;
+                if (backing.use != .inspectable) return false;
+            },
+            .box, .tuple, .record, .tag_union => {},
+        }
         var visiting = self.node_set_pool.acquire();
         defer self.node_set_pool.release(&visiting);
-        return try self.finalizesAsUninhabitedInner(self.find(raw_node), &visiting);
+        return try self.finalizesAsUninhabitedInner(node, &visiting);
     }
 
     fn finalizesAsUninhabitedInner(
@@ -3205,10 +3286,16 @@ pub const InstGraph = struct {
         }
     }
 
-    fn find(self: *InstGraph, id: NodeId) NodeId {
+    inline fn find(self: *InstGraph, id: NodeId) NodeId {
         self.countDiagnostic("union_find_resolutions");
+        const parent = self.parents.items[@backingInt(id)];
+        if (parent == id) return id;
+        return self.findSlow(id, parent);
+    }
+
+    fn findSlow(self: *InstGraph, id: NodeId, first_parent: NodeId) NodeId {
         const parents = self.parents.items;
-        var current = id;
+        var current = first_parent;
         while (true) {
             const parent = parents[@backingInt(current)];
             if (parent == current) break;
@@ -3237,21 +3324,21 @@ pub const InstGraph = struct {
 
     /// `content` of a class root. Reading never changes the root of a class
     /// that existed before the read, so callers may hold roots across it.
-    fn rootContent(self: *InstGraph, root: NodeId) Allocator.Error!InstNode {
+    inline fn rootContent(self: *InstGraph, root: NodeId) Allocator.Error!InstNode {
         const root_content = self.nodes.items[@backingInt(root)];
-        return switch (root_content) {
-            .leaf => |leaf| blk: {
-                const outermost_read = if (debug_reads) self.read_floor == null else false;
-                if (debug_reads and outermost_read) self.read_floor = @intCast(self.nodes.items.len);
-                defer if (debug_reads and outermost_read) {
-                    self.read_floor = null;
-                };
-                const expanded = try self.expandLeaf(root, leaf);
-                try self.drainLeafScopeCellJoins();
-                break :blk expanded;
-            },
-            .redirect, .unresolved, .primitive, .list, .box, .tuple, .func, .tag_union, .record, .empty_tag_union, .empty_record, .named, .erased, .zst, .hole => root_content,
+        if (root_content != .leaf) return root_content;
+        return try self.expandLeafContent(root, root_content.leaf);
+    }
+
+    fn expandLeafContent(self: *InstGraph, root: NodeId, leaf: InstLeaf) Allocator.Error!InstNode {
+        const outermost_read = if (debug_reads) self.read_floor == null else false;
+        if (debug_reads and outermost_read) self.read_floor = @intCast(self.nodes.items.len);
+        defer if (debug_reads and outermost_read) {
+            self.read_floor = null;
         };
+        const expanded = try self.expandLeaf(root, leaf);
+        try self.drainLeafScopeCellJoins();
+        return expanded;
     }
 
     /// The finished Monotype a class still stands for without having been
@@ -6264,9 +6351,59 @@ pub const InstGraph = struct {
         comptime join: UnifyJoin,
     ) Allocator.Error!void {
         self.countDiagnostic("unify_requests");
+        const found_left = self.find(a);
+        const found_right = self.find(b);
+        if (found_left == found_right) return;
+        const swap = join == .known_equal and @backingInt(found_right) < @backingInt(found_left);
+        const left = if (swap) found_right else found_left;
+        const right = if (swap) found_left else found_right;
+        const left_content = self.nodes.items[@backingInt(left)];
+        const right_content = self.nodes.items[@backingInt(right)];
+        // Fast path for non-branching single-step unions that queue no child
+        // pairs, avoiding UnifyScratch acquisition and NodePairSet hashing/clearing.
+        if (left_content == .leaf and right_content == .leaf and left_content.leaf.ty == right_content.leaf.ty) {
+            {
+                self.unify_depth += 1;
+                defer self.unify_depth -= 1;
+                try self.unionLeaves(left, right);
+            }
+            try self.drainLeafScopeCellJoins();
+            return;
+        }
+        if ((left_content == .unresolved and !(right_content == .named and right_content.named.kind == .alias) and
+            !(right_content == .leaf and !self.leafJoinsVariable(right_content.leaf, left_content))) or
+            (right_content == .unresolved and !(left_content == .named and left_content.named.kind == .alias) and
+                !(left_content == .leaf and !self.leafJoinsVariable(left_content.leaf, right_content))) or
+            (left_content == .primitive and right_content == .primitive and left_content.primitive == right_content.primitive))
+        {
+            const left_generated_private = self.contentIsGeneratedPrivateRoot(left_content);
+            const right_generated_private = self.contentIsGeneratedPrivateRoot(right_content);
+            if (left_generated_private != right_generated_private and
+                !allow_private_selection and
+                !contentIsFieldSlot(left_content) and
+                !contentIsFieldSlot(right_content) and
+                !self.isCodecRepresentationRelation(left_content, right_content))
+            {
+                Common.invariant("generated-private representation reached ordinary public/private graph unification");
+            }
+            {
+                self.unify_depth += 1;
+                defer self.unify_depth -= 1;
+                if (left_content == .unresolved) {
+                    if (right_content == .unresolved) {
+                        try self.setContent(right, .{ .unresolved = mergeVariables(left_content.unresolved, right_content.unresolved) });
+                    }
+                    try self.union_(right, left);
+                } else {
+                    try self.union_(left, right);
+                }
+            }
+            try self.drainLeafScopeCellJoins();
+            return;
+        }
         var scratch = self.acquireUnifyScratch();
         defer self.releaseUnifyScratch(&scratch);
-        try pushPair(&scratch.pending, self.allocator, a, b, row_width);
+        try pushPair(&scratch.pending, self.allocator, left, right, row_width);
         try self.drainUnifyScratch(&scratch, allow_private_selection, join);
     }
 
@@ -6329,8 +6466,6 @@ pub const InstGraph = struct {
         const swap = join == .known_equal and @backingInt(found_right) < @backingInt(found_left);
         const left = if (swap) found_right else found_left;
         const right = if (swap) found_left else found_right;
-        const pair = NodePair{ .left = left, .right = right, .row_width = row_width };
-        if ((try related.getOrPut(pair)).found_existing) return;
 
         var left_content = self.nodes.items[@backingInt(left)];
         var right_content = self.nodes.items[@backingInt(right)];
@@ -6365,17 +6500,23 @@ pub const InstGraph = struct {
                 try self.setContent(right, .{ .unresolved = mergeVariables(left_content.unresolved, right_content.unresolved) });
                 try self.union_(right, left);
             } else if (right_content == .named and right_content.named.kind == .alias) {
+                const pair = NodePair{ .left = left, .right = right, .row_width = row_width };
+                if ((try related.getOrPut(pair)).found_existing) return;
                 try self.unifyThroughBacking(right, right_content, left, row_width, pending);
             } else {
                 try self.union_(right, left);
             }
         } else if (right_content == .unresolved) {
             if (left_content == .named and left_content.named.kind == .alias) {
+                const pair = NodePair{ .left = left, .right = right, .row_width = row_width };
+                if ((try related.getOrPut(pair)).found_existing) return;
                 try self.unifyThroughBacking(left, left_content, right, row_width, pending);
             } else {
                 try self.union_(left, right);
             }
         } else {
+            const pair = NodePair{ .left = left, .right = right, .row_width = row_width };
+            if ((try related.getOrPut(pair)).found_existing) return;
             try self.unifyConcrete(left, left_content, right, right_content, row_width, pending);
         }
     }

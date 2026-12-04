@@ -29,9 +29,11 @@ pub const CompletedErasedMembers = postcheck.CompletedErasedMembers;
 /// Which runtime specializations compile-time evaluation must lower.
 pub const LiteralDemand = postcheck.LiteralDemand;
 const TagReachability = @import("tag_reachability.zig");
+const ScopedGvn = @import("scoped_gvn.zig");
 const SinkPure = @import("sink_pure.zig");
 const ReachableProcs = @import("reachable_procs.zig");
 const DebugPrint = @import("debug_print.zig");
+const PassDump = @import("pass_dump.zig");
 const LIR = core.LIR;
 const CheckedArithmetic = core.CheckedArithmetic;
 const LirImage = @import("lir_image.zig");
@@ -312,6 +314,11 @@ pub const TargetConfig = struct {
     /// is enabled for optimized builds and kept off for dev and compile-time
     /// evaluation.
     tag_reachability: bool = false,
+    /// Run pre-ARC scoped GVN, copy propagation, aggregate beta-reduction,
+    /// constant/branch-dominance switch folding, and dead pure-def cleanup.
+    /// Enabled for optimized builds (`--opt=speed`, `--opt=size`) and kept off
+    /// for dev and compile-time evaluation.
+    scoped_gvn: bool = false,
     /// Sink `PureTotal` statements into the single switch arm that consumes
     /// them before ARC. Enabled for optimized builds and kept off for dev and
     /// compile-time evaluation.
@@ -930,6 +937,8 @@ pub const PassStep = enum {
     tag_reachability,
     /// Dropping procedures and data nothing references, before ARC.
     reachable_procs_before_arc,
+    /// Pre-ARC scoped GVN, beta-reduction, switch folding, and dead-code cleanup.
+    scoped_gvn,
     /// Sinking `PureTotal` chains into single switch arms before ARC.
     sink_pure,
     /// Solving which function parameters never outlive their call, and
@@ -1543,6 +1552,7 @@ pub const LirPolicy = struct {
     thread_confined_rc: bool,
     layout_request_const_plans: bool,
     tag_reachability: bool,
+    scoped_gvn: bool,
     sink_pure: bool,
     reads_branch_expectations: bool,
     prove_ranges: bool,
@@ -1984,6 +1994,7 @@ pub fn prepareMonotypeToSolved(prepared: PreparedMonotype) Allocator.Error!Prepa
     var lifted_owned = true;
     errdefer if (lifted_owned) lifted.deinit();
     lift_timing_scope.end();
+    const lifted_export_number = try postcheck.MonotypeLifted.IrExport.exportLifted(allocator, &lifted, .after_lift, null);
 
     var local_spec_constr_metrics: SpecConstrParallelMetrics = .{};
     const spec_constr_metrics = specConstrMetricsOutput(target, &local_spec_constr_metrics);
@@ -2000,6 +2011,7 @@ pub fn prepareMonotypeToSolved(prepared: PreparedMonotype) Allocator.Error!Prepa
     } else postcheck.MonotypeLifted.SpecConstr.OwnedProcedureUsage.empty(allocator);
     defer procedure_usage.deinit();
     if (target.timing) |timing| timing.addSpecConstrParallel(spec_constr_metrics.?.*);
+    _ = try postcheck.MonotypeLifted.IrExport.exportLifted(allocator, &lifted, .after_spec_constr, lifted_export_number);
 
     const lifted_expr_count = lifted.exprCount();
     if (target.lifted_expr_count_out) |slot| slot.* = lifted_expr_count;
@@ -2304,6 +2316,8 @@ fn finishLoweredOutput(
     frozen: *?LirProgram.FrozenStaticData,
 ) LowerResourceError!LoweredProgram {
     verifyArithmeticBoundary(&lowered.lir_result.store);
+    PassDump.beginRun();
+    PassDump.program(&lowered.lir_result, "lowered");
     var lir_passes_timing_scope = PipelineStageScope.begin(target.timing, .lir_passes);
     defer lir_passes_timing_scope.end();
     var local_pass_metrics: LirPassParallelMetrics = .{};
@@ -2335,7 +2349,9 @@ fn finishLoweredOutput(
     // merge join under either strategy, whose header switches on the flag.
     if (target.fuse_tag_cases) {
         try segment.flush(allocator, &lowered.lir_result, pass_target, pass_timing);
+        PassDump.program(&lowered.lir_result, "after_trmc_segment");
         try runProcedurePass(allocator, &lowered.lir_result, pass_target, .tag_fusion, pass_timing);
+        PassDump.program(&lowered.lir_result, "after_tag_fusion");
     }
     // Every mode: a join parameter nothing reads still keeps its written
     // value alive past any consuming call on the entry path. Scalarization
@@ -2353,15 +2369,19 @@ fn finishLoweredOutput(
         // Loop append promotion reads the bodies of the procedures a loop
         // calls, so it runs after every procedure's earlier phases committed.
         try segment.flushGuarded(allocator, &lowered.lir_result, pass_target, pass_timing, if (guarded_reads) |*set| set else null);
+        PassDump.program(&lowered.lir_result, "after_scalarize_prune");
     }
     if (target.promote_loop_appends.enabled()) {
         try runProcedurePass(allocator, &lowered.lir_result, pass_target, .loop_append, pass_timing);
+        PassDump.program(&lowered.lir_result, "after_loop_append");
     }
     if (target.prove_ranges) {
         try runProcedurePass(allocator, &lowered.lir_result, pass_target, .range, pass_timing);
+        PassDump.program(&lowered.lir_result, "after_range");
     }
     if (target.reuse_boxes) {
         try runProcedurePass(allocator, &lowered.lir_result, pass_target, .box_reuse, pass_timing);
+        PassDump.program(&lowered.lir_result, "after_box_reuse");
     }
     // No procedure-local rewrite runs after this, and the steps below append
     // and replace rows without recording body chunks.
@@ -2369,13 +2389,16 @@ fn finishLoweredOutput(
     var return_slot_scope = PassStepScope.begin(target.timing, .return_slot);
     try ReturnSlot.run(&lowered.lir_result.store, &lowered.lir_result.layouts);
     return_slot_scope.end();
+    PassDump.program(&lowered.lir_result, "after_return_slot");
     var str_append_scope = PassStepScope.begin(target.timing, .str_append);
     try StrAppend.run(&lowered.lir_result.store, &lowered.lir_result.layouts);
     str_append_scope.end();
+    PassDump.program(&lowered.lir_result, "after_str_append");
     if (target.tag_reachability) {
         var tag_reachability_scope = PassStepScope.begin(target.timing, .tag_reachability);
         try TagReachability.run(&lowered.lir_result);
         tag_reachability_scope.end();
+        PassDump.program(&lowered.lir_result, "after_tag_reachability");
     }
     var reachable_scope = PassStepScope.begin(target.timing, .reachable_procs_before_arc);
     if (frozen.*) |*data| {
@@ -2384,6 +2407,13 @@ fn finishLoweredOutput(
         try ReachableProcs.run(&lowered.lir_result);
     }
     reachable_scope.end();
+    if (target.scoped_gvn) {
+        var scoped_gvn_scope = PassStepScope.begin(target.timing, .scoped_gvn);
+        var guarded_reads = try @import("comptime_value_guards.zig").guardedSlots(allocator, &lowered.lir_result, if (frozen.*) |*data| data else null);
+        defer if (guarded_reads) |*set| set.deinit(allocator);
+        _ = try ScopedGvn.run(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts, if (guarded_reads) |*set| set else null);
+        scoped_gvn_scope.end();
+    }
     if (target.sink_pure) {
         var sink_pure_scope = PassStepScope.begin(target.timing, .sink_pure);
         var guarded_reads = try @import("comptime_value_guards.zig").guardedSlots(allocator, &lowered.lir_result, if (frozen.*) |*data| data else null);

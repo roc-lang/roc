@@ -3381,7 +3381,7 @@ test "a bound against a length read inside the loop is not assumed of the loop's
     try std.testing.expect(marked_shape.found);
     try std.testing.expectEqual(@as(usize, 0), work.capped_refreshes);
     // The app's procedures prove in seven rounds between them; assuming the
-    // bound costs the loop an eighth, in which thirty refreshes are capped.
+    // bound costs an extra round in which thirty refreshes are capped.
     try std.testing.expectEqual(@as(usize, 7), work.rounds);
 }
 
@@ -3411,7 +3411,7 @@ test "a bound against the loop's own list read where the loop is left is not ass
     try std.testing.expect(marked_shape.found);
     // Assuming the bound caps thirteen refreshes.
     try std.testing.expectEqual(@as(usize, 0), work.capped_refreshes);
-    try std.testing.expectEqual(@as(usize, 6), work.rounds);
+    try std.testing.expectEqual(@as(usize, 5), work.rounds);
 }
 
 // The list starts at `start` items and only grows, so every edge into the

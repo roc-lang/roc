@@ -2459,7 +2459,7 @@ test "issue 9802 same-type map2 specialization counters are bounded" {
         .nested_misses = 8,
         .template_lookup_candidates = 0,
         .nested_lookup_candidates = 0,
-        .specialization_type_digest_requests = 74,
+        .specialization_type_digest_requests = 73,
         .max_specialization_type_digest_cache_hits = 160,
         .max_specialization_type_digest_cache_misses = 160,
         .max_specialization_type_digest_nodes_visited = 160,
@@ -2944,7 +2944,7 @@ test "issue 9802 growing-structural map2 specialization counters are bounded" {
         .nested_misses = 6,
         .template_lookup_candidates = 0,
         .nested_lookup_candidates = 0,
-        .specialization_type_digest_requests = 70,
+        .specialization_type_digest_requests = 69,
         .max_specialization_type_digest_cache_hits = 320,
         .max_specialization_type_digest_cache_misses = 360,
         .max_specialization_type_digest_nodes_visited = 360,
@@ -4754,6 +4754,28 @@ test "spec constr preserves nested known-match payload effect order" {
         \\main : I64
         \\main = outer({ n: 1 })
     , &.{ "\"payload\"", "\"branch-before\"" });
+}
+
+test "spec constr runs the parts of a let's only arm value once, before the rest of the block" {
+    try expectOptimizedDbgEvents(
+        \\tap : I64 -> I64
+        \\tap = |n| {
+        \\    dbg "part"
+        \\    if n < 0 { tap(n + 1) } else { n }
+        \\}
+        \\
+        \\pick : Bool, I64 -> I64
+        \\pick = |flag, n| {
+        \\    a : (I64, I64)
+        \\    a = if flag { crash "flag" } else { (tap(n), 1) }
+        \\    dbg "rest"
+        \\    b = List.map([1.I64, 2], |k| if k == 1 { a } else { (k, k) })
+        \\    a.0 + a.1 + List.fold(b, 0, |sum, pair| sum + pair.0)
+        \\}
+        \\
+        \\main : I64
+        \\main = pick(Str.is_empty("k"), 1) + pick(Str.is_empty("l"), 2)
+    , &.{ "\"part\"", "\"rest\"", "\"part\"", "\"rest\"" });
 }
 
 test "spec constr writes dynamically discovered workers once" {
@@ -7300,7 +7322,7 @@ test "iter alloc static: recursive map wrapping is a self-containing set behind 
 
     var optimized = try lowerModuleWithOptions(allocator, source, .wrappers, .{ .tag_reachability = true });
     defer optimized.deinit(allocator);
-    try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "box_box_count", 11);
+    try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "box_box_count", 9);
     try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "erased_call_count", 0);
     try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "packed_erased_fn_count", 0);
 }

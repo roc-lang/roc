@@ -59,6 +59,9 @@ pub const State = struct {
     /// The merge of the binders the match reassigns, restored before each
     /// branch body and guard.
     merge: ?body_mod.MergeId,
+    /// For each guarded branch's guard and body, the locals holding the
+    /// versions its guard leaves of the merged binders it reassigns.
+    guard_versions: collections.DenseMapUnmanaged(bodies_mod.ExprId, []const body_mod.GuardVersion) = .empty,
     /// The hole the decision tree goes into.
     remainder: CFStmtId,
     /// The checked site a match lowered in a compile-time root's own body

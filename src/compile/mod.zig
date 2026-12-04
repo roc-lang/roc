@@ -178,6 +178,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_10849_test.zig"));
     std.testing.refAllDecls(@import("test/list_map_folded_match_replay_test.zig"));
     std.testing.refAllDecls(@import("test/list_map_callable_items_test.zig"));
+    std.testing.refAllDecls(@import("test/list_map_output_layout_test.zig"));
     std.testing.refAllDecls(@import("test/derived_map_test.zig"));
     std.testing.refAllDecls(@import("test/issue_10865_test.zig"));
     std.testing.refAllDecls(@import("test/issue_10870_test.zig"));
@@ -239,6 +240,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_12585_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12631_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12624_test.zig"));
+    std.testing.refAllDecls(@import("test/boxy_match_merge_test.zig"));
     std.testing.refAllDecls(@import("test/boxy_dictionary_evidence_order_test.zig"));
     std.testing.refAllDecls(@import("test/boxy_return_construction_test.zig"));
     std.testing.refAllDecls(@import("test/boxy_unary_argument_test.zig"));
@@ -350,4 +352,5 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_13007_test.zig"));
     std.testing.refAllDecls(@import("test/derived_codec_signature_test.zig"));
     std.testing.refAllDecls(@import("test/import_cycle_checked_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_13419_test.zig"));
 }
