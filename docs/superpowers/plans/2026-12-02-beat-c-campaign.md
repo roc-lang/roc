@@ -88,9 +88,17 @@ While `formal-native-compiler` finishes Windows amd64 (`x86_64_windows`) and mer
 
 ### Track B (Post-Rebase on `formal-native-compiler`)
 
-- [ ] **2B.1 Wire `loop_vectorize` after `RangeProve` + Extend SIMD Ops (`MachIR`, `SimdEmit.zig`, `LirCodeGen.zig`, `LowLevel.zig`)**
-  - Add `f32x4` and `f64x2` (`vadd`/`vsub`/`vmul`/`vfma`/`vdiv`/`vsqrt`/`vsplat`/`vload128`/`vstore128`) to `MachIR` and `SimdEmit.zig` (AArch64 NEON + x86-64 SSE2/AVX2/FMA) with Z3 encoding & semantic proofs.
-  - Lift `elem_size == 8` in `LirCodeGen.generateSimdLoad` and add unconditional in-place `simd_store_16_in_place_unchecked` (unlocking immediate `u16..i64` and float stores in `loop_vectorize.zig`).
+- [x] **2B.1a Wire `LoopInterchange -> LoopVectorize` Post-ARC + In-Place 128-bit Stores + Guarded Checked-Add 4x NEON Reductions (`6535ef876e`, `ba222ad083`, `c40ba12159`)**
+  - Added `LowLevel.simd_store_16_in_place_unchecked` (`elem_size` in `{1, 2, 4, 8}`, zero COW branch) across all 5 backends (Native `LirToMach`, Dev `LirCodeGen` + lifted `elem_size == 8` load assert, LLVM `MonoLlvmCodeGen`, Wasm `WasmCodeGen` SIMD128 `v128.store align=0` + V1 `emitMemCopy` + `u64x2` `gt_lanes`/`gte_lanes`, and LIR Interpreter).
+  - Wired `LoopInterchange -> LoopVectorize` (with Debug `verifyPlan`) post-ARC immediately after `PureGvnLicm.runPostArcScalarPipelineParallel` (`src/lir/checked_pipeline.zig`, `src/cli/lowering_policy.zig`), unlocking unique-unswitched `list_set_in_place_unsafe` loops, Galois-dual length dataflow (`PlanProc.provesMustHaveLen` vs `VerifyProc.certifiesMustHaveLen`), `.i128_literal` integer step constants, and guarded unsigned `checked_add` reductions with horizontal-fold carry replay.
+  - Eliminated NEON hot-loop bottlenecks via exact per-op `vbinop` `early_clobber_defs` (`MachIR.zig`), RHS-based unsigned carry checks (`simd_gt_lanes(rhs, next)`), 4x/2x multi-accumulator reduction unrolling with balanced carry-tree OR and post-loop tree combine (`loop_vectorize.zig`), and exact modular `vload128`/`vstore128` base+offset folding (`MachOpt.zig`).
+  - Hardened across two independent adversarial reviews (`APPROVE`, zero remaining findings) and verified across `lir` (831/831), `backend`, `backend-llvm`, `eval` (`list_sum_200m` exact `--opt=native` pipeline test), and `trmc-lir`.
+  - Built and verified `Roc compiler version release-fast-c40ba121` and benchmarked via `bench_c.py --opts native,speed` (`2026-12-04 13:21 ET`, logged to `docs/superpowers/plans/bench_c_log.md`): **`list_sum_200m` improved from `24.52 ms` (`1.88x` C-idio) to `18.99 ms` (`1.43x` C-idio, `2.6x` faster than LLVM `--opt=speed` at `49.49 ms`)**, bringing the 16-workload net geomean to a new best of **`1.17x` vs. C-idio** (`2.37x` vs. C-tuned) with **16/16 Agree**.
+- [ ] **2B.1b Float SIMD (`f32x4` & `f64x2`) Across All Backends + `float_elemwise_map` + Late Vector Base+Offset Folding**
+  - Add `f32x4` and `f64x2` (`vadd`/`vsub`/`vmul`/`vfma`/`vdiv`/`vsqrt`/`vsplat`/`vload128`/`vstore128`) across `layout`, `builtins/simd.zig`, `LowLevel.zig`, Native `MachIR`/`SimdEmit`/`LirToMach`/`EmitPipeline`, Dev `LirCodeGen`, LLVM, Wasm, and Interpreter with Z3 encoding & semantic proofs, unlocking `float_elemwise_map` in `loop_vectorize.zig`.
+  - Run `foldVectorBaseOffset` after post-LICM `add_shl_imm` CSE in `MachOpt.zig` so the 4x-unrolled `list_sum_200m` NEON loop folds its remaining 6 integer offset ops into `ldr q0, [x3, #16/#32/#48]` (closing the final `18.99 ms` -> `~13.5 ms` gap vs. C-idio).
+- [ ] **2B.1c Affine `base + iv` Indexing (`LoopInterchange -> LoopVectorize` Handoff for `matmul_f64`) + Adjacent-Offset SLP Pairing (`nbody_f64`)**
+  - Extend `loop_vectorize.zig` for affine `row_base + iv` indexing and `list_set_in_place_unsafe` length preservation across join carries so post-interchange `matmul_f64` `(i, k, j)` inner `f64` FMA loops auto-vectorize to 128-bit `f64x2`.
   - Add local adjacent-offset 2x/4x `f64`/`f32`/`i64` SLP pairing for straight-line blocks (`nbody_f64`).
 
 ---
