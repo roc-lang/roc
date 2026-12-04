@@ -7322,7 +7322,7 @@ test "iter alloc static: recursive map wrapping is a self-containing set behind 
 
     var optimized = try lowerModuleWithOptions(allocator, source, .wrappers, .{ .tag_reachability = true });
     defer optimized.deinit(allocator);
-    try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "box_box_count", 11);
+    try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "box_box_count", 9);
     try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "erased_call_count", 0);
     try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "packed_erased_fn_count", 0);
 }
