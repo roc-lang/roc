@@ -6080,6 +6080,69 @@ test "immutable Str parameter hoists bytes/len extraction out of byte-scanning l
     try std.testing.expect(found_byte_load);
 }
 
+test "immutable Str parameter used only by str_is_eq/str_count_utf8_bytes is not hoisted to entry" {
+    const allocator = std.testing.allocator;
+
+    var layouts = try layout_mod.Store.init(allocator, .u64);
+    defer layouts.deinit();
+    var store = lir.LirStore.init(allocator);
+    defer store.deinit();
+
+    // A proc with a loop and an immutable `Str` param compared via `str_is_eq`
+    // and measured via `str_count_utf8_bytes` inside the loop (never byte-indexed
+    // via `str_get_utf8_byte_unsafe`) must NOT hoist a `(bytes, len)` pair into
+    // `entry`, avoiding call-spanning spills in multi-field dispatch procs.
+    const p_key = try store.addLocal(.{ .layout_idx = .str });
+    const p_field = try store.addLocal(.{ .layout_idx = .str });
+    const l_eq = try store.addLocal(.{ .layout_idx = .bool });
+    const l_len = try store.addLocal(.{ .layout_idx = .u64 });
+
+    const jp: lir.LIR.JoinPointId = @fromBackingInt(@as(u32, 0));
+    const s_ret = try store.addCFStmt(.{ .ret = .{ .value = l_len } }, .test_fixture);
+    const s_back = try store.addCFStmt(.{ .jump = .{ .target = jp } }, .test_fixture);
+    const s_len = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = l_len,
+        .op = .str_count_utf8_bytes,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{p_field}),
+        .next = s_ret,
+    } }, .test_fixture);
+    const s_sw = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = l_eq,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = s_len }}),
+        .default_branch = s_back,
+    } }, .test_fixture);
+    const s_eq = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = l_eq,
+        .op = .str_is_eq,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{ p_key, p_field }),
+        .next = s_sw,
+    } }, .test_fixture);
+    const s_enter = try store.addCFStmt(.{ .jump = .{ .target = jp } }, .test_fixture);
+    const s_join = try store.addCFStmt(.{ .join = .{
+        .id = jp,
+        .params = try store.addLocalSpan(&.{}),
+        .body = s_eq,
+        .remainder = s_enter,
+    } }, .test_fixture);
+
+    const proc_id = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = lir.LIR.ProcIdentity.forTest(910),
+        .args = try store.addLocalSpan(&.{ p_key, p_field }),
+        .ret_layout = .u64,
+        .body = .some(s_join),
+    }, .none);
+    var func = try LirToMach.Builder.lowerProc(allocator, &store, &layouts, proc_id, .roc_internal);
+    defer func.deinit();
+
+    // `entry` must have ZERO `small_str_len` (no hoisted Str slice extraction).
+    for (func.blocks.items[0].insts.items) |inst| {
+        try std.testing.expect(inst != .small_str_len);
+    }
+}
+
 test "native backend tests" {
     _ = @import("fuzz_test.zig");
     std.testing.refAllDecls(MachIR);
