@@ -238,7 +238,7 @@ pub fn lowLevelAccess(op: LowLevel) OpAccess {
         .list_append_unsafe => OpAccess.args(0b10, false),
         .list_len, .list_capacity => OpAccess.args(0, true),
         // (vector, list, index)
-        .simd_store_16_unchecked => OpAccess.args(0b101, false),
+        .simd_store_16_unchecked, .simd_store_16_in_place_unchecked => OpAccess.args(0b101, false),
         // (vector, list)
         .simd_append_16 => OpAccess.args(0b01, false),
         .str_is_eq,

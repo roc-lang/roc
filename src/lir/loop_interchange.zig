@@ -3733,9 +3733,61 @@ pub fn rewritePlan(
     var rewritten: usize = 0;
     for (plan.candidates) |cand| {
         try rewriteNest(allocator, store, &cand);
+        try rebuildProcJoinPoints(allocator, store, cand.proc);
         rewritten += 1;
     }
     return rewritten;
+}
+
+fn rebuildProcJoinPoints(allocator: Allocator, store: *LirStore, proc_id: LirProcSpecId) Allocator.Error!void {
+    const root = store.getProcSpec(proc_id).body.get() orelse return;
+    var seen = collections.DenseMap(CFStmtId, void).init(allocator);
+    defer seen.deinit();
+    var work: std.ArrayList(CFStmtId) = .empty;
+    defer work.deinit(allocator);
+    var joins: std.ArrayList(LIR.JoinPoint) = .empty;
+    defer joins.deinit(allocator);
+
+    try seen.put(root, {});
+    try work.append(allocator, root);
+    const PushCtx = struct {
+        seen: *collections.DenseMap(CFStmtId, void),
+        work: *std.ArrayList(CFStmtId),
+        allocator: Allocator,
+        err: ?Allocator.Error = null,
+        fn visit(self: *@This(), succ: CFStmtId) void {
+            if (self.err != null) return;
+            const gop = self.seen.getOrPut(succ) catch |e| {
+                self.err = e;
+                return;
+            };
+            if (!gop.found_existing) {
+                self.work.append(self.allocator, succ) catch |e| {
+                    self.err = e;
+                };
+            }
+        }
+    };
+    while (work.pop()) |sid| {
+        const sp = store.getCFStmtImmediate(sid);
+        if (sp.* == .join) {
+            try joins.append(allocator, .{ .id = sp.join.id, .params = sp.join.params, .body = sp.join.body });
+        }
+        var pctx: PushCtx = .{ .seen = &seen, .work = &work, .allocator = allocator };
+        BodyClone.forEachSuccessor(store, sp, .{ .switch_edges = .arms_only, .join_body = true }, &pctx, PushCtx.visit);
+        if (pctx.err) |e| return e;
+    }
+    if (joins.items.len == 0) {
+        store.getProcSpecPtr(proc_id).join_points = LIR.JoinPointSpan.empty();
+        return;
+    }
+    std.mem.sort(LIR.JoinPoint, joins.items, {}, struct {
+        fn lt(_: void, a: LIR.JoinPoint, b: LIR.JoinPoint) bool {
+            return @backingInt(a.id) < @backingInt(b.id);
+        }
+    }.lt);
+    const span = try store.addJoinPointSpan(joins.items);
+    store.getProcSpecPtr(proc_id).join_points = span;
 }
 
 fn findMaxJoinId(allocator: Allocator, store: *const LirStore, proc_id: LirProcSpecId) Allocator.Error!u32 {
@@ -4084,7 +4136,8 @@ fn rewriteNest(
         .remainder = old_outer_rem,
     } }, origin);
 
-    // 7) Keep `proc.frame_locals` complete, unique, and sorted ascending for ARC.
+    // 7) Keep `proc.frame_locals` complete, unique, and sorted ascending for
+    //    downstream post-ARC passes (`ArenaLower`) and backends.
     const total_locals_after = store.getLocals().len;
     if (total_locals_after > first_new_local) {
         const spec = store.getProcSpec(cand.proc);

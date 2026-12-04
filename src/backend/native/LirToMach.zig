@@ -2547,6 +2547,7 @@ pub const Builder = struct {
         simd_sum_lanes_wrap = @backingInt(LIR.LowLevel.simd_sum_lanes_wrap),
         simd_clmul_lo = @backingInt(LIR.LowLevel.simd_clmul_lo),
         simd_clmul_hi = @backingInt(LIR.LowLevel.simd_clmul_hi),
+        simd_store_16_in_place_unchecked = @backingInt(LIR.LowLevel.simd_store_16_in_place_unchecked),
     };
 
     fn tryNarrowSimdOp(op: LIR.LowLevel) ?SimdLowLevel {
@@ -2612,6 +2613,27 @@ pub const Builder = struct {
                     const mode = try self.emitConstI64(block, @backingInt(builtins.utils.UpdateMode.Immutable));
                     try self.emitCallBuiltin(block, .simd_store_16, &.{ dst_ptr, lo, hi, w[0], w[1], w[2], idx_vr, mode }, &.{});
                 }
+                return block;
+            },
+            .simd_store_16_in_place_unchecked => {
+                const vec_vr = try self.getOrCreateVReg(GuardedList.at(args, 0));
+                const list_local = GuardedList.at(args, 1);
+                const list_ptr = try self.getOrCreateVReg(list_local);
+                const idx_vr = try self.getOrCreateVReg(GuardedList.at(args, 2));
+                const list_abi = self.layouts.builtinListAbi(self.runtimeLayout(self.store.getLocal(list_local).layout_idx));
+                std.debug.assert(list_abi.elem_size == 1 or list_abi.elem_size == 2 or list_abi.elem_size == 4 or list_abi.elem_size == 8);
+                const dst_ptr = try self.getOrCreateAggregateSlot(block, target);
+                const bytes_ptr = self.func.newVReg();
+                try self.func.appendInst(block, .{ .load_mem = .{ .dst = bytes_ptr, .base = list_ptr, .offset_bytes = list_bytes_offset, .kind = .u64 } });
+                const byte_off = if (list_abi.elem_size == 1) idx_vr else blk_sh: {
+                    const sh = self.func.newVReg();
+                    try self.func.appendInst(block, .{ .shl_imm = .{ .dst = sh, .lhs = idx_vr, .shift = @intCast(@ctz(list_abi.elem_size)) } });
+                    break :blk_sh sh;
+                };
+                const addr = self.func.newVReg();
+                try self.func.appendInst(block, .{ .add_wrap = .{ .dst = addr, .lhs = bytes_ptr, .rhs = byte_off } });
+                try self.func.appendInst(block, .{ .vstore128 = .{ .base = addr, .offset_bytes = 0, .value = vec_vr } });
+                try self.emitByteCopy(block, dst_ptr, list_ptr, 24);
                 return block;
             },
             .simd_append_16 => {

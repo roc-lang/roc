@@ -13,6 +13,8 @@ const core = @import("lir_core");
 
 const Arc = @import("arc.zig");
 const ArenaLower = @import("arena_lower.zig");
+const LoopInterchange = @import("loop_interchange.zig");
+const LoopVectorize = @import("loop_vectorize.zig");
 const ImmortalLocals = @import("immortal_locals.zig");
 const TailDrive = @import("tail_drive.zig");
 const FrameCallables = @import("frame_callables.zig");
@@ -337,6 +339,12 @@ pub const TargetConfig = struct {
     /// is enabled for optimized builds and kept off for dev and compile-time
     /// evaluation.
     prove_ranges: bool = false,
+    /// Interchange profitable 2-3 level perfect counted loop nests after
+    /// post-ARC scalar specialization and before `ArenaLower`.
+    enable_loop_interchange: bool = false,
+    /// Vectorize proven in-bounds contiguous counted loops into 128-bit SIMD
+    /// after post-ARC scalar specialization and before `ArenaLower`.
+    enable_loop_vectorize: bool = false,
     /// Optional deterministic task counts for solved-LIR body-shard lowering.
     solved_lir_parallel_metrics_out: ?*SolvedLirParallelMetrics = null,
     /// Per-run staged specialization counters; SpecConstr owns resetting them.
@@ -937,6 +945,8 @@ pub const stmt_kind_count = @typeInfo(std.meta.Tag(LIR.CFStmt)).@"enum".field_na
 pub const PassStep = enum {
     /// Resolving `.boxy` erased calls' ownership sources.
     erased_owner,
+    loop_interchange,
+    loop_vectorize,
     return_slot,
     str_append,
     tag_reachability,
@@ -1563,6 +1573,8 @@ pub const LirPolicy = struct {
     sink_pure: bool,
     reads_branch_expectations: bool,
     prove_ranges: bool,
+    enable_loop_interchange: bool,
+    enable_loop_vectorize: bool,
     enable_scoped_arenas: bool,
 
     pub fn fromTarget(target: TargetConfig) LirPolicy {
@@ -2615,6 +2627,79 @@ fn finishLoweredOutput(
     if (target.prove_ranges and target.prove_uniqueness and target.inline_mode == .wrappers_and_small) {
         const PureGvnLicm = @import("pure_gvn_licm.zig");
         _ = try PureGvnLicm.runPostArcScalarPipelineParallel(&lowered.lir_result.store, &lowered.lir_result.layouts, allocator, target.post_check_executor);
+    }
+
+    // Loop interchange and SIMD auto-vectorization run after post-ARC scalar
+    // specialization so unique-unswitched `list_set_in_place_unsafe` loops and
+    // scalarized pure loops are exposed directly. Both passes only touch pure
+    // primitive-element loops with zero RC statements and preserve linear list
+    // ownership verbatim.
+    if (target.enable_loop_interchange) {
+        var interchange_scope = PassStepScope.begin(target.timing, .loop_interchange);
+        var plan = try LoopInterchange.analyzeProgram(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts);
+        defer plan.deinit(allocator);
+        if (plan.candidates.len > 0) {
+            if (builtin.mode == .debug) {
+                LoopInterchange.verifyPlan(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts, &plan) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.AliasingOrHazardViolation,
+                    error.DuplicateOrOverlappingCandidate,
+                    error.FloatReductionForbidden,
+                    error.InvalidBodyStatement,
+                    error.InvalidConditionStmt,
+                    error.InvalidHeaderSwitch,
+                    error.InvalidInductionStep,
+                    error.InvalidIvParam,
+                    error.InvalidJoinStmt,
+                    error.InvalidProcBody,
+                    error.InvalidReductionOp,
+                    error.LiveOutLoopLocal,
+                    error.NonAffineOrNonInjectiveAccess,
+                    error.NonRectangularBounds,
+                    error.NonSingleEntryOrBackedge,
+                    error.NotPerfectNest,
+                    error.PlanMetadataMismatch,
+                    error.UnprofitableInterchange,
+                    => checkedPipelineInvariant("loop interchange certifier rejected plan"),
+                };
+            }
+            _ = try LoopInterchange.rewritePlan(allocator, &lowered.lir_result.store, &plan);
+        }
+        interchange_scope.end();
+    }
+    if (target.enable_loop_vectorize) {
+        var vectorize_scope = PassStepScope.begin(target.timing, .loop_vectorize);
+        var plan = try LoopVectorize.analyzeProgram(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts);
+        defer plan.deinit(allocator);
+        if (plan.candidates.len > 0) {
+            if (builtin.mode == .debug) {
+                LoopVectorize.verifyPlan(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts, &plan) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.DuplicateCandidate,
+                    error.InvalidProcBody,
+                    error.InvalidJoinStmt,
+                    error.InvalidIvParam,
+                    error.InvalidConditionStmt,
+                    error.InvalidHeaderSwitch,
+                    error.NonSingleEntryOrBackedge,
+                    error.InvalidInductionStep,
+                    error.InvalidBodyStatement,
+                    error.NonContiguousAccess,
+                    error.AliasingOrHazardViolation,
+                    error.InvalidReductionOp,
+                    error.FloatReductionForbidden,
+                    error.SignedCheckedReductionForbidden,
+                    error.LiveOutBodyLocal,
+                    error.UnprovenBounds,
+                    error.ElemKindOrLaneMismatch,
+                    error.InvalidRewriteEligibility,
+                    error.PlanMetadataMismatch,
+                    => checkedPipelineInvariant("loop vectorize certifier rejected plan"),
+                };
+            }
+            _ = try LoopVectorize.rewritePlan(allocator, &lowered.lir_result.store, &plan);
+        }
+        vectorize_scope.end();
     }
 
     var guards_scope = PassStepScope.begin(target.timing, .comptime_value_guards);

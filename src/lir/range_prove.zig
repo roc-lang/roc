@@ -12240,6 +12240,7 @@ const Pass = struct {
             .num_from_le_bytes_unchecked,
             .simd_load_16_unchecked,
             .simd_store_16_unchecked,
+            .simd_store_16_in_place_unchecked,
             .simd_append_16,
             .simd_splat,
             .simd_get_lane_unchecked,

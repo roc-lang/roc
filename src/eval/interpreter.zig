@@ -6446,6 +6446,7 @@ pub const Interpreter = struct {
             .num_from_le_bytes_unchecked => self.evalNumFromLeBytes(ll),
             .simd_load_16_unchecked => self.evalSimdLoad(ll),
             .simd_store_16_unchecked => self.evalSimdStore(ll),
+            .simd_store_16_in_place_unchecked => self.evalSimdStoreInPlace(ll),
             .simd_append_16 => self.evalSimdAppend(ll),
             .simd_splat,
             .simd_get_lane_unchecked,
@@ -7201,6 +7202,17 @@ pub const Interpreter = struct {
         }
         const index: usize = @intCast(ll.args[2].read(u64));
         @memcpy(list.bytes.?[index..][0..16], ll.args[0].ptr[0..16]);
+        return self.rocListToValue(list, ll.ret_layout);
+    }
+
+    fn evalSimdStoreInPlace(self: *LirInterpreter, ll: LowLevelEvalInput) Error!Value {
+        const list_layout = try self.lowLevelArgLayout(ll, 1);
+        const list = self.valueToRocListForLayout(ll.args[1], list_layout);
+        const abi = self.layout_store.builtinListAbi(list_layout);
+        std.debug.assert(abi.elem_size == 1 or abi.elem_size == 2 or abi.elem_size == 4 or abi.elem_size == 8);
+        const index: usize = @intCast(ll.args[2].read(u64));
+        const offset = index * abi.elem_size;
+        @memcpy(list.bytes.?[offset..][0..16], ll.args[0].ptr[0..16]);
         return self.rocListToValue(list, ll.ret_layout);
     }
 

@@ -207,6 +207,8 @@ pub fn checkedRuntimeLoweringConfig(
             .sink_pure = optimizeLirForOpt(opt),
             .reads_branch_expectations = readsBranchExpectationsForOpt(opt),
             .prove_ranges = proveRangesForOpt(opt),
+            .enable_loop_interchange = optimizeLirForOpt(opt) and proveRangesForOpt(opt),
+            .enable_loop_vectorize = optimizeLirForOpt(opt) and proveRangesForOpt(opt),
             .reuse_boxes = optimizeLirForOpt(opt),
             .thread_confined_rc = optimizeLirForOpt(opt),
             .prove_uniqueness = optimizeLirForOpt(opt),

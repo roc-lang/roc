@@ -19715,6 +19715,8 @@ fn recordLoweringDetail(reporter: *progress.Reporter, snapshot: lir.CheckedPipel
 fn passStepLabel(step: lir.CheckedPipeline.PassStep) []const u8 {
     return switch (step) {
         .erased_owner => "Erased Owner",
+        .loop_interchange => "Loop Interchange",
+        .loop_vectorize => "Loop Vectorize",
         .return_slot => "Return Slot",
         .str_append => "Str Append",
         .tag_reachability => "Tag Reachability",
@@ -19789,7 +19791,7 @@ fn recordLirPassDetail(reporter: *progress.Reporter, snapshot: lir.CheckedPipeli
         const step = @field(Pipeline.PassStep, name);
         const ns = snapshot.pass_steps_ns[index];
         if (ns != 0) switch (step) {
-            .frame_callables, .tail_drive, .reachable_procs_after_arc, .immortal_locals, .arena_lower, .comptime_value_guards, .lir_diagnostics => {
+            .frame_callables, .tail_drive, .reachable_procs_after_arc, .immortal_locals, .loop_interchange, .loop_vectorize, .arena_lower, .comptime_value_guards, .lir_diagnostics => {
                 after[after_len] = .{ .name = passStepLabel(step), .ns = ns };
                 after_len += 1;
                 after_total +|= ns;

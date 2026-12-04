@@ -20,11 +20,31 @@
 //! - Gates immediate 128-bit SIMD rewriting (`can_rewrite_now`) strictly to
 //!   operations, lane widths, and ownership contracts verified across all
 //!   current Roc backends (LLVM, Dev x86_64/AArch64, Wasm) and ARC + ArcCertify.
-//! - Pairs analysis (`analyzeProc`) with a genuinely independent structural
-//!   certifier (`verifyPlan`) that re-derives every loop invariant and field
-//!   of `VectorLoopCandidate` directly from `LirStore` and `layout.Store`.
+//! - Pairs analysis (`analyzeProc`) with a structural certifier (`verifyPlan`)
+//!   that re-derives every loop invariant and field of `VectorLoopCandidate`
+//!   directly from `LirStore` and `layout.Store`. The two share the
+//!   per-procedure graph construction (`ProcGraph`), the definition of a fact
+//!   (`stmtFact`) and the overlay of what a join's remainder kills and
+//!   establishes (`FactView`). They decide the three procedure-wide questions
+//!   with different algorithms: dominance (reverse-postorder intersection vs
+//!   Semi-NCA), whether a dominating fact survives to the loop (marking against
+//!   definition lists vs a backward statement scan), and whether a body-defined
+//!   local is read after the loop exits (forward from the exit vs backward from
+//!   the readers). The certifier checks a plan against the scalar LIR; it does
+//!   not inspect the SIMD LIR `rewritePlan` emits.
+//! - Cost: a procedure whose recorded shapes rule out a counted loop is skipped
+//!   without opening its body. Otherwise one statement walk per procedure finds
+//!   the joins, a join whose header does not match is rejected from its own
+//!   statements, and edges, dominators and definition/read indexes are built at
+//!   most once per procedure, when the first loop needs them. Two per-loop
+//!   scans remain linear in the procedure and only run off the common path:
+//!   the redefinition check for a fact whose key or source local has another
+//!   definition, and the forward exit scan for a loop whose statements can be
+//!   entered other than through its join or whose body-defined locals are read
+//!   outside the loop.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const base = @import("base");
 const collections = @import("collections");
@@ -99,29 +119,21 @@ pub const ElemKind = enum(u8) {
         };
     }
 
-    /// True if all current Roc backends (LLVM, Dev, Wasm) support `simd_load_16_unchecked`
+    /// True if all current Roc backends (LLVM, Dev, Native, Wasm) support `simd_load_16_unchecked`
     /// for lists of this element kind.
-    ///
-    /// Dev `LirCodeGen.generateSimdLoad` currently asserts `elem_size` in `{1, 2, 4}`;
-    /// 8-byte integer and float vector loads are planned for Stage 2B.
     pub fn canEmitSimdLoadNow(self: ElemKind) bool {
         return switch (self) {
-            .u8, .i8, .u16, .i16, .u32, .i32 => true,
-            .u64, .i64, .f32, .f64 => false,
+            .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64 => true,
+            .f32, .f64 => false,
         };
     }
 
-    /// True if all current Roc backends and ARC support `simd_store_16_unchecked`
+    /// True if all current Roc backends and ARC support `simd_store_16_in_place_unchecked`
     /// for lists of this element kind.
-    ///
-    /// `simd_store_16_unchecked` uses `.runtimeUniqueness(arg_1)` with a 1-byte
-    /// `listClone` fallback in `dev_wrappers.zig`, so only 1-byte element lists
-    /// (`u8`, `i8`) are sound until Stage 2B adds unconditional in-place
-    /// `simd_store_16_in_place_unchecked`.
     pub fn canEmitSimdStoreNow(self: ElemKind) bool {
         return switch (self) {
-            .u8, .i8 => true,
-            .u16, .i16, .u32, .i32, .u64, .i64, .f32, .f64 => false,
+            .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64 => true,
+            .f32, .f64 => false,
         };
     }
 
@@ -423,57 +435,37 @@ pub fn analyzeProc(
     }
     const root = spec.body.get() orelse return .{ .candidates = try allocator.alloc(VectorLoopCandidate, 0) };
 
-    var joins: std.ArrayList(CFStmtId) = .empty;
-    defer joins.deinit(allocator);
-
-    var join_body_map = std.AutoHashMap(u32, CFStmtId).init(allocator);
-    defer join_body_map.deinit();
-
-    var visited = std.AutoHashMap(u32, void).init(allocator);
-    defer visited.deinit();
-
-    var worklist: std.ArrayList(CFStmtId) = .empty;
-    defer worklist.deinit(allocator);
-
-    try worklist.append(allocator, root);
-    while (worklist.pop()) |stmt_id| {
-        const raw = @backingInt(stmt_id);
-        if ((try visited.getOrPut(raw)).found_existing) continue;
-        const stmt = store.getCFStmt(stmt_id);
-        if (stmt == .join) {
-            try joins.append(allocator, stmt_id);
-            try join_body_map.put(@backingInt(stmt.join.id), stmt.join.body);
-            try worklist.append(allocator, stmt.join.body);
-        }
-        const Ctx = struct {
-            alloc: Allocator,
-            wl: *std.ArrayList(CFStmtId),
-            fn visit(ctx: @This(), succ: CFStmtId) Allocator.Error!void {
-                try ctx.wl.append(ctx.alloc, succ);
+    // O(1) rejection from the recorded procedure shapes: a counted loop needs a
+    // join with parameters and a header switch. `store.shapes` covers statements
+    // appended since the procedure's own shapes were last recorded.
+    const shapes = spec.shapes.merged(store.shapes);
+    if (!shapesAdmitCountedLoop(shapes)) {
+        // Shapes are a superset by contract. Debug builds check that by planning
+        // the excluded procedure anyway, as the procedure passes do.
+        if (builtin.mode == .debug) {
+            var excluded = try planProcBody(allocator, store, layouts, proc_id, root);
+            defer excluded.deinit(allocator);
+            if (excluded.candidates.len != 0) {
+                base.invariant("LoopVectorize planned {d} loop(s) in procedure {d} whose shapes {any} exclude a counted loop", .{ excluded.candidates.len, @backingInt(proc_id), shapes });
             }
-        };
-        try BodyClone.forEachFlowSuccessor(store, stmt, Ctx{ .alloc = allocator, .wl = &worklist }, Ctx.visit);
-    }
-
-    if (joins.items.len == 0) {
+        }
         return .{ .candidates = try allocator.alloc(VectorLoopCandidate, 0) };
     }
+    return planProcBody(allocator, store, layouts, proc_id, root);
+}
 
-    var jump_counts = std.AutoHashMap(u32, u32).init(allocator);
-    defer jump_counts.deinit();
-    var it = visited.keyIterator();
-    while (it.next()) |raw_ptr| {
-        const sid: CFStmtId = @fromBackingInt(raw_ptr.*);
-        const s = store.getCFStmt(sid);
-        if (s == .jump) {
-            const gop = try jump_counts.getOrPut(@backingInt(s.jump.target));
-            if (gop.found_existing) {
-                gop.value_ptr.* += 1;
-            } else {
-                gop.value_ptr.* = 1;
-            }
-        }
-    }
+fn planProcBody(
+    allocator: Allocator,
+    store: *const LirStore,
+    layouts: *const layout_mod.Store,
+    proc_id: LirProcSpecId,
+    root: CFStmtId,
+) Allocator.Error!Plan {
+    // One statement walk per procedure. Everything else (edges, dominators,
+    // definition and read indexes) is built lazily, at most once, and only when
+    // some join survives the cheap local shape checks.
+    var ctx = try PlanProc.init(allocator, store, root);
+    defer ctx.deinit();
 
     var candidates: std.ArrayList(VectorLoopCandidate) = .empty;
     errdefer {
@@ -481,13 +473,23 @@ pub fn analyzeProc(
         candidates.deinit(allocator);
     }
 
-    for (joins.items) |join_stmt| {
-        if (try recognizeCountedLoop(allocator, store, layouts, proc_id, root, join_stmt, &jump_counts, &join_body_map)) |cand| {
+    for (ctx.graph.joins.items) |join_stmt| {
+        if (try recognizeCountedLoop(allocator, store, layouts, proc_id, &ctx, join_stmt)) |cand| {
             try candidates.append(allocator, cand);
         }
     }
 
     return .{ .candidates = try candidates.toOwnedSlice(allocator) };
+}
+
+/// Whether a procedure with these shapes can contain a counted loop at all.
+///
+/// Only the statement-level shapes are consulted. `ProcShapes.loop` is not
+/// usable here: it is set by the lowering producers, not by `LirStore` as
+/// statements are appended, so a body assembled directly from statements never
+/// carries it even when it loops.
+fn shapesAdmitCountedLoop(shapes: LIR.ProcShapes) bool {
+    return shapes.join_param and shapes.switch_stmt;
 }
 
 fn procEligibleForVectorize(spec: LIR.LirProcSpec) bool {
@@ -501,436 +503,1676 @@ fn procEligibleForVectorize(spec: LIR.LirProcSpec) bool {
         spec.dyn_result == .none;
 }
 
-const DomFacts = struct {
-    len_of_list: std.AutoHashMap(u32, LocalId),
-    alias_of: std.AutoHashMap(u32, LocalId),
-    int_literals: std.AutoHashMap(u32, i64),
+const none_idx: u32 = std.math.maxInt(u32);
 
-    fn init(allocator: Allocator) DomFacts {
+/// Compressed adjacency lists over dense node indices.
+const Csr = struct {
+    off: []u32 = &.{},
+    items: []u32 = &.{},
+
+    /// Groups `edges` by endpoint `key_end` (0 = source, 1 = destination) and stores the other endpoint.
+    fn fromEdges(allocator: Allocator, n: usize, edges: []const [2]u32, key_end: u1) Allocator.Error!Csr {
+        const off = try allocator.alloc(u32, n + 1);
+        errdefer allocator.free(off);
+        @memset(off, 0);
+        for (edges) |e| off[e[key_end] + 1] += 1;
+        for (0..n) |i| off[i + 1] += off[i];
+        const items = try allocator.alloc(u32, edges.len);
+        errdefer allocator.free(items);
+        const cursor = try allocator.dupe(u32, off[0..n]);
+        defer allocator.free(cursor);
+        for (edges) |e| {
+            const k = e[key_end];
+            items[cursor[k]] = e[1 - key_end];
+            cursor[k] += 1;
+        }
+        return .{ .off = off, .items = items };
+    }
+
+    fn deinit(self: *Csr, allocator: Allocator) void {
+        allocator.free(self.off);
+        allocator.free(self.items);
+        self.* = .{};
+    }
+
+    fn of(self: *const Csr, i: u32) []const u32 {
+        return self.items[self.off[i]..self.off[i + 1]];
+    }
+};
+
+/// One procedure's statement-level control-flow graph, built once and shared by
+/// every loop of the procedure.
+///
+/// `init` only discovers statements (the joins, the join bodies and the jump
+/// counts a cheap shape rejection needs). Edges, predecessor lists and
+/// reachability are built by `ensureEdges` the first time a loop survives the
+/// cheap checks, so a procedure with no matching loop pays one statement walk.
+///
+/// Nodes are every statement reached from the procedure root through flow
+/// successors and join bodies. Edges are flow successors plus `jump -> join.body`;
+/// a `join` statement has no edge to its own body.
+const ProcGraph = struct {
+    nodes: std.ArrayList(CFStmtId) = .empty,
+    index_of: std.AutoHashMap(u32, u32),
+    /// Join statements in discovery order (the order candidates are reported in).
+    joins: std.ArrayList(CFStmtId) = .empty,
+    join_bodies: std.AutoHashMap(u32, CFStmtId),
+    jump_counts: std.AutoHashMap(u32, u32),
+    has_edges: bool = false,
+    succ: Csr = .{},
+    pred: Csr = .{},
+    /// For a node that is some join's `body`: the join statements owning it.
+    join_owner: Csr = .{},
+    /// Reachable from the root (node 0) along edges.
+    live: []bool = &.{},
+
+    fn init(allocator: Allocator, store: *const LirStore, root: CFStmtId) Allocator.Error!ProcGraph {
+        var g: ProcGraph = .{
+            .index_of = std.AutoHashMap(u32, u32).init(allocator),
+            .join_bodies = std.AutoHashMap(u32, CFStmtId).init(allocator),
+            .jump_counts = std.AutoHashMap(u32, u32).init(allocator),
+        };
+        errdefer g.deinit(allocator);
+
+        var worklist: std.ArrayList(CFStmtId) = .empty;
+        defer worklist.deinit(allocator);
+        try worklist.append(allocator, root);
+        while (worklist.pop()) |stmt_id| {
+            const gop = try g.index_of.getOrPut(@backingInt(stmt_id));
+            if (gop.found_existing) continue;
+            gop.value_ptr.* = @intCast(g.nodes.items.len);
+            try g.nodes.append(allocator, stmt_id);
+
+            const stmt = store.getCFStmt(stmt_id);
+            if (stmt == .join) {
+                try g.joins.append(allocator, stmt_id);
+                try g.join_bodies.put(@backingInt(stmt.join.id), stmt.join.body);
+                try worklist.append(allocator, stmt.join.body);
+            }
+            if (stmt == .jump) {
+                const count = try g.jump_counts.getOrPut(@backingInt(stmt.jump.target));
+                if (count.found_existing) {
+                    count.value_ptr.* += 1;
+                } else {
+                    count.value_ptr.* = 1;
+                }
+            }
+            const Ctx = struct {
+                alloc: Allocator,
+                wl: *std.ArrayList(CFStmtId),
+                fn visit(ctx: @This(), succ: CFStmtId) Allocator.Error!void {
+                    try ctx.wl.append(ctx.alloc, succ);
+                }
+            };
+            try BodyClone.forEachFlowSuccessor(store, stmt, Ctx{ .alloc = allocator, .wl = &worklist }, Ctx.visit);
+        }
+        return g;
+    }
+
+    fn deinit(self: *ProcGraph, allocator: Allocator) void {
+        self.nodes.deinit(allocator);
+        self.index_of.deinit();
+        self.joins.deinit(allocator);
+        self.join_bodies.deinit();
+        self.jump_counts.deinit();
+        self.succ.deinit(allocator);
+        self.pred.deinit(allocator);
+        self.join_owner.deinit(allocator);
+        allocator.free(self.live);
+        self.live = &.{};
+    }
+
+    fn indexOf(self: *const ProcGraph, stmt: CFStmtId) ?u32 {
+        return self.index_of.get(@backingInt(stmt));
+    }
+
+    fn ensureEdges(self: *ProcGraph, allocator: Allocator, store: *const LirStore) Allocator.Error!void {
+        if (self.has_edges) return;
+        const n = self.nodes.items.len;
+
+        var edges: std.ArrayList([2]u32) = .empty;
+        defer edges.deinit(allocator);
+        var owners: std.ArrayList([2]u32) = .empty;
+        defer owners.deinit(allocator);
+
+        for (self.nodes.items, 0..) |sid, u_usize| {
+            const u: u32 = @intCast(u_usize);
+            const stmt = store.getCFStmt(sid);
+            if (stmt == .join) {
+                if (self.indexOf(stmt.join.body)) |body_idx| try owners.append(allocator, .{ u, body_idx });
+            }
+            if (stmt == .jump) {
+                if (self.join_bodies.get(@backingInt(stmt.jump.target))) |jb| {
+                    if (self.indexOf(jb)) |v| try edges.append(allocator, .{ u, v });
+                }
+            }
+            const EdgeCtx = struct {
+                alloc: Allocator,
+                graph: *const ProcGraph,
+                from: u32,
+                out: *std.ArrayList([2]u32),
+                fn visit(ctx: @This(), succ: CFStmtId) Allocator.Error!void {
+                    if (ctx.graph.indexOf(succ)) |v| try ctx.out.append(ctx.alloc, .{ ctx.from, v });
+                }
+            };
+            try BodyClone.forEachFlowSuccessor(
+                store,
+                stmt,
+                EdgeCtx{ .alloc = allocator, .graph = self, .from = u, .out = &edges },
+                EdgeCtx.visit,
+            );
+        }
+
+        var succ = try Csr.fromEdges(allocator, n, edges.items, 0);
+        errdefer succ.deinit(allocator);
+        var pred = try Csr.fromEdges(allocator, n, edges.items, 1);
+        errdefer pred.deinit(allocator);
+        var join_owner = try Csr.fromEdges(allocator, n, owners.items, 1);
+        errdefer join_owner.deinit(allocator);
+
+        const live = try allocator.alloc(bool, n);
+        errdefer allocator.free(live);
+        @memset(live, false);
+        var stack: std.ArrayList(u32) = .empty;
+        defer stack.deinit(allocator);
+        live[0] = true;
+        try stack.append(allocator, 0);
+        while (stack.pop()) |u| {
+            for (succ.of(u)) |v| {
+                if (live[v]) continue;
+                live[v] = true;
+                try stack.append(allocator, v);
+            }
+        }
+
+        self.succ = succ;
+        self.pred = pred;
+        self.join_owner = join_owner;
+        self.live = live;
+        self.has_edges = true;
+    }
+};
+
+/// Immediate dominators of the graph rooted at node 0, by the Cooper-Harvey-Kennedy
+/// reverse-postorder intersection. Unreachable nodes get `none_idx`; the root is its
+/// own immediate dominator. This is the planner's dominator algorithm.
+fn idomByRpoIntersection(allocator: Allocator, n: usize, succ: *const Csr, pred: *const Csr) Allocator.Error![]u32 {
+    const idom = try allocator.alloc(u32, n);
+    errdefer allocator.free(idom);
+    @memset(idom, none_idx);
+
+    const po_num = try allocator.alloc(u32, n);
+    defer allocator.free(po_num);
+    @memset(po_num, none_idx);
+    const seen = try allocator.alloc(bool, n);
+    defer allocator.free(seen);
+    @memset(seen, false);
+    var postorder: std.ArrayList(u32) = .empty;
+    defer postorder.deinit(allocator);
+
+    const Frame = struct { node: u32, next: u32 };
+    var stack: std.ArrayList(Frame) = .empty;
+    defer stack.deinit(allocator);
+    seen[0] = true;
+    try stack.append(allocator, .{ .node = 0, .next = succ.off[0] });
+    while (stack.items.len > 0) {
+        const top = stack.items.len - 1;
+        const node = stack.items[top].node;
+        const next = stack.items[top].next;
+        if (next < succ.off[node + 1]) {
+            stack.items[top].next = next + 1;
+            const v = succ.items[next];
+            if (!seen[v]) {
+                seen[v] = true;
+                try stack.append(allocator, .{ .node = v, .next = succ.off[v] });
+            }
+        } else {
+            po_num[node] = @intCast(postorder.items.len);
+            try postorder.append(allocator, node);
+            _ = stack.pop();
+        }
+    }
+
+    idom[0] = 0;
+    var changed = true;
+    while (changed) {
+        changed = false;
+        var i = postorder.items.len;
+        while (i > 0) {
+            i -= 1;
+            const b = postorder.items[i];
+            if (b == 0) continue;
+            var new_idom: u32 = none_idx;
+            for (pred.of(b)) |p| {
+                if (idom[p] == none_idx) continue;
+                if (new_idom == none_idx) {
+                    new_idom = p;
+                    continue;
+                }
+                var x = p;
+                var y = new_idom;
+                while (x != y) {
+                    while (po_num[x] < po_num[y]) x = idom[x];
+                    while (po_num[y] < po_num[x]) y = idom[y];
+                }
+                new_idom = x;
+            }
+            if (new_idom != none_idx and idom[b] != new_idom) {
+                idom[b] = new_idom;
+                changed = true;
+            }
+        }
+    }
+    return idom;
+}
+
+/// Immediate dominators of the graph rooted at node 0, by the Semi-NCA variant of
+/// Lengauer-Tarjan. Unreachable nodes get `none_idx`; the root is its own immediate
+/// dominator. This is the certifier's dominator algorithm, deliberately a different
+/// one from `idomByRpoIntersection`.
+fn idomBySemiNca(allocator: Allocator, n: usize, succ: *const Csr, pred: *const Csr) Allocator.Error![]u32 {
+    const idom = try allocator.alloc(u32, n);
+    errdefer allocator.free(idom);
+    @memset(idom, none_idx);
+
+    const scratch = try allocator.alloc(u32, n * 6);
+    defer allocator.free(scratch);
+    const dfnum = scratch[0..n];
+    const vertex = scratch[n .. 2 * n];
+    const parent = scratch[2 * n .. 3 * n];
+    const semi = scratch[3 * n .. 4 * n];
+    const label = scratch[4 * n .. 5 * n];
+    const ancestor = scratch[5 * n .. 6 * n];
+    @memset(dfnum, none_idx);
+    @memset(ancestor, none_idx);
+
+    const Frame = struct { node: u32, next: u32 };
+    var stack: std.ArrayList(Frame) = .empty;
+    defer stack.deinit(allocator);
+    var count: u32 = 1;
+    dfnum[0] = 0;
+    vertex[0] = 0;
+    parent[0] = 0;
+    try stack.append(allocator, .{ .node = 0, .next = succ.off[0] });
+    while (stack.items.len > 0) {
+        const top = stack.items.len - 1;
+        const node = stack.items[top].node;
+        const next = stack.items[top].next;
+        if (next < succ.off[node + 1]) {
+            stack.items[top].next = next + 1;
+            const v = succ.items[next];
+            if (dfnum[v] == none_idx) {
+                dfnum[v] = count;
+                vertex[count] = v;
+                parent[v] = node;
+                count += 1;
+                try stack.append(allocator, .{ .node = v, .next = succ.off[v] });
+            }
+        } else {
+            _ = stack.pop();
+        }
+    }
+
+    for (0..count) |i| {
+        const w = vertex[i];
+        semi[w] = @intCast(i);
+        label[w] = w;
+    }
+
+    var path: std.ArrayList(u32) = .empty;
+    defer path.deinit(allocator);
+
+    var i: u32 = count;
+    while (i > 1) {
+        i -= 1;
+        const w = vertex[i];
+        for (pred.of(w)) |p| {
+            if (dfnum[p] == none_idx) continue;
+            var u = p;
+            if (ancestor[p] != none_idx) {
+                // Path compression toward the forest root, keeping the minimum-semi label.
+                path.clearRetainingCapacity();
+                var x = p;
+                while (ancestor[ancestor[x]] != none_idx) {
+                    try path.append(allocator, x);
+                    x = ancestor[x];
+                }
+                var k = path.items.len;
+                while (k > 0) {
+                    k -= 1;
+                    const y = path.items[k];
+                    const a = ancestor[y];
+                    if (semi[label[a]] < semi[label[y]]) label[y] = label[a];
+                    ancestor[y] = ancestor[a];
+                }
+                u = label[p];
+            }
+            if (semi[u] < semi[w]) semi[w] = semi[u];
+        }
+        ancestor[w] = parent[w];
+    }
+
+    idom[0] = 0;
+    for (1..count) |k| {
+        const w = vertex[k];
+        var x = parent[w];
+        while (dfnum[x] > semi[w]) x = idom[x];
+        idom[w] = x;
+    }
+    return idom;
+}
+
+/// Dominator tree in entry/exit numbering, answering dominance queries in O(1).
+const DomTree = struct {
+    pre: []u32 = &.{},
+    post: []u32 = &.{},
+
+    fn fromIdom(allocator: Allocator, idom: []const u32) Allocator.Error!DomTree {
+        const n = idom.len;
+        var edges: std.ArrayList([2]u32) = .empty;
+        defer edges.deinit(allocator);
+        for (1..n) |v| {
+            if (idom[v] != none_idx) try edges.append(allocator, .{ idom[v], @intCast(v) });
+        }
+        var children = try Csr.fromEdges(allocator, n, edges.items, 0);
+        defer children.deinit(allocator);
+
+        const pre = try allocator.alloc(u32, n);
+        errdefer allocator.free(pre);
+        const post = try allocator.alloc(u32, n);
+        errdefer allocator.free(post);
+        @memset(pre, none_idx);
+        @memset(post, none_idx);
+
+        const Frame = struct { node: u32, next: u32 };
+        var stack: std.ArrayList(Frame) = .empty;
+        defer stack.deinit(allocator);
+        var clock: u32 = 0;
+        pre[0] = clock;
+        clock += 1;
+        try stack.append(allocator, .{ .node = 0, .next = children.off[0] });
+        while (stack.items.len > 0) {
+            const top = stack.items.len - 1;
+            const node = stack.items[top].node;
+            const next = stack.items[top].next;
+            if (next < children.off[node + 1]) {
+                stack.items[top].next = next + 1;
+                const v = children.items[next];
+                pre[v] = clock;
+                clock += 1;
+                try stack.append(allocator, .{ .node = v, .next = children.off[v] });
+            } else {
+                post[node] = clock;
+                clock += 1;
+                _ = stack.pop();
+            }
+        }
+        return .{ .pre = pre, .post = post };
+    }
+
+    fn deinit(self: *DomTree, allocator: Allocator) void {
+        allocator.free(self.pre);
+        allocator.free(self.post);
+        self.* = .{};
+    }
+
+    fn strictlyDominates(self: *const DomTree, a: u32, b: u32) bool {
+        if (a == b) return false;
+        if (self.pre[a] == none_idx or self.pre[b] == none_idx) return false;
+        return self.pre[a] < self.pre[b] and self.post[b] < self.post[a];
+    }
+};
+
+/// Per-node mark set that is cleared in O(1) by bumping an epoch.
+const NodeMarks = struct {
+    stamp: []u32 = &.{},
+    epoch: u32 = 0,
+
+    /// Start a fresh, empty mark set over `n` nodes.
+    fn begin(self: *NodeMarks, allocator: Allocator, n: usize) Allocator.Error!void {
+        if (self.stamp.len != n) {
+            allocator.free(self.stamp);
+            self.stamp = &.{};
+            self.stamp = try allocator.alloc(u32, n);
+            @memset(self.stamp, 0);
+            self.epoch = 0;
+        }
+        if (self.epoch == std.math.maxInt(u32)) {
+            @memset(self.stamp, 0);
+            self.epoch = 0;
+        }
+        self.epoch += 1;
+    }
+
+    fn deinit(self: *NodeMarks, allocator: Allocator) void {
+        allocator.free(self.stamp);
+        self.* = .{};
+    }
+
+    fn has(self: *const NodeMarks, i: u32) bool {
+        return self.stamp[i] == self.epoch;
+    }
+
+    fn set(self: *NodeMarks, i: u32) void {
+        self.stamp[i] = self.epoch;
+    }
+};
+
+/// Per-procedure index from a local to the graph nodes that define it, or read it.
+const LocalIndex = struct {
+    pairs: []Pair = &.{},
+    ranges: std.AutoHashMap(u32, [2]u32),
+
+    const Pair = struct { local: u32, node: u32 };
+    const Kind = enum { defs, reads };
+
+    fn build(allocator: Allocator, store: *const LirStore, nodes: []const CFStmtId, kind: Kind) Allocator.Error!LocalIndex {
+        var list: std.ArrayList(Pair) = .empty;
+        defer list.deinit(allocator);
+        var failed = false;
+        const Collector = struct {
+            alloc: Allocator,
+            out: *std.ArrayList(Pair),
+            node: u32,
+            failed: *bool,
+            fn note(ctx: @This(), local: LocalId) void {
+                ctx.out.append(ctx.alloc, .{ .local = @backingInt(local), .node = ctx.node }) catch {
+                    ctx.failed.* = true;
+                };
+            }
+        };
+        for (nodes, 0..) |sid, i| {
+            const ctx = Collector{ .alloc = allocator, .out = &list, .node = @intCast(i), .failed = &failed };
+            switch (kind) {
+                .defs => BodyClone.forEachStmtDef(store, store.getCFStmt(sid), ctx, Collector.note),
+                .reads => BodyClone.forEachStmtRead(store, store.getCFStmt(sid), ctx, Collector.note),
+            }
+        }
+        if (failed) return error.OutOfMemory;
+
+        const lessThan = struct {
+            fn lt(_: void, a: Pair, b: Pair) bool {
+                if (a.local != b.local) return a.local < b.local;
+                return a.node < b.node;
+            }
+        }.lt;
+        std.mem.sort(Pair, list.items, {}, lessThan);
+
+        var ranges = std.AutoHashMap(u32, [2]u32).init(allocator);
+        errdefer ranges.deinit();
+        var start: usize = 0;
+        while (start < list.items.len) {
+            var end = start + 1;
+            while (end < list.items.len and list.items[end].local == list.items[start].local) end += 1;
+            try ranges.put(list.items[start].local, .{ @intCast(start), @intCast(end) });
+            start = end;
+        }
+        return .{ .pairs = try list.toOwnedSlice(allocator), .ranges = ranges };
+    }
+
+    fn deinit(self: *LocalIndex, allocator: Allocator) void {
+        allocator.free(self.pairs);
+        self.ranges.deinit();
+    }
+
+    fn nodesOf(self: *const LocalIndex, local: LocalId) []const Pair {
+        const range = self.ranges.get(@backingInt(local)) orelse return &.{};
+        return self.pairs[range[0]..range[1]];
+    }
+};
+
+/// What one statement establishes about the local it assigns.
+const FactValue = union(enum) {
+    /// The local is `list_len` of this list local.
+    len: LocalId,
+    /// The local is a copy of this local.
+    alias: LocalId,
+    /// The local is a list with the exact same length (and potentially same buffer)
+    /// as this list local (`list_map_prepare_reuse`, `list_set`, `list_set_in_place_unsafe`).
+    same_len_list: LocalId,
+    /// The local is this integer literal.
+    lit: i64,
+
+    fn local(self: FactValue) ?LocalId {
+        return switch (self) {
+            .len => |l| l,
+            .alias => |l| l,
+            .same_len_list => |l| l,
+            .lit => null,
+        };
+    }
+};
+
+const StmtFact = struct {
+    key: LocalId,
+    value: FactValue,
+};
+
+const LenPreservingEdge = struct {
+    target: LocalId,
+    source: LocalId,
+};
+
+/// If `stmt` produces a list (or local copy) whose length is guaranteed identical
+/// to `source`, returns `{ target, source }`. Every matching statement defines
+/// strictly one local (`target`).
+fn lengthPreservingSource(store: *const LirStore, stmt: LIR.CFStmt) ?LenPreservingEdge {
+    return switch (stmt) {
+        .set_local => |sl| .{ .target = sl.target, .source = sl.value },
+        .assign_ref => |ar| if (ar.op.kind == .local) .{ .target = ar.target, .source = ar.op.source } else null,
+        .assign_low_level => |ll| {
+            const args = store.getLocalSpan(ll.args);
+            if ((ll.op == .list_map_prepare_reuse or ll.op == .list_set or ll.op == .list_set_in_place_unsafe) and args.len >= 1) {
+                return .{ .target = ll.target, .source = GuardedList.at(args, 0) };
+            }
+            if (ll.op == .simd_store_16_in_place_unchecked and args.len == 3) {
+                return .{ .target = ll.target, .source = GuardedList.at(args, 1) };
+            }
+            return null;
+        },
+        .init_uninitialized,
+        .assign_literal,
+        .assign_call,
+        .assign_call_erased,
+        .assign_packed_erased_fn,
+        .assign_list,
+        .assign_struct,
+        .assign_tag,
+        .store_struct,
+        .store_tag,
+        .debug,
+        .expect,
+        .expect_err,
+        .dyn,
+        .runtime_error,
+        .comptime_exhaustiveness_failed,
+        .incref,
+        .decref,
+        .decref_if_initialized,
+        .free,
+        .arena_enter,
+        .arena_exit,
+        .switch_stmt,
+        .switch_initialized_payload,
+        .str_match,
+        .str_match_set,
+        .join,
+        .jump,
+        .ret,
+        .crash,
+        => null,
+    };
+}
+
+/// The fact a statement establishes, if it is one of the fact-producing forms.
+/// This is the definition of the fact language, shared by planner and certifier;
+/// which facts hold at a loop is decided by each of them with its own analysis.
+fn stmtFact(store: *const LirStore, stmt: LIR.CFStmt) ?StmtFact {
+    switch (stmt) {
+        .assign_low_level => |ll| {
+            const args = store.getLocalSpan(ll.args);
+            if (ll.op == .list_len and args.len == 1) {
+                return .{ .key = ll.target, .value = .{ .len = GuardedList.at(args, 0) } };
+            }
+            if ((ll.op == .list_map_prepare_reuse or ll.op == .list_set or ll.op == .list_set_in_place_unsafe) and args.len >= 1) {
+                return .{ .key = ll.target, .value = .{ .same_len_list = GuardedList.at(args, 0) } };
+            }
+            if (ll.op == .simd_store_16_in_place_unchecked and args.len == 3) {
+                return .{ .key = ll.target, .value = .{ .same_len_list = GuardedList.at(args, 1) } };
+            }
+            return null;
+        },
+        .assign_literal => |lit| {
+            if (lit.value == .i64_literal) {
+                return .{ .key = lit.target, .value = .{ .lit = lit.value.i64_literal.value } };
+            }
+            return null;
+        },
+        .assign_ref => |ar| {
+            if (ar.op.kind == .local) {
+                return .{ .key = ar.target, .value = .{ .alias = ar.op.source } };
+            }
+            return null;
+        },
+        .set_local => |sl| return .{ .key = sl.target, .value = .{ .alias = sl.value } },
+        .init_uninitialized,
+        .assign_call,
+        .assign_call_erased,
+        .assign_packed_erased_fn,
+        .assign_list,
+        .assign_struct,
+        .assign_tag,
+        .store_struct,
+        .store_tag,
+        .debug,
+        .expect,
+        .expect_err,
+        .dyn,
+        .runtime_error,
+        .comptime_exhaustiveness_failed,
+        .incref,
+        .decref,
+        .decref_if_initialized,
+        .free,
+        .arena_enter,
+        .arena_exit,
+        .switch_stmt,
+        .switch_initialized_payload,
+        .str_match,
+        .str_match_set,
+        .join,
+        .jump,
+        .ret,
+        .crash,
+        => return null,
+    }
+}
+
+/// The statements of one candidate loop, in the graph's node numbering.
+const LoopRegion = struct {
+    join_node: u32,
+    cond_stmt: CFStmtId,
+    header_switch: CFStmtId,
+    exit_head: CFStmtId,
+    /// Body statements in execution order, without the backedge jump.
+    body_stmts: []const CFStmtId,
+    backedge_jump: CFStmtId,
+    /// `join.remainder` up to and including the entry jump.
+    remainder_stmts: []const CFStmtId,
+};
+
+/// Planner-side per-procedure analysis state: the shared graph plus the
+/// dominator tree and the def/read indexes, each built lazily at most once.
+const PlanProc = struct {
+    allocator: Allocator,
+    store: *const LirStore,
+    graph: ProcGraph,
+    dom: ?DomTree = null,
+    defs: ?LocalIndex = null,
+    reads: ?LocalIndex = null,
+    mark_back: NodeMarks = .{},
+    mark_fwd: NodeMarks = .{},
+    queue: std.ArrayList(u32) = .empty,
+
+    fn init(allocator: Allocator, store: *const LirStore, root: CFStmtId) Allocator.Error!PlanProc {
+        return .{ .allocator = allocator, .store = store, .graph = try ProcGraph.init(allocator, store, root) };
+    }
+
+    fn deinit(self: *PlanProc) void {
+        if (self.dom) |*d| d.deinit(self.allocator);
+        if (self.defs) |*d| d.deinit(self.allocator);
+        if (self.reads) |*r| r.deinit(self.allocator);
+        self.mark_back.deinit(self.allocator);
+        self.mark_fwd.deinit(self.allocator);
+        self.queue.deinit(self.allocator);
+        self.graph.deinit(self.allocator);
+    }
+
+    fn ensureEdges(self: *PlanProc) Allocator.Error!void {
+        try self.graph.ensureEdges(self.allocator, self.store);
+    }
+
+    fn domTree(self: *PlanProc) Allocator.Error!*const DomTree {
+        if (self.dom == null) {
+            try self.ensureEdges();
+            const idom = try idomByRpoIntersection(self.allocator, self.graph.nodes.items.len, &self.graph.succ, &self.graph.pred);
+            defer self.allocator.free(idom);
+            self.dom = try DomTree.fromIdom(self.allocator, idom);
+        }
+        return &self.dom.?;
+    }
+
+    fn defIndex(self: *PlanProc) Allocator.Error!*const LocalIndex {
+        if (self.defs == null) {
+            self.defs = try LocalIndex.build(self.allocator, self.store, self.graph.nodes.items, .defs);
+        }
+        return &self.defs.?;
+    }
+
+    fn readIndex(self: *PlanProc) Allocator.Error!*const LocalIndex {
+        if (self.reads == null) {
+            self.reads = try LocalIndex.build(self.allocator, self.store, self.graph.nodes.items, .reads);
+        }
+        return &self.reads.?;
+    }
+
+    /// The fact about `key` that holds every time control reaches node `t`, if any.
+    ///
+    /// A fact produced by statement `d` holds at `t` when `d` strictly dominates `t`
+    /// and no statement on a `d`-free path from `d` to `t` (other than `t` itself)
+    /// redefines the fact's key or its source local. Only the nearest dominating
+    /// definition of `key` can qualify: any other dominating definition lies on such
+    /// a path and is itself a redefinition.
+    fn baseFact(self: *PlanProc, t: u32, key: LocalId) Allocator.Error!?FactValue {
+        const dom = try self.domTree();
+        const defs = try self.defIndex();
+        const key_defs = defs.nodesOf(key);
+
+        var nearest: u32 = none_idx;
+        for (key_defs) |p| {
+            if (!dom.strictlyDominates(p.node, t)) continue;
+            if (nearest == none_idx or dom.pre[p.node] > dom.pre[nearest]) nearest = p.node;
+        }
+        if (nearest == none_idx) return null;
+
+        const fact = stmtFact(self.store, self.store.getCFStmt(self.graph.nodes.items[nearest])) orelse return null;
+        if (fact.key != key) return null;
+        const val_defs: []const LocalIndex.Pair = if (fact.value.local()) |v| defs.nodesOf(v) else &.{};
+
+        var has_suspect = false;
+        for (key_defs) |p| {
+            if (p.node != nearest and p.node != t) has_suspect = true;
+        }
+        for (val_defs) |p| {
+            if (p.node != nearest and p.node != t) has_suspect = true;
+        }
+        if (!has_suspect) return fact.value;
+
+        try self.markBetween(nearest, t);
+        for (key_defs) |p| {
+            if (p.node != nearest and p.node != t and self.mark_fwd.has(p.node)) return null;
+        }
+        for (val_defs) |p| {
+            if (p.node != nearest and p.node != t and self.mark_fwd.has(p.node)) return null;
+        }
+        return fact.value;
+    }
+
+    /// Sets `mark_fwd` for exactly the nodes lying on a `d`-free path from a
+    /// successor of `d` to `t`.
+    fn markBetween(self: *PlanProc, d: u32, t: u32) Allocator.Error!void {
+        const n = self.graph.nodes.items.len;
+        try self.mark_back.begin(self.allocator, n);
+        try self.mark_fwd.begin(self.allocator, n);
+
+        self.queue.clearRetainingCapacity();
+        self.mark_back.set(t);
+        try self.queue.append(self.allocator, t);
+        while (self.queue.pop()) |u| {
+            for (self.graph.pred.of(u)) |p| {
+                if (p == d or self.mark_back.has(p)) continue;
+                self.mark_back.set(p);
+                try self.queue.append(self.allocator, p);
+            }
+        }
+
+        self.queue.clearRetainingCapacity();
+        for (self.graph.succ.of(d)) |v| {
+            if (v == d or !self.mark_back.has(v) or self.mark_fwd.has(v)) continue;
+            self.mark_fwd.set(v);
+            try self.queue.append(self.allocator, v);
+        }
+        while (self.queue.pop()) |u| {
+            for (self.graph.succ.of(u)) |v| {
+                if (v == d or !self.mark_back.has(v) or self.mark_fwd.has(v)) continue;
+                self.mark_fwd.set(v);
+                try self.queue.append(self.allocator, v);
+            }
+        }
+    }
+
+    /// Returns true if a statement that reads a local in `body_defs` can execute
+    /// after the loop exits and before the loop body redefines it.
+    ///
+    /// The scan walks everything reachable from the exit edge. Reaching the loop's
+    /// own join statement means the loop can be entered again (an enclosing loop's
+    /// backedge), so then the join's remainder must not read a body-defined local
+    /// either: after the SIMD prefix the scalar body may not have run at all.
+    fn exitRegionReadsAny(
+        self: *PlanProc,
+        region: *const LoopRegion,
+        body_defs: *const std.AutoHashMap(u32, usize),
+    ) Allocator.Error!bool {
+        if (try self.loopRegionIsSealed(region, body_defs)) return false;
+
+        const allocator = self.allocator;
+        const store = self.store;
+        const loop_join_stmt = self.graph.nodes.items[region.join_node];
+
+        var visited = std.AutoHashMap(u32, void).init(allocator);
+        defer visited.deinit();
+        var stack: std.ArrayList(CFStmtId) = .empty;
+        defer stack.deinit(allocator);
+
+        const ReadCheck = struct {
+            defs: *const std.AutoHashMap(u32, usize),
+            found: *bool,
+            fn note(ctx: @This(), read: LocalId) void {
+                if (ctx.defs.contains(@backingInt(read))) ctx.found.* = true;
+            }
+        };
+
+        var reentered = false;
+        try stack.append(allocator, region.exit_head);
+        while (stack.pop()) |sid| {
+            if (@backingInt(sid) == @backingInt(loop_join_stmt)) {
+                reentered = true;
+                continue;
+            }
+            if ((try visited.getOrPut(@backingInt(sid))).found_existing) continue;
+            const stmt = store.getCFStmt(sid);
+
+            var hit = false;
+            BodyClone.forEachStmtRead(store, stmt, ReadCheck{ .defs = body_defs, .found = &hit }, ReadCheck.note);
+            if (hit) return true;
+
+            if (stmt == .join) {
+                try stack.append(allocator, stmt.join.body);
+            }
+            if (stmt == .jump) {
+                if (self.graph.join_bodies.get(@backingInt(stmt.jump.target))) |jb| {
+                    try stack.append(allocator, jb);
+                }
+            }
+            const SuccCtx = struct {
+                alloc: Allocator,
+                st: *std.ArrayList(CFStmtId),
+                fn visit(ctx: @This(), succ: CFStmtId) Allocator.Error!void {
+                    try ctx.st.append(ctx.alloc, succ);
+                }
+            };
+            try BodyClone.forEachFlowSuccessor(store, stmt, SuccCtx{ .alloc = allocator, .st = &stack }, SuccCtx.visit);
+        }
+
+        if (reentered) {
+            for (region.remainder_stmts) |sid| {
+                var hit = false;
+                BodyClone.forEachStmtRead(store, store.getCFStmt(sid), ReadCheck{ .defs = body_defs, .found = &hit }, ReadCheck.note);
+                if (hit) return true;
+            }
+        }
+        return false;
+    }
+
+    /// Cheap sufficient condition for "nothing after the exit reads a body-defined
+    /// local": the loop's statements (header, body, backedge, remainder) can only be
+    /// entered through the loop's own join statement, and every reader of a
+    /// body-defined local is a header/body statement. Then the exit scan could never
+    /// reach a reader, so it is skipped. Anything else falls back to the full scan.
+    fn loopRegionIsSealed(
+        self: *PlanProc,
+        region: *const LoopRegion,
+        body_defs: *const std.AutoHashMap(u32, usize),
+    ) Allocator.Error!bool {
+        try self.ensureEdges();
+        const graph = &self.graph;
+
+        var loop_nodes = std.AutoHashMap(u32, void).init(self.allocator);
+        defer loop_nodes.deinit();
+        var all_nodes = std.AutoHashMap(u32, void).init(self.allocator);
+        defer all_nodes.deinit();
+
+        const cond_node = graph.indexOf(region.cond_stmt) orelse return false;
+        {
+            try loop_nodes.put(cond_node, {});
+            try loop_nodes.put(graph.indexOf(region.header_switch) orelse return false, {});
+            for (region.body_stmts) |sid| try loop_nodes.put(graph.indexOf(sid) orelse return false, {});
+            try loop_nodes.put(graph.indexOf(region.backedge_jump) orelse return false, {});
+            var it = loop_nodes.keyIterator();
+            while (it.next()) |k| try all_nodes.put(k.*, {});
+            for (region.remainder_stmts) |sid| try all_nodes.put(graph.indexOf(sid) orelse return false, {});
+        }
+        if (all_nodes.contains(graph.indexOf(region.exit_head) orelse return false)) return false;
+
+        var it = all_nodes.keyIterator();
+        while (it.next()) |k| {
+            const x = k.*;
+            for (graph.pred.of(x)) |p| {
+                if (p != region.join_node and !all_nodes.contains(p)) return false;
+            }
+            for (graph.join_owner.of(x)) |owner| {
+                if (owner != region.join_node or x != cond_node) return false;
+            }
+        }
+
+        const reads = try self.readIndex();
+        var defs_it = body_defs.keyIterator();
+        while (defs_it.next()) |raw| {
+            for (reads.nodesOf(@fromBackingInt(raw.*))) |p| {
+                if (!loop_nodes.contains(p.node)) return false;
+            }
+        }
+        return true;
+    }
+
+    /// Forward greatest-fixed-point Must-dataflow proving `len(list_local) == limit_local`
+    /// on entry to `target_node` across arbitrary joins, branches, and outer loops.
+    /// Exact Galois dual of `VerifyProc.certifiesMustHaveLen`.
+    fn provesMustHaveLen(
+        self: *PlanProc,
+        target_node: u32,
+        limit_local: LocalId,
+        list_local: LocalId,
+    ) Allocator.Error!bool {
+        try self.ensureEdges();
+        const graph = &self.graph;
+        const n = graph.nodes.items.len;
+        if (target_node == 0 or target_node >= n or !graph.live[target_node]) return false;
+
+        var domain = try buildLenDomain(self.allocator, self.store, graph, limit_local, list_local);
+        defer domain.deinit();
+        const words = domain.words;
+        const last_mask = domain.last_mask;
+
+        const in_bits = try self.allocator.alloc(u64, n * words);
+        defer self.allocator.free(in_bits);
+        const out_bits = try self.allocator.alloc(u64, n * words);
+        defer self.allocator.free(out_bits);
+        const tmp_in = try self.allocator.alloc(u64, words);
+        defer self.allocator.free(tmp_in);
+        const tmp_out = try self.allocator.alloc(u64, words);
+        defer self.allocator.free(tmp_out);
+        const in_queue = try self.allocator.alloc(bool, n);
+        defer self.allocator.free(in_queue);
+        @memset(in_queue, false);
+
+        var worklist: std.ArrayList(u32) = .empty;
+        defer worklist.deinit(self.allocator);
+
+        const limit_raw = @backingInt(limit_local);
+
+        const transferNode = struct {
+            fn apply(
+                store: *const LirStore,
+                stmt: LIR.CFStmt,
+                dom_map: *const std.AutoHashMap(u32, u32),
+                lim_raw: u32,
+                in_w: []const u64,
+                out_w: []u64,
+            ) void {
+                // Entering a `.join` binds a continuation and proceeds to `join.remainder`
+                // without mutating any local; join parameters are written strictly by `set_local`.
+                if (stmt == .join) {
+                    @memcpy(out_w, in_w);
+                    return;
+                }
+                if (stmtDefinesLocal(store, stmt, lim_raw)) {
+                    @memset(out_w, 0);
+                    if (stmt == .assign_low_level) {
+                        const ll = stmt.assign_low_level;
+                        const args = store.getLocalSpan(ll.args);
+                        if (ll.op == .list_len and args.len == 1 and @backingInt(ll.target) == lim_raw) {
+                            if (dom_map.get(@backingInt(GuardedList.at(args, 0)))) |bit| {
+                                out_w[bit / 64] |= @as(u64, 1) << @intCast(bit % 64);
+                            }
+                        }
+                    }
+                    return;
+                }
+                @memcpy(out_w, in_w);
+                var src_was_in = false;
+                const lp = lengthPreservingSource(store, stmt);
+                if (lp) |edge| {
+                    if (dom_map.get(@backingInt(edge.source))) |sbit| {
+                        src_was_in = (in_w[sbit / 64] & (@as(u64, 1) << @intCast(sbit % 64))) != 0;
+                    }
+                }
+                const KillCtx = struct {
+                    map: *const std.AutoHashMap(u32, u32),
+                    bits: []u64,
+                    fn note(ctx: @This(), def_local: LocalId) void {
+                        if (ctx.map.get(@backingInt(def_local))) |dbit| {
+                            ctx.bits[dbit / 64] &= ~(@as(u64, 1) << @intCast(dbit % 64));
+                        }
+                    }
+                };
+                BodyClone.forEachStmtDef(store, stmt, KillCtx{ .map = dom_map, .bits = out_w }, KillCtx.note);
+                if (lp) |edge| {
+                    if (src_was_in) {
+                        if (dom_map.get(@backingInt(edge.target))) |tbit| {
+                            out_w[tbit / 64] |= @as(u64, 1) << @intCast(tbit % 64);
+                        }
+                    }
+                }
+            }
+        }.apply;
+
+        // Entry node 0 starts empty; all other live nodes start at TOP (all K bits set).
+        @memset(in_bits[0..words], 0);
+        transferNode(self.store, self.store.getCFStmt(graph.nodes.items[0]), &domain.map, limit_raw, in_bits[0..words], out_bits[0..words]);
+        for (1..n) |u_usize| {
+            const u: u32 = @intCast(u_usize);
+            const in_slice = in_bits[u_usize * words .. (u_usize + 1) * words];
+            const out_slice = out_bits[u_usize * words .. (u_usize + 1) * words];
+            if (!graph.live[u]) {
+                @memset(in_slice, 0);
+                @memset(out_slice, 0);
+                continue;
+            }
+            @memset(in_slice, ~@as(u64, 0));
+            in_slice[words - 1] &= last_mask;
+            transferNode(self.store, self.store.getCFStmt(graph.nodes.items[u]), &domain.map, limit_raw, in_slice, out_slice);
+            in_queue[u] = true;
+            try worklist.append(self.allocator, u);
+        }
+
+        while (worklist.pop()) |v| {
+            in_queue[v] = false;
+            var has_live_pred = false;
+            @memset(tmp_in, ~@as(u64, 0));
+            tmp_in[words - 1] &= last_mask;
+            for (graph.pred.of(v)) |p| {
+                if (!graph.live[p]) continue;
+                has_live_pred = true;
+                const p_out = out_bits[@as(usize, p) * words .. (@as(usize, p) + 1) * words];
+                for (0..words) |w| tmp_in[w] &= p_out[w];
+            }
+            if (!has_live_pred) @memset(tmp_in, 0);
+
+            const v_in = in_bits[@as(usize, v) * words .. (@as(usize, v) + 1) * words];
+            if (std.mem.eql(u64, v_in, tmp_in)) continue;
+            @memcpy(v_in, tmp_in);
+
+            transferNode(self.store, self.store.getCFStmt(graph.nodes.items[v]), &domain.map, limit_raw, v_in, tmp_out);
+            const v_out = out_bits[@as(usize, v) * words .. (@as(usize, v) + 1) * words];
+            if (std.mem.eql(u64, v_out, tmp_out)) continue;
+            @memcpy(v_out, tmp_out);
+
+            for (graph.succ.of(v)) |s| {
+                if (s == 0 or !graph.live[s] or in_queue[s]) continue;
+                in_queue[s] = true;
+                try worklist.append(self.allocator, s);
+            }
+        }
+
+        return (in_bits[@as(usize, target_node) * words] & 1) != 0;
+    }
+};
+
+/// Certifier-side per-procedure analysis state. It shares the graph and index
+/// *data structures* with the planner but decides dominance (Semi-NCA instead of
+/// reverse-postorder intersection), fact validity (a backward scan of statements
+/// instead of forward/backward marking against definition lists) and post-exit
+/// liveness (backward from the readers instead of forward from the exit) with its
+/// own algorithms.
+const VerifyProc = struct {
+    allocator: Allocator,
+    store: *const LirStore,
+    graph: ProcGraph,
+    dom: ?DomTree = null,
+    defs: ?LocalIndex = null,
+    reads: ?LocalIndex = null,
+    seen: NodeMarks = .{},
+    stack: std.ArrayList(u32) = .empty,
+
+    fn init(allocator: Allocator, store: *const LirStore, root: CFStmtId) Allocator.Error!VerifyProc {
+        var graph = try ProcGraph.init(allocator, store, root);
+        errdefer graph.deinit(allocator);
+        try graph.ensureEdges(allocator, store);
+        return .{ .allocator = allocator, .store = store, .graph = graph };
+    }
+
+    fn deinit(self: *VerifyProc) void {
+        if (self.dom) |*d| d.deinit(self.allocator);
+        if (self.defs) |*d| d.deinit(self.allocator);
+        if (self.reads) |*r| r.deinit(self.allocator);
+        self.seen.deinit(self.allocator);
+        self.stack.deinit(self.allocator);
+        self.graph.deinit(self.allocator);
+    }
+
+    fn domTree(self: *VerifyProc) Allocator.Error!*const DomTree {
+        if (self.dom == null) {
+            const idom = try idomBySemiNca(self.allocator, self.graph.nodes.items.len, &self.graph.succ, &self.graph.pred);
+            defer self.allocator.free(idom);
+            self.dom = try DomTree.fromIdom(self.allocator, idom);
+        }
+        return &self.dom.?;
+    }
+
+    fn defIndex(self: *VerifyProc) Allocator.Error!*const LocalIndex {
+        if (self.defs == null) {
+            self.defs = try LocalIndex.build(self.allocator, self.store, self.graph.nodes.items, .defs);
+        }
+        return &self.defs.?;
+    }
+
+    fn readIndex(self: *VerifyProc) Allocator.Error!*const LocalIndex {
+        if (self.reads == null) {
+            self.reads = try LocalIndex.build(self.allocator, self.store, self.graph.nodes.items, .reads);
+        }
+        return &self.reads.?;
+    }
+
+    fn resetSeen(self: *VerifyProc) Allocator.Error!void {
+        try self.seen.begin(self.allocator, self.graph.nodes.items.len);
+        self.stack.clearRetainingCapacity();
+    }
+
+    /// The fact about `key` that holds every time control reaches node `t`, if any.
+    /// Every fact-producing definition of `key` is tried on its own merits.
+    fn baseFact(self: *VerifyProc, t: u32, key: LocalId) Allocator.Error!?FactValue {
+        const dom = try self.domTree();
+        const defs = try self.defIndex();
+        for (defs.nodesOf(key)) |p| {
+            const d = p.node;
+            if (d == t) continue;
+            const fact = stmtFact(self.store, self.store.getCFStmt(self.graph.nodes.items[d])) orelse continue;
+            if (fact.key != key) continue;
+            if (!dom.strictlyDominates(d, t)) continue;
+            if (try self.redefinedBetween(d, t, key, fact.value.local())) continue;
+            return fact.value;
+        }
+        return null;
+    }
+
+    /// True if a reachable statement other than `d` and `t`, from which `t` can be
+    /// reached without passing through `d`, defines `key` or `val`. Found by walking
+    /// predecessors from `t` and never stepping into `d`.
+    fn redefinedBetween(self: *VerifyProc, d: u32, t: u32, key: LocalId, val: ?LocalId) Allocator.Error!bool {
+        const defs = try self.defIndex();
+        var other_def = false;
+        for (defs.nodesOf(key)) |p| {
+            if (p.node != d and p.node != t) other_def = true;
+        }
+        if (val) |v| {
+            for (defs.nodesOf(v)) |p| {
+                if (p.node != d and p.node != t) other_def = true;
+            }
+        }
+        if (!other_def) return false;
+
+        try self.resetSeen();
+        self.seen.set(t);
+        try self.stack.append(self.allocator, t);
+        while (self.stack.pop()) |u| {
+            if (u != t) {
+                if (!self.graph.live[u]) continue;
+                // A `d`-free path from the root into `t` would contradict dominance.
+                if (u == 0) return true;
+                var hit = false;
+                const DefCheck = struct {
+                    key_raw: u32,
+                    val_raw: ?u32,
+                    hit: *bool,
+                    fn note(ctx: @This(), def_local: LocalId) void {
+                        const r = @backingInt(def_local);
+                        if (r == ctx.key_raw) ctx.hit.* = true;
+                        if (ctx.val_raw) |vr| {
+                            if (r == vr) ctx.hit.* = true;
+                        }
+                    }
+                };
+                BodyClone.forEachStmtDef(
+                    self.store,
+                    self.store.getCFStmt(self.graph.nodes.items[u]),
+                    DefCheck{ .key_raw = @backingInt(key), .val_raw = if (val) |v| @backingInt(v) else null, .hit = &hit },
+                    DefCheck.note,
+                );
+                if (hit) return true;
+            }
+            for (self.graph.pred.of(u)) |p| {
+                if (p == d or self.seen.has(p)) continue;
+                self.seen.set(p);
+                try self.stack.append(self.allocator, p);
+            }
+        }
+        return false;
+    }
+
+    /// True if a statement that reads a local in `body_defs` can execute after the
+    /// loop exits and before the loop body redefines it.
+    ///
+    /// Decided backward: start from every reader of a body-defined local and walk
+    /// the post-exit successor relation in reverse; the loop is unsafe exactly when
+    /// that walk arrives at the exit edge. The loop's own join statement is never
+    /// walked *through* (re-entering the loop runs the header and body, which
+    /// define before they read), but when the join's remainder itself reads a
+    /// body-defined local the join statement is a start node too, so a loop that
+    /// can be re-entered from its exit is rejected.
+    fn exitCanReachBodyDefReader(
+        self: *VerifyProc,
+        exit_node: u32,
+        join_node: u32,
+        remainder_stmts: []const CFStmtId,
+        body_defs: *const std.AutoHashMap(u32, usize),
+    ) Allocator.Error!bool {
+        const reads = try self.readIndex();
+        try self.resetSeen();
+
+        var defs_it = body_defs.keyIterator();
+        while (defs_it.next()) |raw| {
+            for (reads.nodesOf(@fromBackingInt(raw.*))) |p| {
+                if (p.node == join_node or self.seen.has(p.node)) continue;
+                self.seen.set(p.node);
+                try self.stack.append(self.allocator, p.node);
+            }
+        }
+        var remainder_reads = false;
+        for (remainder_stmts) |sid| {
+            const node = self.graph.indexOf(sid) orelse continue;
+            if (self.seen.has(node)) remainder_reads = true;
+        }
+        if (remainder_reads) {
+            self.seen.set(join_node);
+            try self.stack.append(self.allocator, join_node);
+        }
+
+        while (self.stack.pop()) |u| {
+            if (u == exit_node) return true;
+            for (self.graph.pred.of(u)) |p| {
+                if (p == join_node or self.seen.has(p)) continue;
+                self.seen.set(p);
+                try self.stack.append(self.allocator, p);
+            }
+            for (self.graph.join_owner.of(u)) |owner| {
+                if (owner == join_node or self.seen.has(owner)) continue;
+                self.seen.set(owner);
+                try self.stack.append(self.allocator, owner);
+            }
+        }
+        return false;
+    }
+
+    /// Independent backward least-fixed-point proof-obligation discharge certifying
+    /// `len(list_local) == limit_local` on entry to `target_node`.
+    /// Exact Galois adjoint of `PlanProc.provesMustHaveLen`.
+    fn certifiesMustHaveLen(
+        self: *VerifyProc,
+        target_node: u32,
+        limit_local: LocalId,
+        list_local: LocalId,
+    ) Allocator.Error!bool {
+        const graph = &self.graph;
+        const n = graph.nodes.items.len;
+        if (target_node == 0 or target_node >= n or !graph.live[target_node]) return false;
+
+        var domain = try buildLenDomain(self.allocator, self.store, graph, limit_local, list_local);
+        defer domain.deinit();
+        const words = domain.words;
+
+        const need_out = try self.allocator.alloc(u64, n * words);
+        defer self.allocator.free(need_out);
+        @memset(need_out, 0);
+        const need_in = try self.allocator.alloc(u64, words);
+        defer self.allocator.free(need_in);
+        const in_queue = try self.allocator.alloc(bool, n);
+        defer self.allocator.free(in_queue);
+        @memset(in_queue, false);
+
+        var worklist: std.ArrayList(u32) = .empty;
+        defer worklist.deinit(self.allocator);
+
+        for (graph.pred.of(target_node)) |p| {
+            if (!graph.live[p]) continue;
+            need_out[@as(usize, p) * words] |= 1;
+            if (!in_queue[p]) {
+                in_queue[p] = true;
+                try worklist.append(self.allocator, p);
+            }
+        }
+        if (worklist.items.len == 0) return false;
+
+        const limit_raw = @backingInt(limit_local);
+        while (worklist.pop()) |u| {
+            in_queue[u] = false;
+            const out_w = need_out[@as(usize, u) * words .. (@as(usize, u) + 1) * words];
+            const stmt = self.store.getCFStmt(graph.nodes.items[u]);
+
+            if (stmt == .join) {
+                @memcpy(need_in, out_w);
+            } else if (stmtDefinesLocal(self.store, stmt, limit_raw)) {
+                var allowed_bit: ?u32 = null;
+                if (stmt == .assign_low_level) {
+                    const ll = stmt.assign_low_level;
+                    const args = self.store.getLocalSpan(ll.args);
+                    if (ll.op == .list_len and args.len == 1 and @backingInt(ll.target) == limit_raw) {
+                        allowed_bit = domain.map.get(@backingInt(GuardedList.at(args, 0)));
+                    }
+                }
+                for (0..words) |w| {
+                    var rem = out_w[w];
+                    if (allowed_bit) |ab| {
+                        if (ab / 64 == w) rem &= ~(@as(u64, 1) << @intCast(ab % 64));
+                    }
+                    if (rem != 0) return false;
+                }
+                // All obligations on exit from `u` are discharged by `limit_local = list_len(src)`.
+                continue;
+            } else {
+                @memcpy(need_in, out_w);
+                if (lengthPreservingSource(self.store, stmt)) |edge| {
+                    if (domain.map.get(@backingInt(edge.target))) |tbit| {
+                        const tw = tbit / 64;
+                        const tm = @as(u64, 1) << @intCast(tbit % 64);
+                        if ((out_w[tw] & tm) != 0) {
+                            need_in[tw] &= ~tm;
+                            const sbit = domain.map.get(@backingInt(edge.source)) orelse return false;
+                            need_in[sbit / 64] |= @as(u64, 1) << @intCast(sbit % 64);
+                        }
+                    }
+                } else {
+                    var killed_needed = false;
+                    const KillCheck = struct {
+                        map: *const std.AutoHashMap(u32, u32),
+                        out_bits: []const u64,
+                        hit: *bool,
+                        fn note(ctx: @This(), def_local: LocalId) void {
+                            if (ctx.map.get(@backingInt(def_local))) |dbit| {
+                                if ((ctx.out_bits[dbit / 64] & (@as(u64, 1) << @intCast(dbit % 64))) != 0) {
+                                    ctx.hit.* = true;
+                                }
+                            }
+                        }
+                    };
+                    BodyClone.forEachStmtDef(
+                        self.store,
+                        stmt,
+                        KillCheck{ .map = &domain.map, .out_bits = out_w, .hit = &killed_needed },
+                        KillCheck.note,
+                    );
+                    if (killed_needed) return false;
+                }
+            }
+
+            var any_need = false;
+            for (need_in) |w| {
+                if (w != 0) {
+                    any_need = true;
+                    break;
+                }
+            }
+            if (!any_need) continue;
+            if (u == 0) return false;
+
+            for (graph.pred.of(u)) |p| {
+                if (!graph.live[p]) continue;
+                const p_out = need_out[@as(usize, p) * words .. (@as(usize, p) + 1) * words];
+                var changed = false;
+                for (0..words) |w| {
+                    const merged = p_out[w] | need_in[w];
+                    if (merged != p_out[w]) {
+                        p_out[w] = merged;
+                        changed = true;
+                    }
+                }
+                if (changed and !in_queue[p]) {
+                    in_queue[p] = true;
+                    try worklist.append(self.allocator, p);
+                }
+            }
+        }
+        return true;
+    }
+};
+
+const LenDomain = struct {
+    map: std.AutoHashMap(u32, u32),
+    words: usize,
+    last_mask: u64,
+
+    fn deinit(self: *LenDomain) void {
+        self.map.deinit();
+    }
+};
+
+fn buildLenDomain(
+    allocator: Allocator,
+    store: *const LirStore,
+    graph: *const ProcGraph,
+    limit_local: LocalId,
+    list_local: LocalId,
+) Allocator.Error!LenDomain {
+    var map = std.AutoHashMap(u32, u32).init(allocator);
+    errdefer map.deinit();
+    try map.put(@backingInt(list_local), 0);
+    var next_bit: u32 = 1;
+    const limit_raw = @backingInt(limit_local);
+
+    for (graph.nodes.items, 0..) |sid, idx| {
+        if (!graph.live[idx]) continue;
+        const stmt = store.getCFStmt(sid);
+        if (stmt == .assign_low_level) {
+            const ll = stmt.assign_low_level;
+            const args = store.getLocalSpan(ll.args);
+            if (ll.op == .list_len and args.len == 1 and @backingInt(ll.target) == limit_raw) {
+                const gop = try map.getOrPut(@backingInt(GuardedList.at(args, 0)));
+                if (!gop.found_existing) {
+                    gop.value_ptr.* = next_bit;
+                    next_bit += 1;
+                }
+            }
+        }
+        if (lengthPreservingSource(store, stmt)) |edge| {
+            for ([_]LocalId{ edge.target, edge.source }) |loc| {
+                const gop = try map.getOrPut(@backingInt(loc));
+                if (!gop.found_existing) {
+                    gop.value_ptr.* = next_bit;
+                    next_bit += 1;
+                }
+            }
+        }
+    }
+    const words = (next_bit + 63) / 64;
+    const rem = next_bit % 64;
+    const last_mask: u64 = if (rem == 0) ~@as(u64, 0) else (@as(u64, 1) << @intCast(rem)) - 1;
+    return .{ .map = map, .words = words, .last_mask = last_mask };
+}
+
+fn stmtDefinesLocal(store: *const LirStore, stmt: LIR.CFStmt, target_raw: u32) bool {
+    var hit = false;
+    const Ctx = struct {
+        needle: u32,
+        found: *bool,
+        fn note(ctx: @This(), def_local: LocalId) void {
+            if (@backingInt(def_local) == ctx.needle) ctx.found.* = true;
+        }
+    };
+    BodyClone.forEachStmtDef(store, stmt, Ctx{ .needle = target_raw, .found = &hit }, Ctx.note);
+    return hit;
+}
+
+const FactSource = union(enum) {
+    planner: *PlanProc,
+    verifier: *VerifyProc,
+};
+
+/// The facts known on entry to one loop: the dominating facts of the procedure
+/// (looked up on demand from `source`) overlaid with what the walk of the join's
+/// remainder kills and establishes.
+const FactView = struct {
+    source: FactSource,
+    target: u32,
+    len_over: std.AutoHashMap(u32, LocalId),
+    alias_over: std.AutoHashMap(u32, LocalId),
+    same_len_over: std.AutoHashMap(u32, LocalId),
+    lit_over: std.AutoHashMap(u32, i64),
+    /// Locals redefined by the remainder: no dominating fact keyed by one survives.
+    dead_keys: std.AutoHashMap(u32, void),
+    /// Locals redefined by the remainder: no dominating fact sourced from one survives.
+    dead_vals: std.AutoHashMap(u32, void),
+    cache: std.AutoHashMap(u32, ?FactValue),
+    allocator: Allocator,
+
+    fn init(allocator: Allocator, source: FactSource, target: u32) FactView {
         return .{
-            .len_of_list = std.AutoHashMap(u32, LocalId).init(allocator),
-            .alias_of = std.AutoHashMap(u32, LocalId).init(allocator),
-            .int_literals = std.AutoHashMap(u32, i64).init(allocator),
+            .source = source,
+            .target = target,
+            .len_over = std.AutoHashMap(u32, LocalId).init(allocator),
+            .alias_over = std.AutoHashMap(u32, LocalId).init(allocator),
+            .same_len_over = std.AutoHashMap(u32, LocalId).init(allocator),
+            .lit_over = std.AutoHashMap(u32, i64).init(allocator),
+            .dead_keys = std.AutoHashMap(u32, void).init(allocator),
+            .dead_vals = std.AutoHashMap(u32, void).init(allocator),
+            .cache = std.AutoHashMap(u32, ?FactValue).init(allocator),
+            .allocator = allocator,
         };
     }
 
-    fn deinit(self: *DomFacts) void {
-        self.len_of_list.deinit();
-        self.alias_of.deinit();
-        self.int_literals.deinit();
+    fn deinit(self: *FactView) void {
+        self.len_over.deinit();
+        self.alias_over.deinit();
+        self.same_len_over.deinit();
+        self.lit_over.deinit();
+        self.dead_keys.deinit();
+        self.dead_vals.deinit();
+        self.cache.deinit();
     }
 
-    /// Kill every fact referencing `local` as either key or value (redefinition invalidation).
-    fn killLocal(self: *DomFacts, allocator: Allocator, local: LocalId) Allocator.Error!void {
+    /// Kill every fact referencing `local` as either key or source (redefinition invalidation).
+    fn killLocal(self: *FactView, local: LocalId) Allocator.Error!void {
         const raw = @backingInt(local);
-        _ = self.len_of_list.remove(raw);
-        _ = self.alias_of.remove(raw);
-        _ = self.int_literals.remove(raw);
+        try self.dead_keys.put(raw, {});
+        try self.dead_vals.put(raw, {});
+        _ = self.len_over.remove(raw);
+        _ = self.alias_over.remove(raw);
+        _ = self.same_len_over.remove(raw);
+        _ = self.lit_over.remove(raw);
 
-        var dead_keys: std.ArrayList(u32) = .empty;
-        defer dead_keys.deinit(allocator);
-
+        var dead: std.ArrayList(u32) = .empty;
+        defer dead.deinit(self.allocator);
         {
-            var it = self.len_of_list.iterator();
+            var it = self.len_over.iterator();
             while (it.next()) |e| {
-                if (@backingInt(e.value_ptr.*) == raw) {
-                    try dead_keys.append(allocator, e.key_ptr.*);
-                }
+                if (@backingInt(e.value_ptr.*) == raw) try dead.append(self.allocator, e.key_ptr.*);
             }
-            for (dead_keys.items) |k| _ = self.len_of_list.remove(k);
+            for (dead.items) |k| _ = self.len_over.remove(k);
         }
-
-        dead_keys.clearRetainingCapacity();
+        dead.clearRetainingCapacity();
         {
-            var it = self.alias_of.iterator();
+            var it = self.alias_over.iterator();
             while (it.next()) |e| {
-                if (@backingInt(e.value_ptr.*) == raw) {
-                    try dead_keys.append(allocator, e.key_ptr.*);
-                }
+                if (@backingInt(e.value_ptr.*) == raw) try dead.append(self.allocator, e.key_ptr.*);
             }
-            for (dead_keys.items) |k| _ = self.alias_of.remove(k);
+            for (dead.items) |k| _ = self.alias_over.remove(k);
+        }
+        dead.clearRetainingCapacity();
+        {
+            var it = self.same_len_over.iterator();
+            while (it.next()) |e| {
+                if (@backingInt(e.value_ptr.*) == raw) try dead.append(self.allocator, e.key_ptr.*);
+            }
+            for (dead.items) |k| _ = self.same_len_over.remove(k);
         }
     }
 
-    fn resolveRoot(self: *const DomFacts, local: LocalId) LocalId {
-        var cur = local;
+    /// Record `key = list_len(list)`. `key` must have been killed first.
+    fn putLen(self: *FactView, key: LocalId, list: LocalId) Allocator.Error!void {
+        std.debug.assert(self.dead_keys.contains(@backingInt(key)));
+        try self.len_over.put(@backingInt(key), list);
+    }
+
+    /// Record `key = source`. `key` must have been killed first.
+    fn putAlias(self: *FactView, key: LocalId, source_local: LocalId) Allocator.Error!void {
+        std.debug.assert(self.dead_keys.contains(@backingInt(key)));
+        try self.alias_over.put(@backingInt(key), source_local);
+    }
+
+    /// Record `key = same_len_list(source)`. `key` must have been killed first.
+    fn putSameLenList(self: *FactView, key: LocalId, source_local: LocalId) Allocator.Error!void {
+        std.debug.assert(self.dead_keys.contains(@backingInt(key)));
+        try self.same_len_over.put(@backingInt(key), source_local);
+    }
+
+    /// Record `key = value`. `key` must have been killed first.
+    fn putLit(self: *FactView, key: LocalId, value: i64) Allocator.Error!void {
+        std.debug.assert(self.dead_keys.contains(@backingInt(key)));
+        try self.lit_over.put(@backingInt(key), value);
+    }
+
+    fn base(self: *FactView, key: LocalId) Allocator.Error!?FactValue {
+        const raw = @backingInt(key);
+        if (self.dead_keys.contains(raw)) return null;
+        const found: ?FactValue = if (self.cache.get(raw)) |cached| cached else blk: {
+            const computed = switch (self.source) {
+                .planner => |p| try p.baseFact(self.target, key),
+                .verifier => |v| try v.baseFact(self.target, key),
+            };
+            try self.cache.put(raw, computed);
+            break :blk computed;
+        };
+        const fact = found orelse return null;
+        if (fact.local()) |source_local| {
+            if (self.dead_vals.contains(@backingInt(source_local))) return null;
+        }
+        return fact;
+    }
+
+    fn lenOf(self: *FactView, key: LocalId) Allocator.Error!?LocalId {
+        if (self.len_over.get(@backingInt(key))) |list| return list;
+        const fact = (try self.base(key)) orelse return null;
+        return switch (fact) {
+            .len => |list| list,
+            .alias, .same_len_list, .lit => null,
+        };
+    }
+
+    fn aliasOf(self: *FactView, key: LocalId) Allocator.Error!?LocalId {
+        if (self.alias_over.get(@backingInt(key))) |source_local| return source_local;
+        const fact = (try self.base(key)) orelse return null;
+        return switch (fact) {
+            .alias => |source_local| source_local,
+            .len, .same_len_list, .lit => null,
+        };
+    }
+
+    fn sameLenOf(self: *FactView, key: LocalId) Allocator.Error!?LocalId {
+        if (self.same_len_over.get(@backingInt(key))) |source_local| return source_local;
+        const fact = (try self.base(key)) orelse return null;
+        return switch (fact) {
+            .same_len_list => |source_local| source_local,
+            .len, .alias, .lit => null,
+        };
+    }
+
+    fn litOf(self: *FactView, key: LocalId) Allocator.Error!?i64 {
+        const root = try self.resolveRoot(key);
+        if (self.lit_over.get(@backingInt(root))) |value| return value;
+        const fact = (try self.base(root)) orelse return null;
+        return switch (fact) {
+            .lit => |value| value,
+            .len, .alias, .same_len_list => null,
+        };
+    }
+
+    fn resolveRoot(self: *FactView, start: LocalId) Allocator.Error!LocalId {
+        var cur = start;
         var steps: u32 = 0;
         while (steps < 32) : (steps += 1) {
-            const next = self.alias_of.get(@backingInt(cur)) orelse break;
+            const next = (try self.aliasOf(cur)) orelse break;
             if (@backingInt(next) == @backingInt(cur)) break;
             cur = next;
         }
         return cur;
     }
 
-    fn provesLimitForList(self: *const DomFacts, limit_local: LocalId, list_local: LocalId) bool {
-        const list_root = self.resolveRoot(list_local);
-        var cur = limit_local;
+    fn resolveListRoot(self: *FactView, start: LocalId) Allocator.Error!LocalId {
+        var cur = start;
         var steps: u32 = 0;
         while (steps < 32) : (steps += 1) {
-            if (self.len_of_list.get(@backingInt(cur))) |measured_list| {
-                if (@backingInt(self.resolveRoot(measured_list)) == @backingInt(list_root)) {
-                    return true;
-                }
-            }
-            const next = self.alias_of.get(@backingInt(cur)) orelse break;
+            const next = (try self.aliasOf(cur)) orelse (try self.sameLenOf(cur)) orelse break;
             if (@backingInt(next) == @backingInt(cur)) break;
             cur = next;
         }
-        return false;
+        return cur;
+    }
+
+    fn provesLimitForList(
+        self: *FactView,
+        limit_local: LocalId,
+        list_local: LocalId,
+        entry_jump_node: u32,
+    ) Allocator.Error!bool {
+        const list_root = try self.resolveListRoot(list_local);
+        var cur = limit_local;
+        var steps: u32 = 0;
+        while (steps < 32) : (steps += 1) {
+            if (try self.lenOf(cur)) |measured_list| {
+                if (@backingInt(try self.resolveListRoot(measured_list)) == @backingInt(list_root)) {
+                    return true;
+                }
+            }
+            const next = (try self.aliasOf(cur)) orelse break;
+            if (@backingInt(next) == @backingInt(cur)) break;
+            cur = next;
+        }
+        const limit_root = try self.resolveRoot(limit_local);
+        return switch (self.source) {
+            .planner => |p| try p.provesMustHaveLen(entry_jump_node, limit_root, list_local),
+            .verifier => |v| try v.certifiesMustHaveLen(entry_jump_node, limit_root, list_local),
+        };
     }
 };
-
-/// Exact kill-aware CFG dominator fact collector from `proc_root` to `target_stmt`.
-///
-/// Works across arbitrary structured control flow (including `switch_stmt`, e.g.,
-/// `LoopAppendPromote`'s `list_owned_unique` guard, diamonds, and earlier loops):
-/// 1. Builds the reachable pre-target CFG (stopping outgoing edges at `target_stmt`).
-/// 2. Computes `can_reach_target` via backward BFS from `target_stmt`.
-/// 3. For each fact-producing statement `d` with `can_reach_target[d]`:
-///    - Proves strict dominance: `target_stmt` is unreachable from `proc_root` if `d` is removed.
-///    - Proves no intervening kill: no statement reachable from `succs(d)` inside
-///      `can_reach_target` (stopping at `target_stmt`) defines the fact's key or source local.
-fn collectKillAwareDomFacts(
-    allocator: Allocator,
-    store: *const LirStore,
-    proc_root: CFStmtId,
-    target_stmt: CFStmtId,
-    join_body_map: *const std.AutoHashMap(u32, CFStmtId),
-    facts: *DomFacts,
-) Allocator.Error!bool {
-    var nodes: std.ArrayList(CFStmtId) = .empty;
-    defer nodes.deinit(allocator);
-    var id_to_idx = std.AutoHashMap(u32, usize).init(allocator);
-    defer id_to_idx.deinit();
-
-    var work: std.ArrayList(CFStmtId) = .empty;
-    defer work.deinit(allocator);
-    try work.append(allocator, proc_root);
-
-    while (work.pop()) |sid| {
-        const gop = try id_to_idx.getOrPut(@backingInt(sid));
-        if (gop.found_existing) continue;
-        gop.value_ptr.* = nodes.items.len;
-        try nodes.append(allocator, sid);
-
-        const stmt = store.getCFStmt(sid);
-        if (stmt == .join) {
-            try work.append(allocator, stmt.join.body);
-        }
-        if (stmt == .jump) {
-            if (join_body_map.get(@backingInt(stmt.jump.target))) |jb| {
-                try work.append(allocator, jb);
-            }
-        }
-        const Ctx = struct {
-            alloc: Allocator,
-            wl: *std.ArrayList(CFStmtId),
-            fn visit(ctx: @This(), succ: CFStmtId) Allocator.Error!void {
-                try ctx.wl.append(ctx.alloc, succ);
-            }
-        };
-        try BodyClone.forEachFlowSuccessor(store, stmt, Ctx{ .alloc = allocator, .wl = &work }, Ctx.visit);
-    }
-
-    const target_idx = id_to_idx.get(@backingInt(target_stmt)) orelse return false;
-    const root_idx = id_to_idx.get(@backingInt(proc_root)) orelse return false;
-    const n = nodes.items.len;
-
-    const succs = try allocator.alloc(std.ArrayList(usize), n);
-    defer {
-        for (succs) |*s| s.deinit(allocator);
-        allocator.free(succs);
-    }
-    const preds = try allocator.alloc(std.ArrayList(usize), n);
-    defer {
-        for (preds) |*p| p.deinit(allocator);
-        allocator.free(preds);
-    }
-    for (0..n) |i| {
-        succs[i] = .empty;
-        preds[i] = .empty;
-    }
-
-    for (nodes.items, 0..) |sid, u| {
-        const stmt = store.getCFStmt(sid);
-        if (stmt == .jump) {
-            if (join_body_map.get(@backingInt(stmt.jump.target))) |jb| {
-                if (id_to_idx.get(@backingInt(jb))) |v| {
-                    try succs[u].append(allocator, v);
-                    try preds[v].append(allocator, u);
-                }
-            }
-        }
-        const EdgeCtx = struct {
-            alloc: Allocator,
-            u_idx: usize,
-            map: *const std.AutoHashMap(u32, usize),
-            s_arr: []std.ArrayList(usize),
-            p_arr: []std.ArrayList(usize),
-            fn visit(ctx: @This(), succ_sid: CFStmtId) Allocator.Error!void {
-                if (ctx.map.get(@backingInt(succ_sid))) |v| {
-                    try ctx.s_arr[ctx.u_idx].append(ctx.alloc, v);
-                    try ctx.p_arr[v].append(ctx.alloc, ctx.u_idx);
-                }
-            }
-        };
-        try BodyClone.forEachFlowSuccessor(
-            store,
-            stmt,
-            EdgeCtx{ .alloc = allocator, .u_idx = u, .map = &id_to_idx, .s_arr = succs, .p_arr = preds },
-            EdgeCtx.visit,
-        );
-    }
-
-    const can_reach_target = try allocator.alloc(bool, n);
-    defer allocator.free(can_reach_target);
-    const reaches_without_d = try allocator.alloc(bool, n);
-    defer allocator.free(reaches_without_d);
-    @memset(can_reach_target, false);
-    {
-        var q: std.ArrayList(usize) = .empty;
-        defer q.deinit(allocator);
-        can_reach_target[target_idx] = true;
-        try q.append(allocator, target_idx);
-        var head: usize = 0;
-        while (head < q.items.len) : (head += 1) {
-            const cur = q.items[head];
-            for (preds[cur].items) |p| {
-                if (!can_reach_target[p]) {
-                    can_reach_target[p] = true;
-                    try q.append(allocator, p);
-                }
-            }
-        }
-    }
-
-    const bfs_vis = try allocator.alloc(bool, n);
-    defer allocator.free(bfs_vis);
-    var bfs_q: std.ArrayList(usize) = .empty;
-    defer bfs_q.deinit(allocator);
-
-    for (nodes.items, 0..) |sid, d_idx| {
-        if (d_idx == target_idx or !can_reach_target[d_idx]) continue;
-
-        const stmt = store.getCFStmt(sid);
-        const FactKind = enum { none, list_len, alias, int_lit };
-        var fkind: FactKind = .none;
-        var fkey: LocalId = @fromBackingInt(0);
-        var fval_local: ?LocalId = null;
-        var fval_int: i64 = 0;
-
-        switch (stmt) {
-            .assign_low_level => |ll| {
-                const args = store.getLocalSpan(ll.args);
-                if (ll.op == .list_len and args.len == 1) {
-                    fkind = .list_len;
-                    fkey = ll.target;
-                    fval_local = GuardedList.at(args, 0);
-                }
-            },
-            .assign_literal => |lit| {
-                if (lit.value == .i64_literal) {
-                    fkind = .int_lit;
-                    fkey = lit.target;
-                    fval_int = lit.value.i64_literal.value;
-                }
-            },
-            .assign_ref => |ar| {
-                if (ar.op.kind == .local) {
-                    fkind = .alias;
-                    fkey = ar.target;
-                    fval_local = ar.op.source;
-                }
-            },
-            .set_local => |sl| {
-                fkind = .alias;
-                fkey = sl.target;
-                fval_local = sl.value;
-            },
-            .init_uninitialized,
-            .assign_call,
-            .assign_call_erased,
-            .assign_packed_erased_fn,
-            .assign_list,
-            .assign_struct,
-            .assign_tag,
-            .store_struct,
-            .store_tag,
-            .debug,
-            .expect,
-            .expect_err,
-            .dyn,
-            .runtime_error,
-            .comptime_exhaustiveness_failed,
-            .incref,
-            .decref,
-            .decref_if_initialized,
-            .free,
-            .arena_enter,
-            .arena_exit,
-            .switch_stmt,
-            .switch_initialized_payload,
-            .str_match,
-            .str_match_set,
-            .join,
-            .jump,
-            .ret,
-            .crash,
-            => {},
-        }
-        if (fkind == .none) continue;
-
-        // 1) Prove strict dominance: removing `d_idx` disconnects `root_idx` from `target_idx`.
-        @memset(bfs_vis, false);
-        bfs_q.clearRetainingCapacity();
-        if (root_idx != d_idx) {
-            bfs_vis[root_idx] = true;
-            try bfs_q.append(allocator, root_idx);
-        }
-        var dom_broken = false;
-        var qh: usize = 0;
-        while (qh < bfs_q.items.len) : (qh += 1) {
-            const u = bfs_q.items[qh];
-            if (u == target_idx) {
-                dom_broken = true;
-                break;
-            }
-            for (succs[u].items) |v| {
-                if (v == d_idx or bfs_vis[v]) continue;
-                bfs_vis[v] = true;
-                try bfs_q.append(allocator, v);
-            }
-        }
-        if (dom_broken) continue;
-
-        // 2) Prove no intervening kill on ANY `d_idx`-free path from `succs[d_idx]` to `target_idx`
-        //    over the FULL CFG (including outer-loop backedges past `target_idx`).
-        @memset(reaches_without_d, false);
-        bfs_q.clearRetainingCapacity();
-        reaches_without_d[target_idx] = true;
-        try bfs_q.append(allocator, target_idx);
-        qh = 0;
-        while (qh < bfs_q.items.len) : (qh += 1) {
-            const cur = bfs_q.items[qh];
-            for (preds[cur].items) |p| {
-                if (p == d_idx or reaches_without_d[p]) continue;
-                reaches_without_d[p] = true;
-                try bfs_q.append(allocator, p);
-            }
-        }
-
-        @memset(bfs_vis, false);
-        bfs_q.clearRetainingCapacity();
-        for (succs[d_idx].items) |v| {
-            if (v != d_idx and reaches_without_d[v] and !bfs_vis[v]) {
-                bfs_vis[v] = true;
-                try bfs_q.append(allocator, v);
-            }
-        }
-        var killed = false;
-        qh = 0;
-        while (qh < bfs_q.items.len and !killed) : (qh += 1) {
-            const u = bfs_q.items[qh];
-            if (u != target_idx) {
-                const KillCheck = struct {
-                    key_raw: u32,
-                    val_raw: ?u32,
-                    hit: *bool,
-                    fn note(ctx: @This(), def_local: LocalId) void {
-                        const r = @backingInt(def_local);
-                        if (r == ctx.key_raw) {
-                            ctx.hit.* = true;
-                        } else if (ctx.val_raw) |vr| {
-                            if (r == vr) ctx.hit.* = true;
-                        }
-                    }
-                };
-                BodyClone.forEachStmtDef(
-                    store,
-                    store.getCFStmt(nodes.items[u]),
-                    KillCheck{
-                        .key_raw = @backingInt(fkey),
-                        .val_raw = if (fval_local) |vl| @backingInt(vl) else null,
-                        .hit = &killed,
-                    },
-                    KillCheck.note,
-                );
-                if (killed) break;
-            }
-            for (succs[u].items) |v| {
-                if (v != d_idx and reaches_without_d[v] and !bfs_vis[v]) {
-                    bfs_vis[v] = true;
-                    try bfs_q.append(allocator, v);
-                }
-            }
-        }
-        if (killed) continue;
-
-        switch (fkind) {
-            .list_len => try facts.len_of_list.put(@backingInt(fkey), fval_local.?),
-            .alias => try facts.alias_of.put(@backingInt(fkey), fval_local.?),
-            .int_lit => try facts.int_literals.put(@backingInt(fkey), fval_int),
-            .none => unreachable, // guarded by `if (fkind == .none) continue` above
-        }
-    }
-
-    return true;
-}
-
-/// Returns true if any statement reachable from `exit_head` (without re-entering
-/// `loop_join_stmt` on an enclosing outer loop backedge) reads a local in `body_defs`.
-fn exitRegionReadsAny(
-    allocator: Allocator,
-    store: *const LirStore,
-    exit_head: CFStmtId,
-    loop_join_stmt: CFStmtId,
-    join_body_map: *const std.AutoHashMap(u32, CFStmtId),
-    body_defs: *const std.AutoHashMap(u32, void),
-) Allocator.Error!bool {
-    var visited = std.AutoHashMap(u32, void).init(allocator);
-    defer visited.deinit();
-    var stack: std.ArrayList(CFStmtId) = .empty;
-    defer stack.deinit(allocator);
-
-    try stack.append(allocator, exit_head);
-    while (stack.pop()) |sid| {
-        if (@backingInt(sid) == @backingInt(loop_join_stmt)) continue;
-        if ((try visited.getOrPut(@backingInt(sid))).found_existing) continue;
-        const stmt = store.getCFStmt(sid);
-
-        var hit = false;
-        const ReadCheck = struct {
-            defs: *const std.AutoHashMap(u32, void),
-            found: *bool,
-            fn note(ctx: @This(), local: LocalId) void {
-                if (ctx.defs.contains(@backingInt(local))) {
-                    ctx.found.* = true;
-                }
-            }
-        };
-        BodyClone.forEachStmtRead(store, stmt, ReadCheck{ .defs = body_defs, .found = &hit }, ReadCheck.note);
-        if (hit) return true;
-
-        if (stmt == .join) {
-            try stack.append(allocator, stmt.join.body);
-        }
-        if (stmt == .jump) {
-            if (join_body_map.get(@backingInt(stmt.jump.target))) |jb| {
-                try stack.append(allocator, jb);
-            }
-        }
-        const SuccCtx = struct {
-            alloc: Allocator,
-            st: *std.ArrayList(CFStmtId),
-            fn visit(ctx: @This(), succ: CFStmtId) Allocator.Error!void {
-                try ctx.st.append(ctx.alloc, succ);
-            }
-        };
-        try BodyClone.forEachFlowSuccessor(store, stmt, SuccCtx{ .alloc = allocator, .st = &stack }, SuccCtx.visit);
-    }
-    return false;
-}
 
 fn isSupportedStepOp(op: LowLevel) bool {
     return op == .num_int_add_proven_cannot_overflow or
@@ -1012,20 +2254,58 @@ fn recognizeCountedLoop(
     store: *const LirStore,
     layouts: *const layout_mod.Store,
     proc_id: LirProcSpecId,
-    proc_root: CFStmtId,
+    plan_proc: *PlanProc,
     join_stmt: CFStmtId,
-    jump_counts: *const std.AutoHashMap(u32, u32),
-    join_body_map: *const std.AutoHashMap(u32, CFStmtId),
 ) Allocator.Error!?VectorLoopCandidate {
     const jstmt = store.getCFStmt(join_stmt);
     if (jstmt != .join) return null;
     const j = jstmt.join;
 
-    const total_jumps = jump_counts.get(@backingInt(j.id)) orelse return null;
+    // Cheap, purely local rejections first: nothing below this block may run for
+    // a join whose header is not `cond = iv < limit; switch cond { one branch }`.
+    const total_jumps = plan_proc.graph.jump_counts.get(@backingInt(j.id)) orelse return null;
     if (total_jumps != 2) return null;
 
     const params_span = store.getLocalSpan(j.params);
     if (params_span.len == 0) return null;
+
+    const cond_stmt = j.body;
+    const cond_cf = store.getCFStmt(cond_stmt);
+    if (cond_cf != .assign_low_level) return null;
+    const cond_ll = cond_cf.assign_low_level;
+    if (cond_ll.op != .num_is_lt) return null;
+    const cond_args = store.getLocalSpan(cond_ll.args);
+    if (cond_args.len != 2) return null;
+    const iv_local = GuardedList.at(cond_args, 0);
+    const limit_local = GuardedList.at(cond_args, 1);
+    // The header switch tests `cond` as a boolean, and nothing else may be typed
+    // into it: a `cond` with an element layout could be consumed by the body as
+    // a "loop-invariant" operand even though the header reassigns it every trip.
+    if (store.getLocal(cond_ll.target).layout_idx != .bool) return null;
+
+    const header_switch_id = cond_ll.next;
+    const header_switch_cf = store.getCFStmt(header_switch_id);
+    if (header_switch_cf != .switch_stmt) return null;
+    const sw = header_switch_cf.switch_stmt;
+    if (@backingInt(sw.cond) != @backingInt(cond_ll.target)) return null;
+    const branches = store.getCFSwitchBranches(sw.branches);
+    if (branches.len != 1) return null;
+    const br0 = GuardedList.at(branches, 0);
+
+    var true_is_branch = false;
+    var body_head: CFStmtId = undefined;
+    var exit_head: CFStmtId = undefined;
+    if (br0.value == 1) {
+        true_is_branch = true;
+        body_head = br0.body;
+        exit_head = sw.default_branch;
+    } else if (br0.value == 0) {
+        true_is_branch = false;
+        body_head = sw.default_branch;
+        exit_head = br0.body;
+    } else {
+        return null;
+    }
 
     var param_set = std.AutoHashMap(u32, u32).init(allocator);
     defer param_set.deinit();
@@ -1036,11 +2316,19 @@ fn recognizeCountedLoop(
         gop.value_ptr.* = @intCast(idx);
     }
 
-    var dom = DomFacts.init(allocator);
+    const iv_idx = param_set.get(@backingInt(iv_local)) orelse return null;
+    if (param_set.contains(@backingInt(limit_local))) return null;
+    if (ElemKind.fromScalarLayout(layouts, store.getLocal(iv_local).layout_idx) != .u64) return null;
+    if (ElemKind.fromScalarLayout(layouts, store.getLocal(limit_local).layout_idx) != .u64) return null;
+
+    // Facts that hold on entry to this join. Dominating facts are looked up on
+    // demand, so no procedure-wide analysis runs unless the loop needs one.
+    const join_node = plan_proc.graph.indexOf(join_stmt) orelse return null;
+    var dom = FactView.init(allocator, .{ .planner = plan_proc }, join_node);
     defer dom.deinit();
-    if (!try collectKillAwareDomFacts(allocator, store, proc_root, join_stmt, join_body_map, &dom)) {
-        return null;
-    }
+
+    var remainder_stmts: std.ArrayList(CFStmtId) = .empty;
+    defer remainder_stmts.deinit(allocator);
 
     var param_inits = try allocator.alloc(?LocalId, params_span.len);
     defer allocator.free(param_inits);
@@ -1055,26 +2343,31 @@ fn recognizeCountedLoop(
         var steps: u32 = 0;
         while (steps < 256) : (steps += 1) {
             const s = store.getCFStmt(cur);
+            try remainder_stmts.append(allocator, cur);
             switch (s) {
                 .set_local => |sl| {
                     // Only join parameter initialization is permitted in `j.remainder`.
                     const pidx = param_set.get(@backingInt(sl.target)) orelse return null;
                     if (param_inits[pidx] != null) return null;
                     // Forbid setting a param from another join param that may already have been written.
-                    if (param_set.contains(@backingInt(sl.value))) return null;
+                    if (param_set.contains(@backingInt(sl.value)) and @backingInt(sl.value) != @backingInt(sl.target)) {
+                        return null;
+                    }
                     param_inits[pidx] = sl.value;
                     try captured_inits.put(@backingInt(sl.value), {});
-                    try dom.killLocal(allocator, sl.target);
-                    try dom.alias_of.put(@backingInt(sl.target), sl.value);
+                    if (@backingInt(sl.value) != @backingInt(sl.target)) {
+                        try dom.killLocal(sl.target);
+                        try dom.putAlias(sl.target, sl.value);
+                    }
                     cur = sl.next;
                 },
                 .assign_literal => |lit| {
                     if (param_set.contains(@backingInt(lit.target)) or captured_inits.contains(@backingInt(lit.target))) {
                         return null;
                     }
-                    try dom.killLocal(allocator, lit.target);
+                    try dom.killLocal(lit.target);
                     if (lit.value == .i64_literal) {
-                        try dom.int_literals.put(@backingInt(lit.target), lit.value.i64_literal.value);
+                        try dom.putLit(lit.target, lit.value.i64_literal.value);
                     }
                     cur = lit.next;
                 },
@@ -1083,9 +2376,11 @@ fn recognizeCountedLoop(
                         return null;
                     }
                     const args = store.getLocalSpan(ll.args);
-                    try dom.killLocal(allocator, ll.target);
+                    try dom.killLocal(ll.target);
                     if (ll.op == .list_len and args.len == 1) {
-                        try dom.len_of_list.put(@backingInt(ll.target), GuardedList.at(args, 0));
+                        try dom.putLen(ll.target, GuardedList.at(args, 0));
+                    } else if (lengthPreservingSource(store, s)) |edge| {
+                        try dom.putSameLenList(edge.target, edge.source);
                     }
                     cur = ll.next;
                 },
@@ -1093,9 +2388,9 @@ fn recognizeCountedLoop(
                     if (param_set.contains(@backingInt(ar.target)) or captured_inits.contains(@backingInt(ar.target))) {
                         return null;
                     }
-                    try dom.killLocal(allocator, ar.target);
+                    try dom.killLocal(ar.target);
                     if (ar.op.kind == .local) {
-                        try dom.alias_of.put(@backingInt(ar.target), ar.op.source);
+                        try dom.putAlias(ar.target, ar.op.source);
                     }
                     cur = ar.next;
                 },
@@ -1142,48 +2437,10 @@ fn recognizeCountedLoop(
     defer if (concrete_inits_owned) |slice| allocator.free(slice);
     const concrete_inits = concrete_inits_owned.?;
     for (param_inits, 0..) |maybe_init, idx| {
-        concrete_inits[idx] = maybe_init orelse return null;
+        concrete_inits[idx] = maybe_init orelse GuardedList.at(params_span, idx);
     }
 
-    const cond_stmt = j.body;
-    const cond_cf = store.getCFStmt(cond_stmt);
-    if (cond_cf != .assign_low_level) return null;
-    const cond_ll = cond_cf.assign_low_level;
-    if (cond_ll.op != .num_is_lt) return null;
-    const cond_args = store.getLocalSpan(cond_ll.args);
-    if (cond_args.len != 2) return null;
-    const iv_local = GuardedList.at(cond_args, 0);
-    const limit_local = GuardedList.at(cond_args, 1);
-
-    const iv_idx = param_set.get(@backingInt(iv_local)) orelse return null;
-    if (param_set.contains(@backingInt(limit_local))) return null;
-    if (ElemKind.fromScalarLayout(layouts, store.getLocal(iv_local).layout_idx) != .u64) return null;
-    if (ElemKind.fromScalarLayout(layouts, store.getLocal(limit_local).layout_idx) != .u64) return null;
     if (ElemKind.fromScalarLayout(layouts, store.getLocal(concrete_inits[iv_idx]).layout_idx) != .u64) return null;
-
-    const header_switch_id = cond_ll.next;
-    const header_switch_cf = store.getCFStmt(header_switch_id);
-    if (header_switch_cf != .switch_stmt) return null;
-    const sw = header_switch_cf.switch_stmt;
-    if (@backingInt(sw.cond) != @backingInt(cond_ll.target)) return null;
-    const branches = store.getCFSwitchBranches(sw.branches);
-    if (branches.len != 1) return null;
-    const br0 = GuardedList.at(branches, 0);
-
-    var true_is_branch = false;
-    var body_head: CFStmtId = undefined;
-    var exit_head: CFStmtId = undefined;
-    if (br0.value == 1) {
-        true_is_branch = true;
-        body_head = br0.body;
-        exit_head = sw.default_branch;
-    } else if (br0.value == 0) {
-        true_is_branch = false;
-        body_head = sw.default_branch;
-        exit_head = br0.body;
-    } else {
-        return null;
-    }
 
     // Collect straight-line body statements in execution order up to backedge jump.
     var body_stmts: std.ArrayList(CFStmtId) = .empty;
@@ -1295,8 +2552,6 @@ fn recognizeCountedLoop(
                 .decref,
                 .decref_if_initialized,
                 .free,
-                .arena_enter,
-                .arena_exit,
                 .switch_stmt,
                 .switch_initialized_payload,
                 .str_match,
@@ -1304,16 +2559,16 @@ fn recognizeCountedLoop(
                 .join,
                 .ret,
                 .crash,
+                .arena_enter,
+                .arena_exit,
                 => return null,
             }
         }
     }
     const backedge_jump_id = backedge_jump orelse return null;
 
-    for (param_next) |maybe_next| {
-        if (maybe_next == null) return null;
-    }
-    const step_result_local = param_next[iv_idx].?;
+    const step_result_local = param_next[iv_idx] orelse return null;
+    if (@backingInt(step_result_local) == @backingInt(iv_local)) return null;
     if (ElemKind.fromScalarLayout(layouts, store.getLocal(step_result_local).layout_idx) != .u64) {
         return null;
     }
@@ -1346,7 +2601,7 @@ fn recognizeCountedLoop(
         const lit_v = if (all_body_defs.get(@backingInt(one_candidate))) |def_pos| blk: {
             if (def_pos >= pos) return null;
             break :blk body_literals.get(@backingInt(one_candidate)) orelse return null;
-        } else dom.int_literals.get(@backingInt(one_candidate)) orelse return null;
+        } else (try dom.litOf(one_candidate)) orelse return null;
 
         if (lit_v != 1) return null;
         step_stmt_id = sid;
@@ -1434,8 +2689,10 @@ fn recognizeCountedLoop(
                 .set_local => |sl| {
                     const pidx = param_set.get(@backingInt(sl.target)).?;
                     param_clobbered[pidx] = true;
-                    // Forbid setting a join param directly to another join param.
-                    if (param_set.contains(@backingInt(sl.value))) return null;
+                    // Forbid setting a join param directly to a different join param.
+                    if (param_set.contains(@backingInt(sl.value)) and @backingInt(sl.value) != @backingInt(sl.target)) {
+                        return null;
+                    }
                 },
                 .init_uninitialized,
                 .assign_call,
@@ -1456,8 +2713,6 @@ fn recognizeCountedLoop(
                 .decref,
                 .decref_if_initialized,
                 .free,
-                .arena_enter,
-                .arena_exit,
                 .switch_stmt,
                 .switch_initialized_payload,
                 .str_match,
@@ -1466,6 +2721,8 @@ fn recognizeCountedLoop(
                 .jump,
                 .ret,
                 .crash,
+                .arena_enter,
+                .arena_exit,
                 => return null,
             }
             _ = pos;
@@ -1474,14 +2731,25 @@ fn recognizeCountedLoop(
         if (step_stmt_pos >= param_set_pos[iv_idx].?) return null;
     }
 
+    // A loop in a join body nothing jumps to never runs; it is not worth a plan,
+    // and dominance has no meaning for it.
+    try plan_proc.ensureEdges();
+    if (!plan_proc.graph.live[join_node]) return null;
+
     // Reject if ANY body-defined local (including `step_result_local` and `step_one_local`)
-    // is live-out and read anywhere reachable from `exit_head` (P0-5).
+    // is live-out and read anywhere reachable from `exit_head` (P0-5), or by this
+    // join's own remainder when the loop can be entered again after it exits.
     {
-        var body_def_keys = std.AutoHashMap(u32, void).init(allocator);
-        defer body_def_keys.deinit();
-        var dit = all_body_defs.keyIterator();
-        while (dit.next()) |kp| try body_def_keys.put(kp.*, {});
-        if (try exitRegionReadsAny(allocator, store, exit_head, join_stmt, join_body_map, &body_def_keys)) {
+        const region = LoopRegion{
+            .join_node = join_node,
+            .cond_stmt = cond_stmt,
+            .header_switch = header_switch_id,
+            .exit_head = exit_head,
+            .body_stmts = body_stmts.items,
+            .backedge_jump = backedge_jump_id,
+            .remainder_stmts = remainder_stmts.items,
+        };
+        if (try plan_proc.exitRegionReadsAny(&region, &all_body_defs)) {
             return null;
         }
     }
@@ -1511,6 +2779,11 @@ fn recognizeCountedLoop(
     for (0..params_span.len) |idx| {
         if (idx == iv_idx) continue;
         const p = GuardedList.at(params_span, idx);
+        const is_invariant = param_next[idx] == null or @backingInt(param_next[idx].?) == @backingInt(p);
+        if (is_invariant) {
+            param_handled[idx] = true;
+            continue;
+        }
         const p_lay = store.getLocal(p).layout_idx;
         if (ElemKind.fromListLayout(layouts, p_lay) != null) {
             try dst_param_set.put(@backingInt(p), @intCast(idx));
@@ -1804,16 +3077,16 @@ fn recognizeCountedLoop(
 
     // Non-aliasing checks between destination lists and load/other-store lists.
     for (stores.items) |st_slot| {
-        const dst_root = dom.resolveRoot(st_slot.param_local);
+        const dst_root = try dom.resolveListRoot(st_slot.param_local);
         for (loads.items) |ld| {
             if (@backingInt(ld.list_local) == @backingInt(st_slot.param_local)) continue;
-            if (@backingInt(dom.resolveRoot(ld.list_local)) == @backingInt(dst_root)) {
+            if (@backingInt(try dom.resolveListRoot(ld.list_local)) == @backingInt(dst_root)) {
                 return null;
             }
         }
         for (stores.items) |other_st| {
             if (other_st.param_index == st_slot.param_index) continue;
-            if (@backingInt(dom.resolveRoot(other_st.param_local)) == @backingInt(dst_root)) {
+            if (@backingInt(try dom.resolveListRoot(other_st.param_local)) == @backingInt(dst_root)) {
                 return null;
             }
         }
@@ -1832,17 +3105,18 @@ fn recognizeCountedLoop(
     }
 
     // Prove bounds for every load list and every store list directly through
-    // kill-aware dominator facts (respecting `dom.killLocal` on `j.remainder`).
+    // kill-aware dominator facts (and Must-dataflow across joins/branches when needed).
+    const entry_jump_node = plan_proc.graph.indexOf(entry_jump_id) orelse return null;
     var proven_in_bounds = true;
     for (loads.items) |ld| {
-        if (!dom.provesLimitForList(limit_local, ld.list_local)) {
+        if (!try dom.provesLimitForList(limit_local, ld.list_local, entry_jump_node)) {
             proven_in_bounds = false;
             break;
         }
     }
     if (proven_in_bounds) {
         for (stores.items) |st_slot| {
-            if (!dom.provesLimitForList(limit_local, st_slot.param_local)) {
+            if (!try dom.provesLimitForList(limit_local, st_slot.param_local, entry_jump_node)) {
                 proven_in_bounds = false;
                 break;
             }
@@ -1859,7 +3133,14 @@ fn recognizeCountedLoop(
     else
         .int_reduction;
 
-    var can_rewrite_now = (loop_kind == .int_reduction or loop_kind == .int_elemwise_map) and
+    const is_guarded_unsigned_add_red = loop_kind == .int_checked_guarded and
+        overflow_mode == .checked_add and
+        stores.items.len == 0 and
+        reductions.items.len > 0 and
+        ek.isUnsignedInt();
+    var can_rewrite_now = (loop_kind == .int_reduction or
+        loop_kind == .int_elemwise_map or
+        is_guarded_unsigned_add_red) and
         ek.toVectorLayoutIdx() != null;
     if (can_rewrite_now and loads.items.len > 0 and !ek.canEmitSimdLoadNow()) {
         can_rewrite_now = false;
@@ -1931,14 +3212,17 @@ fn mergeOverflowMode(a: OverflowMode, b: OverflowMode) OverflowMode {
     return .checked_mixed;
 }
 
-/// Genuinely independent structural certifier for a `Plan`.
+/// Structural certifier for a `Plan`.
 ///
-/// Re-verifies every candidate directly from `LirStore` and `layout.Store`
-/// without calling any analysis helper from `analyzeProc` or `recognizeCountedLoop`.
-/// Independently computes kill-aware dominator facts, re-derives every body op,
-/// load, store, reduction, `param_inits`, exit-region liveness, bounds proof,
-/// non-aliasing, overflow mode, loop kind, and rewrite eligibility, and asserts
-/// exact field-by-field structural equality against `plan`.
+/// Re-verifies every candidate directly from `LirStore` and `layout.Store`:
+/// re-derives every body op, load, store, reduction, `param_inits`, exit-region
+/// liveness, bounds proof, non-aliasing, overflow mode, loop kind, and rewrite
+/// eligibility, and asserts exact field-by-field structural equality against
+/// `plan`. It does not call `recognizeCountedLoop`. The per-procedure graph,
+/// the fact definition and the remainder overlay are shared with the planner;
+/// dominance, fact survival and post-exit liveness are decided by `VerifyProc`
+/// with algorithms different from the planner's `PlanProc`. One `VerifyProc`
+/// is built per procedure named by the plan and reused by all its candidates.
 pub fn verifyPlan(
     allocator: Allocator,
     store: *const LirStore,
@@ -1949,6 +3233,8 @@ pub fn verifyPlan(
     defer seen_joins.deinit();
     var seen_entries = std.AutoHashMap(u64, void).init(allocator);
     defer seen_entries.deinit();
+    var procs = VerifyProcCache.init(allocator, store);
+    defer procs.deinit();
 
     for (plan.candidates) |cand| {
         const join_key = (@as(u64, @backingInt(cand.proc)) << 32) | @as(u64, @backingInt(cand.join_stmt));
@@ -1956,9 +3242,39 @@ pub fn verifyPlan(
         const entry_key = (@as(u64, @backingInt(cand.proc)) << 32) | @as(u64, @backingInt(cand.entry_jump));
         if ((try seen_entries.getOrPut(entry_key)).found_existing) return error.DuplicateCandidate;
 
-        try verifyCandidateIndependent(allocator, store, layouts, &cand);
+        try verifyCandidateIndependent(allocator, store, layouts, &procs, &cand);
     }
 }
+
+/// The certifier's per-procedure analyses, one per procedure named by the plan.
+const VerifyProcCache = struct {
+    allocator: Allocator,
+    store: *const LirStore,
+    by_proc: std.AutoHashMap(u32, *VerifyProc),
+
+    fn init(allocator: Allocator, store: *const LirStore) VerifyProcCache {
+        return .{ .allocator = allocator, .store = store, .by_proc = std.AutoHashMap(u32, *VerifyProc).init(allocator) };
+    }
+
+    fn deinit(self: *VerifyProcCache) void {
+        var it = self.by_proc.valueIterator();
+        while (it.next()) |vp| {
+            vp.*.deinit();
+            self.allocator.destroy(vp.*);
+        }
+        self.by_proc.deinit();
+    }
+
+    fn get(self: *VerifyProcCache, proc: LirProcSpecId, root: CFStmtId) Allocator.Error!*VerifyProc {
+        if (self.by_proc.get(@backingInt(proc))) |existing| return existing;
+        const vp = try self.allocator.create(VerifyProc);
+        errdefer self.allocator.destroy(vp);
+        vp.* = try VerifyProc.init(self.allocator, self.store, root);
+        errdefer vp.deinit();
+        try self.by_proc.put(@backingInt(proc), vp);
+        return vp;
+    }
+};
 
 fn literalValueEqual(a: ?LIR.LiteralValue, b: ?LIR.LiteralValue) bool {
     if (a == null and b == null) return true;
@@ -1993,6 +3309,7 @@ fn verifyCandidateIndependent(
     allocator: Allocator,
     store: *const LirStore,
     layouts: *const layout_mod.Store,
+    procs: *VerifyProcCache,
     cand: *const VectorLoopCandidate,
 ) (Allocator.Error || VerifyError)!void {
     if (@backingInt(cand.proc) >= store.getProcSpecs().len) return error.InvalidProcBody;
@@ -2068,37 +3385,12 @@ fn verifyCandidateIndependent(
     }
     if (cand.lanes != cand.elem_kind.lanes()) return error.ElemKindOrLaneMismatch;
 
-    // 1) Independent procedure CFG walk: verify reachability, join map, and exact 2 jumps to `j.id`.
-    var proc_join_bodies = std.AutoHashMap(u32, CFStmtId).init(allocator);
-    defer proc_join_bodies.deinit();
-    var seen_proc = std.AutoHashMap(u32, void).init(allocator);
-    defer seen_proc.deinit();
-    var pstack: std.ArrayList(CFStmtId) = .empty;
-    defer pstack.deinit(allocator);
-    try pstack.append(allocator, root);
-    var target_jumps: u32 = 0;
-    var found_join_stmt = false;
-    while (pstack.pop()) |sid| {
-        if ((try seen_proc.getOrPut(@backingInt(sid))).found_existing) continue;
-        if (@backingInt(sid) == @backingInt(cand.join_stmt)) found_join_stmt = true;
-        const cf = store.getCFStmt(sid);
-        if (cf == .join) {
-            try proc_join_bodies.put(@backingInt(cf.join.id), cf.join.body);
-            try pstack.append(allocator, cf.join.body);
-        }
-        if (cf == .jump and @backingInt(cf.jump.target) == @backingInt(j.id)) {
-            target_jumps += 1;
-        }
-        const Visit = struct {
-            alloc: Allocator,
-            st: *std.ArrayList(CFStmtId),
-            fn visit(ctx: @This(), succ: CFStmtId) Allocator.Error!void {
-                try ctx.st.append(ctx.alloc, succ);
-            }
-        };
-        try BodyClone.forEachFlowSuccessor(store, cf, Visit{ .alloc = allocator, .st = &pstack }, Visit.visit);
-    }
-    if (!found_join_stmt) return error.InvalidJoinStmt;
+    // 1) Procedure CFG, built once per procedure and shared by every candidate of
+    //    the plan: the join is a statement of this procedure and exactly two jumps
+    //    target `j.id`.
+    const vp = try procs.get(cand.proc, root);
+    const join_node = vp.graph.indexOf(cand.join_stmt) orelse return error.InvalidJoinStmt;
+    const target_jumps = vp.graph.jump_counts.get(@backingInt(j.id)) orelse 0;
     if (target_jumps != 2) return error.NonSingleEntryOrBackedge;
 
     // 2) Verify header condition and switch structure.
@@ -2112,6 +3404,9 @@ fn verifyCandidateIndependent(
     {
         return error.InvalidConditionStmt;
     }
+    // `cond` must be a boolean and nothing else: with an element layout the body
+    // could consume it as an invariant operand although the header rewrites it.
+    if (store.getLocal(c_cf.assign_low_level.target).layout_idx != .bool) return error.InvalidConditionStmt;
     if (@backingInt(c_cf.assign_low_level.next) != @backingInt(cand.header_switch)) return error.InvalidHeaderSwitch;
     const sw_cf = store.getCFStmt(cand.header_switch);
     if (sw_cf != .switch_stmt) return error.InvalidHeaderSwitch;
@@ -2136,312 +3431,15 @@ fn verifyCandidateIndependent(
         }
     }
 
-    // 3) Independent kill-aware dominator facts to `cand.join_stmt` via iterative
-    //    dominator-set fixpoint over the pre-join subgraph (distinct algorithm from `analyzeProc`).
-    var len_map = std.AutoHashMap(u32, LocalId).init(allocator);
-    defer len_map.deinit();
-    var alias_map = std.AutoHashMap(u32, LocalId).init(allocator);
-    defer alias_map.deinit();
-    var lit_map = std.AutoHashMap(u32, i64).init(allocator);
-    defer lit_map.deinit();
-
-    {
-        var pre_nodes: std.ArrayList(CFStmtId) = .empty;
-        defer pre_nodes.deinit(allocator);
-        var pre_idx = std.AutoHashMap(u32, usize).init(allocator);
-        defer pre_idx.deinit();
-        var wl: std.ArrayList(CFStmtId) = .empty;
-        defer wl.deinit(allocator);
-        try wl.append(allocator, root);
-        while (wl.pop()) |sid| {
-            const gop = try pre_idx.getOrPut(@backingInt(sid));
-            if (gop.found_existing) continue;
-            gop.value_ptr.* = pre_nodes.items.len;
-            try pre_nodes.append(allocator, sid);
-            const cf = store.getCFStmt(sid);
-            if (cf == .join) {
-                try wl.append(allocator, cf.join.body);
-            }
-            if (cf == .jump) {
-                if (proc_join_bodies.get(@backingInt(cf.jump.target))) |jb| {
-                    try wl.append(allocator, jb);
-                }
-            }
-            const S = struct {
-                alloc: Allocator,
-                q: *std.ArrayList(CFStmtId),
-                fn visit(ctx: @This(), s: CFStmtId) Allocator.Error!void {
-                    try ctx.q.append(ctx.alloc, s);
-                }
-            };
-            try BodyClone.forEachFlowSuccessor(store, cf, S{ .alloc = allocator, .q = &wl }, S.visit);
-        }
-        const t_i = pre_idx.get(@backingInt(cand.join_stmt)) orelse return error.InvalidJoinStmt;
-        const r_i = pre_idx.get(@backingInt(root)) orelse return error.InvalidProcBody;
-        const n = pre_nodes.items.len;
-
-        const adj = try allocator.alloc(std.ArrayList(usize), n);
-        defer {
-            for (adj) |*a| a.deinit(allocator);
-            allocator.free(adj);
-        }
-        const radj = try allocator.alloc(std.ArrayList(usize), n);
-        defer {
-            for (radj) |*a| a.deinit(allocator);
-            allocator.free(radj);
-        }
-        for (0..n) |i| {
-            adj[i] = .empty;
-            radj[i] = .empty;
-        }
-        for (pre_nodes.items, 0..) |sid, u| {
-            const cf = store.getCFStmt(sid);
-            if (cf == .jump) {
-                if (proc_join_bodies.get(@backingInt(cf.jump.target))) |jb| {
-                    if (pre_idx.get(@backingInt(jb))) |v| {
-                        try adj[u].append(allocator, v);
-                        try radj[v].append(allocator, u);
-                    }
-                }
-            }
-            const E = struct {
-                alloc: Allocator,
-                u: usize,
-                m: *const std.AutoHashMap(u32, usize),
-                a: []std.ArrayList(usize),
-                ra: []std.ArrayList(usize),
-                fn visit(ctx: @This(), s: CFStmtId) Allocator.Error!void {
-                    if (ctx.m.get(@backingInt(s))) |v| {
-                        try ctx.a[ctx.u].append(ctx.alloc, v);
-                        try ctx.ra[v].append(ctx.alloc, ctx.u);
-                    }
-                }
-            };
-            try BodyClone.forEachFlowSuccessor(
-                store,
-                cf,
-                E{ .alloc = allocator, .u = u, .m = &pre_idx, .a = adj, .ra = radj },
-                E.visit,
-            );
-        }
-
-        // Iterative bitset dominator fixpoint: dom[r_i] = {r_i}, dom[u] = {u} U (inter_{p in radj[u]} dom[p]).
-        const words = (n + 63) / 64;
-        const dom_bits = try allocator.alloc(u64, n * words);
-        defer allocator.free(dom_bits);
-        @memset(dom_bits, ~@as(u64, 0));
-        // Clear root row, set only r_i.
-        @memset(dom_bits[r_i * words .. (r_i + 1) * words], 0);
-        dom_bits[r_i * words + (r_i / 64)] = @as(u64, 1) << @intCast(r_i % 64);
-
-        const tmp_row = try allocator.alloc(u64, words);
-        defer allocator.free(tmp_row);
-
-        var changed = true;
-        while (changed) {
-            changed = false;
-            for (0..n) |u| {
-                if (u == r_i) continue;
-                if (radj[u].items.len == 0) continue;
-                @memset(tmp_row, ~@as(u64, 0));
-                for (radj[u].items) |p| {
-                    const p_off = p * words;
-                    for (0..words) |w| {
-                        tmp_row[w] &= dom_bits[p_off + w];
-                    }
-                }
-                tmp_row[u / 64] |= @as(u64, 1) << @intCast(u % 64);
-                const u_off = u * words;
-                for (0..words) |w| {
-                    if (dom_bits[u_off + w] != tmp_row[w]) {
-                        dom_bits[u_off + w] = tmp_row[w];
-                        changed = true;
-                    }
-                }
-            }
-        }
-
-        // Compute `reaches_t` via reverse DFS from `t_i`.
-        const reaches_t = try allocator.alloc(bool, n);
-        defer allocator.free(reaches_t);
-        @memset(reaches_t, false);
-        var stk: std.ArrayList(usize) = .empty;
-        defer stk.deinit(allocator);
-        reaches_t[t_i] = true;
-        try stk.append(allocator, t_i);
-        while (stk.pop()) |u| {
-            for (radj[u].items) |p| {
-                if (!reaches_t[p]) {
-                    reaches_t[p] = true;
-                    try stk.append(allocator, p);
-                }
-            }
-        }
-
-        const kvis = try allocator.alloc(bool, n);
-        defer allocator.free(kvis);
-
-        // Extract unkilled facts from strict dominators of `t_i`.
-        for (0..n) |d| {
-            if (d == t_i) continue;
-            if ((dom_bits[t_i * words + (d / 64)] & (@as(u64, 1) << @intCast(d % 64))) == 0) continue;
-
-            const cf = store.getCFStmt(pre_nodes.items[d]);
-            const FK = enum { none, len, alias, lit };
-            var fk: FK = .none;
-            var fk_key: LocalId = @fromBackingInt(0);
-            var fk_val: ?LocalId = null;
-            var fk_lit: i64 = 0;
-            switch (cf) {
-                .assign_low_level => |ll| {
-                    const args = store.getLocalSpan(ll.args);
-                    if (ll.op == .list_len and args.len == 1) {
-                        fk = .len;
-                        fk_key = ll.target;
-                        fk_val = GuardedList.at(args, 0);
-                    }
-                },
-                .assign_literal => |lit| {
-                    if (lit.value == .i64_literal) {
-                        fk = .lit;
-                        fk_key = lit.target;
-                        fk_lit = lit.value.i64_literal.value;
-                    }
-                },
-                .assign_ref => |ar| {
-                    if (ar.op.kind == .local) {
-                        fk = .alias;
-                        fk_key = ar.target;
-                        fk_val = ar.op.source;
-                    }
-                },
-                .set_local => |sl| {
-                    fk = .alias;
-                    fk_key = sl.target;
-                    fk_val = sl.value;
-                },
-                .init_uninitialized,
-                .assign_call,
-                .assign_call_erased,
-                .assign_packed_erased_fn,
-                .assign_list,
-                .assign_struct,
-                .assign_tag,
-                .store_struct,
-                .store_tag,
-                .debug,
-                .expect,
-                .expect_err,
-                .dyn,
-                .runtime_error,
-                .comptime_exhaustiveness_failed,
-                .incref,
-                .decref,
-                .decref_if_initialized,
-                .free,
-                .arena_enter,
-                .arena_exit,
-                .switch_stmt,
-                .switch_initialized_payload,
-                .str_match,
-                .str_match_set,
-                .join,
-                .jump,
-                .ret,
-                .crash,
-                => {},
-            }
-            if (fk == .none) continue;
-
-            // Kill check along every `d`-free path from `adj[d]` to `t_i` over the FULL CFG.
-            @memset(reaches_t, false);
-            stk.clearRetainingCapacity();
-            reaches_t[t_i] = true;
-            try stk.append(allocator, t_i);
-            while (stk.pop()) |u| {
-                for (radj[u].items) |p| {
-                    if (p == d or reaches_t[p]) continue;
-                    reaches_t[p] = true;
-                    try stk.append(allocator, p);
-                }
-            }
-
-            @memset(kvis, false);
-            stk.clearRetainingCapacity();
-            for (adj[d].items) |v| {
-                if (v != d and reaches_t[v] and !kvis[v]) {
-                    kvis[v] = true;
-                    try stk.append(allocator, v);
-                }
-            }
-            var killed = false;
-            while (stk.pop()) |u| {
-                if (u != t_i) {
-                    const KC = struct {
-                        k: u32,
-                        v: ?u32,
-                        hit: *bool,
-                        fn note(ctx: @This(), dl: LocalId) void {
-                            const r = @backingInt(dl);
-                            if (r == ctx.k) ctx.hit.* = true;
-                            if (ctx.v) |vr| {
-                                if (r == vr) ctx.hit.* = true;
-                            }
-                        }
-                    };
-                    BodyClone.forEachStmtDef(
-                        store,
-                        store.getCFStmt(pre_nodes.items[u]),
-                        KC{ .k = @backingInt(fk_key), .v = if (fk_val) |vl| @backingInt(vl) else null, .hit = &killed },
-                        KC.note,
-                    );
-                    if (killed) break;
-                }
-                for (adj[u].items) |v| {
-                    if (v != d and reaches_t[v] and !kvis[v]) {
-                        kvis[v] = true;
-                        try stk.append(allocator, v);
-                    }
-                }
-            }
-            if (killed) continue;
-
-            switch (fk) {
-                .len => try len_map.put(@backingInt(fk_key), fk_val.?),
-                .alias => try alias_map.put(@backingInt(fk_key), fk_val.?),
-                .lit => try lit_map.put(@backingInt(fk_key), fk_lit),
-                .none => unreachable, // guarded by `if (fk == .none) continue` above
-            }
-        }
-    }
-
-    const killMapLocal = struct {
-        fn kill(
-            alloc: Allocator,
-            lm: *std.AutoHashMap(u32, LocalId),
-            am: *std.AutoHashMap(u32, LocalId),
-            ltm: *std.AutoHashMap(u32, i64),
-            l: LocalId,
-        ) Allocator.Error!void {
-            const raw = @backingInt(l);
-            _ = lm.remove(raw);
-            _ = am.remove(raw);
-            _ = ltm.remove(raw);
-            var dead: std.ArrayList(u32) = .empty;
-            defer dead.deinit(alloc);
-            var it1 = lm.iterator();
-            while (it1.next()) |e| {
-                if (@backingInt(e.value_ptr.*) == raw) try dead.append(alloc, e.key_ptr.*);
-            }
-            for (dead.items) |k| _ = lm.remove(k);
-            dead.clearRetainingCapacity();
-            var it2 = am.iterator();
-            while (it2.next()) |e| {
-                if (@backingInt(e.value_ptr.*) == raw) try dead.append(alloc, e.key_ptr.*);
-            }
-            for (dead.items) |k| _ = am.remove(k);
-        }
-    }.kill;
+    // 3) Facts holding on entry to `cand.join_stmt`: dominating facts come from the
+    //    certifier's own per-procedure analysis (Semi-NCA dominators, backward
+    //    redefinition scan), looked up on demand; the walk of `j.remainder` below
+    //    overlays what the remainder kills and establishes.
+    if (!vp.graph.live[join_node]) return error.InvalidJoinStmt;
+    var facts = FactView.init(allocator, .{ .verifier = vp }, join_node);
+    defer facts.deinit();
+    var v_remainder: std.ArrayList(CFStmtId) = .empty;
+    defer v_remainder.deinit(allocator);
 
     // 4) Independently walk `j.remainder` to `cand.entry_jump`, verifying `param_inits` & kills.
     const derived_inits = try allocator.alloc(?LocalId, params.len);
@@ -2455,24 +3453,29 @@ fn verifyCandidateIndependent(
         var step: u32 = 0;
         while (step < 256) : (step += 1) {
             const cf = store.getCFStmt(cur);
+            try v_remainder.append(allocator, cur);
             switch (cf) {
                 .set_local => |sl| {
                     const pidx = p_idx_map.get(@backingInt(sl.target)) orelse return error.NonSingleEntryOrBackedge;
                     if (derived_inits[pidx] != null) return error.NonSingleEntryOrBackedge;
-                    if (p_idx_map.contains(@backingInt(sl.value))) return error.NonSingleEntryOrBackedge;
+                    if (p_idx_map.contains(@backingInt(sl.value)) and @backingInt(sl.value) != @backingInt(sl.target)) {
+                        return error.NonSingleEntryOrBackedge;
+                    }
                     derived_inits[pidx] = sl.value;
                     try v_captured_inits.put(@backingInt(sl.value), {});
-                    try killMapLocal(allocator, &len_map, &alias_map, &lit_map, sl.target);
-                    try alias_map.put(@backingInt(sl.target), sl.value);
+                    if (@backingInt(sl.value) != @backingInt(sl.target)) {
+                        try facts.killLocal(sl.target);
+                        try facts.putAlias(sl.target, sl.value);
+                    }
                     cur = sl.next;
                 },
                 .assign_literal => |lit| {
                     if (p_idx_map.contains(@backingInt(lit.target)) or v_captured_inits.contains(@backingInt(lit.target))) {
                         return error.NonSingleEntryOrBackedge;
                     }
-                    try killMapLocal(allocator, &len_map, &alias_map, &lit_map, lit.target);
+                    try facts.killLocal(lit.target);
                     if (lit.value == .i64_literal) {
-                        try lit_map.put(@backingInt(lit.target), lit.value.i64_literal.value);
+                        try facts.putLit(lit.target, lit.value.i64_literal.value);
                     }
                     cur = lit.next;
                 },
@@ -2481,9 +3484,11 @@ fn verifyCandidateIndependent(
                         return error.NonSingleEntryOrBackedge;
                     }
                     const args = store.getLocalSpan(ll.args);
-                    try killMapLocal(allocator, &len_map, &alias_map, &lit_map, ll.target);
+                    try facts.killLocal(ll.target);
                     if (ll.op == .list_len and args.len == 1) {
-                        try len_map.put(@backingInt(ll.target), GuardedList.at(args, 0));
+                        try facts.putLen(ll.target, GuardedList.at(args, 0));
+                    } else if (lengthPreservingSource(store, cf)) |edge| {
+                        try facts.putSameLenList(edge.target, edge.source);
                     }
                     cur = ll.next;
                 },
@@ -2491,8 +3496,8 @@ fn verifyCandidateIndependent(
                     if (p_idx_map.contains(@backingInt(ar.target)) or v_captured_inits.contains(@backingInt(ar.target))) {
                         return error.NonSingleEntryOrBackedge;
                     }
-                    try killMapLocal(allocator, &len_map, &alias_map, &lit_map, ar.target);
-                    if (ar.op.kind == .local) try alias_map.put(@backingInt(ar.target), ar.op.source);
+                    try facts.killLocal(ar.target);
+                    if (ar.op.kind == .local) try facts.putAlias(ar.target, ar.op.source);
                     cur = ar.next;
                 },
                 .jump => |jp| {
@@ -2541,7 +3546,7 @@ fn verifyCandidateIndependent(
     var init_set = std.AutoHashMap(u32, void).init(allocator);
     defer init_set.deinit();
     for (derived_inits, 0..) |maybe_init, idx| {
-        const di = maybe_init orelse return error.NonSingleEntryOrBackedge;
+        const di = maybe_init orelse GuardedList.at(params, idx);
         if (@backingInt(di) != @backingInt(cand.param_inits[idx])) return error.PlanMetadataMismatch;
         try init_set.put(@backingInt(di), {});
     }
@@ -2618,7 +3623,9 @@ fn verifyCandidateIndependent(
                 .set_local => |sl| {
                     const pidx = p_idx_map.get(@backingInt(sl.target)) orelse return error.InvalidBodyStatement;
                     if (param_next[pidx] != null) return error.InvalidBodyStatement;
-                    if (p_idx_map.contains(@backingInt(sl.value))) return error.InvalidBodyStatement;
+                    if (p_idx_map.contains(@backingInt(sl.value)) and @backingInt(sl.value) != @backingInt(sl.target)) {
+                        return error.InvalidBodyStatement;
+                    }
                     param_next[pidx] = sl.value;
                     param_set_pos[pidx] = pos;
                     try body_stmts.append(allocator, cur);
@@ -2652,8 +3659,6 @@ fn verifyCandidateIndependent(
                 .decref,
                 .decref_if_initialized,
                 .free,
-                .arena_enter,
-                .arena_exit,
                 .switch_stmt,
                 .switch_initialized_payload,
                 .str_match,
@@ -2661,15 +3666,17 @@ fn verifyCandidateIndependent(
                 .join,
                 .ret,
                 .crash,
+                .arena_enter,
+                .arena_exit,
                 => return error.InvalidBodyStatement,
             }
         }
     }
     if (!found_backedge) return error.NonSingleEntryOrBackedge;
-    for (param_next) |pn| {
-        if (pn == null) return error.InvalidBodyStatement;
-    }
-    if (@backingInt(param_next[cand.iv_param_index].?) != @backingInt(cand.step_result_local)) {
+    const iv_next_local = param_next[cand.iv_param_index] orelse return error.InvalidInductionStep;
+    if (@backingInt(iv_next_local) == @backingInt(cand.iv_local) or
+        @backingInt(iv_next_local) != @backingInt(cand.step_result_local))
+    {
         return error.InvalidInductionStep;
     }
 
@@ -2702,7 +3709,7 @@ fn verifyCandidateIndependent(
         const lv = if (body_def_pos.get(@backingInt(other))) |dp| blk: {
             if (dp >= pos) return error.InvalidInductionStep;
             break :blk body_lit_map.get(@backingInt(other)) orelse return error.InvalidInductionStep;
-        } else lit_map.get(@backingInt(other)) orelse return error.InvalidInductionStep;
+        } else (try facts.litOf(other)) orelse return error.InvalidInductionStep;
         if (lv != 1) return error.InvalidInductionStep;
         step_pos = pos;
         step_one_local = other;
@@ -2798,8 +3805,6 @@ fn verifyCandidateIndependent(
                 .decref,
                 .decref_if_initialized,
                 .free,
-                .arena_enter,
-                .arena_exit,
                 .switch_stmt,
                 .switch_initialized_payload,
                 .str_match,
@@ -2808,46 +3813,19 @@ fn verifyCandidateIndependent(
                 .jump,
                 .ret,
                 .crash,
+                .arena_enter,
+                .arena_exit,
                 => return error.InvalidBodyStatement,
             }
         }
     }
 
-    // Independent exit-region liveness check (P0-5).
+    // Exit liveness (P0-5), decided backward from the readers of body-defined
+    // locals; covers this join's own remainder when the loop can be re-entered.
     {
-        var exit_vis = std.AutoHashMap(u32, void).init(allocator);
-        defer exit_vis.deinit();
-        var exit_stk: std.ArrayList(CFStmtId) = .empty;
-        defer exit_stk.deinit(allocator);
-        try exit_stk.append(allocator, cand.exit_head);
-        while (exit_stk.pop()) |sid| {
-            if (@backingInt(sid) == @backingInt(cand.join_stmt)) continue;
-            if ((try exit_vis.getOrPut(@backingInt(sid))).found_existing) continue;
-            const cf = store.getCFStmt(sid);
-            var leaked_def = false;
-            const EC = struct {
-                defs: *const std.AutoHashMap(u32, usize),
-                hit: *bool,
-                fn note(ctx: @This(), l: LocalId) void {
-                    if (ctx.defs.contains(@backingInt(l))) ctx.hit.* = true;
-                }
-            };
-            BodyClone.forEachStmtRead(store, cf, EC{ .defs = &body_def_pos, .hit = &leaked_def }, EC.note);
-            if (leaked_def) return error.LiveOutBodyLocal;
-            if (cf == .join) try exit_stk.append(allocator, cf.join.body);
-            if (cf == .jump) {
-                if (proc_join_bodies.get(@backingInt(cf.jump.target))) |jb| {
-                    try exit_stk.append(allocator, jb);
-                }
-            }
-            const ES = struct {
-                alloc: Allocator,
-                s: *std.ArrayList(CFStmtId),
-                fn visit(ctx: @This(), succ: CFStmtId) Allocator.Error!void {
-                    try ctx.s.append(ctx.alloc, succ);
-                }
-            };
-            try BodyClone.forEachFlowSuccessor(store, cf, ES{ .alloc = allocator, .s = &exit_stk }, ES.visit);
+        const exit_node = vp.graph.indexOf(cand.exit_head) orelse return error.InvalidHeaderSwitch;
+        if (try vp.exitCanReachBodyDefReader(exit_node, join_node, v_remainder.items, &body_def_pos)) {
+            return error.LiveOutBodyLocal;
         }
     }
 
@@ -2857,9 +3835,18 @@ fn verifyCandidateIndependent(
     defer acc_params.deinit();
     var dst_params = std.AutoHashMap(u32, u32).init(allocator);
     defer dst_params.deinit();
+    const d_handled = try allocator.alloc(bool, params.len);
+    defer allocator.free(d_handled);
+    @memset(d_handled, false);
+    d_handled[cand.iv_param_index] = true;
     for (0..params.len) |i| {
         if (i == cand.iv_param_index) continue;
         const p = GuardedList.at(params, i);
+        const is_invariant = param_next[i] == null or @backingInt(param_next[i].?) == @backingInt(p);
+        if (is_invariant) {
+            d_handled[i] = true;
+            continue;
+        }
         const pl = store.getLocal(p).layout_idx;
         if (ElemKind.fromListLayout(layouts, pl) != null) {
             try dst_params.put(@backingInt(p), @intCast(i));
@@ -2885,10 +3872,6 @@ fn verifyCandidateIndependent(
     defer d_dst_rbw.deinit();
     var d_acc_used = std.AutoHashMap(u32, void).init(allocator);
     defer d_acc_used.deinit();
-    const d_handled = try allocator.alloc(bool, params.len);
-    defer allocator.free(d_handled);
-    @memset(d_handled, false);
-    d_handled[cand.iv_param_index] = true;
 
     var d_overflow: OverflowMode = .none;
 
@@ -3150,8 +4133,6 @@ fn verifyCandidateIndependent(
             .decref,
             .decref_if_initialized,
             .free,
-            .arena_enter,
-            .arena_exit,
             .switch_stmt,
             .switch_initialized_payload,
             .str_match,
@@ -3160,6 +4141,8 @@ fn verifyCandidateIndependent(
             .jump,
             .ret,
             .crash,
+            .arena_enter,
+            .arena_exit,
             => return error.InvalidBodyStatement,
         }
     }
@@ -3186,58 +4169,27 @@ fn verifyCandidateIndependent(
     }
 
     // Independent bounds & non-aliasing checks over re-derived `d_loads` and `d_stores`.
-    const resolve = struct {
-        fn rootOf(map: *const std.AutoHashMap(u32, LocalId), l: LocalId) LocalId {
-            var c = l;
-            var k: u32 = 0;
-            while (k < 32) : (k += 1) {
-                const n = map.get(@backingInt(c)) orelse break;
-                if (@backingInt(n) == @backingInt(c)) break;
-                c = n;
-            }
-            return c;
-        }
-        fn provesBound(
-            lm: *const std.AutoHashMap(u32, LocalId),
-            am: *const std.AutoHashMap(u32, LocalId),
-            lim: LocalId,
-            lst: LocalId,
-        ) bool {
-            const lr = rootOf(am, lst);
-            var c = lim;
-            var k: u32 = 0;
-            while (k < 32) : (k += 1) {
-                if (lm.get(@backingInt(c))) |m| {
-                    if (@backingInt(rootOf(am, m)) == @backingInt(lr)) return true;
-                }
-                const n = am.get(@backingInt(c)) orelse break;
-                if (@backingInt(n) == @backingInt(c)) break;
-                c = n;
-            }
-            return false;
-        }
-    };
-
+    const v_entry_jump_node = vp.graph.indexOf(cand.entry_jump) orelse return error.NonSingleEntryOrBackedge;
     for (d_stores.items) |st| {
-        const dst_root = resolve.rootOf(&alias_map, st.param_local);
+        const dst_root = try facts.resolveListRoot(st.param_local);
         for (d_loads.items) |ld| {
             if (@backingInt(ld.list_local) == @backingInt(st.param_local)) continue;
-            if (@backingInt(resolve.rootOf(&alias_map, ld.list_local)) == @backingInt(dst_root)) {
+            if (@backingInt(try facts.resolveListRoot(ld.list_local)) == @backingInt(dst_root)) {
                 return error.AliasingOrHazardViolation;
             }
         }
         for (d_stores.items) |ost| {
             if (ost.param_index == st.param_index) continue;
-            if (@backingInt(resolve.rootOf(&alias_map, ost.param_local)) == @backingInt(dst_root)) {
+            if (@backingInt(try facts.resolveListRoot(ost.param_local)) == @backingInt(dst_root)) {
                 return error.AliasingOrHazardViolation;
             }
         }
-        if (!resolve.provesBound(&len_map, &alias_map, cand.limit_local, st.param_local)) {
+        if (!try facts.provesLimitForList(cand.limit_local, st.param_local, v_entry_jump_node)) {
             return error.UnprovenBounds;
         }
     }
     for (d_loads.items) |ld| {
-        if (!resolve.provesBound(&len_map, &alias_map, cand.limit_local, ld.list_local)) {
+        if (!try facts.provesLimitForList(cand.limit_local, ld.list_local, v_entry_jump_node)) {
             return error.UnprovenBounds;
         }
     }
@@ -3252,7 +4204,14 @@ fn verifyCandidateIndependent(
     else
         .int_reduction;
 
-    var d_can_rewrite = (d_loop_kind == .int_reduction or d_loop_kind == .int_elemwise_map) and
+    const d_is_guarded_unsigned_add_red = d_loop_kind == .int_checked_guarded and
+        d_overflow == .checked_add and
+        d_stores.items.len == 0 and
+        d_reds.items.len > 0 and
+        cand.elem_kind.isUnsignedInt();
+    var d_can_rewrite = (d_loop_kind == .int_reduction or
+        d_loop_kind == .int_elemwise_map or
+        d_is_guarded_unsigned_add_red) and
         cand.elem_kind.toVectorLayoutIdx() != null;
     if (d_can_rewrite and d_loads.items.len > 0 and !cand.elem_kind.canEmitSimdLoadNow()) d_can_rewrite = false;
     if (d_can_rewrite and d_stores.items.len > 0 and !cand.elem_kind.canEmitSimdStoreNow()) d_can_rewrite = false;
@@ -3339,13 +4298,112 @@ pub fn rewritePlan(
     plan: *const Plan,
 ) Allocator.Error!usize {
     var rewritten: usize = 0;
+
+    // Per-procedure rewrite state, so a procedure with many loops is walked for
+    // its largest join id once and has its frame locals rebuilt once.
+    var states: std.ArrayList(RewriteProcState) = .empty;
+    defer {
+        for (states.items) |*st| st.new_local_ranges.deinit(allocator);
+        states.deinit(allocator);
+    }
+    var state_of_proc = std.AutoHashMap(u32, usize).init(allocator);
+    defer state_of_proc.deinit();
+
     for (plan.candidates) |cand| {
         if (!cand.can_rewrite_now) continue;
-        try rewriteIntegerLoop(allocator, store, &cand);
+        const state_index = state_of_proc.get(@backingInt(cand.proc)) orelse blk: {
+            const max_join = try findMaxJoinId(allocator, store, cand.proc);
+            try states.append(allocator, .{ .proc = cand.proc, .next_join = max_join + 1 });
+            try state_of_proc.put(@backingInt(cand.proc), states.items.len - 1);
+            break :blk states.items.len - 1;
+        };
+        try rewriteIntegerLoop(allocator, store, &cand, &states.items[state_index]);
         rewritten += 1;
+    }
+
+    // Keep each touched `proc.frame_locals` complete, unique, and sorted ascending
+    // for downstream post-ARC passes (`ArenaLower`) and backends.
+    for (states.items) |*st| {
+        if (st.new_local_ranges.items.len == 0) continue;
+        const existing_frame = store.getLocalSpan(store.getProcSpec(st.proc).frame_locals);
+        var combined: std.ArrayList(LocalId) = .empty;
+        defer combined.deinit(allocator);
+        var added: usize = 0;
+        for (st.new_local_ranges.items) |range| added += range[1] - range[0];
+        try combined.ensureTotalCapacity(allocator, existing_frame.len + added);
+        for (0..existing_frame.len) |i| {
+            combined.appendAssumeCapacity(GuardedList.at(existing_frame, i));
+        }
+        for (st.new_local_ranges.items) |range| {
+            for (range[0]..range[1]) |li| {
+                combined.appendAssumeCapacity(@fromBackingInt(@intCast(li)));
+            }
+        }
+        const new_frame_span = try store.addLocalSpan(combined.items);
+        store.getProcSpecPtr(st.proc).frame_locals = new_frame_span;
+        try rebuildProcJoinPoints(allocator, store, st.proc);
     }
     return rewritten;
 }
+
+fn rebuildProcJoinPoints(allocator: Allocator, store: *LirStore, proc_id: LirProcSpecId) Allocator.Error!void {
+    const root = store.getProcSpec(proc_id).body.get() orelse return;
+    var seen = collections.DenseMap(CFStmtId, void).init(allocator);
+    defer seen.deinit();
+    var work: std.ArrayList(CFStmtId) = .empty;
+    defer work.deinit(allocator);
+    var joins: std.ArrayList(LIR.JoinPoint) = .empty;
+    defer joins.deinit(allocator);
+
+    try seen.put(root, {});
+    try work.append(allocator, root);
+    const PushCtx = struct {
+        seen: *collections.DenseMap(CFStmtId, void),
+        work: *std.ArrayList(CFStmtId),
+        allocator: Allocator,
+        err: ?Allocator.Error = null,
+        fn visit(self: *@This(), succ: CFStmtId) void {
+            if (self.err != null) return;
+            const gop = self.seen.getOrPut(succ) catch |e| {
+                self.err = e;
+                return;
+            };
+            if (!gop.found_existing) {
+                self.work.append(self.allocator, succ) catch |e| {
+                    self.err = e;
+                };
+            }
+        }
+    };
+    while (work.pop()) |sid| {
+        const sp = store.getCFStmtImmediate(sid);
+        if (sp.* == .join) {
+            try joins.append(allocator, .{ .id = sp.join.id, .params = sp.join.params, .body = sp.join.body });
+        }
+        var pctx: PushCtx = .{ .seen = &seen, .work = &work, .allocator = allocator };
+        BodyClone.forEachSuccessor(store, sp, .{ .switch_edges = .arms_only, .join_body = true }, &pctx, PushCtx.visit);
+        if (pctx.err) |e| return e;
+    }
+    if (joins.items.len == 0) {
+        store.getProcSpecPtr(proc_id).join_points = LIR.JoinPointSpan.empty();
+        return;
+    }
+    std.mem.sort(LIR.JoinPoint, joins.items, {}, struct {
+        fn lt(_: void, a: LIR.JoinPoint, b: LIR.JoinPoint) bool {
+            return @backingInt(a.id) < @backingInt(b.id);
+        }
+    }.lt);
+    const span = try store.addJoinPointSpan(joins.items);
+    store.getProcSpecPtr(proc_id).join_points = span;
+}
+
+const RewriteProcState = struct {
+    proc: LirProcSpecId,
+    /// The next unused join id of the procedure.
+    next_join: u32,
+    /// Half-open ranges of the locals each rewritten loop added, in creation order.
+    new_local_ranges: std.ArrayList([2]usize) = .empty,
+};
 
 fn findMaxJoinId(allocator: Allocator, store: *const LirStore, proc_id: LirProcSpecId) Allocator.Error!u32 {
     const spec = store.getProcSpec(proc_id);
@@ -3380,6 +4438,7 @@ fn rewriteIntegerLoop(
     allocator: Allocator,
     store: *LirStore,
     cand: *const VectorLoopCandidate,
+    state: *RewriteProcState,
 ) Allocator.Error!void {
     const vec_layout = cand.elem_kind.toVectorLayoutIdx() orelse return;
     const scalar_layout = cand.elem_kind.toScalarLayoutIdx();
@@ -3388,8 +4447,10 @@ fn rewriteIntegerLoop(
     const origin: StmtOrigin = store.stmtOrigin(cand.join_stmt);
     const first_new_local = store.getLocals().len;
 
-    const max_join = try findMaxJoinId(allocator, store, cand.proc);
-    const vec_join_id: JoinPointId = @fromBackingInt(max_join + 1);
+    // The vector join this rewrite adds becomes reachable from the procedure root,
+    // so the next rewrite of the same procedure takes the following id.
+    const vec_join_id: JoinPointId = @fromBackingInt(state.next_join);
+    state.next_join += 1;
 
     const iv_vec = try store.addLocal(.{ .layout_idx = .u64 });
     var vec_params: std.ArrayList(LocalId) = .empty;
@@ -3402,6 +4463,17 @@ fn rewriteIntegerLoop(
         red_vec_params[ri] = try store.addLocal(.{ .layout_idx = vec_layout });
         try vec_params.append(allocator, red_vec_params[ri]);
     }
+
+    const is_checked_add_red = cand.loop_kind == .int_checked_guarded and
+        cand.overflow_mode == .checked_add and
+        cand.stores.len == 0 and
+        cand.reductions.len > 0 and
+        cand.elem_kind.isUnsignedInt();
+    const ovf_vec_param: ?LocalId = if (is_checked_add_red) blk: {
+        const lid = try store.addLocal(.{ .layout_idx = vec_layout });
+        try vec_params.append(allocator, lid);
+        break :blk lid;
+    } else null;
 
     const dst_vec_params = try allocator.alloc(LocalId, cand.stores.len);
     defer allocator.free(dst_vec_params);
@@ -3459,9 +4531,20 @@ fn rewriteIntegerLoop(
         }
     }
 
-    // Build SIMD exit tail: combine vector accumulators into join params, move
-    // destination lists back into join params, update `iv_local`, and jump to
-    // the original scalar epilogue `cand.join_id`.
+    // Build SIMD exit tail:
+    // 1) If checked reductions are present, check `simd_bitmask(ovf_vec_param) == 0`
+    //    and compute every horizontal fold into fresh temporaries BEFORE mutating any
+    //    `red.param_local` or `cand.iv_local`. Any lane wrap or fold carry replays the
+    //    original scalar loop from untouched `(start_local, init_accs...)`, preserving
+    //    exact scalar trap ordering and `StmtOrigin` even with multiple checked reductions.
+    // 2) Commit `red.param_local`, `cand.iv_local`, and `st.param_local`, then jump to
+    //    the original scalar epilogue `cand.join_id`.
+    const combined_locals = try allocator.alloc(LocalId, cand.reductions.len);
+    defer allocator.free(combined_locals);
+    for (0..cand.reductions.len) |ri| {
+        combined_locals[ri] = try store.addLocal(.{ .layout_idx = scalar_layout });
+    }
+
     var exit_tail: CFStmtId = try store.addCFStmt(.{ .jump = .{ .target = cand.join_id } }, origin);
 
     for (cand.stores, 0..) |st, si| {
@@ -3480,69 +4563,117 @@ fn rewriteIntegerLoop(
         .next = exit_tail,
     } }, origin);
 
-    for (cand.reductions, 0..) |red, ri| {
-        // Read `red.param_local` directly (already initialized by `j.remainder` before
-        // `entry_jump` and untouched during `vec_join`), never re-reading `param_inits`.
-        const init_acc = red.param_local;
-        const combined = try store.addLocal(.{ .layout_idx = scalar_layout });
-        exit_tail = try store.addCFStmt(.{ .set_local = .{
-            .target = red.param_local,
-            .value = combined,
-            .mode = .initialize_join_param,
-            .next = exit_tail,
-        } }, origin);
+    {
+        var ri: usize = cand.reductions.len;
+        while (ri > 0) {
+            ri -= 1;
+            exit_tail = try store.addCFStmt(.{ .set_local = .{
+                .target = cand.reductions[ri].param_local,
+                .value = combined_locals[ri],
+                .mode = .initialize_join_param,
+                .next = exit_tail,
+            } }, origin);
+        }
+    }
 
-        // `simd_sum_lanes_wrap` is defined strictly for 64-bit lanes (`u64x2`/`i64x2`);
-        // narrower widths and non-add ops use explicit `simd_get_lane_unchecked` folds.
-        if (red.op == .add_wrap and (cand.elem_kind == .u64 or cand.elem_kind == .i64)) {
-            const hsum = try store.addLocal(.{ .layout_idx = scalar_layout });
-            exit_tail = try store.addLowLevelStmt(
-                combined,
-                .num_int_add_wrap,
-                &.{ init_acc, hsum },
-                exit_tail,
-                origin,
-            );
-            exit_tail = try store.addLowLevelStmt(
-                hsum,
-                .simd_sum_lanes_wrap,
-                &.{red_vec_params[ri]},
-                exit_tail,
-                origin,
-            );
-        } else {
-            const lane_accs = try allocator.alloc(LocalId, lanes);
-            defer allocator.free(lane_accs);
-            for (0..lanes) |li| {
-                lane_accs[li] = if (li + 1 == lanes) combined else try store.addLocal(.{ .layout_idx = scalar_layout });
-            }
-            var li: usize = lanes;
-            while (li > 0) {
-                li -= 1;
-                const lane_idx_local = try store.addLocal(.{ .layout_idx = .u8 });
-                const lane_val_local = try store.addLocal(.{ .layout_idx = scalar_layout });
-                const prev_acc = if (li == 0) init_acc else lane_accs[li - 1];
+    {
+        var ri: usize = cand.reductions.len;
+        while (ri > 0) {
+            ri -= 1;
+            const red = cand.reductions[ri];
+            // Read `red.param_local` directly (already initialized by `j.remainder` before
+            // `entry_jump` and untouched during `vec_join`), never re-reading `param_inits`.
+            const init_acc = red.param_local;
+            const red_stmt = store.getCFStmt(red.update_stmt);
+            const red_is_checked = is_checked_add_red and
+                red_stmt == .assign_low_level and
+                red_stmt.assign_low_level.op == .num_int_add_crash_on_overflow;
+            const combined = combined_locals[ri];
+
+            // `simd_sum_lanes_wrap` is defined strictly for 64-bit wrapping lanes (`u64x2`/`i64x2`);
+            // checked reductions, narrower widths, and non-add ops use explicit `simd_get_lane_unchecked` folds.
+            if (!red_is_checked and red.op == .add_wrap and (cand.elem_kind == .u64 or cand.elem_kind == .i64)) {
+                const hsum = try store.addLocal(.{ .layout_idx = scalar_layout });
                 exit_tail = try store.addLowLevelStmt(
-                    lane_accs[li],
-                    red.op.toScalarOp(),
-                    &.{ prev_acc, lane_val_local },
+                    combined,
+                    .num_int_add_wrap,
+                    &.{ init_acc, hsum },
                     exit_tail,
                     origin,
                 );
                 exit_tail = try store.addLowLevelStmt(
-                    lane_val_local,
-                    .simd_get_lane_unchecked,
-                    &.{ red_vec_params[ri], lane_idx_local },
+                    hsum,
+                    .simd_sum_lanes_wrap,
+                    &.{red_vec_params[ri]},
                     exit_tail,
                     origin,
                 );
-                exit_tail = try store.addCFStmt(.{ .assign_literal = .{
-                    .target = lane_idx_local,
-                    .value = .{ .i64_literal = .{ .value = @intCast(li), .layout_idx = .u8 } },
-                    .next = exit_tail,
-                } }, origin);
+            } else {
+                const lane_accs = try allocator.alloc(LocalId, lanes);
+                defer allocator.free(lane_accs);
+                for (0..lanes) |li| {
+                    lane_accs[li] = if (li + 1 == lanes) combined else try store.addLocal(.{ .layout_idx = scalar_layout });
+                }
+                const fold_op: LowLevel = if (red_is_checked) .num_int_add_wrap else red.op.toScalarOp();
+                var li: usize = lanes;
+                while (li > 0) {
+                    li -= 1;
+                    const lane_idx_local = try store.addLocal(.{ .layout_idx = .u8 });
+                    const lane_val_local = try store.addLocal(.{ .layout_idx = scalar_layout });
+                    const prev_acc = if (li == 0) init_acc else lane_accs[li - 1];
+                    if (red_is_checked) {
+                        const fold_ovf_jump = try store.addCFStmt(.{ .jump = .{ .target = cand.join_id } }, origin);
+                        const fold_carry = try store.addLocal(.{ .layout_idx = .bool });
+                        exit_tail = try store.addCFStmt(.{ .switch_stmt = .{
+                            .cond = fold_carry,
+                            .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = fold_ovf_jump }}),
+                            .default_branch = exit_tail,
+                        } }, origin);
+                        exit_tail = try store.addLowLevelStmt(
+                            fold_carry,
+                            .num_is_lt,
+                            &.{ lane_accs[li], prev_acc },
+                            exit_tail,
+                            origin,
+                        );
+                    }
+                    exit_tail = try store.addLowLevelStmt(
+                        lane_accs[li],
+                        fold_op,
+                        &.{ prev_acc, lane_val_local },
+                        exit_tail,
+                        origin,
+                    );
+                    exit_tail = try store.addLowLevelStmt(
+                        lane_val_local,
+                        .simd_get_lane_unchecked,
+                        &.{ red_vec_params[ri], lane_idx_local },
+                        exit_tail,
+                        origin,
+                    );
+                    exit_tail = try store.addCFStmt(.{ .assign_literal = .{
+                        .target = lane_idx_local,
+                        .value = .{ .i64_literal = .{ .value = @intCast(li), .layout_idx = .u8 } },
+                        .next = exit_tail,
+                    } }, origin);
+                }
             }
         }
+    }
+
+    if (ovf_vec_param) |ovf_p| {
+        // If any lane overflowed during the vector loop, replay the original scalar loop
+        // from `(start_local, acc_init)` (still intact in `cand.iv_local` and `red.param_local`)
+        // so the exact original checked-add crash fires with its original `StmtOrigin`.
+        const ovf_replay_jump = try store.addCFStmt(.{ .jump = .{ .target = cand.join_id } }, origin);
+        const mask_layout: layout_mod.Idx = if (cand.elem_kind == .u8) .u16 else .u8;
+        const ovf_mask = try store.addLocal(.{ .layout_idx = mask_layout });
+        const ovf_switch = try store.addCFStmt(.{ .switch_stmt = .{
+            .cond = ovf_mask,
+            .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = exit_tail }}),
+            .default_branch = ovf_replay_jump,
+        } }, origin);
+        exit_tail = try store.addLowLevelStmt(ovf_mask, .simd_bitmask, &.{ovf_p}, ovf_switch, origin);
     }
 
     var vec_map = std.AutoHashMap(u32, LocalId).init(allocator);
@@ -3563,6 +4694,7 @@ fn rewriteIntegerLoop(
             unary,
             binary,
             reduction,
+            checked_reduction,
             copy,
             literal_splat,
         },
@@ -3570,10 +4702,13 @@ fn rewriteIntegerLoop(
         target: LocalId,
         a0: LocalId,
         a1: ?LocalId,
+        ovf_in: ?LocalId = null,
+        ovf_out: ?LocalId = null,
         lit_val: ?LIR.LiteralValue,
     };
     var emitted: std.ArrayList(VecEmitted) = .empty;
     defer emitted.deinit(allocator);
+    var ovf_running: ?LocalId = ovf_vec_param;
 
     for (cand.body_ops) |op| {
         switch (op.kind) {
@@ -3659,14 +4794,29 @@ fn rewriteIntegerLoop(
                 const v_rhs = vec_map.get(@backingInt(op.arg1.?)) orelse inv_splats.get(@backingInt(op.arg1.?)).?;
                 const v_next = try store.addLocal(.{ .layout_idx = vec_layout });
                 red_next_locals[r_idx] = v_next;
-                try emitted.append(allocator, .{
-                    .kind = .reduction,
-                    .op = cand.reductions[r_idx].op.toSimdOp(),
-                    .target = v_next,
-                    .a0 = red_vec_params[r_idx],
-                    .a1 = v_rhs,
-                    .lit_val = null,
-                });
+                if (is_checked_add_red and op.op.? == .num_int_add_crash_on_overflow) {
+                    const v_ovf_next = try store.addLocal(.{ .layout_idx = vec_layout });
+                    try emitted.append(allocator, .{
+                        .kind = .checked_reduction,
+                        .op = .simd_add_wrap,
+                        .target = v_next,
+                        .a0 = red_vec_params[r_idx],
+                        .a1 = v_rhs,
+                        .ovf_in = ovf_running,
+                        .ovf_out = v_ovf_next,
+                        .lit_val = null,
+                    });
+                    ovf_running = v_ovf_next;
+                } else {
+                    try emitted.append(allocator, .{
+                        .kind = .reduction,
+                        .op = cand.reductions[r_idx].op.toSimdOp(),
+                        .target = v_next,
+                        .a0 = red_vec_params[r_idx],
+                        .a1 = v_rhs,
+                        .lit_val = null,
+                    });
+                }
             },
             .store => {
                 var s_idx: usize = 0;
@@ -3682,7 +4832,7 @@ fn rewriteIntegerLoop(
                 dst_next_locals[s_idx] = dst_next;
                 try emitted.append(allocator, .{
                     .kind = .store,
-                    .op = .simd_store_16_unchecked,
+                    .op = .simd_store_16_in_place_unchecked,
                     .target = dst_next,
                     .a0 = v_val,
                     .a1 = dst_vec_params[s_idx],
@@ -3698,6 +4848,14 @@ fn rewriteIntegerLoop(
         vbody = try store.addCFStmt(.{ .set_local = .{
             .target = dst_vec_params[si],
             .value = dst_next_locals[si],
+            .mode = .initialize_join_param,
+            .next = vbody,
+        } }, origin);
+    }
+    if (ovf_vec_param) |ovf_p| {
+        vbody = try store.addCFStmt(.{ .set_local = .{
+            .target = ovf_p,
+            .value = ovf_running.?,
             .mode = .initialize_join_param,
             .next = vbody,
         } }, origin);
@@ -3737,6 +4895,12 @@ fn rewriteIntegerLoop(
             .load, .binary, .reduction => {
                 vbody = try store.addLowLevelStmt(em.target, em.op, &.{ em.a0, em.a1.? }, vbody, origin);
             },
+            .checked_reduction => {
+                const v_carry = try store.addLocal(.{ .layout_idx = vec_layout });
+                vbody = try store.addLowLevelStmt(em.ovf_out.?, .simd_or, &.{ em.ovf_in.?, v_carry }, vbody, origin);
+                vbody = try store.addLowLevelStmt(v_carry, .simd_gt_lanes, &.{ em.a0, em.target }, vbody, origin);
+                vbody = try store.addLowLevelStmt(em.target, .simd_add_wrap, &.{ em.a0, em.a1.? }, vbody, origin);
+            },
             .unary => {
                 vbody = try store.addLowLevelStmt(em.target, em.op, &.{em.a0}, vbody, origin);
             },
@@ -3757,12 +4921,13 @@ fn rewriteIntegerLoop(
                 } }, origin);
             },
             .store => {
-                // Leave `extra = .none` so ARC insertion computes uniqueness cleanly and
-                // `ArcCertify` never sees a forged unique-birth claim (P0-1).
-                std.debug.assert(elem_bytes == 1);
+                // `simd_store_16_in_place_unchecked` writes 16 bytes directly at
+                // `index * elem_size` into the proven-unique destination list,
+                // matching the unconditional in-place contract of `list_set_in_place_unsafe`.
+                std.debug.assert(elem_bytes == 1 or elem_bytes == 2 or elem_bytes == 4 or elem_bytes == 8);
                 vbody = try store.addLowLevelStmt(
                     em.target,
-                    .simd_store_16_unchecked,
+                    .simd_store_16_in_place_unchecked,
                     &.{ em.a0, em.a1.?, iv_vec },
                     vbody,
                     origin,
@@ -3788,6 +4953,22 @@ fn rewriteIntegerLoop(
             .target = dst_vec_params[si],
             .value = st.param_local,
             .mode = .initialize_join_param,
+            .next = enter_vec,
+        } }, origin);
+    }
+    if (ovf_vec_param) |ovf_p| {
+        const zero_scalar = try store.addLocal(.{ .layout_idx = scalar_layout });
+        const zero_vec = try store.addLocal(.{ .layout_idx = vec_layout });
+        enter_vec = try store.addCFStmt(.{ .set_local = .{
+            .target = ovf_p,
+            .value = zero_vec,
+            .mode = .initialize_join_param,
+            .next = enter_vec,
+        } }, origin);
+        enter_vec = try store.addLowLevelStmt(zero_vec, .simd_splat, &.{zero_scalar}, enter_vec, origin);
+        enter_vec = try store.addCFStmt(.{ .assign_literal = .{
+            .target = zero_scalar,
+            .value = .{ .i64_literal = .{ .value = 0, .layout_idx = scalar_layout } },
             .next = enter_vec,
         } }, origin);
     }
@@ -3857,22 +5038,10 @@ fn rewriteIntegerLoop(
         .next = guard_switch,
     } }, origin);
 
-    // Keep `proc.frame_locals` complete, unique, and sorted ascending for ARC.
+    // The locals added here join `proc.frame_locals` when `rewritePlan` finishes.
     const total_locals_after = store.getLocals().len;
     if (total_locals_after > first_new_local) {
-        const spec = store.getProcSpec(cand.proc);
-        const existing_frame = store.getLocalSpan(spec.frame_locals);
-        var combined: std.ArrayList(LocalId) = .empty;
-        defer combined.deinit(allocator);
-        try combined.ensureTotalCapacity(allocator, existing_frame.len + (total_locals_after - first_new_local));
-        for (0..existing_frame.len) |i| {
-            combined.appendAssumeCapacity(GuardedList.at(existing_frame, i));
-        }
-        for (first_new_local..total_locals_after) |li| {
-            combined.appendAssumeCapacity(@fromBackingInt(@intCast(li)));
-        }
-        const new_frame_span = try store.addLocalSpan(combined.items);
-        store.getProcSpecPtr(cand.proc).frame_locals = new_frame_span;
+        try state.new_local_ranges.append(allocator, .{ first_new_local, total_locals_after });
     }
 }
 
@@ -4067,7 +5236,7 @@ test "recognizes, rewrites, and ARC-certifies u8 in-place map behind dominating 
     _ = try Arc.insert(&env.store, &env.layouts, .{ .roots = &.{proc_id}, .prove_uniqueness = true });
 }
 
-test "gates u64 sum reduction to Stage 2B plan (can_rewrite_now == false, P0-2)" {
+test "u64 sum reduction rewrites to 128-bit SIMD and passes ARC (Stage 2B.1)" {
     const allocator = testing.allocator;
     var env = try initTestEnv(allocator);
     defer env.store.deinit();
@@ -4124,9 +5293,10 @@ test "gates u64 sum reduction to Stage 2B plan (can_rewrite_now == false, P0-2)"
 
     try testing.expectEqual(@as(usize, 1), plan.candidates.len);
     try testing.expectEqual(ElemKind.u64, plan.candidates[0].elem_kind);
-    try testing.expect(!plan.candidates[0].can_rewrite_now);
+    try testing.expect(plan.candidates[0].can_rewrite_now);
     try verifyPlan(allocator, &env.store, &env.layouts, &plan);
-    try testing.expectEqual(@as(usize, 0), try rewritePlan(allocator, &env.store, &plan));
+    try testing.expectEqual(@as(usize, 1), try rewritePlan(allocator, &env.store, &plan));
+    _ = try Arc.insert(&env.store, &env.layouts, .{ .roots = &.{proc_id}, .prove_uniqueness = true });
 }
 
 test "rejects floating-point horizontal reduction (strict IEEE-754)" {
@@ -4398,4 +5568,824 @@ test "rejects non-associative subtraction and signed checked addition reductions
 
         try testing.expectEqual(@as(usize, 0), plan.candidates.len);
     }
+}
+
+test "procedure shapes admit a counted loop only with a parameterized join and a switch" {
+    try testing.expect(!shapesAdmitCountedLoop(.{}));
+    try testing.expect(!shapesAdmitCountedLoop(.{ .join_param = true }));
+    try testing.expect(!shapesAdmitCountedLoop(.{ .switch_stmt = true }));
+    try testing.expect(shapesAdmitCountedLoop(.{ .join_param = true, .switch_stmt = true }));
+}
+
+test "reverse-postorder and Semi-NCA dominators agree with removal reachability on random graphs" {
+    const allocator = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x5eed_d0a1_2026_1203);
+    const rng = prng.random();
+
+    for (0..500) |_| {
+        const n = rng.intRangeAtMost(usize, 1, 14);
+        var edges: std.ArrayList([2]u32) = .empty;
+        defer edges.deinit(allocator);
+        const edge_count = rng.intRangeAtMost(usize, 0, n * 2);
+        for (0..edge_count) |_| {
+            try edges.append(allocator, .{
+                rng.intRangeLessThan(u32, 0, @intCast(n)),
+                rng.intRangeLessThan(u32, 0, @intCast(n)),
+            });
+        }
+        var succ = try Csr.fromEdges(allocator, n, edges.items, 0);
+        defer succ.deinit(allocator);
+        var pred = try Csr.fromEdges(allocator, n, edges.items, 1);
+        defer pred.deinit(allocator);
+
+        const idom_rpo = try idomByRpoIntersection(allocator, n, &succ, &pred);
+        defer allocator.free(idom_rpo);
+        const idom_nca = try idomBySemiNca(allocator, n, &succ, &pred);
+        defer allocator.free(idom_nca);
+        try testing.expectEqualSlices(u32, idom_rpo, idom_nca);
+
+        var tree = try DomTree.fromIdom(allocator, idom_nca);
+        defer tree.deinit(allocator);
+
+        for (0..n) |a| {
+            // Nodes reachable from the root without passing through `a`.
+            var reach_without: [16]bool = @splat(false);
+            var stack: [16]u32 = undefined;
+            var top: usize = 0;
+            if (a != 0) {
+                reach_without[0] = true;
+                stack[top] = 0;
+                top += 1;
+            }
+            while (top > 0) {
+                top -= 1;
+                for (succ.of(stack[top])) |v| {
+                    if (v == a or reach_without[v]) continue;
+                    reach_without[v] = true;
+                    stack[top] = v;
+                    top += 1;
+                }
+            }
+            for (0..n) |b| {
+                const reachable = idom_nca[b] != none_idx;
+                const expected = a != b and reachable and idom_nca[a] != none_idx and !reach_without[b];
+                try testing.expectEqual(expected, tree.strictlyDominates(@intCast(a), @intCast(b)));
+            }
+        }
+    }
+}
+
+/// The dominating-fact rule, stated directly: statement `d` contributes its fact
+/// about `key` at `t` when removing `d` disconnects the root from `t`, and no
+/// statement other than `t` on a `d`-free path from `d` to `t` defines the fact's
+/// key or source local. Returns the surviving fact and how many statements
+/// contributed one.
+fn testReferenceBaseFact(
+    allocator: Allocator,
+    store: *const LirStore,
+    graph: *const ProcGraph,
+    t: u32,
+    key: LocalId,
+    survivors: *usize,
+) Allocator.Error!?FactValue {
+    const n = graph.nodes.items.len;
+    const back = try allocator.alloc(bool, n);
+    defer allocator.free(back);
+    const fwd = try allocator.alloc(bool, n);
+    defer allocator.free(fwd);
+    var queue: std.ArrayList(u32) = .empty;
+    defer queue.deinit(allocator);
+
+    var result: ?FactValue = null;
+    survivors.* = 0;
+    for (0..n) |d_usize| {
+        const d: u32 = @intCast(d_usize);
+        if (d == t) continue;
+        const fact = stmtFact(store, store.getCFStmt(graph.nodes.items[d])) orelse continue;
+        if (@backingInt(fact.key) != @backingInt(key)) continue;
+
+        // Dominance: the root cannot reach `t` once `d` is removed.
+        @memset(fwd, false);
+        queue.clearRetainingCapacity();
+        if (d != 0) {
+            fwd[0] = true;
+            try queue.append(allocator, 0);
+        }
+        while (queue.pop()) |u| {
+            for (graph.succ.of(u)) |v| {
+                if (v == d or fwd[v]) continue;
+                fwd[v] = true;
+                try queue.append(allocator, v);
+            }
+        }
+        if (fwd[t]) continue;
+
+        // Redefinition: anything between `d` and `t` on a `d`-free path.
+        @memset(back, false);
+        queue.clearRetainingCapacity();
+        back[t] = true;
+        try queue.append(allocator, t);
+        while (queue.pop()) |u| {
+            for (graph.pred.of(u)) |p| {
+                if (p == d or back[p]) continue;
+                back[p] = true;
+                try queue.append(allocator, p);
+            }
+        }
+        @memset(fwd, false);
+        queue.clearRetainingCapacity();
+        for (graph.succ.of(d)) |v| {
+            if (v == d or !back[v] or fwd[v]) continue;
+            fwd[v] = true;
+            try queue.append(allocator, v);
+        }
+        var redefined = false;
+        while (queue.pop()) |u| {
+            if (u != t) {
+                const DefCheck = struct {
+                    key_raw: u32,
+                    val_raw: ?u32,
+                    hit: *bool,
+                    fn note(check: @This(), def_local: LocalId) void {
+                        const r = @backingInt(def_local);
+                        if (r == check.key_raw) check.hit.* = true;
+                        if (check.val_raw) |vr| {
+                            if (r == vr) check.hit.* = true;
+                        }
+                    }
+                };
+                BodyClone.forEachStmtDef(
+                    store,
+                    store.getCFStmt(graph.nodes.items[u]),
+                    DefCheck{
+                        .key_raw = @backingInt(key),
+                        .val_raw = if (fact.value.local()) |l| @backingInt(l) else null,
+                        .hit = &redefined,
+                    },
+                    DefCheck.note,
+                );
+            }
+            for (graph.succ.of(u)) |v| {
+                if (v == d or !back[v] or fwd[v]) continue;
+                fwd[v] = true;
+                try queue.append(allocator, v);
+            }
+        }
+        if (redefined) continue;
+
+        result = fact.value;
+        survivors.* += 1;
+    }
+    return result;
+}
+
+test "planner and certifier dominating facts both match the reference rule on random control flow" {
+    const allocator = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xfac7_5eed_2026_1203);
+    const rng = prng.random();
+    const origin: StmtOrigin = .test_fixture;
+
+    var facts_found: usize = 0;
+    var queries: usize = 0;
+
+    for (0..400) |_| {
+        var env = try initTestEnv(allocator);
+        defer env.store.deinit();
+        defer env.layouts.deinit();
+
+        // A few mutable `u64` locals and two list locals; every statement picks among them.
+        const list_u64 = try makeListLayout(&env.layouts, .u64);
+        var scalars: [5]LocalId = undefined;
+        for (&scalars) |*l| l.* = try env.store.addLocal(.{ .layout_idx = .u64 });
+        var lists: [2]LocalId = undefined;
+        for (&lists) |*l| l.* = try env.store.addLocal(.{ .layout_idx = list_u64 });
+
+        // Statements are created last-to-first, so fall-through and branch targets
+        // are earlier-created statements; `jump`s to join ids close the cycles.
+        const join_id_count: u32 = 4;
+        var next_join_id: u32 = 0;
+        var stmts: std.ArrayList(CFStmtId) = .empty;
+        defer stmts.deinit(allocator);
+        try stmts.append(allocator, try env.store.addCFStmt(.{ .ret = .{ .value = scalars[0] } }, origin));
+
+        const stmt_count = rng.intRangeAtMost(usize, 4, 28);
+        for (0..stmt_count) |_| {
+            const pick = stmts.items[rng.intRangeLessThan(usize, 0, stmts.items.len)];
+            const other = stmts.items[rng.intRangeLessThan(usize, 0, stmts.items.len)];
+            const a = scalars[rng.intRangeLessThan(usize, 0, scalars.len)];
+            const b = scalars[rng.intRangeLessThan(usize, 0, scalars.len)];
+            const created = switch (rng.intRangeLessThan(u8, 0, 10)) {
+                0, 1 => try env.store.addCFStmt(.{ .assign_literal = .{
+                    .target = a,
+                    .value = .{ .i64_literal = .{ .value = rng.intRangeAtMost(i64, 0, 3), .layout_idx = .u64 } },
+                    .next = pick,
+                } }, origin),
+                2 => try env.store.addCFStmt(.{ .assign_ref = .{ .target = a, .op = .{ .kind = .local, .source = b }, .next = pick } }, origin),
+                3 => try env.store.addCFStmt(.{ .set_local = .{ .target = a, .value = b, .mode = .replace_existing, .next = pick } }, origin),
+                4 => try env.store.addLowLevelStmt(a, .list_len, &.{lists[rng.intRangeLessThan(usize, 0, lists.len)]}, pick, origin),
+                5 => blk: {
+                    // A list alias, so list-valued facts can be invalidated too.
+                    const dst = lists[rng.intRangeLessThan(usize, 0, lists.len)];
+                    const src = lists[rng.intRangeLessThan(usize, 0, lists.len)];
+                    break :blk try env.store.addCFStmt(.{ .set_local = .{ .target = dst, .value = src, .mode = .replace_existing, .next = pick } }, origin);
+                },
+                6, 7 => try env.store.addCFStmt(.{ .switch_stmt = .{
+                    .cond = a,
+                    .branches = try env.store.addCFSwitchBranches(&.{.{ .value = 1, .body = pick }}),
+                    .default_branch = other,
+                } }, origin),
+                8 => try env.store.addCFStmt(.{ .jump = .{ .target = @fromBackingInt(rng.intRangeLessThan(u32, 0, join_id_count)) } }, origin),
+                else => blk: {
+                    if (next_join_id == join_id_count) {
+                        break :blk try env.store.addLowLevelStmt(a, .num_int_add_wrap, &.{ a, b }, pick, origin);
+                    }
+                    const id: JoinPointId = @fromBackingInt(next_join_id);
+                    next_join_id += 1;
+                    const params: []const LocalId = if (rng.boolean()) &.{a} else &.{};
+                    break :blk try env.store.addCFStmt(.{ .join = .{
+                        .id = id,
+                        .params = try env.store.addLocalSpan(params),
+                        .body = pick,
+                        .remainder = other,
+                    } }, origin);
+                },
+            };
+            try stmts.append(allocator, created);
+        }
+        const root = stmts.items[stmts.items.len - 1];
+
+        var planner = try PlanProc.init(allocator, &env.store, root);
+        defer planner.deinit();
+        try planner.ensureEdges();
+        var certifier = try VerifyProc.init(allocator, &env.store, root);
+        defer certifier.deinit();
+
+        for (planner.graph.nodes.items, 0..) |_, t_usize| {
+            const t: u32 = @intCast(t_usize);
+            // Facts are only ever asked for at a statement control can reach.
+            if (!planner.graph.live[t]) continue;
+            for (scalars) |key| {
+                var survivors: usize = 0;
+                const expected = try testReferenceBaseFact(allocator, &env.store, &planner.graph, t, key, &survivors);
+                // At most one statement can contribute a fact about `key`.
+                try testing.expect(survivors <= 1);
+                const planned = try planner.baseFact(t, key);
+                const certified = try certifier.baseFact(t, key);
+                try testing.expect(std.meta.eql(expected, planned));
+                try testing.expect(std.meta.eql(expected, certified));
+                queries += 1;
+                if (expected != null) facts_found += 1;
+            }
+        }
+    }
+
+    // The generator must actually produce both outcomes.
+    try testing.expect(facts_found > 500);
+    try testing.expect(queries - facts_found > 500);
+}
+
+const ReentryFixture = struct {
+    proc_id: LirProcSpecId,
+    /// `z = <source>` in the inner join's remainder.
+    remainder_copy: CFStmtId,
+    remainder_copy_next: CFStmtId,
+    z: LocalId,
+    /// Assigned before the loops and again by the loop body.
+    body_local: LocalId,
+};
+
+/// A `u32` sum loop whose join remainder starts with `z = <source>; acc = z`, where
+/// the body also assigns `body_local`. With `nested`, the loop sits inside an outer
+/// counted loop, so the remainder runs again after the loop has exited.
+fn buildReentryFixture(env: *TestEnv, nested: bool, remainder_reads_body_local: bool) Allocator.Error!ReentryFixture {
+    const store = &env.store;
+    const origin: StmtOrigin = .test_fixture;
+    const list_u32 = try makeListLayout(&env.layouts, .u32);
+    const xs = try store.addLocal(.{ .layout_idx = list_u32 });
+    const outer_limit = try store.addLocal(.{ .layout_idx = .u64 });
+    const limit = try store.addLocal(.{ .layout_idx = .u64 });
+    const zero_iv = try store.addLocal(.{ .layout_idx = .u64 });
+    const one = try store.addLocal(.{ .layout_idx = .u64 });
+    const zero_acc = try store.addLocal(.{ .layout_idx = .u32 });
+    const five = try store.addLocal(.{ .layout_idx = .u32 });
+    const body_local = try store.addLocal(.{ .layout_idx = .u32 });
+    const outer_iv = try store.addLocal(.{ .layout_idx = .u64 });
+    const outer_acc = try store.addLocal(.{ .layout_idx = .u32 });
+    const outer_cond = try store.addLocal(.{ .layout_idx = .bool });
+    const outer_iv_next = try store.addLocal(.{ .layout_idx = .u64 });
+    const iv = try store.addLocal(.{ .layout_idx = .u64 });
+    const acc = try store.addLocal(.{ .layout_idx = .u32 });
+    const cond = try store.addLocal(.{ .layout_idx = .bool });
+    const elem = try store.addLocal(.{ .layout_idx = .u32 });
+    const acc_next = try store.addLocal(.{ .layout_idx = .u32 });
+    const iv_next = try store.addLocal(.{ .layout_idx = .u64 });
+    const z = try store.addLocal(.{ .layout_idx = .u32 });
+    const total = try store.addLocal(.{ .layout_idx = .u32 });
+
+    const outer_join: JoinPointId = @fromBackingInt(1);
+    const inner_join: JoinPointId = @fromBackingInt(2);
+
+    // What runs when the loop exits.
+    var exit_head: CFStmtId = undefined;
+    if (nested) {
+        const outer_backedge = try store.addCFStmt(.{ .jump = .{ .target = outer_join } }, origin);
+        const set_outer_acc = try store.addCFStmt(.{ .set_local = .{ .target = outer_acc, .value = total, .mode = .initialize_join_param, .next = outer_backedge } }, origin);
+        const set_outer_iv = try store.addCFStmt(.{ .set_local = .{ .target = outer_iv, .value = outer_iv_next, .mode = .initialize_join_param, .next = set_outer_acc } }, origin);
+        const outer_step = try store.addLowLevelStmt(outer_iv_next, .num_int_add_wrap, &.{ outer_iv, one }, set_outer_iv, origin);
+        exit_head = try store.addLowLevelStmt(total, .num_int_add_wrap, &.{ outer_acc, acc }, outer_step, origin);
+    } else {
+        exit_head = try store.addCFStmt(.{ .ret = .{ .value = acc } }, origin);
+    }
+
+    const backedge = try store.addCFStmt(.{ .jump = .{ .target = inner_join } }, origin);
+    const set_acc_b = try store.addCFStmt(.{ .set_local = .{ .target = acc, .value = acc_next, .mode = .initialize_join_param, .next = backedge } }, origin);
+    const set_iv_b = try store.addCFStmt(.{ .set_local = .{ .target = iv, .value = iv_next, .mode = .initialize_join_param, .next = set_acc_b } }, origin);
+    const step_stmt = try store.addLowLevelStmt(iv_next, .num_int_add_wrap, &.{ iv, one }, set_iv_b, origin);
+    const add_stmt = try store.addLowLevelStmt(acc_next, .num_int_add_wrap, &.{ acc, elem }, step_stmt, origin);
+    const body_def = try store.addLowLevelStmt(body_local, .num_int_add_wrap, &.{ elem, five }, add_stmt, origin);
+    const load_stmt = try store.addLowLevelStmt(elem, .list_get_unsafe, &.{ xs, iv }, body_def, origin);
+    const header_switch = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = cond,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = load_stmt }}),
+        .default_branch = exit_head,
+    } }, origin);
+    const cond_stmt = try store.addLowLevelStmt(cond, .num_is_lt, &.{ iv, limit }, header_switch, origin);
+
+    const entry_jump = try store.addCFStmt(.{ .jump = .{ .target = inner_join } }, origin);
+    const set_acc_0 = try store.addCFStmt(.{ .set_local = .{ .target = acc, .value = z, .mode = .initialize_join_param, .next = entry_jump } }, origin);
+    const set_iv_0 = try store.addCFStmt(.{ .set_local = .{ .target = iv, .value = zero_iv, .mode = .initialize_join_param, .next = set_acc_0 } }, origin);
+    const remainder_copy = try store.addCFStmt(.{ .assign_ref = .{
+        .target = z,
+        .op = .{ .kind = .local, .source = if (remainder_reads_body_local) body_local else zero_acc },
+        .next = set_iv_0,
+    } }, origin);
+    const inner_join_stmt = try store.addCFStmt(.{ .join = .{
+        .id = inner_join,
+        .params = try store.addLocalSpan(&.{ iv, acc }),
+        .body = cond_stmt,
+        .remainder = remainder_copy,
+    } }, origin);
+
+    var after_setup = inner_join_stmt;
+    if (nested) {
+        const outer_ret = try store.addCFStmt(.{ .ret = .{ .value = outer_acc } }, origin);
+        const outer_switch = try store.addCFStmt(.{ .switch_stmt = .{
+            .cond = outer_cond,
+            .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = inner_join_stmt }}),
+            .default_branch = outer_ret,
+        } }, origin);
+        const outer_cond_stmt = try store.addLowLevelStmt(outer_cond, .num_is_lt, &.{ outer_iv, outer_limit }, outer_switch, origin);
+        const outer_entry = try store.addCFStmt(.{ .jump = .{ .target = outer_join } }, origin);
+        const set_outer_acc_0 = try store.addCFStmt(.{ .set_local = .{ .target = outer_acc, .value = zero_acc, .mode = .initialize_join_param, .next = outer_entry } }, origin);
+        const set_outer_iv_0 = try store.addCFStmt(.{ .set_local = .{ .target = outer_iv, .value = zero_iv, .mode = .initialize_join_param, .next = set_outer_acc_0 } }, origin);
+        after_setup = try store.addCFStmt(.{ .join = .{
+            .id = outer_join,
+            .params = try store.addLocalSpan(&.{ outer_iv, outer_acc }),
+            .body = outer_cond_stmt,
+            .remainder = set_outer_iv_0,
+        } }, origin);
+    }
+
+    var entry = try store.addCFStmt(.{ .assign_literal = .{ .target = body_local, .value = .{ .i64_literal = .{ .value = 7, .layout_idx = .u32 } }, .next = after_setup } }, origin);
+    entry = try store.addCFStmt(.{ .assign_literal = .{ .target = five, .value = .{ .i64_literal = .{ .value = 5, .layout_idx = .u32 } }, .next = entry } }, origin);
+    entry = try store.addCFStmt(.{ .assign_literal = .{ .target = zero_acc, .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u32 } }, .next = entry } }, origin);
+    entry = try store.addCFStmt(.{ .assign_literal = .{ .target = one, .value = .{ .i64_literal = .{ .value = 1, .layout_idx = .u64 } }, .next = entry } }, origin);
+    entry = try store.addCFStmt(.{ .assign_literal = .{ .target = zero_iv, .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u64 } }, .next = entry } }, origin);
+    entry = try store.addLowLevelStmt(limit, .list_len, &.{xs}, entry, origin);
+
+    const proc_id = try addTestProc(store, &.{ xs, outer_limit }, .u32, entry);
+    return .{
+        .proc_id = proc_id,
+        .remainder_copy = remainder_copy,
+        .remainder_copy_next = set_iv_0,
+        .z = z,
+        .body_local = body_local,
+    };
+}
+
+test "rejects a re-entered loop whose join remainder reads a body-defined local" {
+    const allocator = testing.allocator;
+    var env = try initTestEnv(allocator);
+    defer env.store.deinit();
+    defer env.layouts.deinit();
+
+    // The inner loop is entered once per outer iteration. Its remainder reads
+    // `body_local`, which the scalar body leaves at its last-iteration value but a
+    // vector prefix covering every element would leave stale.
+    const fixture = try buildReentryFixture(&env, true, true);
+    var plan = try analyzeProc(allocator, &env.store, &env.layouts, fixture.proc_id);
+    defer plan.deinit(allocator);
+    try testing.expectEqual(@as(usize, 0), plan.candidates.len);
+}
+
+test "certifier rejects a plan for a re-entered loop whose remainder reads a body-defined local" {
+    const allocator = testing.allocator;
+    var env = try initTestEnv(allocator);
+    defer env.store.deinit();
+    defer env.layouts.deinit();
+
+    // With the remainder reading a loop-invariant local the nested loop is planned
+    // and certified.
+    const fixture = try buildReentryFixture(&env, true, false);
+    var plan = try analyzeProc(allocator, &env.store, &env.layouts, fixture.proc_id);
+    defer plan.deinit(allocator);
+    try testing.expectEqual(@as(usize, 1), plan.candidates.len);
+    try testing.expect(plan.candidates[0].can_rewrite_now);
+    try verifyPlan(allocator, &env.store, &env.layouts, &plan);
+
+    // Point the remainder at the body-defined local instead. Every field of the
+    // plan still describes the loop, so only the liveness rule can reject it.
+    try env.store.replaceCFStmt(fixture.remainder_copy, .{ .assign_ref = .{
+        .target = fixture.z,
+        .op = .{ .kind = .local, .source = fixture.body_local },
+        .next = fixture.remainder_copy_next,
+    } }, .test_fixture);
+
+    try testing.expectError(error.LiveOutBodyLocal, verifyPlan(allocator, &env.store, &env.layouts, &plan));
+
+    var replanned = try analyzeProc(allocator, &env.store, &env.layouts, fixture.proc_id);
+    defer replanned.deinit(allocator);
+    try testing.expectEqual(@as(usize, 0), replanned.candidates.len);
+}
+
+test "still vectorizes a loop entered once whose remainder reads a body-defined local" {
+    const allocator = testing.allocator;
+    var env = try initTestEnv(allocator);
+    defer env.store.deinit();
+    defer env.layouts.deinit();
+
+    // Without an enclosing loop the remainder runs once, before the body ever
+    // does, so reading the local there is unaffected by vectorization.
+    const fixture = try buildReentryFixture(&env, false, true);
+    var plan = try analyzeProc(allocator, &env.store, &env.layouts, fixture.proc_id);
+    defer plan.deinit(allocator);
+    try testing.expectEqual(@as(usize, 1), plan.candidates.len);
+    try verifyPlan(allocator, &env.store, &env.layouts, &plan);
+}
+
+test "rejects a header condition whose target is not a boolean, in planner and certifier" {
+    const allocator = testing.allocator;
+    var env = try initTestEnv(allocator);
+    defer env.store.deinit();
+    defer env.layouts.deinit();
+    const store = &env.store;
+    const origin: StmtOrigin = .test_fixture;
+
+    const list_u8 = try makeListLayout(&env.layouts, .u8);
+    const xs = try store.addLocal(.{ .layout_idx = list_u8 });
+    const limit = try store.addLocal(.{ .layout_idx = .u64 });
+    const zero_iv = try store.addLocal(.{ .layout_idx = .u64 });
+    const one = try store.addLocal(.{ .layout_idx = .u64 });
+    const zero_acc = try store.addLocal(.{ .layout_idx = .u8 });
+    const iv = try store.addLocal(.{ .layout_idx = .u64 });
+    const acc = try store.addLocal(.{ .layout_idx = .u8 });
+    const cond = try store.addLocal(.{ .layout_idx = .bool });
+    // A `u8` local the body adds to every element as a loop-invariant operand.
+    const addend = try store.addLocal(.{ .layout_idx = .u8 });
+    const elem = try store.addLocal(.{ .layout_idx = .u8 });
+    const sum = try store.addLocal(.{ .layout_idx = .u8 });
+    const acc_next = try store.addLocal(.{ .layout_idx = .u8 });
+    const iv_next = try store.addLocal(.{ .layout_idx = .u64 });
+
+    const join_id: JoinPointId = @fromBackingInt(1);
+    const backedge = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, origin);
+    const set_acc_b = try store.addCFStmt(.{ .set_local = .{ .target = acc, .value = acc_next, .mode = .initialize_join_param, .next = backedge } }, origin);
+    const set_iv_b = try store.addCFStmt(.{ .set_local = .{ .target = iv, .value = iv_next, .mode = .initialize_join_param, .next = set_acc_b } }, origin);
+    const step_stmt = try store.addLowLevelStmt(iv_next, .num_int_add_wrap, &.{ iv, one }, set_iv_b, origin);
+    const add_stmt = try store.addLowLevelStmt(acc_next, .num_int_add_wrap, &.{ acc, sum }, step_stmt, origin);
+    const sum_stmt = try store.addLowLevelStmt(sum, .num_int_add_wrap, &.{ elem, addend }, add_stmt, origin);
+    const load_stmt = try store.addLowLevelStmt(elem, .list_get_unsafe, &.{ xs, iv }, sum_stmt, origin);
+    const exit_ret = try store.addCFStmt(.{ .ret = .{ .value = acc } }, origin);
+    const header_switch = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = cond,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = load_stmt }}),
+        .default_branch = exit_ret,
+    } }, origin);
+    const cond_stmt = try store.addLowLevelStmt(cond, .num_is_lt, &.{ iv, limit }, header_switch, origin);
+    const entry_jump = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, origin);
+    const set_acc_0 = try store.addCFStmt(.{ .set_local = .{ .target = acc, .value = zero_acc, .mode = .initialize_join_param, .next = entry_jump } }, origin);
+    const set_iv_0 = try store.addCFStmt(.{ .set_local = .{ .target = iv, .value = zero_iv, .mode = .initialize_join_param, .next = set_acc_0 } }, origin);
+    const join_stmt = try store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = try store.addLocalSpan(&.{ iv, acc }),
+        .body = cond_stmt,
+        .remainder = set_iv_0,
+    } }, origin);
+    var entry = try store.addCFStmt(.{ .assign_literal = .{ .target = addend, .value = .{ .i64_literal = .{ .value = 3, .layout_idx = .u8 } }, .next = join_stmt } }, origin);
+    entry = try store.addCFStmt(.{ .assign_literal = .{ .target = zero_acc, .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u8 } }, .next = entry } }, origin);
+    entry = try store.addCFStmt(.{ .assign_literal = .{ .target = one, .value = .{ .i64_literal = .{ .value = 1, .layout_idx = .u64 } }, .next = entry } }, origin);
+    entry = try store.addCFStmt(.{ .assign_literal = .{ .target = zero_iv, .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u64 } }, .next = entry } }, origin);
+    entry = try store.addLowLevelStmt(limit, .list_len, &.{xs}, entry, origin);
+    const proc_id = try addTestProc(store, &.{xs}, .u8, entry);
+
+    // With a boolean condition `addend` really is loop-invariant.
+    var plan = try analyzeProc(allocator, store, &env.layouts, proc_id);
+    defer plan.deinit(allocator);
+    try testing.expectEqual(@as(usize, 1), plan.candidates.len);
+    try verifyPlan(allocator, store, &env.layouts, &plan);
+
+    // Now let the header assign its condition into `addend` and switch on it. The
+    // body's "invariant" operand is then rewritten on every trip, which a splat
+    // hoisted in front of the vector loop would miss.
+    var retargeted_cond = store.getCFStmt(cond_stmt);
+    retargeted_cond.assign_low_level.target = addend;
+    try store.replaceCFStmt(cond_stmt, retargeted_cond, origin);
+    var retargeted_switch = store.getCFStmt(header_switch);
+    retargeted_switch.switch_stmt.cond = addend;
+    try store.replaceCFStmt(header_switch, retargeted_switch, origin);
+
+    try testing.expectError(error.InvalidConditionStmt, verifyPlan(allocator, store, &env.layouts, &plan));
+
+    var replanned = try analyzeProc(allocator, store, &env.layouts, proc_id);
+    defer replanned.deinit(allocator);
+    try testing.expectEqual(@as(usize, 0), replanned.candidates.len);
+}
+
+test "rewrites every loop of a multi-loop procedure with distinct join ids and complete frame locals" {
+    const allocator = testing.allocator;
+    var env = try initTestEnv(allocator);
+    defer env.store.deinit();
+    defer env.layouts.deinit();
+    const store = &env.store;
+    const origin: StmtOrigin = .test_fixture;
+
+    const list_u32 = try makeListLayout(&env.layouts, .u32);
+    const xs = try store.addLocal(.{ .layout_idx = list_u32 });
+    const limit = try store.addLocal(.{ .layout_idx = .u64 });
+    const zero_iv = try store.addLocal(.{ .layout_idx = .u64 });
+    const one = try store.addLocal(.{ .layout_idx = .u64 });
+    const zero_acc = try store.addLocal(.{ .layout_idx = .u32 });
+
+    // Three sequential xor reductions; each seeds the next.
+    const loop_count = 3;
+    var result = try store.addLocal(.{ .layout_idx = .u32 });
+    var tail = try store.addCFStmt(.{ .ret = .{ .value = result } }, origin);
+    var index: u32 = loop_count;
+    while (index > 0) {
+        index -= 1;
+        const join_id: JoinPointId = @fromBackingInt(index + 1);
+        const iv = try store.addLocal(.{ .layout_idx = .u64 });
+        const acc = try store.addLocal(.{ .layout_idx = .u32 });
+        const cond = try store.addLocal(.{ .layout_idx = .bool });
+        const elem = try store.addLocal(.{ .layout_idx = .u32 });
+        const acc_next = try store.addLocal(.{ .layout_idx = .u32 });
+        const iv_next = try store.addLocal(.{ .layout_idx = .u64 });
+        const seed = if (index == 0) zero_acc else try store.addLocal(.{ .layout_idx = .u32 });
+
+        const backedge = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, origin);
+        const set_acc_b = try store.addCFStmt(.{ .set_local = .{ .target = acc, .value = acc_next, .mode = .initialize_join_param, .next = backedge } }, origin);
+        const set_iv_b = try store.addCFStmt(.{ .set_local = .{ .target = iv, .value = iv_next, .mode = .initialize_join_param, .next = set_acc_b } }, origin);
+        const step_stmt = try store.addLowLevelStmt(iv_next, .num_int_add_wrap, &.{ iv, one }, set_iv_b, origin);
+        const xor_stmt = try store.addLowLevelStmt(acc_next, .num_bitwise_xor, &.{ acc, elem }, step_stmt, origin);
+        const load_stmt = try store.addLowLevelStmt(elem, .list_get_unsafe, &.{ xs, iv }, xor_stmt, origin);
+        const exit_copy = try store.addCFStmt(.{ .assign_ref = .{ .target = result, .op = .{ .kind = .local, .source = acc }, .next = tail } }, origin);
+        const header_switch = try store.addCFStmt(.{ .switch_stmt = .{
+            .cond = cond,
+            .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = load_stmt }}),
+            .default_branch = exit_copy,
+        } }, origin);
+        const cond_stmt = try store.addLowLevelStmt(cond, .num_is_lt, &.{ iv, limit }, header_switch, origin);
+        const entry_jump = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, origin);
+        const set_acc_0 = try store.addCFStmt(.{ .set_local = .{ .target = acc, .value = seed, .mode = .initialize_join_param, .next = entry_jump } }, origin);
+        const set_iv_0 = try store.addCFStmt(.{ .set_local = .{ .target = iv, .value = zero_iv, .mode = .initialize_join_param, .next = set_acc_0 } }, origin);
+        tail = try store.addCFStmt(.{ .join = .{
+            .id = join_id,
+            .params = try store.addLocalSpan(&.{ iv, acc }),
+            .body = cond_stmt,
+            .remainder = set_iv_0,
+        } }, origin);
+        result = seed;
+    }
+    var entry = try store.addCFStmt(.{ .assign_literal = .{ .target = zero_acc, .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u32 } }, .next = tail } }, origin);
+    entry = try store.addCFStmt(.{ .assign_literal = .{ .target = one, .value = .{ .i64_literal = .{ .value = 1, .layout_idx = .u64 } }, .next = entry } }, origin);
+    entry = try store.addCFStmt(.{ .assign_literal = .{ .target = zero_iv, .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u64 } }, .next = entry } }, origin);
+    entry = try store.addLowLevelStmt(limit, .list_len, &.{xs}, entry, origin);
+    const proc_id = try addTestProc(store, &.{xs}, .u32, entry);
+
+    var plan = try analyzeProc(allocator, store, &env.layouts, proc_id);
+    defer plan.deinit(allocator);
+    try testing.expectEqual(@as(usize, loop_count), plan.candidates.len);
+    try verifyPlan(allocator, store, &env.layouts, &plan);
+
+    const locals_before = store.getLocals().len;
+    try testing.expectEqual(@as(usize, loop_count), try rewritePlan(allocator, store, &plan));
+
+    // Every join of the rewritten procedure has its own id.
+    var graph = try ProcGraph.init(allocator, store, store.getProcSpec(proc_id).body.get().?);
+    defer graph.deinit(allocator);
+    try testing.expectEqual(@as(usize, 2 * loop_count), graph.joins.items.len);
+    try testing.expectEqual(@as(u32, 2 * loop_count), graph.join_bodies.count());
+
+    // The frame lists every local exactly once, ascending, including the new ones.
+    const locals_after = store.getLocals().len;
+    try testing.expect(locals_after > locals_before);
+    const frame = store.getLocalSpan(store.getProcSpec(proc_id).frame_locals);
+    try testing.expectEqual(locals_after, frame.len);
+    for (0..frame.len) |i| {
+        try testing.expectEqual(@as(u32, @intCast(i)), @backingInt(GuardedList.at(frame, i)));
+    }
+
+    // Real ARC insertion + ArcCertify accept the rewritten procedure.
+    _ = try Arc.insert(store, &env.layouts, .{ .roots = &.{proc_id}, .prove_uniqueness = true });
+}
+
+test "unswitched unique fast-path loop proves length across join cycle via Galois-dual dataflow" {
+    const allocator = testing.allocator;
+    var env = try initTestEnv(allocator);
+    defer env.store.deinit();
+    defer env.layouts.deinit();
+
+    const store = &env.store;
+    const list_u32 = try makeListLayout(&env.layouts, .u32);
+    const origin: StmtOrigin = .test_fixture;
+
+    const xs_in = try store.addLocal(.{ .layout_idx = list_u32 });
+    const flag_in = try store.addLocal(.{ .layout_idx = .u64 });
+    const limit = try store.addLocal(.{ .layout_idx = .u64 });
+    const one_lit = try store.addLocal(.{ .layout_idx = .u64 });
+    const one_alias = try store.addLocal(.{ .layout_idx = .u64 });
+    const zero_iv = try store.addLocal(.{ .layout_idx = .u64 });
+    const k_three = try store.addLocal(.{ .layout_idx = .u32 });
+    const prepared = try store.addLocal(.{ .layout_idx = list_u32 });
+    const p_list = try store.addLocal(.{ .layout_idx = list_u32 });
+    const p_iv = try store.addLocal(.{ .layout_idx = .u64 });
+    const p_flag = try store.addLocal(.{ .layout_idx = .u64 });
+    const p_inv = try store.addLocal(.{ .layout_idx = .u64 });
+    const cond_fast = try store.addLocal(.{ .layout_idx = .bool });
+    const cond_slow = try store.addLocal(.{ .layout_idx = .bool });
+    const elem_f = try store.addLocal(.{ .layout_idx = .u32 });
+    const val_f = try store.addLocal(.{ .layout_idx = .u32 });
+    const dst_f = try store.addLocal(.{ .layout_idx = list_u32 });
+    const iv_f = try store.addLocal(.{ .layout_idx = .u64 });
+    const elem_s = try store.addLocal(.{ .layout_idx = .u32 });
+    const dst_s = try store.addLocal(.{ .layout_idx = list_u32 });
+    const iv_s = try store.addLocal(.{ .layout_idx = .u64 });
+
+    const j_outer: JoinPointId = @fromBackingInt(1);
+    const j_fast: JoinPointId = @fromBackingInt(2);
+
+    // Fast unswitched loop (self-initialized remainder `jump j_fast`, invariant `p_inv`/`p_flag`,
+    // alias step-one `one_alias = ref.local one_lit`):
+    const fast_back = try store.addCFStmt(.{ .jump = .{ .target = j_fast } }, origin);
+    const fast_set_iv = try store.addCFStmt(.{ .set_local = .{ .target = p_iv, .value = iv_f, .mode = .initialize_join_param, .next = fast_back } }, origin);
+    const fast_set_list = try store.addCFStmt(.{ .set_local = .{ .target = p_list, .value = dst_f, .mode = .initialize_join_param, .next = fast_set_iv } }, origin);
+    const fast_set_inv = try store.addCFStmt(.{ .set_local = .{ .target = p_inv, .value = p_inv, .mode = .initialize_join_param, .next = fast_set_list } }, origin);
+    const fast_step = try store.addLowLevelStmt(iv_f, .num_int_add_proven_cannot_overflow, &.{ p_iv, one_alias }, fast_set_inv, origin);
+    const fast_store = try store.addLowLevelStmt(dst_f, .list_set_in_place_unsafe, &.{ p_list, p_iv, val_f }, fast_step, origin);
+    const fast_mul = try store.addLowLevelStmt(val_f, .num_int_mul_wrap, &.{ elem_f, k_three }, fast_store, origin);
+    const fast_load = try store.addLowLevelStmt(elem_f, .list_get_unsafe, &.{ p_list, p_iv }, fast_mul, origin);
+    const fast_exit = try store.addCFStmt(.{ .ret = .{ .value = p_list } }, origin);
+    const fast_sw = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = cond_fast,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = fast_load }}),
+        .default_branch = fast_exit,
+    } }, origin);
+    const fast_cond = try store.addLowLevelStmt(cond_fast, .num_is_lt, &.{ p_iv, limit }, fast_sw, origin);
+    const fast_entry = try store.addCFStmt(.{ .jump = .{ .target = j_fast } }, origin);
+    const fast_join = try store.addCFStmt(.{ .join = .{
+        .id = j_fast,
+        .params = try store.addLocalSpan(&.{ p_list, p_iv, p_inv, p_flag }),
+        .body = fast_cond,
+        .remainder = fast_entry,
+    } }, origin);
+
+    // Slow path: `list_set(p_list, ...)` + `set p_flag := one_lit` + `jump j_outer`.
+    const slow_back = try store.addCFStmt(.{ .jump = .{ .target = j_outer } }, origin);
+    const slow_set_flag = try store.addCFStmt(.{ .set_local = .{ .target = p_flag, .value = one_lit, .mode = .initialize_join_param, .next = slow_back } }, origin);
+    const slow_set_iv = try store.addCFStmt(.{ .set_local = .{ .target = p_iv, .value = iv_s, .mode = .initialize_join_param, .next = slow_set_flag } }, origin);
+    const slow_set_list = try store.addCFStmt(.{ .set_local = .{ .target = p_list, .value = dst_s, .mode = .initialize_join_param, .next = slow_set_iv } }, origin);
+    const slow_step = try store.addLowLevelStmt(iv_s, .num_int_add_proven_cannot_overflow, &.{ p_iv, one_lit }, slow_set_list, origin);
+    const slow_store = try store.addLowLevelStmt(dst_s, .list_set, &.{ p_list, p_iv, elem_s }, slow_step, origin);
+    const slow_load = try store.addLowLevelStmt(elem_s, .list_get_unsafe, &.{ p_list, p_iv }, slow_store, origin);
+    const slow_exit = try store.addCFStmt(.{ .ret = .{ .value = p_list } }, origin);
+    const slow_sw = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = cond_slow,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = slow_load }}),
+        .default_branch = slow_exit,
+    } }, origin);
+    const slow_cond = try store.addLowLevelStmt(cond_slow, .num_is_lt, &.{ p_iv, limit }, slow_sw, origin);
+
+    const outer_dispatch = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = p_flag,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = fast_join }}),
+        .default_branch = slow_cond,
+    } }, origin);
+    const outer_entry = try store.addCFStmt(.{ .jump = .{ .target = j_outer } }, origin);
+    const init_flag = try store.addCFStmt(.{ .set_local = .{ .target = p_flag, .value = flag_in, .mode = .initialize_join_param, .next = outer_entry } }, origin);
+    const init_inv = try store.addCFStmt(.{ .set_local = .{ .target = p_inv, .value = zero_iv, .mode = .initialize_join_param, .next = init_flag } }, origin);
+    const init_iv = try store.addCFStmt(.{ .set_local = .{ .target = p_iv, .value = zero_iv, .mode = .initialize_join_param, .next = init_inv } }, origin);
+    const init_list = try store.addCFStmt(.{ .set_local = .{ .target = p_list, .value = prepared, .mode = .initialize_join_param, .next = init_iv } }, origin);
+    const prep = try store.addLowLevelStmt(prepared, .list_map_prepare_reuse, &.{xs_in}, init_list, origin);
+    const outer_join = try store.addCFStmt(.{ .join = .{
+        .id = j_outer,
+        .params = try store.addLocalSpan(&.{ p_list, p_iv, p_inv, p_flag }),
+        .body = outer_dispatch,
+        .remainder = prep,
+    } }, origin);
+
+    var entry = try store.addCFStmt(.{ .assign_literal = .{ .target = k_three, .value = .{ .i64_literal = .{ .value = 3, .layout_idx = .u32 } }, .next = outer_join } }, origin);
+    entry = try store.addCFStmt(.{ .assign_literal = .{ .target = zero_iv, .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u64 } }, .next = entry } }, origin);
+    entry = try store.addCFStmt(.{ .assign_ref = .{ .target = one_alias, .op = .{ .kind = .local, .source = one_lit }, .next = entry } }, origin);
+    entry = try store.addCFStmt(.{ .assign_literal = .{ .target = one_lit, .value = .{ .i64_literal = .{ .value = 1, .layout_idx = .u64 } }, .next = entry } }, origin);
+    entry = try store.addLowLevelStmt(limit, .list_len, &.{xs_in}, entry, origin);
+    const proc_id = try addTestProc(store, &.{ xs_in, flag_in }, list_u32, entry);
+
+    var plan = try analyzeProc(allocator, store, &env.layouts, proc_id);
+    defer plan.deinit(allocator);
+    try testing.expectEqual(@as(usize, 1), plan.candidates.len);
+    try testing.expect(plan.candidates[0].can_rewrite_now);
+    try verifyPlan(allocator, store, &env.layouts, &plan);
+    try testing.expectEqual(@as(usize, 1), try rewritePlan(allocator, store, &plan));
+    _ = try Arc.insert(store, &env.layouts, .{ .roots = &.{proc_id}, .prove_uniqueness = true });
+}
+
+test "Galois-dual length dataflow rejects stale list surviving across limit redefinition" {
+    const allocator = testing.allocator;
+    var env = try initTestEnv(allocator);
+    defer env.store.deinit();
+    defer env.layouts.deinit();
+
+    const store = &env.store;
+    const list_u32 = try makeListLayout(&env.layouts, .u32);
+    const origin: StmtOrigin = .test_fixture;
+
+    // `other_list` is NOT proven to have `len(xs_in)` on the `flag_in == 0` branch;
+    // both `provesMustHaveLen` and `certifiesMustHaveLen` must reject vectorizing the loop.
+    const xs_in = try store.addLocal(.{ .layout_idx = list_u32 });
+    const other_list = try store.addLocal(.{ .layout_idx = list_u32 });
+    const flag_in = try store.addLocal(.{ .layout_idx = .u64 });
+    const limit = try store.addLocal(.{ .layout_idx = .u64 });
+    const one_lit = try store.addLocal(.{ .layout_idx = .u64 });
+    const zero_iv = try store.addLocal(.{ .layout_idx = .u64 });
+    const zero_acc = try store.addLocal(.{ .layout_idx = .u32 });
+    const chosen = try store.addLocal(.{ .layout_idx = list_u32 });
+    const p_iv = try store.addLocal(.{ .layout_idx = .u64 });
+    const p_acc = try store.addLocal(.{ .layout_idx = .u32 });
+    const cond = try store.addLocal(.{ .layout_idx = .bool });
+    const elem = try store.addLocal(.{ .layout_idx = .u32 });
+    const acc_next = try store.addLocal(.{ .layout_idx = .u32 });
+    const iv_next = try store.addLocal(.{ .layout_idx = .u64 });
+
+    const j_merge: JoinPointId = @fromBackingInt(1);
+    const j_loop: JoinPointId = @fromBackingInt(2);
+
+    const loop_back = try store.addCFStmt(.{ .jump = .{ .target = j_loop } }, origin);
+    const set_acc_b = try store.addCFStmt(.{ .set_local = .{ .target = p_acc, .value = acc_next, .mode = .initialize_join_param, .next = loop_back } }, origin);
+    const set_iv_b = try store.addCFStmt(.{ .set_local = .{ .target = p_iv, .value = iv_next, .mode = .initialize_join_param, .next = set_acc_b } }, origin);
+    const step_stmt = try store.addLowLevelStmt(iv_next, .num_int_add_proven_cannot_overflow, &.{ p_iv, one_lit }, set_iv_b, origin);
+    const add_stmt = try store.addLowLevelStmt(acc_next, .num_int_add_wrap, &.{ p_acc, elem }, step_stmt, origin);
+    const load_stmt = try store.addLowLevelStmt(elem, .list_get_unsafe, &.{ chosen, p_iv }, add_stmt, origin);
+    const exit_ret = try store.addCFStmt(.{ .ret = .{ .value = p_acc } }, origin);
+    const header_sw = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = cond,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = load_stmt }}),
+        .default_branch = exit_ret,
+    } }, origin);
+    const cond_stmt = try store.addLowLevelStmt(cond, .num_is_lt, &.{ p_iv, limit }, header_sw, origin);
+    const loop_entry = try store.addCFStmt(.{ .jump = .{ .target = j_loop } }, origin);
+    const set_acc_0 = try store.addCFStmt(.{ .set_local = .{ .target = p_acc, .value = zero_acc, .mode = .initialize_join_param, .next = loop_entry } }, origin);
+    const set_iv_0 = try store.addCFStmt(.{ .set_local = .{ .target = p_iv, .value = zero_iv, .mode = .initialize_join_param, .next = set_acc_0 } }, origin);
+    const loop_join = try store.addCFStmt(.{ .join = .{
+        .id = j_loop,
+        .params = try store.addLocalSpan(&.{ p_iv, p_acc }),
+        .body = cond_stmt,
+        .remainder = set_iv_0,
+    } }, origin);
+
+    const merge_jump_1 = try store.addCFStmt(.{ .jump = .{ .target = j_merge } }, origin);
+    const pick_xs = try store.addCFStmt(.{ .set_local = .{ .target = chosen, .value = xs_in, .mode = .initialize_join_param, .next = merge_jump_1 } }, origin);
+    const merge_jump_0 = try store.addCFStmt(.{ .jump = .{ .target = j_merge } }, origin);
+    const pick_other = try store.addCFStmt(.{ .set_local = .{ .target = chosen, .value = other_list, .mode = .initialize_join_param, .next = merge_jump_0 } }, origin);
+    const pick_sw = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = flag_in,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = pick_xs }}),
+        .default_branch = pick_other,
+    } }, origin);
+    const merge_join = try store.addCFStmt(.{ .join = .{
+        .id = j_merge,
+        .params = try store.addLocalSpan(&.{chosen}),
+        .body = loop_join,
+        .remainder = pick_sw,
+    } }, origin);
+
+    var entry = try store.addCFStmt(.{ .assign_literal = .{ .target = zero_acc, .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u32 } }, .next = merge_join } }, origin);
+    entry = try store.addCFStmt(.{ .assign_literal = .{ .target = zero_iv, .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u64 } }, .next = entry } }, origin);
+    entry = try store.addCFStmt(.{ .assign_literal = .{ .target = one_lit, .value = .{ .i64_literal = .{ .value = 1, .layout_idx = .u64 } }, .next = entry } }, origin);
+    entry = try store.addLowLevelStmt(limit, .list_len, &.{xs_in}, entry, origin);
+    const proc_id = try addTestProc(store, &.{ xs_in, other_list, flag_in }, .u32, entry);
+
+    var plan = try analyzeProc(allocator, store, &env.layouts, proc_id);
+    defer plan.deinit(allocator);
+    try testing.expectEqual(@as(usize, 0), plan.candidates.len);
+
+    // Confirm both planner and certifier directly return false on `chosen`.
+    var pp = try PlanProc.init(allocator, store, entry);
+    defer pp.deinit();
+    const target_node = pp.graph.indexOf(loop_entry).?;
+    try testing.expect(!try pp.provesMustHaveLen(target_node, limit, chosen));
+
+    var vp = try VerifyProc.init(allocator, store, entry);
+    defer vp.deinit();
+    const v_target_node = vp.graph.indexOf(loop_entry).?;
+    try testing.expect(!try vp.certifiesMustHaveLen(v_target_node, limit, chosen));
 }

@@ -318,6 +318,9 @@ pub const LowLevel = enum(u16) {
     simd_sum_lanes_wrap,
     simd_clmul_lo,
     simd_clmul_hi,
+    // Store 16 bytes directly into a proven-unique list at `index * elem_size`
+    // (no runtime uniqueness check or COW clone).
+    simd_store_16_in_place_unchecked,
     // Numeric parsing operations
     u8_from_str,
     i8_from_str,
@@ -690,7 +693,7 @@ pub const LowLevel = enum(u16) {
     pub fn simdOpIndex(self: LowLevel) ?u8 {
         const raw = @backingInt(self);
         const first = @backingInt(LowLevel.simd_load_16_unchecked);
-        const last = @backingInt(LowLevel.simd_clmul_hi);
+        const last = @backingInt(LowLevel.simd_store_16_in_place_unchecked);
         if (raw < first or raw > last) return null;
         return @intCast(raw - first);
     }
@@ -1225,6 +1228,9 @@ pub const LowLevel = enum(u16) {
         // SIMD byte stores and appends consume/update their List(U8),
         // which is argument 1 in both primitive signatures.
         .simd_store_16_unchecked = byType(.runtimeUniqueness(arg_1)).mutatesMemory(),
+        // Unconditional in-place 16-byte SIMD store into a proven-unique list
+        // of non-refcounted scalar elements (`vector, list, index -> list`).
+        .simd_store_16_in_place_unchecked = byType(.consumesArgsReturningConsumedArgs(arg_1)).mutatesMemory(),
         .simd_append_16 = byType(.runtimeUniqueness(arg_1)).total(),
 
         .list_prepend = byLayout(.runtimeUniquenessRetainingArgs(arg_0, arg_1)).elements(&.{ .layout, .layout }).total(),

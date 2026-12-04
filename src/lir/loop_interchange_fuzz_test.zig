@@ -306,6 +306,16 @@ fn evalProc(
                     var v: [16]u8 = @splat(0);
                     @memcpy(&v, lst.bytes[off..][0..16]);
                     env[@backingInt(ll.target)] = .{ .vec128 = v };
+                } else if (ll.op == .simd_store_16_in_place_unchecked) {
+                    const vv = env[@backingInt(GuardedList.at(args, 0))];
+                    const lv = env[@backingInt(GuardedList.at(args, 1))];
+                    const iv = env[@backingInt(GuardedList.at(args, 2))];
+                    if (vv != .vec128 or lv != .list_idx or iv != .scalar) return error.InvalidLayout;
+                    const lst = &lists.items[lv.list_idx];
+                    const off: usize = @intCast(iv.scalar * lst.elem_kind.elemBytes());
+                    if (off + 16 > lst.bytes.len) return error.OutOfBounds;
+                    @memcpy(lst.bytes[off..][0..16], &vv.vec128);
+                    env[@backingInt(ll.target)] = lv;
                 } else if (ll.op == .simd_store_16_unchecked) {
                     const vv = env[@backingInt(GuardedList.at(args, 0))];
                     const lv = env[@backingInt(GuardedList.at(args, 1))];
