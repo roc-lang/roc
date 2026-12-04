@@ -695,6 +695,7 @@ fn computeBottomUpWaves(
                 .decref => |s| try stmt_stack.append(allocator, s.next),
                 .decref_if_initialized => |s| try stmt_stack.append(allocator, s.next),
                 .free => |s| try stmt_stack.append(allocator, s.next),
+                inline .arena_enter, .arena_exit => |s| try stmt_stack.append(allocator, s.next),
                 .debug => |s| try stmt_stack.append(allocator, s.next),
                 .expect => |s| try stmt_stack.append(allocator, s.next),
                 .assign_call_erased => |s| try stmt_stack.append(allocator, s.next),

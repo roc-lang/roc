@@ -116,7 +116,9 @@ pub const MAGIC: u32 = 0x52494c52; // "RLIR" in little-endian bytes.
 /// v89: direct calls state their frame replacement storage plan.
 /// v90: an effect names the arguments it stores others into
 ///      (`args_stored_into`).
-pub const FORMAT_VERSION: u32 = 90;
+/// v91: adds `arena_enter`, `arena_exit`, `AllocStorage`, `CallExtra.pass_arena`,
+///      `LowLevelExtra.alloc_storage`, and `LirProcSpec` arena metadata.
+pub const FORMAT_VERSION: u32 = 91;
 const StaticDataImage = @import("lir_image_static_data.zig").Schema(@This());
 
 /// Public `ImageError` declaration.
@@ -240,6 +242,7 @@ pub const LirStoreImage = extern struct {
     inline_scopes: ArrayRef,
     proc_locs: ArrayRef,
     proc_debug_names: ArrayRef,
+    proc_arena_info: ArrayRef,
     local_names: ArrayRef,
 
     fn fromStore(encoder: anytype, store: *const LirStore) @TypeOf(encoder).Error!LirStoreImage {
@@ -275,6 +278,7 @@ pub const LirStoreImage = extern struct {
             .inline_scopes = try encoder.ref(store.inline_scopes.unsafeRawItemsForView()),
             .proc_locs = try encoder.ref(store.proc_locs.unsafeRawItemsForView()),
             .proc_debug_names = try encoder.ref(store.proc_debug_names.unsafeRawItemsForView()),
+            .proc_arena_info = try encoder.ref(store.proc_arena_info.unsafeRawItemsForView()),
             .local_names = try encoder.ref(store.local_names.unsafeRawItemsForView()),
         };
     }
@@ -331,6 +335,7 @@ pub const LirStoreImage = extern struct {
             .body_prefix = std.mem.zeroes(LirStore.BodyPrefix),
             .proc_locs = try guardedListFromRef(base.SourceLoc, "LirStore.proc_locs", base_ptr, image_size, self.proc_locs),
             .proc_debug_names = try guardedListFromRef(base.StringLiteral.Idx, "LirStore.proc_debug_names", base_ptr, image_size, self.proc_debug_names),
+            .proc_arena_info = try guardedListFromRef(LIR.ProcArenaInfo, "LirStore.proc_arena_info", base_ptr, image_size, self.proc_arena_info),
             .local_names = try guardedListFromRef(base.StringLiteral.Idx, "LirStore.local_names", base_ptr, image_size, self.local_names),
         };
     }
@@ -542,7 +547,7 @@ comptime {
     // `recursive_digests` serve only commits,
     // which a view never makes; and its `commit_scratch` and
     // `scratch_field_offsets` are scratch that views start empty.
-    std.debug.assert(@typeInfo(LirStore).@"struct".field_names.len == 41);
+    std.debug.assert(@typeInfo(LirStore).@"struct".field_names.len == 42);
     std.debug.assert(@typeInfo(layout_mod.Store).@"struct".field_names.len == 22);
     std.debug.assert(@typeInfo(base.StringLiteral.Store).@"struct".field_names.len == 1);
 
@@ -917,7 +922,7 @@ test "LIR image declarations are referenced" {
     std.testing.refAllDecls(@This());
 }
 
-/// The 25 `LirStore` array-backed lists serialized as `ArrayRef`s, in the order
+/// The 27 `LirStore` array-backed lists serialized as `ArrayRef`s, in the order
 /// they appear in `LirStoreImage`. `strings` (a sub-image) and the scalar
 /// `next_synthetic_symbol` are serialized too but exercised separately below.
 const serialized_guarded_fields = [_][]const u8{
@@ -946,6 +951,7 @@ const serialized_guarded_fields = [_][]const u8{
     "inline_scopes",
     "proc_locs",
     "proc_debug_names",
+    "proc_arena_info",
     "local_names",
 };
 

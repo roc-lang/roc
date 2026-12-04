@@ -798,6 +798,10 @@ const GvnContext = struct {
                     try bumpIn.add(&self.stmt_in_degree, self.allocator, s.next);
                     try stack.append(self.allocator, s.next);
                 },
+                inline .arena_enter, .arena_exit => |s| {
+                    try bumpIn.add(&self.stmt_in_degree, self.allocator, s.next);
+                    try stack.append(self.allocator, s.next);
+                },
                 .debug => |s| {
                     try bumpIn.add(&self.stmt_in_degree, self.allocator, s.next);
                     try stack.append(self.allocator, s.next);
@@ -2054,6 +2058,12 @@ const GvnContext = struct {
                     try self.recordInvalidate(s.value);
                     current = s.next;
                 },
+                inline .arena_enter, .arena_exit => |s| {
+                    self.rc_epoch += 1;
+                    self.mem_epoch += 1;
+                    self.heap_write_count += 1;
+                    current = s.next;
+                },
                 // Unique in-place mutations (`store_struct`, `store_tag`):
                 // Record the mutated base pointer and advance `mem_epoch` for unknown pointers,
                 // while known immutable/shared params stay valid by Roc's region disjointness!
@@ -2628,6 +2638,10 @@ const GvnContext = struct {
                     s.next = resolveEdge(rewrites, s.next);
                     try stack.append(allocator, s.next);
                 },
+                inline .arena_enter, .arena_exit => |*s| {
+                    s.next = resolveEdge(rewrites, s.next);
+                    try stack.append(allocator, s.next);
+                },
                 .debug => |*s| {
                     s.next = resolveEdge(rewrites, s.next);
                     try stack.append(allocator, s.next);
@@ -2779,6 +2793,8 @@ const GvnContext = struct {
                 .join,
                 .switch_stmt,
                 .switch_initialized_payload,
+                .arena_enter,
+                .arena_exit,
                 .str_match,
                 .str_match_set,
                 .ret,
@@ -2856,6 +2872,7 @@ const GvnContext = struct {
                 .decref => |x| try stack.append(self.allocator, x.next),
                 .decref_if_initialized => |x| try stack.append(self.allocator, x.next),
                 .free => |x| try stack.append(self.allocator, x.next),
+                inline .arena_enter, .arena_exit => |x| try stack.append(self.allocator, x.next),
                 .debug => |x| try stack.append(self.allocator, x.next),
                 .expect => |x| try stack.append(self.allocator, x.next),
                 .dyn => |x| try stack.append(self.allocator, x.next),
@@ -2895,6 +2912,7 @@ const GvnContext = struct {
                 .decref => |x| cur = x.next,
                 .decref_if_initialized => |x| cur = x.next,
                 .free => |x| cur = x.next,
+                inline .arena_enter, .arena_exit => |x| cur = x.next,
                 .debug => |x| cur = x.next,
                 .expect => |x| cur = x.next,
                 .dyn => |x| cur = x.next,
@@ -2965,6 +2983,7 @@ const GvnContext = struct {
                 .decref => |x| try stack.append(self.allocator, x.next),
                 .decref_if_initialized => |x| try stack.append(self.allocator, x.next),
                 .free => |x| try stack.append(self.allocator, x.next),
+                inline .arena_enter, .arena_exit => |x| try stack.append(self.allocator, x.next),
                 .debug => |x| try stack.append(self.allocator, x.next),
                 .expect => |x| try stack.append(self.allocator, x.next),
                 .dyn => |x| try stack.append(self.allocator, x.next),
@@ -3028,6 +3047,8 @@ const GvnContext = struct {
                 .join,
                 .switch_initialized_payload,
                 .str_match,
+                .arena_enter,
+                .arena_exit,
                 .str_match_set,
                 .jump,
                 .ret,
@@ -3203,6 +3224,8 @@ const GvnContext = struct {
                 .join,
                 .switch_stmt,
                 .switch_initialized_payload,
+                .arena_enter,
+                .arena_exit,
                 .str_match,
                 .str_match_set,
                 .ret,
@@ -3368,6 +3391,8 @@ const GvnContext = struct {
                 .join,
                 .switch_initialized_payload,
                 .str_match,
+                .arena_enter,
+                .arena_exit,
                 .str_match_set,
                 .jump,
                 .ret,
@@ -3599,6 +3624,7 @@ const GvnContext = struct {
                         try used.put(self.allocator, s.value, {});
                         try stack.append(self.allocator, s.next);
                     },
+                    inline .arena_enter, .arena_exit => |s| try stack.append(self.allocator, s.next),
                     .debug => |s| {
                         try used.put(self.allocator, s.message, {});
                         try stack.append(self.allocator, s.next);
@@ -3679,6 +3705,8 @@ const GvnContext = struct {
                     .decref,
                     .decref_if_initialized,
                     .free,
+                    .arena_enter,
+                    .arena_exit,
                     .debug,
                     .expect,
                     .expect_err,
@@ -3865,6 +3893,7 @@ const GvnContext = struct {
                 .decref => |s| current = s.next,
                 .decref_if_initialized => |s| current = s.next,
                 .free => |s| current = s.next,
+                inline .arena_enter, .arena_exit => |s| current = s.next,
                 .debug => |s| current = s.next,
                 .expect => |s| current = s.next,
                 .dyn => |s| current = s.next,
@@ -3993,6 +4022,7 @@ const GvnContext = struct {
                     .incref => |s| try rem_stack.append(self.allocator, s.next),
                     .decref => |s| try rem_stack.append(self.allocator, s.next),
                     .decref_if_initialized => |s| try rem_stack.append(self.allocator, s.next),
+                    inline .arena_enter, .arena_exit => |s| try rem_stack.append(self.allocator, s.next),
                     .debug => |s| try rem_stack.append(self.allocator, s.next),
                     .expect => |s| try rem_stack.append(self.allocator, s.next),
                     .dyn => |s| try rem_stack.append(self.allocator, s.next),
@@ -4093,6 +4123,7 @@ const GvnContext = struct {
                 .incref => |s| try stack.append(self.allocator, s.next),
                 .decref => |s| try stack.append(self.allocator, s.next),
                 .decref_if_initialized => |s| try stack.append(self.allocator, s.next),
+                inline .arena_enter, .arena_exit => |s| try stack.append(self.allocator, s.next),
                 .debug => |s| try stack.append(self.allocator, s.next),
                 .expect => |s| try stack.append(self.allocator, s.next),
                 .ret, .crash, .runtime_error, .comptime_exhaustiveness_failed, .expect_err => {},
@@ -4218,6 +4249,8 @@ const GvnContext = struct {
                     .decref,
                     .decref_if_initialized,
                     .free,
+                    .arena_enter,
+                    .arena_exit,
                     .debug,
                     .expect,
                     .expect_err,
@@ -4305,6 +4338,8 @@ const GvnContext = struct {
                 .jump,
                 .ret,
                 .crash,
+                .arena_enter,
+                .arena_exit,
                 .runtime_error,
                 .comptime_exhaustiveness_failed,
                 => unreachable, // only assign_literal/assign_low_level/assign_ref are added to hoisted_ids
@@ -4479,6 +4514,7 @@ pub fn foldConstantsInPlace(store: *LirStore, allocator: Allocator) Allocator.Er
                 .decref => |s| try pushIfNew(&seen, &stack, allocator, s.next),
                 .decref_if_initialized => |s| try pushIfNew(&seen, &stack, allocator, s.next),
                 .free => |s| try pushIfNew(&seen, &stack, allocator, s.next),
+                inline .arena_enter, .arena_exit => |s| try pushIfNew(&seen, &stack, allocator, s.next),
                 .debug => |s| try pushIfNew(&seen, &stack, allocator, s.next),
                 .expect => |s| try pushIfNew(&seen, &stack, allocator, s.next),
                 .jump, .ret, .crash, .runtime_error, .comptime_exhaustiveness_failed, .expect_err => {},
@@ -4574,6 +4610,8 @@ pub fn foldConstantsInPlace(store: *LirStore, allocator: Allocator) Allocator.Er
                     .switch_stmt,
                     .switch_initialized_payload,
                     .str_match,
+                    .arena_enter,
+                    .arena_exit,
                     .str_match_set,
                     .jump,
                     .ret,
@@ -4952,6 +4990,7 @@ fn partitionRangeGuardedSwitchChains(
                 try bumpLocal(&use_count, allocator, s.value);
                 try bumpStmt(&in_degree, allocator, s.next);
             },
+            inline .arena_enter, .arena_exit => |s| try bumpStmt(&in_degree, allocator, s.next),
             .debug => |s| {
                 try bumpLocal(&use_count, allocator, s.message);
                 try bumpStmt(&in_degree, allocator, s.next);
@@ -5308,6 +5347,7 @@ fn eliminateRedundantListReserves(
             .decref => |s| try pushChild(&seen, &stack, allocator, s.next),
             .decref_if_initialized => |s| try pushChild(&seen, &stack, allocator, s.next),
             .free => |s| try pushChild(&seen, &stack, allocator, s.next),
+            inline .arena_enter, .arena_exit => |s| try pushChild(&seen, &stack, allocator, s.next),
             .debug => |s| try pushChild(&seen, &stack, allocator, s.next),
             .expect => |s| try pushChild(&seen, &stack, allocator, s.next),
             .switch_stmt => |s| {
@@ -5522,6 +5562,8 @@ pub fn inlineLeafProcs(
                 .decref,
                 .decref_if_initialized,
                 .free,
+                .arena_enter,
+                .arena_exit,
                 .debug,
                 .expect,
                 .expect_err,
@@ -5676,6 +5718,8 @@ pub fn inlineLeafProcs(
                 .decref,
                 .decref_if_initialized,
                 .free,
+                .arena_enter,
+                .arena_exit,
                 .switch_stmt,
                 .switch_initialized_payload,
                 .str_match,
@@ -5719,6 +5763,8 @@ pub fn inlineLeafProcs(
                 .decref_if_initialized,
                 .free,
                 .switch_stmt,
+                .arena_enter,
+                .arena_exit,
                 .switch_initialized_payload,
                 .str_match,
                 .str_match_set,
@@ -5939,6 +5985,8 @@ pub fn inlineLeafProcs(
                             }
                         }
                     },
+                    .arena_enter,
+                    .arena_exit,
                     .debug,
                     .expect,
                     .expect_err,
@@ -6355,6 +6403,8 @@ fn stmtReadsAnyInSet(
         },
         .assign_literal,
         .init_uninitialized,
+        .arena_enter,
+        .arena_exit,
         .jump,
         .runtime_error,
         .comptime_exhaustiveness_failed,
@@ -6707,6 +6757,7 @@ fn specializeNonUniqueScalarListSetsProc(
             .decref => |s| try pushChild(&seen, &stack, allocator, s.next),
             .decref_if_initialized => |s| try pushChild(&seen, &stack, allocator, s.next),
             .free => |s| try pushChild(&seen, &stack, allocator, s.next),
+            inline .arena_enter, .arena_exit => |s| try pushChild(&seen, &stack, allocator, s.next),
             .debug => |s| try pushChild(&seen, &stack, allocator, s.next),
             .expect => |s| try pushChild(&seen, &stack, allocator, s.next),
             .switch_stmt => |s| {
@@ -6877,6 +6928,7 @@ fn elimRedundantBitmasksProc(
             .decref => |s| try stack.append(allocator, s.next),
             .decref_if_initialized => |s| try stack.append(allocator, s.next),
             .free => |s| try stack.append(allocator, s.next),
+            inline .arena_enter, .arena_exit => |s| try stack.append(allocator, s.next),
             .debug => |s| try stack.append(allocator, s.next),
             .expect => |s| try stack.append(allocator, s.next),
             .dyn => |s| try stack.append(allocator, s.next),
@@ -7068,7 +7120,7 @@ fn elimRedundantBitmasksProc(
                 _ = const_val.remove(s.payload);
                 if (unsignedLayoutMax(store.getLocal(s.payload).layout_idx)) |mx| _ = try raiseUb(&ub, allocator, s.payload, mx);
             },
-            .incref, .decref, .decref_if_initialized, .free, .debug, .expect, .dyn, .switch_stmt, .str_match, .str_match_set, .jump, .ret, .crash, .runtime_error, .comptime_exhaustiveness_failed, .expect_err => {},
+            .incref, .decref, .decref_if_initialized, .free, .arena_enter, .arena_exit, .debug, .expect, .dyn, .switch_stmt, .str_match, .str_match_set, .jump, .ret, .crash, .runtime_error, .comptime_exhaustiveness_failed, .expect_err => {},
         }
     }
 
@@ -7137,7 +7189,7 @@ fn elimRedundantBitmasksProc(
                         }
                     }
                 },
-                .assign_literal, .init_uninitialized, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .incref, .decref, .decref_if_initialized, .free, .debug, .expect, .dyn, .join, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .jump, .ret, .crash, .runtime_error, .comptime_exhaustiveness_failed, .expect_err => {},
+                .assign_literal, .init_uninitialized, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .incref, .decref, .decref_if_initialized, .free, .arena_enter, .arena_exit, .debug, .expect, .dyn, .join, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .jump, .ret, .crash, .runtime_error, .comptime_exhaustiveness_failed, .expect_err => {},
             }
         }
         if (!changed) break;
@@ -7417,6 +7469,7 @@ fn elimDeadPureScalarCyclesProc(
                 try markLive(&live, &live_work, allocator, s.value);
                 try pushChild(&seen, &stack, allocator, s.next);
             },
+            inline .arena_enter, .arena_exit => |s| try pushChild(&seen, &stack, allocator, s.next),
             .debug => |s| {
                 try markLive(&live, &live_work, allocator, s.message);
                 try pushChild(&seen, &stack, allocator, s.next);
@@ -7579,6 +7632,8 @@ fn elimDeadPureScalarCyclesProc(
             .switch_stmt,
             .switch_initialized_payload,
             .str_match,
+            .arena_enter,
+            .arena_exit,
             .str_match_set,
             .jump,
             .ret,
@@ -7715,6 +7770,7 @@ fn rewriteLte1SubWrapToEqSwitchProc(
             .decref => |s| try pushChild(&seen, &stack, allocator, s.next),
             .decref_if_initialized => |s| try pushChild(&seen, &stack, allocator, s.next),
             .free => |s| try pushChild(&seen, &stack, allocator, s.next),
+            inline .arena_enter, .arena_exit => |s| try pushChild(&seen, &stack, allocator, s.next),
             .debug => |s| try pushChild(&seen, &stack, allocator, s.next),
             .expect => |s| try pushChild(&seen, &stack, allocator, s.next),
             .switch_stmt => |s| {
@@ -7989,6 +8045,7 @@ fn inlineTinyTailJoinsProc(
             .decref => |s| try pushChild(&seen, &stack, allocator, s.next),
             .decref_if_initialized => |s| try pushChild(&seen, &stack, allocator, s.next),
             .free => |s| try pushChild(&seen, &stack, allocator, s.next),
+            inline .arena_enter, .arena_exit => |s| try pushChild(&seen, &stack, allocator, s.next),
             .debug => |s| try pushChild(&seen, &stack, allocator, s.next),
             .expect => |s| try pushChild(&seen, &stack, allocator, s.next),
             .switch_stmt => |s| {
@@ -8125,6 +8182,8 @@ fn inlineTinyTailJoinsProc(
                                     .join,
                                     .switch_stmt,
                                     .switch_initialized_payload,
+                                    .arena_enter,
+                                    .arena_exit,
                                     .str_match,
                                     .str_match_set,
                                     .ret,
@@ -8172,6 +8231,8 @@ fn inlineTinyTailJoinsProc(
                                     .join,
                                     .jump,
                                     .switch_initialized_payload,
+                                    .arena_enter,
+                                    .arena_exit,
                                     .str_match,
                                     .str_match_set,
                                     .ret,
@@ -8237,6 +8298,8 @@ fn inlineTinyTailJoinsProc(
                                     .join,
                                     .switch_stmt,
                                     .switch_initialized_payload,
+                                    .arena_enter,
+                                    .arena_exit,
                                     .str_match,
                                     .str_match_set,
                                     .ret,
@@ -8313,6 +8376,8 @@ fn inlineTinyTailJoinsProc(
                                     .join,
                                     .switch_stmt,
                                     .switch_initialized_payload,
+                                    .arena_enter,
+                                    .arena_exit,
                                     .str_match,
                                     .str_match_set,
                                     .ret,
@@ -8495,6 +8560,7 @@ fn inlineTinyTailJoinsProc(
                 .decref => |s| try pushChild(&rseen, &rstack, allocator, s.next),
                 .decref_if_initialized => |s| try pushChild(&rseen, &rstack, allocator, s.next),
                 .free => |s| try pushChild(&rseen, &rstack, allocator, s.next),
+                inline .arena_enter, .arena_exit => |s| try pushChild(&rseen, &rstack, allocator, s.next),
                 .debug => |s| try pushChild(&rseen, &rstack, allocator, s.next),
                 .expect => |s| try pushChild(&rseen, &rstack, allocator, s.next),
                 .switch_stmt => |s| {
@@ -8697,7 +8763,7 @@ fn forwardChainedSetLocalsProc(
                     try pushEdge(&seen, &stack, &in_degree, allocator, s.next);
                 }
             },
-            inline .assign_literal, .assign_low_level, .assign_ref, .assign_call_erased, .assign_packed_erased_fn, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .init_uninitialized, .dyn, .incref, .decref, .decref_if_initialized, .free, .debug, .expect => |s| {
+            inline .assign_literal, .assign_low_level, .assign_ref, .assign_call_erased, .assign_packed_erased_fn, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .init_uninitialized, .dyn, .incref, .decref, .decref_if_initialized, .free, .arena_enter, .arena_exit, .debug, .expect => |s| {
                 try pushEdge(&seen, &stack, &in_degree, allocator, s.next);
             },
             .switch_stmt => |s| {
@@ -8776,7 +8842,7 @@ fn forwardChainedSetLocalsProc(
                             try w.append(alloc, s.next);
                         }
                     },
-                    inline .set_local, .assign_literal, .assign_low_level, .assign_ref, .assign_call_erased, .assign_packed_erased_fn, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .init_uninitialized, .dyn, .incref, .decref, .decref_if_initialized, .free, .debug, .expect => |s| {
+                    inline .set_local, .assign_literal, .assign_low_level, .assign_ref, .assign_call_erased, .assign_packed_erased_fn, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .init_uninitialized, .dyn, .incref, .decref, .decref_if_initialized, .free, .arena_enter, .arena_exit, .debug, .expect => |s| {
                         if (!visited.contains(s.next)) {
                             try visited.put(alloc, s.next, {});
                             try w.append(alloc, s.next);
@@ -9122,6 +9188,7 @@ fn sinkPureStrBytePastJoinProc(
             .decref => |s| try recordEdge(&seen, &stack, &in_degree, allocator, s.next),
             .decref_if_initialized => |s| try recordEdge(&seen, &stack, &in_degree, allocator, s.next),
             .free => |s| try recordEdge(&seen, &stack, &in_degree, allocator, s.next),
+            inline .arena_enter, .arena_exit => |s| try recordEdge(&seen, &stack, &in_degree, allocator, s.next),
             .debug => |s| try recordEdge(&seen, &stack, &in_degree, allocator, s.next),
             .expect => |s| try recordEdge(&seen, &stack, &in_degree, allocator, s.next),
             .switch_stmt => |s| {
@@ -9269,6 +9336,10 @@ fn sinkPureStrBytePastJoinProc(
                         kids[0] = s.next;
                         nkids = 1;
                     },
+                    inline .arena_enter, .arena_exit => |s| {
+                        kids[0] = s.next;
+                        nkids = 1;
+                    },
                     .debug => |s| {
                         kids[0] = s.next;
                         nkids = 1;
@@ -9379,6 +9450,8 @@ fn sinkPureStrBytePastJoinProc(
                             .free => |s| s.value == loc,
                             .incref,
                             .switch_stmt,
+                            .arena_enter,
+                            .arena_exit,
                             .str_match,
                             .str_match_set,
                             .jump,
@@ -9434,6 +9507,7 @@ fn sinkPureStrBytePastJoinProc(
                     .decref => |s| try pushNext(&rseen, &rstack, allocator, s.next),
                     .decref_if_initialized => |s| try pushNext(&rseen, &rstack, allocator, s.next),
                     .free => |s| try pushNext(&rseen, &rstack, allocator, s.next),
+                    inline .arena_enter, .arena_exit => |s| try pushNext(&rseen, &rstack, allocator, s.next),
                     .debug => |s| try pushNext(&rseen, &rstack, allocator, s.next),
                     .expect => |s| try pushNext(&rseen, &rstack, allocator, s.next),
                     .join => |s| {
@@ -9516,6 +9590,8 @@ fn stmtMentionsAnyInSet(
         .str_match_set,
         .jump,
         .ret,
+        .arena_enter,
+        .arena_exit,
         .crash,
         .runtime_error,
         .comptime_exhaustiveness_failed,
@@ -9711,6 +9787,7 @@ fn collapseForwardingJoinsProc(
                 .incref => |s| try bumpStmtIn(&stmt_in_deg, allocator, s.next),
                 .decref => |s| try bumpStmtIn(&stmt_in_deg, allocator, s.next),
                 .decref_if_initialized => |s| try bumpStmtIn(&stmt_in_deg, allocator, s.next),
+                inline .arena_enter, .arena_exit => |s| try bumpStmtIn(&stmt_in_deg, allocator, s.next),
                 .debug => |s| try bumpStmtIn(&stmt_in_deg, allocator, s.next),
                 .expect => |s| try bumpStmtIn(&stmt_in_deg, allocator, s.next),
                 .ret, .crash, .runtime_error, .comptime_exhaustiveness_failed, .expect_err => {},
@@ -10056,6 +10133,8 @@ fn scalarizePureStructJoinParamsProc(
             .crash,
             .runtime_error,
             .comptime_exhaustiveness_failed,
+            .arena_enter,
+            .arena_exit,
             => {},
         }
         const before_len = stack.items.len;
@@ -10598,6 +10677,8 @@ fn elimFlowSensitiveDeadPureScalarsProc(
                 .decref,
                 .decref_if_initialized,
                 .free,
+                .arena_enter,
+                .arena_exit,
                 .join,
                 .jump,
                 .switch_stmt,
@@ -10681,6 +10762,8 @@ fn elimFlowSensitiveDeadPureScalarsProc(
                 .decref,
                 .decref_if_initialized,
                 .free,
+                .arena_enter,
+                .arena_exit,
                 .join,
                 .jump,
                 .switch_stmt,
@@ -10785,6 +10868,9 @@ fn elimFlowSensitiveDeadPureScalarsProc(
                 .free => |s| {
                     if (seen.get(s.next)) |ti| try succ_list.append(allocator, ti);
                 },
+                inline .arena_enter, .arena_exit => |s| {
+                    if (seen.get(s.next)) |ti| try succ_list.append(allocator, ti);
+                },
                 .debug => |s| {
                     if (seen.get(s.next)) |ti| try succ_list.append(allocator, ti);
                 },
@@ -10852,6 +10938,8 @@ fn elimFlowSensitiveDeadPureScalarsProc(
                 .decref,
                 .decref_if_initialized,
                 .free,
+                .arena_enter,
+                .arena_exit,
                 .join,
                 .jump,
                 .switch_stmt,
@@ -11047,6 +11135,7 @@ fn hoistListGetFieldExtractsOnce(
                 try bumpLocal(&use_count, allocator, s.value);
                 try bumpStmt(&in_deg, allocator, s.next);
             },
+            inline .arena_enter, .arena_exit => |s| try bumpStmt(&in_deg, allocator, s.next),
             .join => |s| {
                 const jps = store.getLocalSpan(s.params);
                 for (0..jps.len) |pi| try pinned.put(allocator, GuardedList.at(jps, pi), {});
@@ -11196,6 +11285,8 @@ fn hoistListGetFieldExtractsOnce(
                                     .init_uninitialized,
                                     .decref_if_initialized,
                                     .free,
+                                    .arena_enter,
+                                    .arena_exit,
                                     .join,
                                     .jump,
                                     .switch_stmt,
@@ -11281,6 +11372,8 @@ fn hoistListGetFieldExtractsOnce(
                 .join,
                 .jump,
                 .switch_initialized_payload,
+                .arena_enter,
+                .arena_exit,
                 .str_match,
                 .str_match_set,
                 .debug,
@@ -11386,6 +11479,8 @@ fn forwardPostArcStructFieldsProc(
             .crash,
             .runtime_error,
             .comptime_exhaustiveness_failed,
+            .arena_enter,
+            .arena_exit,
             => {},
         }
         try body_clone.appendSuccessors(store, &stack, sid, allocator);
@@ -11488,6 +11583,9 @@ fn forwardPostArcStructFieldsProc(
             .free => |s| {
                 if (seen.get(s.next)) |ti| try preds[ti].append(allocator, si32);
             },
+            inline .arena_enter, .arena_exit => |s| {
+                if (seen.get(s.next)) |ti| try preds[ti].append(allocator, si32);
+            },
             .debug => |s| {
                 if (seen.get(s.next)) |ti| try preds[ti].append(allocator, si32);
             },
@@ -11519,6 +11617,8 @@ fn forwardPostArcStructFieldsProc(
                 .incref,
                 .decref,
                 .decref_if_initialized,
+                .arena_enter,
+                .arena_exit,
                 .join,
                 .jump,
                 .switch_stmt,
@@ -11557,6 +11657,7 @@ fn forwardPostArcStructFieldsProc(
                 .decref => |s| s.next,
                 .decref_if_initialized => |s| s.next,
                 .free => |s| s.next,
+                inline .arena_enter, .arena_exit => |s| s.next,
                 .debug => |s| s.next,
                 .expect => |s| s.next,
                 .join,
@@ -12034,6 +12135,8 @@ fn threadLoopExitBoundsCheckProc(
                 .decref,
                 .decref_if_initialized,
                 .free,
+                .arena_enter,
+                .arena_exit,
                 .join,
                 .jump,
                 .switch_initialized_payload,
@@ -12311,6 +12414,8 @@ fn foldPostArcProvenUniqueProc(
                 .crash,
                 .runtime_error,
                 .comptime_exhaustiveness_failed,
+                .arena_enter,
+                .arena_exit,
                 => {},
             }
             const before_len = stack.items.len;
@@ -12560,6 +12665,8 @@ fn foldPostArcProvenUniqueProc(
                         .decref,
                         .decref_if_initialized,
                         .free,
+                        .arena_enter,
+                        .arena_exit,
                         .switch_initialized_payload,
                         .str_match,
                         .str_match_set,
@@ -13002,6 +13109,8 @@ fn foldPostArcProvenUniqueProc(
                         .decref,
                         .decref_if_initialized,
                         .debug,
+                        .arena_enter,
+                        .arena_exit,
                         .expect,
                         .expect_err,
                         .ret,
@@ -13093,6 +13202,8 @@ fn foldPostArcProvenUniqueProc(
                 .jump,
                 .switch_stmt,
                 .switch_initialized_payload,
+                .arena_enter,
+                .arena_exit,
                 .str_match,
                 .str_match_set,
                 .ret,
@@ -13999,6 +14110,8 @@ test "PureGvnLicm post-LICM GVN deduplicates identical list_len hoisted from dis
             .decref,
             .decref_if_initialized,
             .free,
+            .arena_enter,
+            .arena_exit,
             .debug,
             .expect,
             .dyn,

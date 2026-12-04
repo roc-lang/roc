@@ -202,6 +202,7 @@ pub fn Bridge(comptime CG: type) type {
                         .decref => |s| try stmt_stack.append(self.allocator, s.next),
                         .decref_if_initialized => |s| try stmt_stack.append(self.allocator, s.next),
                         .free => |s| try stmt_stack.append(self.allocator, s.next),
+                        inline .arena_enter, .arena_exit => |s| try stmt_stack.append(self.allocator, s.next),
                         .debug => |s| try stmt_stack.append(self.allocator, s.next),
                         .expect => |s| try stmt_stack.append(self.allocator, s.next),
                         .assign_call_erased => |s| try stmt_stack.append(self.allocator, s.next),
@@ -1356,6 +1357,7 @@ pub fn Bridge(comptime CG: type) type {
                         if (key.op != .free or self.layout_store.rcHelperPlan(key) == .noop) return false;
                         try stack.append(self.allocator, s.next);
                     },
+                    .arena_enter, .arena_exit => return false,
                     .crash => |c| {
                         switch (c.msg) {
                             .literal => {},

@@ -38,6 +38,7 @@ fn retainReachesPrepare(
                 if (release.value == retained_alias) return false;
                 current = release.next;
             },
+            inline .arena_enter, .arena_exit => |s| current = s.next,
             .assign_ref => |assign| {
                 if (assign.op.kind == .local) {
                     const source = assign.op.source;

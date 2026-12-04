@@ -192,6 +192,8 @@ const BranchRewriter = struct {
             .expect_err,
             .runtime_error,
             .comptime_exhaustiveness_failed,
+            .arena_enter,
+            .arena_exit,
             .incref,
             .free,
             .switch_stmt,
@@ -273,7 +275,7 @@ const BranchRewriter = struct {
                 },
                 .local, .discriminant, .field, .list_reinterpret, .nominal => unreachable, // interceptStmt claims an assign_ref only for tag_payload and tag_payload_struct reads
             },
-            .init_uninitialized, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .dyn, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => unreachable, // interceptStmt claims only decref, decref_if_initialized, and assign_ref
+            .init_uninitialized, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .dyn, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .free, .arena_enter, .arena_exit, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => unreachable, // interceptStmt claims only decref, decref_if_initialized, and assign_ref
         }
     }
 };
@@ -460,6 +462,8 @@ fn debugCheckJumpScopes(store: *LirStore, proc: LIR.LirProcSpecId, fused_id: LIR
             .decref,
             .decref_if_initialized,
             .free,
+            .arena_enter,
+            .arena_exit,
             .switch_stmt,
             .switch_initialized_payload,
             .str_match,
@@ -816,6 +820,8 @@ fn producerEdgeJump(
             .expect_err,
             .runtime_error,
             .comptime_exhaustiveness_failed,
+            .arena_enter,
+            .arena_exit,
             .free,
             .switch_stmt,
             .switch_initialized_payload,
@@ -934,6 +940,8 @@ const ArmRewrite = struct {
             .jump,
             .ret,
             .crash,
+            .arena_enter,
+            .arena_exit,
             => false,
         };
     }
@@ -1352,6 +1360,8 @@ fn edgeStmt(store: *const LirStore, stmt_id: LIR.CFStmtId) struct { stmt: LIR.CF
         .jump,
         .ret,
         .crash,
+        .arena_enter,
+        .arena_exit,
         => unreachable, // producerEdgeJump admits only incref, decref, and decref_if_initialized between a constructor and its jump
     };
 }

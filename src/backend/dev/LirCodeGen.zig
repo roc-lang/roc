@@ -8654,6 +8654,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     .decref,
                     .decref_if_initialized,
                     .free,
+                    .arena_enter,
+                    .arena_exit,
                     .ret,
                     .switch_stmt,
                     .switch_initialized_payload,
@@ -21731,6 +21733,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                             });
                             try work.append(wa, .{ .node = free_stmt.next });
                         },
+                        .arena_enter, .arena_exit => unreachable, // scoped arena dev-backend lowering is Stage 1B.2
 
                         .crash => |crash| {
                             switch (crash.msg) {

@@ -92,6 +92,8 @@ pub const TailDrive = @import("tail_drive.zig");
 pub const FrameCallables = @import("frame_callables.zig");
 /// Exact interprocedural escape and scoped bump-arena inference over LIR.
 pub const EscapeArena = @import("escape_arena.zig");
+/// Post-ARC scoped-arena lowering, callee specialization, RC elision, and certification.
+pub const ArenaLower = @import("arena_lower.zig");
 /// Exact post-RangeProve counted-loop auto-vectorization planner, certifier, and SIMD rewriter.
 pub const LoopVectorize = @import("loop_vectorize.zig");
 /// Exact 2-3 level perfect-nest loop interchange planner, certifier, and LIR rewriter.
@@ -179,6 +181,7 @@ test "lir tests" {
     _ = @import("proc_passes_test.zig");
     _ = @import("arc_parallel_test.zig");
     _ = @import("escape_arena_fuzz_test.zig");
+    _ = @import("arena_lower_fuzz_test.zig");
     _ = @import("loop_vectorize_fuzz_test.zig");
     _ = @import("loop_interchange_fuzz_test.zig");
     std.testing.refAllDecls(@This());
@@ -214,6 +217,7 @@ test "lir tests" {
     std.testing.refAllDecls(FrameCallables);
     std.testing.refAllDecls(PureGvnLicm);
     std.testing.refAllDecls(EscapeArena);
+    std.testing.refAllDecls(ArenaLower);
     std.testing.refAllDecls(LoopVectorize);
     std.testing.refAllDecls(LoopInterchange);
 }

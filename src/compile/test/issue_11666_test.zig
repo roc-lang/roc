@@ -33,6 +33,8 @@ const ProgramMeasure = struct {
                 self.measurement.statements += 1;
                 switch (store.getCFStmtImmediate(stmt).*) {
                     .decref, .decref_if_initialized, .free => self.measurement.releases += 1,
+                    .arena_enter,
+                    .arena_exit,
                     .init_uninitialized,
                     .assign_ref,
                     .assign_literal,

@@ -2916,6 +2916,9 @@ pub const Interpreter = struct {
                     }
                     current = dec_stmt.next;
                 },
+                inline .arena_enter, .arena_exit => |arena_stmt| {
+                    current = arena_stmt.next;
+                },
                 .free => |free_stmt| {
                     if (self.store.getLocal(free_stmt.value).dyn != null) {
                         return self.invariantFailedError(

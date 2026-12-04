@@ -3361,6 +3361,8 @@ const Inserter = struct {
             .init_uninitialized,
             .debug,
             .expect,
+            .arena_enter,
+            .arena_exit,
             => try self.addWithNext(stmt, next, origin),
             .decref_if_initialized => |rc_stmt| blk_rc: {
                 const rc = self.store.stmtRow(rc_stmt.data);
@@ -3840,6 +3842,9 @@ const Inserter = struct {
                 .decref_if_initialized => |rc| {
                     _ = try self.nextArcPlanStep(segment.plan_index, segment.cursor);
                     try self.noteEmittedRelease(&segment.owned, rc.value);
+                },
+                .arena_enter, .arena_exit => {
+                    _ = try self.nextArcPlanStep(segment.plan_index, segment.cursor);
                 },
                 .incref, .decref, .free => arcInvariant("ARC summary solver received already-reference-counted LIR"),
                 .switch_stmt => |switch_stmt| {
@@ -6718,6 +6723,8 @@ const Inserter = struct {
             .jump => try self.appendRestitutionBoundaryUses(stmt, uses),
             .assign_literal,
             .init_uninitialized,
+            .arena_enter,
+            .arena_exit,
             .join,
             .runtime_error,
             .comptime_exhaustiveness_failed,
@@ -6763,6 +6770,8 @@ const Inserter = struct {
             .debug,
             .expect,
             .incref,
+            .arena_enter,
+            .arena_exit,
             .dyn,
             => |payload| try out.append(gpa, payload.next),
             .switch_stmt => |switch_stmt| {
@@ -7852,6 +7861,8 @@ const Inserter = struct {
                 .decref,
                 .decref_if_initialized,
                 .free,
+                .arena_enter,
+                .arena_exit,
                 .switch_stmt,
                 .switch_initialized_payload,
                 .str_match,
@@ -7957,6 +7968,8 @@ const Inserter = struct {
                 .init_uninitialized,
                 .runtime_error,
                 .comptime_exhaustiveness_failed,
+                .arena_enter,
+                .arena_exit,
                 .join,
                 .jump,
                 => {},
@@ -9640,6 +9653,8 @@ const ArcTest = struct {
                 .decref,
                 .decref_if_initialized,
                 .free,
+                .arena_enter,
+                .arena_exit,
                 .switch_initialized_payload,
                 .str_match,
                 .str_match_set,
@@ -9679,7 +9694,7 @@ const ArcTest = struct {
             const stmt = self.store.getCFStmtImmediate(cursor);
             switch (stmt.*) {
                 .assign_call => |call| return call,
-                inline .assign_ref, .assign_literal, .init_uninitialized, .incref, .decref, .decref_if_initialized, .free => |s| cursor = s.next,
+                inline .assign_ref, .assign_literal, .init_uninitialized, .incref, .decref, .decref_if_initialized, .free, .arena_enter, .arena_exit => |s| cursor = s.next,
                 .assign_call_erased,
                 .assign_packed_erased_fn,
                 .assign_low_level,
@@ -9802,6 +9817,8 @@ const ArcTest = struct {
                 .decref,
                 .decref_if_initialized,
                 .free,
+                .arena_enter,
+                .arena_exit,
                 .switch_stmt,
                 .switch_initialized_payload,
                 .str_match,
@@ -9857,6 +9874,8 @@ const ArcTest = struct {
                 .decref,
                 .decref_if_initialized,
                 .free,
+                .arena_enter,
+                .arena_exit,
                 .switch_stmt,
                 .switch_initialized_payload,
                 .str_match,
@@ -9915,6 +9934,8 @@ const ArcTest = struct {
                 .expect_err,
                 .runtime_error,
                 .comptime_exhaustiveness_failed,
+                .arena_enter,
+                .arena_exit,
                 .switch_stmt,
                 .switch_initialized_payload,
                 .str_match,
@@ -9960,6 +9981,8 @@ const ArcTest = struct {
                 .decref,
                 .decref_if_initialized,
                 .free,
+                .arena_enter,
+                .arena_exit,
                 .switch_stmt,
                 .switch_initialized_payload,
                 .str_match,
@@ -10008,6 +10031,8 @@ const ArcTest = struct {
                 .expect_err,
                 .runtime_error,
                 .comptime_exhaustiveness_failed,
+                .arena_enter,
+                .arena_exit,
                 .incref,
                 .decref,
                 .free,
@@ -10046,6 +10071,8 @@ const ArcTest = struct {
                 .decref,
                 .decref_if_initialized,
                 .free,
+                .arena_enter,
+                .arena_exit,
                 .switch_stmt,
                 .switch_initialized_payload,
                 .str_match,
@@ -10089,6 +10116,8 @@ const ArcTest = struct {
             .join,
             .jump,
             .dyn,
+            .arena_enter,
+            .arena_exit,
             => false,
         };
     }
@@ -10155,7 +10184,7 @@ test "ARC preserves erased callable repack reuse" {
                 }
                 cursor = assign_stmt.next;
             },
-            inline .incref, .decref, .decref_if_initialized, .free => |rc| cursor = rc.next,
+            inline .incref, .decref, .decref_if_initialized, .free, .arena_enter, .arena_exit => |rc| cursor = rc.next,
             .ret => break,
             .init_uninitialized,
             .assign_ref,
@@ -10282,7 +10311,7 @@ test "ARC runtime-checks erased callable repack from an ordinary parameter" {
                 try testing.expect(!assign.reuse_unique);
                 return;
             },
-            inline .incref, .decref, .decref_if_initialized, .free => |rc| cursor = rc.next,
+            inline .incref, .decref, .decref_if_initialized, .free, .arena_enter, .arena_exit => |rc| cursor = rc.next,
             .init_uninitialized,
             .assign_ref,
             .assign_literal,
@@ -10357,7 +10386,7 @@ test "ARC transfers erased call ownership from an explicit outer source" {
                 try testing.expectEqual(owned_callable, assign.reuse_source.get().?);
                 return;
             },
-            inline .assign_ref, .incref, .decref, .decref_if_initialized, .free => |stmt| cursor = stmt.next,
+            inline .assign_ref, .incref, .decref, .decref_if_initialized, .free, .arena_enter, .arena_exit => |stmt| cursor = stmt.next,
             .init_uninitialized,
             .assign_literal,
             .assign_call,
@@ -10468,6 +10497,8 @@ test "ARC borrows an erased call's closure that is read after the call" {
             .expect_err,
             .runtime_error,
             .comptime_exhaustiveness_failed,
+            .arena_enter,
+            .arena_exit,
             .switch_stmt,
             .switch_initialized_payload,
             .str_match,
@@ -10529,7 +10560,7 @@ test "ARC retains an erased callable whose repack input is used later" {
                 try testing.expect(!assign.reuse_unique);
                 return;
             },
-            inline .incref, .decref, .decref_if_initialized, .free => |rc| cursor = rc.next,
+            inline .incref, .decref, .decref_if_initialized, .free, .arena_enter, .arena_exit => |rc| cursor = rc.next,
             .init_uninitialized,
             .assign_ref,
             .assign_literal,
@@ -15767,7 +15798,7 @@ fn expectDecrefBeforeStmt(f: *const ArcTest, start: LIR.CFStmtId, local: LIR.Loc
                 if (rc.value == local) return;
                 cursor = rc.next;
             },
-            inline .incref, .free => |rc| cursor = rc.next,
+            inline .incref, .free, .arena_enter, .arena_exit => |rc| cursor = rc.next,
             .assign_ref => |a| cursor = a.next,
             .assign_literal => |a| cursor = a.next,
             .init_uninitialized => |a| cursor = a.next,
@@ -16158,6 +16189,8 @@ test "RC sublist of a dying unique argument passed to a non-inlined callee consu
             .comptime_exhaustiveness_failed,
             .decref_if_initialized,
             .free,
+            .arena_enter,
+            .arena_exit,
             .switch_stmt,
             .switch_initialized_payload,
             .str_match,
@@ -16203,6 +16236,8 @@ test "RC sublist of a dying unique argument passed to a non-inlined callee consu
             .jump,
             .ret,
             .crash,
+            .arena_enter,
+            .arena_exit,
             => return error.TestUnexpectedResult,
         };
         try testing.expectEqual(LIR.LowLevel.list_sublist, emitted_op);
@@ -16707,7 +16742,7 @@ test "RC outcome restitution preserves List Str on failure and seeds the success
             break;
         }
         cursor = switch (stmt) {
-            inline .assign_ref, .assign_literal, .assign_list, .assign_struct, .assign_tag, .set_local, .debug, .expect, .incref, .decref, .decref_if_initialized, .dyn, .free => |linear| linear.next,
+            inline .assign_ref, .assign_literal, .assign_list, .assign_struct, .assign_tag, .set_local, .debug, .expect, .incref, .decref, .decref_if_initialized, .dyn, .free, .arena_enter, .arena_exit => |linear| linear.next,
             .init_uninitialized,
             .assign_call,
             .assign_call_erased,
@@ -17462,7 +17497,7 @@ test "RC outcome restitution releases every returned argument before a nested jo
         }
         cursor = switch (stmt) {
             .join => |join| join.remainder,
-            inline .assign_ref, .assign_literal, .assign_list, .assign_struct, .assign_tag, .set_local, .debug, .expect, .incref, .decref, .decref_if_initialized, .dyn, .free => |linear| linear.next,
+            inline .assign_ref, .assign_literal, .assign_list, .assign_struct, .assign_tag, .set_local, .debug, .expect, .incref, .decref, .decref_if_initialized, .dyn, .free, .arena_enter, .arena_exit => |linear| linear.next,
             .init_uninitialized,
             .assign_call,
             .assign_call_erased,
@@ -17495,7 +17530,7 @@ test "RC outcome restitution releases every returned argument before a nested jo
         }
         cursor = switch (stmt) {
             .join => |join| join.remainder,
-            inline .assign_ref, .assign_literal, .assign_list, .assign_struct, .assign_tag, .set_local, .debug, .expect, .incref, .decref, .decref_if_initialized, .dyn, .free => |linear| linear.next,
+            inline .assign_ref, .assign_literal, .assign_list, .assign_struct, .assign_tag, .set_local, .debug, .expect, .incref, .decref, .decref_if_initialized, .dyn, .free, .arena_enter, .arena_exit => |linear| linear.next,
             .init_uninitialized,
             .assign_call,
             .assign_call_erased,
@@ -19717,7 +19752,7 @@ test "RC field take restores the exact aggregate field on checked failure withou
                 break;
             }
             cursor = switch (stmt) {
-                inline .assign_ref, .assign_literal, .assign_list, .assign_struct, .assign_tag, .set_local, .debug, .expect, .incref, .decref, .decref_if_initialized, .dyn, .free => |linear| linear.next,
+                inline .assign_ref, .assign_literal, .assign_list, .assign_struct, .assign_tag, .set_local, .debug, .expect, .incref, .decref, .decref_if_initialized, .dyn, .free, .arena_enter, .arena_exit => |linear| linear.next,
                 .init_uninitialized,
                 .assign_call,
                 .assign_call_erased,
@@ -19890,6 +19925,8 @@ test "RC specialization: caller body survives variant proc append" {
             .expect_err,
             .runtime_error,
             .comptime_exhaustiveness_failed,
+            .arena_enter,
+            .arena_exit,
             .decref_if_initialized,
             .switch_stmt,
             .switch_initialized_payload,
@@ -21018,7 +21055,7 @@ const DynFixture = struct {
                     try testing.expectEqual(self.dynamic, rc.rc.concrete.layout_idx);
                 },
                 .free => |rc| try testing.expect(self.f.store.getLocal(rc.value).dyn == null),
-                .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .dyn, .runtime_error, .comptime_exhaustiveness_failed, .decref_if_initialized, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => {},
+                .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .dyn, .runtime_error, .comptime_exhaustiveness_failed, .decref_if_initialized, .arena_enter, .arena_exit, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => {},
             }
         }
     }
@@ -21217,7 +21254,7 @@ test "only a consumer that counts string literals as image data drops their rele
     defer walk.deinit();
     while (try walk.next()) |stmt_id| switch (f.store.getCFStmt(stmt_id)) {
         .incref, .decref, .decref_if_initialized, .free => return error.TestUnexpectedResult,
-        .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .dyn, .runtime_error, .comptime_exhaustiveness_failed, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => {},
+        .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .dyn, .runtime_error, .comptime_exhaustiveness_failed, .arena_enter, .arena_exit, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => {},
     };
 }
 
@@ -21252,7 +21289,7 @@ test "ARC places no reference counts around a callable read from a type table" {
             const op = d.f.store.stmtRow(dyn_stmt.data);
             if (op == .call_erased and op.call_erased.reuse_closure) transfers += 1;
         },
-        .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => {},
+        .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash, .arena_enter, .arena_exit => {},
     };
     try testing.expectEqual(@as(usize, 1), transfers);
 }

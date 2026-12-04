@@ -122,6 +122,7 @@ pub fn stmtCanJumpTo(
             .decref => |s| try work.append(allocator, .{ .id = s.next, .stop = item.stop }),
             .decref_if_initialized => |s| try work.append(allocator, .{ .id = s.next, .stop = item.stop }),
             .free => |s| try work.append(allocator, .{ .id = s.next, .stop = item.stop }),
+            inline .arena_enter, .arena_exit => |s| try work.append(allocator, .{ .id = s.next, .stop = item.stop }),
             .ret, .crash, .expect_err, .runtime_error, .comptime_exhaustiveness_failed => {},
         }
     }
@@ -302,6 +303,7 @@ pub fn collectConstIntLocals(
             .decref => |s| try work.append(allocator, s.next),
             .decref_if_initialized => |s| try work.append(allocator, s.next),
             .free => |s| try work.append(allocator, s.next),
+            inline .arena_enter, .arena_exit => |s| try work.append(allocator, s.next),
             .join => |j| {
                 const jp_params = store.getLocalSpan(j.params);
                 for (0..jp_params.len) |i| {
@@ -416,6 +418,7 @@ pub fn procIsSelfRecursive(
             .decref => |s| try work.append(allocator, s.next),
             .decref_if_initialized => |s| try work.append(allocator, s.next),
             .free => |s| try work.append(allocator, s.next),
+            inline .arena_enter, .arena_exit => |s| try work.append(allocator, s.next),
             .join => |j| {
                 try work.append(allocator, j.remainder);
                 try work.append(allocator, j.body);

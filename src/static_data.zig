@@ -693,7 +693,7 @@ const StaticInitializerMachine = struct {
                 .assign_struct => |assign| assign.next,
                 .assign_tag => |assign| assign.next,
                 .set_local => |assign| assign.next,
-                inline .incref, .decref, .decref_if_initialized, .free => |arc| arc.next,
+                inline .incref, .decref, .decref_if_initialized, .free, .arena_enter, .arena_exit => |arc| arc.next,
                 .ret,
                 .init_uninitialized,
                 .assign_call,
@@ -1735,7 +1735,7 @@ const StaticInitializerMachine = struct {
                     try self.setLocal(frame, assign.target, try self.cloneValueAs(source, target_layout));
                     current = assign.next;
                 },
-                inline .incref, .decref, .decref_if_initialized, .free => |arc| current = arc.next,
+                inline .incref, .decref, .decref_if_initialized, .free, .arena_enter, .arena_exit => |arc| current = arc.next,
                 .ret => |ret| {
                     const value = local(locals, ret.value);
                     if (value.layout_idx != proc.ret_layout) {

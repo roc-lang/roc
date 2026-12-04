@@ -548,6 +548,8 @@ fn collectPrecedingChain(
             .decref,
             .decref_if_initialized,
             .free,
+            .arena_enter,
+            .arena_exit,
             .switch_stmt,
             .switch_initialized_payload,
             .str_match,
@@ -803,6 +805,8 @@ fn collectSlotEdges(
         .decref,
         .decref_if_initialized,
         .free,
+        .arena_enter,
+        .arena_exit,
         .dyn,
         => |a| try addEdge(s, from, a.next, .{ .linear_next = stmt_id }),
         .switch_stmt => |sw| {

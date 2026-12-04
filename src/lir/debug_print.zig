@@ -279,6 +279,16 @@ const Printer = struct {
                     try writer.writeAll("\n");
                     current = s.next;
                 },
+                .arena_enter => |s| {
+                    try writeIndent(indent, writer);
+                    try writer.print("arena_enter slot={d} depth={d}\n", .{ s.mark_slot, s.depth });
+                    current = s.next;
+                },
+                .arena_exit => |s| {
+                    try writeIndent(indent, writer);
+                    try writer.print("arena_exit slot={d} depth={d} mode={s}\n", .{ s.mark_slot, s.depth, @tagName(s.mode) });
+                    current = s.next;
+                },
                 .switch_stmt => |s| {
                     try writeIndent(indent, writer);
                     try writer.print("switch l{d} default_cold={}\n", .{

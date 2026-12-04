@@ -12,6 +12,7 @@ const check = @import("check");
 const core = @import("lir_core");
 
 const Arc = @import("arc.zig");
+const ArenaLower = @import("arena_lower.zig");
 const ImmortalLocals = @import("immortal_locals.zig");
 const TailDrive = @import("tail_drive.zig");
 const FrameCallables = @import("frame_callables.zig");
@@ -260,6 +261,10 @@ pub const TargetConfig = struct {
     inline_expects: InlineExpectMode = .run,
     /// Whether ARC may consume a dead Box lender while unboxing.
     consume_dead_boxes: bool = false,
+    /// Lower non-escaping allocations to stack slots and LIFO scoped bump arenas
+    /// after ARC, specializing pure returning callees and eliding RC on promoted
+    /// components. Kept false until backend lowering lands in Stage 1B.2.
+    enable_scoped_arenas: bool = false,
     /// Lower `Dict`'s pseudo-random seed to zero. The seed decides only bucket
     /// placement, never anything a program observes, so it changes only
     /// hash-flooding resistance; dev builds and compile-time evaluation lower
@@ -949,6 +954,8 @@ pub const PassStep = enum {
     reachable_procs_after_arc,
     immortal_locals,
     comptime_value_guards,
+    /// Post-ARC scoped-arena lowering, callee specialization, and RC elision.
+    arena_lower,
     /// LIR dumps and censuses, which developer diagnostics enable.
     lir_diagnostics,
 };
@@ -2612,6 +2619,36 @@ fn finishLoweredOutput(
     var guards_scope = PassStepScope.begin(target.timing, .comptime_value_guards);
     try @import("comptime_value_guards.zig").insert(allocator, &lowered.lir_result, if (frozen.*) |*data| data else null);
     guards_scope.end();
+
+    if (target.enable_scoped_arenas) {
+        var arena_scope = PassStepScope.begin(target.timing, .arena_lower);
+        _ = try ArenaLower.run(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts);
+        if (builtin.mode == .debug) {
+            ArenaLower.verifyLowered(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidArenaMetadata,
+                error.UnbalancedArenaStack,
+                error.MergeArenaStackMismatch,
+                error.UnclosedArenaAtTerminal,
+                error.InvalidArenaDepth,
+                error.InvalidDeinitInCallerArenaProc,
+                error.InvalidResetAtDepthZero,
+                error.DuplicateActiveMarkSlot,
+                error.MarkSlotOutOfBounds,
+                error.ScopedArenaAllocWithoutActiveArena,
+                error.InvalidStackFrameAlloc,
+                error.PassArenaAbiMismatch,
+                error.CallerArenaProcEscapedAsValue,
+                error.PromotedComponentHasRemainingRc,
+                error.PromotedComponentHeapTainted,
+                error.PromotedComponentEscapes,
+                error.PromotedValueLiveAcrossArenaReset,
+                error.NonAnalyzableProcMutated,
+                => checkedPipelineInvariant("post-ARC scoped arena certifier rejected lowered LIR"),
+            };
+        }
+        arena_scope.end();
+    }
 
     var diagnostics_scope = PassStepScope.begin(target.timing, .lir_diagnostics);
     try LirDump.run(&lowered.lir_result);

@@ -3998,6 +3998,7 @@ pub const Builder = struct {
             .free => |s| {
                 if (s.value == needle) cnt += 1;
             },
+            .arena_enter, .arena_exit => {},
             .debug => |s| {
                 if (s.message == needle) cnt += 1;
             },
@@ -4168,6 +4169,7 @@ pub const Builder = struct {
                     .decref => |s| try pushVis(self.allocator, &visited, &work, s.next),
                     .decref_if_initialized => |s| try pushVis(self.allocator, &visited, &work, s.next),
                     .free => |s| try pushVis(self.allocator, &visited, &work, s.next),
+                    inline .arena_enter, .arena_exit => |s| try pushVis(self.allocator, &visited, &work, s.next),
                     .debug => |s| try pushVis(self.allocator, &visited, &work, s.next),
                     .expect => |s| try pushVis(self.allocator, &visited, &work, s.next),
                     .ret,
@@ -4236,6 +4238,7 @@ pub const Builder = struct {
                     if (s.value == target) return false;
                     cur = s.next;
                 },
+                inline .arena_enter, .arena_exit => |s| cur = s.next,
                 .init_uninitialized,
                 .assign_literal,
                 .assign_ref,
@@ -4286,6 +4289,7 @@ pub const Builder = struct {
             .decref => |s| s.next,
             .decref_if_initialized => |s| s.next,
             .free => |s| s.next,
+            inline .arena_enter, .arena_exit => |s| s.next,
             .debug => |s| s.next,
             .expect => |s| s.next,
             .switch_stmt,
@@ -4384,6 +4388,7 @@ pub const Builder = struct {
             .decref => |s| matches(self, s.value, needle, check_aliases),
             .decref_if_initialized => |s| matches(self, s.value, needle, check_aliases) or matches(self, s.cond, needle, check_aliases),
             .free => |s| matches(self, s.value, needle, check_aliases),
+            .arena_enter, .arena_exit => false,
             .debug => |s| matches(self, s.message, needle, check_aliases),
             .expect => |s| matches(self, s.condition, needle, check_aliases),
             .ret => |s| matches(self, s.value, needle, check_aliases),
@@ -4426,6 +4431,8 @@ pub const Builder = struct {
             .decref,
             .decref_if_initialized,
             .free,
+            .arena_enter,
+            .arena_exit,
             .debug,
             .expect,
             .switch_stmt,
@@ -4533,6 +4540,8 @@ pub const Builder = struct {
                 .decref,
                 .decref_if_initialized,
                 .free,
+                .arena_enter,
+                .arena_exit,
                 .debug,
                 .expect,
                 => {
@@ -4574,6 +4583,8 @@ pub const Builder = struct {
                 .decref,
                 .decref_if_initialized,
                 .free,
+                .arena_enter,
+                .arena_exit,
                 .debug,
                 .expect,
                 .switch_stmt,
@@ -4637,6 +4648,8 @@ pub const Builder = struct {
                 .decref,
                 .decref_if_initialized,
                 .free,
+                .arena_enter,
+                .arena_exit,
                 .debug,
                 .expect,
                 .switch_stmt,
@@ -4709,6 +4722,8 @@ pub const Builder = struct {
                         .decref,
                         .decref_if_initialized,
                         .free,
+                        .arena_enter,
+                        .arena_exit,
                         .debug,
                         .expect,
                         .switch_stmt,
@@ -4789,6 +4804,8 @@ pub const Builder = struct {
                 .decref,
                 .decref_if_initialized,
                 .free,
+                .arena_enter,
+                .arena_exit,
                 .debug,
                 .expect,
                 .switch_stmt,
@@ -4895,6 +4912,8 @@ pub const Builder = struct {
                         .decref,
                         .decref_if_initialized,
                         .free,
+                        .arena_enter,
+                        .arena_exit,
                         .debug,
                         .expect,
                         .switch_stmt,
@@ -5011,6 +5030,8 @@ pub const Builder = struct {
                                     .decref,
                                     .decref_if_initialized,
                                     .free,
+                                    .arena_enter,
+                                    .arena_exit,
                                     .debug,
                                     .expect,
                                     .switch_stmt,
@@ -5236,6 +5257,9 @@ pub const Builder = struct {
                 },
                 .free => |s| {
                     try self.bumpLocalRead(s.value);
+                    try pushEdge(self.allocator, &self.pred_counts, &stack, s.next);
+                },
+                inline .arena_enter, .arena_exit => |s| {
                     try pushEdge(self.allocator, &self.pred_counts, &stack, s.next);
                 },
                 .debug => |s| {
@@ -5814,6 +5838,8 @@ pub const Builder = struct {
                 .decref,
                 .decref_if_initialized,
                 .free,
+                .arena_enter,
+                .arena_exit,
                 .debug,
                 .expect,
                 .switch_stmt,
@@ -9859,6 +9885,7 @@ pub const Builder = struct {
                     block = try self.emitRcHelperCall(block, s.value, s.rc, s.atomicity, 1, false);
                     current = s.next;
                 },
+                .arena_enter, .arena_exit => unreachable, // scoped arena native lowering is Stage 1B.2
                 .switch_initialized_payload => |s| {
                     const cond_vr = try self.getOrCreateVReg(s.cond);
                     const mask_vr = self.func.newVReg();

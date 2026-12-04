@@ -561,6 +561,8 @@ fn collectKillAwareDomFacts(
             .decref,
             .decref_if_initialized,
             .free,
+            .arena_enter,
+            .arena_exit,
             .switch_stmt,
             .switch_initialized_payload,
             .str_match,
@@ -860,6 +862,8 @@ fn updateAffineMapForStmt(
         .decref,
         .decref_if_initialized,
         .free,
+        .arena_enter,
+        .arena_exit,
         .switch_stmt,
         .switch_initialized_payload,
         .str_match,
@@ -1113,6 +1117,8 @@ fn recognizePerfectNest(
                 .decref,
                 .decref_if_initialized,
                 .free,
+                .arena_enter,
+                .arena_exit,
                 .switch_stmt,
                 .switch_initialized_payload,
                 .str_match,
@@ -1241,6 +1247,8 @@ fn recognizePerfectNest(
                 .jump,
                 .ret,
                 .crash,
+                .arena_enter,
+                .arena_exit,
                 => return null,
             }
         }
@@ -1319,6 +1327,8 @@ fn recognizePerfectNest(
                 .join,
                 .ret,
                 .crash,
+                .arena_enter,
+                .arena_exit,
                 => return null,
             }
         }
@@ -1513,6 +1523,8 @@ fn recognizePerfectNest(
                 .join,
                 .ret,
                 .crash,
+                .arena_enter,
+                .arena_exit,
                 => return null,
             }
         }
@@ -1671,6 +1683,8 @@ fn recognizePerfectNest(
                 .join,
                 .ret,
                 .crash,
+                .arena_enter,
+                .arena_exit,
                 => return null,
             }
         }
@@ -2095,6 +2109,8 @@ fn recognizePerfectNest(
             .decref,
             .decref_if_initialized,
             .free,
+            .arena_enter,
+            .arena_exit,
             .switch_stmt,
             .switch_initialized_payload,
             .str_match,
@@ -2539,6 +2555,8 @@ fn verifyCandidateIndependent(
                 .decref,
                 .decref_if_initialized,
                 .free,
+                .arena_enter,
+                .arena_exit,
                 .switch_stmt,
                 .switch_initialized_payload,
                 .str_match,
@@ -2681,6 +2699,8 @@ fn verifyCandidateIndependent(
                 .join,
                 .ret,
                 .crash,
+                .arena_enter,
+                .arena_exit,
                 => return error.NonSingleEntryOrBackedge,
             }
         }
@@ -2812,6 +2832,8 @@ fn verifyCandidateIndependent(
                 .jump,
                 .ret,
                 .crash,
+                .arena_enter,
+                .arena_exit,
                 => return error.NotPerfectNest,
             }
         }
@@ -2871,6 +2893,8 @@ fn verifyCandidateIndependent(
                 .join,
                 .ret,
                 .crash,
+                .arena_enter,
+                .arena_exit,
                 => return error.NotPerfectNest,
             }
         }
@@ -3057,6 +3081,8 @@ fn verifyCandidateIndependent(
                 .join,
                 .ret,
                 .crash,
+                .arena_enter,
+                .arena_exit,
                 => return error.NotPerfectNest,
             }
         }
@@ -3181,6 +3207,8 @@ fn verifyCandidateIndependent(
                 .decref,
                 .decref_if_initialized,
                 .free,
+                .arena_enter,
+                .arena_exit,
                 .switch_stmt,
                 .switch_initialized_payload,
                 .str_match,
@@ -3570,6 +3598,8 @@ fn verifyCandidateIndependent(
             .decref,
             .decref_if_initialized,
             .free,
+            .arena_enter,
+            .arena_exit,
             .switch_stmt,
             .switch_initialized_payload,
             .str_match,
@@ -3900,6 +3930,8 @@ fn rewriteNest(
                 .decref,
                 .decref_if_initialized,
                 .free,
+                .arena_enter,
+                .arena_exit,
                 .switch_stmt,
                 .switch_initialized_payload,
                 .str_match,

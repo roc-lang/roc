@@ -590,7 +590,7 @@ fn summarizeProc(
                 const c = def_count.get(t) orelse 0;
                 try def_count.put(t, c + 1);
             },
-            .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .jump, .ret, .crash, .runtime_error, .comptime_exhaustiveness_failed, .debug, .expect, .expect_err, .incref, .decref, .decref_if_initialized, .free => {},
+            .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .jump, .ret, .crash, .runtime_error, .comptime_exhaustiveness_failed, .debug, .expect, .expect_err, .incref, .decref, .decref_if_initialized, .free, .arena_enter, .arena_exit => {},
         }
     }
 
@@ -808,7 +808,7 @@ fn summarizeProc(
                                 ch = true;
                             }
                         },
-                        .assign_literal, .assign_list, .assign_call_erased, .assign_packed_erased_fn, .store_struct, .store_tag, .init_uninitialized, .dyn, .join, .jump, .ret, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .crash, .runtime_error, .comptime_exhaustiveness_failed, .debug, .expect, .expect_err, .incref, .decref, .decref_if_initialized, .free => {},
+                        .assign_literal, .assign_list, .assign_call_erased, .assign_packed_erased_fn, .store_struct, .store_tag, .init_uninitialized, .dyn, .join, .jump, .ret, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .crash, .runtime_error, .comptime_exhaustiveness_failed, .debug, .expect, .expect_err, .incref, .decref, .decref_if_initialized, .free, .arena_enter, .arena_exit => {},
                     }
                 }
                 if (!ch) break;
@@ -835,7 +835,7 @@ fn summarizeProc(
                 try counted_exit_stmts.put(esid, .{ .lp = ce.lp, .origin = ce.origin });
                 switch (store.getCFStmtImmediate(esid).*) {
                     .ret, .jump, .join, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .crash, .runtime_error, .comptime_exhaustiveness_failed, .expect_err => {},
-                    inline .assign_ref, .set_local, .assign_literal, .assign_low_level, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .init_uninitialized, .incref, .decref, .decref_if_initialized, .free, .debug, .expect, .dyn => |s| {
+                    inline .assign_ref, .set_local, .assign_literal, .assign_low_level, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .init_uninitialized, .incref, .decref, .decref_if_initialized, .free, .arena_enter, .arena_exit, .debug, .expect, .dyn => |s| {
                         try exit_work.append(allocator, s.next);
                     },
                 }
@@ -1112,7 +1112,7 @@ fn detectCountedAppendLoop(
                 header_sw = cur;
                 break;
             },
-            .init_uninitialized, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .dyn, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => return null,
+            .init_uninitialized, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .dyn, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .arena_enter, .arena_exit, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => return null,
         }
     }
     const sw_id = header_sw orelse return null;
@@ -1252,7 +1252,7 @@ fn detectCountedAppendLoop(
                 }
                 try wstack.append(allocator, .{ .sid = al.next, .state = st });
             },
-            inline .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .init_uninitialized, .incref, .decref, .decref_if_initialized, .free, .debug, .expect, .dyn => |s| {
+            inline .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .init_uninitialized, .incref, .decref, .decref_if_initialized, .free, .arena_enter, .arena_exit, .debug, .expect, .dyn => |s| {
                 try wstack.append(allocator, .{ .sid = s.next, .state = st });
             },
             .crash, .runtime_error, .comptime_exhaustiveness_failed => {},
@@ -6116,6 +6116,8 @@ const Pass = struct {
                 .decref,
                 .decref_if_initialized,
                 .free,
+                .arena_enter,
+                .arena_exit,
                 .switch_stmt,
                 .switch_initialized_payload,
                 .str_match,
@@ -6438,6 +6440,8 @@ const Pass = struct {
                 .jump,
                 .ret,
                 .crash,
+                .arena_enter,
+                .arena_exit,
                 => {
                     successors.clearRetainingCapacity();
                     try BodyClone.appendSuccessors(self.store, successors, item.stmt, self.allocator);
@@ -6990,6 +6994,8 @@ const Pass = struct {
                 .str_match_set,
                 .ret,
                 .crash,
+                .arena_enter,
+                .arena_exit,
                 => try BodyClone.appendSuccessors(self.store, successors, stmt, gpa),
             }
             for (successors.items) |next| {
@@ -7125,6 +7131,8 @@ const Pass = struct {
                 .join,
                 .ret,
                 .crash,
+                .arena_enter,
+                .arena_exit,
                 => {},
             }
             const innermost = try self.cycle_of.getOrPut(scan.stmts.items[node]);
@@ -9498,7 +9506,7 @@ const Pass = struct {
                                 try def_cnt.put(jp, (def_cnt.get(jp) orelse 0) + 1);
                             }
                         },
-                        .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .jump, .ret, .crash, .runtime_error, .comptime_exhaustiveness_failed, .debug, .expect, .expect_err, .incref, .decref, .decref_if_initialized, .free => {},
+                        .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .jump, .ret, .crash, .runtime_error, .comptime_exhaustiveness_failed, .debug, .expect, .expect_err, .incref, .decref, .decref_if_initialized, .free, .arena_enter, .arena_exit => {},
                     }
                 }
                 // Drop multi-defined locals from `lit_map` / `tags`.
@@ -9566,6 +9574,8 @@ const Pass = struct {
                 .decref,
                 .decref_if_initialized,
                 .free,
+                .arena_enter,
+                .arena_exit,
                 .switch_stmt,
                 .switch_initialized_payload,
                 .str_match,
@@ -9808,6 +9818,8 @@ const Pass = struct {
                 .jump,
                 .ret,
                 .crash,
+                .arena_enter,
+                .arena_exit,
                 => {},
             }
 
@@ -11458,7 +11470,7 @@ const Pass = struct {
                         if (s.target) |target| try self.bindFresh(target);
                         current = s.next;
                     },
-                    inline .debug, .expect, .incref, .decref, .decref_if_initialized, .free => |s| {
+                    inline .debug, .expect, .incref, .decref, .decref_if_initialized, .free, .arena_enter, .arena_exit => |s| {
                         try self.visited.put(current, {});
                         current = s.next;
                     },
@@ -13305,6 +13317,8 @@ const RangeProveCertify = struct {
                 .decref,
                 .decref_if_initialized,
                 .free,
+                .arena_enter,
+                .arena_exit,
                 .switch_stmt,
                 .switch_initialized_payload,
                 .str_match,

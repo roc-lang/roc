@@ -1304,6 +1304,8 @@ const FutureFields = struct {
                 .decref,
                 .decref_if_initialized,
                 .free,
+                .arena_enter,
+                .arena_exit,
                 .switch_initialized_payload,
                 .str_match,
                 .str_match_set,
@@ -1478,6 +1480,8 @@ fn fieldObservedAfter(
             .decref,
             .decref_if_initialized,
             .free,
+            .arena_enter,
+            .arena_exit,
             .switch_initialized_payload,
             .str_match,
             .str_match_set,
@@ -2600,7 +2604,7 @@ fn classifyStatement(
             try analysis.useWhole(current, stmt.condition);
         },
         .expect_err => |stmt| try analysis.useWhole(current, stmt.message),
-        .runtime_error, .comptime_exhaustiveness_failed, .jump => {},
+        .runtime_error, .comptime_exhaustiveness_failed, .jump, .arena_enter, .arena_exit => {},
         // The input contract is RC-free LIR; if RC statements ever appear
         // here, classifying their operands as whole uses stays sound.
         inline .incref, .decref, .free => |stmt| {
@@ -2809,6 +2813,8 @@ fn operandSiteUse(
         .jump,
         .ret,
         .crash,
+        .arena_enter,
+        .arena_exit,
         => return null,
     }
 }
@@ -2953,6 +2959,8 @@ fn forwardsWholeOnEveryReturn(
                 .jump,
                 .crash,
                 .dyn,
+                .arena_enter,
+                .arena_exit,
                 => return false,
             }
         }
@@ -3243,6 +3251,8 @@ const StatementFacts = struct {
                 .decref,
                 .decref_if_initialized,
                 .free,
+                .arena_enter,
+                .arena_exit,
                 .switch_stmt,
                 .switch_initialized_payload,
                 .str_match,
@@ -3813,7 +3823,7 @@ pub fn compute(
     defer gpa.free(straight_next);
     for (straight_next, 0..) |*next, stmt_index| {
         next.* = switch (store.getCFStmtImmediate(@fromBackingInt(@intCast(stmt_index))).*) {
-            inline .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .debug, .expect, .incref, .decref, .decref_if_initialized, .free, .dyn => |stmt| .some(@backingInt(stmt.next)),
+            inline .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .debug, .expect, .incref, .decref, .decref_if_initialized, .free, .arena_enter, .arena_exit, .dyn => |stmt| .some(@backingInt(stmt.next)),
             .set_local,
             .join,
             .switch_stmt,
@@ -4316,6 +4326,8 @@ pub fn compute(
                         .jump,
                         .ret,
                         .crash,
+                        .arena_enter,
+                        .arena_exit,
                         => continue :candidates,
                     }
                 else if (candidate.def_count == 0)
@@ -4691,7 +4703,7 @@ pub fn compute(
                                     continue :chain;
                                 }
                                 switch (store.getCFStmtImmediate(cursor).*) {
-                                    inline .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .debug, .expect, .incref, .decref, .decref_if_initialized, .free, .dyn => |stmt| cursor = stmt.next,
+                                    inline .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .debug, .expect, .incref, .decref, .decref_if_initialized, .free, .arena_enter, .arena_exit, .dyn => |stmt| cursor = stmt.next,
                                     .set_local => |stmt| {
                                         // The value operand above still observes the old
                                         // definition. Only the explicit write starts a fresh

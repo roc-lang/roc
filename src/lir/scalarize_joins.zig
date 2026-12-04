@@ -781,6 +781,8 @@ const Pass = struct {
                     .decref,
                     .decref_if_initialized,
                     .free,
+                    .arena_enter,
+                    .arena_exit,
                     .switch_stmt,
                     .switch_initialized_payload,
                     .str_match,
@@ -1929,6 +1931,8 @@ const Pass = struct {
                 .jump,
                 .ret,
                 .crash,
+                .arena_enter,
+                .arena_exit,
                 => body_clone.redirectSuccessors(self.store, current, self, resolveRemoved),
             }
             try body_clone.appendSuccessorsInOrder(self.store, &self.stack, current, self.allocator, .{ .switch_edges = .arms_first });
@@ -1994,6 +1998,8 @@ const Pass = struct {
                 .decref,
                 .decref_if_initialized,
                 .free,
+                .arena_enter,
+                .arena_exit,
                 .switch_stmt,
                 .switch_initialized_payload,
                 .str_match,
@@ -2178,7 +2184,7 @@ const Pass = struct {
                     try self.noteUse(rc.cond);
                     try self.noteUse(rc.value);
                 },
-                .join, .jump, .runtime_error, .comptime_exhaustiveness_failed => {},
+                .join, .jump, .runtime_error, .comptime_exhaustiveness_failed, .arena_enter, .arena_exit => {},
             }
             try body_clone.appendSuccessorsInOrder(self.store, &self.stack, current, self.allocator, .{ .switch_edges = .arms_first });
         }

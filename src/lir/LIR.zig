@@ -287,6 +287,9 @@ pub const OriginKind = union(enum(u8)) {
     /// `range_prove`: per-arm joins and per-site jumps that split a join over
     /// a proven boolean parameter, at the origin of the join or jump split.
     range_prove,
+    /// `arena_lower`: explicit `arena_enter` and `arena_exit` scope markers
+    /// inserted by scoped-arena lowering.
+    arena_lower,
 
     /// True for statements ARC inserted (`arc_incref`, `arc_decref`,
     /// `arc_dismantle`). Their origin carries the location of the statement
@@ -297,7 +300,7 @@ pub const OriginKind = union(enum(u8)) {
     pub fn isArcInserted(self: OriginKind) bool {
         return switch (self) {
             .arc_incref, .arc_decref, .arc_dismantle => true,
-            .source, .lowering_glue, .derived, .scaffold, .join_scalarize, .box_reuse, .return_slot, .str_append_fuse, .loop_append_promote, .tag_case_fusion, .comptime_value_guard, .trmc, .range_prove => false,
+            .source, .lowering_glue, .derived, .scaffold, .join_scalarize, .box_reuse, .return_slot, .str_append_fuse, .loop_append_promote, .tag_case_fusion, .comptime_value_guard, .trmc, .range_prove, .arena_lower => false,
         };
     }
 
@@ -321,7 +324,7 @@ pub const OriginKind = union(enum(u8)) {
         return switch (self) {
             .arc_incref, .arc_decref => |rc| .{ .tag = std.meta.activeTag(self), .reason = @backingInt(rc.reason), .subject_local = @backingInt(rc.subject_local) },
             .arc_dismantle => |glue| .{ .tag = .arc_dismantle, .subject_local = @backingInt(glue.subject_local) },
-            .source, .lowering_glue, .derived, .scaffold, .join_scalarize, .box_reuse, .return_slot, .str_append_fuse, .loop_append_promote, .tag_case_fusion, .comptime_value_guard, .trmc, .range_prove => .{ .tag = std.meta.activeTag(self) },
+            .source, .lowering_glue, .derived, .scaffold, .join_scalarize, .box_reuse, .return_slot, .str_append_fuse, .loop_append_promote, .tag_case_fusion, .comptime_value_guard, .trmc, .range_prove, .arena_lower => .{ .tag = std.meta.activeTag(self) },
         };
     }
 };
@@ -342,7 +345,7 @@ pub const StoredOriginKind = extern struct {
             .arc_incref => .{ .arc_incref = .{ .subject_local = @fromBackingInt(self.subject_local), .reason = @fromBackingInt(self.reason) } },
             .arc_decref => .{ .arc_decref = .{ .subject_local = @fromBackingInt(self.subject_local), .reason = @fromBackingInt(self.reason) } },
             .arc_dismantle => .{ .arc_dismantle = .{ .subject_local = @fromBackingInt(self.subject_local) } },
-            inline .source, .lowering_glue, .derived, .scaffold, .join_scalarize, .box_reuse, .return_slot, .str_append_fuse, .loop_append_promote, .tag_case_fusion, .comptime_value_guard, .trmc, .range_prove => |tag| tag,
+            inline .source, .lowering_glue, .derived, .scaffold, .join_scalarize, .box_reuse, .return_slot, .str_append_fuse, .loop_append_promote, .tag_case_fusion, .comptime_value_guard, .trmc, .range_prove, .arena_lower => |tag| tag,
         };
     }
 };
@@ -1221,6 +1224,55 @@ pub fn StmtRowId(comptime T: type) type {
     };
 }
 
+/// Explicit allocation storage class stamped by `ArenaLower` (Stage 1B.1) and
+/// consumed mechanically by backends (Stage 1B.2).
+///
+/// Backends never infer escape or lifetime; they follow this field verbatim.
+pub const AllocStorage = enum(u2) {
+    /// Ordinary refcounted heap allocation (`roc_alloc` with RC header).
+    heap = 0,
+    /// Fixed-size non-escaping box promoted into a procedure frame slot
+    /// (zero heap allocation, zero reference counting).
+    stack_frame = 1,
+    /// Non-escaping allocation served from the active `ScopedArena` via
+    /// bump-pointer allocation (zero individual `roc_dealloc`, zero RC).
+    scoped_arena = 2,
+};
+
+/// How an `arena_exit` statement reclaims memory back to its paired
+/// `arena_enter` mark.
+pub const ArenaExitMode = enum(u2) {
+    /// Restore cursor/limit and free every overflow slab created since the
+    /// mark (`ScopedArena.reset`), keeping at most one spare slab warm.
+    reset = 0,
+    /// Loop-backedge rewind keeping at most one root slab warm across
+    /// iterations while freeing any overflow slabs
+    /// (`ScopedArena.resetRetainingFirstSlab`).
+    reset_retaining_first_slab = 1,
+    /// Final teardown of a procedure-owned `ScopedArena` before exit or crash
+    /// (`ScopedArena.deinit`), returning every active slab and the spare slab.
+    deinit = 2,
+};
+
+/// Per-procedure scoped-arena metadata stamped by `ArenaLower` (Stage 1B.1)
+/// and stored in `LirStore.proc_arena_info` (keeping `LirProcSpec` at 256B).
+pub const ProcArenaInfo = packed struct(u16) {
+    /// True on a specialized callee that receives the caller's active
+    /// `*ScopedArena` as a hidden parameter and allocates its returned
+    /// structure directly into it without resetting the caller's arena.
+    takes_caller_arena: bool = false,
+    /// Number of 3-word `ScopedArena.Mark` frame slots reserved in this
+    /// procedure's frame (`0` when the procedure opens no arena marks).
+    mark_count: u15 = 0,
+
+    pub const none: ProcArenaInfo = .{};
+
+    /// Whether this procedure participates in scoped-arena allocation.
+    pub fn usesScopedArena(self: ProcArenaInfo) bool {
+        return self.takes_caller_arena or self.mark_count > 0;
+    }
+};
+
 /// The fields of `CFStmt.assign_call` that most calls leave unset, stored
 /// out of line: cold-path and frame-replacement flags and the tail-drive
 /// pass's facts.
@@ -1234,6 +1286,11 @@ pub const CallExtra = struct {
     /// Set by the tail-drive pass on a call whose callee can return with
     /// an erased call pending.
     drive: PendingDrive = .none,
+    /// Set by `ArenaLower` when calling a specialized callee with
+    /// `LirProcSpec.takes_caller_arena == true`: passes the active
+    /// `*ScopedArena` as a hidden argument so the callee allocates its
+    /// returned structure directly into the caller's scoped arena.
+    pass_arena: bool = false,
 };
 
 /// The lifetime of dynamic argument addresses on a direct call. A carry
@@ -1319,6 +1376,11 @@ pub const LowLevelExtra = struct {
     /// Only `simd_concat_shift_bytes` uses this; null retains the dynamic
     /// operation. Backends consume this fact without inspecting definitions.
     simd_concat_count: ?u5 = null,
+    /// Explicit storage class stamped by `ArenaLower` on eligible allocation
+    /// ops (`box_box`, `box_alloc_zeroed`, `list_with_capacity`,
+    /// `str_with_capacity`). Backends consume this mechanically without
+    /// escape analysis.
+    alloc_storage: AllocStorage = .heap,
 };
 
 /// The pattern of a `CFStmt.str_match`, stored out of line.
@@ -1725,6 +1787,7 @@ pub const CFStmt = union(enum) {
     assign_list: struct {
         target: LocalId,
         elems: LocalSpan,
+        storage: AllocStorage = .heap,
         next: CFStmtId,
     },
     assign_struct: struct {
@@ -1823,6 +1886,23 @@ pub const CFStmt = union(enum) {
         value: LocalId,
         rc: RcHelperRef,
         atomicity: RcAtomicity = .atomic,
+        next: CFStmtId,
+    },
+    /// Capture the active `ScopedArena` position into frame mark slot
+    /// `mark_slot` so a paired `arena_exit` can bulk-reclaim every allocation
+    /// created inside this scope. Marks follow strict LIFO discipline
+    /// verified by `ArenaLower.verifyLowered`.
+    arena_enter: struct {
+        mark_slot: u16,
+        depth: u16 = 0,
+        next: CFStmtId,
+    },
+    /// Restore or tear down the active `ScopedArena` back to the mark
+    /// captured by the paired `arena_enter(mark_slot)`.
+    arena_exit: struct {
+        mark_slot: u16,
+        depth: u16 = 0,
+        mode: ArenaExitMode = .reset,
         next: CFStmtId,
     },
     switch_stmt: struct {

@@ -19725,6 +19725,7 @@ fn passStepLabel(step: lir.CheckedPipeline.PassStep) []const u8 {
         .tail_drive => "Tail Drive",
         .reachable_procs_after_arc => "Reachable Procs After ARC",
         .immortal_locals => "Immortal Locals",
+        .arena_lower => "Scoped Arena Lowering",
         .comptime_value_guards => "Compile-Time Value Guards",
         .lir_diagnostics => "LIR Dumps + Censuses",
     };
@@ -19788,7 +19789,7 @@ fn recordLirPassDetail(reporter: *progress.Reporter, snapshot: lir.CheckedPipeli
         const step = @field(Pipeline.PassStep, name);
         const ns = snapshot.pass_steps_ns[index];
         if (ns != 0) switch (step) {
-            .frame_callables, .tail_drive, .reachable_procs_after_arc, .immortal_locals, .comptime_value_guards, .lir_diagnostics => {
+            .frame_callables, .tail_drive, .reachable_procs_after_arc, .immortal_locals, .arena_lower, .comptime_value_guards, .lir_diagnostics => {
                 after[after_len] = .{ .name = passStepLabel(step), .ns = ns };
                 after_len += 1;
                 after_total +|= ns;

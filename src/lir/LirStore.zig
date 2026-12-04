@@ -573,6 +573,7 @@ pub const BodyPrefix = struct {
     proc_specs: u32,
     proc_locs: u32,
     proc_debug_names: u32,
+    proc_arena_info: u32,
     source_file_bytes: u32,
     source_file_ends: u32,
     source_file_qualified_bytes: u32,
@@ -706,6 +707,7 @@ pub fn captureBodyPrefix(self: *const Self) BodyPrefix {
         .proc_specs = @intCast(self.proc_specs.len()),
         .proc_locs = @intCast(self.proc_locs.len()),
         .proc_debug_names = @intCast(self.proc_debug_names.len()),
+        .proc_arena_info = @intCast(self.proc_arena_info.len()),
         .source_file_bytes = @intCast(self.source_file_bytes.len()),
         .source_file_ends = @intCast(self.source_file_ends.len()),
         .source_file_qualified_bytes = @intCast(self.source_file_qualified_bytes.len()),
@@ -735,6 +737,7 @@ pub fn captureBodyShard(self: *const Self, prefix: BodyPrefix) AppendBodyError!B
             self.body_chunks.len() != 0 or
             self.proc_locs.len() != 0 or
             self.proc_debug_names.len() != 0 or
+            self.proc_arena_info.len() != 0 or
             self.source_file_bytes.len() != 0 or
             self.source_file_ends.len() != 0 or
             self.source_file_qualified_bytes.len() != 0 or
@@ -762,6 +765,7 @@ pub fn captureBodyShard(self: *const Self, prefix: BodyPrefix) AppendBodyError!B
         prefix.proc_specs > self.proc_specs.len() or
         prefix.proc_locs > self.proc_locs.len() or
         prefix.proc_debug_names > self.proc_debug_names.len() or
+        prefix.proc_arena_info > self.proc_arena_info.len() or
         prefix.source_file_bytes > self.source_file_bytes.len() or
         prefix.source_file_ends > self.source_file_ends.len() or
         prefix.source_file_qualified_bytes > self.source_file_qualified_bytes.len() or
@@ -776,6 +780,7 @@ pub fn captureBodyShard(self: *const Self, prefix: BodyPrefix) AppendBodyError!B
     if (prefix.proc_specs != self.proc_specs.len() or
         prefix.proc_locs != self.proc_locs.len() or
         prefix.proc_debug_names != self.proc_debug_names.len() or
+        prefix.proc_arena_info != self.proc_arena_info.len() or
         prefix.source_file_bytes != self.source_file_bytes.len() or
         prefix.source_file_ends != self.source_file_ends.len() or
         prefix.source_file_qualified_bytes != self.source_file_qualified_bytes.len() or
@@ -1184,6 +1189,8 @@ proc_locs: GuardedList.List(base.SourceLoc, "LirStore.proc_locs"),
 /// use when presenting a specialized LIR proc in debug output, or `.none`
 /// for a proc with no source name.
 proc_debug_names: GuardedList.List(base.StringLiteral.Idx, "LirStore.proc_debug_names"),
+/// Scoped-arena metadata per proc, parallel to `proc_specs`.
+proc_arena_info: GuardedList.List(lir_defs.ProcArenaInfo, "LirStore.proc_arena_info"),
 /// Source-level name per local, parallel to `locals`: an index into
 /// `strings`, or `.none` for compiler-generated temporaries.
 local_names: GuardedList.List(base.StringLiteral.Idx, "LirStore.local_names"),
@@ -1240,6 +1247,7 @@ pub fn init(allocator: Allocator) Self {
         .body_prefix = std.mem.zeroes(BodyPrefix),
         .proc_locs = .empty,
         .proc_debug_names = .empty,
+        .proc_arena_info = .empty,
         .local_names = .empty,
     };
 }
@@ -1336,6 +1344,7 @@ pub fn deinit(self: *Self) void {
     self.inline_scopes.deinit(self.allocator);
     self.proc_locs.deinit(self.allocator);
     self.proc_debug_names.deinit(self.allocator);
+    self.proc_arena_info.deinit(self.allocator);
     self.local_names.deinit(self.allocator);
 }
 
@@ -1415,6 +1424,18 @@ fn setProcDebugNameIndex(self: *Self, id: LirProcSpecId, string: base.StringLite
     self.proc_debug_names.set(@backingInt(id), string);
 }
 
+/// Scoped-arena metadata for `id`.
+pub fn procArenaInfo(self: *const Self, id: LirProcSpecId) lir_defs.ProcArenaInfo {
+    if (self.body_coordinator) |coordinator| return coordinator.procArenaInfo(id);
+    return self.proc_arena_info.get(@backingInt(id));
+}
+
+/// Updates scoped-arena metadata for `id`.
+pub fn setProcArenaInfo(self: *Self, id: LirProcSpecId, info: lir_defs.ProcArenaInfo) void {
+    std.debug.assert(self.body_coordinator == null);
+    self.proc_arena_info.set(@backingInt(id), info);
+}
+
 /// Copies the source file table from a lowering stage's program.
 pub fn setSourceFiles(self: *Self, files: []const base.SourceFileEntry) Allocator.Error!void {
     std.debug.assert(self.source_file_ends.len() == 0);
@@ -1490,6 +1511,8 @@ pub fn failureMeaning(self: *const Self, stmt: CFStmtId) ?lir_defs.FailureMeanin
         .decref,
         .decref_if_initialized,
         .free,
+        .arena_enter,
+        .arena_exit,
         .switch_stmt,
         .switch_initialized_payload,
         .str_match,
@@ -2328,6 +2351,7 @@ pub fn addProcSpec(self: *Self, proc: LirProcSpec, loc: base.SourceLoc) Allocato
     try self.proc_specs.append(self.allocator, spec);
     try self.proc_locs.append(self.allocator, loc);
     try self.proc_debug_names.append(self.allocator, base.StringLiteral.Idx.none);
+    try self.proc_arena_info.append(self.allocator, lir_defs.ProcArenaInfo.none);
     return @fromBackingInt(@intCast(@as(u32, @intCast(idx))));
 }
 
@@ -2396,6 +2420,8 @@ pub fn noteStmtShapes(self: *Self, stmt: CFStmt) void {
         .decref,
         .decref_if_initialized,
         .free,
+        .arena_enter,
+        .arena_exit,
         .switch_initialized_payload,
         .str_match,
         .str_match_set,
@@ -3154,21 +3180,25 @@ pub fn compactProcSpecs(self: *Self, reachable: []const bool) void {
     std.debug.assert(reachable.len == self.proc_specs.len());
     std.debug.assert(self.proc_specs.len() == self.proc_locs.len());
     std.debug.assert(self.proc_specs.len() == self.proc_debug_names.len());
+    std.debug.assert(self.proc_specs.len() == self.proc_arena_info.len());
 
     var write: usize = 0;
     const proc_specs = self.proc_specs.unsafeRawItemsMutForStore();
     const proc_locs = self.proc_locs.unsafeRawItemsMutForStore();
     const proc_debug_names = self.proc_debug_names.unsafeRawItemsMutForStore();
-    for (proc_specs, proc_locs, proc_debug_names, 0..) |proc, loc, debug_name, index| {
+    const proc_arena_info = self.proc_arena_info.unsafeRawItemsMutForStore();
+    for (proc_specs, proc_locs, proc_debug_names, proc_arena_info, 0..) |proc, loc, debug_name, arena_info, index| {
         if (!reachable[index]) continue;
         proc_specs[write] = proc;
         proc_locs[write] = loc;
         proc_debug_names[write] = debug_name;
+        proc_arena_info[write] = arena_info;
         write += 1;
     }
     self.proc_specs.shrinkRetainingCapacity(write);
     self.proc_locs.shrinkRetainingCapacity(write);
     self.proc_debug_names.shrinkRetainingCapacity(write);
+    self.proc_arena_info.shrinkRetainingCapacity(write);
 }
 
 /// Compacts control-flow statements and their parallel debug metadata in place,

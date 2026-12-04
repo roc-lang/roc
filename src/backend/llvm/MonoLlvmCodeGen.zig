@@ -4076,6 +4076,8 @@ pub const MonoLlvmCodeGen = struct {
                 .decref,
                 .decref_if_initialized,
                 .free,
+                .arena_enter,
+                .arena_exit,
                 => |stmt| try self.noteStmtIncoming(&stack, stmt.next),
                 .switch_stmt => |switch_stmt| {
                     const branches = self.store.getCFSwitchBranches(switch_stmt.branches);
@@ -4405,7 +4407,7 @@ pub const MonoLlvmCodeGen = struct {
                     .dyn => |dyn_stmt| switch (self.store.stmtRow(dyn_stmt.data)) {
                         .frame_alloc, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .call_erased, .closure, .view, .adapt => {},
                     },
-                    .init_uninitialized, .assign_ref, .assign_call_erased, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => {},
+                    .init_uninitialized, .assign_ref, .assign_call_erased, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .arena_enter, .arena_exit, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => {},
                 }
                 try lir.BodyClone.appendSuccessors(self.store, &work, stmt_id, arena);
             }
@@ -4847,6 +4849,8 @@ pub const MonoLlvmCodeGen = struct {
                 .decref,
                 .decref_if_initialized,
                 .free,
+                .arena_enter,
+                .arena_exit,
                 => shape.opaque_call = true,
                 .assign_low_level => |assign| if (self.lowLevelEmitsCall(assign)) {
                     shape.opaque_call = true;
@@ -5237,6 +5241,7 @@ pub const MonoLlvmCodeGen = struct {
                 try self.emitExplicitRcStmt(self.store.rcHelper(free_stmt.rc), free_stmt.value, 1, free_stmt.atomicity);
                 try work.append(wa, .{ .node = free_stmt.next });
             },
+            .arena_enter, .arena_exit => unreachable, // scoped arena LLVM lowering is Stage 1B.2
             .switch_stmt => |sw| try self.emitSwitch(sw, wa, work),
             .switch_initialized_payload => |sw| try self.emitInitializedPayloadSwitch(sw, wa, work),
             .str_match => |str_match| try self.emitStrMatch(str_match, wa, work),
@@ -5422,6 +5427,7 @@ pub const MonoLlvmCodeGen = struct {
         pub fn appendAddressed(self: AddressedCallLocals, stmt: lir.LIR.CFStmt, out: *std.ArrayList(LocalId)) AppendError!void {
             const codegen = self.codegen;
             switch (stmt) {
+                .arena_enter, .arena_exit => return,
                 inline .incref, .decref, .decref_if_initialized, .free => |rc| {
                     if (codegen.localDyn(rc.value) == null and rcUsesLocalSlot(codegen.layoutByteSize(codegen.localLayout(rc.value)))) {
                         try out.append(codegen.allocator, rc.value);

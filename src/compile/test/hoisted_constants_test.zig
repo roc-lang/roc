@@ -3027,6 +3027,8 @@ fn expectStaticDataLiteralPresent(result: *const lir.Program.Result) HoistedCons
             .decref,
             .decref_if_initialized,
             .free,
+            .arena_enter,
+            .arena_exit,
             => {},
         }
     }
