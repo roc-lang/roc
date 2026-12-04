@@ -275,7 +275,7 @@ fn decodeScalar(layout_idx: layout.Idx, bytes: []const u8) ?ScalarLiteral {
         .f64 => if (bytes.len >= 8) .{ .f64_literal = @bitCast(std.mem.readInt(u64, bytes[0..8], .little)) } else null,
         .dec => if (bytes.len >= 16) .{ .dec_literal = std.mem.readInt(i128, bytes[0..16], .little) } else null,
         .bool => intLiteral(u8, layout_idx, bytes),
-        .str, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => null,
+        .str, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2 => null,
         _ => null,
     };
 }

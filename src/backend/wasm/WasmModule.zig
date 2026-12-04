@@ -303,6 +303,8 @@ pub const Op = struct {
     pub const i16x8_splat: u32 = 0x10;
     pub const i32x4_splat: u32 = 0x11;
     pub const i64x2_splat: u32 = 0x12;
+    pub const f32x4_splat: u32 = 0x13;
+    pub const f64x2_splat: u32 = 0x14;
     pub const i8x16_eq: u32 = 0x23;
     pub const i8x16_gt_s: u32 = 0x27;
     pub const i8x16_gt_u: u32 = 0x28;
@@ -417,6 +419,20 @@ pub const Op = struct {
     pub const i64x2_extmul_high_i32x4_s: u32 = 0xDD;
     pub const i64x2_extmul_low_i32x4_u: u32 = 0xDE;
     pub const i64x2_extmul_high_i32x4_u: u32 = 0xDF;
+    pub const f32x4_abs: u32 = 0xE0;
+    pub const f32x4_neg: u32 = 0xE1;
+    pub const f32x4_sqrt: u32 = 0xE3;
+    pub const f32x4_add: u32 = 0xE4;
+    pub const f32x4_sub: u32 = 0xE5;
+    pub const f32x4_mul: u32 = 0xE6;
+    pub const f32x4_div: u32 = 0xE7;
+    pub const f64x2_abs: u32 = 0xEC;
+    pub const f64x2_neg: u32 = 0xED;
+    pub const f64x2_sqrt: u32 = 0xEF;
+    pub const f64x2_add: u32 = 0xF0;
+    pub const f64x2_sub: u32 = 0xF1;
+    pub const f64x2_mul: u32 = 0xF2;
+    pub const f64x2_div: u32 = 0xF3;
 };
 
 /// Block type for structured control flow

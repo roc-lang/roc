@@ -123,8 +123,7 @@ pub const ElemKind = enum(u8) {
     /// for lists of this element kind.
     pub fn canEmitSimdLoadNow(self: ElemKind) bool {
         return switch (self) {
-            .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64 => true,
-            .f32, .f64 => false,
+            .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .f32, .f64 => true,
         };
     }
 
@@ -132,8 +131,7 @@ pub const ElemKind = enum(u8) {
     /// for lists of this element kind.
     pub fn canEmitSimdStoreNow(self: ElemKind) bool {
         return switch (self) {
-            .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64 => true,
-            .f32, .f64 => false,
+            .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .f32, .f64 => true,
         };
     }
 
@@ -153,8 +151,7 @@ pub const ElemKind = enum(u8) {
         };
     }
 
-    /// Corresponding existing 128-bit integer SIMD `layout.Idx`, or null for float
-    /// vectors (which land in Stage 2B).
+    /// Corresponding 128-bit SIMD `layout.Idx`.
     pub fn toVectorLayoutIdx(self: ElemKind) ?layout_mod.Idx {
         return switch (self) {
             .u8 => .u8x16,
@@ -165,7 +162,8 @@ pub const ElemKind = enum(u8) {
             .i32 => .i32x4,
             .u64 => .u64x2,
             .i64 => .i64x2,
-            .f32, .f64 => null,
+            .f32 => .f32x4,
+            .f64 => .f64x2,
         };
     }
 
@@ -2363,7 +2361,7 @@ fn isPureVectorBinaryOp(op: LowLevel, elem_kind: ElemKind) bool {
 
 fn isPureVectorUnaryOp(op: LowLevel, elem_kind: ElemKind) bool {
     if (elem_kind.isFloat()) {
-        return op == .num_sqrt;
+        return op == .num_sqrt or op == .num_negate or op == .num_abs;
     }
     return op == .num_bitwise_not or op == .num_negate or op == .num_abs;
 }
@@ -2378,10 +2376,16 @@ fn classifyReductionOp(op: LowLevel, elem_kind: ElemKind) ?ReductionOp {
     return null;
 }
 
-/// Map a scalar integer binary op to a 128-bit SIMD op supported identically by
-/// LLVM, Dev (x86_64/AArch64), and Wasm for `elem_kind`.
+/// Map a scalar binary op to a 128-bit SIMD op supported identically by
+/// Native, LLVM, Dev (x86_64/AArch64), and Wasm for `elem_kind`.
 fn mapScalarBinaryToSimd(op: LowLevel, elem_kind: ElemKind) ?LowLevel {
-    if (elem_kind.isFloat()) return null;
+    if (elem_kind.isFloat()) {
+        if (op == .num_float_add) return .simd_fadd;
+        if (op == .num_float_sub) return .simd_fsub;
+        if (op == .num_float_mul) return .simd_fmul;
+        if (op == .num_div_by) return .simd_fdiv;
+        return null;
+    }
     if (op == .num_int_add_wrap or op == .num_int_add_proven_cannot_overflow) return .simd_add_wrap;
     if (op == .num_int_sub_wrap or op == .num_int_sub_proven_cannot_overflow) return .simd_sub_wrap;
     if (op == .num_int_mul_wrap or op == .num_int_mul_proven_cannot_overflow) {
@@ -2396,10 +2400,15 @@ fn mapScalarBinaryToSimd(op: LowLevel, elem_kind: ElemKind) ?LowLevel {
     return null;
 }
 
-/// Map a scalar integer unary op to a 128-bit SIMD op supported identically by
-/// LLVM, Dev (x86_64/AArch64), and Wasm for `elem_kind`.
+/// Map a scalar unary op to a 128-bit SIMD op supported identically by
+/// Native, LLVM, Dev (x86_64/AArch64), and Wasm for `elem_kind`.
 fn mapScalarUnaryToSimd(op: LowLevel, elem_kind: ElemKind) ?LowLevel {
-    if (elem_kind.isFloat()) return null;
+    if (elem_kind.isFloat()) {
+        if (op == .num_negate) return .simd_fneg;
+        if (op == .num_abs) return .simd_fabs;
+        if (op == .num_sqrt) return .simd_fsqrt;
+        return null;
+    }
     if (op == .num_bitwise_not) return .simd_not;
     if (op == .num_negate) {
         return if (elem_kind.isSignedInt()) .simd_neg_wrap else null;
@@ -3304,6 +3313,7 @@ fn recognizeCountedLoop(
         ek.isUnsignedInt();
     var can_rewrite_now = (loop_kind == .int_reduction or
         loop_kind == .int_elemwise_map or
+        loop_kind == .float_elemwise_map or
         is_guarded_unsigned_add_red) and
         ek.toVectorLayoutIdx() != null;
     if (can_rewrite_now and loads.items.len > 0 and !ek.canEmitSimdLoadNow()) {
@@ -4261,7 +4271,7 @@ fn verifyCandidateIndependent(
                         return error.ElemKindOrLaneMismatch;
                     if (tek != cand.elem_kind or e0 != cand.elem_kind) return error.ElemKindOrLaneMismatch;
                     const un_ok = if (cand.elem_kind.isFloat())
-                        (ll.op == .num_sqrt)
+                        (ll.op == .num_sqrt or ll.op == .num_negate or ll.op == .num_abs)
                     else
                         (ll.op == .num_bitwise_not or ll.op == .num_negate or ll.op == .num_abs);
                     if (!un_ok) return error.InvalidBodyStatement;
@@ -4375,6 +4385,7 @@ fn verifyCandidateIndependent(
         cand.elem_kind.isUnsignedInt();
     var d_can_rewrite = (d_loop_kind == .int_reduction or
         d_loop_kind == .int_elemwise_map or
+        d_loop_kind == .float_elemwise_map or
         d_is_guarded_unsigned_add_red) and
         cand.elem_kind.toVectorLayoutIdx() != null;
     if (d_can_rewrite and d_loads.items.len > 0 and !cand.elem_kind.canEmitSimdLoadNow()) d_can_rewrite = false;
@@ -4481,7 +4492,7 @@ pub fn rewritePlan(
             try state_of_proc.put(@backingInt(cand.proc), states.items.len - 1);
             break :blk states.items.len - 1;
         };
-        try rewriteIntegerLoop(allocator, store, &cand, &states.items[state_index]);
+        try rewriteVectorLoop(allocator, store, &cand, &states.items[state_index]);
         rewritten += 1;
     }
 
@@ -4598,7 +4609,7 @@ fn findMaxJoinId(allocator: Allocator, store: *const LirStore, proc_id: LirProcS
     return max_id;
 }
 
-fn rewriteIntegerLoop(
+fn rewriteVectorLoop(
     allocator: Allocator,
     store: *LirStore,
     cand: *const VectorLoopCandidate,
@@ -5799,13 +5810,13 @@ test "plans f64x2 in-place map and certifier rejects every corrupted plan field 
 
     try testing.expectEqual(@as(usize, 1), plan.candidates.len);
     try testing.expectEqual(LoopKind.float_elemwise_map, plan.candidates[0].loop_kind);
-    try testing.expect(!plan.candidates[0].can_rewrite_now);
+    try testing.expect(plan.candidates[0].can_rewrite_now);
     try verifyPlan(allocator, &env.store, &env.layouts, &plan);
 
-    // Mutation 1: Claiming float loop can_rewrite_now.
-    plan.candidates[0].can_rewrite_now = true;
-    try testing.expectError(error.InvalidRewriteEligibility, verifyPlan(allocator, &env.store, &env.layouts, &plan));
+    // Mutation 1: Claiming float loop cannot rewrite now.
     plan.candidates[0].can_rewrite_now = false;
+    try testing.expectError(error.InvalidRewriteEligibility, verifyPlan(allocator, &env.store, &env.layouts, &plan));
+    plan.candidates[0].can_rewrite_now = true;
 
     // Mutation 2: Emptying loads (P0-12).
     const saved_loads = plan.candidates[0].loads;

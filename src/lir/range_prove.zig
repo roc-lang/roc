@@ -4789,7 +4789,7 @@ const Pass = struct {
             .u16 => std.math.maxInt(u16),
             .u32 => std.math.maxInt(u32),
             .u64 => std.math.maxInt(u64),
-            .bool, .str, .i8, .i16, .i32, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => null,
+            .bool, .str, .i8, .i16, .i32, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2 => null,
             _ => null,
         };
     }
@@ -10949,7 +10949,7 @@ const Pass = struct {
             .value => |local| {
                 switch (self.localLayout(local)) {
                     .u8, .u16, .u32, .u64 => {},
-                    .bool, .str, .i8, .i16, .i32, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => return false,
+                    .bool, .str, .i8, .i16, .i32, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2 => return false,
                     _ => return false,
                 }
                 // `value + c` could pass the type's highest value for a
@@ -10966,7 +10966,7 @@ const Pass = struct {
                 .constant => return false,
                 .local => |local| switch (self.localLayout(local)) {
                     .u8, .u16, .u32, .u64 => {},
-                    .bool, .str, .i8, .i16, .i32, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => return false,
+                    .bool, .str, .i8, .i16, .i32, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2 => return false,
                     _ => return false,
                 },
                 .length => {},
@@ -10979,7 +10979,7 @@ const Pass = struct {
                 if (demand.c > hoist_offset_cap or -demand.c > hoist_offset_cap) return false;
                 switch (self.localLayout(local)) {
                     .u8, .u16, .u32, .u64 => {},
-                    .bool, .str, .i8, .i16, .i32, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => return false,
+                    .bool, .str, .i8, .i16, .i32, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2 => return false,
                     _ => return false,
                 }
             },
@@ -11079,7 +11079,7 @@ const Pass = struct {
                 .u16 => .{ .local = try self.hoistLocal(.u64), .op = .u16_to_u64, .source = local },
                 .u32 => .{ .local = try self.hoistLocal(.u64), .op = .u32_to_u64, .source = local },
                 .u64 => .{ .local = local, .op = null, .source = local },
-                .bool, .str, .i8, .i16, .i32, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => unreachable, // addHoistDemand admits only unsigned bases up to 64 bits
+                .bool, .str, .i8, .i16, .i32, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2 => unreachable, // addHoistDemand admits only unsigned bases up to 64 bits
                 _ => unreachable, // addHoistDemand admits only unsigned bases up to 64 bits
             },
             .length => |list| .{ .local = try self.hoistLocal(.u64), .op = .list_len, .source = list },
@@ -11851,7 +11851,7 @@ const Pass = struct {
     fn isSignedInt(layout_idx: layout_mod.Idx) bool {
         return switch (layout_idx) {
             .i8, .i16, .i32, .i64, .i128 => true,
-            .u8, .u16, .u32, .u64, .u128, .bool, .str, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => false,
+            .u8, .u16, .u32, .u64, .u128, .bool, .str, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2 => false,
             _ => false,
         };
     }
@@ -12293,6 +12293,13 @@ const Pass = struct {
             .simd_sum_lanes_wrap,
             .simd_clmul_lo,
             .simd_clmul_hi,
+            .simd_fadd,
+            .simd_fsub,
+            .simd_fmul,
+            .simd_fdiv,
+            .simd_fneg,
+            .simd_fabs,
+            .simd_fsqrt,
             .u8_from_str,
             .i8_from_str,
             .u16_from_str,
@@ -12857,7 +12864,7 @@ const Pass = struct {
             .u32, .i32 => 32,
             .u64, .i64 => 64,
             .u128, .i128 => 128,
-            .bool, .str, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => return false,
+            .bool, .str, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2 => return false,
             _ => return false,
         };
         const node = try self.freshRoot(0, width);

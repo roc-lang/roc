@@ -321,6 +321,14 @@ pub const LowLevel = enum(u16) {
     // Store 16 bytes directly into a proven-unique list at `index * elem_size`
     // (no runtime uniqueness check or COW clone).
     simd_store_16_in_place_unchecked,
+    // 128-bit IEEE-754 floating-point SIMD operations (`f32x4` and `f64x2`).
+    simd_fadd,
+    simd_fsub,
+    simd_fmul,
+    simd_fdiv,
+    simd_fneg,
+    simd_fabs,
+    simd_fsqrt,
     // Numeric parsing operations
     u8_from_str,
     i8_from_str,
@@ -693,7 +701,7 @@ pub const LowLevel = enum(u16) {
     pub fn simdOpIndex(self: LowLevel) ?u8 {
         const raw = @backingInt(self);
         const first = @backingInt(LowLevel.simd_load_16_unchecked);
-        const last = @backingInt(LowLevel.simd_store_16_in_place_unchecked);
+        const last = @backingInt(LowLevel.simd_fsqrt);
         if (raw < first or raw > last) return null;
         return @intCast(raw - first);
     }
@@ -1522,6 +1530,13 @@ pub const LowLevel = enum(u16) {
         .simd_sum_lanes_wrap = byType(.none()).total(),
         .simd_clmul_lo = byType(.none()).total(),
         .simd_clmul_hi = byType(.none()).total(),
+        .simd_fadd = byType(.none()).total(),
+        .simd_fsub = byType(.none()).total(),
+        .simd_fmul = byType(.none()).total(),
+        .simd_fdiv = byType(.none()).total(),
+        .simd_fneg = byType(.none()).total(),
+        .simd_fabs = byType(.none()).total(),
+        .simd_fsqrt = byType(.none()).total(),
         .u8_from_str = byType(.none()).total(),
         .i8_from_str = byType(.none()).total(),
         .u16_from_str = byType(.none()).total(),

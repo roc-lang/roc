@@ -337,6 +337,7 @@ pub fn optimize(allocator: Allocator, func: *MachIR.Func) Allocator.Error!void {
     try hoistLoopInvariants(allocator, func);
     try strengthReduceStride24Loops(allocator, func);
     try eliminateAddShlCse(allocator, func);
+    try foldVectorBaseOffsets(allocator, func);
     try propagateLocalCopies(allocator, func);
     try coalesceDeadTempMoves(allocator, func);
     try eliminateDeadPureInsts(allocator, func);
@@ -6399,6 +6400,76 @@ const VectorBaseFold = struct {
     base: MachIR.VReg,
     offset_bytes: i32,
 };
+
+/// Standalone per-block pass folding `vload128`/`vstore128` base addresses via
+/// `foldVectorBaseOffset`. Runs late after `hoistLoopInvariants` and
+/// `eliminateAddShlCse` so unrolled vector loads/stores whose base pointer was
+/// hoisted into a single loop-invariant VReg fold `add_shl_imm(ptr, iv + c, s)`
+/// into `[p0, #(c << s)]`.
+fn foldVectorBaseOffsets(allocator: Allocator, func: *MachIR.Func) Allocator.Error!void {
+    var has_vec_mem = false;
+    outer: for (func.blocks.items) |blk| {
+        for (blk.insts.items) |inst| {
+            if (inst == .vload128 or inst == .vstore128) {
+                has_vec_mem = true;
+                break :outer;
+            }
+        }
+    }
+    if (!has_vec_mem) return;
+
+    const vreg_count: usize = func.vreg_count;
+    if (vreg_count == 0) return;
+
+    const def_count = try allocator.alloc(u32, vreg_count);
+    defer allocator.free(def_count);
+    @memset(def_count, 0);
+    for (func.params.items) |p| {
+        if (p != .none and p.index() < vreg_count) {
+            def_count[p.index()] +|= 1;
+        }
+    }
+    for (func.blocks.items) |blk| {
+        for (blk.insts.items) |inst| {
+            for (inst.operands().defSlice()) |d| {
+                if (d != .none and d.index() < vreg_count) {
+                    def_count[d.index()] +|= 1;
+                }
+            }
+        }
+    }
+
+    const no_idx: u32 = std.math.maxInt(u32);
+    const blk_def_idx = try allocator.alloc(u32, vreg_count);
+    defer allocator.free(blk_def_idx);
+
+    for (func.blocks.items) |*blk| {
+        @memset(blk_def_idx, no_idx);
+        const insts = blk.insts.items;
+        for (insts, 0..) |*inst_ptr, idx| {
+            if (inst_ptr.* == .vload128) {
+                const vl = &inst_ptr.vload128;
+                for (0..2) |_| {
+                    const folded = foldVectorBaseOffset(insts, idx, blk_def_idx, def_count, vl.base, vl.offset_bytes) orelse break;
+                    vl.base = folded.base;
+                    vl.offset_bytes = folded.offset_bytes;
+                }
+            } else if (inst_ptr.* == .vstore128) {
+                const vs = &inst_ptr.vstore128;
+                for (0..2) |_| {
+                    const folded = foldVectorBaseOffset(insts, idx, blk_def_idx, def_count, vs.base, vs.offset_bytes) orelse break;
+                    vs.base = folded.base;
+                    vs.offset_bytes = folded.offset_bytes;
+                }
+            }
+            for (inst_ptr.operands().defSlice()) |d| {
+                if (d != .none and d.index() < vreg_count) {
+                    blk_def_idx[d.index()] = @intCast(idx);
+                }
+            }
+        }
+    }
+}
 
 fn isFastVecOffset(off: i64) bool {
     return (off >= 0 and (off & 15) == 0 and off <= 4095 * 16) or (off >= -256 and off <= 255);

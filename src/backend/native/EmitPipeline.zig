@@ -4540,10 +4540,18 @@ fn emitAArch64(
                         .addr_scratch = ip1,
                         .protected_mask = loadVec.regBit(plan, i.dst),
                     };
-                    const sr = try loadVReg.load(&buf, allocator, plan, i.src, ip0, spill_base_slots);
-                    const dr = try loadVec.dstWithTemps(plan, i.dst, &temps);
-                    try SimdEmit.a64VSplat(&buf, allocator, dr, sr, i.kind);
-                    try loadVec.commit(&buf, allocator, plan, i.dst, dr, vec_spill_base, ip1);
+                    if (i.kind.isFloat()) {
+                        const sr = try loadFReg.load(&buf, allocator, plan, i.src, fp_ip0, spill_base_slots);
+                        temps.protected_mask |= (@as(u32, 1) << sr);
+                        const dr = try loadVec.dstWithTemps(plan, i.dst, &temps);
+                        try SimdEmit.a64VSplatFloat(&buf, allocator, dr, sr, i.kind);
+                        try loadVec.commit(&buf, allocator, plan, i.dst, dr, vec_spill_base, ip1);
+                    } else {
+                        const sr = try loadVReg.load(&buf, allocator, plan, i.src, ip0, spill_base_slots);
+                        const dr = try loadVec.dstWithTemps(plan, i.dst, &temps);
+                        try SimdEmit.a64VSplat(&buf, allocator, dr, sr, i.kind);
+                        try loadVec.commit(&buf, allocator, plan, i.dst, dr, vec_spill_base, ip1);
+                    }
                     try temps.releaseAll();
                 },
                 .vfrom_u128 => |i| {
@@ -7700,10 +7708,18 @@ fn emitX86_64(
                         .scratch_regs = .{ fp_sc0, fp_sc1 },
                         .protected_mask = getVec.regBit(plan, i.dst),
                     };
-                    const sr = try getReg.load(&buf, allocator, plan, i.src, scratch, saved_count);
-                    const dr = try getVec.dstWithTemps(plan, i.dst, &temps);
-                    try SimdEmit.x64VSplat(&buf, allocator, is_baseline_v1, dr, sr, i.kind);
-                    try getVec.commit(&buf, allocator, plan, i.dst, dr, vec_spill_end);
+                    if (i.kind.isFloat()) {
+                        const sr = try getFReg.load(&buf, allocator, plan, i.src, fp_sc0, saved_count);
+                        temps.protected_mask |= (@as(u32, 1) << sr);
+                        const dr = try getVec.dstWithTemps(plan, i.dst, &temps);
+                        try SimdEmit.x64VSplatFloat(&buf, allocator, is_baseline_v1, dr, sr, i.kind);
+                        try getVec.commit(&buf, allocator, plan, i.dst, dr, vec_spill_end);
+                    } else {
+                        const sr = try getReg.load(&buf, allocator, plan, i.src, scratch, saved_count);
+                        const dr = try getVec.dstWithTemps(plan, i.dst, &temps);
+                        try SimdEmit.x64VSplat(&buf, allocator, is_baseline_v1, dr, sr, i.kind);
+                        try getVec.commit(&buf, allocator, plan, i.dst, dr, vec_spill_end);
+                    }
                     try temps.releaseAll();
                 },
                 .vfrom_u128 => |i| {

@@ -44,9 +44,27 @@ fn neonSizeBits(kind: SimdKind) u32 {
     return switch (kind) {
         .u8x16, .i8x16 => 0,
         .u16x8, .i16x8 => 1 << 22,
-        .u32x4, .i32x4 => 2 << 22,
-        .u64x2, .i64x2 => 3 << 22,
+        .u32x4, .i32x4, .f32x4 => 2 << 22,
+        .u64x2, .i64x2, .f64x2 => 3 << 22,
     };
+}
+
+fn neonFloatSizeBit(kind: SimdKind) u32 {
+    return switch (kind) {
+        .f32x4 => 0,
+        .f64x2 => 1 << 22,
+        .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => unreachable, // NEON float ops require f32x4 or f64x2
+    };
+}
+
+/// Emit `DUP Vd.<4S|2D>, Vn.<S|D>[0]` on AArch64 (splatting an FPR scalar into all vector lanes).
+pub fn a64VSplatFloat(buf: *std.ArrayList(u8), allocator: Allocator, dst: u5, fpr_src: u5, kind: SimdKind) Allocator.Error!void {
+    const opcode: u32 = switch (kind) {
+        .f32x4 => 0x4E040400,
+        .f64x2 => 0x4E080400,
+        .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => unreachable, // float splat requires f32x4 or f64x2
+    };
+    try a64Simd2(buf, allocator, opcode, dst, fpr_src);
 }
 
 fn a64Simd3(buf: *std.ArrayList(u8), allocator: Allocator, opcode: u32, dst: u5, lhs: u5, rhs: u5) Allocator.Error!void {
@@ -246,6 +264,9 @@ pub fn a64VUnop(buf: *std.ArrayList(u8), allocator: Allocator, op: MachIR.SimdUn
             const base: u32 = if (kind.isSigned()) 0x4E202800 else 0x6E202800;
             try a64Simd2(buf, allocator, base | size, dst, src);
         },
+        .fneg => try a64Simd2(buf, allocator, 0x6EA0F800 | neonFloatSizeBit(kind), dst, src),
+        .fabs => try a64Simd2(buf, allocator, 0x4EA0F800 | neonFloatSizeBit(kind), dst, src),
+        .fsqrt => try a64Simd2(buf, allocator, 0x6EA1F800 | neonFloatSizeBit(kind), dst, src),
     }
 }
 
@@ -393,6 +414,10 @@ pub fn a64VBinop(
             try a64ClmulSoft(buf, allocator, dst, lhs, rhs, 1, temps, ip0, ip1)
         else
             try a64Simd3(buf, allocator, 0x4EE0E000, dst, lhs, rhs),
+        .fadd => try a64Simd3(buf, allocator, 0x4E20D400 | neonFloatSizeBit(kind), dst, lhs, rhs),
+        .fsub => try a64Simd3(buf, allocator, 0x4EA0D400 | neonFloatSizeBit(kind), dst, lhs, rhs),
+        .fmul => try a64Simd3(buf, allocator, 0x6E20DC00 | neonFloatSizeBit(kind), dst, lhs, rhs),
+        .fdiv => try a64Simd3(buf, allocator, 0x6E20FC00 | neonFloatSizeBit(kind), dst, lhs, rhs),
     }
 }
 
@@ -709,9 +734,40 @@ fn x64PackedOpcode(kind: SimdKind, b: u8, h: u8, s: u8, d: u8) u8 {
     return switch (kind) {
         .u8x16, .i8x16 => b,
         .u16x8, .i16x8 => h,
-        .u32x4, .i32x4 => s,
-        .u64x2, .i64x2 => d,
+        .u32x4, .i32x4, .f32x4 => s,
+        .u64x2, .i64x2, .f64x2 => d,
     };
+}
+
+fn x64FloatPrefix(kind: SimdKind) VexPrefix {
+    return switch (kind) {
+        .f32x4 => .none,
+        .f64x2 => .p66,
+        .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => unreachable, // x86-64 packed float ops require f32x4 or f64x2
+    };
+}
+
+/// Emit float scalar broadcast (`f32x4` or `f64x2`) from an XMM FPR on x86-64.
+pub fn x64VSplatFloat(buf: *std.ArrayList(u8), allocator: Allocator, is_v1: bool, dst: u4, fpr_src: u4, kind: SimdKind) Allocator.Error!void {
+    switch (kind) {
+        .f32x4 => {
+            if (is_v1) {
+                if (dst != fpr_src) try x64VMov(buf, allocator, dst, fpr_src);
+                try x64SseRRI(buf, allocator, .map_0f, .none, 0xC6, dst, dst, 0x00); // SHUFPS dst, dst, 0
+            } else {
+                try x64VexRR(buf, allocator, .map_0f38, .p66, 0x18, dst, fpr_src); // VBROADCASTSS dst, src
+            }
+        },
+        .f64x2 => {
+            if (is_v1) {
+                if (dst != fpr_src) try x64VMov(buf, allocator, dst, fpr_src);
+                try x64SseRR(buf, allocator, .map_0f, .p66, 0x14, dst, dst); // UNPCKLPD dst, dst
+            } else {
+                try x64VexRR(buf, allocator, .map_0f, .pf2, 0x12, dst, fpr_src); // VMOVDDUP dst, src
+            }
+        },
+        .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => unreachable, // float splat requires f32x4 or f64x2
+    }
 }
 
 /// Helper managing up to 3 temporary 128-bit XMM registers on x86-64 without
@@ -766,11 +822,12 @@ pub const X64TempVecs = struct {
     }
 };
 
-fn x64PackedBin(
+fn x64PackedBinPrefix(
     buf: *std.ArrayList(u8),
     allocator: Allocator,
     is_v1: bool,
     map: VexMap,
+    prefix: VexPrefix,
     opcode: u8,
     dst: u4,
     lhs: u4,
@@ -783,14 +840,28 @@ fn x64PackedBin(
             const staged = try temps.alloc();
             try x64VMov(buf, allocator, staged, rhs);
             try x64VMov(buf, allocator, dst, lhs);
-            try x64SseRR(buf, allocator, map, .p66, opcode, dst, staged);
+            try x64SseRR(buf, allocator, map, prefix, opcode, dst, staged);
             return;
         }
         if (dst != lhs) try x64VMov(buf, allocator, dst, lhs);
-        try x64SseRR(buf, allocator, map, .p66, opcode, dst, rhs);
+        try x64SseRR(buf, allocator, map, prefix, opcode, dst, rhs);
         return;
     }
-    try x64VexRRR(buf, allocator, map, .p66, opcode, dst, lhs, rhs);
+    try x64VexRRR(buf, allocator, map, prefix, opcode, dst, lhs, rhs);
+}
+
+fn x64PackedBin(
+    buf: *std.ArrayList(u8),
+    allocator: Allocator,
+    is_v1: bool,
+    map: VexMap,
+    opcode: u8,
+    dst: u4,
+    lhs: u4,
+    rhs: u4,
+    temps: *X64TempVecs,
+) Allocator.Error!void {
+    try x64PackedBinPrefix(buf, allocator, is_v1, map, .p66, opcode, dst, lhs, rhs, temps);
 }
 
 fn x64Shuffle(
@@ -982,7 +1053,7 @@ fn x64Widen(buf: *std.ArrayList(u8), allocator: Allocator, is_v1: bool, dst: u4,
         .i16x8 => 0x23,
         .u32x4 => 0x35,
         .i32x4 => 0x25,
-        .u64x2, .i64x2 => unreachable, // widen sources have at most 32-bit lanes
+        .u64x2, .i64x2, .f32x4, .f64x2 => unreachable, // widen sources have at most 32-bit integer lanes
     };
     try x64VexRR(buf, allocator, .map_0f38, .p66, op, dst, wsrc);
 }
@@ -1139,6 +1210,26 @@ pub fn x64VUnop(
             try x64Widen(buf, allocator, false, hi, src, kind, true, temps);
             try x64VexRRR(buf, allocator, .map_0f38, .p66, if (dst_kind.laneBits() == 16) 0x01 else 0x02, dst, dst, hi);
         },
+        .fneg => {
+            const mask = try temps.alloc();
+            const sign_bits: u64 = if (kind == .f64x2) 0x8000_0000_0000_0000 else 0x8000_0000;
+            try x64VConstU128(buf, allocator, is_v1, mask, simdSplatBits(kind, sign_bits), gpr_scratch, temps);
+            try x64PackedBinPrefix(buf, allocator, is_v1, .map_0f, x64FloatPrefix(kind), 0x57, dst, src, mask, temps);
+        },
+        .fabs => {
+            const mask = try temps.alloc();
+            const abs_bits: u64 = if (kind == .f64x2) 0x7fff_ffff_ffff_ffff else 0x7fff_ffff;
+            try x64VConstU128(buf, allocator, is_v1, mask, simdSplatBits(kind, abs_bits), gpr_scratch, temps);
+            try x64PackedBinPrefix(buf, allocator, is_v1, .map_0f, x64FloatPrefix(kind), 0x54, dst, src, mask, temps);
+        },
+        .fsqrt => {
+            const pfx = x64FloatPrefix(kind);
+            if (is_v1) {
+                try x64SseRR(buf, allocator, .map_0f, pfx, 0x51, dst, src);
+            } else {
+                try x64VexRR(buf, allocator, .map_0f, pfx, 0x51, dst, src);
+            }
+        },
     }
 }
 
@@ -1232,11 +1323,13 @@ pub fn x64VBinop(
                         try x64VBitSelect(buf, allocator, true, dst, greater, if (is_max) lhs else rhs, if (is_max) rhs else lhs, temps);
                     },
                     .u8x16, .i16x8 => unreachable, // handled by direct SSE2 path below
+                    .f32x4, .f64x2 => unreachable, // integer min/max is not invoked on float SIMD kinds
                 }
             } else {
                 const map: VexMap = switch (kind) {
                     .u8x16, .i16x8 => .map_0f,
                     .i8x16, .u16x8, .u32x4, .i32x4, .u64x2, .i64x2 => .map_0f38,
+                    .f32x4, .f64x2 => unreachable, // integer min/max is not invoked on float SIMD kinds
                 };
                 const opcode: u8 = switch (kind) {
                     .u8x16 => if (is_max) 0xDE else 0xDA,
@@ -1246,6 +1339,7 @@ pub fn x64VBinop(
                     .u32x4 => if (is_max) 0x3F else 0x3B,
                     .i32x4 => if (is_max) 0x3D else 0x39,
                     .u64x2, .i64x2 => unreachable, // 64-bit min/max decomposed in LirToMach
+                    .f32x4, .f64x2 => unreachable, // integer min/max is not invoked on float SIMD kinds
                 };
                 try x64PackedBin(buf, allocator, is_v1, map, opcode, dst, lhs, rhs, temps);
             }
@@ -1498,6 +1592,10 @@ pub fn x64VBinop(
             std.debug.assert(!is_v1); // v1 clmul lowered via scalar loop in LirToMach
             try x64VexRRRI(buf, allocator, .map_0f3a, .p66, 0x44, dst, lhs, rhs, if (op == .clmul_hi) 0x11 else 0x00);
         },
+        .fadd => try x64PackedBinPrefix(buf, allocator, is_v1, .map_0f, x64FloatPrefix(kind), 0x58, dst, lhs, rhs, temps),
+        .fsub => try x64PackedBinPrefix(buf, allocator, is_v1, .map_0f, x64FloatPrefix(kind), 0x5C, dst, lhs, rhs, temps),
+        .fmul => try x64PackedBinPrefix(buf, allocator, is_v1, .map_0f, x64FloatPrefix(kind), 0x59, dst, lhs, rhs, temps),
+        .fdiv => try x64PackedBinPrefix(buf, allocator, is_v1, .map_0f, x64FloatPrefix(kind), 0x5E, dst, lhs, rhs, temps),
     }
 }
 
@@ -1641,7 +1739,7 @@ pub fn x64VSumLanes(
                 try x64VConstU128(buf, allocator, true, other, simdSplatBits(.i16x8, 1), gpr_scratch, temps);
                 try x64PackedBin(buf, allocator, true, .map_0f, 0xF5, sums, src, other, temps);
             },
-            .u32x4, .i32x4, .u64x2, .i64x2 => unreachable, // branch requires laneBits <= 16
+            .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2 => unreachable, // branch requires integer laneBits <= 16
         }
         try x64Shuffle(buf, allocator, true, .dwords, other, sums, 0x4E);
         try x64PackedBin(buf, allocator, true, .map_0f, 0xFE, sums, sums, other, temps);

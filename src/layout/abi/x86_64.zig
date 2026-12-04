@@ -303,7 +303,7 @@ test "x86_64 SysV: native vectors use one SSE register recursively" {
     defer store.deinit();
 
     const vector_class = [8]Class{ .sse, .sseup, .none, .none, .none, .none, .none, .none };
-    inline for (.{ Idx.u8x16, Idx.i8x16, Idx.u16x8, Idx.i16x8, Idx.u32x4, Idx.i32x4, Idx.u64x2, Idx.i64x2 }) |vector_idx| {
+    inline for (.{ Idx.u8x16, Idx.i8x16, Idx.u16x8, Idx.i16x8, Idx.u32x4, Idx.i32x4, Idx.u64x2, Idx.i64x2, Idx.f32x4, Idx.f64x2 }) |vector_idx| {
         try testing.expectEqual(vector_class, try classifySystemV(testing.allocator, &store, vector_idx, .arg));
         const wrapped = try testStruct(&store, &.{vector_idx});
         try testing.expectEqual(vector_class, try classifySystemV(testing.allocator, &store, wrapped, .ret));

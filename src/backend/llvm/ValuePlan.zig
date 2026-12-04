@@ -223,6 +223,13 @@ pub fn lowLevelAccess(op: LowLevel) OpAccess {
         .simd_sum_lanes_wrap,
         .simd_clmul_lo,
         .simd_clmul_hi,
+        .simd_fadd,
+        .simd_fsub,
+        .simd_fmul,
+        .simd_fdiv,
+        .simd_fneg,
+        .simd_fabs,
+        .simd_fsqrt,
         => .all_values,
         // (list, index): the element loads from the list's bytes.
         .list_get_unsafe => OpAccess.args(0b10, true),
@@ -1464,7 +1471,7 @@ const TestOps = struct {
     pub fn isCandidate(self: TestOps, local: LocalId) bool {
         return switch (self.store.getLocal(local).layout_idx) {
             .bool, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .dec, .f32, .f64 => true,
-            .str, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => false,
+            .str, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => false,
         };
     }
 

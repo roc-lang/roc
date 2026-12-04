@@ -211,6 +211,8 @@ fn vecElemKind(layouts: *const layout_mod.Store, idx: layout_mod.Idx) ?ElemKind 
         .i32x4 => .i32,
         .u64x2 => .u64,
         .i64x2 => .i64,
+        .f32x4 => .f32,
+        .f64x2 => .f64,
     };
 }
 

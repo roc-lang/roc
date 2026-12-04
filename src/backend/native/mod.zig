@@ -7110,6 +7110,204 @@ test "Stage 2B.1a: vbinop accumulator coalescing and vector base+offset folding"
     }
 }
 
+test "Stage 2B.1b: float SIMD f32x4 and f64x2 ops, dual-ISA v1/v2, live AArch64 execution, and late foldVectorBaseOffsets" {
+    const allocator = std.testing.allocator;
+    const simd = @import("builtins").simd;
+
+    // 1. All 7 float SIMD ops (`fadd`, `fsub`, `fmul`, `fdiv`, `fneg`, `fabs`, `fsqrt`)
+    //    plus float `vsplat` for both `.f32x4` and `.f64x2` across all 4 ISAs (v1 and v2),
+    //    executed live on AArch64 and checked bit-exact against `builtins.simd.eval`.
+    inline for ([_]simd.Kind{ .f32x4, .f64x2 }) |kind| {
+        var func = MachIR.Func.init(allocator, .c_abi);
+        defer func.deinit();
+
+        const p_in_a = func.newVReg();
+        const p_in_b = func.newVReg();
+        const p_out = func.newVReg();
+        const p_scalar = try func.newFReg();
+        try func.params.appendSlice(allocator, &.{ p_in_a, p_in_b, p_out, p_scalar });
+        const entry = try func.newBlock(false);
+
+        const va = try func.newVecReg();
+        const vb = try func.newVecReg();
+        const vs = try func.newVecReg();
+        const v_add = try func.newVecReg();
+        const v_sub = try func.newVecReg();
+        const v_mul = try func.newVecReg();
+        const v_div = try func.newVecReg();
+        const v_neg = try func.newVecReg();
+        const v_abs = try func.newVecReg();
+        const v_sqrt = try func.newVecReg();
+
+        try func.appendInst(entry, .{ .vload128 = .{ .dst = va, .base = p_in_a, .offset_bytes = 0 } });
+        try func.appendInst(entry, .{ .vload128 = .{ .dst = vb, .base = p_in_b, .offset_bytes = 0 } });
+        try func.appendInst(entry, .{ .vsplat = .{ .dst = vs, .src = p_scalar, .kind = kind } });
+        try func.appendInst(entry, .{ .vbinop = .{ .op = .fadd, .dst = v_add, .lhs = va, .rhs = vb, .kind = kind, .dst_kind = kind } });
+        try func.appendInst(entry, .{ .vbinop = .{ .op = .fsub, .dst = v_sub, .lhs = v_add, .rhs = vs, .kind = kind, .dst_kind = kind } });
+        try func.appendInst(entry, .{ .vbinop = .{ .op = .fmul, .dst = v_mul, .lhs = v_sub, .rhs = vb, .kind = kind, .dst_kind = kind } });
+        try func.appendInst(entry, .{ .vbinop = .{ .op = .fdiv, .dst = v_div, .lhs = v_mul, .rhs = vs, .kind = kind, .dst_kind = kind } });
+        try func.appendInst(entry, .{ .vunop = .{ .op = .fneg, .dst = v_neg, .src = v_div, .kind = kind, .dst_kind = kind } });
+        try func.appendInst(entry, .{ .vunop = .{ .op = .fabs, .dst = v_abs, .src = v_neg, .kind = kind, .dst_kind = kind } });
+        try func.appendInst(entry, .{ .vunop = .{ .op = .fsqrt, .dst = v_sqrt, .src = v_abs, .kind = kind, .dst_kind = kind } });
+
+        try func.appendInst(entry, .{ .vstore128 = .{ .base = p_out, .offset_bytes = 0, .value = v_add } });
+        try func.appendInst(entry, .{ .vstore128 = .{ .base = p_out, .offset_bytes = 16, .value = v_sub } });
+        try func.appendInst(entry, .{ .vstore128 = .{ .base = p_out, .offset_bytes = 32, .value = v_mul } });
+        try func.appendInst(entry, .{ .vstore128 = .{ .base = p_out, .offset_bytes = 48, .value = v_div } });
+        try func.appendInst(entry, .{ .vstore128 = .{ .base = p_out, .offset_bytes = 64, .value = v_neg } });
+        try func.appendInst(entry, .{ .vstore128 = .{ .base = p_out, .offset_bytes = 80, .value = v_abs } });
+        try func.appendInst(entry, .{ .vstore128 = .{ .base = p_out, .offset_bytes = 96, .value = v_sqrt } });
+        func.setTerm(entry, .{ .ret = .{ .values = .{ .none, .none, .none }, .count = 0 } });
+
+        try MachOpt.optimize(allocator, &func);
+
+        var sched = try Schedule.orderBlocks(allocator, &func);
+        defer sched.deinit(allocator);
+        for ([_]MachIR.NativeIsa{ .aarch64, .aarch64_windows, .x86_64, .x86_64_windows }) |isa| {
+            var plan = try RegAlloc.allocate(allocator, isa, &func, sched.block_order);
+            defer plan.deinit();
+            try RegAllocCertify.certify(isa, &func, &plan);
+
+            var c_v2 = try EmitPipeline.compileMachFuncWithOptions(allocator, isa, &func, .{});
+            defer c_v2.deinit();
+            try std.testing.expect(c_v2.code.len > 0);
+
+            var c_v1 = try EmitPipeline.compileMachFuncWithOptions(allocator, isa, &func, .{ .is_baseline_v1 = true });
+            defer c_v1.deinit();
+            try std.testing.expect(c_v1.code.len > 0);
+        }
+
+        if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag != .freestanding) {
+            var compiled = try EmitPipeline.compileMachFunc(allocator, .aarch64, &func);
+            defer compiled.deinit();
+            var exec_mem = try dev.ExecutableMemory.init(compiled.code);
+            defer exec_mem.deinit();
+
+            if (kind == .f32x4) {
+                const FnPtr = *const fn (*const [4]f32, *const [4]f32, *[7][4]f32, f32) callconv(.c) void;
+                const runFn: FnPtr = @ptrCast(@alignCast(exec_mem.entryPtr()));
+                const a_vals = [4]f32{ 1.5, -4.25, -0.0, 12.0 };
+                const b_vals = [4]f32{ 2.5, 2.0, -2.0, -0.5 };
+                const s_val: f32 = 2.0;
+                var out_vals: [7][4]f32 = undefined;
+                runFn(&a_vals, &b_vals, &out_vals, s_val);
+
+                const a_bits: u128 = @bitCast(a_vals);
+                const b_bits: u128 = @bitCast(b_vals);
+                const s_bits: u128 = simd.eval(.splat, .f32x4, .f32x4, @as(u32, @bitCast(s_val)), 0, 0);
+                const e_add = simd.eval(.fadd, .f32x4, .f32x4, a_bits, b_bits, 0);
+                const e_sub = simd.eval(.fsub, .f32x4, .f32x4, e_add, s_bits, 0);
+                const e_mul = simd.eval(.fmul, .f32x4, .f32x4, e_sub, b_bits, 0);
+                const e_div = simd.eval(.fdiv, .f32x4, .f32x4, e_mul, s_bits, 0);
+                const e_neg = simd.eval(.fneg, .f32x4, .f32x4, e_div, 0, 0);
+                const e_abs = simd.eval(.fabs, .f32x4, .f32x4, e_neg, 0, 0);
+                const e_sqrt = simd.eval(.fsqrt, .f32x4, .f32x4, e_abs, 0, 0);
+                const expected = [_]u128{ e_add, e_sub, e_mul, e_div, e_neg, e_abs, e_sqrt };
+                for (expected, 0..) |exp_bits, idx| {
+                    try std.testing.expectEqual(exp_bits, @as(u128, @bitCast(out_vals[idx])));
+                }
+            } else {
+                const FnPtr = *const fn (*const [2]f64, *const [2]f64, *[7][2]f64, f64) callconv(.c) void;
+                const runFn: FnPtr = @ptrCast(@alignCast(exec_mem.entryPtr()));
+                const a_vals = [2]f64{ -3.5, 18.25 };
+                const b_vals = [2]f64{ 1.5, -2.0 };
+                const s_val: f64 = 4.0;
+                var out_vals: [7][2]f64 = undefined;
+                runFn(&a_vals, &b_vals, &out_vals, s_val);
+
+                const a_bits: u128 = @bitCast(a_vals);
+                const b_bits: u128 = @bitCast(b_vals);
+                const s_bits: u128 = simd.eval(.splat, .f64x2, .f64x2, @as(u64, @bitCast(s_val)), 0, 0);
+                const e_add = simd.eval(.fadd, .f64x2, .f64x2, a_bits, b_bits, 0);
+                const e_sub = simd.eval(.fsub, .f64x2, .f64x2, e_add, s_bits, 0);
+                const e_mul = simd.eval(.fmul, .f64x2, .f64x2, e_sub, b_bits, 0);
+                const e_div = simd.eval(.fdiv, .f64x2, .f64x2, e_mul, s_bits, 0);
+                const e_neg = simd.eval(.fneg, .f64x2, .f64x2, e_div, 0, 0);
+                const e_abs = simd.eval(.fabs, .f64x2, .f64x2, e_neg, 0, 0);
+                const e_sqrt = simd.eval(.fsqrt, .f64x2, .f64x2, e_abs, 0, 0);
+                const expected = [_]u128{ e_add, e_sub, e_mul, e_div, e_neg, e_abs, e_sqrt };
+                for (expected, 0..) |exp_bits, idx| {
+                    try std.testing.expectEqual(exp_bits, @as(u128, @bitCast(out_vals[idx])));
+                }
+            }
+        }
+    }
+
+    // 2. Late `foldVectorBaseOffsets` after `hoistLoopInvariants` + `eliminateAddShlCse`:
+    //    4 distinct `load`s of `list_ptr` inside a loop get CSE'd/hoisted by LICM,
+    //    turning 4 separate `add_shl_imm(base_k, iv + 2*k, 3)` into the same hoisted `base`
+    //    so late `foldVectorBaseOffsets` folds offsets 16, 32, and 48 onto `addr0`.
+    {
+        var func = MachIR.Func.init(allocator, .c_abi);
+        defer func.deinit();
+
+        const entry = try func.newBlock(false);
+        const loop_blk = try func.newBlock(false);
+        const exit_blk = try func.newBlock(false);
+
+        const data_ptr = func.newVReg();
+        const len_vr = func.newVReg();
+        try func.params.appendSlice(allocator, &.{ data_ptr, len_vr });
+
+        const list_slot = try func.allocStackSlot(24, 8);
+        const iv = func.newVReg();
+        const acc = try func.newVecReg();
+        try func.appendInst(entry, .{ .store_stack = .{ .slot_offset = list_slot, .value = data_ptr, .kind = .u64 } });
+        try func.appendInst(entry, .{ .const_i64 = .{ .dst = iv, .value = 0 } });
+        try func.appendInst(entry, .{ .vconst = .{ .dst = acc, .lo = 0, .hi = 0 } });
+        func.setTerm(entry, .{ .branch_cmp = .{ .cond = .lt_u, .lhs = iv, .rhs = len_vr, .if_true = loop_blk, .if_false = exit_blk } });
+
+        var cur_acc = acc;
+        inline for ([_]i64{ 0, 2, 4, 6 }) |delta| {
+            const base_k = func.newVReg();
+            const idx_k = if (delta == 0) iv else func.newVReg();
+            const sh_k = func.newVReg();
+            const addr_k = func.newVReg();
+            const v_k = try func.newVecReg();
+            const next_acc = try func.newVecReg();
+            try func.appendInst(loop_blk, .{ .load_stack = .{ .dst = base_k, .slot_offset = list_slot, .kind = .u64 } });
+            if (delta != 0) {
+                try func.appendInst(loop_blk, .{ .add_imm = .{ .dst = idx_k, .lhs = iv, .imm = delta } });
+            }
+            try func.appendInst(loop_blk, .{ .shl_imm = .{ .dst = sh_k, .lhs = idx_k, .shift = 3 } });
+            try func.appendInst(loop_blk, .{ .add_wrap = .{ .dst = addr_k, .lhs = base_k, .rhs = sh_k } });
+            try func.appendInst(loop_blk, .{ .vload128 = .{ .dst = v_k, .base = addr_k, .offset_bytes = 0 } });
+            try func.appendInst(loop_blk, .{ .vbinop = .{ .op = .add_wrap, .dst = next_acc, .lhs = cur_acc, .rhs = v_k, .kind = .u64x2, .dst_kind = .u64x2 } });
+            cur_acc = next_acc;
+        }
+        const iv_next = func.newVReg();
+        try func.appendInst(loop_blk, .{ .vmov = .{ .dst = acc, .src = cur_acc } });
+        try func.appendInst(loop_blk, .{ .add_imm = .{ .dst = iv_next, .lhs = iv, .imm = 8 } });
+        try func.appendInst(loop_blk, .{ .mov = .{ .dst = iv, .src = iv_next } });
+        func.setTerm(loop_blk, .{ .branch_cmp = .{ .cond = .lt_u, .lhs = iv, .rhs = len_vr, .if_true = loop_blk, .if_false = exit_blk } });
+
+        const hsum = func.newVReg();
+        try func.appendInst(exit_blk, .{ .vsum_lanes = .{ .dst = hsum, .src = acc, .kind = .u64x2 } });
+        func.setTerm(exit_blk, .{ .ret = .{ .values = .{ hsum, .none, .none }, .count = 1 } });
+
+        try MachOpt.optimize(allocator, &func);
+
+        var saw_off0 = false;
+        var saw_off16 = false;
+        var saw_off32 = false;
+        var saw_off48 = false;
+        for (func.blocks.items) |blk| {
+            for (blk.insts.items) |inst| {
+                if (inst == .vload128) {
+                    if (inst.vload128.offset_bytes == 0) saw_off0 = true;
+                    if (inst.vload128.offset_bytes == 16) saw_off16 = true;
+                    if (inst.vload128.offset_bytes == 32) saw_off32 = true;
+                    if (inst.vload128.offset_bytes == 48) saw_off48 = true;
+                }
+            }
+        }
+        try std.testing.expect(saw_off0);
+        try std.testing.expect(saw_off16);
+        try std.testing.expect(saw_off32);
+        try std.testing.expect(saw_off48);
+    }
+}
+
 test "native backend tests" {
     _ = @import("fuzz_test.zig");
     std.testing.refAllDecls(MachIR);

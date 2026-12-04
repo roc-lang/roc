@@ -2567,7 +2567,7 @@ fn emitProcLocal(self: *Self, value: ProcLocalId) Allocator.Error!void {
                         return;
                     }
                 },
-                .str, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => {},
+                .str, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => {},
             }
         }
     }
@@ -3994,7 +3994,7 @@ fn emitRcHelperBody(self: *Self, helper_key: RcHelperKey, atomicity: RcAtomicity
 fn isUnsignedLayout(layout_idx: layout.Idx) bool {
     return switch (layout_idx) {
         .u8, .u16, .u32, .u64, .u128 => true,
-        .bool, .str, .i8, .i16, .i32, .i64, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => false,
+        .bool, .str, .i8, .i16, .i32, .i64, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => false,
     };
 }
 
@@ -4473,7 +4473,7 @@ fn emitCanonicalizeScalarForLayout(self: *Self, layout_idx: layout.Idx) Allocato
             try self.emitI32Const(0xFFFF);
             self.currentCode().append(self.allocator, Op.i32_and) catch return error.OutOfMemory;
         },
-        .bool, .str, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => {},
+        .bool, .str, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => {},
     }
 }
 
@@ -4511,14 +4511,14 @@ fn shiftBitWidth(layout_idx: layout.Idx) u32 {
         .i16, .u16 => 16,
         .i32, .u32 => 32,
         .i64, .u64 => 64,
-        .bool, .str, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => 32,
+        .bool, .str, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => 32,
     };
 }
 
 fn shiftNeedsZeroFillMask(layout_idx: layout.Idx) bool {
     return switch (layout_idx) {
         .i8, .i16 => true,
-        .bool, .str, .u8, .u16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => false,
+        .bool, .str, .u8, .u16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => false,
     };
 }
 
@@ -5469,7 +5469,7 @@ fn signedMaxForScalar(layout_idx: layout.Idx) i64 {
         .i16 => std.math.maxInt(i16),
         .i32 => std.math.maxInt(i32),
         .i64 => std.math.maxInt(i64),
-        .bool, .str, .u8, .u16, .u32, .u64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => unreachable, // callers pass only signed integer layouts that wasm holds in i32 or i64
+        .bool, .str, .u8, .u16, .u32, .u64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => unreachable, // callers pass only signed integer layouts that wasm holds in i32 or i64
     };
 }
 
@@ -5478,7 +5478,7 @@ fn unsignedMaxForI32Scalar(layout_idx: layout.Idx) i64 {
         .u8 => std.math.maxInt(u8),
         .u16 => std.math.maxInt(u16),
         .u32 => std.math.maxInt(u32),
-        .bool, .str, .i8, .i16, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => unreachable, // callers pass only unsigned integer layouts that wasm holds in an i32
+        .bool, .str, .i8, .i16, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => unreachable, // callers pass only unsigned integer layouts that wasm holds in an i32
     };
 }
 
@@ -5539,7 +5539,7 @@ fn emitCheckedI32AddSubOverflowCondition(self: *Self, plain_op: NumericOp, lhs: 
         .i8, .i16 => try self.emitI32RangeOverflowCondition(result, signedMinForScalar(layout_idx), signedMaxForScalar(layout_idx)),
         .u32 => try self.emitCheckedUnsignedAddSubOverflowCondition(.i32, plain_op, lhs, rhs, result),
         .i32 => try self.emitCheckedSignedAddSubOverflowCondition(.i32, plain_op, lhs, rhs, result),
-        .bool, .str, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => unreachable, // integer layouts held in an i32 are the 8-, 16-, and 32-bit ones handled above
+        .bool, .str, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => unreachable, // integer layouts held in an i32 are the 8-, 16-, and 32-bit ones handled above
     }
 }
 
@@ -5547,7 +5547,7 @@ fn emitCheckedI64AddSubOverflowCondition(self: *Self, plain_op: NumericOp, lhs: 
     switch (layout_idx) {
         .u64 => try self.emitCheckedUnsignedAddSubOverflowCondition(.i64, plain_op, lhs, rhs, result),
         .i64 => try self.emitCheckedSignedAddSubOverflowCondition(.i64, plain_op, lhs, rhs, result),
-        .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => unreachable, // integer layouts held in an i64 are u64 and i64; 128-bit ones take the composite path
+        .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => unreachable, // integer layouts held in an i64 are u64 and i64; 128-bit ones take the composite path
     }
 }
 
@@ -5849,7 +5849,7 @@ fn emitCheckedScalarMul(self: *Self, checked_op: LIR.LowLevel, args: anytype, la
         .i64 => switch (layout_idx) {
             .u64 => try self.emitCheckedU64Mul(checked_op, args),
             .i64 => try self.emitCheckedI64Mul(checked_op, args),
-            .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => unreachable, // integer layouts held in an i64 are u64 and i64; 128-bit ones take the composite path
+            .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => unreachable, // integer layouts held in an i64 are u64 and i64; 128-bit ones take the composite path
         },
         .f32, .f64, .v128 => unreachable, // checked scalar arithmetic covers only integer layouts, which wasm holds in i32 or i64
     }
@@ -5889,7 +5889,7 @@ fn emitCheckedScalarModuloBuiltin(self: *Self, lhs: u32, rhs: u32, layout_idx: l
         .u32 => try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.scalarModBy(32, false))),
         .i64 => try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.scalarModBy(64, true))),
         .u64 => try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.scalarModBy(64, false))),
-        .bool, .str, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => unreachable, // checked mod applies only to integer layouts, and 128-bit ones take the composite path
+        .bool, .str, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => unreachable, // checked mod applies only to integer layouts, and 128-bit ones take the composite path
     }
 }
 
@@ -11735,7 +11735,7 @@ fn boxyListOp(op: base.LowLevel) ?BoxyListOp {
         .list_clear => .clear,
         .list_release_excess_capacity => .release_excess_capacity,
         .list_reverse => .reverse,
-        .str_is_eq, .str_is_eq_static_small, .str_static_small_word_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_len, .list_prefetched, .list_prefetch, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_map_prepare_reuse, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_store_16_in_place_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => null,
+        .str_is_eq, .str_is_eq_static_small, .str_static_small_word_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_len, .list_prefetched, .list_prefetch, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_map_prepare_reuse, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_store_16_in_place_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .simd_fadd, .simd_fsub, .simd_fmul, .simd_fdiv, .simd_fneg, .simd_fabs, .simd_fsqrt, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => null,
     };
 }
 
@@ -11784,7 +11784,7 @@ fn generateDynElemLowLevel(self: *Self, assign: anytype) Allocator.Error!void {
             try self.emitMemCopy(to, 0, source, roc_list_size);
             return self.finishTarget(dst, t);
         },
-        .str_is_eq, .str_is_eq_static_small, .str_static_small_word_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_capacity, .list_get_unsafe, .list_prefetched, .list_append_unsafe, .list_concat, .list_append_range_within, .list_copy_range_within, .list_append_range_within_unsafe, .list_append_sublist, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_slack_unique, .list_owned_unique, .list_set_in_place_unsafe, .list_with_capacity, .list_drop_at, .list_sublist, .list_sublist_borrowed, .list_set, .list_replace_unsafe, .list_swap, .list_prepend, .list_reverse, .list_reserve, .list_reserve_for_append, .list_release_excess_capacity, .list_clear, .list_map_can_reuse, .list_map_cast_unsafe, .list_map_extract_unsafe, .list_move_out_unsafe, .list_map_write_unsafe, .list_item_size_at_most, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_store_16_in_place_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => {},
+        .str_is_eq, .str_is_eq_static_small, .str_static_small_word_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_capacity, .list_get_unsafe, .list_prefetched, .list_append_unsafe, .list_concat, .list_append_range_within, .list_copy_range_within, .list_append_range_within_unsafe, .list_append_sublist, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_slack_unique, .list_owned_unique, .list_set_in_place_unsafe, .list_with_capacity, .list_drop_at, .list_sublist, .list_sublist_borrowed, .list_set, .list_replace_unsafe, .list_swap, .list_prepend, .list_reverse, .list_reserve, .list_reserve_for_append, .list_release_excess_capacity, .list_clear, .list_map_can_reuse, .list_map_cast_unsafe, .list_map_extract_unsafe, .list_move_out_unsafe, .list_map_write_unsafe, .list_item_size_at_most, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_store_16_in_place_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .simd_fadd, .simd_fsub, .simd_fmul, .simd_fdiv, .simd_fneg, .simd_fabs, .simd_fsqrt, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => {},
     }
     const list_op = boxyListOp(assign.op) orelse wasmInvariantFmt(
         "WASM/codegen invariant violated: low-level {s} has no element-descriptor form",
@@ -13241,6 +13241,13 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
         .simd_sum_lanes_wrap => return self.emitSimdLowLevel(.simd_sum_lanes_wrap, ll, args),
         .simd_clmul_lo => return self.emitSimdLowLevel(.simd_clmul_lo, ll, args),
         .simd_clmul_hi => return self.emitSimdLowLevel(.simd_clmul_hi, ll, args),
+        .simd_fadd => return self.emitSimdLowLevel(.simd_fadd, ll, args),
+        .simd_fsub => return self.emitSimdLowLevel(.simd_fsub, ll, args),
+        .simd_fmul => return self.emitSimdLowLevel(.simd_fmul, ll, args),
+        .simd_fdiv => return self.emitSimdLowLevel(.simd_fdiv, ll, args),
+        .simd_fneg => return self.emitSimdLowLevel(.simd_fneg, ll, args),
+        .simd_fabs => return self.emitSimdLowLevel(.simd_fabs, ll, args),
+        .simd_fsqrt => return self.emitSimdLowLevel(.simd_fsqrt, ll, args),
 
         .num_plus, .num_minus, .num_times => unreachable, // lowering commits source-policy arithmetic to a concrete family member (verifyArithmeticBoundary)
         .list_prefetched => unreachable, // LIR lowering splits this into an alias and `list_prefetch`
@@ -15131,7 +15138,7 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
             // Determine if unsigned from layout
             const is_unsigned = switch (arg_layout) {
                 .u8, .u16, .u32, .u64, .u128 => true,
-                .bool, .str, .i8, .i16, .i32, .i64, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => false,
+                .bool, .str, .i8, .i16, .i32, .i64, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => false,
             };
 
             switch (arg_vt) {
@@ -15149,7 +15156,7 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
                             try self.emitOps(.{ Op.i32_mul, Op.i32_add });
                             return;
                         },
-                        .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .f32, .f64, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => {},
+                        .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .f32, .f64, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => {},
                     }
 
                     // before_flag = (a < b) ? 1 : 0
@@ -16121,7 +16128,7 @@ fn emitNumericLowLevel(self: *Self, op: LIR.LowLevel, args: anytype, ret_layout:
                     try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.scalarModBy(64, false)));
                 },
                 .f32, .f64 => try self.emitFloatRemainder(vt),
-                .bool, .str, .u128, .i128, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => unreachable, // BuiltinLowLevel binds num_mod_by only to scalar Num types, and 128-bit operands took the composite path above
+                .bool, .str, .u128, .i128, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => unreachable, // BuiltinLowLevel binds num_mod_by only to scalar Num types, and 128-bit operands took the composite path above
             }
         },
         .num_abs_diff => {
@@ -16179,7 +16186,7 @@ fn emitNumericLowLevel(self: *Self, op: LIR.LowLevel, args: anytype, ret_layout:
         .num_shift_right_by => {
             const is_unsigned = switch (layout_idx) {
                 .u8, .u16, .u32, .u64 => true,
-                .bool, .str, .i8, .i16, .i32, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => false,
+                .bool, .str, .i8, .i16, .i32, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => false,
             };
             try self.emitProcLocal(GuardedList.at(args, 0));
             try self.emitScalarShiftCount(GuardedList.at(args, 1), layout_idx, vt);
@@ -16263,7 +16270,7 @@ fn emitNumericLowLevel(self: *Self, op: LIR.LowLevel, args: anytype, ret_layout:
                 .u16, .i16 => 16,
                 .u32, .i32 => 32,
                 .u64, .i64 => 64,
-                .bool, .str, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => unreachable, // BuiltinLowLevel binds bit counts only to integer types, and 128-bit ones took the composite path
+                .bool, .str, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => unreachable, // BuiltinLowLevel binds bit counts only to integer types, and 128-bit ones took the composite path
             };
             switch (vt) {
                 .i32 => {
@@ -16719,7 +16726,7 @@ fn emitFloatBinaryBuiltin(self: *Self, args: anytype, ret_layout: layout.Idx, co
     const is_f32 = switch (ret_layout) {
         .f32 => true,
         .f64 => false,
-        .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => wasmInvariantFmt(
+        .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => wasmInvariantFmt(
             "WASM/codegen invariant violated: " ++ op_name ++ " received non-float return layout {s}",
             .{@tagName(ret_layout)},
         ),
@@ -16736,7 +16743,7 @@ fn emitFloatUnaryMath(self: *Self, arg: ProcLocalId, ret_layout: layout.Idx, op:
     const is_f32 = switch (ret_layout) {
         .f32 => true,
         .f64 => false,
-        .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => wasmInvariantFmt(
+        .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => wasmInvariantFmt(
             "WASM/codegen invariant violated: {s} received non-float return layout {s}",
             .{ @tagName(op), @tagName(ret_layout) },
         ),
@@ -17754,6 +17761,13 @@ const SimdLowLevel = enum {
     simd_sum_lanes_wrap,
     simd_clmul_lo,
     simd_clmul_hi,
+    simd_fadd,
+    simd_fsub,
+    simd_fmul,
+    simd_fdiv,
+    simd_fneg,
+    simd_fabs,
+    simd_fsqrt,
 };
 
 const SimdCompareOp = enum { eq_lanes, gt_lanes, gte_lanes };
@@ -17806,6 +17820,8 @@ fn wasmSimdSplatOpcode(kind: layout.Vector) u32 {
         .u16x8, .i16x8 => Op.i16x8_splat,
         .u32x4, .i32x4 => Op.i32x4_splat,
         .u64x2, .i64x2 => Op.i64x2_splat,
+        .f32x4 => Op.f32x4_splat,
+        .f64x2 => Op.f64x2_splat,
     };
 }
 
@@ -17815,6 +17831,7 @@ fn wasmSimdAddOpcode(kind: layout.Vector) u32 {
         .u16x8, .i16x8 => Op.i16x8_add,
         .u32x4, .i32x4 => Op.i32x4_add,
         .u64x2, .i64x2 => Op.i64x2_add,
+        .f32x4, .f64x2 => unreachable, // float vector add is emitted via simd_fadd, not integer add_wrap
     };
 }
 
@@ -17824,6 +17841,7 @@ fn wasmSimdSubOpcode(kind: layout.Vector) u32 {
         .u16x8, .i16x8 => Op.i16x8_sub,
         .u32x4, .i32x4 => Op.i32x4_sub,
         .u64x2, .i64x2 => Op.i64x2_sub,
+        .f32x4, .f64x2 => unreachable, // float vector sub is emitted via simd_fsub, not integer sub_wrap
     };
 }
 
@@ -17833,7 +17851,7 @@ fn wasmSimdSatOpcode(kind: layout.Vector, add: bool) u32 {
         .i8x16 => if (add) Op.i8x16_add_sat_s else Op.i8x16_sub_sat_s,
         .u16x8 => if (add) Op.i16x8_add_sat_u else Op.i16x8_sub_sat_u,
         .i16x8 => if (add) Op.i16x8_add_sat_s else Op.i16x8_sub_sat_s,
-        .u32x4, .i32x4, .u64x2, .i64x2 => unreachable, // Builtin.roc defines plus_saturated and minus_saturated only on 8- and 16-bit lane vectors
+        .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2 => unreachable, // Builtin.roc defines plus_saturated and minus_saturated only on 8- and 16-bit integer lane vectors
     };
 }
 
@@ -17845,7 +17863,7 @@ fn wasmSimdMinMaxOpcode(kind: layout.Vector, max: bool) u32 {
         .i16x8 => if (max) Op.i16x8_max_s else Op.i16x8_min_s,
         .u32x4 => if (max) Op.i32x4_max_u else Op.i32x4_min_u,
         .i32x4 => if (max) Op.i32x4_max_s else Op.i32x4_min_s,
-        .u64x2, .i64x2 => unreachable, // no caller passes 64-bit lanes: Builtin.roc defines min, max, and abs_diff on narrower lanes only, and narrow_sat clamps only u16x8 and u32x4
+        .u64x2, .i64x2, .f32x4, .f64x2 => unreachable, // integer min/max handles only 8-, 16-, and 32-bit integer lane vectors
     };
 }
 
@@ -17856,6 +17874,7 @@ fn wasmSimdCompareOpcode(kind: layout.Vector, op: SimdCompareOp) u32 {
             .u16x8, .i16x8 => Op.i16x8_eq,
             .u32x4, .i32x4 => Op.i32x4_eq,
             .u64x2, .i64x2 => Op.i64x2_eq,
+            .f32x4, .f64x2 => unreachable, // integer eq_lanes is never emitted for float SIMD kinds
         },
         .gt_lanes => switch (kind) {
             .u8x16 => Op.i8x16_gt_u,
@@ -17866,6 +17885,7 @@ fn wasmSimdCompareOpcode(kind: layout.Vector, op: SimdCompareOp) u32 {
             .i32x4 => Op.i32x4_gt_s,
             .i64x2 => Op.i64x2_gt_s,
             .u64x2 => unreachable, // u64x2 gt_lanes is lowered via sign-bit XOR + i64x2.gt_s in emitSimdLowLevel
+            .f32x4, .f64x2 => unreachable, // integer gt_lanes is never emitted for float SIMD kinds
         },
         .gte_lanes => switch (kind) {
             .u8x16 => Op.i8x16_ge_u,
@@ -17876,6 +17896,7 @@ fn wasmSimdCompareOpcode(kind: layout.Vector, op: SimdCompareOp) u32 {
             .i32x4 => Op.i32x4_ge_s,
             .i64x2 => Op.i64x2_ge_s,
             .u64x2 => unreachable, // u64x2 gte_lanes is lowered via sign-bit XOR + i64x2.ge_s in emitSimdLowLevel
+            .f32x4, .f64x2 => unreachable, // integer gte_lanes is never emitted for float SIMD kinds
         },
     };
 }
@@ -17918,6 +17939,7 @@ fn wasmSimdShiftOpcode(kind: layout.Vector, op: SimdShiftOp) u32 {
             .shr_wrap => Op.i64x2_shr_s,
             .shr_zf_wrap => Op.i64x2_shr_u,
         },
+        .f32x4, .f64x2 => unreachable, // bit shifts are defined only for integer SIMD kinds
     };
 }
 
@@ -17927,6 +17949,7 @@ fn wasmSimdBitmaskOpcode(kind: layout.Vector) u32 {
         .u16x8, .i16x8 => Op.i16x8_bitmask,
         .u32x4, .i32x4 => Op.i32x4_bitmask,
         .u64x2, .i64x2 => Op.i64x2_bitmask,
+        .f32x4, .f64x2 => unreachable, // bitmask is defined only for integer SIMD kinds
     };
 }
 
@@ -17938,7 +17961,7 @@ fn wasmSimdWidenOpcode(src: layout.Vector, high: bool) u32 {
         .i16x8 => if (high) Op.i32x4_extend_high_i16x8_s else Op.i32x4_extend_low_i16x8_s,
         .u32x4 => if (high) Op.i64x2_extend_high_i32x4_u else Op.i64x2_extend_low_i32x4_u,
         .i32x4 => if (high) Op.i64x2_extend_high_i32x4_s else Op.i64x2_extend_low_i32x4_s,
-        .u64x2, .i64x2 => unreachable, // no caller widens 64-bit lanes: Builtin.roc defines no widening method on U64x2 or I64x2
+        .u64x2, .i64x2, .f32x4, .f64x2 => unreachable, // widen is defined only on 8-, 16-, and 32-bit integer lane vectors
     };
 }
 
@@ -17950,7 +17973,7 @@ fn wasmSimdExtMulOpcode(src: layout.Vector, high: bool) u32 {
         .i16x8 => if (high) Op.i32x4_extmul_high_i16x8_s else Op.i32x4_extmul_low_i16x8_s,
         .u32x4 => if (high) Op.i64x2_extmul_high_i32x4_u else Op.i64x2_extmul_low_i32x4_u,
         .i32x4 => if (high) Op.i64x2_extmul_high_i32x4_s else Op.i64x2_extmul_low_i32x4_s,
-        .u64x2, .i64x2 => unreachable, // Builtin.roc defines times_wide_lo/hi and times_high only on 8-, 16-, and 32-bit lane vectors
+        .u64x2, .i64x2, .f32x4, .f64x2 => unreachable, // widening multiply is defined only on 8-, 16-, and 32-bit integer lane vectors
     };
 }
 
@@ -17960,7 +17983,7 @@ fn wasmSimdPairwiseOpcode(src: layout.Vector) u32 {
         .i8x16 => Op.i16x8_extadd_pairwise_i8x16_s,
         .u16x8 => Op.i32x4_extadd_pairwise_i16x8_u,
         .i16x8 => Op.i32x4_extadd_pairwise_i16x8_s,
-        .u32x4, .i32x4, .u64x2, .i64x2 => unreachable, // callers pass only 8- and 16-bit lane vectors, the only ones Builtin.roc gives pairwise_plus_to_*
+        .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2 => unreachable, // pairwise widening add is defined only on 8- and 16-bit integer lane vectors
     };
 }
 
@@ -17991,7 +18014,7 @@ fn emitSimdLaneAddress(self: *Self, vector_arg: ProcLocalId, index_arg: ProcLoca
 fn emitSimdGetLane(self: *Self, args: anytype, kind: layout.Vector, ret_layout: layout.Idx) Allocator.Error!void {
     _ = try self.emitSimdLaneAddress(GuardedList.at(args, 0), GuardedList.at(args, 1), kind);
     const lane_bytes = wasmSimdLaneBytes(kind);
-    const vt: ValType = if (lane_bytes == 8) .i64 else .i32;
+    const vt = simdV1ValType(kind);
     try self.emitLoadOpSized(vt, lane_bytes, 0);
     try self.emitCanonicalizeScalarForLayout(ret_layout);
 }
@@ -17999,7 +18022,7 @@ fn emitSimdGetLane(self: *Self, args: anytype, kind: layout.Vector, ret_layout: 
 fn emitSimdWithLane(self: *Self, args: anytype, kind: layout.Vector) Allocator.Error!void {
     const scratch = try self.emitSimdLaneAddress(GuardedList.at(args, 0), GuardedList.at(args, 1), kind);
     const lane_bytes = wasmSimdLaneBytes(kind);
-    const vt: ValType = if (lane_bytes == 8) .i64 else .i32;
+    const vt = simdV1ValType(kind);
     try self.emitProcLocal(GuardedList.at(args, 2));
     try self.emitConversion(try self.procLocalValType(GuardedList.at(args, 2)), vt);
     try self.emitStoreOpSized(vt, lane_bytes, 0);
@@ -18096,18 +18119,30 @@ const SimdV1LaneOp = enum {
     shl,
     shr,
     shr_zf,
+    fadd,
+    fsub,
+    fmul,
+    fdiv,
+    fneg,
+    fabs,
+    fsqrt,
 
     fn operandCount(op: SimdV1LaneOp) u2 {
         return switch (op) {
             .splat => 0,
-            .neg, .abs, .bitwise_not, .shl, .shr, .shr_zf => 1,
-            .add, .sub, .mul, .add_sat, .sub_sat, .min, .max, .abs_diff, .avg_rounded, .mul_high, .mul_q15_sat, .bitwise_and, .bitwise_or, .bitwise_xor, .eq, .gt, .gte => 2,
+            .neg, .abs, .bitwise_not, .shl, .shr, .shr_zf, .fneg, .fabs, .fsqrt => 1,
+            .add, .sub, .mul, .add_sat, .sub_sat, .min, .max, .abs_diff, .avg_rounded, .mul_high, .mul_q15_sat, .bitwise_and, .bitwise_or, .bitwise_xor, .eq, .gt, .gte, .fadd, .fsub, .fmul, .fdiv => 2,
         };
     }
 };
 
 fn simdV1ValType(kind: layout.Vector) ValType {
-    return if (wasmSimdLaneBytes(kind) == 8) .i64 else .i32;
+    return switch (kind) {
+        .f32x4 => .f32,
+        .f64x2 => .f64,
+        .u64x2, .i64x2 => .i64,
+        .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4 => .i32,
+    };
 }
 
 /// Push lane `lane` of the vector at `ptr`, extended to its value type by its
@@ -18168,7 +18203,7 @@ fn emitSimdV1LaneOp(self: *Self, args: anytype, kind: layout.Vector, op: SimdV1L
             break :scalar try self.emitSetNewLocal(vt);
         },
         // Every other operation reads no scalar operand.
-        .add, .sub, .mul, .add_sat, .sub_sat, .neg, .abs, .min, .max, .abs_diff, .avg_rounded, .mul_high, .mul_q15_sat, .bitwise_and, .bitwise_or, .bitwise_xor, .bitwise_not, .eq, .gt, .gte => undefined,
+        .add, .sub, .mul, .add_sat, .sub_sat, .neg, .abs, .min, .max, .abs_diff, .avg_rounded, .mul_high, .mul_q15_sat, .bitwise_and, .bitwise_or, .bitwise_xor, .bitwise_not, .eq, .gt, .gte, .fadd, .fsub, .fmul, .fdiv, .fneg, .fabs, .fsqrt => undefined,
     };
     const ta, const tb = try self.allocAnonymousLocals(vt, 2);
     const result = try self.allocSimdV1Result();
@@ -18199,7 +18234,7 @@ fn emitSimdV1LaneOp(self: *Self, args: anytype, kind: layout.Vector, op: SimdV1L
                     .bitwise_and => if (wide) Op.i64_and else Op.i32_and,
                     .bitwise_or => if (wide) Op.i64_or else Op.i32_or,
                     .bitwise_xor => if (wide) Op.i64_xor else Op.i32_xor,
-                    .splat, .add_sat, .sub_sat, .neg, .abs, .min, .max, .abs_diff, .avg_rounded, .mul_high, .mul_q15_sat, .bitwise_not, .eq, .gt, .gte, .shl, .shr, .shr_zf => unreachable, // the enclosing prong matches only add, sub, mul, and the bitwise binary ops
+                    .splat, .add_sat, .sub_sat, .neg, .abs, .min, .max, .abs_diff, .avg_rounded, .mul_high, .mul_q15_sat, .bitwise_not, .eq, .gt, .gte, .shl, .shr, .shr_zf, .fadd, .fsub, .fmul, .fdiv, .fneg, .fabs, .fsqrt => unreachable, // the enclosing prong matches only add, sub, mul, and the bitwise binary ops
                 }) catch return error.OutOfMemory;
             },
             // Lanes of eight and sixteen bits only, so the exact sum fits.
@@ -18274,7 +18309,7 @@ fn emitSimdV1LaneOp(self: *Self, args: anytype, kind: layout.Vector, op: SimdV1L
                     .eq => if (wide) Op.i64_eq else Op.i32_eq,
                     .gt => gt,
                     .gte => ge,
-                    .splat, .add, .sub, .mul, .add_sat, .sub_sat, .neg, .abs, .min, .max, .abs_diff, .avg_rounded, .mul_high, .mul_q15_sat, .bitwise_and, .bitwise_or, .bitwise_xor, .bitwise_not, .shl, .shr, .shr_zf => unreachable, // the enclosing prong matches only eq, gt, and gte
+                    .splat, .add, .sub, .mul, .add_sat, .sub_sat, .neg, .abs, .min, .max, .abs_diff, .avg_rounded, .mul_high, .mul_q15_sat, .bitwise_and, .bitwise_or, .bitwise_xor, .bitwise_not, .shl, .shr, .shr_zf, .fadd, .fsub, .fmul, .fdiv, .fneg, .fabs, .fsqrt => unreachable, // the enclosing prong matches only eq, gt, and gte
                 }) catch return error.OutOfMemory;
                 if (wide) self.currentCode().append(self.allocator, Op.i64_extend_i32_u) catch return error.OutOfMemory;
                 self.currentCode().append(self.allocator, sub) catch return error.OutOfMemory;
@@ -18285,8 +18320,36 @@ fn emitSimdV1LaneOp(self: *Self, args: anytype, kind: layout.Vector, op: SimdV1L
                     .shl => if (wide) Op.i64_shl else Op.i32_shl,
                     .shr => if (wide) (if (signed) Op.i64_shr_s else Op.i64_shr_u) else (if (signed) Op.i32_shr_s else Op.i32_shr_u),
                     .shr_zf => if (wide) Op.i64_shr_u else Op.i32_shr_u,
-                    .splat, .add, .sub, .mul, .add_sat, .sub_sat, .neg, .abs, .min, .max, .abs_diff, .avg_rounded, .mul_high, .mul_q15_sat, .bitwise_and, .bitwise_or, .bitwise_xor, .bitwise_not, .eq, .gt, .gte => unreachable, // the enclosing prong matches only shl, shr, and shr_zf
+                    .splat, .add, .sub, .mul, .add_sat, .sub_sat, .neg, .abs, .min, .max, .abs_diff, .avg_rounded, .mul_high, .mul_q15_sat, .bitwise_and, .bitwise_or, .bitwise_xor, .bitwise_not, .eq, .gt, .gte, .fadd, .fsub, .fmul, .fdiv, .fneg, .fabs, .fsqrt => unreachable, // the enclosing prong matches only shl, shr, and shr_zf
                 }) catch return error.OutOfMemory;
+            },
+            .fadd, .fsub, .fmul, .fdiv => {
+                try self.emitLocalGets(.{ ta, tb });
+                const is_f64 = vt == .f64;
+                const float_op: u8 = if (op == .fadd)
+                    (if (is_f64) Op.f64_add else Op.f32_add)
+                else if (op == .fsub)
+                    (if (is_f64) Op.f64_sub else Op.f32_sub)
+                else if (op == .fmul)
+                    (if (is_f64) Op.f64_mul else Op.f32_mul)
+                else if (op == .fdiv)
+                    (if (is_f64) Op.f64_div else Op.f32_div)
+                else
+                    unreachable; // enclosing prong matches only fadd/fsub/fmul/fdiv
+                self.currentCode().append(self.allocator, float_op) catch return error.OutOfMemory;
+            },
+            .fneg, .fabs, .fsqrt => {
+                try self.emitLocalGet(ta);
+                const is_f64 = vt == .f64;
+                const float_op: u8 = if (op == .fneg)
+                    (if (is_f64) Op.f64_neg else Op.f32_neg)
+                else if (op == .fabs)
+                    (if (is_f64) Op.f64_abs else Op.f32_abs)
+                else if (op == .fsqrt)
+                    (if (is_f64) Op.f64_sqrt else Op.f32_sqrt)
+                else
+                    unreachable; // enclosing prong matches only fneg/fabs/fsqrt
+                self.currentCode().append(self.allocator, float_op) catch return error.OutOfMemory;
             },
         }
         try self.emitStoreOpSized(vt, width, @intCast(lane * width));
@@ -18672,6 +18735,13 @@ fn emitSimdLowLevelV1(self: *Self, op: SimdLowLevel, ll: anytype, args: anytype,
         .simd_narrow_sat => try self.emitSimdV1NarrowSat(args, arg_kind, ret_kind),
         .simd_sum_lanes, .simd_sum_lanes_wrap => try self.emitSimdV1Sum(args, arg_kind),
         .simd_clmul_lo, .simd_clmul_hi => try self.emitSimdClmul(args, op == .simd_clmul_hi),
+        .simd_fadd => try self.emitSimdV1LaneOp(args, arg_kind, .fadd),
+        .simd_fsub => try self.emitSimdV1LaneOp(args, arg_kind, .fsub),
+        .simd_fmul => try self.emitSimdV1LaneOp(args, arg_kind, .fmul),
+        .simd_fdiv => try self.emitSimdV1LaneOp(args, arg_kind, .fdiv),
+        .simd_fneg => try self.emitSimdV1LaneOp(args, arg_kind, .fneg),
+        .simd_fabs => try self.emitSimdV1LaneOp(args, arg_kind, .fabs),
+        .simd_fsqrt => try self.emitSimdV1LaneOp(args, arg_kind, .fsqrt),
     }
 }
 
@@ -18843,7 +18913,7 @@ fn emitSimdLowLevel(self: *Self, op: SimdLowLevel, ll: anytype, args: anytype) A
                 .i16x8 => if (op == .simd_neg_wrap) Op.i16x8_neg else Op.i16x8_abs,
                 .i32x4 => if (op == .simd_neg_wrap) Op.i32x4_neg else Op.i32x4_abs,
                 .i64x2 => if (op == .simd_neg_wrap) Op.i64x2_neg else Op.i64x2_abs,
-                .u8x16, .u16x8, .u32x4, .u64x2 => unreachable, // Builtin.roc defines negate_wrap and abs_wrap only on signed lane vectors
+                .u8x16, .u16x8, .u32x4, .u64x2, .f32x4, .f64x2 => unreachable, // Builtin.roc defines negate_wrap and abs_wrap only on signed integer lane vectors
             });
         },
         .simd_min, .simd_max => {
@@ -18861,7 +18931,7 @@ fn emitSimdLowLevel(self: *Self, op: SimdLowLevel, ll: anytype, args: anytype) A
                 .u16x8, .i16x8 => Op.i16x8_mul,
                 .u32x4, .i32x4 => Op.i32x4_mul,
                 .u64x2, .i64x2 => Op.i64x2_mul,
-                .u8x16, .i8x16 => unreachable, // Builtin.roc defines times_wrap on no 8-bit lane vector
+                .u8x16, .i8x16, .f32x4, .f64x2 => unreachable, // times_wrap is defined only on 16-, 32-, and 64-bit integer lane vectors
             });
         },
         .simd_mul_high => try self.emitSimdMulHigh(args, arg_kind),
@@ -18962,6 +19032,34 @@ fn emitSimdLowLevel(self: *Self, op: SimdLowLevel, ll: anytype, args: anytype) A
         .simd_narrow_sat => try self.emitSimdNarrowSat(args, arg_kind, ret_kind),
         .simd_sum_lanes, .simd_sum_lanes_wrap => try self.emitSimdSum(args, arg_kind),
         .simd_clmul_lo, .simd_clmul_hi => try self.emitSimdClmul(args, op == .simd_clmul_hi),
+        .simd_fadd, .simd_fsub, .simd_fmul, .simd_fdiv => {
+            try self.emitSimdBinaryArgs(args);
+            const is_f64 = arg_kind == .f64x2;
+            const simd_op: u32 = if (op == .simd_fadd)
+                (if (is_f64) Op.f64x2_add else Op.f32x4_add)
+            else if (op == .simd_fsub)
+                (if (is_f64) Op.f64x2_sub else Op.f32x4_sub)
+            else if (op == .simd_fmul)
+                (if (is_f64) Op.f64x2_mul else Op.f32x4_mul)
+            else if (op == .simd_fdiv)
+                (if (is_f64) Op.f64x2_div else Op.f32x4_div)
+            else
+                unreachable; // enclosing prong matches only simd_fadd/fsub/fmul/fdiv
+            try self.emitSimdOp(simd_op);
+        },
+        .simd_fneg, .simd_fabs, .simd_fsqrt => {
+            try self.emitProcLocal(GuardedList.at(args, 0));
+            const is_f64 = arg_kind == .f64x2;
+            const simd_op: u32 = if (op == .simd_fneg)
+                (if (is_f64) Op.f64x2_neg else Op.f32x4_neg)
+            else if (op == .simd_fabs)
+                (if (is_f64) Op.f64x2_abs else Op.f32x4_abs)
+            else if (op == .simd_fsqrt)
+                (if (is_f64) Op.f64x2_sqrt else Op.f32x4_sqrt)
+            else
+                unreachable; // enclosing prong matches only simd_fneg/fabs/fsqrt
+            try self.emitSimdOp(simd_op);
+        },
     }
 }
 
@@ -19144,7 +19242,7 @@ fn emitSimdRoundedShift(self: *Self, args: anytype, kind: layout.Vector) Allocat
     const widened_kind: layout.Vector = switch (kind) {
         .i16x8 => .i32x4,
         .i32x4 => .i64x2,
-        .u8x16, .i8x16, .u16x8, .u32x4, .u64x2, .i64x2 => unreachable, // Builtin.roc defines shift_right_rounded_by only on I16x8 and I32x4
+        .u8x16, .i8x16, .u16x8, .u32x4, .u64x2, .i64x2, .f32x4, .f64x2 => unreachable, // Builtin.roc defines shift_right_rounded_by only on I16x8 and I32x4
     };
     var halves: [2]u32 = undefined;
     for ([_]bool{ false, true }, 0..) |high, i| {
@@ -19184,7 +19282,7 @@ fn emitSimdNarrowSat(self: *Self, args: anytype, src: layout.Vector, dst: layout
         const max_lane: u32 = switch (src) {
             .u16x8 => 255,
             .u32x4 => 65535,
-            .u8x16, .i8x16, .i16x8, .i32x4, .u64x2, .i64x2 => unreachable, // the unsigned narrow_sat sources Builtin.roc defines are U16x8 and U32x4
+            .u8x16, .i8x16, .i16x8, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2 => unreachable, // the unsigned narrow_sat sources Builtin.roc defines are U16x8 and U32x4
         };
         const b = try self.emitSetNewLocal(.v128);
         const a = try self.emitSetNewLocal(.v128);
@@ -19200,7 +19298,7 @@ fn emitSimdNarrowSat(self: *Self, args: anytype, src: layout.Vector, dst: layout
     try self.emitSimdOp(switch (src) {
         .u16x8, .i16x8 => if (dst.isSigned()) Op.i8x16_narrow_i16x8_s else Op.i8x16_narrow_i16x8_u,
         .u32x4, .i32x4 => if (dst.isSigned()) Op.i16x8_narrow_i32x4_s else Op.i16x8_narrow_i32x4_u,
-        .u8x16, .i8x16, .u64x2, .i64x2 => unreachable, // Builtin.roc defines narrow_*_saturated only on 16- and 32-bit lane vectors
+        .u8x16, .i8x16, .u64x2, .i64x2, .f32x4, .f64x2 => unreachable, // Builtin.roc defines narrow_*_saturated only on 16- and 32-bit integer lane vectors
     });
 }
 
@@ -19214,6 +19312,7 @@ fn emitSimdSum(self: *Self, args: anytype, kind: layout.Vector) Allocator.Error!
         },
         .u16x8, .i16x8 => try self.emitSimdOp(wasmSimdPairwiseOpcode(kind)),
         .u32x4, .i32x4, .u64x2, .i64x2 => {},
+        .f32x4, .f64x2 => unreachable, // sum_lanes is defined only for integer SIMD kinds
     }
 
     // Save the reduced lanes before computing their spill address. WebAssembly

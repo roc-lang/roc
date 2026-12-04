@@ -1725,6 +1725,7 @@ fn lowerToLirTarget(target_usize: base.target.TargetUsize, options: LowerToLirOp
         .inline_expects = if (options.native_opt_flags) .omit else options.inline_expects,
         .tag_reachability = options.tag_reachability or options.native_opt_flags,
         .prove_ranges = options.prove_ranges,
+        .prove_uniqueness = options.native_opt_flags,
         .enable_loop_interchange = options.enable_loop_interchange,
         .enable_loop_vectorize = options.enable_loop_vectorize,
         .enable_scoped_arenas = options.enable_scoped_arenas,
@@ -3925,6 +3926,7 @@ test "Stage 2B.1a: real Roc U64 checked_add sum and U32 in-place map auto-vector
         .enable_loop_vectorize = true,
         .enable_scoped_arenas = true,
         .sink_pure = true,
+        .native_opt_flags = true,
         .wasm = .lower,
     });
     defer vec_prog.deinit(allocator);
@@ -4045,10 +4047,26 @@ test "Stage 2B.1a: real Roc U64 checked_add sum and U32 in-place map auto-vector
         .enable_loop_interchange = true,
         .enable_loop_vectorize = true,
         .enable_scoped_arenas = true,
+        .sink_pure = true,
+        .native_opt_flags = true,
         .wasm = .lower,
     });
     defer ovf_prog.deinit(allocator);
     try std.testing.expect(!try parsedResourcesHaveErrorDiagnostics(allocator, &ovf_prog.resources));
+    {
+        const ovf_store = &ovf_prog.lowered.view.store;
+        var ovf_saw_simd_load = false;
+        var ovf_saw_simd_gt = false;
+        for (0..ovf_store.cfStmtCount()) |idx| {
+            const stmt = ovf_store.getCFStmt(@fromBackingInt(@as(u32, @intCast(idx))));
+            if (stmt == .assign_low_level) {
+                if (stmt.assign_low_level.op == .simd_load_16_unchecked) ovf_saw_simd_load = true;
+                if (stmt.assign_low_level.op == .simd_gt_lanes) ovf_saw_simd_gt = true;
+            }
+        }
+        try std.testing.expect(ovf_saw_simd_load);
+        try std.testing.expect(ovf_saw_simd_gt);
+    }
 
     const expectCrash = struct {
         fn check(alloc: Allocator, comptime backend_kind: InspectedRun.Backend, lowered: *const LoweredProgram) (Error || error{TestUnexpectedResult})!void {
@@ -4136,4 +4154,229 @@ test "Stage 2B.1a: list_sum_200m exact --opt=native pipeline auto-vectorizes" {
     }
     try std.testing.expect(saw_simd_load);
     try std.testing.expect(saw_simd_gt);
+}
+
+test "Stage 2B.1b: real Roc F64 and F32 elementwise maps auto-vectorize and float reductions stay scalar" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const expr_source =
+        \\{
+        \\    map_f64 : List(F64) -> F64
+        \\    map_f64 = |xs| {
+        \\        var $ys = xs
+        \\        var $j = 0.U64
+        \\        len = List.len($ys)
+        \\        while $j < len {
+        \\            v = match List.get($ys, $j) { Ok(x) => x, Err(_) => 0.0.F64 }
+        \\            out = F64.abs(F64.negate(v * 2.5.F64 + 1.25.F64) - 0.5.F64) / 2.0.F64
+        \\            $ys = match List.set($ys, $j, out) { Ok(nx) => nx, Err(_) => $ys }
+        \\            $j = $j + 1
+        \\        }
+        \\        var $acc = 0.0.F64
+        \\        var $k = 0.U64
+        \\        len2 = List.len($ys)
+        \\        while $k < len2 {
+        \\            v = match List.get($ys, $k) { Ok(x) => x, Err(_) => 0.0.F64 }
+        \\            $acc = $acc + v
+        \\            $k = $k + 1
+        \\        }
+        \\        $acc
+        \\    }
+        \\
+        \\    map_f32 : List(F32) -> F32
+        \\    map_f32 = |xs| {
+        \\        var $ys = xs
+        \\        var $j = 0.U64
+        \\        len = List.len($ys)
+        \\        while $j < len {
+        \\            v = match List.get($ys, $j) { Ok(x) => x, Err(_) => 0.0.F32 }
+        \\            out = F32.abs(F32.negate(v * 1.5.F32 - 0.75.F32) + 2.0.F32) / 4.0.F32
+        \\            $ys = match List.set($ys, $j, out) { Ok(nx) => nx, Err(_) => $ys }
+        \\            $j = $j + 1
+        \\        }
+        \\        var $acc = 0.0.F32
+        \\        var $k = 0.U64
+        \\        len2 = List.len($ys)
+        \\        while $k < len2 {
+        \\            v = match List.get($ys, $k) { Ok(x) => x, Err(_) => 0.0.F32 }
+        \\            $acc = $acc + v
+        \\            $k = $k + 1
+        \\        }
+        \\        $acc
+        \\    }
+        \\
+        \\    n = {
+        \\        dbg 19.U64
+        \\        19.U64
+        \\    }
+        \\    var $xs64 = List.with_capacity(n)
+        \\    var $xs32 = List.with_capacity(n)
+        \\    var $i = 0.U64
+        \\    while $i < n {
+        \\        s = $i.to_f64() - 9.0.F64
+        \\        $xs64 = List.append($xs64, s * 0.5.F64)
+        \\        $xs32 = List.append($xs32, ($i.to_f32() - 7.0.F32) * 0.25.F32)
+        \\        $i = $i + 1
+        \\    }
+        \\    map_f64($xs64) + map_f32($xs32).to_f64()
+        \\}
+    ;
+
+    var baseline = try compileInspectedProgramWithOptions(allocator, io, .expr, expr_source, &.{}, .{
+        .prove_ranges = true,
+        .inline_mode = .wrappers_and_small,
+        .enable_loop_interchange = false,
+        .enable_loop_vectorize = false,
+        .native_opt_flags = true,
+        .wasm = .skip,
+    });
+    defer baseline.deinit(allocator);
+    try std.testing.expect(!try parsedResourcesHaveErrorDiagnostics(allocator, &baseline.resources));
+
+    var vec_prog = try compileInspectedProgramWithOptions(allocator, io, .expr, expr_source, &.{}, .{
+        .prove_ranges = true,
+        .inline_mode = .wrappers_and_small,
+        .enable_loop_interchange = true,
+        .enable_loop_vectorize = true,
+        .enable_scoped_arenas = true,
+        .sink_pure = true,
+        .native_opt_flags = true,
+        .wasm = .lower,
+    });
+    defer vec_prog.deinit(allocator);
+    try std.testing.expect(!try parsedResourcesHaveErrorDiagnostics(allocator, &vec_prog.resources));
+
+    const vec_store = &vec_prog.lowered.view.store;
+    var saw_simd_load = false;
+    var saw_simd_store = false;
+    var saw_fadd = false;
+    var saw_fsub = false;
+    var saw_fmul = false;
+    var saw_fdiv = false;
+    var saw_fneg = false;
+    var saw_fabs = false;
+    for (0..vec_store.cfStmtCount()) |idx| {
+        const stmt = vec_store.getCFStmt(@fromBackingInt(@as(u32, @intCast(idx))));
+        if (stmt == .assign_low_level) {
+            const op = stmt.assign_low_level.op;
+            if (op == .simd_load_16_unchecked) {
+                saw_simd_load = true;
+            } else if (op == .simd_store_16_in_place_unchecked) {
+                saw_simd_store = true;
+            } else if (op == .simd_fadd) {
+                saw_fadd = true;
+            } else if (op == .simd_fsub) {
+                saw_fsub = true;
+            } else if (op == .simd_fmul) {
+                saw_fmul = true;
+            } else if (op == .simd_fdiv) {
+                saw_fdiv = true;
+            } else if (op == .simd_fneg) {
+                saw_fneg = true;
+            } else if (op == .simd_fabs) {
+                saw_fabs = true;
+            }
+        }
+    }
+    try std.testing.expect(saw_simd_load);
+    try std.testing.expect(saw_simd_store);
+    try std.testing.expect(saw_fadd);
+    try std.testing.expect(saw_fsub);
+    try std.testing.expect(saw_fmul);
+    try std.testing.expect(saw_fdiv);
+    try std.testing.expect(saw_fneg);
+    try std.testing.expect(saw_fabs);
+
+    const runProgram = struct {
+        fn exec(
+            alloc: Allocator,
+            comptime backend_kind: InspectedRun.Backend,
+            lowered: *const LoweredProgram,
+        ) (Error || error{TestUnexpectedResult})![]u8 {
+            const program: InspectedRun.Program = .{
+                .store = &lowered.view.store,
+                .layouts = &lowered.view.layouts,
+                .erased_capture_prefix = 0,
+                .main_proc = lowered.mainProc(),
+                .static_data = lowered.view.static_data,
+                .static_data_value_count = lowered.view.static_data_value_count,
+            };
+            var res = try InspectedRun.run(alloc, backend_kind, program, if (backend_kind == .interpreter) .reject else {});
+            defer res.deinit(alloc);
+            return switch (res.outcome) {
+                .returned => |bytes| try alloc.dupe(u8, bytes),
+                .crashed => return error.TestUnexpectedResult,
+            };
+        }
+    }.exec;
+
+    const expected = try runProgram(allocator, .interpreter, &baseline.lowered);
+    defer allocator.free(expected);
+
+    {
+        const actual = try runProgram(allocator, .interpreter, &vec_prog.lowered);
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+    if (backend.host_lir_codegen_available) {
+        const actual = try runProgram(allocator, .dev, &vec_prog.lowered);
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+    {
+        const actual = try runProgram(allocator, .wasm, &vec_prog.wasm_lowered.?);
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+    if (builtin.target.os.tag != .freestanding) {
+        const actual = try runProgram(allocator, .llvm, &vec_prog.lowered);
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+
+    // Float reduction alone must NOT auto-vectorize (IEEE-754 non-associativity).
+    const red_source =
+        \\{
+        \\    n = {
+        \\        dbg 19.U64
+        \\        19.U64
+        \\    }
+        \\    var $xs = List.with_capacity(n)
+        \\    var $i = 0.U64
+        \\    while $i < n {
+        \\        $xs = List.append($xs, $i.to_f64() * 0.125.F64)
+        \\        $i = $i + 1
+        \\    }
+        \\    var $acc = 0.0.F64
+        \\    var $j = 0.U64
+        \\    len = List.len($xs)
+        \\    while $j < len {
+        \\        v = match List.get($xs, $j) { Ok(x) => x, Err(_) => 0.0.F64 }
+        \\        $acc = $acc + v
+        \\        $j = $j + 1
+        \\    }
+        \\    $acc
+        \\}
+    ;
+    var red_prog = try compileInspectedProgramWithOptions(allocator, io, .expr, red_source, &.{}, .{
+        .prove_ranges = true,
+        .inline_mode = .wrappers_and_small,
+        .enable_loop_interchange = true,
+        .enable_loop_vectorize = true,
+        .enable_scoped_arenas = true,
+        .sink_pure = true,
+        .native_opt_flags = true,
+        .wasm = .skip,
+    });
+    defer red_prog.deinit(allocator);
+    try std.testing.expect(!try parsedResourcesHaveErrorDiagnostics(allocator, &red_prog.resources));
+    const red_store = &red_prog.lowered.view.store;
+    for (0..red_store.cfStmtCount()) |idx| {
+        const stmt = red_store.getCFStmt(@fromBackingInt(@as(u32, @intCast(idx))));
+        if (stmt == .assign_low_level) {
+            try std.testing.expect(stmt.assign_low_level.op != .simd_load_16_unchecked);
+            try std.testing.expect(stmt.assign_low_level.op != .simd_fadd);
+        }
+    }
 }

@@ -6500,6 +6500,13 @@ pub const Interpreter = struct {
             .simd_sum_lanes_wrap,
             .simd_clmul_lo,
             .simd_clmul_hi,
+            .simd_fadd,
+            .simd_fsub,
+            .simd_fmul,
+            .simd_fdiv,
+            .simd_fneg,
+            .simd_fabs,
+            .simd_fsqrt,
             => self.evalSimd(ll),
             // ── Comparison ──
             .num_is_eq => self.numCmpOp(args[0], args[1], arg_layout, .eq),
@@ -7132,6 +7139,8 @@ pub const Interpreter = struct {
             .i32x4 => .i32x4,
             .u64x2 => .u64x2,
             .i64x2 => .i64x2,
+            .f32x4 => .f32x4,
+            .f64x2 => .f64x2,
         };
     }
 

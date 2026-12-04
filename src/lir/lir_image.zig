@@ -118,7 +118,9 @@ pub const MAGIC: u32 = 0x52494c52; // "RLIR" in little-endian bytes.
 ///      (`args_stored_into`).
 /// v91: adds `arena_enter`, `arena_exit`, `AllocStorage`, `CallExtra.pass_arena`,
 ///      `LowLevelExtra.alloc_storage`, and `LirProcSpec` arena metadata.
-pub const FORMAT_VERSION: u32 = 91;
+/// v92: adds `layout.Vector.{f32x4, f64x2}`, `layout.Idx.{f32x4, f64x2}`, and
+///      the 7 float SIMD `LowLevel` ops (`simd_fadd..simd_fsqrt`).
+pub const FORMAT_VERSION: u32 = 92;
 const StaticDataImage = @import("lir_image_static_data.zig").Schema(@This());
 
 /// Public `ImageError` declaration.

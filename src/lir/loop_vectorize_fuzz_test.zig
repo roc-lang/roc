@@ -167,6 +167,58 @@ fn evalScalarBin(op: LowLevel, kind: ElemKind, a_raw: u64, b_raw: u64) InterpErr
     if (op == .num_bitwise_and) return (a & b) & mask;
     if (op == .num_bitwise_or) return (a | b) & mask;
     if (op == .num_bitwise_xor) return (a ^ b) & mask;
+    if (op == .num_float_add) {
+        if (kind == .f32) {
+            const x: f32 = @bitCast(@as(u32, @truncate(a)));
+            const y: f32 = @bitCast(@as(u32, @truncate(b)));
+            return @as(u32, @bitCast(x + y));
+        }
+        if (kind == .f64) {
+            const x: f64 = @bitCast(a);
+            const y: f64 = @bitCast(b);
+            return @bitCast(x + y);
+        }
+        return error.UnsupportedOp;
+    }
+    if (op == .num_float_sub) {
+        if (kind == .f32) {
+            const x: f32 = @bitCast(@as(u32, @truncate(a)));
+            const y: f32 = @bitCast(@as(u32, @truncate(b)));
+            return @as(u32, @bitCast(x - y));
+        }
+        if (kind == .f64) {
+            const x: f64 = @bitCast(a);
+            const y: f64 = @bitCast(b);
+            return @bitCast(x - y);
+        }
+        return error.UnsupportedOp;
+    }
+    if (op == .num_float_mul) {
+        if (kind == .f32) {
+            const x: f32 = @bitCast(@as(u32, @truncate(a)));
+            const y: f32 = @bitCast(@as(u32, @truncate(b)));
+            return @as(u32, @bitCast(x * y));
+        }
+        if (kind == .f64) {
+            const x: f64 = @bitCast(a);
+            const y: f64 = @bitCast(b);
+            return @bitCast(x * y);
+        }
+        return error.UnsupportedOp;
+    }
+    if (op == .num_div_by) {
+        if (kind == .f32) {
+            const x: f32 = @bitCast(@as(u32, @truncate(a)));
+            const y: f32 = @bitCast(@as(u32, @truncate(b)));
+            return @as(u32, @bitCast(x / y));
+        }
+        if (kind == .f64) {
+            const x: f64 = @bitCast(a);
+            const y: f64 = @bitCast(b);
+            return @bitCast(x / y);
+        }
+        return error.UnsupportedOp;
+    }
     if (op == .num_is_lt) {
         return if (kind.isSignedInt())
             (if (signExtend(a, kind) < signExtend(b, kind)) @as(u64, 1) else @as(u64, 0))
@@ -179,6 +231,20 @@ fn evalScalarBin(op: LowLevel, kind: ElemKind, a_raw: u64, b_raw: u64) InterpErr
 fn evalScalarUn(op: LowLevel, kind: ElemKind, a_raw: u64) InterpError!u64 {
     const mask = elemBitMask(kind);
     const a = a_raw & mask;
+    if (kind == .f32) {
+        const x: f32 = @bitCast(@as(u32, @truncate(a)));
+        if (op == .num_negate) return @as(u32, @bitCast(-x));
+        if (op == .num_abs) return @as(u32, @bitCast(@abs(x)));
+        if (op == .num_sqrt) return @as(u32, @bitCast(@sqrt(x)));
+        return error.UnsupportedOp;
+    }
+    if (kind == .f64) {
+        const x: f64 = @bitCast(a);
+        if (op == .num_negate) return @bitCast(-x);
+        if (op == .num_abs) return @bitCast(@abs(x));
+        if (op == .num_sqrt) return @bitCast(@sqrt(x));
+        return error.UnsupportedOp;
+    }
     if (op == .num_bitwise_not) return (~a) & mask;
     if (op == .num_negate) return (0 -% a) & mask;
     if (op == .num_abs) {
@@ -205,17 +271,24 @@ fn vectorElemKind(layouts: *const layout_mod.Store, idx: layout_mod.Idx) ?ElemKi
         .i32x4 => .i32,
         .u64x2 => .u64,
         .i64x2 => .i64,
+        .f32x4 => .f32,
+        .f64x2 => .f64,
     };
 }
 
 /// Evaluates binary 128-bit SIMD ops while strictly enforcing the exact cross-backend
-/// support matrix (LLVM + Dev x86_64/AArch64 + Wasm).
+/// support matrix (Native + LLVM + Dev x86_64/AArch64 + Wasm).
 fn evalSimdBin(op: LowLevel, kind: ElemKind, va: [16]u8, vb: [16]u8) InterpError![16]u8 {
     if (op == .simd_mul_wrap) {
         switch (kind) {
             .u16, .i16, .u32, .i32 => {},
             .u8, .i8, .u64, .i64, .f32, .f64 => return error.UnsupportedBackendSimdOp,
         }
+    }
+    if (op == .simd_fadd or op == .simd_fsub or op == .simd_fmul or op == .simd_fdiv) {
+        if (!kind.isFloat()) return error.UnsupportedBackendSimdOp;
+    } else if (kind.isFloat()) {
+        return error.UnsupportedBackendSimdOp;
     }
     const lanes: usize = kind.lanes();
     const eb: usize = kind.elemBytes();
@@ -241,6 +314,14 @@ fn evalSimdBin(op: LowLevel, kind: ElemKind, va: [16]u8, vb: [16]u8) InterpError
                 (if (signExtend(la, kind) > signExtend(lb, kind)) elemBitMask(kind) else @as(u64, 0))
             else
                 (if (la > lb) elemBitMask(kind) else @as(u64, 0))
+        else if (op == .simd_fadd)
+            try evalScalarBin(.num_float_add, kind, la, lb)
+        else if (op == .simd_fsub)
+            try evalScalarBin(.num_float_sub, kind, la, lb)
+        else if (op == .simd_fmul)
+            try evalScalarBin(.num_float_mul, kind, la, lb)
+        else if (op == .simd_fdiv)
+            try evalScalarBin(.num_div_by, kind, la, lb)
         else
             return error.UnsupportedOp;
         writeLaneBits(&out, off, kind, res);
@@ -252,6 +333,11 @@ fn evalSimdBin(op: LowLevel, kind: ElemKind, va: [16]u8, vb: [16]u8) InterpError
 /// support matrix (rejects unsigned `simd_abs_wrap`, `i64x2` `simd_abs_wrap`,
 /// and unsigned `simd_neg_wrap`).
 fn evalSimdUn(op: LowLevel, kind: ElemKind, va: [16]u8) InterpError![16]u8 {
+    if (op == .simd_fneg or op == .simd_fabs or op == .simd_fsqrt) {
+        if (!kind.isFloat()) return error.UnsupportedBackendSimdOp;
+    } else if (kind.isFloat()) {
+        return error.UnsupportedBackendSimdOp;
+    }
     if (op == .simd_neg_wrap and !kind.isSignedInt()) {
         return error.UnsupportedBackendSimdOp;
     }
@@ -275,7 +361,14 @@ fn evalSimdUn(op: LowLevel, kind: ElemKind, va: [16]u8) InterpError![16]u8 {
         else if (op == .simd_abs_wrap) blk: {
             const s = signExtend(la, kind);
             break :blk if (s < 0) (0 -% la) & mask else la;
-        } else return error.UnsupportedOp;
+        } else if (op == .simd_fneg)
+            try evalScalarUn(.num_negate, kind, la)
+        else if (op == .simd_fabs)
+            try evalScalarUn(.num_abs, kind, la)
+        else if (op == .simd_fsqrt)
+            try evalScalarUn(.num_sqrt, kind, la)
+        else
+            return error.UnsupportedOp;
         writeLaneBits(&out, off, kind, res);
     }
     return out;
@@ -500,7 +593,8 @@ fn evalProc(
                     env[@backingInt(ll.target)] = .{ .scalar = mask_out };
                     simd_ops += 1;
                 } else if (ll.op == .simd_add_wrap or ll.op == .simd_sub_wrap or ll.op == .simd_mul_wrap or
-                    ll.op == .simd_and or ll.op == .simd_or or ll.op == .simd_xor or ll.op == .simd_gt_lanes)
+                    ll.op == .simd_and or ll.op == .simd_or or ll.op == .simd_xor or ll.op == .simd_gt_lanes or
+                    ll.op == .simd_fadd or ll.op == .simd_fsub or ll.op == .simd_fmul or ll.op == .simd_fdiv)
                 {
                     const va = env[@backingInt(GuardedList.at(args, 0))];
                     const vb = env[@backingInt(GuardedList.at(args, 1))];
@@ -508,7 +602,9 @@ fn evalProc(
                     const ek = vectorElemKind(layouts, store.getLocal(ll.target).layout_idx) orelse return error.InvalidLayout;
                     env[@backingInt(ll.target)] = .{ .vec128 = try evalSimdBin(ll.op, ek, va.vec128, vb.vec128) };
                     simd_ops += 1;
-                } else if (ll.op == .simd_not or ll.op == .simd_neg_wrap or ll.op == .simd_abs_wrap) {
+                } else if (ll.op == .simd_not or ll.op == .simd_neg_wrap or ll.op == .simd_abs_wrap or
+                    ll.op == .simd_fneg or ll.op == .simd_fabs or ll.op == .simd_fsqrt)
+                {
                     const va = env[@backingInt(GuardedList.at(args, 0))];
                     if (va != .vec128) return error.InvalidLayout;
                     const ek = vectorElemKind(layouts, store.getLocal(ll.target).layout_idx) orelse return error.InvalidLayout;
@@ -960,7 +1056,20 @@ fn buildLoop(allocator: Allocator, spec: LoopSpec) Allocator.Error!BuiltLoop {
                 .lit => |bits| {
                     op_a0[k] = inv_arg;
                     op_a1[k] = inv_arg;
-                    op_stmt[k] = try addIntLit(&store, op_target[k], @bitCast(bits), scalar_lay, body);
+                    op_stmt[k] = if (scalar_lay == .f32)
+                        try store.addCFStmt(.{ .assign_literal = .{
+                            .target = op_target[k],
+                            .value = .{ .f32_literal = @bitCast(@as(u32, @truncate(bits))) },
+                            .next = body,
+                        } }, origin)
+                    else if (scalar_lay == .f64)
+                        try store.addCFStmt(.{ .assign_literal = .{
+                            .target = op_target[k],
+                            .value = .{ .f64_literal = @bitCast(bits) },
+                            .next = body,
+                        } }, origin)
+                    else
+                        try addIntLit(&store, op_target[k], @bitCast(bits), scalar_lay, body);
                     body = op_stmt[k];
                 },
                 .copy => |src| {
@@ -1517,6 +1626,15 @@ fn pickRedOp(rng: std.Random) ReductionOp {
 }
 
 fn pickPureBinOp(rng: std.Random, ek: ElemKind, friendly: bool) LowLevel {
+    if (ek.isFloat()) {
+        const float_ops = [_]LowLevel{
+            .num_float_add,
+            .num_float_sub,
+            .num_float_mul,
+            .num_div_by,
+        };
+        return float_ops[rng.intRangeLessThan(usize, 0, float_ops.len)];
+    }
     const ops = [_]LowLevel{
         .num_int_add_wrap,
         .num_int_sub_wrap,
@@ -1536,6 +1654,10 @@ fn pickPureBinOp(rng: std.Random, ek: ElemKind, friendly: bool) LowLevel {
 }
 
 fn pickPureUnOp(rng: std.Random, ek: ElemKind, friendly: bool) LowLevel {
+    if (ek.isFloat()) {
+        const float_ops = [_]LowLevel{ .num_negate, .num_abs, .num_sqrt };
+        return float_ops[rng.intRangeLessThan(usize, 0, float_ops.len)];
+    }
     const ops = [_]LowLevel{ .num_bitwise_not, .num_negate, .num_abs };
     const op = ops[rng.intRangeLessThan(usize, 0, ops.len)];
     if (friendly) {
@@ -1595,7 +1717,10 @@ fn randomSpec(rng: std.Random, friendly: bool, variant: ?Variant) LoopSpec {
     };
 
     const all_kinds = [_]ElemKind{ .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64 };
-    const ek: ElemKind = if (!friendly)
+    const map_kinds = [_]ElemKind{ .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .f32, .f64 };
+    const ek: ElemKind = if (mode.store and mode.reds == 0)
+        map_kinds[rng.intRangeLessThan(usize, 0, map_kinds.len)]
+    else if (!friendly)
         all_kinds[rng.intRangeLessThan(usize, 0, all_kinds.len)]
     else if (mode.store)
         all_kinds[rng.intRangeLessThan(usize, 0, 2)]

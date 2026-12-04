@@ -883,9 +883,10 @@ fn placementWasm(arena: std.mem.Allocator, store: *const Store, idx: Idx, ctx: C
                 if (ctx == .ret) return .indirect;
                 const kind = dlay.getScalar().getVector();
                 const width = kind.laneBits() / 8;
+                const lane_class: RegClass = if (kind.isFloat()) .float else .integer;
                 const pieces = try arena.alloc(RegPiece, kind.laneCount());
                 for (pieces, 0..) |*piece, lane| {
-                    piece.* = .{ .class = .integer, .offset = @intCast(lane * width), .size = width };
+                    piece.* = .{ .class = lane_class, .offset = @intCast(lane * width), .size = width };
                 }
                 return .{ .registers = .{ .pieces = pieces } };
             }

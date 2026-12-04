@@ -211,7 +211,7 @@ pub const ShiftBinOperands = struct { dst: VReg, lhs: VReg, rhs: VReg, shift: u6
 /// Shared operand payload for branchless Roc small-Str queries on word 2.
 pub const SmallStrOperands = struct { dst: VReg, word2: VReg };
 
-/// Unary 128-bit integer SIMD operation kind.
+/// Unary 128-bit integer or float SIMD operation kind.
 pub const SimdUnaryOp = enum(u8) {
     neg_wrap,
     abs_wrap,
@@ -220,9 +220,12 @@ pub const SimdUnaryOp = enum(u8) {
     widen_lo,
     widen_hi,
     pairwise_add_widen,
+    fneg,
+    fabs,
+    fsqrt,
 };
 
-/// Binary 128-bit integer SIMD operation kind.
+/// Binary 128-bit integer or float SIMD operation kind.
 pub const SimdBinaryOp = enum(u8) {
     add_wrap,
     sub_wrap,
@@ -255,6 +258,10 @@ pub const SimdBinaryOp = enum(u8) {
     table_lookup,
     clmul_lo,
     clmul_hi,
+    fadd,
+    fsub,
+    fmul,
+    fdiv,
 };
 
 /// Lane-wise shift kind for 128-bit integer SIMD vectors.
@@ -1054,6 +1061,10 @@ pub const Inst = union(enum) {
                     .eq_lanes,
                     .interleave_lo,
                     .interleave_hi,
+                    .fadd,
+                    .fsub,
+                    .fmul,
+                    .fdiv,
                     => false,
                     .min,
                     .max,

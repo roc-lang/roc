@@ -2467,6 +2467,8 @@ pub const Builder = struct {
             .i32x4 => .i32x4,
             .u64x2 => .u64x2,
             .i64x2 => .i64x2,
+            .f32x4 => .f32x4,
+            .f64x2 => .f64x2,
         };
     }
 
@@ -2548,6 +2550,13 @@ pub const Builder = struct {
         simd_clmul_lo = @backingInt(LIR.LowLevel.simd_clmul_lo),
         simd_clmul_hi = @backingInt(LIR.LowLevel.simd_clmul_hi),
         simd_store_16_in_place_unchecked = @backingInt(LIR.LowLevel.simd_store_16_in_place_unchecked),
+        simd_fadd = @backingInt(LIR.LowLevel.simd_fadd),
+        simd_fsub = @backingInt(LIR.LowLevel.simd_fsub),
+        simd_fmul = @backingInt(LIR.LowLevel.simd_fmul),
+        simd_fdiv = @backingInt(LIR.LowLevel.simd_fdiv),
+        simd_fneg = @backingInt(LIR.LowLevel.simd_fneg),
+        simd_fabs = @backingInt(LIR.LowLevel.simd_fabs),
+        simd_fsqrt = @backingInt(LIR.LowLevel.simd_fsqrt),
     };
 
     fn tryNarrowSimdOp(op: LIR.LowLevel) ?SimdLowLevel {
@@ -2738,6 +2747,9 @@ pub const Builder = struct {
             .simd_widen_lo,
             .simd_widen_hi,
             .simd_pairwise_add_widen,
+            .simd_fneg,
+            .simd_fabs,
+            .simd_fsqrt,
             => {
                 const vec_local = GuardedList.at(args, 0);
                 const src_kind = self.simdKindForLayout(self.store.getLocal(vec_local).layout_idx) orelse return error.UnsupportedStmt;
@@ -2756,8 +2768,14 @@ pub const Builder = struct {
                     .widen_lo
                 else if (simd_op == .simd_widen_hi)
                     .widen_hi
+                else if (simd_op == .simd_pairwise_add_widen)
+                    .pairwise_add_widen
+                else if (simd_op == .simd_fneg)
+                    .fneg
+                else if (simd_op == .simd_fabs)
+                    .fabs
                 else
-                    .pairwise_add_widen;
+                    .fsqrt;
                 try self.func.appendInst(block, .{ .vunop = .{ .op = uop, .dst = dst, .src = src_vr, .kind = src_kind, .dst_kind = dst_kind } });
                 return block;
             },
@@ -3018,6 +3036,10 @@ pub const Builder = struct {
             .simd_sad,
             .simd_narrow_wrap,
             .simd_narrow_sat,
+            .simd_fadd,
+            .simd_fsub,
+            .simd_fmul,
+            .simd_fdiv,
             => {
                 const lhs_local = GuardedList.at(args, 0);
                 const src_kind = self.simdKindForLayout(self.store.getLocal(lhs_local).layout_idx) orelse return error.UnsupportedStmt;
@@ -3075,8 +3097,16 @@ pub const Builder = struct {
                     .sad
                 else if (simd_op == .simd_narrow_wrap)
                     .narrow_wrap
+                else if (simd_op == .simd_narrow_sat)
+                    .narrow_sat
+                else if (simd_op == .simd_fadd)
+                    .fadd
+                else if (simd_op == .simd_fsub)
+                    .fsub
+                else if (simd_op == .simd_fmul)
+                    .fmul
                 else
-                    .narrow_sat;
+                    .fdiv;
                 try self.func.appendInst(block, .{ .vbinop = .{ .op = bop, .dst = dst, .lhs = lhs_vr, .rhs = rhs_vr, .kind = src_kind, .dst_kind = dst_kind } });
                 return block;
             },

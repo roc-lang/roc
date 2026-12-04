@@ -72,7 +72,26 @@ pub const Plan = struct {
                 .zst => {},
                 .scalar => {
                     switch (value.getScalar().tag) {
-                        .int, .vector => {},
+                        .int => {},
+                        .vector => switch (value.getScalar().getVector()) {
+                            .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => {},
+                            .f32x4 => {
+                                for (0..4) |lane| {
+                                    try self.floats.append(self.allocator, .{
+                                        .packed_offset = self.packed_width + @as(u32, @intCast(lane * 4)),
+                                        .precision = .f32,
+                                    });
+                                }
+                            },
+                            .f64x2 => {
+                                for (0..2) |lane| {
+                                    try self.floats.append(self.allocator, .{
+                                        .packed_offset = self.packed_width + @as(u32, @intCast(lane * 8)),
+                                        .precision = .f64,
+                                    });
+                                }
+                            },
+                        },
                         .frac => switch (value.getScalar().getFrac()) {
                             .f32 => try self.floats.append(self.allocator, .{ .packed_offset = self.packed_width, .precision = .f32 }),
                             .f64 => try self.floats.append(self.allocator, .{ .packed_offset = self.packed_width, .precision = .f64 }),
