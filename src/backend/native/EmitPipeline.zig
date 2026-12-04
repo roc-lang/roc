@@ -3090,10 +3090,10 @@ fn emitAArch64(
                 },
                 .add_wrap128, .sub_wrap128 => |i| {
                     const is_add = inst == .add_wrap128;
-                    const alo = try loadVReg.load(&buf, allocator, plan, i.a_lo, ip0, spill_base_slots);
+                    const a_lo = try loadVReg.load(&buf, allocator, plan, i.a_lo, ip0, spill_base_slots);
                     const blo = try loadVReg.load(&buf, allocator, plan, i.b_lo, ip1, spill_base_slots);
                     const dlo = loadVReg.dstReg(plan, i.dst_lo, ip0);
-                    try a64Emit32(&buf, allocator, if (is_add) a64_enc.addsReg(1, blo, alo, dlo) else a64_enc.subsReg(1, blo, alo, dlo));
+                    try a64Emit32(&buf, allocator, if (is_add) a64_enc.addsReg(1, blo, a_lo, dlo) else a64_enc.subsReg(1, blo, a_lo, dlo));
                     try loadVReg.commitDst(&buf, allocator, plan, i.dst_lo, dlo, spill_base_slots);
 
                     const ahi = try loadVReg.load(&buf, allocator, plan, i.a_hi, ip0, spill_base_slots);
@@ -3105,10 +3105,10 @@ fn emitAArch64(
                 // Z3-proven 128-bit checked add/sub: ADDS/SUBS lo + ADCS/SBCS hi + B.{VS,CS,CC}
                 .sadd_trap128, .uadd_trap128, .ssub_trap128, .usub_trap128 => |i| {
                     const is_add = inst == .sadd_trap128 or inst == .uadd_trap128;
-                    const alo = try loadVReg.load(&buf, allocator, plan, i.a_lo, ip0, spill_base_slots);
+                    const a_lo = try loadVReg.load(&buf, allocator, plan, i.a_lo, ip0, spill_base_slots);
                     const blo = try loadVReg.load(&buf, allocator, plan, i.b_lo, ip1, spill_base_slots);
                     const dlo = loadVReg.dstReg(plan, i.dst_lo, ip0);
-                    try a64Emit32(&buf, allocator, if (is_add) a64_enc.addsReg(1, blo, alo, dlo) else a64_enc.subsReg(1, blo, alo, dlo));
+                    try a64Emit32(&buf, allocator, if (is_add) a64_enc.addsReg(1, blo, a_lo, dlo) else a64_enc.subsReg(1, blo, a_lo, dlo));
                     try loadVReg.commitDst(&buf, allocator, plan, i.dst_lo, dlo, spill_base_slots);
 
                     const ahi = try loadVReg.load(&buf, allocator, plan, i.a_hi, ip0, spill_base_slots);
@@ -3128,9 +3128,9 @@ fn emitAArch64(
                 .cmp128 => |i| {
                     const dr = loadVReg.dstReg(plan, i.dst, ip0);
                     if (i.cond == .eq or i.cond == .ne) {
-                        const alo = try loadVReg.load(&buf, allocator, plan, i.a_lo, ip0, spill_base_slots);
+                        const a_lo = try loadVReg.load(&buf, allocator, plan, i.a_lo, ip0, spill_base_slots);
                         const blo = try loadVReg.load(&buf, allocator, plan, i.b_lo, ip1, spill_base_slots);
-                        try a64Emit32(&buf, allocator, a64_enc.eorReg(1, blo, alo, dr));
+                        try a64Emit32(&buf, allocator, a64_enc.eorReg(1, blo, a_lo, dr));
                         if (dr == ip0) try loadVReg.commitDst(&buf, allocator, plan, i.dst, dr, spill_base_slots);
 
                         const ahi = try loadVReg.load(&buf, allocator, plan, i.a_hi, ip0, spill_base_slots);
@@ -3153,9 +3153,9 @@ fn emitAArch64(
                         const b_lo_vr = if (swap) i.a_lo else i.b_lo;
                         const b_hi_vr = if (swap) i.a_hi else i.b_hi;
 
-                        const alo = try loadVReg.load(&buf, allocator, plan, a_lo_vr, ip0, spill_base_slots);
+                        const a_lo = try loadVReg.load(&buf, allocator, plan, a_lo_vr, ip0, spill_base_slots);
                         const blo = try loadVReg.load(&buf, allocator, plan, b_lo_vr, ip1, spill_base_slots);
-                        try a64Emit32(&buf, allocator, a64_enc.subsReg(1, blo, alo, 31));
+                        try a64Emit32(&buf, allocator, a64_enc.subsReg(1, blo, a_lo, 31));
                         const ahi = try loadVReg.load(&buf, allocator, plan, a_hi_vr, ip0, spill_base_slots);
                         const bhi = try loadVReg.load(&buf, allocator, plan, b_hi_vr, ip1, spill_base_slots);
                         try a64Emit32(&buf, allocator, a64_enc.sbcsReg(1, bhi, ahi, 31));
@@ -6285,14 +6285,14 @@ fn emitX86_64(
 
                         if (plan.locationOf(a_lo_vr) == .spill and plan.locationOf(b_lo_vr) == .spill) {
                             try x64Push(&buf, allocator, x64_enc.pushReg(0));
-                            const alo = try getReg.load(&buf, allocator, plan, a_lo_vr, scratch, saved_count);
+                            const a_lo = try getReg.load(&buf, allocator, plan, a_lo_vr, scratch, saved_count);
                             const blo = try getReg.load(&buf, allocator, plan, b_lo_vr, 0, saved_count);
-                            try x64Push(&buf, allocator, x64_enc.cmpRR(alo, blo));
+                            try x64Push(&buf, allocator, x64_enc.cmpRR(a_lo, blo));
                             try x64Push(&buf, allocator, x64_enc.popReg(0)); // POP preserves CF!
                         } else {
-                            const alo = try getReg.load(&buf, allocator, plan, a_lo_vr, scratch, saved_count);
+                            const a_lo = try getReg.load(&buf, allocator, plan, a_lo_vr, scratch, saved_count);
                             const blo = try getReg.load(&buf, allocator, plan, b_lo_vr, scratch, saved_count);
-                            try x64Push(&buf, allocator, x64_enc.cmpRR(alo, blo));
+                            try x64Push(&buf, allocator, x64_enc.cmpRR(a_lo, blo));
                         }
 
                         const ahi = try getReg.load(&buf, allocator, plan, a_hi_vr, scratch, saved_count);
@@ -8416,14 +8416,14 @@ fn emitRiscv64(
                 },
                 // Z3-proven `riscv64.sadd_trap128`
                 .sadd_trap128 => |i| {
-                    const alo = regOf.r(plan, i.a_lo, t5);
+                    const a_lo = regOf.r(plan, i.a_lo, t5);
                     const blo = regOf.r(plan, i.b_lo, t6);
                     const dlo = regOf.r(plan, i.dst_lo, t5);
                     const ahi = regOf.r(plan, i.a_hi, t5);
                     const bhi = regOf.r(plan, i.b_hi, t6);
                     const dhi = regOf.r(plan, i.dst_hi, t5);
-                    try a64Emit32(&buf, allocator, rv64_enc.add(blo, alo, dlo));
-                    try a64Emit32(&buf, allocator, rv64_enc.sltu(alo, dlo, t5));
+                    try a64Emit32(&buf, allocator, rv64_enc.add(blo, a_lo, dlo));
+                    try a64Emit32(&buf, allocator, rv64_enc.sltu(a_lo, dlo, t5));
                     try a64Emit32(&buf, allocator, rv64_enc.add(bhi, ahi, dhi));
                     try a64Emit32(&buf, allocator, rv64_enc.add(t5, dhi, dhi));
                     try a64Emit32(&buf, allocator, rv64_enc.xorReg(bhi, ahi, t5));

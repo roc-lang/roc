@@ -120,7 +120,24 @@ fn unwrapTrivialRcChild(
                 }
                 cur = child_key;
             },
-            else => break,
+            .noop,
+            .str_incref,
+            .str_decref,
+            .str_free,
+            .list_incref,
+            .list_decref,
+            .list_free,
+            .list_decref_queued,
+            .list_free_queued,
+            .box_incref,
+            .box_decref,
+            .box_free,
+            .box_decref_queued,
+            .box_free_queued,
+            .erased_callable_incref,
+            .erased_callable_decref,
+            .erased_callable_free,
+            => break,
         }
     }
     return .{ .key = cur, .offset = off, .needs_zero_x1 = needs_zero_x1 };

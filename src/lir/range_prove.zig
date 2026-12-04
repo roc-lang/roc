@@ -265,7 +265,7 @@ const SummaryScratch = struct {
     alias_src: collections.DenseMap(LocalId, LocalId),
     join_stmts: std.ArrayList(CFStmtId) = .empty,
     counted_exit_stmts: collections.DenseMap(CFStmtId, CountedExit),
-    ework: std.ArrayList(CFStmtId) = .empty,
+    exit_work: std.ArrayList(CFStmtId) = .empty,
     eseen: collections.DenseMap(CFStmtId, void),
 
     fn init(allocator: Allocator) SummaryScratch {
@@ -304,7 +304,7 @@ const SummaryScratch = struct {
         self.alias_src.deinit();
         self.join_stmts.deinit(allocator);
         self.counted_exit_stmts.deinit();
-        self.ework.deinit(allocator);
+        self.exit_work.deinit(allocator);
         self.eseen.deinit();
     }
 
@@ -325,7 +325,7 @@ const SummaryScratch = struct {
         self.alias_src.clearRetainingCapacity();
         self.join_stmts.clearRetainingCapacity();
         self.counted_exit_stmts.clearRetainingCapacity();
-        self.ework.clearRetainingCapacity();
+        self.exit_work.clearRetainingCapacity();
         self.eseen.clearRetainingCapacity();
     }
 };
@@ -825,18 +825,18 @@ fn summarizeProc(
     for (join_stmts.items) |jsid| {
         const j = store.getCFStmtImmediate(jsid).join;
         if (try detectCountedAppendLoop(store, layouts, j, stmts, lit_val, empty_list, def_count, alias_src, scalar_origin, allocator)) |ce| {
-            const ework = &scratch.ework;
+            const exit_work = &scratch.exit_work;
             const eseen = &scratch.eseen;
-            ework.clearRetainingCapacity();
+            exit_work.clearRetainingCapacity();
             eseen.clearRetainingCapacity();
-            try ework.append(allocator, ce.exit_stmt);
-            while (ework.pop()) |esid| {
+            try exit_work.append(allocator, ce.exit_stmt);
+            while (exit_work.pop()) |esid| {
                 if ((try eseen.getOrPut(esid)).found_existing) continue;
                 try counted_exit_stmts.put(esid, .{ .lp = ce.lp, .origin = ce.origin });
                 switch (store.getCFStmtImmediate(esid).*) {
                     .ret, .jump, .join, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .crash, .runtime_error, .comptime_exhaustiveness_failed, .expect_err => {},
                     inline .assign_ref, .set_local, .assign_literal, .assign_low_level, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .init_uninitialized, .incref, .decref, .decref_if_initialized, .free, .debug, .expect, .dyn => |s| {
-                        try ework.append(allocator, s.next);
+                        try exit_work.append(allocator, s.next);
                     },
                 }
             }
@@ -9447,7 +9447,7 @@ const Pass = struct {
                 p.thread_has_tag_set.clearRetainingCapacity();
                 p.thread_def_cnt.clearRetainingCapacity();
                 p.thread_set_stmts.clearRetainingCapacity();
-                const lits = &p.thread_lit_locals;
+                const lit_map = &p.thread_lit_locals;
                 const tags = &p.thread_tag_locals;
                 const const_sets = &p.thread_has_const_set;
                 const tag_sets = &p.thread_has_tag_set;
@@ -9461,8 +9461,8 @@ const Pass = struct {
                             const c = (def_cnt.get(s.target) orelse 0) + 1;
                             try def_cnt.put(s.target, c);
                             switch (s.value) {
-                                .i64_literal => |lit| try lits.put(s.target, lit.value),
-                                .i128_literal => |lit_id| try lits.put(s.target, p.store.stmtRow(lit_id).value),
+                                .i64_literal => |lit| try lit_map.put(s.target, lit.value),
+                                .i128_literal => |lit_id| try lit_map.put(s.target, p.store.stmtRow(lit_id).value),
                                 .f64_literal, .f32_literal, .dec_literal, .str_literal, .static_data, .bytes_literal, .proc_ref => {},
                             }
                         },
@@ -9471,7 +9471,7 @@ const Pass = struct {
                             try def_cnt.put(s.target, c);
                             try tags.put(s.target, {});
                             if (p.localLayout(s.target) == .bool and s.payload == null) {
-                                try lits.put(s.target, s.discriminant);
+                                try lit_map.put(s.target, s.discriminant);
                             }
                         },
                         .set_local => |s| {
@@ -9501,16 +9501,16 @@ const Pass = struct {
                         .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .jump, .ret, .crash, .runtime_error, .comptime_exhaustiveness_failed, .debug, .expect, .expect_err, .incref, .decref, .decref_if_initialized, .free => {},
                     }
                 }
-                // Drop multi-defined locals from `lits` / `tags`.
+                // Drop multi-defined locals from `lit_map` / `tags`.
                 var def_it = def_cnt.iterator();
                 while (def_it.next()) |kv| {
                     if (kv.value_ptr.* > 1) {
-                        _ = lits.remove(kv.key_ptr.*);
+                        _ = lit_map.remove(kv.key_ptr.*);
                         _ = tags.remove(kv.key_ptr.*);
                     }
                 }
                 for (set_stmts.items) |sl| {
-                    if (lits.contains(sl.value)) try const_sets.put(sl.target, {});
+                    if (lit_map.contains(sl.value)) try const_sets.put(sl.target, {});
                     if (tags.contains(sl.value)) try tag_sets.put(sl.target, {});
                 }
                 ready.* = true;

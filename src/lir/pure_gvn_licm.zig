@@ -6599,13 +6599,13 @@ fn runPostArcScalarPipelineProc(
     if (fs_dce_rw > 0) {
         total_rewrites += try foldPostArcProvenUniqueProc(store, layouts, proc_id, allocator);
     }
-    const thr_rw = try threadLoopExitBoundsCheckProc(store, layouts, proc_id, allocator);
-    total_rewrites += thr_rw;
-    if (thr_rw > 0) {
+    const thread_rw = try threadLoopExitBoundsCheckProc(store, layouts, proc_id, allocator);
+    total_rewrites += thread_rw;
+    if (thread_rw > 0) {
         total_rewrites += try elimFlowSensitiveDeadPureScalarsProc(store, layouts, proc_id, allocator);
     }
     total_rewrites += try sinkPureStrBytePastJoinProc(store, layouts, proc_id, allocator);
-    if (spec_rw > 0 or sroa_sfwd_rw > 0 or coll_rw > 0 or tail_rewrites > 0 or fwd_rw > 0 or hlg_rw > 0 or fs_dce_rw > 0 or thr_rw > 0) {
+    if (spec_rw > 0 or sroa_sfwd_rw > 0 or coll_rw > 0 or tail_rewrites > 0 or fwd_rw > 0 or hlg_rw > 0 or fs_dce_rw > 0 or thread_rw > 0) {
         total_rewrites += try elimDeadPureScalarCyclesProc(store, layouts, proc_id, allocator);
     }
     try eliminateRedundantListReserves(store, proc_id, allocator);

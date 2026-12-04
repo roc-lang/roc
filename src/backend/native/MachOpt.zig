@@ -2164,12 +2164,12 @@ fn foldAndPropagate(
                     }
                 },
                 .cmp128 => |i| {
-                    const alo = constOf(const_val, i.a_lo);
+                    const a_lo_val = constOf(const_val, i.a_lo);
                     const ahi = constOf(const_val, i.a_hi);
                     const blo = constOf(const_val, i.b_lo);
                     const bhi = constOf(const_val, i.b_hi);
-                    if (alo != null and ahi != null and blo != null and bhi != null) {
-                        const au: u128 = @as(u128, @as(u64, @bitCast(alo.?))) | (@as(u128, @as(u64, @bitCast(ahi.?))) << 64);
+                    if (a_lo_val != null and ahi != null and blo != null and bhi != null) {
+                        const au: u128 = @as(u128, @as(u64, @bitCast(a_lo_val.?))) | (@as(u128, @as(u64, @bitCast(ahi.?))) << 64);
                         const bu: u128 = @as(u128, @as(u64, @bitCast(blo.?))) | (@as(u128, @as(u64, @bitCast(bhi.?))) << 64);
                         const as_: i128 = @bitCast(au);
                         const bs_: i128 = @bitCast(bu);
@@ -13047,7 +13047,7 @@ fn factorSha256Maj(allocator: Allocator, func: *MachIR.Func) Allocator.Error!voi
         const blk = &func.blocks.items[bid.index()];
         if (blk.insts.items.len < 5) continue;
 
-        var ands: [24]AndRec = undefined;
+        var and_recs: [24]AndRec = undefined;
         var and_cnt: usize = 0;
         var xors: [16]XorRec = undefined;
         var xor_cnt: usize = 0;
@@ -13097,9 +13097,9 @@ fn factorSha256Maj(allocator: Allocator, func: *MachIR.Func) Allocator.Error!voi
                 };
                 for (pairs) |pr| {
                     const xr = findXor(xors[0..xor_cnt], pr.x_vr) orelse continue;
-                    const p3 = findAnd(ands[0..and_cnt], pr.a_vr) orelse continue;
-                    const p1 = findAnd(ands[0..and_cnt], xr.x) orelse continue;
-                    const p2 = findAnd(ands[0..and_cnt], xr.y) orelse continue;
+                    const p3 = findAnd(and_recs[0..and_cnt], pr.a_vr) orelse continue;
+                    const p1 = findAnd(and_recs[0..and_cnt], xr.x) orelse continue;
+                    const p2 = findAnd(and_recs[0..and_cnt], xr.y) orelse continue;
                     const sh = shareOne(p1, p2) orelse continue;
                     const matches_p3 = (p3.a == sh.o1 and p3.b == sh.o2) or (p3.a == sh.o2 and p3.b == sh.o1);
                     if (matches_p3 and sh.common != sh.o1 and sh.common != sh.o2) {
@@ -13121,7 +13121,7 @@ fn factorSha256Maj(allocator: Allocator, func: *MachIR.Func) Allocator.Error!voi
             const ops = inst.operands();
             if (ops.def_count > 0) {
                 var wi: usize = 0;
-                for (ands[0..and_cnt]) |ar| {
+                for (and_recs[0..and_cnt]) |ar| {
                     var clob = false;
                     for (ops.defSlice()) |d| {
                         if (d == ar.dst or d == ar.a or d == ar.b) {
@@ -13130,7 +13130,7 @@ fn factorSha256Maj(allocator: Allocator, func: *MachIR.Func) Allocator.Error!voi
                         }
                     }
                     if (!clob) {
-                        ands[wi] = ar;
+                        and_recs[wi] = ar;
                         wi += 1;
                     }
                 }
@@ -13152,8 +13152,8 @@ fn factorSha256Maj(allocator: Allocator, func: *MachIR.Func) Allocator.Error!voi
                 xor_cnt = wi;
             }
             if (!rewritten) {
-                if (inst == .bit_and and inst.bit_and.dst != inst.bit_and.lhs and inst.bit_and.dst != inst.bit_and.rhs and and_cnt < ands.len) {
-                    ands[and_cnt] = .{ .dst = inst.bit_and.dst, .a = inst.bit_and.lhs, .b = inst.bit_and.rhs };
+                if (inst == .bit_and and inst.bit_and.dst != inst.bit_and.lhs and inst.bit_and.dst != inst.bit_and.rhs and and_cnt < and_recs.len) {
+                    and_recs[and_cnt] = .{ .dst = inst.bit_and.dst, .a = inst.bit_and.lhs, .b = inst.bit_and.rhs };
                     and_cnt += 1;
                 } else if (inst == .bit_xor and inst.bit_xor.dst != inst.bit_xor.lhs and inst.bit_xor.dst != inst.bit_xor.rhs and xor_cnt < xors.len) {
                     xors[xor_cnt] = .{ .dst = inst.bit_xor.dst, .x = inst.bit_xor.lhs, .y = inst.bit_xor.rhs };

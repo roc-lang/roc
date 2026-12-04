@@ -2940,14 +2940,14 @@ fn foldDiamondsToSelect(allocator: Allocator, func: *WasmIR.Func) Allocator.Erro
         // Form A (Z3 W16 + W26): `block void; <cond_1..3>; if void { ...; br 1 } else { ...; br 1 } end; [unreachable|br;] end`
         if (src[i] == .block and src[i].block == .void) {
             var matched_block = false;
-            for ([_]usize{ 1, 2, 3 }) |clen| {
-                if (i + 1 + clen >= src.len) break;
-                const cond_slice = src[i + 1 .. i + 1 + clen];
-                if (matchPureCondTail(cond_slice) != clen) continue;
-                if (parseIfDiamond(src[i + 1 + clen ..])) |dia| {
+            for ([_]usize{ 1, 2, 3 }) |cond_len| {
+                if (i + 1 + cond_len >= src.len) break;
+                const cond_slice = src[i + 1 .. i + 1 + cond_len];
+                if (matchPureCondTail(cond_slice) != cond_len) continue;
+                if (parseIfDiamond(src[i + 1 + cond_len ..])) |dia| {
                     if (dia.branch_depth == 1 and
-                        i + 1 + clen + dia.consumed < src.len and
-                        src[i + 1 + clen + dia.consumed] == .end and
+                        i + 1 + cond_len + dia.consumed < src.len and
+                        src[i + 1 + cond_len + dia.consumed] == .end and
                         canEmitMultiSelect(cond_slice, dia.assigns_t[0..dia.count], dia.assigns_f[0..dia.count]))
                     {
                         for (0..dia.count) |m| {
@@ -2957,13 +2957,13 @@ fn foldDiamondsToSelect(allocator: Allocator, func: *WasmIR.Func) Allocator.Erro
                             try out.append(allocator, .select);
                             try out.append(allocator, .{ .local_set = dia.assigns_t[m].dst });
                         }
-                        i += 1 + clen + dia.consumed + 1;
+                        i += 1 + cond_len + dia.consumed + 1;
                         changed = true;
                         matched_block = true;
                         break;
                     }
                 }
-                if (parseIndexedLoadDiamondBlock(src[i..], clen, read_counts, upward_exposed)) |ld| {
+                if (parseIndexedLoadDiamondBlock(src[i..], cond_len, read_counts, upward_exposed)) |ld| {
                     // Z3 W26: `dst = load((wrap(idx) [<< shift]) + select(base_t, base_f, cond))`
                     try out.append(allocator, .{ .local_get = ld.idx_loc });
                     try out.append(allocator, .{ .simple = Op.i32_wrap_i64 });

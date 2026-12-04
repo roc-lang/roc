@@ -57,8 +57,8 @@
     (ret lo)))
 
 ;; 128-bit Dec / I128 checked signed add (ADDS lo + ADCS hi + B.VS)
-(rule sadd_trap128 (alo ahi blo bhi)
-  (let ((rlo (a64_adds alo blo))
+(rule sadd_trap128 (a_lo ahi blo bhi)
+  (let ((rlo (a64_adds a_lo blo))
         (rhi (a64_adcs ahi bhi)))
     (trap_if (a64_flag_vs))
     (ret2 rlo rhi)))

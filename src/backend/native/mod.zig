@@ -223,20 +223,20 @@ test "native backend executes Z3-verified 128-bit Dec add and branchless small-S
     {
         var func = MachIR.Func.init(allocator, .c_abi);
         defer func.deinit();
-        const alo = func.newVReg();
+        const a_lo = func.newVReg();
         const ahi = func.newVReg();
         const blo = func.newVReg();
         const bhi = func.newVReg();
         const rlo = func.newVReg();
         const rhi = func.newVReg();
-        try func.params.appendSlice(allocator, &.{ alo, ahi, blo, bhi });
+        try func.params.appendSlice(allocator, &.{ a_lo, ahi, blo, bhi });
         const entry = try func.newBlock(false);
         const trap_b = try func.newBlock(true);
         func.setTerm(trap_b, .{ .trap = 1 });
         try func.appendInst(entry, .{ .sadd_trap128 = .{
             .dst_lo = rlo,
             .dst_hi = rhi,
-            .a_lo = alo,
+            .a_lo = a_lo,
             .a_hi = ahi,
             .b_lo = blo,
             .b_hi = bhi,
@@ -493,7 +493,7 @@ test "native backend executes f64/f32 arithmetic, casts, and IEEE-754 NaN-exact 
         var func = MachIR.Func.init(allocator, .c_abi);
         defer func.deinit();
         const px = try func.newFReg();
-        const pn = func.newVReg();
+        const p_n = func.newVReg();
         const neg_x = try func.newFReg();
         const abs_x = try func.newFReg();
         const nf64 = try func.newFReg();
@@ -501,12 +501,12 @@ test "native backend executes f64/f32 arithmetic, casts, and IEEE-754 NaN-exact 
         const nback = try func.newFReg();
         const sum = try func.newFReg();
         const res = try func.newFReg();
-        try func.params.appendSlice(allocator, &.{ px, pn });
+        try func.params.appendSlice(allocator, &.{ px, p_n });
 
         const entry = try func.newBlock(false);
         try func.appendInst(entry, .{ .fneg = .{ .dst = neg_x, .src = px, .is_f32 = false } });
         try func.appendInst(entry, .{ .fabs = .{ .dst = abs_x, .src = neg_x, .is_f32 = false } });
-        try func.appendInst(entry, .{ .int_to_float = .{ .dst = nf64, .src = pn, .is_signed = true, .dst_is_f32 = false } });
+        try func.appendInst(entry, .{ .int_to_float = .{ .dst = nf64, .src = p_n, .is_signed = true, .dst_is_f32 = false } });
         try func.appendInst(entry, .{ .float_to_float = .{ .dst = nf32, .src = nf64, .dst_is_f32 = true } });
         try func.appendInst(entry, .{ .float_to_float = .{ .dst = nback, .src = nf32, .dst_is_f32 = false } });
         try func.appendInst(entry, .{ .fadd = .{ .dst = sum, .lhs = abs_x, .rhs = nback, .is_f32 = false } });
