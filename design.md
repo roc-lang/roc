@@ -388,6 +388,11 @@ compiler wraps `defaultGpa()` in `base.StaleBorrowAllocator`, and its CLI
 uses the leak-checking `DebugAllocator` (also wrapped) instead, as does a
 compiler built with `-Ddebug-gpa`; under Valgrind the CLI uses libc's malloc.
 
+On targets that use the small-block pool, the in-process Roc host draws
+runtime bytes from the same pool so execution can reuse pages that lowering
+has freed. The host tracks its own live allocations; it does not use the
+compiler's tracing wrappers.
+
 `SmallBlockAllocator` exists because the compiler frees much of its data on a
 different thread from the one that built it, and grows lists through many
 sizes. Its memory is never tied to a thread: each size class has a central
@@ -20155,10 +20160,9 @@ Overlapping operands therefore copy as `memmove` copies them, whatever the
 size.
 
 Traversal stacks and other temporary buffers do not escape the operation
-that allocates them. In-process execution allocates these from the
-reclaiming SMP allocator (the wasm allocator in the freestanding compiler)
-and frees them when the operation finishes; platform runtimes use their
-host allocation and free operations.
+that allocates them. In-process execution frees them through its runtime
+allocator when the operation finishes; platform runtimes use their host
+allocation and free operations.
 
 #### Lowering Implementation Constraints
 

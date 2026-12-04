@@ -110,9 +110,20 @@ pub const StaleBorrowAllocator = @import("stale_borrow_allocator");
 var default_stale_borrow: if (StaleBorrowAllocator.available) StaleBorrowAllocator else void =
     if (StaleBorrowAllocator.available) StaleBorrowAllocator.init(default_large_blocks.allocator(), .{}) else {};
 
+const uses_small_block_pool = builtin.target.os.tag != .freestanding and (!builtin.link_libc or builtin.target.abi.isMusl());
+
 fn defaultBackingGpa() std.mem.Allocator {
-    if (builtin.link_libc and !builtin.target.abi.isMusl()) return std.heap.c_allocator;
-    return default_small_blocks.allocator();
+    if (uses_small_block_pool) return default_small_blocks.allocator();
+    if (builtin.target.os.tag == .freestanding) return std.heap.wasm_allocator;
+    return std.heap.c_allocator;
+}
+
+/// Non-tracing storage for Roc values during in-process evaluation. Sharing
+/// the compiler's small-block pool lets execution reuse pages freed by lowering.
+pub fn runtimeBytesAllocator() std.mem.Allocator {
+    if (uses_small_block_pool) return default_small_blocks.allocator();
+    if (builtin.target.os.tag == .freestanding) return std.heap.wasm_allocator;
+    return std.heap.smp_allocator;
 }
 
 /// The default general-purpose allocator for the current target (fast, not leak-checking).
