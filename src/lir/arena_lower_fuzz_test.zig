@@ -1101,7 +1101,7 @@ const BinaryTreesFixture = struct {
             const chk_long = try b.local(.u64);
             const final_sum = try b.local(.u64);
 
-            const jid: JoinPointId = @fromBackingInt(0);
+            const jid: JoinPointId = @fromBackingInt(1);
 
             // Exit after loop: `final_sum = acc + check_tree(long_lived); ret final_sum`
             const s_ret = try b.stmt(.{ .ret = .{ .value = final_sum } });
@@ -2190,7 +2190,7 @@ test "takes_caller_arena callee with active inner loop_iter_arena and dual arena
     // `loop_iter_arena` at depth 0 inside the `takes_caller_arena` clone!), accumulating
     // into `acc`, then returns `Box.box(acc)` in the caller's arena!
     const build_with_inner_loop = blk: {
-        const jid: JoinPointId = @fromBackingInt(0);
+        const jid: JoinPointId = @fromBackingInt(1);
         const pn = try b.local(.u64);
         const k = try b.local(.u64);
         const acc = try b.local(.u64);
@@ -2586,7 +2586,7 @@ test "verifyLowered rejects non-analyzable mutations, caller-arena escapes, inva
         const box_u64 = try layouts.insertBox(.u64);
         var b: Builder = .{ .store = &store, .layouts = &layouts };
 
-        const jid: JoinPointId = @fromBackingInt(0);
+        const jid: JoinPointId = @fromBackingInt(1);
         const x = try b.local(.u64);
         const prev = try b.local(box_u64);
         const curr = try b.local(box_u64);
@@ -2743,7 +2743,7 @@ test "verifyLowered rejects non-analyzable mutations, caller-arena escapes, inva
         defer layouts.deinit();
         var b: Builder = .{ .store = &store, .layouts = &layouts };
 
-        const jid: JoinPointId = @fromBackingInt(0);
+        const jid: JoinPointId = @fromBackingInt(1);
         const x = try b.local(.u64);
         const s_ret = try b.stmt(.{ .ret = .{ .value = x } });
         const s_jump = try b.stmt(.{ .jump = .{ .target = jid } });
@@ -2780,7 +2780,7 @@ test "nested Box(Box(U64)) and paired {Box, Box} inside a loop promote to stack_
     });
     var b: Builder = .{ .store = &store, .layouts = &layouts };
 
-    const jid: JoinPointId = @fromBackingInt(0);
+    const jid: JoinPointId = @fromBackingInt(1);
     const pn = try b.local(.u64);
     const k = try b.local(.u64);
     const acc = try b.local(.u64);

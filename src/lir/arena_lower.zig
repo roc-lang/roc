@@ -39,7 +39,6 @@
 //!      without sharing any analysis helper with `run`.
 
 const std = @import("std");
-const base = @import("base");
 const collections = @import("collections");
 const core = @import("lir_core");
 const layout_mod = @import("layout");
@@ -193,7 +192,7 @@ const PtrLayoutCache = struct {
     entries: []u8,
 
     fn init(allocator: Allocator, layouts: *const layout_mod.Store) Allocator.Error!PtrLayoutCache {
-        const count = layouts.layouts.len();
+        const count: usize = @intCast(layouts.layouts.len());
         const entries = try allocator.alloc(u8, count);
         @memset(entries, 0);
         return .{ .entries = entries };
@@ -3893,7 +3892,7 @@ pub fn verifyLowered(
     const proc_count = store.procSpecCount();
     if (proc_count == 0) return;
 
-    const layout_vis = try allocator.alloc(u8, layouts.layouts.len());
+    const layout_vis = try allocator.alloc(u8, @intCast(layouts.layouts.len()));
     defer allocator.free(layout_vis);
     @memset(layout_vis, 0);
 

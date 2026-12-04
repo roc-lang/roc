@@ -3584,7 +3584,7 @@ test "Stage 1B.2: real Roc scoped-arena program matches across interpreter, dev,
             alloc: Allocator,
             comptime backend_kind: InspectedRun.Backend,
             lowered: *const LoweredProgram,
-        ) ![]u8 {
+        ) (Error || error{TestUnexpectedResult})![]u8 {
             const program: InspectedRun.Program = .{
                 .store = &lowered.view.store,
                 .layouts = &lowered.view.layouts,

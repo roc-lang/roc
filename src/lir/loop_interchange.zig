@@ -517,7 +517,7 @@ fn collectKillAwareDomFacts(
         const stmt = store.getCFStmt(sid);
         const FK = enum { none, alias, int_lit };
         var fk: FK = .none;
-        var fkey: LocalId = @fromBackingInt(0);
+        var fkey: LocalId = undefined; // overwritten whenever fk != .none
         var fval_local: ?LocalId = null;
         var fval_int: i64 = 0;
 
@@ -2512,7 +2512,7 @@ fn verifyCandidateIndependent(
             const cf = store.getCFStmt(proc_nodes.items[d]);
             const FK = enum { none, alias, lit };
             var fk: FK = .none;
-            var fkey: LocalId = @fromBackingInt(0);
+            var fkey: LocalId = undefined; // overwritten whenever fk != .none
             var fval: ?LocalId = null;
             var flit: i64 = 0;
             switch (cf) {
