@@ -22914,16 +22914,49 @@ inside the scope of those bindings. Discarding unit never discards mutations.
 
 Monotype threads reassigned binders through `if`, `match`, `for`, and
 expression statements as explicit state, and checked output records those
-binders the same way. Every `if`, `match`, and `for` expression and every
-expression statement references a state merge plan: the binders reassigned
-anywhere inside it, in source order with each binder's first occurrence kept,
-excluding nested function bodies and `expect` bodies. A `for` expression's
-plan is its iterable's binders followed by its loop's. One pass over the
+binders the same way. Every `if`, `match`, and `for` expression, every
+`match` scrutinee and guard, and every expression statement references a
+state merge plan: the binders reassigned anywhere inside it, in source order
+with each binder's first occurrence kept, excluding nested function bodies and
+`expect` bodies. A `for` expression's plan is its iterable's binders followed
+by its loop's, and a `match`'s plan includes its scrutinee's and its guards'
+plans. One pass over the
 checked bodies records loop and state merge plans together, reusing each
 nested construct's plan instead of revisiting its parts, and an expression
 statement over control flow shares that expression's plan. Monotype reads
 these plans and keeps no memo of its own, so parallel lanes never each
 recompute them.
+
+A construct's branches start from the binder versions its earlier parts
+leave. An `if` condition runs before both of its sides, so a variable the
+condition reassigns is read in either side, and carried out of the `if`, at
+the version the condition leaves, never the one the `if` started with. Each
+later level of an `if` chain starts from the versions its own condition
+leaves. Boxy declares an `if`'s join and records its merge before lowering the
+first condition, so it records the merge's starting versions again once each
+level's condition is lowered, and starts both of that level's sides from them.
+
+Likewise a `match` scrutinee runs before every guard, branch body and shared
+arm, which all read a variable the scrutinee reassigns at the version it
+leaves. Boxy begins a match's merge once its scrutinee is lowered. Monotype
+lowers a match's branches before its scrutinee, so it reserves one local per
+binder the match merges that the scrutinee's plan names, for the version the
+scrutinee leaves, and every guard, branch body and shared arm reads that
+local. Once the scrutinee is lowered, the match binds it to a local and then
+each reserved local to its binder's current version, ahead of the match and
+of its shared arms' joins, so all of them have those bindings in scope. A
+match whose scrutinee reassigns no binder it merges reserves and binds
+nothing, and lowers exactly as it would without this rule.
+
+A guard runs before its branch body, so the body reads a variable the guard
+reassigns, and carries it out of the match, at the version the guard leaves.
+Monotype lowers each guard before its body, in the branch's context. Boxy's
+decision tree lowers a guarded body before its guard, so for each guarded
+branch it reserves one local per binder the match merges that the guard's
+plan names, starts the body from those locals instead of the versions the
+scrutinee left, and assigns them on the guard's path once the guard is
+lowered, ahead of the guard's test. A guard that reassigns nothing the match
+merges reserves nothing.
 
 Monotype normally preserves source control structure, but compiler-generated
 algorithms may introduce typed `join_point` and `jump` expressions when their
