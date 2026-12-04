@@ -6590,7 +6590,9 @@ pub fn runPostArcScalarPipelineParallel(
                 error.UnsupportedShardMetadata => base.invariant("{s}", .{"post-ARC scalar pipeline commit emitted unsupported metadata"}),
             };
             store.setProcSpecBodyAndJoinPoints(c.proc, appended.root, appended.relocation.joinPointSpan(shard.body_prefix, spec.join_points));
-            store.getProcSpecPtr(c.proc).frame_locals = appended.frame_locals;
+            const dst_spec = store.getProcSpecPtr(c.proc);
+            dst_spec.frame_locals = appended.frame_locals;
+            dst_spec.shapes = dst_spec.shapes.merged(shard.shapes);
         }
     }
 

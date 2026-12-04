@@ -27,6 +27,7 @@
 //!   sorted, unique `proc.frame_locals`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const base = @import("base");
 const collections = @import("collections");
@@ -225,6 +226,114 @@ pub const VerifyError = error{
     PlanMetadataMismatch,
 };
 
+const none_idx: u32 = std.math.maxInt(u32);
+
+/// Reusable zero-hashing pre-scan buffer shared across all procedures in `analyzeProgram`.
+const ScanScratch = struct {
+    stamp: []u32,
+    gen: u32 = 0,
+    worklist: std.ArrayList(CFStmtId) = .empty,
+
+    fn init(allocator: Allocator, stmt_count: usize) Allocator.Error!ScanScratch {
+        const stamp = try allocator.alloc(u32, stmt_count);
+        @memset(stamp, 0);
+        return .{ .stamp = stamp };
+    }
+
+    fn deinit(self: *ScanScratch, allocator: Allocator) void {
+        allocator.free(self.stamp);
+        self.worklist.deinit(allocator);
+    }
+
+    fn nextGen(self: *ScanScratch) u32 {
+        self.gen +%= 1;
+        if (self.gen == 0) {
+            @memset(self.stamp, 0);
+            self.gen = 1;
+        }
+        return self.gen;
+    }
+
+    /// Sound linear pre-filter: a profitable 2-level interchangeable nest requires at least
+    /// two `.join` statements with `params.len >= 2` AND at least one `.list_get_unsafe`
+    /// or `.list_set_in_place_unsafe` statement reachable from `root`. Early-exits as soon
+    /// as both witnesses are observed.
+    fn procMayContainPerfectNest(self: *ScanScratch, allocator: Allocator, store: *const LirStore, root: CFStmtId) Allocator.Error!bool {
+        const g = self.nextGen();
+        self.worklist.clearRetainingCapacity();
+        try self.worklist.append(allocator, root);
+        var param2_joins: u32 = 0;
+        var has_list_access = false;
+        while (self.worklist.pop()) |sid| {
+            const raw = @backingInt(sid);
+            std.debug.assert(raw < self.stamp.len);
+            if (self.stamp[raw] == g) continue;
+            self.stamp[raw] = g;
+            const stmt = store.getCFStmt(sid);
+            switch (stmt) {
+                .join => |j| {
+                    if (j.params.len >= 2) {
+                        param2_joins +|= 1;
+                        if (param2_joins >= 2 and has_list_access) return true;
+                    }
+                    try self.worklist.append(allocator, j.body);
+                },
+                .assign_low_level => |ll| {
+                    if (ll.op == .list_get_unsafe or ll.op == .list_set_in_place_unsafe) {
+                        has_list_access = true;
+                        if (param2_joins >= 2) return true;
+                    }
+                },
+                .assign_literal,
+                .assign_ref,
+                .init_uninitialized,
+                .assign_call,
+                .assign_call_erased,
+                .assign_packed_erased_fn,
+                .assign_list,
+                .assign_struct,
+                .assign_tag,
+                .store_struct,
+                .store_tag,
+                .set_local,
+                .debug,
+                .expect,
+                .expect_err,
+                .dyn,
+                .runtime_error,
+                .comptime_exhaustiveness_failed,
+                .incref,
+                .decref,
+                .decref_if_initialized,
+                .free,
+                .arena_enter,
+                .arena_exit,
+                .switch_stmt,
+                .switch_initialized_payload,
+                .str_match,
+                .str_match_set,
+                .jump,
+                .ret,
+                .crash,
+                => {},
+            }
+            const Ctx = struct {
+                alloc: Allocator,
+                wl: *std.ArrayList(CFStmtId),
+                fn visit(ctx: @This(), succ: CFStmtId) Allocator.Error!void {
+                    try ctx.wl.append(ctx.alloc, succ);
+                }
+            };
+            try BodyClone.forEachFlowSuccessor(store, stmt, Ctx{ .alloc = allocator, .wl = &self.worklist }, Ctx.visit);
+        }
+        return false;
+    }
+};
+
+fn shapesAdmitPerfectNest(shapes: LIR.ProcShapes) bool {
+    return shapes.join_param and shapes.switch_stmt;
+}
+
 /// Analyze all procedures in `store` and return a certified interchange `Plan`.
 pub fn analyzeProgram(
     allocator: Allocator,
@@ -238,9 +347,37 @@ pub fn analyzeProgram(
     }
 
     const proc_count = store.getProcSpecs().len;
+    if (proc_count == 0) return .{ .candidates = try all.toOwnedSlice(allocator) };
+
+    var scratch = try ScanScratch.init(allocator, store.cfStmtCount());
+    defer scratch.deinit(allocator);
+
     for (0..proc_count) |p_idx| {
         const proc_id: LirProcSpecId = @fromBackingInt(@intCast(p_idx));
-        const proc_plan = try analyzeProc(allocator, store, layouts, proc_id);
+        const spec = store.getProcSpec(proc_id);
+        if (!procEligible(spec)) continue;
+        const root = spec.body.get() orelse continue;
+        if (!shapesAdmitPerfectNest(spec.shapes.merged(store.shapes))) {
+            if (builtin.mode == .debug) {
+                var excluded = try analyzeProcBody(allocator, store, layouts, proc_id, root, &scratch);
+                defer excluded.deinit(allocator);
+                if (excluded.candidates.len != 0) {
+                    base.invariant("LoopInterchange planned {d} nest(s) in procedure {d} whose shapes exclude a perfect nest", .{ excluded.candidates.len, @backingInt(proc_id) });
+                }
+            }
+            continue;
+        }
+        if (!try scratch.procMayContainPerfectNest(allocator, store, root)) {
+            if (builtin.mode == .debug) {
+                var excluded = try analyzeProcBody(allocator, store, layouts, proc_id, root, &scratch);
+                defer excluded.deinit(allocator);
+                if (excluded.candidates.len != 0) {
+                    base.invariant("LoopInterchange pre-scan skipped procedure {d} with {d} interchangeable nest(s)", .{ @backingInt(proc_id), excluded.candidates.len });
+                }
+            }
+            continue;
+        }
+        const proc_plan = try analyzeProcBody(allocator, store, layouts, proc_id, root, &scratch);
         defer allocator.free(proc_plan.candidates);
         for (proc_plan.candidates) |cand| {
             try all.append(allocator, cand);
@@ -263,53 +400,82 @@ pub fn analyzeProc(
         return .{ .candidates = try allocator.alloc(InterchangeCandidate, 0) };
     }
     const root = spec.body.get() orelse return .{ .candidates = try allocator.alloc(InterchangeCandidate, 0) };
+    if (!shapesAdmitPerfectNest(spec.shapes.merged(store.shapes))) {
+        if (builtin.mode == .debug) {
+            var excluded = try analyzeProcBody(allocator, store, layouts, proc_id, root, null);
+            defer excluded.deinit(allocator);
+            if (excluded.candidates.len != 0) {
+                base.invariant("LoopInterchange planned {d} nest(s) in procedure {d} whose shapes exclude a perfect nest", .{ excluded.candidates.len, @backingInt(proc_id) });
+            }
+        }
+        return .{ .candidates = try allocator.alloc(InterchangeCandidate, 0) };
+    }
+    return analyzeProcBody(allocator, store, layouts, proc_id, root, null);
+}
 
+fn analyzeProcBody(
+    allocator: Allocator,
+    store: *const LirStore,
+    layouts: *const layout_mod.Store,
+    proc_id: LirProcSpecId,
+    root: CFStmtId,
+    maybe_scratch: ?*ScanScratch,
+) Allocator.Error!Plan {
     var joins: std.ArrayList(CFStmtId) = .empty;
     defer joins.deinit(allocator);
     var join_body_map = std.AutoHashMap(u32, CFStmtId).init(allocator);
     defer join_body_map.deinit();
-    var visited = std.AutoHashMap(u32, void).init(allocator);
-    defer visited.deinit();
-    var worklist: std.ArrayList(CFStmtId) = .empty;
-    defer worklist.deinit(allocator);
+    var jump_counts = std.AutoHashMap(u32, u32).init(allocator);
+    defer jump_counts.deinit();
 
-    try worklist.append(allocator, root);
-    while (worklist.pop()) |sid| {
-        if ((try visited.getOrPut(@backingInt(sid))).found_existing) continue;
+    var local_visited = std.AutoHashMap(u32, void).init(allocator);
+    defer local_visited.deinit();
+    var local_wl: std.ArrayList(CFStmtId) = .empty;
+    defer local_wl.deinit(allocator);
+
+    const wl: *std.ArrayList(CFStmtId) = if (maybe_scratch) |sc| &sc.worklist else &local_wl;
+    wl.clearRetainingCapacity();
+    const gen: u32 = if (maybe_scratch) |sc| sc.nextGen() else 0;
+
+    try wl.append(allocator, root);
+    while (wl.pop()) |sid| {
+        const raw = @backingInt(sid);
+        if (maybe_scratch) |sc| {
+            std.debug.assert(raw < sc.stamp.len);
+            if (sc.stamp[raw] == gen) continue;
+            sc.stamp[raw] = gen;
+        } else {
+            if ((try local_visited.getOrPut(raw)).found_existing) continue;
+        }
         const stmt = store.getCFStmt(sid);
         if (stmt == .join) {
             try joins.append(allocator, sid);
             try join_body_map.put(@backingInt(stmt.join.id), stmt.join.body);
-            try worklist.append(allocator, stmt.join.body);
-        }
-        const Ctx = struct {
-            alloc: Allocator,
-            wl: *std.ArrayList(CFStmtId),
-            fn visit(ctx: @This(), succ: CFStmtId) Allocator.Error!void {
-                try ctx.wl.append(ctx.alloc, succ);
-            }
-        };
-        try BodyClone.forEachFlowSuccessor(store, stmt, Ctx{ .alloc = allocator, .wl = &worklist }, Ctx.visit);
-    }
-
-    if (joins.items.len < 2) {
-        return .{ .candidates = try allocator.alloc(InterchangeCandidate, 0) };
-    }
-
-    var jump_counts = std.AutoHashMap(u32, u32).init(allocator);
-    defer jump_counts.deinit();
-    var vit = visited.keyIterator();
-    while (vit.next()) |raw_ptr| {
-        const s = store.getCFStmt(@fromBackingInt(raw_ptr.*));
-        if (s == .jump) {
-            const gop = try jump_counts.getOrPut(@backingInt(s.jump.target));
+            try wl.append(allocator, stmt.join.body);
+        } else if (stmt == .jump) {
+            const gop = try jump_counts.getOrPut(@backingInt(stmt.jump.target));
             if (gop.found_existing) {
                 gop.value_ptr.* += 1;
             } else {
                 gop.value_ptr.* = 1;
             }
         }
+        const Ctx = struct {
+            alloc: Allocator,
+            wl_ptr: *std.ArrayList(CFStmtId),
+            fn visit(ctx: @This(), succ: CFStmtId) Allocator.Error!void {
+                try ctx.wl_ptr.append(ctx.alloc, succ);
+            }
+        };
+        try BodyClone.forEachFlowSuccessor(store, stmt, Ctx{ .alloc = allocator, .wl_ptr = wl }, Ctx.visit);
     }
+
+    if (joins.items.len < 2) {
+        return .{ .candidates = try allocator.alloc(InterchangeCandidate, 0) };
+    }
+
+    var plan_proc = InterchangePlanProc.init(allocator, store, root, &join_body_map);
+    defer plan_proc.deinit();
 
     var candidates: std.ArrayList(InterchangeCandidate) = .empty;
     errdefer {
@@ -331,7 +497,7 @@ pub fn analyzeProc(
             store,
             layouts,
             proc_id,
-            root,
+            &plan_proc,
             outer_join_stmt,
             &jump_counts,
             &join_body_map,
@@ -413,219 +579,304 @@ const DomFacts = struct {
     }
 };
 
-/// Full-CFG kill-aware dominator fact collector at `target_stmt` using exact
-/// `d`-free backward reachability so outer-loop backedge kills are never missed.
-fn collectKillAwareDomFacts(
+/// Compressed adjacency lists over dense flow-reachable statement indices.
+const Csr = struct {
+    off: []u32 = &.{},
+    items: []u32 = &.{},
+
+    fn fromEdges(allocator: Allocator, n: usize, edges: []const [2]u32, key_end: u1) Allocator.Error!Csr {
+        const off = try allocator.alloc(u32, n + 1);
+        errdefer allocator.free(off);
+        @memset(off, 0);
+        for (edges) |e| off[e[key_end] + 1] += 1;
+        for (0..n) |i| off[i + 1] += off[i];
+        const items = try allocator.alloc(u32, edges.len);
+        errdefer allocator.free(items);
+        const cursor = try allocator.dupe(u32, off[0..n]);
+        defer allocator.free(cursor);
+        for (edges) |e| {
+            const k = e[key_end];
+            items[cursor[k]] = e[1 - key_end];
+            cursor[k] += 1;
+        }
+        return .{ .off = off, .items = items };
+    }
+
+    fn deinit(self: *Csr, allocator: Allocator) void {
+        allocator.free(self.off);
+        allocator.free(self.items);
+        self.* = .{};
+    }
+
+    fn of(self: *const Csr, i: u32) []const u32 {
+        return self.items[self.off[i]..self.off[i + 1]];
+    }
+};
+
+/// Cooper-Harvey-Kennedy iterative RPO-intersection immediate dominators rooted at node 0.
+fn idomByRpoIntersection(allocator: Allocator, n: usize, succ: *const Csr, pred: *const Csr) Allocator.Error![]u32 {
+    const idom = try allocator.alloc(u32, n);
+    errdefer allocator.free(idom);
+    @memset(idom, none_idx);
+    if (n == 0) return idom;
+
+    const po_num = try allocator.alloc(u32, n);
+    defer allocator.free(po_num);
+    @memset(po_num, none_idx);
+    const seen = try allocator.alloc(bool, n);
+    defer allocator.free(seen);
+    @memset(seen, false);
+    var postorder: std.ArrayList(u32) = .empty;
+    defer postorder.deinit(allocator);
+    try postorder.ensureTotalCapacity(allocator, n);
+
+    const Frame = struct { node: u32, next: u32 };
+    var stack: std.ArrayList(Frame) = .empty;
+    defer stack.deinit(allocator);
+    seen[0] = true;
+    try stack.append(allocator, .{ .node = 0, .next = succ.off[0] });
+    while (stack.items.len > 0) {
+        const top = stack.items.len - 1;
+        const node = stack.items[top].node;
+        const next = stack.items[top].next;
+        if (next < succ.off[node + 1]) {
+            stack.items[top].next = next + 1;
+            const v = succ.items[next];
+            if (!seen[v]) {
+                seen[v] = true;
+                try stack.append(allocator, .{ .node = v, .next = succ.off[v] });
+            }
+        } else {
+            po_num[node] = @intCast(postorder.items.len);
+            postorder.appendAssumeCapacity(node);
+            _ = stack.pop();
+        }
+    }
+
+    idom[0] = 0;
+    var changed = true;
+    while (changed) {
+        changed = false;
+        var i = postorder.items.len;
+        while (i > 0) {
+            i -= 1;
+            const b = postorder.items[i];
+            if (b == 0) continue;
+            var new_idom: u32 = none_idx;
+            for (pred.of(b)) |p| {
+                if (idom[p] == none_idx) continue;
+                if (new_idom == none_idx) {
+                    new_idom = p;
+                    continue;
+                }
+                var x = p;
+                var y = new_idom;
+                while (x != y) {
+                    while (po_num[x] < po_num[y]) x = idom[x];
+                    while (po_num[y] < po_num[x]) y = idom[y];
+                }
+                new_idom = x;
+            }
+            if (new_idom != none_idx and idom[b] != new_idom) {
+                idom[b] = new_idom;
+                changed = true;
+            }
+        }
+    }
+    return idom;
+}
+
+/// Lazy per-procedure flow-reachable CFG, Cooper immediate dominators, and statement-def
+/// index, built at most once per procedure and only when a candidate nest survives all
+/// O(1) structural checks. Replaces O(N^2) per-dominator BFSes with O(N + E).
+const InterchangePlanProc = struct {
     allocator: Allocator,
     store: *const LirStore,
     proc_root: CFStmtId,
-    target_stmt: CFStmtId,
     join_body_map: *const std.AutoHashMap(u32, CFStmtId),
-    facts: *DomFacts,
-) Allocator.Error!bool {
-    var nodes: std.ArrayList(CFStmtId) = .empty;
-    defer nodes.deinit(allocator);
-    var id_to_idx = std.AutoHashMap(u32, usize).init(allocator);
-    defer id_to_idx.deinit();
+    built: bool = false,
+    nodes: std.ArrayList(CFStmtId) = .empty,
+    id_to_idx: std.AutoHashMap(u32, u32),
+    succ: Csr = .{},
+    pred: Csr = .{},
+    idom: []u32 = &.{},
+    /// For each defined local id -> defining node index if defined in one node, or `none_idx` if multi-def.
+    def_node: std.AutoHashMap(u32, u32),
+    marks: []u32 = &.{},
+    mark_gen: u32 = 0,
+    dfs_stack: std.ArrayList(u32) = .empty,
 
-    var work: std.ArrayList(CFStmtId) = .empty;
-    defer work.deinit(allocator);
-    try work.append(allocator, proc_root);
+    fn init(
+        allocator: Allocator,
+        store: *const LirStore,
+        proc_root: CFStmtId,
+        join_body_map: *const std.AutoHashMap(u32, CFStmtId),
+    ) InterchangePlanProc {
+        return .{
+            .allocator = allocator,
+            .store = store,
+            .proc_root = proc_root,
+            .join_body_map = join_body_map,
+            .id_to_idx = std.AutoHashMap(u32, u32).init(allocator),
+            .def_node = std.AutoHashMap(u32, u32).init(allocator),
+        };
+    }
 
-    while (work.pop()) |sid| {
-        const gop = try id_to_idx.getOrPut(@backingInt(sid));
-        if (gop.found_existing) continue;
-        gop.value_ptr.* = nodes.items.len;
-        try nodes.append(allocator, sid);
-        const stmt = store.getCFStmt(sid);
-        // Only enter a join's body via an actual flow-reachable `.jump` so dead
-        // unreachable joins never pollute dominator facts (P1-3).
-        if (stmt == .jump) {
-            if (join_body_map.get(@backingInt(stmt.jump.target))) |jb| {
-                try work.append(allocator, jb);
+    fn deinit(self: *InterchangePlanProc) void {
+        self.nodes.deinit(self.allocator);
+        self.id_to_idx.deinit();
+        self.succ.deinit(self.allocator);
+        self.pred.deinit(self.allocator);
+        self.allocator.free(self.idom);
+        self.def_node.deinit();
+        self.allocator.free(self.marks);
+        self.dfs_stack.deinit(self.allocator);
+    }
+
+    fn ensureBuilt(self: *InterchangePlanProc) Allocator.Error!void {
+        if (self.built) return;
+        self.nodes.clearRetainingCapacity();
+        self.id_to_idx.clearRetainingCapacity();
+        self.def_node.clearRetainingCapacity();
+
+        var work: std.ArrayList(CFStmtId) = .empty;
+        defer work.deinit(self.allocator);
+        try work.append(self.allocator, self.proc_root);
+
+        while (work.pop()) |sid| {
+            const gop = try self.id_to_idx.getOrPut(@backingInt(sid));
+            if (gop.found_existing) continue;
+            gop.value_ptr.* = @intCast(self.nodes.items.len);
+            try self.nodes.append(self.allocator, sid);
+            const stmt = self.store.getCFStmt(sid);
+            // Only enter a join's body via an actual flow-reachable `.jump` so dead
+            // unreachable joins never pollute dominator facts (P1-3).
+            if (stmt == .jump) {
+                if (self.join_body_map.get(@backingInt(stmt.jump.target))) |jb| {
+                    try work.append(self.allocator, jb);
+                }
             }
+            const Ctx = struct {
+                alloc: Allocator,
+                wl: *std.ArrayList(CFStmtId),
+                fn visit(ctx: @This(), succ: CFStmtId) Allocator.Error!void {
+                    try ctx.wl.append(ctx.alloc, succ);
+                }
+            };
+            try BodyClone.forEachFlowSuccessor(self.store, stmt, Ctx{ .alloc = self.allocator, .wl = &work }, Ctx.visit);
         }
-        const Ctx = struct {
-            alloc: Allocator,
-            wl: *std.ArrayList(CFStmtId),
-            fn visit(ctx: @This(), succ: CFStmtId) Allocator.Error!void {
-                try ctx.wl.append(ctx.alloc, succ);
+
+        const n = self.nodes.items.len;
+        var edges: std.ArrayList([2]u32) = .empty;
+        defer edges.deinit(self.allocator);
+        try edges.ensureTotalCapacity(self.allocator, n);
+
+        const DefRecorder = struct {
+            def_node: *std.AutoHashMap(u32, u32),
+            node: u32,
+            oom: *bool,
+            fn note(ctx: @This(), dl: LocalId) void {
+                if (ctx.oom.*) return;
+                const raw = @backingInt(dl);
+                const gop = ctx.def_node.getOrPut(raw) catch {
+                    ctx.oom.* = true;
+                    return;
+                };
+                if (!gop.found_existing) {
+                    gop.value_ptr.* = ctx.node;
+                } else if (gop.value_ptr.* != ctx.node) {
+                    gop.value_ptr.* = none_idx;
+                }
             }
         };
-        try BodyClone.forEachFlowSuccessor(store, stmt, Ctx{ .alloc = allocator, .wl = &work }, Ctx.visit);
-    }
+        var def_oom = false;
 
-    const target_idx = id_to_idx.get(@backingInt(target_stmt)) orelse return false;
-    const root_idx = id_to_idx.get(@backingInt(proc_root)) orelse return false;
-    const n = nodes.items.len;
+        for (self.nodes.items, 0..) |sid, u_usize| {
+            const u: u32 = @intCast(u_usize);
+            const stmt = self.store.getCFStmt(sid);
+            BodyClone.forEachStmtDef(self.store, stmt, DefRecorder{
+                .def_node = &self.def_node,
+                .node = u,
+                .oom = &def_oom,
+            }, DefRecorder.note);
+            if (def_oom) return error.OutOfMemory;
 
-    const succs = try allocator.alloc(std.ArrayList(usize), n);
-    defer {
-        for (succs) |*s| s.deinit(allocator);
-        allocator.free(succs);
-    }
-    const preds = try allocator.alloc(std.ArrayList(usize), n);
-    defer {
-        for (preds) |*p| p.deinit(allocator);
-        allocator.free(preds);
-    }
-    for (0..n) |i| {
-        succs[i] = .empty;
-        preds[i] = .empty;
-    }
-
-    for (nodes.items, 0..) |sid, u| {
-        const stmt = store.getCFStmt(sid);
-        if (stmt == .jump) {
-            if (join_body_map.get(@backingInt(stmt.jump.target))) |jb| {
-                if (id_to_idx.get(@backingInt(jb))) |v| {
-                    try succs[u].append(allocator, v);
-                    try preds[v].append(allocator, u);
+            if (stmt == .jump) {
+                if (self.join_body_map.get(@backingInt(stmt.jump.target))) |jb| {
+                    if (self.id_to_idx.get(@backingInt(jb))) |v| {
+                        try edges.append(self.allocator, .{ u, v });
+                    }
                 }
             }
-        }
-        const EdgeCtx = struct {
-            alloc: Allocator,
-            u_idx: usize,
-            map: *const std.AutoHashMap(u32, usize),
-            s_arr: []std.ArrayList(usize),
-            p_arr: []std.ArrayList(usize),
-            fn visit(ctx: @This(), succ_sid: CFStmtId) Allocator.Error!void {
-                if (ctx.map.get(@backingInt(succ_sid))) |v| {
-                    try ctx.s_arr[ctx.u_idx].append(ctx.alloc, v);
-                    try ctx.p_arr[v].append(ctx.alloc, ctx.u_idx);
+            const EdgeCtx = struct {
+                alloc: Allocator,
+                u_idx: u32,
+                map: *const std.AutoHashMap(u32, u32),
+                e_list: *std.ArrayList([2]u32),
+                fn visit(ctx: @This(), succ_sid: CFStmtId) Allocator.Error!void {
+                    if (ctx.map.get(@backingInt(succ_sid))) |v| {
+                        try ctx.e_list.append(ctx.alloc, .{ ctx.u_idx, v });
+                    }
                 }
-            }
-        };
-        try BodyClone.forEachFlowSuccessor(
-            store,
-            stmt,
-            EdgeCtx{ .alloc = allocator, .u_idx = u, .map = &id_to_idx, .s_arr = succs, .p_arr = preds },
-            EdgeCtx.visit,
-        );
+            };
+            try BodyClone.forEachFlowSuccessor(
+                self.store,
+                stmt,
+                EdgeCtx{ .alloc = self.allocator, .u_idx = u, .map = &self.id_to_idx, .e_list = &edges },
+                EdgeCtx.visit,
+            );
+        }
+
+        var succ = try Csr.fromEdges(self.allocator, n, edges.items, 0);
+        errdefer succ.deinit(self.allocator);
+        var pred = try Csr.fromEdges(self.allocator, n, edges.items, 1);
+        errdefer pred.deinit(self.allocator);
+        const idom = try idomByRpoIntersection(self.allocator, n, &succ, &pred);
+        errdefer self.allocator.free(idom);
+        const marks = try self.allocator.alloc(u32, n);
+        @memset(marks, 0);
+
+        self.succ = succ;
+        self.pred = pred;
+        self.idom = idom;
+        self.marks = marks;
+        self.built = true;
     }
 
-    const reaches_without_d = try allocator.alloc(bool, n);
-    defer allocator.free(reaches_without_d);
-    const bfs_vis = try allocator.alloc(bool, n);
-    defer allocator.free(bfs_vis);
-    var bfs_q: std.ArrayList(usize) = .empty;
-    defer bfs_q.deinit(allocator);
+    fn hasOtherDef(self: *const InterchangePlanProc, local: LocalId, d_idx: u32, target_idx: u32) bool {
+        const only_or_multi = self.def_node.get(@backingInt(local)) orelse return false;
+        if (only_or_multi == none_idx) return true;
+        return only_or_multi != d_idx and only_or_multi != target_idx;
+    }
 
-    for (nodes.items, 0..) |sid, d_idx| {
-        if (d_idx == target_idx) continue;
-        const stmt = store.getCFStmt(sid);
-        const FK = enum { none, alias, int_lit };
-        var fk: FK = .none;
-        var fkey: LocalId = undefined; // overwritten whenever fk != .none
-        var fval_local: ?LocalId = null;
-        var fval_int: i64 = 0;
+    /// True iff some flow-reachable node `u != d_idx, target_idx` with a `d_idx`-free path
+    /// `u ->* target_idx` defines `fkey` or `fval_local`. Because `d_idx` strictly dominates
+    /// `target_idx` in this flow-reachable graph, every such `u` is strictly dominated by `d_idx`
+    /// and therefore lies on a `d_idx`-free path `d_idx ->+ u ->* target_idx`.
+    fn redefinedBetween(
+        self: *InterchangePlanProc,
+        d_idx: u32,
+        target_idx: u32,
+        fkey: LocalId,
+        fval_local: ?LocalId,
+    ) Allocator.Error!bool {
+        const key_other = self.hasOtherDef(fkey, d_idx, target_idx);
+        const val_other = if (fval_local) |vl| self.hasOtherDef(vl, d_idx, target_idx) else false;
+        if (!key_other and !val_other) return false;
 
-        switch (stmt) {
-            .assign_literal => |lit| {
-                if (literalAsI64(store, lit.value)) |v| {
-                    fk = .int_lit;
-                    fkey = lit.target;
-                    fval_int = v;
-                }
-            },
-            .assign_ref => |ar| {
-                if (ar.op.kind == .local) {
-                    fk = .alias;
-                    fkey = ar.target;
-                    fval_local = ar.op.source;
-                }
-            },
-            .set_local => |sl| {
-                fk = .alias;
-                fkey = sl.target;
-                fval_local = sl.value;
-            },
-            .assign_low_level,
-            .init_uninitialized,
-            .assign_call,
-            .assign_call_erased,
-            .assign_packed_erased_fn,
-            .assign_list,
-            .assign_struct,
-            .assign_tag,
-            .store_struct,
-            .store_tag,
-            .debug,
-            .expect,
-            .expect_err,
-            .dyn,
-            .runtime_error,
-            .comptime_exhaustiveness_failed,
-            .incref,
-            .decref,
-            .decref_if_initialized,
-            .free,
-            .arena_enter,
-            .arena_exit,
-            .switch_stmt,
-            .switch_initialized_payload,
-            .str_match,
-            .str_match_set,
-            .join,
-            .jump,
-            .ret,
-            .crash,
-            => {},
+        self.mark_gen +%= 1;
+        if (self.mark_gen == 0) {
+            @memset(self.marks, 0);
+            self.mark_gen = 1;
         }
-        if (fk == .none) continue;
+        const g = self.mark_gen;
+        self.dfs_stack.clearRetainingCapacity();
+        self.marks[target_idx] = g;
+        try self.dfs_stack.append(self.allocator, target_idx);
 
-        // 1) Strict dominance: removing `d_idx` disconnects `root_idx` from `target_idx`.
-        @memset(bfs_vis, false);
-        bfs_q.clearRetainingCapacity();
-        if (root_idx != d_idx) {
-            bfs_vis[root_idx] = true;
-            try bfs_q.append(allocator, root_idx);
-        }
-        var dom_broken = false;
-        var qh: usize = 0;
-        while (qh < bfs_q.items.len) : (qh += 1) {
-            const u = bfs_q.items[qh];
-            if (u == target_idx) {
-                dom_broken = true;
-                break;
-            }
-            for (succs[u].items) |v| {
-                if (v == d_idx or bfs_vis[v]) continue;
-                bfs_vis[v] = true;
-                try bfs_q.append(allocator, v);
-            }
-        }
-        if (dom_broken) continue;
-
-        // 2) Full-CFG `d_idx`-free backward reachability to `target_idx` for exact kill checks.
-        @memset(reaches_without_d, false);
-        bfs_q.clearRetainingCapacity();
-        reaches_without_d[target_idx] = true;
-        try bfs_q.append(allocator, target_idx);
-        qh = 0;
-        while (qh < bfs_q.items.len) : (qh += 1) {
-            const u = bfs_q.items[qh];
-            for (preds[u].items) |p| {
-                if (p == d_idx or reaches_without_d[p]) continue;
-                reaches_without_d[p] = true;
-                try bfs_q.append(allocator, p);
-            }
-        }
-
-        @memset(bfs_vis, false);
-        bfs_q.clearRetainingCapacity();
-        for (succs[d_idx].items) |v| {
-            if (v != d_idx and reaches_without_d[v] and !bfs_vis[v]) {
-                bfs_vis[v] = true;
-                try bfs_q.append(allocator, v);
-            }
-        }
-        var killed = false;
-        qh = 0;
-        while (qh < bfs_q.items.len and !killed) : (qh += 1) {
-            const u = bfs_q.items[qh];
+        while (self.dfs_stack.pop()) |u| {
             if (u != target_idx) {
+                var hit = false;
                 const KC = struct {
                     k: u32,
                     v: ?u32,
@@ -639,31 +890,168 @@ fn collectKillAwareDomFacts(
                     }
                 };
                 BodyClone.forEachStmtDef(
-                    store,
-                    store.getCFStmt(nodes.items[u]),
-                    KC{ .k = @backingInt(fkey), .v = if (fval_local) |vl| @backingInt(vl) else null, .hit = &killed },
+                    self.store,
+                    self.store.getCFStmt(self.nodes.items[u]),
+                    KC{ .k = @backingInt(fkey), .v = if (fval_local) |vl| @backingInt(vl) else null, .hit = &hit },
                     KC.note,
                 );
-                if (killed) break;
+                if (hit) return true;
             }
-            for (succs[u].items) |v| {
-                if (v != d_idx and reaches_without_d[v] and !bfs_vis[v]) {
-                    bfs_vis[v] = true;
-                    try bfs_q.append(allocator, v);
-                }
+            for (self.pred.of(u)) |p| {
+                if (p == d_idx or self.marks[p] == g) continue;
+                self.marks[p] = g;
+                try self.dfs_stack.append(self.allocator, p);
             }
         }
-        if (killed) continue;
-
-        switch (fk) {
-            .alias => try facts.alias_of.put(@backingInt(fkey), fval_local.?),
-            .int_lit => try facts.int_literals.put(@backingInt(fkey), fval_int),
-            .none => unreachable, // guarded by `if (fk == .none) continue` above
-        }
+        return false;
     }
 
-    return true;
-}
+    /// Collect all unkilled strictly-dominating alias/literal facts at `target_stmt`, then
+    /// replay `outer_remainder` straight-line updates into `facts`.
+    fn collectDomFactsWithRemainder(
+        self: *InterchangePlanProc,
+        target_stmt: CFStmtId,
+        outer_remainder: CFStmtId,
+        facts: *DomFacts,
+    ) Allocator.Error!bool {
+        try self.ensureBuilt();
+        const target_idx = self.id_to_idx.get(@backingInt(target_stmt)) orelse return false;
+        std.debug.assert(target_idx < self.idom.len and self.idom[target_idx] != none_idx);
+
+        var cur_d: u32 = self.idom[target_idx];
+        while (cur_d != target_idx) {
+            std.debug.assert(cur_d != none_idx);
+            const stmt = self.store.getCFStmt(self.nodes.items[cur_d]);
+            const FK = enum { none, alias, int_lit };
+            var fk: FK = .none;
+            var fkey: LocalId = undefined; // overwritten whenever fk != .none
+            var fval_local: ?LocalId = null;
+            var fval_int: i64 = 0;
+
+            switch (stmt) {
+                .assign_literal => |lit| {
+                    if (literalAsI64(self.store, lit.value)) |v| {
+                        fk = .int_lit;
+                        fkey = lit.target;
+                        fval_int = v;
+                    }
+                },
+                .assign_ref => |ar| {
+                    if (ar.op.kind == .local) {
+                        fk = .alias;
+                        fkey = ar.target;
+                        fval_local = ar.op.source;
+                    }
+                },
+                .set_local => |sl| {
+                    fk = .alias;
+                    fkey = sl.target;
+                    fval_local = sl.value;
+                },
+                .assign_low_level,
+                .init_uninitialized,
+                .assign_call,
+                .assign_call_erased,
+                .assign_packed_erased_fn,
+                .assign_list,
+                .assign_struct,
+                .assign_tag,
+                .store_struct,
+                .store_tag,
+                .debug,
+                .expect,
+                .expect_err,
+                .dyn,
+                .runtime_error,
+                .comptime_exhaustiveness_failed,
+                .incref,
+                .decref,
+                .decref_if_initialized,
+                .free,
+                .arena_enter,
+                .arena_exit,
+                .switch_stmt,
+                .switch_initialized_payload,
+                .str_match,
+                .str_match_set,
+                .join,
+                .jump,
+                .ret,
+                .crash,
+                => {},
+            }
+            if (fk != .none) {
+                if (!try self.redefinedBetween(cur_d, target_idx, fkey, fval_local)) {
+                    switch (fk) {
+                        .alias => try facts.alias_of.put(@backingInt(fkey), fval_local.?),
+                        .int_lit => try facts.int_literals.put(@backingInt(fkey), fval_int),
+                        .none => unreachable, // guarded by `if (fk != .none)` above
+                    }
+                }
+            }
+            if (cur_d == 0) break;
+            cur_d = self.idom[cur_d];
+        }
+
+        // Replay the validated straight-line `outer_remainder` updates into `facts`.
+        var cur = outer_remainder;
+        var steps: u32 = 0;
+        while (steps < 256) : (steps += 1) {
+            const s = self.store.getCFStmt(cur);
+            switch (s) {
+                .set_local => |sl| {
+                    try facts.killLocal(self.allocator, sl.target);
+                    try facts.alias_of.put(@backingInt(sl.target), sl.value);
+                    cur = sl.next;
+                },
+                .assign_literal => |lit| {
+                    try facts.killLocal(self.allocator, lit.target);
+                    if (literalAsI64(self.store, lit.value)) |v| {
+                        try facts.int_literals.put(@backingInt(lit.target), v);
+                    }
+                    cur = lit.next;
+                },
+                .assign_ref => |ar| {
+                    try facts.killLocal(self.allocator, ar.target);
+                    try facts.alias_of.put(@backingInt(ar.target), ar.op.source);
+                    cur = ar.next;
+                },
+                .jump => break,
+                .assign_low_level,
+                .init_uninitialized,
+                .assign_call,
+                .assign_call_erased,
+                .assign_packed_erased_fn,
+                .assign_list,
+                .assign_struct,
+                .assign_tag,
+                .store_struct,
+                .store_tag,
+                .debug,
+                .expect,
+                .expect_err,
+                .dyn,
+                .runtime_error,
+                .comptime_exhaustiveness_failed,
+                .incref,
+                .decref,
+                .decref_if_initialized,
+                .free,
+                .arena_enter,
+                .arena_exit,
+                .switch_stmt,
+                .switch_initialized_payload,
+                .str_match,
+                .str_match_set,
+                .join,
+                .ret,
+                .crash,
+                => unreachable, // `outer_remainder` was already validated straight-line above
+            }
+        }
+        return true;
+    }
+};
 
 fn literalAsI64(store: *const LirStore, val: LIR.LiteralValue) ?i64 {
     return switch (val) {
@@ -1041,7 +1429,7 @@ fn recognizePerfectNest(
     store: *const LirStore,
     layouts: *const layout_mod.Store,
     proc_id: LirProcSpecId,
-    proc_root: CFStmtId,
+    plan_proc: *InterchangePlanProc,
     outer_join_stmt: CFStmtId,
     jump_counts: *const std.AutoHashMap(u32, u32),
     join_body_map: *const std.AutoHashMap(u32, CFStmtId),
@@ -1062,13 +1450,11 @@ fn recognizePerfectNest(
         outer_param_map.putAssumeCapacity(@backingInt(p), @intCast(i));
     }
 
-    var dom = DomFacts.init(allocator);
-    defer dom.deinit();
-    if (!try collectKillAwareDomFacts(allocator, store, proc_root, outer_join_stmt, join_body_map, &dom)) {
-        return null;
-    }
+    // O(1) header check before walking `oj.remainder` or building dominator facts.
+    const ohdr = parseLoopHeader(store, layouts, oj.body, &outer_param_map) orelse return null;
 
-    // Walk `oj.remainder` with strict `captured_inits` and `killLocal` discipline.
+    // Walk `oj.remainder` with strict `captured_inits` discipline; dominating facts are
+    // collected lazily only after the full 2-level nest structure is verified.
     const o_inits_opt = try allocator.alloc(?LocalId, outer_params.len);
     defer allocator.free(o_inits_opt);
     @memset(o_inits_opt, null);
@@ -1087,17 +1473,11 @@ fn recognizePerfectNest(
                     if (outer_param_map.contains(@backingInt(sl.value))) return null;
                     o_inits_opt[pidx] = sl.value;
                     try o_captured.put(@backingInt(sl.value), {});
-                    try dom.killLocal(allocator, sl.target);
-                    try dom.alias_of.put(@backingInt(sl.target), sl.value);
                     cur = sl.next;
                 },
                 .assign_literal => |lit| {
                     if (outer_param_map.contains(@backingInt(lit.target)) or o_captured.contains(@backingInt(lit.target))) {
                         return null;
-                    }
-                    try dom.killLocal(allocator, lit.target);
-                    if (literalAsI64(store, lit.value)) |v| {
-                        try dom.int_literals.put(@backingInt(lit.target), v);
                     }
                     cur = lit.next;
                 },
@@ -1109,8 +1489,6 @@ fn recognizePerfectNest(
                     // Record every local read in `oj.remainder` so enclosing 3-level loops
                     // cannot see `ar.op.source` mutated inside `nest_defs` / `exit_defs` (P0-7).
                     try o_captured.put(@backingInt(ar.op.source), {});
-                    try dom.killLocal(allocator, ar.target);
-                    try dom.alias_of.put(@backingInt(ar.target), ar.op.source);
                     cur = ar.next;
                 },
                 .jump => |jp| {
@@ -1159,7 +1537,6 @@ fn recognizePerfectNest(
         outer_param_inits[i] = mi orelse return null;
     }
 
-    const ohdr = parseLoopHeader(store, layouts, oj.body, &outer_param_map) orelse return null;
     const outer_start_local = outer_param_inits[ohdr.iv_param_index];
     if (!isU64Local(store, layouts, outer_start_local)) return null;
 
@@ -1716,6 +2093,15 @@ fn recognizePerfectNest(
     }
     const inner_step_res = inner_param_next[ihdr.iv_param_index].?;
     if (!isU64Local(store, layouts, inner_step_res)) return null;
+
+    // Only now that the full 2-level perfect nest structure is verified, lazily build
+    // the procedure's flow-reachable CFG + Cooper dominators and collect unkilled facts
+    // at `outer_join_stmt` (plus `oj.remainder` updates).
+    var dom = DomFacts.init(allocator);
+    defer dom.deinit();
+    if (!try plan_proc.collectDomFactsWithRemainder(outer_join_stmt, oj.remainder, &dom)) {
+        return null;
+    }
 
     // Validate `outer_step_one_cand` AFTER collecting ALL `nest_defs` (outer_prefix + inner_body)
     // and `exit_defs` so inner-body redefinitions or inner-param collisions cannot slip through (P0-4).

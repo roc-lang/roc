@@ -408,6 +408,107 @@ pub const VerifyError = error{
     PlanMetadataMismatch,
 };
 
+/// Reusable zero-hashing pre-scan buffer shared across all procedures in `analyzeProgram`.
+const ScanScratch = struct {
+    stamp: []u32,
+    gen: u32 = 0,
+    worklist: std.ArrayList(CFStmtId) = .empty,
+
+    fn init(allocator: Allocator, stmt_count: usize) Allocator.Error!ScanScratch {
+        const stamp = try allocator.alloc(u32, stmt_count);
+        @memset(stamp, 0);
+        return .{ .stamp = stamp };
+    }
+
+    fn deinit(self: *ScanScratch, allocator: Allocator) void {
+        allocator.free(self.stamp);
+        self.worklist.deinit(allocator);
+    }
+
+    fn nextGen(self: *ScanScratch) u32 {
+        self.gen +%= 1;
+        if (self.gen == 0) {
+            @memset(self.stamp, 0);
+            self.gen = 1;
+        }
+        return self.gen;
+    }
+
+    /// Sound linear pre-filter: a vectorizable counted loop requires at least one
+    /// parameterized `.join` AND at least one `.list_get_unsafe` or `.list_set_in_place_unsafe`
+    /// statement reachable from `root`. Early-exits as soon as both witnesses are seen.
+    fn procMayContainVectorLoop(self: *ScanScratch, allocator: Allocator, store: *const LirStore, root: CFStmtId) Allocator.Error!bool {
+        const g = self.nextGen();
+        self.worklist.clearRetainingCapacity();
+        try self.worklist.append(allocator, root);
+        var has_param_join = false;
+        var has_list_access = false;
+        while (self.worklist.pop()) |sid| {
+            const raw = @backingInt(sid);
+            std.debug.assert(raw < self.stamp.len);
+            if (self.stamp[raw] == g) continue;
+            self.stamp[raw] = g;
+            const stmt = store.getCFStmt(sid);
+            switch (stmt) {
+                .join => |j| {
+                    if (j.params.len > 0) {
+                        has_param_join = true;
+                        if (has_list_access) return true;
+                    }
+                    try self.worklist.append(allocator, j.body);
+                },
+                .assign_low_level => |ll| {
+                    if (ll.op == .list_get_unsafe or ll.op == .list_set_in_place_unsafe) {
+                        has_list_access = true;
+                        if (has_param_join) return true;
+                    }
+                },
+                .assign_literal,
+                .assign_ref,
+                .init_uninitialized,
+                .assign_call,
+                .assign_call_erased,
+                .assign_packed_erased_fn,
+                .assign_list,
+                .assign_struct,
+                .assign_tag,
+                .store_struct,
+                .store_tag,
+                .set_local,
+                .debug,
+                .expect,
+                .expect_err,
+                .dyn,
+                .runtime_error,
+                .comptime_exhaustiveness_failed,
+                .incref,
+                .decref,
+                .decref_if_initialized,
+                .free,
+                .arena_enter,
+                .arena_exit,
+                .switch_stmt,
+                .switch_initialized_payload,
+                .str_match,
+                .str_match_set,
+                .jump,
+                .ret,
+                .crash,
+                => {},
+            }
+            const Ctx = struct {
+                alloc: Allocator,
+                wl: *std.ArrayList(CFStmtId),
+                fn visit(ctx: @This(), succ: CFStmtId) Allocator.Error!void {
+                    try ctx.wl.append(ctx.alloc, succ);
+                }
+            };
+            try BodyClone.forEachFlowSuccessor(store, stmt, Ctx{ .alloc = allocator, .wl = &self.worklist }, Ctx.visit);
+        }
+        return false;
+    }
+};
+
 /// Analyze all procedures in `store` and return a certified vectorization `Plan`.
 pub fn analyzeProgram(
     allocator: Allocator,
@@ -421,9 +522,37 @@ pub fn analyzeProgram(
     }
 
     const proc_count = store.getProcSpecs().len;
+    if (proc_count == 0) return .{ .candidates = try all.toOwnedSlice(allocator) };
+
+    var scratch = try ScanScratch.init(allocator, store.cfStmtCount());
+    defer scratch.deinit(allocator);
+
     for (0..proc_count) |p_idx| {
         const proc_id: LirProcSpecId = @fromBackingInt(@intCast(p_idx));
-        const proc_plan = try analyzeProc(allocator, store, layouts, proc_id);
+        const spec = store.getProcSpec(proc_id);
+        if (!procEligibleForVectorize(spec)) continue;
+        const root = spec.body.get() orelse continue;
+        if (!shapesAdmitCountedLoop(spec.shapes.merged(store.shapes))) {
+            if (builtin.mode == .debug) {
+                var excluded = try planProcBody(allocator, store, layouts, proc_id, root);
+                defer excluded.deinit(allocator);
+                if (excluded.candidates.len != 0) {
+                    base.invariant("LoopVectorize planned {d} loop(s) in procedure {d} whose shapes exclude a counted loop", .{ excluded.candidates.len, @backingInt(proc_id) });
+                }
+            }
+            continue;
+        }
+        if (!try scratch.procMayContainVectorLoop(allocator, store, root)) {
+            if (builtin.mode == .debug) {
+                var excluded = try planProcBody(allocator, store, layouts, proc_id, root);
+                defer excluded.deinit(allocator);
+                if (excluded.candidates.len != 0) {
+                    base.invariant("LoopVectorize pre-scan skipped procedure {d} with {d} vectorizable loop(s)", .{ @backingInt(proc_id), excluded.candidates.len });
+                }
+            }
+            continue;
+        }
+        const proc_plan = try planProcBody(allocator, store, layouts, proc_id, root);
         defer allocator.free(proc_plan.candidates);
         for (proc_plan.candidates) |cand| {
             try all.append(allocator, cand);
