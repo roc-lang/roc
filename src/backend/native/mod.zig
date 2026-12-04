@@ -26,6 +26,7 @@ pub const RegAlloc = @import("RegAlloc.zig");
 pub const RegAllocCertify = @import("RegAllocCertify.zig");
 pub const SimdEmit = @import("SimdEmit.zig");
 pub const EmitPipeline = @import("EmitPipeline.zig");
+pub const DevBridge = @import("DevBridge.zig");
 
 pub const aarch64_encode = @import("isa/aarch64/generated/encode.zig");
 pub const aarch64_meta = @import("isa/aarch64/generated/meta.zig");
@@ -6140,6 +6141,295 @@ test "immutable Str parameter used only by str_is_eq/str_count_utf8_bytes is not
     // `entry` must have ZERO `small_str_len` (no hoisted Str slice extraction).
     for (func.blocks.items[0].insts.items) |inst| {
         try std.testing.expect(inst != .small_str_len);
+    }
+}
+
+test "compact AArch64 composite RC helpers unwrap, flatten, and execute live" {
+    const allocator = std.testing.allocator;
+    const builtins_mod = @import("builtins");
+    const RocStr = builtins_mod.str.RocStr;
+    const CG = dev.LirCodeGenMod.LirCodeGen(.aarch64_apple);
+    const Bridge = DevBridge.Bridge(CG);
+    const RcHelperVariant = CG.NativeBridgeHooks.TargetRcHelperVariant;
+
+    var layouts = try layout_mod.Store.init(allocator, .u64);
+    defer layouts.deinit();
+    var store = lir.LirStore.init(allocator);
+    defer store.deinit();
+
+    // 1. Uniform 2-variant tag union: Ok(Str) | Escaped(Str)
+    const uniform_tu = try layouts.putTagUnion(&.{ .str, .str });
+    // 2. 1-RC-field struct with non-zero Str offset (u128 @ 0, Str @ 16)
+    const wrap_str = try layouts.putStructFields(&.{
+        .{ .index = 0, .layout = .u128 },
+        .{ .index = 1, .layout = .str },
+    });
+    // 3. 2-Str pair struct and Result-like multi-variant tag union: Err(Str) | Ok(Str, Str)
+    const pair_str = try layouts.putStructFields(&.{
+        .{ .index = 0, .layout = .str },
+        .{ .index = 1, .layout = .str },
+    });
+    const result_pair_err = try layouts.putTagUnion(&.{ .str, pair_str });
+    // 4. 3-variant tag union with a non-RC tag: None | Some(Str) | Pair(Str, Str)
+    const zst = try layouts.ensureZstLayout();
+    const three_way_tu = try layouts.putTagUnion(&.{ zst, .str, pair_str });
+    // 5. 4-RC-field struct (models EventDoc >= 3-field struct)
+    const four_str = try layouts.putStructFields(&.{
+        .{ .index = 0, .layout = .str },
+        .{ .index = 1, .layout = .str },
+        .{ .index = 2, .layout = .str },
+        .{ .index = 3, .layout = .str },
+    });
+
+    // Verify every layout hits the compact AArch64 shrinkwrap path (zero dev frames),
+    // uniform/1-field wrappers are zero-frame leaves (zero pending RC calls), and
+    // multi-variant tag unions flatten (Str, Str) directly to Str without calling pair_str.
+    for ([_]lir.LIR.RcAtomicity{ .atomic, .single_thread }) |atom| {
+        for ([_]layout_mod.RcOp{ .incref, .decref }) |op| {
+            // Uniform tag union -> zero-frame inline leaf
+            {
+                var cg = try CG.init(allocator, &store, &layouts, .{}, .default);
+                defer cg.deinit();
+                cg.optimize_native = true;
+                const key = layout_mod.RcHelperKey{ .op = op, .layout_idx = uniform_tu };
+                const sw = (try Bridge.tryEmitAArch64ShrinkwrapRcHelper(&cg, .{ .key = key, .atomicity = atom }, layouts.rcHelperPlan(key))) orelse return error.TestUnexpectedResult;
+                try std.testing.expectEqual(@as(u32, 0), sw.sw_callee_mask);
+                try std.testing.expectEqual(@as(usize, 0), cg.pending_rc_calls.items.len);
+            }
+            // 1-RC-field struct wrapper with non-zero offset -> zero-frame inline leaf
+            {
+                var cg = try CG.init(allocator, &store, &layouts, .{}, .default);
+                defer cg.deinit();
+                cg.optimize_native = true;
+                const key = layout_mod.RcHelperKey{ .op = op, .layout_idx = wrap_str };
+                const sw = (try Bridge.tryEmitAArch64ShrinkwrapRcHelper(&cg, .{ .key = key, .atomicity = atom }, layouts.rcHelperPlan(key))) orelse return error.TestUnexpectedResult;
+                try std.testing.expectEqual(@as(u32, 0), sw.sw_callee_mask);
+                try std.testing.expectEqual(@as(usize, 0), cg.pending_rc_calls.items.len);
+            }
+            // Result (Str, Str) Str -> Err inlined zero-frame, Ok flattened directly to 2 Str calls (no pair_str call!)
+            {
+                var cg = try CG.init(allocator, &store, &layouts, .{}, .default);
+                defer cg.deinit();
+                cg.optimize_native = true;
+                const key = layout_mod.RcHelperKey{ .op = op, .layout_idx = result_pair_err };
+                const sw = (try Bridge.tryEmitAArch64ShrinkwrapRcHelper(&cg, .{ .key = key, .atomicity = atom }, layouts.rcHelperPlan(key))) orelse return error.TestUnexpectedResult;
+                try std.testing.expectEqual((@as(u32, 1) << 19) | (@as(u32, 1) << 20), sw.sw_callee_mask);
+                try std.testing.expectEqual(@as(usize, 2), cg.pending_rc_calls.items.len);
+                const expected_str = (RcHelperVariant{ .key = .{ .op = op, .layout_idx = .str }, .atomicity = atom }).encode();
+                for (cg.pending_rc_calls.items) |c| {
+                    try std.testing.expectEqual(expected_str, c.target_key);
+                }
+            }
+            // 3-variant tag union with non-RC tag -> None returns immediately, Some inlined, Pair flattened to 2 Str calls
+            {
+                var cg = try CG.init(allocator, &store, &layouts, .{}, .default);
+                defer cg.deinit();
+                cg.optimize_native = true;
+                const key = layout_mod.RcHelperKey{ .op = op, .layout_idx = three_way_tu };
+                const sw = (try Bridge.tryEmitAArch64ShrinkwrapRcHelper(&cg, .{ .key = key, .atomicity = atom }, layouts.rcHelperPlan(key))) orelse return error.TestUnexpectedResult;
+                try std.testing.expectEqual((@as(u32, 1) << 19) | (@as(u32, 1) << 20), sw.sw_callee_mask);
+                try std.testing.expectEqual(@as(usize, 2), cg.pending_rc_calls.items.len);
+            }
+            // 4-Str struct -> compact 32B frame with 4 direct Str calls
+            {
+                var cg = try CG.init(allocator, &store, &layouts, .{}, .default);
+                defer cg.deinit();
+                cg.optimize_native = true;
+                const key = layout_mod.RcHelperKey{ .op = op, .layout_idx = four_str };
+                const sw = (try Bridge.tryEmitAArch64ShrinkwrapRcHelper(&cg, .{ .key = key, .atomicity = atom }, layouts.rcHelperPlan(key))) orelse return error.TestUnexpectedResult;
+                try std.testing.expectEqual((@as(u32, 1) << 19) | (@as(u32, 1) << 20), sw.sw_callee_mask);
+                try std.testing.expectEqual(@as(usize, 4), cg.pending_rc_calls.items.len);
+            }
+        }
+    }
+
+    // Live execution on Apple Silicon: compile all 5 helpers (atomic + single_thread,
+    // incref + decref) with full child draining & BL patching, then run on real refcounted RocStrs!
+    if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag == .macos) {
+        const HeapStrBuf = struct {
+            rc: isize align(8),
+            bytes: [32]u8 align(8),
+
+            fn makeRocStr(self: *@This()) RocStr {
+                return .{
+                    .bytes = &self.bytes,
+                    .length = 28,
+                    .capacity_or_alloc_ptr = 32,
+                };
+            }
+        };
+        const small_str = RocStr.fromSliceSmall("short");
+
+        const all_layouts = [_]layout_mod.Idx{ uniform_tu, wrap_str, result_pair_err, three_way_tu, four_str };
+        var cg = try CG.init(allocator, &store, &layouts, .{}, .default);
+        defer cg.deinit();
+        cg.optimize_native = true;
+
+        for ([_]lir.LIR.RcAtomicity{ .atomic, .single_thread }) |atom| {
+            for ([_]layout_mod.RcOp{ .incref, .decref }) |op| {
+                for (all_layouts) |lidx| {
+                    try CG.NativeBridgeHooks.scheduleRcHelper(&cg, .{
+                        .key = .{ .op = op, .layout_idx = lidx },
+                        .atomicity = atom,
+                    });
+                }
+            }
+        }
+        try CG.NativeBridgeHooks.maybeDrainRcHelpers(&cg);
+
+        var exec_mem = try dev.ExecutableMemory.init(cg.codegen.emit.buf.items);
+        defer exec_mem.deinit();
+        const base_addr = @intFromPtr(exec_mem.entryPtr());
+
+        const IncrefFn = *const fn (?*anyopaque, isize) callconv(.c) void;
+        const DecrefFn = *const fn (?*anyopaque) callconv(.c) void;
+
+        for ([_]lir.LIR.RcAtomicity{ .atomic, .single_thread }) |atom| {
+            const getInc = struct {
+                fn f(c: *const CG, b: usize, lidx: layout_mod.Idx, a: lir.LIR.RcAtomicity) IncrefFn {
+                    const v = RcHelperVariant{ .key = .{ .op = .incref, .layout_idx = lidx }, .atomicity = a };
+                    return @ptrFromInt(b + c.compiled_rc_helpers.get(v.encode()).?);
+                }
+            }.f;
+            const getDec = struct {
+                fn f(c: *const CG, b: usize, lidx: layout_mod.Idx, a: lir.LIR.RcAtomicity) DecrefFn {
+                    const v = RcHelperVariant{ .key = .{ .op = .decref, .layout_idx = lidx }, .atomicity = a };
+                    return @ptrFromInt(b + c.compiled_rc_helpers.get(v.encode()).?);
+                }
+            }.f;
+
+            // 1. Uniform tag union: both tags (0 & 1) and null
+            {
+                const inc = getInc(&cg, base_addr, uniform_tu, atom);
+                const dec = getDec(&cg, base_addr, uniform_tu, atom);
+                inc(null, 3);
+                dec(null);
+                var buf: HeapStrBuf = .{ .rc = 2, .bytes = @splat(0) };
+                var mem: [32]u8 align(8) = @splat(0);
+                const disc_off = layouts.rcHelperTagUnionDiscriminantOffset(layouts.rcHelperPlan(.{ .op = .incref, .layout_idx = uniform_tu }).tag_union);
+                @as(*RocStr, @ptrCast(&mem)).* = buf.makeRocStr();
+                for ([_]u8{ 0, 1 }) |tag| {
+                    mem[disc_off] = tag;
+                    inc(&mem, 3);
+                    try std.testing.expectEqual(@as(isize, 5), buf.rc);
+                    dec(&mem);
+                    try std.testing.expectEqual(@as(isize, 4), buf.rc);
+                    buf.rc = 2;
+                }
+            }
+
+            // 2. 1-RC-field struct wrapper with Str at offset 16 (and null)
+            {
+                const inc = getInc(&cg, base_addr, wrap_str, atom);
+                const dec = getDec(&cg, base_addr, wrap_str, atom);
+                inc(null, 3);
+                dec(null);
+                var buf: HeapStrBuf = .{ .rc = 2, .bytes = @splat(0) };
+                const sp = layouts.rcHelperPlan(.{ .op = .incref, .layout_idx = wrap_str }).struct_;
+                var str_off: u32 = 0;
+                for (0..layouts.rcHelperStructFieldCount(sp)) |fi| {
+                    if (layouts.rcHelperStructFieldPlan(sp, @intCast(fi))) |fp| str_off = fp.offset;
+                }
+                var mem: [64]u8 align(16) = @splat(0);
+                @as(*RocStr, @ptrCast(@alignCast(&mem[str_off]))).* = buf.makeRocStr();
+                inc(&mem, 3);
+                try std.testing.expectEqual(@as(isize, 5), buf.rc);
+                dec(&mem);
+                try std.testing.expectEqual(@as(isize, 4), buf.rc);
+            }
+
+            // 3. Result (Str, Str) Str: tag 0 = Err(Str), tag 1 = Ok(Str, Str), plus null
+            {
+                const inc = getInc(&cg, base_addr, result_pair_err, atom);
+                const dec = getDec(&cg, base_addr, result_pair_err, atom);
+                inc(null, 3);
+                dec(null);
+                var b0: HeapStrBuf = .{ .rc = 2, .bytes = @splat(0) };
+                var b1: HeapStrBuf = .{ .rc = 2, .bytes = @splat(0) };
+                const disc_off = layouts.rcHelperTagUnionDiscriminantOffset(layouts.rcHelperPlan(.{ .op = .incref, .layout_idx = result_pair_err }).tag_union);
+                var mem: [64]u8 align(8) = @splat(0);
+                @as(*RocStr, @ptrCast(@alignCast(&mem[0]))).* = b0.makeRocStr();
+                @as(*RocStr, @ptrCast(@alignCast(&mem[24]))).* = b1.makeRocStr();
+                // Tag 0 (Err Str): only b0 changes!
+                mem[disc_off] = 0;
+                inc(&mem, 3);
+                try std.testing.expectEqual(@as(isize, 5), b0.rc);
+                try std.testing.expectEqual(@as(isize, 2), b1.rc);
+                dec(&mem);
+                try std.testing.expectEqual(@as(isize, 4), b0.rc);
+                try std.testing.expectEqual(@as(isize, 2), b1.rc);
+                // Tag 1 (Ok (Str, Str)): BOTH b0 and b1 change!
+                b0.rc = 2;
+                b1.rc = 2;
+                mem[disc_off] = 1;
+                inc(&mem, 3);
+                try std.testing.expectEqual(@as(isize, 5), b0.rc);
+                try std.testing.expectEqual(@as(isize, 5), b1.rc);
+                dec(&mem);
+                try std.testing.expectEqual(@as(isize, 4), b0.rc);
+                try std.testing.expectEqual(@as(isize, 4), b1.rc);
+            }
+
+            // 4. 3-variant tag union: tag 0 = None, tag 1 = Some(Str), tag 2 = Pair(Str, Str)
+            {
+                const inc = getInc(&cg, base_addr, three_way_tu, atom);
+                const dec = getDec(&cg, base_addr, three_way_tu, atom);
+                inc(null, 3);
+                dec(null);
+                var b0: HeapStrBuf = .{ .rc = 2, .bytes = @splat(0) };
+                var b1: HeapStrBuf = .{ .rc = 2, .bytes = @splat(0) };
+                const disc_off = layouts.rcHelperTagUnionDiscriminantOffset(layouts.rcHelperPlan(.{ .op = .incref, .layout_idx = three_way_tu }).tag_union);
+                var mem: [64]u8 align(8) = @splat(0);
+                @as(*RocStr, @ptrCast(@alignCast(&mem[0]))).* = b0.makeRocStr();
+                @as(*RocStr, @ptrCast(@alignCast(&mem[24]))).* = b1.makeRocStr();
+                // Tag 0 (None): untouched
+                mem[disc_off] = 0;
+                inc(&mem, 3);
+                dec(&mem);
+                try std.testing.expectEqual(@as(isize, 2), b0.rc);
+                try std.testing.expectEqual(@as(isize, 2), b1.rc);
+                // Tag 1 (Some Str): only b0 changes
+                mem[disc_off] = 1;
+                inc(&mem, 3);
+                try std.testing.expectEqual(@as(isize, 5), b0.rc);
+                try std.testing.expectEqual(@as(isize, 2), b1.rc);
+                dec(&mem);
+                try std.testing.expectEqual(@as(isize, 4), b0.rc);
+                // Tag 2 (Pair (Str, Str)): both change
+                b0.rc = 2;
+                mem[disc_off] = 2;
+                inc(&mem, 3);
+                try std.testing.expectEqual(@as(isize, 5), b0.rc);
+                try std.testing.expectEqual(@as(isize, 5), b1.rc);
+                dec(&mem);
+                try std.testing.expectEqual(@as(isize, 4), b0.rc);
+                try std.testing.expectEqual(@as(isize, 4), b1.rc);
+            }
+
+            // 5. 4-Str struct (3 heap + 1 small string, plus null)
+            {
+                const inc = getInc(&cg, base_addr, four_str, atom);
+                const dec = getDec(&cg, base_addr, four_str, atom);
+                inc(null, 3);
+                dec(null);
+                var b0: HeapStrBuf = .{ .rc = 2, .bytes = @splat(0) };
+                var b1: HeapStrBuf = .{ .rc = 2, .bytes = @splat(0) };
+                var b3: HeapStrBuf = .{ .rc = 2, .bytes = @splat(0) };
+                var mem: [96]u8 align(8) = @splat(0);
+                @as(*RocStr, @ptrCast(@alignCast(&mem[0]))).* = b0.makeRocStr();
+                @as(*RocStr, @ptrCast(@alignCast(&mem[24]))).* = b1.makeRocStr();
+                @as(*RocStr, @ptrCast(@alignCast(&mem[48]))).* = small_str;
+                @as(*RocStr, @ptrCast(@alignCast(&mem[72]))).* = b3.makeRocStr();
+                inc(&mem, 3);
+                try std.testing.expectEqual(@as(isize, 5), b0.rc);
+                try std.testing.expectEqual(@as(isize, 5), b1.rc);
+                try std.testing.expectEqual(@as(isize, 5), b3.rc);
+                dec(&mem);
+                try std.testing.expectEqual(@as(isize, 4), b0.rc);
+                try std.testing.expectEqual(@as(isize, 4), b1.rc);
+                try std.testing.expectEqual(@as(isize, 4), b3.rc);
+            }
+        }
     }
 }
 

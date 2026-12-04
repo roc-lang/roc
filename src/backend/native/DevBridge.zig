@@ -40,6 +40,92 @@ const list_bytes_offset: i32 = @intCast(RocList.targetFieldOffset(.bytes, 8));
 const list_len_offset: i32 = @intCast(RocList.targetFieldOffset(.length, 8));
 const list_capacity_offset: i32 = @intCast(RocList.targetFieldOffset(.capacity_or_alloc_ptr, 8));
 
+const UnwrappedRcChild = struct {
+    key: layout.RcHelperKey,
+    offset: u32,
+    needs_zero_x1: bool,
+};
+
+/// Unwrap single-child RC wrapper layers (1-RC-field structs, 1-variant or uniform
+/// multi-variant tag unions where every variant shares the same child key, and closures)
+/// down to the inner `RcHelperKey` and accumulated byte offset. Stops if the accumulated
+/// offset would exceed AArch64's 12-bit immediate (`4095`), if a layer has incompatible
+/// `incref` polarity, or after a bounded depth to guard against cyclic layouts.
+fn unwrapTrivialRcChild(
+    layout_store: *const layout.Store,
+    parent_op: layout.RcOp,
+    start_key: layout.RcHelperKey,
+    start_offset: u32,
+) UnwrappedRcChild {
+    var cur = start_key;
+    var off = start_offset;
+    var needs_zero_x1 = (start_key.op == .decref_queued and parent_op != .decref_queued);
+    var depth: u32 = 0;
+    while (depth < 16) : (depth += 1) {
+        switch (layout_store.rcHelperPlan(cur)) {
+            .struct_ => |sp| {
+                const fc = layout_store.rcHelperStructFieldCount(sp);
+                var rc_cnt: u32 = 0;
+                var only_offset: u32 = 0;
+                var only_child: layout.RcHelperKey = undefined;
+                var fi: u32 = 0;
+                while (fi < fc) : (fi += 1) {
+                    if (layout_store.rcHelperStructFieldPlan(sp, fi)) |fp| {
+                        rc_cnt += 1;
+                        if (rc_cnt > 1) break;
+                        only_offset = fp.offset;
+                        only_child = fp.child;
+                    }
+                }
+                if (rc_cnt != 1) break;
+                if (only_child.op == .host_drop) break;
+                if ((cur.op == .incref) != (only_child.op == .incref)) break;
+                const next_off = std.math.add(u32, off, only_offset) catch break;
+                if (next_off > 4095) break;
+                if (only_child.op == .decref_queued and cur.op != .decref_queued) {
+                    needs_zero_x1 = true;
+                }
+                cur = only_child;
+                off = next_off;
+            },
+            .tag_union => |tp| {
+                const vc = layout_store.rcHelperTagUnionVariantCount(tp);
+                if (vc == 0) break;
+                const first = layout_store.rcHelperTagUnionVariantPlan(tp, 0) orelse break;
+                var all_same = true;
+                var vi: u32 = 1;
+                while (vi < vc) : (vi += 1) {
+                    const vp = layout_store.rcHelperTagUnionVariantPlan(tp, vi) orelse {
+                        all_same = false;
+                        break;
+                    };
+                    if (vp.encode() != first.encode()) {
+                        all_same = false;
+                        break;
+                    }
+                }
+                if (!all_same) break;
+                if (first.op == .host_drop) break;
+                if ((cur.op == .incref) != (first.op == .incref)) break;
+                if (first.op == .decref_queued and cur.op != .decref_queued) {
+                    needs_zero_x1 = true;
+                }
+                cur = first;
+            },
+            .closure => |child_key| {
+                if (child_key.op == .host_drop) break;
+                if ((cur.op == .incref) != (child_key.op == .incref)) break;
+                if (child_key.op == .decref_queued and cur.op != .decref_queued) {
+                    needs_zero_x1 = true;
+                }
+                cur = child_key;
+            },
+            else => break,
+        }
+    }
+    return .{ .key = cur, .offset = off, .needs_zero_x1 = needs_zero_x1 };
+}
+
 /// Instantiate the `MachIR` dev-driver bridge for a concrete `LirCodeGen(machine_abi)` type.
 pub fn Bridge(comptime CG: type) type {
     const Hooks = CG.NativeBridgeHooks;
@@ -1457,13 +1543,14 @@ pub fn Bridge(comptime CG: type) type {
                     const ctx: *const @This() = @ptrCast(@alignCast(raw));
                     if (!ctx.optimize_native) return null;
                     const key = layout.RcHelperKey.decode(rc_key);
-                    return switch (ctx.layouts.rcHelperPlan(key)) {
+                    const unwrapped = unwrapTrivialRcChild(ctx.layouts, key.op, key, 0);
+                    return switch (ctx.layouts.rcHelperPlan(unwrapped.key)) {
                         // Pure leaf zero-frame AArch64 helpers in `DevBridge` clobber only
                         // X0, X2, X3 (plus IP0/IP1 reserved for linker veneers) and zero FPRs.
-                        .str_incref, .box_incref => .{
+                        .str_incref, .box_incref => if (unwrapped.offset <= 4095) .{
                             .gpr = (@as(u32, 1) << 0) | (@as(u32, 1) << 2) | (@as(u32, 1) << 3) | (@as(u32, 1) << 16) | (@as(u32, 1) << 17),
                             .fpr = 0,
-                        },
+                        } else null,
                         .noop,
                         .str_decref,
                         .str_free,
@@ -2074,6 +2161,16 @@ pub fn Bridge(comptime CG: type) type {
                     try word(cg, 0xB400_0000 | @as(u32, reg.enc()));
                     return off;
                 }
+                fn cbzW(cg: anytype, reg: GeneralReg) Allocator.Error!usize {
+                    const off = cg.currentOffset();
+                    try word(cg, 0x3400_0000 | @as(u32, reg.enc()));
+                    return off;
+                }
+                fn cbnzW(cg: anytype, reg: GeneralReg) Allocator.Error!usize {
+                    const off = cg.currentOffset();
+                    try word(cg, 0x3500_0000 | @as(u32, reg.enc()));
+                    return off;
+                }
                 fn tbnz63(cg: anytype, reg: GeneralReg) Allocator.Error!usize {
                     const off = cg.currentOffset();
                     try word(cg, 0xB7F8_0000 | @as(u32, reg.enc()));
@@ -2099,19 +2196,500 @@ pub fn Bridge(comptime CG: type) type {
                     std.mem.writeInt(u32, cg.emit.buf.items[loc..][0..4], patched, .little);
                 }
             };
+            const InlineLeaf = struct {
+                fn strIncref(s: *CG, is_single_thread: bool, check_null: bool, field_offset: u32) Allocator.Error!usize {
+                    // Zero-frame, zero-call leaf AArch64 Str incref (clobbers only X0, X2, X3).
+                    comptime std.debug.assert(str_bytes_offset == 0 and str_capacity_offset == 8 and str_len_offset == 16);
+                    const null_ret: ?usize = if (check_null) try ShortBr.cbz(&s.codegen, .X0) else null;
+                    if (field_offset != 0) {
+                        try s.codegen.emit.addRegRegImm12(.w64, .X0, .X0, @intCast(field_offset));
+                    }
+                    try Hooks.emitLoad(s, .w64, .X2, .X0, str_len_offset);
+                    const small_ret = try ShortBr.tbnz63(&s.codegen, .X2);
+                    try ShortBr.word(&s.codegen, 0xA940_0800); // LDP X0, X2, [X0]
+                    try ShortBr.word(&s.codegen, 0x927F_F843); // AND X3, X2, #-2
+                    try ShortBr.word(&s.codegen, 0xF240_005F); // TST X2, #1
+                    try ShortBr.word(&s.codegen, 0x9A83_0000); // CSEL X0, X0, X3, EQ
+                    try ShortBr.word(&s.codegen, 0x927D_F000); // AND X0, X0, #-8
+                    const zero_ret = try ShortBr.cbz(&s.codegen, .X0);
+                    try s.codegen.emit.ldurRegMem(.w64, .X2, .X0, -8);
+                    const imm_ret = try ShortBr.cbz(&s.codegen, .X2);
+                    if (is_single_thread) {
+                        try s.codegen.emit.addRegRegReg(.w64, .X2, .X2, .X1);
+                        try s.codegen.emit.sturRegMem(.w64, .X2, .X0, -8);
+                    } else if (comptime machine_abi == .aarch64_apple) {
+                        try s.codegen.emit.subRegRegImm12(.w64, .X0, .X0, 8);
+                        try ShortBr.word(&s.codegen, 0xF821_001F); // STADD X1, [X0]
+                    } else {
+                        try s.codegen.emit.subRegRegImm12(.w64, .X0, .X0, 8);
+                        try ShortBr.word(&s.codegen, 0xC85F_7C02); // LDXR X2, [X0]
+                        try s.codegen.emit.addRegRegReg(.w64, .X2, .X2, .X1);
+                        try ShortBr.word(&s.codegen, 0xC803_7C02); // STXR W3, X2, [X0]
+                        try ShortBr.word(&s.codegen, 0x35FF_FFA3); // CBNZ W3, -12
+                    }
+                    const ro = s.codegen.currentOffset();
+                    if (null_ret) |nr| ShortBr.patch(&s.codegen, nr, ro);
+                    ShortBr.patchTbnz(&s.codegen, small_ret, ro);
+                    ShortBr.patch(&s.codegen, zero_ret, ro);
+                    ShortBr.patch(&s.codegen, imm_ret, ro);
+                    try s.codegen.emit.ret();
+                    return ro;
+                }
+
+                fn strDecref(s: *CG, is_single_thread: bool, atom_ll: LowLevelBuiltins.RcAtomicity, check_null: bool, field_offset: u32) Allocator.Error!usize {
+                    // Zero-frame single-hop AArch64 Str decref: inline fast path, tail-call
+                    // `free_data_ptr` only when refcount reaches zero.
+                    comptime std.debug.assert(str_bytes_offset == 0 and str_capacity_offset == 8 and str_len_offset == 16);
+                    const null_ret: ?usize = if (check_null) try ShortBr.cbz(&s.codegen, .X0) else null;
+                    if (field_offset != 0) {
+                        try s.codegen.emit.addRegRegImm12(.w64, .X0, .X0, @intCast(field_offset));
+                    }
+                    try Hooks.emitLoad(s, .w64, .X2, .X0, str_len_offset);
+                    const small_ret = try ShortBr.tbnz63(&s.codegen, .X2);
+                    try ShortBr.word(&s.codegen, 0xA940_0800); // LDP X0, X2, [X0]
+                    try ShortBr.word(&s.codegen, 0x927F_F843); // AND X3, X2, #-2
+                    try ShortBr.word(&s.codegen, 0xF240_005F); // TST X2, #1
+                    try ShortBr.word(&s.codegen, 0x9A83_0000); // CSEL X0, X0, X3, EQ
+                    try ShortBr.word(&s.codegen, 0x927D_F000); // AND X0, X0, #-8
+                    const zero_ret = try ShortBr.cbz(&s.codegen, .X0);
+                    try s.codegen.emit.ldurRegMem(.w64, .X2, .X0, -8);
+                    const imm_ret = try ShortBr.cbz(&s.codegen, .X2);
+                    const free_jmp = if (is_single_thread) blk_st: {
+                        try s.codegen.emit.subRegRegImm12(.w64, .X2, .X2, 1);
+                        try s.codegen.emit.sturRegMem(.w64, .X2, .X0, -8);
+                        break :blk_st try ShortBr.cbz(&s.codegen, .X2);
+                    } else if (comptime machine_abi == .aarch64_apple) blk_lse: {
+                        try s.codegen.emit.subRegRegImm12(.w64, .X3, .X0, 8);
+                        try ShortBr.word(&s.codegen, 0x9280_0002); // MOV X2, #-1
+                        try ShortBr.word(&s.codegen, 0xF8E2_0062); // LDADDAL X2, X2, [X3]
+                        try s.codegen.emit.cmpRegImm12(.w64, .X2, 1);
+                        break :blk_lse try ShortBr.bcond(&s.codegen, .eq);
+                    } else blk_llsc: {
+                        try s.codegen.emit.subRegRegImm12(.w64, .X3, .X0, 8);
+                        try ShortBr.word(&s.codegen, 0xC85F_FC62); // LDAXR X2, [X3]
+                        try s.codegen.emit.subRegRegImm12(.w64, .X4, .X2, 1);
+                        try ShortBr.word(&s.codegen, 0xC805_FC64); // STLXR W5, X4, [X3]
+                        try ShortBr.word(&s.codegen, 0x35FF_FFA5); // CBNZ W5, -12
+                        try s.codegen.emit.cmpRegImm12(.w64, .X2, 1);
+                        break :blk_llsc try ShortBr.bcond(&s.codegen, .eq);
+                    };
+                    const ro = s.codegen.currentOffset();
+                    if (null_ret) |nr| ShortBr.patch(&s.codegen, nr, ro);
+                    ShortBr.patchTbnz(&s.codegen, small_ret, ro);
+                    ShortBr.patch(&s.codegen, zero_ret, ro);
+                    ShortBr.patch(&s.codegen, imm_ret, ro);
+                    try s.codegen.emit.ret();
+                    ShortBr.patch(&s.codegen, free_jmp, s.codegen.currentOffset());
+                    try s.codegen.emitLoadImm(.X1, 1);
+                    try s.codegen.emitLoadImm(.X2, 0);
+                    try emitA64BuiltinTailCall(s, LowLevelBuiltins.rcHelper(.data_ptr_free, atom_ll));
+                    return ro;
+                }
+
+                fn strFree(s: *CG, atom_ll: LowLevelBuiltins.RcAtomicity, check_null: bool, field_offset: u32) Allocator.Error!usize {
+                    comptime std.debug.assert(str_bytes_offset == 0 and str_capacity_offset == 8 and str_len_offset == 16);
+                    const null_ret: ?usize = if (check_null) try ShortBr.cbz(&s.codegen, .X0) else null;
+                    if (field_offset != 0) {
+                        try s.codegen.emit.addRegRegImm12(.w64, .X0, .X0, @intCast(field_offset));
+                    }
+                    try Hooks.emitLoad(s, .w64, .X2, .X0, str_len_offset);
+                    const small_ret = try ShortBr.tbnz63(&s.codegen, .X2);
+                    try ShortBr.word(&s.codegen, 0xA940_0800); // LDP X0, X2, [X0]
+                    try ShortBr.word(&s.codegen, 0x927F_F843); // AND X3, X2, #-2
+                    try ShortBr.word(&s.codegen, 0xF240_005F); // TST X2, #1
+                    try ShortBr.word(&s.codegen, 0x9A83_0000); // CSEL X0, X0, X3, EQ
+                    try s.codegen.emitLoadImm(.X1, 1);
+                    try s.codegen.emitLoadImm(.X2, 0);
+                    try emitA64BuiltinTailCall(s, LowLevelBuiltins.rcHelper(.data_ptr_free, atom_ll));
+                    const ro = s.codegen.currentOffset();
+                    if (null_ret) |nr| ShortBr.patch(&s.codegen, nr, ro);
+                    ShortBr.patchTbnz(&s.codegen, small_ret, ro);
+                    try s.codegen.emit.ret();
+                    return ro;
+                }
+
+                fn boxIncref(s: *CG, is_single_thread: bool, check_null: bool, field_offset: u32) Allocator.Error!usize {
+                    // Zero-frame, zero-call leaf AArch64 box incref (clobbers only X0, X2, X3).
+                    const null_ret: ?usize = if (check_null) try ShortBr.cbz(&s.codegen, .X0) else null;
+                    if (field_offset != 0) {
+                        try s.codegen.emit.addRegRegImm12(.w64, .X0, .X0, @intCast(field_offset));
+                    }
+                    try Hooks.emitLoad(s, .w64, .X0, .X0, 0);
+                    try ShortBr.word(&s.codegen, 0x927D_F000); // AND X0, X0, #-8
+                    const zero_ret = try ShortBr.cbz(&s.codegen, .X0);
+                    try s.codegen.emit.ldurRegMem(.w64, .X2, .X0, -8);
+                    const imm_ret = try ShortBr.cbz(&s.codegen, .X2);
+                    if (is_single_thread) {
+                        try s.codegen.emit.addRegRegReg(.w64, .X2, .X2, .X1);
+                        try s.codegen.emit.sturRegMem(.w64, .X2, .X0, -8);
+                    } else if (comptime machine_abi == .aarch64_apple) {
+                        try s.codegen.emit.subRegRegImm12(.w64, .X0, .X0, 8);
+                        try ShortBr.word(&s.codegen, 0xF821_001F); // STADD X1, [X0]
+                    } else {
+                        try s.codegen.emit.subRegRegImm12(.w64, .X0, .X0, 8);
+                        try ShortBr.word(&s.codegen, 0xC85F_7C02); // LDXR X2, [X0]
+                        try s.codegen.emit.addRegRegReg(.w64, .X2, .X2, .X1);
+                        try ShortBr.word(&s.codegen, 0xC803_7C02); // STXR W3, X2, [X0]
+                        try ShortBr.word(&s.codegen, 0x35FF_FFA3); // CBNZ W3, -12
+                    }
+                    const ro = s.codegen.currentOffset();
+                    if (null_ret) |nr| ShortBr.patch(&s.codegen, nr, ro);
+                    ShortBr.patch(&s.codegen, zero_ret, ro);
+                    ShortBr.patch(&s.codegen, imm_ret, ro);
+                    try s.codegen.emit.ret();
+                    return ro;
+                }
+
+                fn boxDecrefOrFreeTail(
+                    s: *CG,
+                    atom: LIR.RcAtomicity,
+                    atom_ll: LowLevelBuiltins.RcAtomicity,
+                    is_decref: bool,
+                    box_plan: anytype,
+                    field_offset: u32,
+                ) Allocator.Error!void {
+                    const bfn = LowLevelBuiltins.rcHelper(if (is_decref) .box_decref else .box_free, atom_ll);
+                    if (field_offset != 0) {
+                        try s.codegen.emit.addRegRegImm12(.w64, .X0, .X0, @intCast(field_offset));
+                    }
+                    try Hooks.emitLoad(s, .w64, .X0, .X0, 0);
+                    try s.codegen.emitLoadImm(.X1, box_plan.elem_alignment);
+                    if (box_plan.child) |child_key| {
+                        const child = RcHelperVariant{ .key = child_key, .atomicity = atom };
+                        const addr_off = s.codegen.currentOffset();
+                        try s.codegen.emit.pcRelAddrSequence(.X2, .X5, 0, 0, false);
+                        try s.pending_rc_addrs.append(s.allocator, .{ .instr_offset = addr_off, .target_key = child.encode() });
+                        try Hooks.scheduleRcHelper(s, child);
+                    } else {
+                        try s.codegen.emitLoadImm(.X2, 0);
+                    }
+                    try emitA64BuiltinTailCall(s, bfn);
+                }
+
+                fn boxQueuedTail(
+                    s: *CG,
+                    atom: LIR.RcAtomicity,
+                    is_decref: bool,
+                    box_plan: anytype,
+                    uv: UnwrappedRcChild,
+                ) Allocator.Error!void {
+                    const mode: builtins.utils.DropMode = if (is_decref) queuedDropMode(atom) else .free;
+                    if (uv.offset != 0) {
+                        try s.codegen.emit.addRegRegImm12(.w64, .X0, .X0, @intCast(uv.offset));
+                    }
+                    try Hooks.emitLoad(s, .w64, .X0, .X0, 0);
+                    if (uv.key.op == .decref_queued and !uv.needs_zero_x1) {
+                        try s.codegen.emit.movRegReg(.w64, .X3, .X1);
+                    } else {
+                        try s.codegen.emitLoadImm(.X3, 0);
+                    }
+                    const child = RcHelperVariant{ .key = box_plan.child, .atomicity = atom };
+                    const addr_off = s.codegen.currentOffset();
+                    try s.codegen.emit.pcRelAddrSequence(.X2, .X5, 0, 0, false);
+                    try s.pending_rc_addrs.append(s.allocator, .{ .instr_offset = addr_off, .target_key = child.encode() });
+                    try Hooks.scheduleRcHelper(s, child);
+                    try s.codegen.emitLoadImm(.X1, box_plan.elem_alignment);
+                    try s.codegen.emitLoadImm(.X4, @backingInt(mode));
+                    try emitA64BuiltinTailCall(s, .box_drop_queued);
+                }
+
+                fn listIncrefTail(
+                    s: *CG,
+                    atom_ll: LowLevelBuiltins.RcAtomicity,
+                    list_plan: anytype,
+                    field_offset: u32,
+                ) Allocator.Error!void {
+                    if (field_offset != 0) {
+                        try s.codegen.emit.addRegRegImm12(.w64, .X0, .X0, @intCast(field_offset));
+                    }
+                    try s.codegen.emit.movRegReg(.w64, .X3, .X1);
+                    try Hooks.emitLoad(s, .w64, .X1, .X0, list_len_offset);
+                    try Hooks.emitLoad(s, .w64, .X2, .X0, list_capacity_offset);
+                    try Hooks.emitLoad(s, .w64, .X0, .X0, list_bytes_offset);
+                    try s.codegen.emitLoadImm(.X4, @intFromBool(list_plan.child != null));
+                    try emitA64BuiltinTailCall(s, LowLevelBuiltins.rcHelper(.list_incref, atom_ll));
+                }
+
+                fn listDecrefOrFreeTail(
+                    s: *CG,
+                    atom: LIR.RcAtomicity,
+                    atom_ll: LowLevelBuiltins.RcAtomicity,
+                    is_decref: bool,
+                    list_plan: anytype,
+                    field_offset: u32,
+                ) Allocator.Error!void {
+                    const bfn = LowLevelBuiltins.rcHelper(if (is_decref) .list_decref else .list_free, atom_ll);
+                    if (field_offset != 0) {
+                        try s.codegen.emit.addRegRegImm12(.w64, .X0, .X0, @intCast(field_offset));
+                    }
+                    try Hooks.emitLoad(s, .w64, .X1, .X0, list_len_offset);
+                    try Hooks.emitLoad(s, .w64, .X2, .X0, list_capacity_offset);
+                    try Hooks.emitLoad(s, .w64, .X0, .X0, list_bytes_offset);
+                    try s.codegen.emitLoadImm(.X3, list_plan.elem_alignment);
+                    try s.codegen.emitLoadImm(.X4, @intCast(list_plan.elem_width));
+                    if (list_plan.child) |child_key| {
+                        const child = RcHelperVariant{ .key = child_key, .atomicity = atom };
+                        const addr_off = s.codegen.currentOffset();
+                        try s.codegen.emit.pcRelAddrSequence(.X5, .X6, 0, 0, false);
+                        try s.pending_rc_addrs.append(s.allocator, .{ .instr_offset = addr_off, .target_key = child.encode() });
+                        try Hooks.scheduleRcHelper(s, child);
+                    } else {
+                        try s.codegen.emitLoadImm(.X5, 0);
+                    }
+                    try emitA64BuiltinTailCall(s, bfn);
+                }
+
+                fn listQueuedTail(
+                    s: *CG,
+                    atom: LIR.RcAtomicity,
+                    is_decref: bool,
+                    list_plan: anytype,
+                    uv: UnwrappedRcChild,
+                ) Allocator.Error!void {
+                    const mode: builtins.utils.DropMode = if (is_decref) queuedDropMode(atom) else .free;
+                    if (uv.offset != 0) {
+                        try s.codegen.emit.addRegRegImm12(.w64, .X0, .X0, @intCast(uv.offset));
+                    }
+                    if (uv.key.op == .decref_queued and !uv.needs_zero_x1) {
+                        try s.codegen.emit.movRegReg(.w64, .X4, .X1);
+                    } else {
+                        try s.codegen.emitLoadImm(.X4, 0);
+                    }
+                    try s.codegen.emitLoadImm(.X1, list_plan.elem_alignment);
+                    try s.codegen.emitLoadImm(.X2, @intCast(list_plan.elem_width));
+                    const child = RcHelperVariant{ .key = list_plan.child, .atomicity = atom };
+                    const addr_off = s.codegen.currentOffset();
+                    try s.codegen.emit.pcRelAddrSequence(.X3, .X6, 0, 0, false);
+                    try s.pending_rc_addrs.append(s.allocator, .{ .instr_offset = addr_off, .target_key = child.encode() });
+                    try Hooks.scheduleRcHelper(s, child);
+                    try s.codegen.emitLoadImm(.X5, @backingInt(mode));
+                    try emitA64BuiltinTailCall(s, .list_drop_queued);
+                }
+
+                fn erasedCallableTail(
+                    s: *CG,
+                    atom_ll: LowLevelBuiltins.RcAtomicity,
+                    bfn_kind: enum { incref, decref, free },
+                    field_offset: u32,
+                ) Allocator.Error!void {
+                    const bfn = switch (bfn_kind) {
+                        .incref => LowLevelBuiltins.rcHelper(.erased_callable_incref, atom_ll),
+                        .decref => LowLevelBuiltins.rcHelper(.erased_callable_decref, atom_ll),
+                        .free => LowLevelBuiltins.rcHelper(.erased_callable_free, atom_ll),
+                    };
+                    if (field_offset != 0) {
+                        try s.codegen.emit.addRegRegImm12(.w64, .X0, .X0, @intCast(field_offset));
+                    }
+                    try Hooks.emitLoad(s, .w64, .X0, .X0, 0);
+                    try emitA64BuiltinTailCall(s, bfn);
+                }
+            };
+
+            const emitCompactStructBody = struct {
+                fn emit(
+                    s: *CG,
+                    atom: LIR.RcAtomicity,
+                    struct_plan: anytype,
+                    parent_op: layout.RcOp,
+                    parent_needs_zero_x1: bool,
+                    check_null: bool,
+                    base_offset: u32,
+                    sw_callee_mask_out: *u32,
+                ) Allocator.Error!?usize {
+                    const field_count = s.layout_store.rcHelperStructFieldCount(struct_plan);
+                    var fields_buf: [64]UnwrappedRcChild = undefined;
+                    var n: usize = 0;
+                    var fi: u32 = 0;
+                    while (fi < field_count) : (fi += 1) {
+                        if (s.layout_store.rcHelperStructFieldPlan(struct_plan, fi)) |fp| {
+                            if (n >= fields_buf.len) return null;
+                            if (fp.child.op == .host_drop or (parent_op == .incref) != (fp.child.op == .incref)) return null;
+                            const abs_off = std.math.add(u32, base_offset, fp.offset) catch return null;
+                            if (abs_off > 4095) return null;
+                            var uf = unwrapTrivialRcChild(s.layout_store, parent_op, fp.child, abs_off);
+                            if (parent_needs_zero_x1 and uf.key.op == .decref_queued) {
+                                uf.needs_zero_x1 = true;
+                            }
+                            if (uf.offset > 4095 or uf.key.op == .host_drop or (parent_op == .incref) != (uf.key.op == .incref)) return null;
+                            fields_buf[n] = uf;
+                            n += 1;
+                        }
+                    }
+                    if (n == 0) return null;
+                    if (n == 1) {
+                        const f0 = fields_buf[0];
+                        const null_ret: ?usize = if (check_null) try ShortBr.cbz(&s.codegen, .X0) else null;
+                        try s.codegen.emit.stpPreIndex(.w64, .FP, .LR, .ZRSP, -2);
+                        if (f0.offset != 0) {
+                            try s.codegen.emit.addRegRegImm12(.w64, .X0, .X0, @intCast(f0.offset));
+                        }
+                        if (f0.key.op == .decref_queued and (f0.needs_zero_x1 or parent_needs_zero_x1 or parent_op != .decref_queued)) {
+                            try s.codegen.emitLoadImm(.X1, 0);
+                        }
+                        const cv = RcHelperVariant{ .key = f0.key, .atomicity = atom };
+                        try Hooks.emitPendingRcCall(s, cv);
+                        try Hooks.scheduleRcHelper(s, cv);
+                        try s.codegen.emit.ldpPostIndex(.w64, .FP, .LR, .ZRSP, 2);
+                        const ro = s.codegen.currentOffset();
+                        if (null_ret) |nr| ShortBr.patch(&s.codegen, nr, ro);
+                        try s.codegen.emit.ret();
+                        return ro;
+                    }
+                    const needs_arg1 = (parent_op == .incref) or (parent_op == .decref_queued and !parent_needs_zero_x1);
+                    const null_ret: ?usize = if (check_null) try ShortBr.cbz(&s.codegen, .X0) else null;
+                    try s.codegen.emit.stpPreIndex(.w64, .FP, .LR, .ZRSP, -2);
+                    try s.codegen.emit.stpPreIndex(.w64, .X19, .X20, .ZRSP, -2);
+                    try s.codegen.emit.movRegReg(.w64, .X19, .X0);
+                    if (needs_arg1) {
+                        try s.codegen.emit.movRegReg(.w64, .X20, .X1);
+                    }
+                    for (fields_buf[0..n], 0..) |f, idx| {
+                        if (idx == 0) {
+                            if (f.offset != 0) {
+                                try s.codegen.emit.addRegRegImm12(.w64, .X0, .X19, @intCast(f.offset));
+                            }
+                            if (f.key.op == .decref_queued and (f.needs_zero_x1 or parent_needs_zero_x1 or !needs_arg1)) {
+                                try s.codegen.emitLoadImm(.X1, 0);
+                            }
+                        } else {
+                            if (f.offset != 0) {
+                                try s.codegen.emit.addRegRegImm12(.w64, .X0, .X19, @intCast(f.offset));
+                            } else {
+                                try s.codegen.emit.movRegReg(.w64, .X0, .X19);
+                            }
+                            if (f.key.op == .incref) {
+                                try s.codegen.emit.movRegReg(.w64, .X1, .X20);
+                            } else if (f.key.op == .decref_queued) {
+                                if (f.needs_zero_x1 or parent_needs_zero_x1 or !needs_arg1) {
+                                    try s.codegen.emitLoadImm(.X1, 0);
+                                } else {
+                                    try s.codegen.emit.movRegReg(.w64, .X1, .X20);
+                                }
+                            }
+                        }
+                        const cv = RcHelperVariant{ .key = f.key, .atomicity = atom };
+                        try Hooks.emitPendingRcCall(s, cv);
+                        try Hooks.scheduleRcHelper(s, cv);
+                    }
+                    try s.codegen.emit.ldpPostIndex(.w64, .X19, .X20, .ZRSP, 2);
+                    try s.codegen.emit.ldpPostIndex(.w64, .FP, .LR, .ZRSP, 2);
+                    const ro = s.codegen.currentOffset();
+                    if (null_ret) |nr| ShortBr.patch(&s.codegen, nr, ro);
+                    try s.codegen.emit.ret();
+                    sw_callee_mask_out.* |= (@as(u32, 1) << 19) | (@as(u32, 1) << 20);
+                    return ro;
+                }
+            }.emit;
+
+            const emitVariantHandler = struct {
+                fn emit(
+                    s: *CG,
+                    atom: LIR.RcAtomicity,
+                    is_single_thread: bool,
+                    atom_ll: LowLevelBuiltins.RcAtomicity,
+                    uv: UnwrappedRcChild,
+                    sw_callee_mask_out: *u32,
+                ) Allocator.Error!?usize {
+                    switch (s.layout_store.rcHelperPlan(uv.key)) {
+                        .str_incref => return try InlineLeaf.strIncref(s, is_single_thread, false, uv.offset),
+                        .str_decref => return try InlineLeaf.strDecref(s, is_single_thread, atom_ll, false, uv.offset),
+                        .str_free => return try InlineLeaf.strFree(s, atom_ll, false, uv.offset),
+                        .box_incref => return try InlineLeaf.boxIncref(s, is_single_thread, false, uv.offset),
+                        .box_decref => |bp| {
+                            try InlineLeaf.boxDecrefOrFreeTail(s, atom, atom_ll, true, bp, uv.offset);
+                            return null;
+                        },
+                        .box_free => |bp| {
+                            try InlineLeaf.boxDecrefOrFreeTail(s, atom, atom_ll, false, bp, uv.offset);
+                            return null;
+                        },
+                        .box_decref_queued => |bp| {
+                            try InlineLeaf.boxQueuedTail(s, atom, true, bp, uv);
+                            return null;
+                        },
+                        .box_free_queued => |bp| {
+                            try InlineLeaf.boxQueuedTail(s, atom, false, bp, uv);
+                            return null;
+                        },
+                        .list_incref => |lp| {
+                            try InlineLeaf.listIncrefTail(s, atom_ll, lp, uv.offset);
+                            return null;
+                        },
+                        .list_decref => |lp| {
+                            try InlineLeaf.listDecrefOrFreeTail(s, atom, atom_ll, true, lp, uv.offset);
+                            return null;
+                        },
+                        .list_free => |lp| {
+                            try InlineLeaf.listDecrefOrFreeTail(s, atom, atom_ll, false, lp, uv.offset);
+                            return null;
+                        },
+                        .list_decref_queued => |lp| {
+                            try InlineLeaf.listQueuedTail(s, atom, true, lp, uv);
+                            return null;
+                        },
+                        .list_free_queued => |lp| {
+                            try InlineLeaf.listQueuedTail(s, atom, false, lp, uv);
+                            return null;
+                        },
+                        .erased_callable_incref => {
+                            try InlineLeaf.erasedCallableTail(s, atom_ll, .incref, uv.offset);
+                            return null;
+                        },
+                        .erased_callable_decref => {
+                            try InlineLeaf.erasedCallableTail(s, atom_ll, .decref, uv.offset);
+                            return null;
+                        },
+                        .erased_callable_free => {
+                            try InlineLeaf.erasedCallableTail(s, atom_ll, .free, uv.offset);
+                            return null;
+                        },
+                        .struct_ => |sp| {
+                            if (try emitCompactStructBody(s, atom, sp, uv.key.op, uv.needs_zero_x1, false, uv.offset, sw_callee_mask_out)) |ro| {
+                                return ro;
+                            }
+                        },
+                        .tag_union, .closure, .noop => {},
+                    }
+                    try s.codegen.emit.stpPreIndex(.w64, .FP, .LR, .ZRSP, -2);
+                    if (uv.offset != 0) {
+                        try s.codegen.emit.addRegRegImm12(.w64, .X0, .X0, @intCast(uv.offset));
+                    }
+                    if (uv.key.op == .decref_queued and uv.needs_zero_x1) {
+                        try s.codegen.emitLoadImm(.X1, 0);
+                    }
+                    const cv = RcHelperVariant{ .key = uv.key, .atomicity = atom };
+                    try Hooks.emitPendingRcCall(s, cv);
+                    try Hooks.scheduleRcHelper(s, cv);
+                    try s.codegen.emit.ldpPostIndex(.w64, .FP, .LR, .ZRSP, 2);
+                    const ro = s.codegen.currentOffset();
+                    try s.codegen.emit.ret();
+                    return ro;
+                }
+            }.emit;
+
+            const top_unwrapped = unwrapTrivialRcChild(self.layout_store, payload.key.op, payload.key, 0);
+            const effective_key = top_unwrapped.key;
+            const effective_plan = if (effective_key.encode() == payload.key.encode())
+                helper_plan
+            else
+                self.layout_store.rcHelperPlan(effective_key);
+            const base_offset = top_unwrapped.offset;
+
             var emitted_shrinkwrap = false;
             var ret_off: usize = 0;
             var sw_callee_mask: u32 = 0;
-            switch (helper_plan) {
+            switch (effective_plan) {
                 .tag_union => |tag_plan| {
                     const variant_count = self.layout_store.rcHelperTagUnionVariantCount(tag_plan);
                     if (variant_count == 1) {
                         if (self.layout_store.rcHelperTagUnionVariantPlan(tag_plan, 0)) |rc_child_key| {
-                            if (rc_child_key.op != .host_drop and (payload.key.op == .incref) == (rc_child_key.op == .incref)) {
-                                try self.codegen.emit.cmpRegImm12(.w64, .X0, 0);
-                                const null_ret = try self.codegen.emitCondJump(.eq);
+                            if (rc_child_key.op != .host_drop and (effective_key.op == .incref) == (rc_child_key.op == .incref)) {
+                                const null_ret = try ShortBr.cbz(&self.codegen, .X0);
+                                if (base_offset != 0) {
+                                    try self.codegen.emit.addRegRegImm12(.w64, .X0, .X0, @intCast(base_offset));
+                                }
                                 try self.codegen.emit.stpPreIndex(.w64, .FP, .LR, .ZRSP, -2);
-                                if (rc_child_key.op == .decref_queued and payload.key.op != .decref_queued) {
+                                if (rc_child_key.op == .decref_queued and (effective_key.op != .decref_queued or top_unwrapped.needs_zero_x1)) {
                                     try self.codegen.emitLoadImm(.X1, 0);
                                 }
                                 const child = RcHelperVariant{ .key = rc_child_key, .atomicity = payload.atomicity };
@@ -2119,7 +2697,7 @@ pub fn Bridge(comptime CG: type) type {
                                 try Hooks.scheduleRcHelper(self, child);
                                 try self.codegen.emit.ldpPostIndex(.w64, .FP, .LR, .ZRSP, 2);
                                 ret_off = self.codegen.currentOffset();
-                                try self.codegen.patchJump(null_ret, ret_off);
+                                ShortBr.patch(&self.codegen, null_ret, ret_off);
                                 try self.codegen.emit.ret();
                                 emitted_shrinkwrap = true;
                             }
@@ -2139,11 +2717,10 @@ pub fn Bridge(comptime CG: type) type {
                                     rc_child_key = ck;
                                 }
                             }
-                            if (rc_variant_count == 1 and rc_vi <= 4095 and rc_child_key.op != .host_drop and (payload.key.op == .incref) == (rc_child_key.op == .incref)) {
-                                // If the single RC variant is a 2-field `.struct_` (e.g. `binary_trees` `Node(val, Box, Box)`),
-                                // dispatch both fields directly here to avoid an intermediate frame + call!
+                            if (rc_variant_count == 1 and rc_vi <= 4095 and rc_child_key.op != .host_drop and (effective_key.op == .incref) == (rc_child_key.op == .incref)) {
+                                // If the single RC variant is a 2-field `.struct_` of boxes (e.g. `binary_trees` `Node(val, Box, Box)`),
+                                // use the specialized inline / tail-call 2-box fast paths.
                                 const child_plan = self.layout_store.rcHelperPlan(rc_child_key);
-                                var flattened_struct2 = false;
                                 if (child_plan == .struct_) {
                                     const sp = child_plan.struct_;
                                     const fc = self.layout_store.rcHelperStructFieldCount(sp);
@@ -2159,8 +2736,8 @@ pub fn Bridge(comptime CG: type) type {
                                     }
                                     if (rf_cnt == 2 and rfs[0].offset <= 4095 and rfs[1].offset <= 4095 and
                                         rfs[0].child.op != .host_drop and rfs[1].child.op != .host_drop and
-                                        (payload.key.op == .incref) == (rfs[0].child.op == .incref) and
-                                        (payload.key.op == .incref) == (rfs[1].child.op == .incref))
+                                        (effective_key.op == .incref) == (rfs[0].child.op == .incref) and
+                                        (effective_key.op == .incref) == (rfs[1].child.op == .incref))
                                     {
                                         const fp0 = self.layout_store.rcHelperPlan(rfs[0].child);
                                         const fp1 = self.layout_store.rcHelperPlan(rfs[1].child);
@@ -2169,6 +2746,9 @@ pub fn Bridge(comptime CG: type) type {
                                             // uses compact local `cbz` / `b.cond` (zero `nop` padding; entire helper < 128B)
                                             // and single-instruction `and x3, x3, #-8` (0x927DF063).
                                             const null_ret = try ShortBr.cbz(&self.codegen, .X0);
+                                            if (base_offset != 0) {
+                                                try self.codegen.emit.addRegRegImm12(.w64, .X0, .X0, @intCast(base_offset));
+                                            }
                                             try self.codegen.emit.ldrbRegMem(.X2, .X0, @intCast(disc_offset));
                                             try self.codegen.emit.cmpRegImm12(.w32, .X2, @intCast(rc_vi));
                                             const tag_ret = try ShortBr.bcond(&self.codegen, .ne);
@@ -2198,11 +2778,13 @@ pub fn Bridge(comptime CG: type) type {
                                             ShortBr.patch(&self.codegen, skip1_imm, ret_off);
                                             try self.codegen.emit.ret();
                                             emitted_shrinkwrap = true;
-                                            flattened_struct2 = true;
-                                        } else if (single_thread and payload.key.op != .decref_queued and fp0 == .box_decref_queued and fp1 == .box_decref_queued) {
+                                        } else if (single_thread and (effective_key.op != .decref_queued or top_unwrapped.needs_zero_x1) and fp0 == .box_decref_queued and fp1 == .box_decref_queued) {
                                             // Zero-frame inline single-thread decref fast path (`rc > 1`) for 2-box tag union:
                                             // compact local `cbz` / `b.cond` (zero `nop`s; helper < 256B) + `AND X3, X3, #-8`.
                                             const null_ret = try ShortBr.cbz(&self.codegen, .X0);
+                                            if (base_offset != 0) {
+                                                try self.codegen.emit.addRegRegImm12(.w64, .X0, .X0, @intCast(base_offset));
+                                            }
                                             try self.codegen.emit.ldrbRegMem(.X2, .X0, @intCast(disc_offset));
                                             try self.codegen.emit.cmpRegImm12(.w32, .X2, @intCast(rc_vi));
                                             const tag_ret = try ShortBr.bcond(&self.codegen, .ne);
@@ -2278,482 +2860,333 @@ pub fn Bridge(comptime CG: type) type {
                                             try emitA64BuiltinTailCall(self, .box_drop_queued);
                                             sw_callee_mask = (@as(u32, 1) << 19) | (@as(u32, 1) << 20);
                                             emitted_shrinkwrap = true;
-                                            flattened_struct2 = true;
-                                        }
-                                    }
-                                    if (!flattened_struct2 and rf_cnt == 2 and rfs[0].offset <= 4095 and rfs[1].offset <= 4095 and
-                                        rfs[0].child.op != .host_drop and rfs[1].child.op != .host_drop and
-                                        (payload.key.op == .incref) == (rfs[0].child.op == .incref) and
-                                        (payload.key.op == .incref) == (rfs[1].child.op == .incref))
-                                    {
-                                        try self.codegen.emit.cmpRegImm12(.w64, .X0, 0);
-                                        const null_ret = try self.codegen.emitCondJump(.eq);
-                                        try self.codegen.emit.ldrbRegMem(.X2, .X0, @intCast(disc_offset));
-                                        try self.codegen.emit.cmpRegImm12(.w32, .X2, @intCast(rc_vi));
-                                        const tag_ret = try self.codegen.emitCondJump(.ne);
-                                        try self.codegen.emit.stpPreIndex(.w64, .FP, .LR, .ZRSP, -2);
-                                        try self.codegen.emit.stpPreIndex(.w64, .X19, .X20, .ZRSP, -2);
-                                        try self.codegen.emit.movRegReg(.w64, .X19, .X0);
-                                        const needs_arg1 = (payload.key.op == .incref or payload.key.op == .decref_queued);
-                                        if (needs_arg1) {
-                                            try self.codegen.emit.movRegReg(.w64, .X20, .X1);
-                                        }
-                                        // Helper to dispatch a struct field: inline direct builtin call/tail-call for
-                                        // `.box_incref` / `.box_decref_queued` (1 hop instead of 2, zero RC logic in backend),
-                                        // otherwise call the child RC helper.
-                                        const emitFieldDispatch = struct {
-                                            fn emit(
-                                                s: *CG,
-                                                field_off: u32,
-                                                field_child: layout.RcHelperKey,
-                                                atom: LIR.RcAtomicity,
-                                                parent_op: @TypeOf(payload.key.op),
-                                                atom_ll: LowLevelBuiltins.RcAtomicity,
-                                                use_x20: bool,
-                                                is_tail: bool,
-                                            ) Allocator.Error!bool {
-                                                const fplan = s.layout_store.rcHelperPlan(field_child);
-                                                if (fplan == .box_incref) {
-                                                    try Hooks.emitLoad(s, .w64, .X0, .X19, @intCast(field_off));
-                                                    if (use_x20) try s.codegen.emit.movRegReg(.w64, .X1, .X20);
-                                                    const bfn = LowLevelBuiltins.rcHelper(.data_ptr_incref, atom_ll);
-                                                    if (is_tail) {
-                                                        try s.codegen.emit.ldpPostIndex(.w64, .X19, .X20, .ZRSP, 2);
-                                                        try s.codegen.emit.ldpPostIndex(.w64, .FP, .LR, .ZRSP, 2);
-                                                        try emitA64BuiltinTailCall(s, bfn);
-                                                        return true;
-                                                    }
-                                                    try emitA64BuiltinCall(s, bfn);
-                                                    return false;
-                                                }
-                                                if (fplan == .box_decref_queued) {
-                                                    const bp = fplan.box_decref_queued;
-                                                    const mode = queuedDropMode(atom);
-                                                    try Hooks.emitLoad(s, .w64, .X0, .X19, @intCast(field_off));
-                                                    if (parent_op == .decref_queued) {
-                                                        try s.codegen.emit.movRegReg(.w64, .X3, .X20);
-                                                    } else {
-                                                        try s.codegen.emitLoadImm(.X3, 0);
-                                                    }
-                                                    const grand = RcHelperVariant{ .key = bp.child, .atomicity = atom };
-                                                    const addr_off = s.codegen.currentOffset();
-                                                    try s.codegen.emit.pcRelAddrSequence(.X2, .X5, 0, 0, false);
-                                                    try s.pending_rc_addrs.append(s.allocator, .{ .instr_offset = addr_off, .target_key = grand.encode() });
-                                                    try Hooks.scheduleRcHelper(s, grand);
-                                                    try s.codegen.emitLoadImm(.X1, bp.elem_alignment);
-                                                    try s.codegen.emitLoadImm(.X4, @backingInt(mode));
-                                                    if (is_tail) {
-                                                        try s.codegen.emit.ldpPostIndex(.w64, .X19, .X20, .ZRSP, 2);
-                                                        try s.codegen.emit.ldpPostIndex(.w64, .FP, .LR, .ZRSP, 2);
-                                                        try emitA64BuiltinTailCall(s, .box_drop_queued);
-                                                        return true;
-                                                    }
-                                                    try emitA64BuiltinCall(s, .box_drop_queued);
-                                                    return false;
-                                                }
-                                                if (field_off != 0) {
-                                                    try s.codegen.emit.addRegRegImm12(.w64, .X0, .X19, @intCast(field_off));
-                                                } else {
-                                                    try s.codegen.emit.movRegReg(.w64, .X0, .X19);
-                                                }
-                                                if (use_x20) {
-                                                    try s.codegen.emit.movRegReg(.w64, .X1, .X20);
-                                                } else if (field_child.op == .decref_queued and parent_op != .decref_queued) {
-                                                    try s.codegen.emitLoadImm(.X1, 0);
-                                                }
-                                                const cv = RcHelperVariant{ .key = field_child, .atomicity = atom };
-                                                try Hooks.emitPendingRcCall(s, cv);
-                                                try Hooks.scheduleRcHelper(s, cv);
-                                                return false;
+                                        } else if (fp0 == .box_incref or fp1 == .box_incref or fp0 == .box_decref_queued or fp1 == .box_decref_queued) {
+                                            const null_ret = try ShortBr.cbz(&self.codegen, .X0);
+                                            if (base_offset != 0) {
+                                                try self.codegen.emit.addRegRegImm12(.w64, .X0, .X0, @intCast(base_offset));
                                             }
-                                        }.emit;
+                                            try self.codegen.emit.ldrbRegMem(.X2, .X0, @intCast(disc_offset));
+                                            try self.codegen.emit.cmpRegImm12(.w32, .X2, @intCast(rc_vi));
+                                            const tag_ret = try ShortBr.bcond(&self.codegen, .ne);
+                                            try self.codegen.emit.stpPreIndex(.w64, .FP, .LR, .ZRSP, -2);
+                                            try self.codegen.emit.stpPreIndex(.w64, .X19, .X20, .ZRSP, -2);
+                                            try self.codegen.emit.movRegReg(.w64, .X19, .X0);
+                                            const needs_arg1 = (effective_key.op == .incref) or (effective_key.op == .decref_queued and !top_unwrapped.needs_zero_x1);
+                                            if (needs_arg1) {
+                                                try self.codegen.emit.movRegReg(.w64, .X20, .X1);
+                                            }
+                                            const emitFieldDispatch = struct {
+                                                fn emit(
+                                                    s: *CG,
+                                                    field_off: u32,
+                                                    field_child: layout.RcHelperKey,
+                                                    atom: LIR.RcAtomicity,
+                                                    parent_op: layout.RcOp,
+                                                    parent_zero_x1: bool,
+                                                    atom_ll: LowLevelBuiltins.RcAtomicity,
+                                                    use_x20: bool,
+                                                    is_tail: bool,
+                                                ) Allocator.Error!bool {
+                                                    const fplan = s.layout_store.rcHelperPlan(field_child);
+                                                    if (fplan == .box_incref) {
+                                                        try Hooks.emitLoad(s, .w64, .X0, .X19, @intCast(field_off));
+                                                        if (use_x20) try s.codegen.emit.movRegReg(.w64, .X1, .X20);
+                                                        const bfn = LowLevelBuiltins.rcHelper(.data_ptr_incref, atom_ll);
+                                                        if (is_tail) {
+                                                            try s.codegen.emit.ldpPostIndex(.w64, .X19, .X20, .ZRSP, 2);
+                                                            try s.codegen.emit.ldpPostIndex(.w64, .FP, .LR, .ZRSP, 2);
+                                                            try emitA64BuiltinTailCall(s, bfn);
+                                                            return true;
+                                                        }
+                                                        try emitA64BuiltinCall(s, bfn);
+                                                        return false;
+                                                    }
+                                                    if (fplan == .box_decref_queued) {
+                                                        const bp = fplan.box_decref_queued;
+                                                        const mode = queuedDropMode(atom);
+                                                        try Hooks.emitLoad(s, .w64, .X0, .X19, @intCast(field_off));
+                                                        if (parent_op == .decref_queued and !parent_zero_x1) {
+                                                            try s.codegen.emit.movRegReg(.w64, .X3, .X20);
+                                                        } else {
+                                                            try s.codegen.emitLoadImm(.X3, 0);
+                                                        }
+                                                        const grand = RcHelperVariant{ .key = bp.child, .atomicity = atom };
+                                                        const addr_off = s.codegen.currentOffset();
+                                                        try s.codegen.emit.pcRelAddrSequence(.X2, .X5, 0, 0, false);
+                                                        try s.pending_rc_addrs.append(s.allocator, .{ .instr_offset = addr_off, .target_key = grand.encode() });
+                                                        try Hooks.scheduleRcHelper(s, grand);
+                                                        try s.codegen.emitLoadImm(.X1, bp.elem_alignment);
+                                                        try s.codegen.emitLoadImm(.X4, @backingInt(mode));
+                                                        if (is_tail) {
+                                                            try s.codegen.emit.ldpPostIndex(.w64, .X19, .X20, .ZRSP, 2);
+                                                            try s.codegen.emit.ldpPostIndex(.w64, .FP, .LR, .ZRSP, 2);
+                                                            try emitA64BuiltinTailCall(s, .box_drop_queued);
+                                                            return true;
+                                                        }
+                                                        try emitA64BuiltinCall(s, .box_drop_queued);
+                                                        return false;
+                                                    }
+                                                    if (field_off != 0) {
+                                                        try s.codegen.emit.addRegRegImm12(.w64, .X0, .X19, @intCast(field_off));
+                                                    } else {
+                                                        try s.codegen.emit.movRegReg(.w64, .X0, .X19);
+                                                    }
+                                                    if (use_x20) {
+                                                        try s.codegen.emit.movRegReg(.w64, .X1, .X20);
+                                                    } else if (field_child.op == .decref_queued and (parent_op != .decref_queued or parent_zero_x1)) {
+                                                        try s.codegen.emitLoadImm(.X1, 0);
+                                                    }
+                                                    const cv = RcHelperVariant{ .key = field_child, .atomicity = atom };
+                                                    try Hooks.emitPendingRcCall(s, cv);
+                                                    try Hooks.scheduleRcHelper(s, cv);
+                                                    return false;
+                                                }
+                                            }.emit;
 
-                                        // Field 0
-                                        _ = try emitFieldDispatch(self, rfs[0].offset, rfs[0].child, payload.atomicity, payload.key.op, rc_atomicity, false, false);
-                                        // Field 1 (tail-called directly when a builtin!)
-                                        const tail_done = try emitFieldDispatch(self, rfs[1].offset, rfs[1].child, payload.atomicity, payload.key.op, rc_atomicity, needs_arg1, true);
-                                        if (!tail_done) {
-                                            try self.codegen.emit.ldpPostIndex(.w64, .X19, .X20, .ZRSP, 2);
-                                            try self.codegen.emit.ldpPostIndex(.w64, .FP, .LR, .ZRSP, 2);
+                                            _ = try emitFieldDispatch(self, rfs[0].offset, rfs[0].child, payload.atomicity, effective_key.op, top_unwrapped.needs_zero_x1, rc_atomicity, false, false);
+                                            const tail_done = try emitFieldDispatch(self, rfs[1].offset, rfs[1].child, payload.atomicity, effective_key.op, top_unwrapped.needs_zero_x1, rc_atomicity, needs_arg1, true);
+                                            if (!tail_done) {
+                                                try self.codegen.emit.ldpPostIndex(.w64, .X19, .X20, .ZRSP, 2);
+                                                try self.codegen.emit.ldpPostIndex(.w64, .FP, .LR, .ZRSP, 2);
+                                            }
+                                            ret_off = self.codegen.currentOffset();
+                                            ShortBr.patch(&self.codegen, null_ret, ret_off);
+                                            ShortBr.patch(&self.codegen, tag_ret, ret_off);
+                                            try self.codegen.emit.ret();
+                                            sw_callee_mask = (@as(u32, 1) << 19) | (@as(u32, 1) << 20);
+                                            emitted_shrinkwrap = true;
                                         }
-                                        ret_off = self.codegen.currentOffset();
-                                        try self.codegen.patchJump(null_ret, ret_off);
-                                        try self.codegen.patchJump(tag_ret, ret_off);
-                                        try self.codegen.emit.ret();
-                                        sw_callee_mask = (@as(u32, 1) << 19) | (@as(u32, 1) << 20);
-                                        emitted_shrinkwrap = true;
-                                        flattened_struct2 = true;
                                     }
                                 }
-                                if (!flattened_struct2) {
-                                    try self.codegen.emit.cmpRegImm12(.w64, .X0, 0);
-                                    const null_ret = try self.codegen.emitCondJump(.eq);
-                                    try self.codegen.emit.ldrbRegMem(.X2, .X0, @intCast(disc_offset));
-                                    try self.codegen.emit.cmpRegImm12(.w32, .X2, @intCast(rc_vi));
-                                    const tag_ret = try self.codegen.emitCondJump(.ne);
-                                    try self.codegen.emit.stpPreIndex(.w64, .FP, .LR, .ZRSP, -2);
-                                    if (rc_child_key.op == .decref_queued and payload.key.op != .decref_queued) {
-                                        try self.codegen.emitLoadImm(.X1, 0);
+                            }
+                            if (!emitted_shrinkwrap and rc_variant_count >= 1) {
+                                const VariantEntry = struct {
+                                    tag: u32,
+                                    unwrapped: UnwrappedRcChild,
+                                };
+                                var variants_buf: [64]VariantEntry = undefined;
+                                var rc_v_cnt: usize = 0;
+                                var can_emit = (variant_count <= 256);
+                                var v_idx: u32 = 0;
+                                while (v_idx < variant_count) : (v_idx += 1) {
+                                    if (self.layout_store.rcHelperTagUnionVariantPlan(tag_plan, v_idx)) |ck| {
+                                        if (rc_v_cnt >= variants_buf.len or v_idx > 255 or ck.op == .host_drop or (effective_key.op == .incref) != (ck.op == .incref)) {
+                                            can_emit = false;
+                                            break;
+                                        }
+                                        var uv = unwrapTrivialRcChild(self.layout_store, effective_key.op, ck, 0);
+                                        if (top_unwrapped.needs_zero_x1 and uv.key.op == .decref_queued) {
+                                            uv.needs_zero_x1 = true;
+                                        }
+                                        if (uv.offset > 4095 or uv.key.op == .host_drop or (effective_key.op == .incref) != (uv.key.op == .incref)) {
+                                            can_emit = false;
+                                            break;
+                                        }
+                                        variants_buf[rc_v_cnt] = .{ .tag = v_idx, .unwrapped = uv };
+                                        rc_v_cnt += 1;
                                     }
-                                    const child = RcHelperVariant{ .key = rc_child_key, .atomicity = payload.atomicity };
-                                    try Hooks.emitPendingRcCall(self, child);
-                                    try Hooks.scheduleRcHelper(self, child);
-                                    try self.codegen.emit.ldpPostIndex(.w64, .FP, .LR, .ZRSP, 2);
-                                    ret_off = self.codegen.currentOffset();
-                                    try self.codegen.patchJump(null_ret, ret_off);
-                                    try self.codegen.patchJump(tag_ret, ret_off);
-                                    try self.codegen.emit.ret();
-                                    emitted_shrinkwrap = true;
+                                }
+                                if (can_emit and rc_v_cnt >= 1) {
+                                    const null_ret = try ShortBr.cbz(&self.codegen, .X0);
+                                    if (base_offset != 0) {
+                                        try self.codegen.emit.addRegRegImm12(.w64, .X0, .X0, @intCast(base_offset));
+                                    }
+                                    try self.codegen.emit.ldrbRegMem(.X2, .X0, @intCast(disc_offset));
+                                    if (rc_v_cnt == 1) {
+                                        const v0 = variants_buf[0];
+                                        const tag_ret = if (v0.tag == 0)
+                                            try ShortBr.cbnzW(&self.codegen, .X2)
+                                        else blk_tag: {
+                                            try self.codegen.emit.cmpRegImm12(.w32, .X2, @intCast(v0.tag));
+                                            break :blk_tag try ShortBr.bcond(&self.codegen, .ne);
+                                        };
+                                        if (try emitVariantHandler(self, payload.atomicity, single_thread, rc_atomicity, v0.unwrapped, &sw_callee_mask)) |v_ret| {
+                                            ret_off = v_ret;
+                                            ShortBr.patch(&self.codegen, null_ret, ret_off);
+                                            ShortBr.patch(&self.codegen, tag_ret, ret_off);
+                                        } else {
+                                            ret_off = self.codegen.currentOffset();
+                                            ShortBr.patch(&self.codegen, null_ret, ret_off);
+                                            ShortBr.patch(&self.codegen, tag_ret, ret_off);
+                                            try self.codegen.emit.ret();
+                                        }
+                                        emitted_shrinkwrap = true;
+                                    } else if (rc_v_cnt == variant_count) {
+                                        // Every variant is RC (e.g. `Result (Str, Str) Str`): dispatch 0..n-2
+                                        // and fall straight through to variant n-1 (tag 1 = `Ok` in `Err | Ok`).
+                                        var br_patches: [64]usize = undefined;
+                                        for (variants_buf[0 .. rc_v_cnt - 1], 0..) |v, idx| {
+                                            if (v.tag == 0) {
+                                                br_patches[idx] = try ShortBr.cbzW(&self.codegen, .X2);
+                                            } else {
+                                                try self.codegen.emit.cmpRegImm12(.w32, .X2, @intCast(v.tag));
+                                                br_patches[idx] = try ShortBr.bcond(&self.codegen, .eq);
+                                            }
+                                        }
+                                        var any_ret: ?usize = try emitVariantHandler(
+                                            self,
+                                            payload.atomicity,
+                                            single_thread,
+                                            rc_atomicity,
+                                            variants_buf[rc_v_cnt - 1].unwrapped,
+                                            &sw_callee_mask,
+                                        );
+                                        for (variants_buf[0 .. rc_v_cnt - 1], 0..) |v, idx| {
+                                            ShortBr.patch(&self.codegen, br_patches[idx], self.codegen.currentOffset());
+                                            const v_ret = try emitVariantHandler(
+                                                self,
+                                                payload.atomicity,
+                                                single_thread,
+                                                rc_atomicity,
+                                                v.unwrapped,
+                                                &sw_callee_mask,
+                                            );
+                                            if (any_ret == null) any_ret = v_ret;
+                                        }
+                                        if (any_ret) |ro| {
+                                            ret_off = ro;
+                                            ShortBr.patch(&self.codegen, null_ret, ret_off);
+                                        } else {
+                                            ret_off = self.codegen.currentOffset();
+                                            ShortBr.patch(&self.codegen, null_ret, ret_off);
+                                            try self.codegen.emit.ret();
+                                        }
+                                        emitted_shrinkwrap = true;
+                                    } else {
+                                        var br_patches: [64]usize = undefined;
+                                        for (variants_buf[0..rc_v_cnt], 0..) |v, idx| {
+                                            if (v.tag == 0) {
+                                                br_patches[idx] = try ShortBr.cbzW(&self.codegen, .X2);
+                                            } else {
+                                                try self.codegen.emit.cmpRegImm12(.w32, .X2, @intCast(v.tag));
+                                                br_patches[idx] = try ShortBr.bcond(&self.codegen, .eq);
+                                            }
+                                        }
+                                        ret_off = self.codegen.currentOffset();
+                                        ShortBr.patch(&self.codegen, null_ret, ret_off);
+                                        try self.codegen.emit.ret();
+                                        for (variants_buf[0..rc_v_cnt], 0..) |v, idx| {
+                                            ShortBr.patch(&self.codegen, br_patches[idx], self.codegen.currentOffset());
+                                            _ = try emitVariantHandler(
+                                                self,
+                                                payload.atomicity,
+                                                single_thread,
+                                                rc_atomicity,
+                                                v.unwrapped,
+                                                &sw_callee_mask,
+                                            );
+                                        }
+                                        emitted_shrinkwrap = true;
+                                    }
                                 }
                             }
                         }
                     }
                 },
                 .box_incref => {
-                    // Zero-frame, zero-call leaf AArch64 box incref (clobbers only X0, X2, X3).
-                    const null_ret = try ShortBr.cbz(&self.codegen, .X0);
-                    try Hooks.emitLoad(self, .w64, .X0, .X0, 0);
-                    try ShortBr.word(&self.codegen, 0x927D_F000); // AND X0, X0, #-8
-                    const zero_ret = try ShortBr.cbz(&self.codegen, .X0);
-                    try self.codegen.emit.ldurRegMem(.w64, .X2, .X0, -8);
-                    const imm_ret = try ShortBr.cbz(&self.codegen, .X2);
-                    if (single_thread) {
-                        try self.codegen.emit.addRegRegReg(.w64, .X2, .X2, .X1);
-                        try self.codegen.emit.sturRegMem(.w64, .X2, .X0, -8);
-                    } else if (comptime machine_abi == .aarch64_apple) {
-                        try self.codegen.emit.subRegRegImm12(.w64, .X0, .X0, 8);
-                        try ShortBr.word(&self.codegen, 0xF821_001F); // STADD X1, [X0]
-                    } else {
-                        try self.codegen.emit.subRegRegImm12(.w64, .X0, .X0, 8);
-                        try ShortBr.word(&self.codegen, 0xC85F_7C02); // LDXR X2, [X0]
-                        try self.codegen.emit.addRegRegReg(.w64, .X2, .X2, .X1);
-                        try ShortBr.word(&self.codegen, 0xC803_7C02); // STXR W3, X2, [X0]
-                        try ShortBr.word(&self.codegen, 0x35FF_FFA3); // CBNZ W3, -12
-                    }
-                    ret_off = self.codegen.currentOffset();
-                    ShortBr.patch(&self.codegen, null_ret, ret_off);
-                    ShortBr.patch(&self.codegen, zero_ret, ret_off);
-                    ShortBr.patch(&self.codegen, imm_ret, ret_off);
-                    try self.codegen.emit.ret();
+                    ret_off = try InlineLeaf.boxIncref(self, single_thread, true, base_offset);
                     emitted_shrinkwrap = true;
                 },
                 .box_decref, .box_free => {
-                    const box_plan = if (helper_plan == .box_decref) helper_plan.box_decref else helper_plan.box_free;
-                    const bfn = LowLevelBuiltins.rcHelper(if (helper_plan == .box_decref) .box_decref else .box_free, rc_atomicity);
-                    try self.codegen.emit.cmpRegImm12(.w64, .X0, 0);
-                    const null_ret = try self.codegen.emitCondJump(.eq);
-                    try Hooks.emitLoad(self, .w64, .X0, .X0, 0);
-                    try self.codegen.emitLoadImm(.X1, box_plan.elem_alignment);
-                    if (box_plan.child) |child_key| {
-                        const child = RcHelperVariant{ .key = child_key, .atomicity = payload.atomicity };
-                        const addr_off = self.codegen.currentOffset();
-                        try self.codegen.emit.pcRelAddrSequence(.X2, .X5, 0, 0, false);
-                        try self.pending_rc_addrs.append(self.allocator, .{ .instr_offset = addr_off, .target_key = child.encode() });
-                        try Hooks.scheduleRcHelper(self, child);
-                    } else {
-                        try self.codegen.emitLoadImm(.X2, 0);
-                    }
-                    try emitA64BuiltinTailCall(self, bfn);
+                    const box_plan = if (effective_plan == .box_decref) effective_plan.box_decref else effective_plan.box_free;
+                    const null_ret = try ShortBr.cbz(&self.codegen, .X0);
+                    try InlineLeaf.boxDecrefOrFreeTail(self, payload.atomicity, rc_atomicity, effective_plan == .box_decref, box_plan, base_offset);
                     ret_off = self.codegen.currentOffset();
-                    try self.codegen.patchJump(null_ret, ret_off);
+                    ShortBr.patch(&self.codegen, null_ret, ret_off);
                     try self.codegen.emit.ret();
                     emitted_shrinkwrap = true;
                 },
                 .box_decref_queued, .box_free_queued => {
-                    const box_plan = if (helper_plan == .box_decref_queued)
-                        helper_plan.box_decref_queued
+                    const box_plan = if (effective_plan == .box_decref_queued)
+                        effective_plan.box_decref_queued
                     else
-                        helper_plan.box_free_queued;
-                    const mode: builtins.utils.DropMode = if (helper_plan == .box_decref_queued)
-                        queuedDropMode(payload.atomicity)
-                    else
-                        .free;
-                    try self.codegen.emit.cmpRegImm12(.w64, .X0, 0);
-                    const null_ret = try self.codegen.emitCondJump(.eq);
-                    try Hooks.emitLoad(self, .w64, .X0, .X0, 0);
-                    if (payload.key.op == .decref_queued) {
-                        try self.codegen.emit.movRegReg(.w64, .X3, .X1);
-                    } else {
-                        try self.codegen.emitLoadImm(.X3, 0);
-                    }
-                    const child = RcHelperVariant{ .key = box_plan.child, .atomicity = payload.atomicity };
-                    const addr_off = self.codegen.currentOffset();
-                    try self.codegen.emit.pcRelAddrSequence(.X2, .X5, 0, 0, false);
-                    try self.pending_rc_addrs.append(self.allocator, .{ .instr_offset = addr_off, .target_key = child.encode() });
-                    try Hooks.scheduleRcHelper(self, child);
-                    try self.codegen.emitLoadImm(.X1, box_plan.elem_alignment);
-                    try self.codegen.emitLoadImm(.X4, @backingInt(mode));
-                    try emitA64BuiltinTailCall(self, .box_drop_queued);
+                        effective_plan.box_free_queued;
+                    const null_ret = try ShortBr.cbz(&self.codegen, .X0);
+                    try InlineLeaf.boxQueuedTail(self, payload.atomicity, effective_plan == .box_decref_queued, box_plan, top_unwrapped);
                     ret_off = self.codegen.currentOffset();
-                    try self.codegen.patchJump(null_ret, ret_off);
+                    ShortBr.patch(&self.codegen, null_ret, ret_off);
                     try self.codegen.emit.ret();
                     emitted_shrinkwrap = true;
                 },
                 .list_incref => |list_plan| {
-                    try self.codegen.emit.cmpRegImm12(.w64, .X0, 0);
-                    const null_ret = try self.codegen.emitCondJump(.eq);
-                    try self.codegen.emit.movRegReg(.w64, .X3, .X1);
-                    try Hooks.emitLoad(self, .w64, .X1, .X0, list_len_offset);
-                    try Hooks.emitLoad(self, .w64, .X2, .X0, list_capacity_offset);
-                    try Hooks.emitLoad(self, .w64, .X0, .X0, list_bytes_offset);
-                    try self.codegen.emitLoadImm(.X4, @intFromBool(list_plan.child != null));
-                    try emitA64BuiltinTailCall(self, LowLevelBuiltins.rcHelper(.list_incref, rc_atomicity));
+                    const null_ret = try ShortBr.cbz(&self.codegen, .X0);
+                    try InlineLeaf.listIncrefTail(self, rc_atomicity, list_plan, base_offset);
                     ret_off = self.codegen.currentOffset();
-                    try self.codegen.patchJump(null_ret, ret_off);
+                    ShortBr.patch(&self.codegen, null_ret, ret_off);
                     try self.codegen.emit.ret();
                     emitted_shrinkwrap = true;
                 },
                 .list_decref, .list_free => {
-                    const list_plan = if (helper_plan == .list_decref) helper_plan.list_decref else helper_plan.list_free;
-                    const bfn = LowLevelBuiltins.rcHelper(if (helper_plan == .list_decref) .list_decref else .list_free, rc_atomicity);
-                    try self.codegen.emit.cmpRegImm12(.w64, .X0, 0);
-                    const null_ret = try self.codegen.emitCondJump(.eq);
-                    try Hooks.emitLoad(self, .w64, .X1, .X0, list_len_offset);
-                    try Hooks.emitLoad(self, .w64, .X2, .X0, list_capacity_offset);
-                    try Hooks.emitLoad(self, .w64, .X0, .X0, list_bytes_offset);
-                    try self.codegen.emitLoadImm(.X3, list_plan.elem_alignment);
-                    try self.codegen.emitLoadImm(.X4, @intCast(list_plan.elem_width));
-                    if (list_plan.child) |child_key| {
-                        const child = RcHelperVariant{ .key = child_key, .atomicity = payload.atomicity };
-                        const addr_off = self.codegen.currentOffset();
-                        try self.codegen.emit.pcRelAddrSequence(.X5, .X6, 0, 0, false);
-                        try self.pending_rc_addrs.append(self.allocator, .{ .instr_offset = addr_off, .target_key = child.encode() });
-                        try Hooks.scheduleRcHelper(self, child);
-                    } else {
-                        try self.codegen.emitLoadImm(.X5, 0);
-                    }
-                    try emitA64BuiltinTailCall(self, bfn);
+                    const list_plan = if (effective_plan == .list_decref) effective_plan.list_decref else effective_plan.list_free;
+                    const null_ret = try ShortBr.cbz(&self.codegen, .X0);
+                    try InlineLeaf.listDecrefOrFreeTail(self, payload.atomicity, rc_atomicity, effective_plan == .list_decref, list_plan, base_offset);
                     ret_off = self.codegen.currentOffset();
-                    try self.codegen.patchJump(null_ret, ret_off);
+                    ShortBr.patch(&self.codegen, null_ret, ret_off);
                     try self.codegen.emit.ret();
                     emitted_shrinkwrap = true;
                 },
                 .list_decref_queued, .list_free_queued => {
-                    const list_plan = if (helper_plan == .list_decref_queued) helper_plan.list_decref_queued else helper_plan.list_free_queued;
-                    const mode: builtins.utils.DropMode = if (helper_plan == .list_decref_queued)
-                        queuedDropMode(payload.atomicity)
-                    else
-                        .free;
-                    try self.codegen.emit.cmpRegImm12(.w64, .X0, 0);
-                    const null_ret = try self.codegen.emitCondJump(.eq);
-                    if (payload.key.op == .decref_queued) {
-                        try self.codegen.emit.movRegReg(.w64, .X4, .X1);
-                    } else {
-                        try self.codegen.emitLoadImm(.X4, 0);
-                    }
-                    try self.codegen.emitLoadImm(.X1, list_plan.elem_alignment);
-                    try self.codegen.emitLoadImm(.X2, @intCast(list_plan.elem_width));
-                    const child = RcHelperVariant{ .key = list_plan.child, .atomicity = payload.atomicity };
-                    const addr_off = self.codegen.currentOffset();
-                    try self.codegen.emit.pcRelAddrSequence(.X3, .X6, 0, 0, false);
-                    try self.pending_rc_addrs.append(self.allocator, .{ .instr_offset = addr_off, .target_key = child.encode() });
-                    try Hooks.scheduleRcHelper(self, child);
-                    try self.codegen.emitLoadImm(.X5, @backingInt(mode));
-                    try emitA64BuiltinTailCall(self, .list_drop_queued);
+                    const list_plan = if (effective_plan == .list_decref_queued) effective_plan.list_decref_queued else effective_plan.list_free_queued;
+                    const null_ret = try ShortBr.cbz(&self.codegen, .X0);
+                    try InlineLeaf.listQueuedTail(self, payload.atomicity, effective_plan == .list_decref_queued, list_plan, top_unwrapped);
                     ret_off = self.codegen.currentOffset();
-                    try self.codegen.patchJump(null_ret, ret_off);
+                    ShortBr.patch(&self.codegen, null_ret, ret_off);
                     try self.codegen.emit.ret();
                     emitted_shrinkwrap = true;
                 },
                 .str_incref => {
-                    // Zero-frame, zero-call leaf AArch64 Str incref (clobbers only X0, X2, X3).
-                    comptime std.debug.assert(str_bytes_offset == 0 and str_capacity_offset == 8 and str_len_offset == 16);
-                    const null_ret = try ShortBr.cbz(&self.codegen, .X0);
-                    try Hooks.emitLoad(self, .w64, .X2, .X0, str_len_offset);
-                    const small_ret = try ShortBr.tbnz63(&self.codegen, .X2);
-                    try ShortBr.word(&self.codegen, 0xA940_0800); // LDP X0, X2, [X0]
-                    try ShortBr.word(&self.codegen, 0x927F_F843); // AND X3, X2, #-2
-                    try ShortBr.word(&self.codegen, 0xF240_005F); // TST X2, #1
-                    try ShortBr.word(&self.codegen, 0x9A83_0000); // CSEL X0, X0, X3, EQ
-                    try ShortBr.word(&self.codegen, 0x927D_F000); // AND X0, X0, #-8
-                    const zero_ret = try ShortBr.cbz(&self.codegen, .X0);
-                    try self.codegen.emit.ldurRegMem(.w64, .X2, .X0, -8);
-                    const imm_ret = try ShortBr.cbz(&self.codegen, .X2);
-                    if (single_thread) {
-                        try self.codegen.emit.addRegRegReg(.w64, .X2, .X2, .X1);
-                        try self.codegen.emit.sturRegMem(.w64, .X2, .X0, -8);
-                    } else if (comptime machine_abi == .aarch64_apple) {
-                        try self.codegen.emit.subRegRegImm12(.w64, .X0, .X0, 8);
-                        try ShortBr.word(&self.codegen, 0xF821_001F); // STADD X1, [X0]
-                    } else {
-                        try self.codegen.emit.subRegRegImm12(.w64, .X0, .X0, 8);
-                        try ShortBr.word(&self.codegen, 0xC85F_7C02); // LDXR X2, [X0]
-                        try self.codegen.emit.addRegRegReg(.w64, .X2, .X2, .X1);
-                        try ShortBr.word(&self.codegen, 0xC803_7C02); // STXR W3, X2, [X0]
-                        try ShortBr.word(&self.codegen, 0x35FF_FFA3); // CBNZ W3, -12
-                    }
-                    ret_off = self.codegen.currentOffset();
-                    ShortBr.patch(&self.codegen, null_ret, ret_off);
-                    ShortBr.patchTbnz(&self.codegen, small_ret, ret_off);
-                    ShortBr.patch(&self.codegen, zero_ret, ret_off);
-                    ShortBr.patch(&self.codegen, imm_ret, ret_off);
-                    try self.codegen.emit.ret();
+                    ret_off = try InlineLeaf.strIncref(self, single_thread, true, base_offset);
                     emitted_shrinkwrap = true;
                 },
                 .str_decref => {
-                    // Zero-frame single-hop AArch64 Str decref: inline fast path, tail-call
-                    // `free_data_ptr` only when refcount reaches zero.
-                    comptime std.debug.assert(str_bytes_offset == 0 and str_capacity_offset == 8 and str_len_offset == 16);
-                    const null_ret = try ShortBr.cbz(&self.codegen, .X0);
-                    try Hooks.emitLoad(self, .w64, .X2, .X0, str_len_offset);
-                    const small_ret = try ShortBr.tbnz63(&self.codegen, .X2);
-                    try ShortBr.word(&self.codegen, 0xA940_0800); // LDP X0, X2, [X0]
-                    try ShortBr.word(&self.codegen, 0x927F_F843); // AND X3, X2, #-2
-                    try ShortBr.word(&self.codegen, 0xF240_005F); // TST X2, #1
-                    try ShortBr.word(&self.codegen, 0x9A83_0000); // CSEL X0, X0, X3, EQ
-                    try ShortBr.word(&self.codegen, 0x927D_F000); // AND X0, X0, #-8
-                    const zero_ret = try ShortBr.cbz(&self.codegen, .X0);
-                    try self.codegen.emit.ldurRegMem(.w64, .X2, .X0, -8);
-                    const imm_ret = try ShortBr.cbz(&self.codegen, .X2);
-                    const free_jmp = if (single_thread) blk_st: {
-                        try self.codegen.emit.subRegRegImm12(.w64, .X2, .X2, 1);
-                        try self.codegen.emit.sturRegMem(.w64, .X2, .X0, -8);
-                        break :blk_st try ShortBr.cbz(&self.codegen, .X2);
-                    } else if (comptime machine_abi == .aarch64_apple) blk_lse: {
-                        try self.codegen.emit.subRegRegImm12(.w64, .X3, .X0, 8);
-                        try ShortBr.word(&self.codegen, 0x9280_0002); // MOV X2, #-1
-                        try ShortBr.word(&self.codegen, 0xF8E2_0062); // LDADDAL X2, X2, [X3]
-                        try self.codegen.emit.cmpRegImm12(.w64, .X2, 1);
-                        break :blk_lse try ShortBr.bcond(&self.codegen, .eq);
-                    } else blk_llsc: {
-                        try self.codegen.emit.subRegRegImm12(.w64, .X3, .X0, 8);
-                        try ShortBr.word(&self.codegen, 0xC85F_FC62); // LDAXR X2, [X3]
-                        try self.codegen.emit.subRegRegImm12(.w64, .X4, .X2, 1);
-                        try ShortBr.word(&self.codegen, 0xC805_FC64); // STLXR W5, X4, [X3]
-                        try ShortBr.word(&self.codegen, 0x35FF_FFA5); // CBNZ W5, -12
-                        try self.codegen.emit.cmpRegImm12(.w64, .X2, 1);
-                        break :blk_llsc try ShortBr.bcond(&self.codegen, .eq);
-                    };
-                    ret_off = self.codegen.currentOffset();
-                    ShortBr.patch(&self.codegen, null_ret, ret_off);
-                    ShortBr.patchTbnz(&self.codegen, small_ret, ret_off);
-                    ShortBr.patch(&self.codegen, zero_ret, ret_off);
-                    ShortBr.patch(&self.codegen, imm_ret, ret_off);
-                    try self.codegen.emit.ret();
-                    ShortBr.patch(&self.codegen, free_jmp, self.codegen.currentOffset());
-                    try self.codegen.emitLoadImm(.X1, 1);
-                    try self.codegen.emitLoadImm(.X2, 0);
-                    try emitA64BuiltinTailCall(self, LowLevelBuiltins.rcHelper(.data_ptr_free, rc_atomicity));
+                    ret_off = try InlineLeaf.strDecref(self, single_thread, rc_atomicity, true, base_offset);
                     emitted_shrinkwrap = true;
                 },
                 .str_free => {
-                    comptime std.debug.assert(str_bytes_offset == 0 and str_capacity_offset == 8 and str_len_offset == 16);
-                    const null_ret = try ShortBr.cbz(&self.codegen, .X0);
-                    try Hooks.emitLoad(self, .w64, .X2, .X0, str_len_offset);
-                    const small_ret = try ShortBr.tbnz63(&self.codegen, .X2);
-                    try ShortBr.word(&self.codegen, 0xA940_0800); // LDP X0, X2, [X0]
-                    try ShortBr.word(&self.codegen, 0x927F_F843); // AND X3, X2, #-2
-                    try ShortBr.word(&self.codegen, 0xF240_005F); // TST X2, #1
-                    try ShortBr.word(&self.codegen, 0x9A83_0000); // CSEL X0, X0, X3, EQ
-                    try self.codegen.emitLoadImm(.X1, 1);
-                    try self.codegen.emitLoadImm(.X2, 0);
-                    try emitA64BuiltinTailCall(self, LowLevelBuiltins.rcHelper(.data_ptr_free, rc_atomicity));
-                    ret_off = self.codegen.currentOffset();
-                    ShortBr.patch(&self.codegen, null_ret, ret_off);
-                    ShortBr.patchTbnz(&self.codegen, small_ret, ret_off);
-                    try self.codegen.emit.ret();
+                    ret_off = try InlineLeaf.strFree(self, rc_atomicity, true, base_offset);
                     emitted_shrinkwrap = true;
                 },
                 .erased_callable_incref, .erased_callable_decref, .erased_callable_free => {
-                    const bfn = if (helper_plan == .erased_callable_incref)
-                        LowLevelBuiltins.rcHelper(.erased_callable_incref, rc_atomicity)
-                    else if (helper_plan == .erased_callable_decref)
-                        LowLevelBuiltins.rcHelper(.erased_callable_decref, rc_atomicity)
-                    else
-                        LowLevelBuiltins.rcHelper(.erased_callable_free, rc_atomicity);
-                    try self.codegen.emit.cmpRegImm12(.w64, .X0, 0);
-                    const null_ret = try self.codegen.emitCondJump(.eq);
-                    try Hooks.emitLoad(self, .w64, .X0, .X0, 0);
-                    try emitA64BuiltinTailCall(self, bfn);
+                    const null_ret = try ShortBr.cbz(&self.codegen, .X0);
+                    try InlineLeaf.erasedCallableTail(
+                        self,
+                        rc_atomicity,
+                        if (effective_plan == .erased_callable_incref)
+                            .incref
+                        else if (effective_plan == .erased_callable_decref)
+                            .decref
+                        else
+                            .free,
+                        base_offset,
+                    );
                     ret_off = self.codegen.currentOffset();
-                    try self.codegen.patchJump(null_ret, ret_off);
+                    ShortBr.patch(&self.codegen, null_ret, ret_off);
                     try self.codegen.emit.ret();
                     emitted_shrinkwrap = true;
                 },
                 .struct_ => |struct_plan| {
-                    const field_count = self.layout_store.rcHelperStructFieldCount(struct_plan);
-                    var rc_field_count: u32 = 0;
-                    const FieldT = @TypeOf(self.layout_store.rcHelperStructFieldPlan(struct_plan, 0).?);
-                    var rc_fields: [2]FieldT = undefined;
-                    var fi: u32 = 0;
-                    while (fi < field_count) : (fi += 1) {
-                        if (self.layout_store.rcHelperStructFieldPlan(struct_plan, fi)) |fp| {
-                            if (rc_field_count < 2) rc_fields[rc_field_count] = fp;
-                            rc_field_count += 1;
-                        }
-                    }
-                    if (rc_field_count == 1) {
-                        const rc_field = rc_fields[0];
-                        if (rc_field.offset <= 4095 and rc_field.child.op != .host_drop and (payload.key.op == .incref) == (rc_field.child.op == .incref)) {
-                            try self.codegen.emit.cmpRegImm12(.w64, .X0, 0);
-                            const null_ret = try self.codegen.emitCondJump(.eq);
-                            try self.codegen.emit.stpPreIndex(.w64, .FP, .LR, .ZRSP, -2);
-                            if (rc_field.offset != 0) {
-                                try self.codegen.emit.addRegRegImm12(.w64, .X0, .X0, @intCast(rc_field.offset));
-                            }
-                            if (rc_field.child.op == .decref_queued and payload.key.op != .decref_queued) {
-                                try self.codegen.emitLoadImm(.X1, 0);
-                            }
-                            const child = RcHelperVariant{ .key = rc_field.child, .atomicity = payload.atomicity };
-                            try Hooks.emitPendingRcCall(self, child);
-                            try Hooks.scheduleRcHelper(self, child);
-                            try self.codegen.emit.ldpPostIndex(.w64, .FP, .LR, .ZRSP, 2);
-                            ret_off = self.codegen.currentOffset();
-                            try self.codegen.patchJump(null_ret, ret_off);
-                            try self.codegen.emit.ret();
-                            emitted_shrinkwrap = true;
-                        }
-                    } else if (rc_field_count == 2 and rc_fields[0].offset <= 4095 and rc_fields[1].offset <= 4095 and
-                        rc_fields[0].child.op != .host_drop and rc_fields[1].child.op != .host_drop and
-                        (payload.key.op == .incref) == (rc_fields[0].child.op == .incref) and
-                        (payload.key.op == .incref) == (rc_fields[1].child.op == .incref))
-                    {
-                        try self.codegen.emit.cmpRegImm12(.w64, .X0, 0);
-                        const null_ret = try self.codegen.emitCondJump(.eq);
-                        try self.codegen.emit.stpPreIndex(.w64, .FP, .LR, .ZRSP, -2);
-                        try self.codegen.emit.stpPreIndex(.w64, .X19, .X20, .ZRSP, -2);
-                        try self.codegen.emit.movRegReg(.w64, .X19, .X0);
-                        const needs_arg1 = (payload.key.op == .incref or payload.key.op == .decref_queued);
-                        if (needs_arg1) {
-                            try self.codegen.emit.movRegReg(.w64, .X20, .X1);
-                        }
-                        if (rc_fields[0].offset != 0) {
-                            try self.codegen.emit.addRegRegImm12(.w64, .X0, .X19, @intCast(rc_fields[0].offset));
-                        }
-                        if (rc_fields[0].child.op == .decref_queued and payload.key.op != .decref_queued) {
-                            try self.codegen.emitLoadImm(.X1, 0);
-                        }
-                        const c0 = RcHelperVariant{ .key = rc_fields[0].child, .atomicity = payload.atomicity };
-                        try Hooks.emitPendingRcCall(self, c0);
-                        try Hooks.scheduleRcHelper(self, c0);
-                        if (rc_fields[1].offset != 0) {
-                            try self.codegen.emit.addRegRegImm12(.w64, .X0, .X19, @intCast(rc_fields[1].offset));
-                        } else {
-                            try self.codegen.emit.movRegReg(.w64, .X0, .X19);
-                        }
-                        if (needs_arg1) {
-                            try self.codegen.emit.movRegReg(.w64, .X1, .X20);
-                        } else if (rc_fields[1].child.op == .decref_queued) {
-                            try self.codegen.emitLoadImm(.X1, 0);
-                        }
-                        const c1 = RcHelperVariant{ .key = rc_fields[1].child, .atomicity = payload.atomicity };
-                        try Hooks.emitPendingRcCall(self, c1);
-                        try Hooks.scheduleRcHelper(self, c1);
-                        try self.codegen.emit.ldpPostIndex(.w64, .X19, .X20, .ZRSP, 2);
-                        try self.codegen.emit.ldpPostIndex(.w64, .FP, .LR, .ZRSP, 2);
-                        ret_off = self.codegen.currentOffset();
-                        try self.codegen.patchJump(null_ret, ret_off);
-                        try self.codegen.emit.ret();
-                        sw_callee_mask = (@as(u32, 1) << 19) | (@as(u32, 1) << 20);
+                    if (try emitCompactStructBody(
+                        self,
+                        payload.atomicity,
+                        struct_plan,
+                        effective_key.op,
+                        top_unwrapped.needs_zero_x1,
+                        true,
+                        base_offset,
+                        &sw_callee_mask,
+                    )) |ro| {
+                        ret_off = ro;
                         emitted_shrinkwrap = true;
                     }
                 },
                 .closure => |child_key| {
-                    if (child_key.op != .host_drop and (payload.key.op == .incref) == (child_key.op == .incref)) {
-                        try self.codegen.emit.cmpRegImm12(.w64, .X0, 0);
-                        const null_ret = try self.codegen.emitCondJump(.eq);
+                    if (child_key.op != .host_drop and (effective_key.op == .incref) == (child_key.op == .incref)) {
+                        const null_ret = try ShortBr.cbz(&self.codegen, .X0);
+                        if (base_offset != 0) {
+                            try self.codegen.emit.addRegRegImm12(.w64, .X0, .X0, @intCast(base_offset));
+                        }
                         try self.codegen.emit.stpPreIndex(.w64, .FP, .LR, .ZRSP, -2);
-                        if (child_key.op == .decref_queued and payload.key.op != .decref_queued) {
+                        if (child_key.op == .decref_queued and (effective_key.op != .decref_queued or top_unwrapped.needs_zero_x1)) {
                             try self.codegen.emitLoadImm(.X1, 0);
                         }
                         const child = RcHelperVariant{ .key = child_key, .atomicity = payload.atomicity };
@@ -2761,7 +3194,7 @@ pub fn Bridge(comptime CG: type) type {
                         try Hooks.scheduleRcHelper(self, child);
                         try self.codegen.emit.ldpPostIndex(.w64, .FP, .LR, .ZRSP, 2);
                         ret_off = self.codegen.currentOffset();
-                        try self.codegen.patchJump(null_ret, ret_off);
+                        ShortBr.patch(&self.codegen, null_ret, ret_off);
                         try self.codegen.emit.ret();
                         emitted_shrinkwrap = true;
                     }
