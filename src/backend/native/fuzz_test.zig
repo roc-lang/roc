@@ -219,7 +219,7 @@ test "compositional typed LIR differential fuzzer across all 4 native ISAs and l
         }, .none);
 
         // Run Pure-Alias GVN / algebraic folding pass before codegen!
-        _ = try lir.PureGvnLicm.runProc(&store, proc, allocator, &.{});
+        _ = try lir.PureGvnLicm.runProc(&store, &layouts, proc, allocator, &.{});
 
         // Compile + RegAllocCertify across all native ISAs
         for (std.enums.values(MachIR.NativeIsa)) |isa| {
@@ -594,7 +594,7 @@ test "compositional Stage 1 LIR fuzzer (floats, clz/ctz, shifts, sub_sat, struct
             .ret_layout = .u64,
         }, .none);
 
-        _ = try lir.PureGvnLicm.runProc(&store, proc, allocator, &.{});
+        _ = try lir.PureGvnLicm.runProc(&store, &layouts, proc, allocator, &.{});
 
         for (isas) |isa| {
             var c1 = try EmitPipeline.compileLirProc(allocator, isa, &store, &layouts, proc, .c_abi);

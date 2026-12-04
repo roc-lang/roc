@@ -2438,7 +2438,7 @@ fn finishLoweredOutput(
     }
     if (target.prove_ranges and target.inline_mode == .wrappers_and_small) {
         const PureGvnLicm = @import("pure_gvn_licm.zig");
-        try PureGvnLicm.runAllProcsParallel(&lowered.lir_result.store, allocator, target.post_check_executor);
+        try PureGvnLicm.runAllProcsParallel(&lowered.lir_result.store, &lowered.lir_result.layouts, allocator, target.post_check_executor);
     }
     // No pre-ARC procedure-local rewrite runs after this, and the steps below append
     // and replace rows without recording body chunks.

@@ -395,6 +395,7 @@ const ScopedExprMap = struct {
 const GvnContext = struct {
     allocator: Allocator,
     store: *LirStore,
+    layouts: *const layout_mod.Store,
     entries: ScopedExprMap = .{},
     /// Canonical immutable local alias table (target -> root source).
     aliases: ScopedLocalMap(LIR.LocalId) = .{},
@@ -433,8 +434,6 @@ const GvnContext = struct {
     folded_switches: collections.DenseMapUnmanaged(LIR.CFStmtId, LIR.CFStmtId) = .{},
     /// Total reachable `jump` sites per `JoinPointId` across the procedure (from `prescan`).
     join_jump_counts: collections.DenseMapUnmanaged(LIR.JoinPointId, u32) = .{},
-    /// Locals whose discriminant is read or switched on (prevents hoisting multi-variant `tag_payload_struct`).
-    switched_or_disc_locals: collections.DenseMapUnmanaged(LIR.LocalId, void) = .{},
     /// Locals that have been mutated in place via `store_struct`/`store_tag`.
     mutated_ptrs: ScopedLocalMap(void) = .{},
     /// Locals that are rebound (`set_local`, `join.params`, `init_uninitialized`,
@@ -568,7 +567,6 @@ const GvnContext = struct {
         self.inv_undo.deinit(self.allocator);
         self.folded_switches.deinit(self.allocator);
         self.join_jump_counts.deinit(self.allocator);
-        self.switched_or_disc_locals.deinit(self.allocator);
         self.mutated_ptrs.deinit(self.allocator);
         self.mutable_locals.deinit(self.allocator);
         self.stmt_in_degree.deinit(self.allocator);
@@ -601,7 +599,6 @@ const GvnContext = struct {
         self.var_checked_ops_floor = 0;
         self.folded_switches.clearRetainingCapacity();
         self.join_jump_counts.clearRetainingCapacity();
-        self.switched_or_disc_locals.clearRetainingCapacity();
         self.mutated_ptrs.clearRetainingCapacity();
         self.mutable_locals.clearRetainingCapacity();
         self.stmt_in_degree.clearRetainingCapacity();
@@ -707,7 +704,6 @@ const GvnContext = struct {
                     try stack.append(self.allocator, s.remainder);
                 },
                 .switch_stmt => |s| {
-                    try self.switched_or_disc_locals.put(self.allocator, s.cond, {});
                     const branches = self.store.getCFSwitchBranches(s.branches);
                     for (0..branches.len) |i| {
                         const b = GuardedList.at(branches, i).body;
@@ -746,9 +742,6 @@ const GvnContext = struct {
                     try stack.append(self.allocator, s.next);
                 },
                 .assign_ref => |s| {
-                    if (s.op.kind == .discriminant) {
-                        try self.switched_or_disc_locals.put(self.allocator, s.op.source, {});
-                    }
                     try bumpIn.recordDef(&def_seen, &self.mutable_locals, self.allocator, s.target);
                     try bumpIn.add(&self.stmt_in_degree, self.allocator, s.next);
                     try stack.append(self.allocator, s.next);
@@ -4181,9 +4174,19 @@ const GvnContext = struct {
                     },
                     .assign_ref => |s| blk_ref: {
                         if (s.extra != .none) break :blk_ref null;
-                        const is_single_variant_payload = s.op.kind == .tag_payload_struct and
-                            s.op.variant_index == 0 and
-                            !self.switched_or_disc_locals.contains(s.op.source);
+                        // Only hoist `tag_payload_struct` when the explicit layout proves
+                        // the source is a single-variant tag union (always variant 0).
+                        // Hoisting variant-0 payload extraction on a multi-variant tag union
+                        // out of its guarding `switch_stmt` reads the wrong variant's bytes
+                        // as the variant-0 type and causes ARC to emit unconditional RC ops
+                        // on non-pointer payloads.
+                        const is_single_variant_payload = blk_sv: {
+                            if (s.op.kind != .tag_payload_struct or s.op.variant_index != 0) break :blk_sv false;
+                            const src_layout = self.layouts.getLayout(self.store.getLocal(s.op.source).layout_idx);
+                            if (src_layout.tag != .tag_union) break :blk_sv false;
+                            const tu_data = self.layouts.getTagUnionData(src_layout.getTagUnion().idx);
+                            break :blk_sv self.layouts.getTagUnionVariants(tu_data).len == 1;
+                        };
                         if (s.op.kind != .field and s.op.kind != .discriminant and !is_single_variant_payload) break :blk_ref null;
                         if (!isInvariantInput(s.op.source, pre_defined, &hoisted_locals, &loop_written, self.store)) {
                             break :blk_ref null;
@@ -4587,8 +4590,8 @@ pub fn foldConstantsInPlace(store: *LirStore, allocator: Allocator) Allocator.Er
 
 /// Run `PureGvnLicm` over every procedure in `store`, reusing a single `GvnContext`
 /// (zero per-procedure heap alloc/free churn across all procedures and post-LICM passes).
-pub fn runAllProcs(store: *LirStore, allocator: Allocator) Allocator.Error!void {
-    return runAllProcsParallel(store, allocator, null);
+pub fn runAllProcs(store: *LirStore, layouts: *const layout_mod.Store, allocator: Allocator) Allocator.Error!void {
+    return runAllProcsParallel(store, layouts, allocator, null);
 }
 
 /// Run `PureGvnLicm` over every procedure in `store`, sharding chunked procedures
@@ -4596,6 +4599,7 @@ pub fn runAllProcs(store: *LirStore, allocator: Allocator) Allocator.Error!void 
 /// order so serial (`executor == null`) and parallel builds produce identical LIR.
 pub fn runAllProcsParallel(
     store: *LirStore,
+    layouts: *const layout_mod.Store,
     allocator: Allocator,
     executor: ?TaskExecutor.Executor,
 ) Allocator.Error!void {
@@ -4604,6 +4608,7 @@ pub fn runAllProcsParallel(
 
     const TaskCtx = struct {
         source: *const LirStore,
+        layouts: *const layout_mod.Store,
         proc: LIR.LirProcSpecId,
         shard: ?LirStore = null,
         changed: bool = false,
@@ -4614,6 +4619,7 @@ pub fn runAllProcsParallel(
             var ctx = GvnContext{
                 .allocator = worker.scratch,
                 .store = &shard,
+                .layouts = self.layouts,
             };
             defer ctx.deinit();
             _ = try runProcWithContext(&ctx, self.proc, &.{});
@@ -4634,7 +4640,7 @@ pub fn runAllProcsParallel(
         const proc_id: LIR.LirProcSpecId = @fromBackingInt(@as(u32, @intCast(proc_idx)));
         if (store.getProcSpecImmediate(proc_id).body.get() == null) continue;
         if (store.procBodyChunks(proc_id).len > 0) {
-            try contexts.append(allocator, .{ .source = store, .proc = proc_id });
+            try contexts.append(allocator, .{ .source = store, .layouts = layouts, .proc = proc_id });
         } else {
             try unchunked.append(allocator, proc_id);
         }
@@ -4698,6 +4704,7 @@ pub fn runAllProcsParallel(
         var ctx = GvnContext{
             .allocator = allocator,
             .store = store,
+            .layouts = layouts,
         };
         defer ctx.deinit();
         for (unchunked.items) |proc_id| {
@@ -4711,6 +4718,7 @@ pub fn runAllProcsParallel(
 /// (never mutated in place), whose field reads stay valid across unique stores.
 pub fn runProc(
     store: *LirStore,
+    layouts: *const layout_mod.Store,
     proc_id: LIR.LirProcSpecId,
     allocator: Allocator,
     immutable_params: []const LIR.LocalId,
@@ -4718,6 +4726,7 @@ pub fn runProc(
     var ctx = GvnContext{
         .allocator = allocator,
         .store = store,
+        .layouts = layouts,
     };
     defer ctx.deinit();
     return runProcWithContext(&ctx, proc_id, immutable_params);
@@ -13112,6 +13121,8 @@ test "pure_gvn_licm deduplicates immutable field reads across incref/decref and 
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
     defer store.deinit();
+    var layouts = try layout_mod.Store.init(allocator, .u64);
+    defer layouts.deinit();
 
     const shared_ptr = try store.addLocal(.{ .layout_idx = .opaque_ptr });
     const unique_ptr = try store.addLocal(.{ .layout_idx = .opaque_ptr });
@@ -13162,7 +13173,7 @@ test "pure_gvn_licm deduplicates immutable field reads across incref/decref and 
         .ret_layout = .u64,
     }, .none);
 
-    const stats = try runProc(&store, proc, allocator, &.{shared_ptr});
+    const stats = try runProc(&store, &layouts, proc, allocator, &.{shared_ptr});
     try std.testing.expectEqual(@as(u32, 1), stats.gvn_hits);
     try std.testing.expectEqual(@as(u32, 1), stats.reads_reused_across_rc);
 
@@ -13176,6 +13187,8 @@ test "pure_gvn_licm folds algebraic identity x + 0 and commutative GVN" {
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
     defer store.deinit();
+    var layouts = try layout_mod.Store.init(allocator, .u64);
+    defer layouts.deinit();
 
     const x = try store.addLocal(.{ .layout_idx = .u64 });
     const y = try store.addLocal(.{ .layout_idx = .u64 });
@@ -13228,7 +13241,7 @@ test "pure_gvn_licm folds algebraic identity x + 0 and commutative GVN" {
         .ret_layout = .u64,
     }, .none);
 
-    const stats = try runProc(&store, proc, allocator, &.{});
+    const stats = try runProc(&store, &layouts, proc, allocator, &.{});
     try std.testing.expectEqual(@as(u32, 1), stats.algebraic_folds);
     try std.testing.expectEqual(@as(u32, 1), stats.gvn_hits);
     // `s2 = y + (x + 0)` folded to `s1` via algebraic identity + commutative GVN!
@@ -13241,6 +13254,8 @@ test "pure_gvn_licm folds tag discriminant, switch_stmt, tag_payload and deletes
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
     defer store.deinit();
+    var layouts = try layout_mod.Store.init(allocator, .u64);
+    defer layouts.deinit();
 
     const v = try store.addLocal(.{ .layout_idx = .u64 });
     const tag_local = try store.addLocal(.{ .layout_idx = .u64 });
@@ -13286,7 +13301,7 @@ test "pure_gvn_licm folds tag discriminant, switch_stmt, tag_payload and deletes
         .ret_layout = .u64,
     }, .none);
 
-    const stats = try runProc(&store, proc, allocator, &.{});
+    const stats = try runProc(&store, &layouts, proc, allocator, &.{});
     try std.testing.expectEqual(@as(u32, 2), stats.sroa_folds);
     try std.testing.expectEqual(@as(u32, 1), stats.switches_folded);
     try std.testing.expect(stats.dead_stmts_eliminated >= 3);
@@ -13300,6 +13315,8 @@ test "pure_gvn_licm hoists loop-invariant shared field read out of join loop" {
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
     defer store.deinit();
+    var layouts = try layout_mod.Store.init(allocator, .u64);
+    defer layouts.deinit();
 
     const shared_ptr = try store.addLocal(.{ .layout_idx = .opaque_ptr });
     const unique_ptr = try store.addLocal(.{ .layout_idx = .opaque_ptr });
@@ -13374,7 +13391,7 @@ test "pure_gvn_licm hoists loop-invariant shared field read out of join loop" {
         .ret_layout = .u64,
     }, .none);
 
-    const stats = try runProc(&store, proc, allocator, &.{shared_ptr});
+    const stats = try runProc(&store, &layouts, proc, allocator, &.{shared_ptr});
     // Both `fld = ref.field shared_ptr 0` and `one = 1` were hoisted before the join!
     try std.testing.expectEqual(@as(u32, 2), stats.licm_hoisted);
     // `s_join` was replaced in-place by the first hoisted preheader statement.
@@ -13649,6 +13666,8 @@ test "pure_gvn_licm constant-folds sub and u64_to_u8_wrap for lz_hash shift coun
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
     defer store.deinit();
+    var layouts = try layout_mod.Store.init(allocator, .u64);
+    defer layouts.deinit();
 
     const seq = try store.addLocal(.{ .layout_idx = .u32 });
     const c32 = try store.addLocal(.{ .layout_idx = .u64 });
@@ -13699,7 +13718,7 @@ test "pure_gvn_licm constant-folds sub and u64_to_u8_wrap for lz_hash shift coun
         .ret_layout = .u32,
     }, .none);
 
-    const stats = try runProc(&store, proc, allocator, &.{});
+    const stats = try runProc(&store, &layouts, proc, allocator, &.{});
     try std.testing.expect(stats.algebraic_folds >= 2);
     const wrap_after = store.getCFStmtImmediate(s_wrap).*;
     try std.testing.expect(wrap_after == .assign_literal);
@@ -13855,6 +13874,8 @@ test "PureGvnLicm post-LICM GVN deduplicates identical list_len hoisted from dis
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
     defer store.deinit();
+    var layouts = try layout_mod.Store.init(allocator, .u64);
+    defer layouts.deinit();
 
     const list_param = try store.addLocal(.{ .layout_idx = .u64 });
     const op_param = try store.addLocal(.{ .layout_idx = .u64 });
@@ -13929,7 +13950,7 @@ test "PureGvnLicm post-LICM GVN deduplicates identical list_len hoisted from dis
         .ret_layout = .u64,
     }, .none);
 
-    const stats = try runProc(&store, proc_id, allocator, &.{list_param});
+    const stats = try runProc(&store, &layouts, proc_id, allocator, &.{list_param});
     try std.testing.expect(stats.licm_hoisted >= 2);
     try std.testing.expect(stats.gvn_hits >= 1);
 
@@ -13994,6 +14015,8 @@ test "PureGvnLicm preserves dominating checked ops across acyclic join (Z3 #164)
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
     defer store.deinit();
+    var layouts = try layout_mod.Store.init(allocator, .u64);
+    defer layouts.deinit();
 
     const base_arg = try store.addLocal(.{ .layout_idx = .u64 });
     const e_arg = try store.addLocal(.{ .layout_idx = .u64 });
@@ -14060,7 +14083,7 @@ test "PureGvnLicm preserves dominating checked ops across acyclic join (Z3 #164)
         .ret_layout = .u64,
     }, .none);
 
-    const stats = try runProc(&store, proc_id, allocator, &.{});
+    const stats = try runProc(&store, &layouts, proc_id, allocator, &.{});
     try std.testing.expect(stats.gvn_hits >= 1);
     const body_stmt = store.getCFStmtImmediate(s_idx1).*;
     try std.testing.expect(body_stmt == .assign_ref);
@@ -14071,6 +14094,8 @@ test "PureGvnLicm deduplicates and LICM-hoists dec_literal out of loops (Z3 #168
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
     defer store.deinit();
+    var layouts = try layout_mod.Store.init(allocator, .u64);
+    defer layouts.deinit();
 
     const cond_arg = try store.addLocal(.{ .layout_idx = .bool });
     const d1 = try store.addLocal(.{ .layout_idx = .dec });
@@ -14129,9 +14154,241 @@ test "PureGvnLicm deduplicates and LICM-hoists dec_literal out of loops (Z3 #168
         .ret_layout = .dec,
     }, .none);
 
-    const stats = try runProc(&store, proc_id, allocator, &.{});
+    const stats = try runProc(&store, &layouts, proc_id, allocator, &.{});
     try std.testing.expect(stats.gvn_hits >= 1);
     try std.testing.expect(stats.licm_hoisted >= 1);
+}
+
+test "PureGvnLicm does not hoist multi-variant tag_payload_struct through local alias out of switch" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layouts = try layout_mod.Store.init(allocator, .u64);
+    defer layouts.deinit();
+
+    // Two-variant tag union like Try(U64, Str): variant 0 = Str, variant 1 = U64.
+    const try_layout = try layouts.putTagUnion(&.{ .str, .u64 });
+
+    const try_arg = try store.addLocal(.{ .layout_idx = try_layout });
+    const try_alias = try store.addLocal(.{ .layout_idx = try_layout });
+    const disc = try store.addLocal(.{ .layout_idx = .u32 });
+    const err_str = try store.addLocal(.{ .layout_idx = .str });
+    const str_len = try store.addLocal(.{ .layout_idx = .u64 });
+    const i_param = try store.addLocal(.{ .layout_idx = .u64 });
+    const acc_param = try store.addLocal(.{ .layout_idx = .u64 });
+    const zero = try store.addLocal(.{ .layout_idx = .u64 });
+    const one = try store.addLocal(.{ .layout_idx = .u64 });
+    const limit = try store.addLocal(.{ .layout_idx = .u64 });
+    const cmp = try store.addLocal(.{ .layout_idx = .bool });
+    const next_i = try store.addLocal(.{ .layout_idx = .u64 });
+    const next_acc_err = try store.addLocal(.{ .layout_idx = .u64 });
+    const next_acc_ok = try store.addLocal(.{ .layout_idx = .u64 });
+    const jp: LIR.JoinPointId = @fromBackingInt(1);
+
+    // Loop exit
+    const s_ret = try store.addCFStmt(.{ .ret = .{ .value = acc_param } }, .test_fixture);
+
+    // Case 0 (Err Str): extract variant-0 payload through alias, add its len, loop back
+    const s_back_err = try store.addCFStmt(.{ .jump = .{ .target = jp } }, .test_fixture);
+    const s_set_acc_err = try store.addCFStmt(.{ .set_local = .{ .target = acc_param, .value = next_acc_err, .mode = .replace_existing, .next = s_back_err } }, .test_fixture);
+    const s_set_i_err = try store.addCFStmt(.{ .set_local = .{ .target = i_param, .value = next_i, .mode = .replace_existing, .next = s_set_acc_err } }, .test_fixture);
+    const s_add_err = try store.addCFStmt(.{ .assign_low_level = .{ .target = next_acc_err, .op = .num_int_add_wrap, .args = try store.addLocalSpan(&.{ acc_param, str_len }), .rc_effect = .none, .next = s_set_i_err } }, .test_fixture);
+    const s_str_len = try store.addCFStmt(.{ .assign_low_level = .{ .target = str_len, .op = .str_count_utf8_bytes, .args = try store.addLocalSpan(&.{err_str}), .rc_effect = .none, .next = s_add_err } }, .test_fixture);
+    const s_payload = try store.addCFStmt(.{ .assign_ref = .{
+        .target = err_str,
+        .op = .{ .kind = .tag_payload_struct, .source = try_alias, .variant_index = 0, .tag_discriminant = 0 },
+        .next = s_str_len,
+    } }, .test_fixture);
+
+    // Default (Ok U64): do NOT touch variant-0 payload
+    const s_back_ok = try store.addCFStmt(.{ .jump = .{ .target = jp } }, .test_fixture);
+    const s_set_acc_ok = try store.addCFStmt(.{ .set_local = .{ .target = acc_param, .value = next_acc_ok, .mode = .replace_existing, .next = s_back_ok } }, .test_fixture);
+    const s_set_i_ok = try store.addCFStmt(.{ .set_local = .{ .target = i_param, .value = next_i, .mode = .replace_existing, .next = s_set_acc_ok } }, .test_fixture);
+    const s_add_ok = try store.addCFStmt(.{ .assign_low_level = .{ .target = next_acc_ok, .op = .num_int_add_wrap, .args = try store.addLocalSpan(&.{ acc_param, one }), .rc_effect = .none, .next = s_set_i_ok } }, .test_fixture);
+
+    const s_sw_tag = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = disc,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = s_payload }}),
+        .default_branch = s_add_ok,
+        .continuation = null,
+    } }, .test_fixture);
+    const s_disc = try store.addCFStmt(.{ .assign_ref = .{
+        .target = disc,
+        .op = .{ .kind = .discriminant, .source = try_alias },
+        .next = s_sw_tag,
+    } }, .test_fixture);
+    const s_alias = try store.addCFStmt(.{ .assign_ref = .{
+        .target = try_alias,
+        .op = .{ .kind = .local, .source = try_arg },
+        .next = s_disc,
+    } }, .test_fixture);
+    const s_inc_i = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = next_i,
+        .op = .num_int_add_wrap,
+        .args = try store.addLocalSpan(&.{ i_param, one }),
+        .rc_effect = .none,
+        .next = s_alias,
+    } }, .test_fixture);
+    const s_one = try store.addCFStmt(.{ .assign_literal = .{
+        .target = one,
+        .value = .{ .i64_literal = .{ .value = 1, .layout_idx = .u64 } },
+        .next = s_inc_i,
+    } }, .test_fixture);
+    const s_sw_loop = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = cmp,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = s_one }}),
+        .default_branch = s_ret,
+        .continuation = null,
+    } }, .test_fixture);
+    const s_cmp = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = cmp,
+        .op = .num_is_lt,
+        .args = try store.addLocalSpan(&.{ i_param, limit }),
+        .rc_effect = .none,
+        .next = s_sw_loop,
+    } }, .test_fixture);
+
+    const s_enter = try store.addCFStmt(.{ .jump = .{ .target = jp } }, .test_fixture);
+    const s_init_acc = try store.addCFStmt(.{ .set_local = .{ .target = acc_param, .value = zero, .mode = .initialize_join_param, .next = s_enter } }, .test_fixture);
+    const s_init_i = try store.addCFStmt(.{ .set_local = .{ .target = i_param, .value = zero, .mode = .initialize_join_param, .next = s_init_acc } }, .test_fixture);
+    const s_join = try store.addCFStmt(.{ .join = .{
+        .id = jp,
+        .params = try store.addLocalSpan(&.{ i_param, acc_param }),
+        .body = s_cmp,
+        .remainder = s_init_i,
+    } }, .test_fixture);
+    const s_zero = try store.addCFStmt(.{ .assign_literal = .{
+        .target = zero,
+        .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u64 } },
+        .next = s_join,
+    } }, .test_fixture);
+
+    const proc_id = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(9991),
+        .args = try store.addLocalSpan(&.{ try_arg, limit }),
+        .frame_locals = try store.addLocalSpan(&.{ try_arg, try_alias, disc, err_str, str_len, i_param, acc_param, zero, one, limit, cmp, next_i, next_acc_err, next_acc_ok }),
+        .body = .some(s_zero),
+        .ret_layout = .u64,
+    }, .none);
+
+    _ = try runProc(&store, &layouts, proc_id, allocator, &.{try_arg});
+
+    // Walk preheader from `s_zero` until the `.join` statement:
+    // `disc = ref.discriminant try_arg` and `one = 1` may be hoisted,
+    // but `err_str = ref.tag_payload_struct try_arg v0` and `str_len` MUST NOT
+    // appear before the loop join!
+    var cur = store.getProcSpec(proc_id).body.get().?;
+    var saw_disc_hoisted = false;
+    var saw_join = false;
+    for (0..32) |_| {
+        const stmt = store.getCFStmtImmediate(cur).*;
+        if (stmt == .join) {
+            saw_join = true;
+            break;
+        } else if (stmt == .assign_ref) {
+            const ar = stmt.assign_ref;
+            try std.testing.expect(ar.op.kind != .tag_payload_struct);
+            if (ar.op.kind == .discriminant) saw_disc_hoisted = true;
+            cur = ar.next;
+        } else if (stmt == .assign_literal) {
+            cur = stmt.assign_literal.next;
+        } else if (stmt == .assign_low_level) {
+            const ll = stmt.assign_low_level;
+            try std.testing.expect(ll.op != .str_count_utf8_bytes);
+            cur = ll.next;
+        } else {
+            break;
+        }
+    }
+    try std.testing.expect(saw_join);
+    try std.testing.expect(saw_disc_hoisted);
+}
+
+test "PureGvnLicm hoists single-variant tag_payload_struct out of join loop" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layouts = try layout_mod.Store.init(allocator, .u64);
+    defer layouts.deinit();
+
+    // Single-variant nominal wrapper `[Wrap(U64)]`: always variant 0, safe to hoist.
+    const single_tu = try layouts.putTagUnion(&.{.u64});
+
+    const tu_arg = try store.addLocal(.{ .layout_idx = single_tu });
+    const payload = try store.addLocal(.{ .layout_idx = .u64 });
+    const i_param = try store.addLocal(.{ .layout_idx = .u64 });
+    const acc_param = try store.addLocal(.{ .layout_idx = .u64 });
+    const zero = try store.addLocal(.{ .layout_idx = .u64 });
+    const one = try store.addLocal(.{ .layout_idx = .u64 });
+    const limit = try store.addLocal(.{ .layout_idx = .u64 });
+    const cmp = try store.addLocal(.{ .layout_idx = .bool });
+    const next_i = try store.addLocal(.{ .layout_idx = .u64 });
+    const next_acc = try store.addLocal(.{ .layout_idx = .u64 });
+    const jp: LIR.JoinPointId = @fromBackingInt(1);
+
+    const s_ret = try store.addCFStmt(.{ .ret = .{ .value = acc_param } }, .test_fixture);
+    const s_back = try store.addCFStmt(.{ .jump = .{ .target = jp } }, .test_fixture);
+    const s_set_acc = try store.addCFStmt(.{ .set_local = .{ .target = acc_param, .value = next_acc, .mode = .replace_existing, .next = s_back } }, .test_fixture);
+    const s_set_i = try store.addCFStmt(.{ .set_local = .{ .target = i_param, .value = next_i, .mode = .replace_existing, .next = s_set_acc } }, .test_fixture);
+    const s_add = try store.addCFStmt(.{ .assign_low_level = .{ .target = next_acc, .op = .num_int_add_wrap, .args = try store.addLocalSpan(&.{ acc_param, payload }), .rc_effect = .none, .next = s_set_i } }, .test_fixture);
+    const s_payload = try store.addCFStmt(.{ .assign_ref = .{
+        .target = payload,
+        .op = .{ .kind = .tag_payload_struct, .source = tu_arg, .variant_index = 0, .tag_discriminant = 0 },
+        .next = s_add,
+    } }, .test_fixture);
+    const s_inc_i = try store.addCFStmt(.{ .assign_low_level = .{ .target = next_i, .op = .num_int_add_wrap, .args = try store.addLocalSpan(&.{ i_param, one }), .rc_effect = .none, .next = s_payload } }, .test_fixture);
+    const s_one = try store.addCFStmt(.{ .assign_literal = .{ .target = one, .value = .{ .i64_literal = .{ .value = 1, .layout_idx = .u64 } }, .next = s_inc_i } }, .test_fixture);
+    const s_sw = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = cmp,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = s_one }}),
+        .default_branch = s_ret,
+        .continuation = null,
+    } }, .test_fixture);
+    const s_cmp = try store.addCFStmt(.{ .assign_low_level = .{ .target = cmp, .op = .num_is_lt, .args = try store.addLocalSpan(&.{ i_param, limit }), .rc_effect = .none, .next = s_sw } }, .test_fixture);
+
+    const s_enter = try store.addCFStmt(.{ .jump = .{ .target = jp } }, .test_fixture);
+    const s_init_acc = try store.addCFStmt(.{ .set_local = .{ .target = acc_param, .value = zero, .mode = .initialize_join_param, .next = s_enter } }, .test_fixture);
+    const s_init_i = try store.addCFStmt(.{ .set_local = .{ .target = i_param, .value = zero, .mode = .initialize_join_param, .next = s_init_acc } }, .test_fixture);
+    const s_join = try store.addCFStmt(.{ .join = .{
+        .id = jp,
+        .params = try store.addLocalSpan(&.{ i_param, acc_param }),
+        .body = s_cmp,
+        .remainder = s_init_i,
+    } }, .test_fixture);
+    const s_zero = try store.addCFStmt(.{ .assign_literal = .{ .target = zero, .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u64 } }, .next = s_join } }, .test_fixture);
+
+    const proc_id = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(9992),
+        .args = try store.addLocalSpan(&.{ tu_arg, limit }),
+        .frame_locals = try store.addLocalSpan(&.{ tu_arg, payload, i_param, acc_param, zero, one, limit, cmp, next_i, next_acc }),
+        .body = .some(s_zero),
+        .ret_layout = .u64,
+    }, .none);
+
+    _ = try runProc(&store, &layouts, proc_id, allocator, &.{tu_arg});
+
+    var cur = store.getProcSpec(proc_id).body.get().?;
+    var saw_payload_hoisted = false;
+    var saw_join = false;
+    for (0..32) |_| {
+        const stmt = store.getCFStmtImmediate(cur).*;
+        if (stmt == .join) {
+            saw_join = true;
+            break;
+        } else if (stmt == .assign_ref) {
+            const ar = stmt.assign_ref;
+            if (ar.op.kind == .tag_payload_struct and ar.target == payload) saw_payload_hoisted = true;
+            cur = ar.next;
+        } else if (stmt == .assign_literal) {
+            cur = stmt.assign_literal.next;
+        } else {
+            break;
+        }
+    }
+    try std.testing.expect(saw_join);
+    try std.testing.expect(saw_payload_hoisted);
 }
 
 test "foldPostArcProvenUnique propagates payload-free assign_tag through loop join and folds eq/switch" {
