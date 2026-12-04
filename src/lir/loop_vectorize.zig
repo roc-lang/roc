@@ -1104,6 +1104,30 @@ fn lengthPreservingSource(store: *const LirStore, stmt: LIR.CFStmt) ?LenPreservi
     };
 }
 
+/// Extract a signed 64-bit integer value from either an inline `.i64_literal`
+/// or an out-of-line `.i128_literal` (which Roc emits for integer literals
+/// lowered via comptime/numeral paths) when the value fits in `i64`.
+fn literalAsI64(store: *const LirStore, val: LIR.LiteralValue) ?i64 {
+    return switch (val) {
+        .i64_literal => |lit| lit.value,
+        .i128_literal => |row_id| blk: {
+            const row = store.stmtRow(row_id);
+            if (row.value >= std.math.minInt(i64) and row.value <= std.math.maxInt(i64)) {
+                break :blk @intCast(row.value);
+            }
+            break :blk null;
+        },
+        .f64_literal,
+        .f32_literal,
+        .dec_literal,
+        .str_literal,
+        .static_data,
+        .bytes_literal,
+        .proc_ref,
+        => null,
+    };
+}
+
 /// The fact a statement establishes, if it is one of the fact-producing forms.
 /// This is the definition of the fact language, shared by planner and certifier;
 /// which facts hold at a loop is decided by each of them with its own analysis.
@@ -1123,8 +1147,8 @@ fn stmtFact(store: *const LirStore, stmt: LIR.CFStmt) ?StmtFact {
             return null;
         },
         .assign_literal => |lit| {
-            if (lit.value == .i64_literal) {
-                return .{ .key = lit.target, .value = .{ .lit = lit.value.i64_literal.value } };
+            if (literalAsI64(store, lit.value)) |v| {
+                return .{ .key = lit.target, .value = .{ .lit = v } };
             }
             return null;
         },
@@ -2366,8 +2390,8 @@ fn recognizeCountedLoop(
                         return null;
                     }
                     try dom.killLocal(lit.target);
-                    if (lit.value == .i64_literal) {
-                        try dom.putLit(lit.target, lit.value.i64_literal.value);
+                    if (literalAsI64(store, lit.value)) |v| {
+                        try dom.putLit(lit.target, v);
                     }
                     cur = lit.next;
                 },
@@ -2499,8 +2523,8 @@ fn recognizeCountedLoop(
                         return null;
                     }
                     all_body_defs.putAssumeCapacity(@backingInt(lit.target), pos);
-                    if (lit.value == .i64_literal) {
-                        try body_literals.put(@backingInt(lit.target), lit.value.i64_literal.value);
+                    if (literalAsI64(store, lit.value)) |v| {
+                        try body_literals.put(@backingInt(lit.target), v);
                     }
                     try body_stmts.append(allocator, cur);
                     cur = lit.next;
@@ -3474,8 +3498,8 @@ fn verifyCandidateIndependent(
                         return error.NonSingleEntryOrBackedge;
                     }
                     try facts.killLocal(lit.target);
-                    if (lit.value == .i64_literal) {
-                        try facts.putLit(lit.target, lit.value.i64_literal.value);
+                    if (literalAsI64(store, lit.value)) |v| {
+                        try facts.putLit(lit.target, v);
                     }
                     cur = lit.next;
                 },
@@ -3599,8 +3623,8 @@ fn verifyCandidateIndependent(
                         return error.InvalidBodyStatement;
                     }
                     body_def_pos.putAssumeCapacity(@backingInt(lit.target), pos);
-                    if (lit.value == .i64_literal) {
-                        try body_lit_map.put(@backingInt(lit.target), lit.value.i64_literal.value);
+                    if (literalAsI64(store, lit.value)) |v| {
+                        try body_lit_map.put(@backingInt(lit.target), v);
                     }
                     try body_stmts.append(allocator, cur);
                     cur = lit.next;

@@ -523,10 +523,10 @@ fn collectKillAwareDomFacts(
 
         switch (stmt) {
             .assign_literal => |lit| {
-                if (lit.value == .i64_literal) {
+                if (literalAsI64(store, lit.value)) |v| {
                     fk = .int_lit;
                     fkey = lit.target;
-                    fval_int = lit.value.i64_literal.value;
+                    fval_int = v;
                 }
             },
             .assign_ref => |ar| {
@@ -663,6 +663,27 @@ fn collectKillAwareDomFacts(
     }
 
     return true;
+}
+
+fn literalAsI64(store: *const LirStore, val: LIR.LiteralValue) ?i64 {
+    return switch (val) {
+        .i64_literal => |lit| lit.value,
+        .i128_literal => |row_id| blk: {
+            const row = store.stmtRow(row_id);
+            if (row.value >= std.math.minInt(i64) and row.value <= std.math.maxInt(i64)) {
+                break :blk @intCast(row.value);
+            }
+            break :blk null;
+        },
+        .f64_literal,
+        .f32_literal,
+        .dec_literal,
+        .str_literal,
+        .static_data,
+        .bytes_literal,
+        .proc_ref,
+        => null,
+    };
 }
 
 fn isU64Local(store: *const LirStore, layouts: *const layout_mod.Store, local: LocalId) bool {
@@ -810,7 +831,7 @@ fn updateAffineMapForStmt(
 ) Allocator.Error!void {
     switch (stmt) {
         .assign_literal => |lit| {
-            if (isU64Local(store, layouts, lit.target) and lit.value == .i64_literal and lit.value.i64_literal.value == 0) {
+            if (isU64Local(store, layouts, lit.target) and literalAsI64(store, lit.value) == 0) {
                 try affine_map.put(@backingInt(lit.target), .{ .base = null, .coef_o = .zero, .coef_i = .zero, .proven_no_wrap = true });
             }
         },
@@ -1075,8 +1096,8 @@ fn recognizePerfectNest(
                         return null;
                     }
                     try dom.killLocal(allocator, lit.target);
-                    if (lit.value == .i64_literal) {
-                        try dom.int_literals.put(@backingInt(lit.target), lit.value.i64_literal.value);
+                    if (literalAsI64(store, lit.value)) |v| {
+                        try dom.int_literals.put(@backingInt(lit.target), v);
                     }
                     cur = lit.next;
                 },
@@ -1170,8 +1191,8 @@ fn recognizePerfectNest(
                         return null;
                     }
                     if ((try nest_defs.getOrPut(@backingInt(lit.target))).found_existing) return null;
-                    if (lit.value == .i64_literal) {
-                        try prefix_literals.put(@backingInt(lit.target), lit.value.i64_literal.value);
+                    if (literalAsI64(store, lit.value)) |v| {
+                        try prefix_literals.put(@backingInt(lit.target), v);
                     }
                     try outer_prefix.append(allocator, cur);
                     cur = lit.next;
@@ -1433,7 +1454,7 @@ fn recognizePerfectNest(
                     // Only one `.u64` literal `1` (used strictly by `outer_step_stmt`) is allowed (P0-2).
                     if (exit_lit_local != null) return null;
                     if (!isU64Local(store, layouts, lit.target)) return null;
-                    if (lit.value != .i64_literal or lit.value.i64_literal.value != 1) return null;
+                    if (literalAsI64(store, lit.value) != 1) return null;
                     const tr = @backingInt(lit.target);
                     if (outer_param_map.contains(tr) or inner_param_map.contains(tr) or
                         nest_defs.contains(tr) or o_captured.contains(tr) or
@@ -1614,8 +1635,8 @@ fn recognizePerfectNest(
                     }
                     try nest_defs.put(@backingInt(lit.target), {});
                     try inner_body_def_pos.put(@backingInt(lit.target), pos);
-                    if (lit.value == .i64_literal) {
-                        try inner_body_lits.put(@backingInt(lit.target), lit.value.i64_literal.value);
+                    if (literalAsI64(store, lit.value)) |v| {
+                        try inner_body_lits.put(@backingInt(lit.target), v);
                     }
                     try inner_body_all.append(allocator, cur);
                     cur = lit.next;
@@ -2517,10 +2538,10 @@ fn verifyCandidateIndependent(
             var flit: i64 = 0;
             switch (cf) {
                 .assign_literal => |lit| {
-                    if (lit.value == .i64_literal) {
+                    if (literalAsI64(store, lit.value)) |v| {
                         fk = .lit;
                         fkey = lit.target;
-                        flit = lit.value.i64_literal.value;
+                        flit = v;
                     }
                 },
                 .assign_ref => |ar| {
@@ -2651,7 +2672,7 @@ fn verifyCandidateIndependent(
                         return error.NonSingleEntryOrBackedge;
                     }
                     try dom.killLocal(allocator, lit.target);
-                    if (lit.value == .i64_literal) try dom.int_literals.put(@backingInt(lit.target), lit.value.i64_literal.value);
+                    if (literalAsI64(store, lit.value)) |v| try dom.int_literals.put(@backingInt(lit.target), v);
                     cur = lit.next;
                 },
                 .assign_ref => |ar| {
@@ -2759,7 +2780,7 @@ fn verifyCandidateIndependent(
                         return error.InvalidBodyStatement;
                     }
                     if ((try nest_defs.getOrPut(@backingInt(lit.target))).found_existing) return error.InvalidBodyStatement;
-                    if (lit.value == .i64_literal) try pref_lits.put(@backingInt(lit.target), lit.value.i64_literal.value);
+                    if (literalAsI64(store, lit.value)) |v| try pref_lits.put(@backingInt(lit.target), v);
                     try d_prefix.append(allocator, cur);
                     cur = lit.next;
                 },
@@ -2989,7 +3010,7 @@ fn verifyCandidateIndependent(
                 .assign_literal => |lit| {
                     if (exit_lit_local != null) return error.NotPerfectNest;
                     if (!isU64Local(store, layouts, lit.target)) return error.NotPerfectNest;
-                    if (lit.value != .i64_literal or lit.value.i64_literal.value != 1) return error.NotPerfectNest;
+                    if (literalAsI64(store, lit.value) != 1) return error.NotPerfectNest;
                     const tr = @backingInt(lit.target);
                     if (o_pmap.contains(tr) or i_pmap.contains(tr) or
                         nest_defs.contains(tr) or o_captured.contains(tr) or
@@ -3152,7 +3173,7 @@ fn verifyCandidateIndependent(
                     }
                     try nest_defs.put(@backingInt(lit.target), {});
                     try ib_def_pos.put(@backingInt(lit.target), pos);
-                    if (lit.value == .i64_literal) try ib_lits.put(@backingInt(lit.target), lit.value.i64_literal.value);
+                    if (literalAsI64(store, lit.value)) |v| try ib_lits.put(@backingInt(lit.target), v);
                     try ib_all.append(allocator, cur);
                     cur = lit.next;
                 },

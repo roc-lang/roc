@@ -944,6 +944,11 @@ pub const InspectedCompileOptions = struct {
     enable_loop_interchange: bool = false,
     /// Whether to run 128-bit SIMD loop vectorization (`lir/loop_vectorize.zig`).
     enable_loop_vectorize: bool = false,
+    /// Whether to run `SinkPure` before ARC (matches `--opt=native`/`--opt=speed`).
+    sink_pure: bool = false,
+    /// Enable the remaining `--opt=native` LIR flags (`tag_reachability`, `thread_confined_rc`,
+    /// `immortal_string_literals`, `spec_constr_clone_inlining = .all_calls`, `inline_expects = .omit`).
+    native_opt_flags: bool = false,
 };
 
 /// Compile a program with inspect wrapping so the main proc returns a Str.
@@ -1003,6 +1008,8 @@ pub fn compileInspectedProgramWithOptions(
         options.inline_mode,
         options.enable_loop_interchange,
         options.enable_loop_vectorize,
+        options.sink_pure,
+        options.native_opt_flags,
     );
 }
 
@@ -1045,7 +1052,7 @@ pub fn lowerInspectedProgram(
     io: std.Io,
     resources: ParsedResources,
 ) Error!CompiledProgram {
-    return lowerInspected(allocator, io, resources, .lss, .lower, false, false, .none, false, false);
+    return lowerInspected(allocator, io, resources, .lss, .lower, false, false, .none, false, false, false, false);
 }
 
 fn lowerInspected(
@@ -1059,6 +1066,8 @@ fn lowerInspected(
     inline_mode: lir.CheckedPipeline.InlineMode,
     enable_loop_interchange: bool,
     enable_loop_vectorize: bool,
+    sink_pure: bool,
+    native_opt_flags: bool,
 ) Error!CompiledProgram {
     var owned_resources = resources;
     errdefer cleanupParseAndCanonical(allocator, owned_resources);
@@ -1070,6 +1079,8 @@ fn lowerInspected(
         .inline_mode = inline_mode,
         .enable_loop_interchange = enable_loop_interchange,
         .enable_loop_vectorize = enable_loop_vectorize,
+        .sink_pure = sink_pure,
+        .native_opt_flags = native_opt_flags,
     });
     errdefer {
         var owned = lowered;
@@ -1084,6 +1095,8 @@ fn lowerInspected(
             .inline_mode = inline_mode,
             .enable_loop_interchange = enable_loop_interchange,
             .enable_loop_vectorize = enable_loop_vectorize,
+            .sink_pure = sink_pure,
+            .native_opt_flags = native_opt_flags,
         }),
         .skip => null,
     };
@@ -1667,6 +1680,8 @@ pub const LowerToLirOptions = struct {
     enable_loop_interchange: bool = false,
     enable_loop_vectorize: bool = false,
     enable_scoped_arenas: bool = false,
+    sink_pure: bool = false,
+    native_opt_flags: bool = false,
     /// Match optimized builds so every backend exercises the in-place
     /// List.map and List.update paths; the copy paths are still covered by
     /// shared-list, slice, and layout-mismatch cases.
@@ -1707,12 +1722,17 @@ fn lowerToLirTarget(target_usize: base.target.TargetUsize, options: LowerToLirOp
         .specialization_strategy = options.specialization_strategy,
         .inline_mode = options.inline_mode,
         .list_in_place_map = options.list_in_place_map,
-        .inline_expects = options.inline_expects,
-        .tag_reachability = options.tag_reachability,
+        .inline_expects = if (options.native_opt_flags) .omit else options.inline_expects,
+        .tag_reachability = options.tag_reachability or options.native_opt_flags,
         .prove_ranges = options.prove_ranges,
         .enable_loop_interchange = options.enable_loop_interchange,
         .enable_loop_vectorize = options.enable_loop_vectorize,
         .enable_scoped_arenas = options.enable_scoped_arenas,
+        .sink_pure = options.sink_pure or options.native_opt_flags,
+        .specialize_arc_modes = options.native_opt_flags,
+        .spec_constr_clone_inlining = if (options.native_opt_flags) .all_calls else lir.CheckedPipeline.dev_spec_constr_clone_inlining,
+        .thread_confined_rc = options.native_opt_flags,
+        .immortal_string_literals = options.native_opt_flags,
     };
 }
 
@@ -3837,12 +3857,16 @@ test "Stage 2B.1a: real Roc U64 checked_add sum and U32 in-place map auto-vector
         \\    sum_u64 : List(U64) -> U64
         \\    sum_u64 = |xs| {
         \\        var $total = 0.U64
-        \\        var $j = 0.U64
-        \\        len = List.len(xs)
-        \\        while $j < len {
-        \\            v = match List.get(xs, $j) { Ok(x) => x, Err(_) => 0 }
-        \\            $total = $total + v
-        \\            $j = $j + 1
+        \\        var $rep = 0.U64
+        \\        while $rep < 3 {
+        \\            var $j = 0.U64
+        \\            len = List.len(xs)
+        \\            while $j < len {
+        \\                v = match List.get(xs, $j) { Ok(x) => x, Err(_) => 0 }
+        \\                $total = $total + v
+        \\                $j = $j + 1
+        \\            }
+        \\            $rep = $rep + 1
         \\        }
         \\        $total
         \\    }
@@ -3900,6 +3924,7 @@ test "Stage 2B.1a: real Roc U64 checked_add sum and U32 in-place map auto-vector
         .enable_loop_interchange = true,
         .enable_loop_vectorize = true,
         .enable_scoped_arenas = true,
+        .sink_pure = true,
         .wasm = .lower,
     });
     defer vec_prog.deinit(allocator);
@@ -3988,12 +4013,16 @@ test "Stage 2B.1a: real Roc U64 checked_add sum and U32 in-place map auto-vector
         \\    sum_u64 : List(U64) -> U64
         \\    sum_u64 = |xs| {
         \\        var $total = 0.U64
-        \\        var $j = 0.U64
-        \\        len = List.len(xs)
-        \\        while $j < len {
-        \\            v = match List.get(xs, $j) { Ok(x) => x, Err(_) => 0 }
-        \\            $total = $total + v
-        \\            $j = $j + 1
+        \\        var $rep = 0.U64
+        \\        while $rep < 3 {
+        \\            var $j = 0.U64
+        \\            len = List.len(xs)
+        \\            while $j < len {
+        \\                v = match List.get(xs, $j) { Ok(x) => x, Err(_) => 0 }
+        \\                $total = $total + v
+        \\                $j = $j + 1
+        \\            }
+        \\            $rep = $rep + 1
         \\        }
         \\        $total
         \\    }
@@ -4045,4 +4074,66 @@ test "Stage 2B.1a: real Roc U64 checked_add sum and U32 in-place map auto-vector
     if (builtin.target.os.tag != .freestanding) {
         try expectCrash(allocator, .llvm, &ovf_prog.lowered);
     }
+}
+
+test "Stage 2B.1a: list_sum_200m exact --opt=native pipeline auto-vectorizes" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const expr_source =
+        \\{
+        \\    run = |input| {
+        \\        n = 35.U64 + Str.count_utf8_bytes(input)
+        \\        var $xs = List.with_capacity(n)
+        \\        var $i = 0.U64
+        \\        while $i < n {
+        \\            $xs = List.append($xs, ($i * 7 + 3) % 1024)
+        \\            $i = $i + 1
+        \\        }
+        \\        var $total = 0.U64
+        \\        var $rep = 0.U64
+        \\        while $rep < 3 {
+        \\            var $j = 0.U64
+        \\            len = List.len($xs)
+        \\            while $j < len {
+        \\                v = match List.get($xs, $j) { Ok(x) => x, Err(_) => 0 }
+        \\                $total = $total + v
+        \\                $j = $j + 1
+        \\            }
+        \\            $rep = $rep + 1
+        \\        }
+        \\        $total
+        \\    }
+        \\    s = {
+        \\        dbg "ab"
+        \\        "ab"
+        \\    }
+        \\    run(s)
+        \\}
+    ;
+    var prog = try compileInspectedProgramWithOptions(allocator, io, .expr, expr_source, &.{}, .{
+        .prove_ranges = true,
+        .inline_mode = .wrappers_and_small,
+        .enable_loop_interchange = true,
+        .enable_loop_vectorize = true,
+        .enable_scoped_arenas = true,
+        .sink_pure = true,
+        .native_opt_flags = true,
+        .wasm = .skip,
+    });
+    defer prog.deinit(allocator);
+    try std.testing.expect(!try parsedResourcesHaveErrorDiagnostics(allocator, &prog.resources));
+
+    const store = &prog.lowered.view.store;
+    var saw_simd_load = false;
+    var saw_simd_gt = false;
+    for (0..store.cfStmtCount()) |idx| {
+        const stmt = store.getCFStmt(@fromBackingInt(@as(u32, @intCast(idx))));
+        if (stmt == .assign_low_level) {
+            if (stmt.assign_low_level.op == .simd_load_16_unchecked) saw_simd_load = true;
+            if (stmt.assign_low_level.op == .simd_gt_lanes) saw_simd_gt = true;
+        }
+    }
+    try std.testing.expect(saw_simd_load);
+    try std.testing.expect(saw_simd_gt);
 }
