@@ -253,8 +253,8 @@ jobs:
         shell: bash
         run: '"$RUNNER_TEMP/actionlint" -color'
 
-  # Keeps the fuzz and Tracy build configurations compiling on every PR (this
-  # used to run only nightly). Kept out of `static-checks` because it analyses
+  # Keeps the fuzz and Tracy build configurations compiling, and links the
+  # cheap fuzz executables, on every PR (this used to run only nightly). Kept out of `static-checks` because it analyses
   # the whole compiler, which would delay the macOS and Windows lanes that wait
   # on `static-checks`. The 32-bit `-Dno-bin` checks stay nightly-only
   # (ci_zig.yml `zig-cross-compile`): analysing `roc` for a 32-bit target peaks
@@ -296,6 +296,23 @@ jobs:
       # Keeps the fuzz and Tracy build configurations compiling.
       - name: Check the fuzz and Tracy configurations
         run: zig build -Dno-bin -Dfuzz -Dtracy=./tracy
+
+      # `-Dno-bin` links nothing, so it cannot catch a fuzz link failure like
+      # the one that left every Linux fuzzer unbuildable from October to
+      # December 2026 (distro afl-cc vs Zig's LLVM bitcode). These link fuzz
+      # executables exactly as roc-compiler-fuzz's scheduled job does:
+      # ReleaseSafe, system AFL++'s afl-compiler-rt.o, the gnu target. Every
+      # target shares that link path; the three that do not compile the whole
+      # compiler keep this cheap. ci_zig.yml's nightly `fuzz-link` job links
+      # every target.
+      - name: Install AFL++
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y afl++
+          afl-fuzz --version || true
+
+      - name: Link fuzz executables
+        run: zig build -Dfuzz -Doptimize=ReleaseSafe -Dtarget=native-native-gnu -Dsystem-afl build-fuzz-tokenize build-fuzz-parse build-fuzz-format
 
   # One build job per OS, so each OS's shards need only that OS's build and a
   # slow or queued runner on one OS never delays another OS's tests. The three

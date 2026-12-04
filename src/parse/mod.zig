@@ -188,6 +188,7 @@ test {
     // Import test files to run their tests
     _ = @import("HTML.zig");
     _ = @import("test/ast_node_store_test.zig");
+    _ = @import("test/fuzz_dict_test.zig");
 }
 
 test "package S-expression emits each dependency once" {

@@ -3284,7 +3284,7 @@ Builtin :: [].{
 		## expect Iter.fold([1.I64, 2].iter().concat([3, 4].iter()), [], |acc, item| acc.append(item)) == [1, 2, 3, 4]
 		## ```
 		concat : Iter(item), Iter(item) -> Iter(item)
-		concat = |first, second| {
+		concat = |first_iterator, second_iterator| {
 			make = |remaining_first, remaining_second|
 				iter_from_step(
 					match remaining_first.len_if_known {
@@ -3316,7 +3316,7 @@ Builtin :: [].{
 						},
 				)
 
-			make(first, second)
+			make(first_iterator, second_iterator)
 		}
 
 		## Returns an iterator that yields everything from the given iterator,
@@ -3361,6 +3361,23 @@ Builtin :: [].{
 
 		next : Iter(item) -> [One({ item : item, rest : Iter(item) }), Skip({ rest : Iter(item) }), Done]
 		next = |iterator| (iterator.step)()
+
+		## Returns the first item of an iterator, or `Err(IterWasEmpty)` if the
+		## iterator is empty.
+		## ```roc
+		## expect [3.I64, 1, 2].iter().first() == Ok(3)
+		##
+		## expect [1.I64, 2, 3, 4].iter().keep_if(|n| n > 2).first() == Ok(3)
+		##
+		## expect [7.I64].iter().drop_first(1).first() == Err(IterWasEmpty)
+		## ```
+		first : Iter(item) -> Try(item, [IterWasEmpty])
+		first = |iterator|
+			match Iter.next(iterator) {
+				Done => Err(IterWasEmpty)
+				One({ item, .. }) => Ok(item)
+				Skip({ rest }) => Iter.first(rest)
+			}
 
 		map : Iter(a), (a -> b) -> Iter(b)
 		map = |iterator, transform|
@@ -3422,6 +3439,58 @@ Builtin :: [].{
 					},
 			)
 
+		## Run the given function on each item of an iterator, and return an
+		## iterator of the values it wrapped in `Ok`. Items the function maps
+		## to `Err` are dropped. Use [Iter.keep_errs] to keep the `Err`
+		## values instead.
+		## ```roc
+		## expect [1.I64, 2, 3, 4].iter()
+		## 	   .keep_oks(|n| if n.is_even() Ok(n) else Err(n))
+		## 	   .collect() == [2, 4]
+		## ```
+		keep_oks : Iter(before), (before -> Try(after, _err)) -> Iter(after)
+		keep_oks = |iterator, transform|
+			iter_from_step(
+				Err(Unknown),
+				|| match Iter.next(iterator) {
+					Done => Done
+					Skip({ rest }) => Skip({ rest: Iter.keep_oks(rest, transform) })
+					One({ item, rest }) => match transform(item) {
+						Ok(after) => One({
+							item: after,
+							rest: Iter.keep_oks(rest, transform),
+						})
+						Err(_) => Skip({ rest: Iter.keep_oks(rest, transform) })
+					}
+				},
+			)
+
+		## Run the given function on each item of an iterator, and return an
+		## iterator of the values it wrapped in `Err`. Items the function maps
+		## to `Ok` are dropped. Use [Iter.keep_oks] to keep the `Ok`
+		## values instead.
+		## ```roc
+		## expect [1.I64, 2, 3, 4].iter()
+		## 	   .keep_errs(|n| if n.is_even() Ok(n) else Err(n))
+		## 	   .collect() == [1, 3]
+		## ```
+		keep_errs : Iter(before), (before -> Try(_ok, after)) -> Iter(after)
+		keep_errs = |iterator, transform|
+			iter_from_step(
+				Err(Unknown),
+				|| match Iter.next(iterator) {
+					Done => Done
+					Skip({ rest }) => Skip({ rest: Iter.keep_errs(rest, transform) })
+					One({ item, rest }) => match transform(item) {
+						Err(after) => One({
+							item: after,
+							rest: Iter.keep_errs(rest, transform),
+						})
+						Ok(_) => Skip({ rest: Iter.keep_errs(rest, transform) })
+					}
+				},
+			)
+
 		fold : Iter(a), acc, (acc, a -> acc) -> acc
 		fold = |iterator, init, step| {
 			var $state = init
@@ -3455,7 +3524,7 @@ Builtin :: [].{
 			match Iter.next(iterator) {
 				Done => Item.default()
 				Skip({ rest }) => Iter.sum(rest)
-				One({ item: first, rest }) => Iter.fold(rest, first, |acc, item| acc + item)
+				One({ item: initial, rest }) => Iter.fold(rest, initial, |acc, item| acc + item)
 			}
 		}
 
@@ -3479,7 +3548,7 @@ Builtin :: [].{
 			match Iter.next(iterator) {
 				Done => Err(IterWasEmpty)
 				Skip({ rest }) => Iter.product(rest)
-				One({ item: first, rest }) => Ok(Iter.fold(rest, first, |acc, item| acc * item))
+				One({ item: initial, rest }) => Ok(Iter.fold(rest, initial, |acc, item| acc * item))
 			}
 
 		## Find the minimum item of an iterator, or `Err(IterWasEmpty)` if the
@@ -3495,7 +3564,7 @@ Builtin :: [].{
 			match Iter.next(iterator) {
 				Done => Err(IterWasEmpty)
 				Skip({ rest }) => Iter.min(rest)
-				One({ item: first, rest }) => Ok(Iter.fold(rest, first, |best_so_far, item| best_so_far.min(item)))
+				One({ item: initial, rest }) => Ok(Iter.fold(rest, initial, |best_so_far, item| best_so_far.min(item)))
 			}
 
 		## Find the maximum item of an iterator, or `Err(IterWasEmpty)` if the
@@ -3511,7 +3580,7 @@ Builtin :: [].{
 			match Iter.next(iterator) {
 				Done => Err(IterWasEmpty)
 				Skip({ rest }) => Iter.max(rest)
-				One({ item: first, rest }) => Ok(Iter.fold(rest, first, |best_so_far, item| best_so_far.max(item)))
+				One({ item: initial, rest }) => Ok(Iter.fold(rest, initial, |best_so_far, item| best_so_far.max(item)))
 			}
 
 		## Returns the iterator's length if it is known up front, so collections

@@ -1200,9 +1200,15 @@ pub const Statement = union(enum) {
             .import => |import| {
                 const begin = try ast.beginSexprNodeAt(env, tree, "s-import", import.region);
 
-                // Reconstruct full qualified module name using the new helper
-                const full_module_name = ast.resolveImportTarget(import.target);
-                try tree.pushStringPair("raw", full_module_name);
+                // The target's tokens without the whitespace and comments
+                // the source may hold between them.
+                var full_module_name: std.ArrayList(u8) = .empty;
+                defer full_module_name.deinit(gpa);
+                var target_tok = import.target.start_tok;
+                while (target_tok <= import.target.lastToken()) : (target_tok += 1) {
+                    try full_module_name.appendSlice(gpa, ast.resolve(target_tok));
+                }
+                try tree.pushStringPair("raw", full_module_name.items);
 
                 // alias e.g. `OUT` in `import pf.Stdout as OUT`
                 if (import.alias_tok) |tok| {
@@ -3224,6 +3230,10 @@ pub const Expr = union(enum) {
             },
             .arrow_call => |a| {
                 const begin = try ast.beginSexprNodeAt(env, tree, "e-arrow-call", a.region);
+                // A method-call target receives the piped value as its
+                // receiver's first argument, which is not visible in the
+                // target's own tree.
+                if (a.target_kind == .method_call) try tree.pushStringPair("target", "method-call");
                 const attrs = tree.beginNode();
 
                 // Push left expression
