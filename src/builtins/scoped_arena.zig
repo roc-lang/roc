@@ -13,8 +13,13 @@
 //!   and links `slab.prev = current_slab`.
 //! - `mark()` captures `{ cursor, limit, slab }` in 3 words with zero allocation.
 //! - `reset(saved_mark, roc_ops)` restores `cursor = saved_mark.cursor` in O(1) when
-//!   still in the same slab, or walks and frees every overflow slab allocated after
-//!   `saved_mark` with zero leaks.
+//!   still in the same slab, or walks and releases every overflow slab allocated after
+//!   `saved_mark`.
+//! - A released slab is not always returned to the host: the arena keeps at most ONE
+//!   spare slab (the largest released so far, never larger than `max_slab_bytes`) and
+//!   `allocSlow` reuses it when it is big enough. Without this, a scope or loop
+//!   iteration that crosses a slab boundary would call `roc_alloc` and `roc_dealloc`
+//!   on every entry. `deinit` returns the spare slab too, so nothing leaks.
 //! - `resetRetainingFirstSlab(saved_mark, roc_ops)` keeps the root slab warm across
 //!   loop iterations even when the loop entered with an empty arena (`saved_mark.slab == null`),
 //!   while still freeing any overflow slabs created during an iteration.
@@ -62,6 +67,9 @@ pub const ScopedArena = extern struct {
     cursor: usize = 0,
     limit: usize = 0,
     current_slab: ?*SlabHeader = null,
+    /// At most one released slab kept for reuse (see `releaseSlab`). Not part of `Mark`:
+    /// a spare slab is never on the active chain, so no mark can refer to it.
+    spare_slab: ?*SlabHeader = null,
 
     /// Initialize an empty arena (allocates no memory until the first allocation).
     pub fn init() ScopedArena {
@@ -121,21 +129,32 @@ pub const ScopedArena = extern struct {
             roc_ops.crash("scoped arena allocation size overflowed address space");
         };
 
-        const prev_size: usize = if (self.current_slab) |s| s.total_bytes else 0;
-        const grown: usize = if (prev_size == 0)
-            default_slab_bytes
-        else
-            @min(prev_size *| 2, max_slab_bytes);
-        const slab_bytes = @max(grown, min_slab);
+        // Reuse the spare slab when it can hold the request. It satisfies the same
+        // preconditions the placement proof needs of a fresh slab: `slab_alignment`
+        // aligned and `total_bytes >= min_slab`.
+        var slab: *SlabHeader = undefined;
+        var slab_bytes: usize = undefined;
+        if (self.takeSpare(min_slab)) |spare| {
+            slab = spare;
+            slab_bytes = spare.total_bytes;
+            spare.prev = self.current_slab;
+        } else {
+            const prev_size: usize = if (self.current_slab) |s| s.total_bytes else 0;
+            const grown: usize = if (prev_size == 0)
+                default_slab_bytes
+            else
+                @min(prev_size *| 2, max_slab_bytes);
+            slab_bytes = @max(grown, min_slab);
 
-        const raw = roc_ops.alloc(slab_alignment, slab_bytes);
-        const slab: *SlabHeader = @ptrCast(@alignCast(raw));
-        slab.* = .{
-            .prev = self.current_slab,
-            .total_bytes = slab_bytes,
-            .alignment = slab_alignment,
-        };
-        const base_addr = @intFromPtr(raw);
+            const raw = roc_ops.alloc(slab_alignment, slab_bytes);
+            slab = @ptrCast(@alignCast(raw));
+            slab.* = .{
+                .prev = self.current_slab,
+                .total_bytes = slab_bytes,
+                .alignment = slab_alignment,
+            };
+        }
+        const base_addr = @intFromPtr(slab);
         std.debug.assert(base_addr % slab_alignment == 0);
         const payload_start = base_addr + @sizeOf(SlabHeader);
         const payload_addr: usize = if (alignment <= slab_alignment)
@@ -157,7 +176,34 @@ pub const ScopedArena = extern struct {
         return @ptrFromInt(payload_addr);
     }
 
-    /// Restore the arena to `saved_mark`, freeing any overflow slabs created after it.
+    /// Take the spare slab if it is at least `min_bytes` large.
+    fn takeSpare(self: *ScopedArena, min_bytes: usize) ?*SlabHeader {
+        const spare = self.spare_slab orelse return null;
+        if (spare.total_bytes < min_bytes) return null;
+        self.spare_slab = null;
+        return spare;
+    }
+
+    /// Give up a slab that has left the active chain. Keeps it as the spare slab when
+    /// it is no larger than `max_slab_bytes` and larger than the current spare;
+    /// otherwise returns it (or the smaller old spare) to the host. The arena therefore
+    /// holds at most one spare slab of at most `max_slab_bytes`.
+    fn releaseSlab(self: *ScopedArena, slab: *SlabHeader, roc_ops: *RocOps) void {
+        if (slab.total_bytes <= max_slab_bytes) {
+            if (self.spare_slab) |old| {
+                if (old.total_bytes >= slab.total_bytes) {
+                    roc_ops.dealloc(@ptrCast(slab), slab.alignment);
+                    return;
+                }
+                roc_ops.dealloc(@ptrCast(old), old.alignment);
+            }
+            self.spare_slab = slab;
+            return;
+        }
+        roc_ops.dealloc(@ptrCast(slab), slab.alignment);
+    }
+
+    /// Restore the arena to `saved_mark`, releasing any overflow slabs created after it.
     pub inline fn reset(self: *ScopedArena, saved_mark: Mark, roc_ops: *RocOps) void {
         if (self.current_slab == saved_mark.slab) {
             std.debug.assert(saved_mark.cursor <= self.cursor);
@@ -178,7 +224,7 @@ pub const ScopedArena = extern struct {
     ///   start of the root slab when `root.total_bytes <= max_slab_bytes` (so
     ///   subsequent iterations perform zero `roc_alloc`/`roc_dealloc` calls while
     ///   never pinning a pathological oversized slab across iterations). The
-    ///   enclosing `reset` or `deinit` releases any retained root slab on scope exit.
+    ///   enclosing `reset` releases the retained root slab on scope exit.
     pub inline fn resetRetainingFirstSlab(self: *ScopedArena, saved_mark: Mark, roc_ops: *RocOps) void {
         if (saved_mark.slab != null) {
             self.reset(saved_mark, roc_ops);
@@ -194,14 +240,13 @@ pub const ScopedArena = extern struct {
         self.resetRetainingFirstSlabSlow(roc_ops);
     }
 
-    /// Free every chained slab back to `saved_mark.slab` and restore cursor/limit.
+    /// Release every chained slab back to `saved_mark.slab` and restore cursor/limit.
     noinline fn resetSlow(self: *ScopedArena, saved_mark: Mark, roc_ops: *RocOps) void {
         var slab = self.current_slab;
         while (slab) |cur| {
             if (cur == saved_mark.slab) break;
             const prev = cur.prev;
-            const slab_align = cur.alignment;
-            roc_ops.dealloc(@ptrCast(cur), slab_align);
+            self.releaseSlab(cur, roc_ops);
             slab = prev;
         }
         std.debug.assert(slab == saved_mark.slab);
@@ -210,19 +255,17 @@ pub const ScopedArena = extern struct {
         self.limit = saved_mark.limit;
     }
 
-    /// Free overflow slabs until only the root slab (`prev == null`) remains;
+    /// Release overflow slabs until only the root slab (`prev == null`) remains;
     /// retain the root slab if its size is at most `max_slab_bytes`, otherwise
-    /// free it as well so one-off huge allocations are not pinned across loops.
+    /// release it as well so one-off huge allocations are not pinned across loops.
     noinline fn resetRetainingFirstSlabSlow(self: *ScopedArena, roc_ops: *RocOps) void {
         var slab = self.current_slab orelse return;
         while (slab.prev) |prev| {
-            const slab_align = slab.alignment;
-            roc_ops.dealloc(@ptrCast(slab), slab_align);
+            self.releaseSlab(slab, roc_ops);
             slab = prev;
         }
         if (slab.total_bytes > max_slab_bytes) {
-            const slab_align = slab.alignment;
-            roc_ops.dealloc(@ptrCast(slab), slab_align);
+            self.releaseSlab(slab, roc_ops);
             self.current_slab = null;
             self.cursor = 0;
             self.limit = 0;
@@ -237,6 +280,19 @@ pub const ScopedArena = extern struct {
     /// Release all slabs owned by this arena.
     pub fn deinit(self: *ScopedArena, roc_ops: *RocOps) void {
         self.reset(.{ .cursor = 0, .limit = 0, .slab = null }, roc_ops);
+        if (self.spare_slab) |spare| {
+            roc_ops.dealloc(@ptrCast(spare), spare.alignment);
+            self.spare_slab = null;
+        }
+    }
+
+    /// Number of slabs this arena currently holds from the host: the active chain
+    /// plus the spare slab. For tests.
+    fn heldSlabCount(self: *const ScopedArena) usize {
+        var n: usize = @intFromBool(self.spare_slab != null);
+        var slab = self.current_slab;
+        while (slab) |cur| : (slab = cur.prev) n += 1;
+        return n;
     }
 };
 
@@ -272,7 +328,10 @@ test "scoped arena fast-path reuse and alignment" {
     }
     try std.testing.expectEqual(allocs_after_first, env.total_allocations);
 
+    // Leaving the outermost scope keeps the one slab as the spare; `deinit` returns it.
     arena.reset(outer, ops);
+    try std.testing.expectEqual(@as(usize, 1), env.allocation_map.count());
+    arena.deinit(ops);
     try std.testing.expectEqual(@as(usize, 0), env.allocation_map.count());
 }
 
@@ -406,7 +465,9 @@ test "scoped arena M1 regression: resetRetainingFirstSlab keeps root slab warm a
     }
     try std.testing.expect(env.allocation_map.count() >= 2);
     arena.resetRetainingFirstSlab(loop_mark, ops);
-    try std.testing.expectEqual(@as(usize, 1), env.allocation_map.count());
+    // The warm root slab plus one spare overflow slab.
+    try std.testing.expectEqual(@as(usize, 2), env.allocation_map.count());
+    try std.testing.expectEqual(@as(usize, 2), arena.heldSlabCount());
 
     // Subsequent ordinary iterations reuse the warm root slab with zero extra roc_alloc.
     const allocs_before = env.total_allocations;
@@ -417,15 +478,22 @@ test "scoped arena M1 regression: resetRetainingFirstSlab keeps root slab warm a
     }
     try std.testing.expectEqual(allocs_before, env.total_allocations);
 
-    // Enclosing scope exit frees the warm root slab cleanly.
+    // Enclosing scope exit releases the warm root slab; only the larger spare stays.
     arena.reset(loop_mark, ops);
-    try std.testing.expectEqual(@as(usize, 0), env.allocation_map.count());
+    try std.testing.expectEqual(@as(usize, 1), env.allocation_map.count());
+    try std.testing.expectEqual(@as(?*SlabHeader, null), arena.current_slab);
 
-    // L2: A one-off oversized root slab (> max_slab_bytes) is NOT pinned across iterations.
+    // L2: A one-off oversized root slab (> max_slab_bytes) is NOT pinned across
+    // iterations and never becomes the spare.
+    const spare_before = arena.spare_slab;
     const huge = arena.alloc(max_slab_bytes + 4096, 16, ops);
     huge[0] = 0x77;
-    try std.testing.expectEqual(@as(usize, 1), env.allocation_map.count());
+    try std.testing.expectEqual(@as(usize, 2), env.allocation_map.count());
     arena.resetRetainingFirstSlab(loop_mark, ops);
+    try std.testing.expectEqual(@as(usize, 1), env.allocation_map.count());
+    try std.testing.expectEqual(spare_before, arena.spare_slab);
+
+    arena.deinit(ops);
     try std.testing.expectEqual(@as(usize, 0), env.allocation_map.count());
 }
 
@@ -455,13 +523,111 @@ test "scoped arena multi-slab overflow, nested marks, and oversized allocs leak 
     huge[default_slab_bytes * 3 + 76] = 0x99;
     try std.testing.expect(env.allocation_map.count() >= 3);
 
-    // Resetting to m1 frees all overflow slabs while keeping m0's data intact.
+    // Resetting to m1 releases all overflow slabs (keeping one as the spare) while
+    // keeping m0's data intact.
     arena.reset(m1, ops);
-    try std.testing.expectEqual(@as(usize, 1), env.allocation_map.count());
+    try std.testing.expectEqual(@as(usize, 2), env.allocation_map.count());
     for (p0[0..1024]) |b| try std.testing.expectEqual(@as(u8, 0xAA), b);
 
-    // Resetting to m0 frees the initial slab too.
+    // Resetting to m0 releases the initial slab too; the spare is the only slab left.
     arena.reset(m0, ops);
+    try std.testing.expectEqual(@as(usize, 1), env.allocation_map.count());
+    try std.testing.expect(arena.spare_slab.?.total_bytes <= max_slab_bytes);
+
+    arena.deinit(ops);
+    try std.testing.expectEqual(@as(usize, 0), env.allocation_map.count());
+}
+
+test "scoped arena spare slab: scopes that cross a slab boundary do not call the host every time" {
+    const utils = @import("utils.zig");
+    var env = utils.TestEnv.init(std.testing.allocator);
+    defer env.deinit();
+    const ops = env.getOps();
+
+    // A loop entered with an empty arena whose iteration needs more than the root slab.
+    {
+        var arena = ScopedArena.init();
+        defer arena.deinit(ops);
+        const before = env.total_allocations;
+        const m = arena.mark();
+        for (0..100) |_| {
+            _ = arena.alloc(10 * 1024, 8, ops);
+            _ = arena.alloc(10 * 1024, 8, ops);
+            arena.resetRetainingFirstSlab(m, ops);
+        }
+        try std.testing.expectEqual(@as(usize, 2), env.total_allocations - before);
+    }
+
+    // A loop entered with an almost full slab: every iteration overflows by a little.
+    {
+        var arena = ScopedArena.init();
+        defer arena.deinit(ops);
+        const before = env.total_allocations;
+        _ = arena.alloc(default_slab_bytes - @sizeOf(SlabHeader) - 64, 8, ops);
+        const m = arena.mark();
+        for (0..100) |iter| {
+            const p = arena.alloc(128, 8, ops);
+            @memset(p[0..128], @truncate(iter));
+            arena.resetRetainingFirstSlab(m, ops);
+        }
+        try std.testing.expectEqual(@as(usize, 2), env.total_allocations - before);
+    }
+
+    // A procedure scope entered repeatedly with an empty arena (a call in a hot loop).
+    {
+        var arena = ScopedArena.init();
+        defer arena.deinit(ops);
+        const before = env.total_allocations;
+        for (0..100) |iter| {
+            const m = arena.mark();
+            const p = arena.alloc(64, 8, ops);
+            @memset(p[0..64], @truncate(iter));
+            arena.reset(m, ops);
+        }
+        try std.testing.expectEqual(@as(usize, 1), env.total_allocations - before);
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), env.allocation_map.count());
+}
+
+test "scoped arena spare slab: at most one, never oversized, and too small a spare is not reused" {
+    const utils = @import("utils.zig");
+    var env = utils.TestEnv.init(std.testing.allocator);
+    defer env.deinit();
+    const ops = env.getOps();
+
+    var arena = ScopedArena.init();
+    defer arena.deinit(ops);
+
+    const m0 = arena.mark();
+    // Root (16 KiB), then a chain of growing overflow slabs, then an oversized one.
+    for (0..64) |_| _ = arena.alloc(8 * 1024, 8, ops);
+    _ = arena.alloc(max_slab_bytes + 1, 8, ops);
+    try std.testing.expect(env.allocation_map.count() > 3);
+    arena.reset(m0, ops);
+
+    // Exactly one slab is kept, and it is not the oversized one.
+    try std.testing.expectEqual(@as(usize, 1), env.allocation_map.count());
+    const spare = arena.spare_slab.?;
+    try std.testing.expect(spare.total_bytes <= max_slab_bytes);
+    const spare_bytes = spare.total_bytes;
+
+    // A request the spare cannot hold gets a fresh slab and leaves the spare alone.
+    const allocs_before = env.total_allocations;
+    const big = arena.alloc(spare_bytes, 8, ops);
+    big[0] = 1;
+    try std.testing.expectEqual(allocs_before + 1, env.total_allocations);
+    try std.testing.expectEqual(@as(?*SlabHeader, spare), arena.spare_slab);
+
+    // A request it can hold takes it, with no host call, and the data is usable.
+    const small = arena.alloc(1024, 64, ops);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(small) % 64);
+    @memset(small[0..1024], 0x5A);
+    try std.testing.expectEqual(allocs_before + 1, env.total_allocations);
+    try std.testing.expectEqual(@as(?*SlabHeader, null), arena.spare_slab);
+    try std.testing.expectEqual(@as(?*SlabHeader, spare), arena.current_slab);
+
+    arena.deinit(ops);
     try std.testing.expectEqual(@as(usize, 0), env.allocation_map.count());
 }
 
@@ -596,7 +762,7 @@ const FuzzOracle = struct {
                     live.shrinkRetainingCapacity(top.live_len);
                     for (live.items) |a| try verifyBytePattern(a);
                     if (top.mark.slab == null and arena.current_slab != null) {
-                        try std.testing.expectEqual(@as(usize, 1), env.allocation_map.count());
+                        try std.testing.expectEqual(@as(?*SlabHeader, null), arena.current_slab.?.prev);
                     }
                 }
             } else {
@@ -606,6 +772,13 @@ const FuzzOracle = struct {
                 live.clearRetainingCapacity();
                 scopes.clearRetainingCapacity();
                 try std.testing.expectEqual(@as(usize, 0), env.allocation_map.count());
+            }
+
+            // Every slab the host has handed out is on the active chain or is the one
+            // spare slab, and the spare is never oversized.
+            try std.testing.expectEqual(arena.heldSlabCount(), env.allocation_map.count());
+            if (arena.spare_slab) |spare| {
+                try std.testing.expect(spare.total_bytes <= max_slab_bytes);
             }
         }
 

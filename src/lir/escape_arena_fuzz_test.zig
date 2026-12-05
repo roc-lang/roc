@@ -1008,6 +1008,7 @@ const InterpError = Allocator.Error || error{
     UseAfterFree,
     InteriorHeapLeakFromNonHeapContainer,
     CallerArenaReturnedHeapValue,
+    ArenaLifoViolation,
     CallerArenaWrongRegion,
     RcOpOnNonHeapMemory,
     EscapedNonHeapValueViaPtrStore,
@@ -1061,6 +1062,21 @@ const TaggedInterpreter = struct {
     /// specializations and read-only borrowed calls with distinct caller storage
     /// classes do not collide, while any mixed heap/non-heap join is caught.
     join_obs: std.ArrayList(JoinObs) = .empty,
+    /// Every arena cell in allocation order. The runtime (`ScopedArena`) is ONE bump
+    /// arena with mark/reset, not a set of independent regions, so a region can only be
+    /// released by resetting to the mark taken when it began, and that releases
+    /// everything allocated since, whatever region the plan meant it for.
+    ///
+    /// Discipline modelled here:
+    /// - a procedure entered WITHOUT a caller arena marks at entry and resets at exit;
+    /// - a procedure entered WITH a caller arena never resets at exit (its return value
+    ///   sits above its own temporaries, so the caller's reset releases both);
+    /// - a loop marks when it is entered and resets at every backedge and exit.
+    arena_stack: std.ArrayList(u32) = .empty,
+    /// Regions that are currently open, as the storage tag their cells carry. A reset
+    /// that releases a cell of a region that is still open is a plan the single arena
+    /// cannot honour (`error.ArenaLifoViolation`), whether or not the cell is used again.
+    open_regions: std.ArrayList(CellStorage) = .empty,
     next_frame_id: u32 = 1,
     next_region_id: u32 = 1,
     step_count: usize = 0,
@@ -1082,6 +1098,8 @@ const TaggedInterpreter = struct {
         self.cells.deinit(self.allocator);
         self.ptr_slots.deinit(self.allocator);
         self.join_obs.deinit(self.allocator);
+        self.arena_stack.deinit(self.allocator);
+        self.open_regions.deinit(self.allocator);
     }
 
     fn allocCell(self: *TaggedInterpreter, storage: CellStorage, payload: CellPayload) InterpError!u32 {
@@ -1103,6 +1121,9 @@ const TaggedInterpreter = struct {
             .alive = true,
             .payload = payload,
         });
+        if (storage == .proc_arena or storage == .loop_arena) {
+            try self.arena_stack.append(self.allocator, id);
+        }
         return id;
     }
 
@@ -1163,24 +1184,91 @@ const TaggedInterpreter = struct {
         }
     }
 
-    fn freeFrameAndArena(self: *TaggedInterpreter, frame_id: u32, own_arena: u32) InterpError!void {
-        for (self.cells.items) |*c| {
-            if (!c.alive) continue;
-            switch (c.storage) {
-                .stack => |s| if (s.frame_id == frame_id) try self.killCell(c),
-                .proc_arena => |r| if (r == own_arena) try self.killCell(c),
-                .loop_arena => |l| if (l.frame_id == frame_id) try self.killCell(c),
-                .heap => {},
+    /// Reset the single arena to `mark`: release every arena cell allocated since.
+    /// `still_iterating` is the loop region whose iteration is ending, if any; its
+    /// cells are meant to die here even though the region stays open.
+    fn resetArenaTo(self: *TaggedInterpreter, mark: usize, still_iterating: ?CellStorage) InterpError!void {
+        while (self.arena_stack.items.len > mark) {
+            const cid = self.arena_stack.pop().?;
+            const cell = &self.cells.items[cid];
+            if (!cell.alive) continue;
+            for (self.open_regions.items) |open| {
+                if (!std.meta.eql(open, cell.storage)) continue;
+                if (still_iterating) |iter| {
+                    if (std.meta.eql(iter, open)) continue;
+                }
+                return error.ArenaLifoViolation;
             }
+            try self.killCell(cell);
         }
     }
 
-    fn resetLoopArena(self: *TaggedInterpreter, frame_id: u32, loop_id: JoinPointId) InterpError!void {
+    /// End a frame: its stack slots die, its regions close, and, unless it was handed
+    /// a caller arena, the arena is reset to where it stood at entry.
+    fn teardownFrame(
+        self: *TaggedInterpreter,
+        frame_id: u32,
+        entry_mark: usize,
+        open_base: usize,
+        entered_with_arena: bool,
+    ) InterpError!void {
         for (self.cells.items) |*c| {
             if (!c.alive) continue;
-            if (c.storage == .loop_arena and c.storage.loop_arena.frame_id == frame_id and c.storage.loop_arena.loop_id == loop_id) {
-                try self.killCell(c);
-            }
+            if (c.storage == .stack and c.storage.stack.frame_id == frame_id) try self.killCell(c);
+        }
+        self.open_regions.shrinkRetainingCapacity(open_base);
+        if (!entered_with_arena) try self.resetArenaTo(entry_mark, null);
+    }
+
+    /// One answered question: can `from` reach `target` without passing through the
+    /// headers of the `enclosing` outermost active loops?
+    const ReachMemo = struct { from: CFStmtId, target: CFStmtId, enclosing: usize, reaches: bool };
+
+    /// Whether `from` is still inside the loop headed by `target`, given the active
+    /// loops `active_loops[0..enclosing]` around it: it is iff it can get back to the
+    /// header without going through an enclosing loop's header. Plain reachability is
+    /// not enough, because from just past an inner loop the outer backedge leads back
+    /// into the inner loop again. Answers are memoised per frame; the enclosing loops of
+    /// a given header do not change while that frame runs.
+    fn stillInsideLoop(
+        self: *const TaggedInterpreter,
+        memo: *std.ArrayList(ReachMemo),
+        join_bodies: *const collections.DenseMap(JoinPointId, CFStmtId),
+        active_loops: []const JoinPointId,
+        enclosing: usize,
+        from: CFStmtId,
+        target: CFStmtId,
+    ) Allocator.Error!bool {
+        for (memo.items) |m| {
+            if (m.from == from and m.target == target and m.enclosing == enclosing) return m.reaches;
+        }
+        var avoid_buf: [16]CFStmtId = undefined;
+        std.debug.assert(enclosing <= avoid_buf.len);
+        for (active_loops[0..enclosing], 0..) |lid, i| avoid_buf[i] = join_bodies.get(lid).?;
+        const reaches = try self.stmtCanReach(join_bodies, from, target, avoid_buf[0..enclosing]);
+        try memo.append(self.allocator, .{ .from = from, .target = target, .enclosing = enclosing, .reaches = reaches });
+        return reaches;
+    }
+
+    /// Control is moving to `dest`. Every active loop that `dest` is no longer inside
+    /// has been left: close it and reset the arena to the mark taken at its entry.
+    fn closeExitedLoops(
+        self: *TaggedInterpreter,
+        memo: *std.ArrayList(ReachMemo),
+        join_bodies: *const collections.DenseMap(JoinPointId, CFStmtId),
+        active_loops: *std.ArrayList(JoinPointId),
+        loop_marks: *std.ArrayList(usize),
+        dest: CFStmtId,
+    ) InterpError!void {
+        while (active_loops.items.len > 0) {
+            const top = active_loops.items.len - 1;
+            const top_hdr = join_bodies.get(active_loops.items[top]).?;
+            if (dest == top_hdr) break;
+            if (try self.stillInsideLoop(memo, join_bodies, active_loops.items, top, dest, top_hdr)) break;
+            _ = active_loops.pop();
+            const mark = loop_marks.pop().?;
+            _ = self.open_regions.pop();
+            try self.resetArenaTo(mark, null);
         }
     }
 
@@ -1208,6 +1296,8 @@ const TaggedInterpreter = struct {
         join_bodies: *const collections.DenseMap(JoinPointId, CFStmtId),
         from: CFStmtId,
         target: CFStmtId,
+        /// Statements the path may not pass through (other than as `from`).
+        avoid: []const CFStmtId,
     ) Allocator.Error!bool {
         var visited = collections.DenseMap(CFStmtId, void).init(self.allocator);
         defer visited.deinit();
@@ -1229,6 +1319,7 @@ const TaggedInterpreter = struct {
         const BodyClone = @import("body_clone.zig");
 
         while (stack.pop()) |u| {
+            if (u != from and std.mem.indexOfScalar(CFStmtId, avoid, u) != null) continue;
             const st = self.store.getCFStmt(u);
             try BodyClone.forEachFlowSuccessor(self.store, st, &p, Push.add);
             if (st == .jump) {
@@ -1256,6 +1347,10 @@ const TaggedInterpreter = struct {
         const own_arena = self.next_region_id;
         self.next_region_id += 1;
         var frame_torn_down = false;
+        const entered_with_arena = caller_arena != null;
+        const entry_mark = self.arena_stack.items.len;
+        const open_base = self.open_regions.items.len;
+        try self.open_regions.append(self.allocator, .{ .proc_arena = own_arena });
 
         var locals = collections.DenseMap(LocalId, Value).init(self.allocator);
         defer locals.deinit();
@@ -1307,6 +1402,11 @@ const TaggedInterpreter = struct {
         }
         var active_loops = std.ArrayList(JoinPointId).empty;
         defer active_loops.deinit(self.allocator);
+        // Arena mark taken when each active loop was entered (parallel to `active_loops`).
+        var loop_marks = std.ArrayList(usize).empty;
+        defer loop_marks.deinit(self.allocator);
+        var reach_memo = std.ArrayList(ReachMemo).empty;
+        defer reach_memo.deinit(self.allocator);
 
         var cur_stmt = entry;
         while (true) {
@@ -1331,26 +1431,23 @@ const TaggedInterpreter = struct {
                         }
                     }
                     if (found_idx) |idx| {
-                        // Backedge to `s.target`: reset `s.target` AND any nested loops inside it!
-                        var k = active_loops.items.len;
-                        while (k > idx) {
-                            k -= 1;
-                            try self.resetLoopArena(frame_id, active_loops.items[k]);
-                        }
+                        // Backedge to `s.target`: any loops nested inside it are left, and
+                        // one reset to its entry mark ends the iteration for all of them.
+                        const closed = active_loops.items.len - (idx + 1);
+                        self.open_regions.shrinkRetainingCapacity(self.open_regions.items.len - closed);
                         active_loops.shrinkRetainingCapacity(idx + 1);
+                        loop_marks.shrinkRetainingCapacity(idx + 1);
+                        try self.resetArenaTo(loop_marks.items[idx], .{ .loop_arena = .{ .frame_id = frame_id, .loop_id = s.target } });
                     } else {
-                        // Unwind and reset any active loop whose header is NO LONGER reachable
-                        // from `dest` (true loop exit, never triggered by inner diamonds).
-                        while (active_loops.items.len > 0) {
-                            const top_lid = active_loops.items[active_loops.items.len - 1];
-                            const top_hdr = join_bodies.get(top_lid).?;
-                            if (try self.stmtCanReach(&join_bodies, dest, top_hdr)) break;
-                            _ = active_loops.pop();
-                            try self.resetLoopArena(frame_id, top_lid);
-                        }
-                        // If `dest` can reach itself via `jump(s.target)`, push it as an active loop.
-                        if (try self.stmtCanReach(&join_bodies, dest, dest)) {
+                        // Leave any active loop whose header is NO LONGER reachable from
+                        // `dest` (true loop exit, never triggered by inner diamonds).
+                        try self.closeExitedLoops(&reach_memo, &join_bodies, &active_loops, &loop_marks, dest);
+                        // If `dest` heads a loop of its own (it can get back to itself
+                        // without going through an enclosing loop's header), enter it.
+                        if (!frame_torn_down and try self.stillInsideLoop(&reach_memo, &join_bodies, active_loops.items, active_loops.items.len, dest, dest)) {
                             try active_loops.append(self.allocator, s.target);
+                            try loop_marks.append(self.allocator, self.arena_stack.items.len);
+                            try self.open_regions.append(self.allocator, .{ .loop_arena = .{ .frame_id = frame_id, .loop_id = s.target } });
                         }
                     }
                     cur_stmt = dest;
@@ -1521,7 +1618,9 @@ const TaggedInterpreter = struct {
                     // If frame-replacing tail call, tear down caller's frame & arena BEFORE entering callee!
                     if (s.extra != .none) {
                         if (self.store.stmtRow(s.extra).frame_call != .ordinary) {
-                            try self.freeFrameAndArena(frame_id, own_arena);
+                            active_loops.clearRetainingCapacity();
+                            loop_marks.clearRetainingCapacity();
+                            try self.teardownFrame(frame_id, entry_mark, open_base, entered_with_arena);
                             frame_torn_down = true;
                         }
                     }
@@ -1556,12 +1655,17 @@ const TaggedInterpreter = struct {
                             break;
                         }
                     }
+                    // A switch arm can leave a loop without a jump (for example straight
+                    // to a `ret`): the loop's iteration arena is released on that edge.
+                    try self.closeExitedLoops(&reach_memo, &join_bodies, &active_loops, &loop_marks, next_branch);
                     cur_stmt = next_branch;
                 },
                 .ret => |s| {
                     const ret_val = locals.get(s.value).?;
                     if (!frame_torn_down) {
-                        try self.freeFrameAndArena(frame_id, own_arena);
+                        active_loops.clearRetainingCapacity();
+                        loop_marks.clearRetainingCapacity();
+                        try self.teardownFrame(frame_id, entry_mark, open_base, entered_with_arena);
                     }
                     // Returned value (and any nested pointers) MUST still be alive after own frame/arena reset!
                     try self.assertValueAlive(ret_val);
@@ -1843,4 +1947,96 @@ test "escape_arena nested loops: box local to one inner iteration is stack_promo
 test "escape_arena nested loops: list local to one inner iteration uses the inner loop's arena" {
     try checkNestedLoop(1, 2, .list_local_to_inner_iteration);
     try checkNestedLoop(2, 1, .list_local_to_inner_iteration);
+}
+
+// Summary regression test: an unpromoted call result is a heap value.
+//
+//   rec(n)  = if n == 0 then { base = [n]; ret base }
+//             else { r = rec(n - 1); t = list_set(r, 0, n); ret r }
+//   main()  = { l = rec(2); ret list_len(l) }
+//
+// `list_set` needs a counted list, so the inner call must not be given an arena and
+// `r` is a heap list. `rec` therefore returns heap memory on that path: its summary
+// must say so, and no caller may hand `rec` an arena for its result. The base-case
+// list alone would make `rec` look like a procedure that only returns fresh memory.
+test "escape_arena summaries: a procedure returning an unpromoted call result returns heap" {
+    const allocator = std.testing.allocator;
+    var layouts = try layout_mod.Store.init(allocator, .u64);
+    defer layouts.deinit();
+    const types = try TypeTable.init(&layouts);
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var prng = std.Random.DefaultPrng.init(1);
+    var g: CompositionalGen = .{ .allocator = allocator, .rand = prng.random(), .store = &store, .types = types };
+
+    const n = try g.newLocal(.u64);
+    const rec = try store.addProcSpec(.{
+        .name = LIR.Symbol.fromRaw(1),
+        .identity = LIR.ProcIdentity.forTest(1),
+        .args = try store.addLocalSpan(&.{n}),
+        .ret_layout = types.layoutOf(.list_u64),
+    }, base.SourceLoc.none);
+    const base_list = try g.newLocal(.list_u64);
+    const one = try g.newLocal(.u64);
+    const m = try g.newLocal(.u64);
+    const r = try g.newLocal(.list_u64);
+    const zero = try g.newLocal(.u64);
+    const t = try g.newLocal(.list_u64);
+
+    const s_ret_base = try g.addStmt(.{ .ret = .{ .value = base_list } });
+    const s_base = try g.addStmt(.{ .assign_list = .{ .target = base_list, .elems = try store.addLocalSpan(&.{n}), .next = s_ret_base } });
+    const s_ret_r = try g.addStmt(.{ .ret = .{ .value = r } });
+    const s_set = try g.addStmt(.{ .assign_low_level = .{ .target = t, .op = .list_set, .rc_effect = try g.rcRow(.list_set), .args = try store.addLocalSpan(&.{ r, zero, n }), .next = s_ret_r } });
+    const s_zero = try g.addStmt(.{ .assign_literal = .{ .target = zero, .value = CompositionalGen.u64Lit(0), .next = s_set } });
+    const s_inner_call = try g.addStmt(.{ .assign_call = .{ .target = r, .proc = rec, .args = try store.addLocalSpan(&.{m}), .next = s_zero } });
+    const s_m = try g.addStmt(.{ .assign_low_level = .{ .target = m, .op = .num_int_sub_wrap, .rc_effect = try g.rcRow(.num_int_sub_wrap), .args = try store.addLocalSpan(&.{ n, one }), .next = s_inner_call } });
+    const s_one = try g.addStmt(.{ .assign_literal = .{ .target = one, .value = CompositionalGen.u64Lit(1), .next = s_m } });
+    const brs = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = s_base }});
+    const s_sw = try g.addStmt(.{ .switch_stmt = .{ .cond = n, .branches = brs, .default_branch = s_one } });
+    store.setProcSpecBody(rec, s_sw);
+
+    const main_proc = try store.addProcSpec(.{
+        .name = LIR.Symbol.fromRaw(2),
+        .identity = LIR.ProcIdentity.forTest(2),
+        .args = LIR.LocalSpan.empty(),
+        .ret_layout = types.layoutOf(.u64),
+    }, base.SourceLoc.none);
+    const two = try g.newLocal(.u64);
+    const l = try g.newLocal(.list_u64);
+    const len = try g.newLocal(.u64);
+    const s_ret_len = try g.addStmt(.{ .ret = .{ .value = len } });
+    const s_len = try g.addStmt(.{ .assign_low_level = .{ .target = len, .op = .list_len, .rc_effect = try g.rcRow(.list_len), .args = try store.addLocalSpan(&.{l}), .next = s_ret_len } });
+    const s_outer_call = try g.addStmt(.{ .assign_call = .{ .target = l, .proc = rec, .args = try store.addLocalSpan(&.{two}), .next = s_len } });
+    const s_two = try g.addStmt(.{ .assign_literal = .{ .target = two, .value = CompositionalGen.u64Lit(2), .next = s_outer_call } });
+    store.setProcSpecBody(main_proc, s_two);
+
+    var plan = try EscapeArena.analyze(allocator, &store, &layouts);
+    defer plan.deinit();
+    try EscapeArena.verifyPlan(allocator, &store, &layouts, &plan);
+
+    const summary = plan.summaryOf(rec);
+    try std.testing.expect(summary.return_may_carry_non_param_heap);
+    try std.testing.expect(!summary.isCallerArenaCallee());
+    // The base-case list returns through a procedure that also returns heap memory,
+    // so it cannot be placed in a caller's arena either.
+    try std.testing.expectEqual(EscapeArena.StorageDecision.heap, plan.allocSiteOf(rec, s_base).?.decision);
+    try std.testing.expect(plan.callerArenaCallOf(rec, s_inner_call) == null);
+    try std.testing.expect(plan.callerArenaCallOf(main_proc, s_outer_call) == null);
+
+    var ref_interp = TaggedInterpreter.init(allocator, &store, null);
+    defer ref_interp.deinit();
+    const ref_val = try ref_interp.evalProc(main_proc, &.{}, null);
+    try std.testing.expectEqual(@as(u64, 1), ref_val.u64_val);
+
+    var plan_interp = TaggedInterpreter.init(allocator, &store, &plan);
+    defer plan_interp.deinit();
+    const plan_val = try plan_interp.evalProc(main_proc, &.{}, null);
+    try std.testing.expectEqual(@as(u64, 1), plan_val.u64_val);
+
+    // The certifier must reject the unsound summary on its own.
+    plan.summaries[@backingInt(rec)].return_may_carry_non_param_heap = false;
+    try std.testing.expectError(
+        error.SummaryNotSound,
+        EscapeArena.verifyPlan(allocator, &store, &layouts, &plan),
+    );
 }

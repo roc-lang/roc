@@ -160,6 +160,16 @@ pub const StorageDecision = union(enum) {
 };
 
 /// Scope in which a caller-arena-specialized call allocates its returned structure.
+///
+/// Regions are not separate arenas. The runtime (`ScopedArena`) is one bump arena with
+/// mark/reset, so a region is the stretch of that arena above the mark taken when the
+/// region began, and resetting to the mark releases everything allocated since. A plan
+/// is only usable if that never releases memory a still-open region owns. The discipline
+/// the plan is checked against (`TaggedInterpreter` in `escape_arena_fuzz_test.zig`):
+/// - a procedure called without a region marks at entry and resets at exit;
+/// - a procedure called with a region does NOT reset at exit, because its returned
+///   value sits above its own temporaries; the caller's reset releases both;
+/// - a loop marks when it is entered and resets at every backedge and every exit.
 pub const ArenaRegion = union(enum) {
     /// Procedure-level scoped arena, reset on procedure exit.
     proc_scope,
