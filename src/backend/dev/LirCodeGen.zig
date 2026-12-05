@@ -797,8 +797,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         /// arm32 only: one bit per procedure of the program, set when it
         /// holds a SIMD vector (`vector_procs.find`). arm32 has no SIMD code
-        /// yet, so each such procedure's excerpt is marked, and a program
-        /// that reaches it is refused with `error.UnsupportedSimd`.
+        /// yet, so each such procedure compiles to a trap, which its
+        /// excerpt marks, and a program that reaches it is refused with
+        /// `error.UnsupportedSimd`.
         /// Borrowed from the object compiler.
         vector_procs: ?*const std.DynamicBitSetUnmanaged = null,
 
@@ -7397,11 +7398,13 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         }
 
         /// Generate a SIMD low-level operation with `generate`, a method of
-        /// `Self` taking `rest` after `self`. arm32 has no SIMD code yet, so
-        /// `generate` is not even compiled for arm32.
+        /// `Self` taking `rest` after `self`. arm32 has no SIMD code yet: a
+        /// procedure with a SIMD operation holds a vector, so arm32 compiles
+        /// it to a trap (`vector_procs`), and `generate` is not even
+        /// compiled for arm32.
         inline fn generateSimd(self: *Self, comptime generate: anytype, rest: anytype) Allocator.Error!ValueLocation {
             switch (isa) {
-                .arm32 => unreachable, // no target has the arm32 ABI yet, so no arm32 code generator compiles a procedure
+                .arm32 => unreachable, // vector_procs makes arm32 compile every procedure with a SIMD operation to a trap
                 .aarch64, .x86_64 => return @call(.auto, generate, .{self} ++ rest),
             }
         }
@@ -17500,17 +17503,15 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
             defer builder.deinit();
 
-            // sret: on x86 the indirect-result pointer is the first integer argument; on
-            // aarch64 it is the dedicated x8 register, set just before the call.
+            // sret: on x86 and arm32 the indirect-result pointer is the first integer
+            // argument; on aarch64 it is the dedicated x8 register, set just before the call.
             // Not a cached isa test: every arm names that backend's answer.
             const aarch64_sret = switch (isa) {
-                .arm32 => @compileError("arm32: generateCAbiCall is not written yet"),
                 .aarch64 => lowered.ret == .indirect,
-                .x86_64 => false,
+                .arm32, .x86_64 => false,
             };
             switch (isa) {
-                .arm32 => @compileError("arm32: generateCAbiCall is not written yet"),
-                .x86_64 => if (lowered.ret == .indirect) try builder.setReturnByPointer(ret_slot),
+                .arm32, .x86_64 => if (lowered.ret == .indirect) try builder.setReturnByPointer(ret_slot),
                 .aarch64 => {},
             }
 
@@ -17522,7 +17523,29 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         .register => |register_index| builder.addLeaArgAt(register_index, frame_ptr, slot_off),
                         .stack => |stack_offset| try builder.addStackLeaArgAt(stack_offset, frame_ptr, slot_off),
                     },
-                    .split => unreachable, // only layout.abi.Target.arm32 splits a value, and this path does not compile for arm32 yet
+                    .split => |split| switch (isa) {
+                        // The value's first words go in the last core
+                        // registers, and its remaining bytes start the
+                        // stack argument area.
+                        .arm32 => {
+                            for (split.registers) |assigned| {
+                                builder.addMemArgAt(
+                                    assigned.register_index,
+                                    frame_ptr,
+                                    slot_off + @as(i32, @intCast(assigned.piece.offset)),
+                                    CallingConventionMod.Promotion.fromRegPiece(assigned.piece),
+                                );
+                            }
+                            try builder.addStackMemArgAt(
+                                split.stack.offset,
+                                frame_ptr,
+                                slot_off + split.value_offset,
+                                split.stack.size,
+                                CallingConventionMod.Promotion.fromStackValue(split.stack),
+                            );
+                        },
+                        .aarch64, .x86_64 => unreachable, // only layout.abi.Target.arm32 splits a value
+                    },
                     .stack_value => |stack_value| {
                         try builder.addStackMemArgAt(
                             stack_value.offset,
@@ -17683,6 +17706,98 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     }
                 },
             }
+        }
+
+        /// A switch condition loaded for a compare: one register, or on a
+        /// 4-byte word both words of a condition wider than the word.
+        const CondOperand = union(enum) {
+            one: GeneralReg,
+            pair: Wide64Pair,
+        };
+
+        fn loadCondOperand(self: *Self, cond: LocalId, cond_loc: ValueLocation) Allocator.Error!CondOperand {
+            if (comptime widths.word_bits == 32) {
+                const cond_layout = self.runtimeRepresentationLayoutIdx(self.localLayout(cond));
+                if (self.getLayoutSize(cond_layout) > target_ptr_size) {
+                    return .{ .pair = try self.loadWide64Pair(cond_loc, cond_layout) };
+                }
+            }
+            return .{ .one = try self.ensureInGeneralReg(cond_loc) };
+        }
+
+        fn freeCondOperand(self: *Self, operand: CondOperand) void {
+            switch (operand) {
+                .one => |reg| self.codegen.freeGeneral(reg),
+                .pair => |pair| self.freeWide64Pair(pair),
+            }
+        }
+
+        /// Compare a switch condition with a branch value, leaving `eq` in
+        /// the flags exactly when they are equal. Both words compare the
+        /// low words, then the high words only when the low words were
+        /// equal.
+        fn emitSwitchCondCompare(self: *Self, operand: CondOperand, value: u64) Allocator.Error!void {
+            switch (operand) {
+                .one => |reg| try self.emitCmpImm(widths.word_width, reg, @bitCast(value)),
+                .pair => |pair| switch (isa) {
+                    .arm32 => {
+                        const expected = try self.allocTempGeneral();
+                        defer self.codegen.freeGeneral(expected);
+                        try self.emitLoadImm(widths.word_width, expected, @as(u32, @truncate(value)));
+                        try self.codegen.emit.cmpRegReg(pair.low, expected);
+                        // MOV, MVN, MOVW and MOVT leave the flags alone.
+                        try self.emitLoadImm(widths.word_width, expected, @as(u32, @truncate(value >> 32)));
+                        try self.codegen.emit.dataProc(.eq, .cmp, true, .r0, pair.high, .{ .reg = expected });
+                    },
+                    .aarch64, .x86_64 => unreachable, // loadCondOperand gives a pair only on a 4-byte word
+                },
+            }
+        }
+
+        /// Test the bits of `mask` in a condition, leaving `eq` in the flags
+        /// exactly when all of them are set. The mask is known while
+        /// compiling, so in a pair the high word is not tested when its part
+        /// of the mask is zero, and the low word is not tested when only the
+        /// high word's part is nonzero.
+        fn emitMaskedCondCompare(self: *Self, operand: CondOperand, mask: u64) Allocator.Error!void {
+            switch (operand) {
+                .one => |reg| {
+                    const compare_reg = try self.allocTempGeneral();
+                    try self.emitMovRegReg(widths.word_width, compare_reg, reg);
+                    const mask_reg = try self.allocTempGeneral();
+                    try self.emitLoadImm(widths.word_width, mask_reg, @bitCast(mask));
+                    try self.codegen.emitAnd(widths.word_width, compare_reg, compare_reg, mask_reg);
+                    self.codegen.freeGeneral(mask_reg);
+                    try self.emitCmpImm(widths.word_width, compare_reg, @bitCast(mask));
+                    self.codegen.freeGeneral(compare_reg);
+                },
+                .pair => |pair| switch (isa) {
+                    .arm32 => {
+                        const low_mask: u32 = @truncate(mask);
+                        const high_mask: u32 = @truncate(mask >> 32);
+                        const compare_reg, const mask_reg = try self.allocTempGenerals(2);
+                        defer self.freeGenerals(.{ compare_reg, mask_reg });
+                        if (low_mask == 0 and high_mask != 0) {
+                            try self.emitMaskedWordCompare(.al, pair.high, compare_reg, mask_reg, high_mask);
+                            return;
+                        }
+                        try self.emitMaskedWordCompare(.al, pair.low, compare_reg, mask_reg, low_mask);
+                        // MOV, MVN, MOVW, MOVT and AND leave the flags alone,
+                        // and CMPEQ runs only when the low words matched.
+                        if (high_mask != 0) try self.emitMaskedWordCompare(.eq, pair.high, compare_reg, mask_reg, high_mask);
+                    },
+                    .aarch64, .x86_64 => unreachable, // loadCondOperand gives a pair only on a 4-byte word
+                },
+            }
+        }
+
+        /// On arm32, when `cond` holds: compare `reg & mask` with `mask`.
+        /// Only the arm32 arm of `emitMaskedCondCompare` calls it.
+        fn emitMaskedWordCompare(self: *Self, cond: arm32.Condition, reg: GeneralReg, compare_reg: GeneralReg, mask_reg: GeneralReg, mask: u32) Allocator.Error!void {
+            try self.emitMovRegReg(widths.word_width, compare_reg, reg);
+            try self.emitLoadImm(widths.word_width, mask_reg, mask);
+            try self.codegen.emitAnd(widths.word_width, compare_reg, compare_reg, mask_reg);
+            try self.codegen.emit.dataProc(cond, .cmp, true, .r0, compare_reg, .{ .reg = mask_reg });
         }
 
         /// Emit jump if not equal (after comparison)
@@ -22422,12 +22537,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     base.invariant("Dev/codegen invariant violated: external proc {d} had no object-cache entry spliced before compilation", .{i});
                 }
                 switch (isa) {
-                    .arm32 => @compileError("arm32: compileAllProcSpecs is not written yet"),
                     .aarch64 => {
                         try self.emitBranchIslandIfNeeded();
                         try self.codegen.compactBranchSites();
                     },
-                    .x86_64 => {},
+                    // B and BL need no islands.
+                    .arm32, .x86_64 => {},
                 }
                 try self.compileProcSpec(@fromBackingInt(@intCast(i)), proc);
             }
@@ -22499,9 +22614,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             return result;
         }
 
-        /// Whether a procedure holds a SIMD vector (`vector_procs`), so that a
-        /// program keeping it is refused. Always false off arm32, which has
-        /// SIMD code.
+        /// Whether a procedure holds a SIMD vector (`vector_procs`), so
+        /// compiles to a trap and a program keeping it is refused. Always
+        /// false off arm32, which has SIMD code.
         pub fn procHoldsVector(self: *const Self, proc_id: lir.LIR.LirProcSpecId) bool {
             switch (isa) {
                 .arm32 => {
@@ -22592,7 +22707,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             // PHASE 1: Generate body first (to determine callee_saved_used)
             // Initialize stack_offset to reserve space for callee-saved area
             switch (isa) {
-                .arm32 => @compileError("arm32: compileProcSpec is not written yet"),
+                .arm32 => self.codegen.stack_offset = arm32_initial_stack_offset,
                 .x86_64 => {
                     // Reserve 40 bytes for 5 callee-saved registers at fixed offsets
                     self.codegen.stack_offset = -CodeGen.CALLEE_SAVED_AREA_SIZE;
@@ -22667,49 +22782,57 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 self.early_return_patches.shrinkRetainingCapacity(saved_early_return_patches_len);
             }
 
-            const needs_ret_ptr = self.needsInternalReturnByPointer(proc.ret_layout);
             var hot_reload_code_ref_slot: ?i32 = null;
-            // The erased ABI's last argument, saved before anything else
-            // reuses its register.
-            const invocation_slot: ?i32 = if (proc.abi != .roc and proc.reads_caller_drives) blk: {
-                const slot = self.codegen.allocStackSlot(8);
-                try self.saveIncomingPointerArg(slot, 5);
-                break :blk slot;
-            } else null;
-            if (proc.abi == .erased_callable) {
-                self.ret_ptr_slot = self.codegen.allocStackSlot(8);
-                const ret_ptr_reg = self.getArgumentRegister(1);
-                try self.codegen.emitStoreStack(widths.word_width, self.ret_ptr_slot.?, ret_ptr_reg);
-                try self.bindErasedCallableAdapterParams(proc, proc.erased_call_args.get() orelse base.invariant("LIR/codegen invariant violated: erased-callable proc has no erased call args", .{}));
-                hot_reload_code_ref_slot = try self.emitHotReloadEnterForHostCallable();
-            } else if (proc.abi == .erased_record) {
-                try self.bindErasedRecordParams(proc);
-                hot_reload_code_ref_slot = try self.emitHotReloadEnterForHostCallable();
+            if (self.procHoldsVector(proc_id)) {
+                // arm32 has no SIMD code yet, so a procedure holding a vector
+                // is a trap in place of its parameters and body. No program
+                // runs it: one that keeps it is refused (`vector_procs`).
+                self.ret_ptr_slot = null;
+                try self.emitTrap();
             } else {
-                if (needs_ret_ptr) {
+                const needs_ret_ptr = self.needsInternalReturnByPointer(proc.ret_layout);
+                // The erased ABI's last argument, saved before anything else
+                // reuses its register.
+                const invocation_slot: ?i32 = if (proc.abi != .roc and proc.reads_caller_drives) blk: {
+                    const slot = self.codegen.allocStackSlot(8);
+                    try self.saveIncomingPointerArg(slot, 5);
+                    break :blk slot;
+                } else null;
+                if (proc.abi == .erased_callable) {
                     self.ret_ptr_slot = self.codegen.allocStackSlot(8);
-                    const first_reg = self.getArgumentRegister(0);
-                    try self.codegen.emitStoreStack(widths.word_width, self.ret_ptr_slot.?, first_reg);
+                    const ret_ptr_reg = self.getArgumentRegister(1);
+                    try self.codegen.emitStoreStack(widths.word_width, self.ret_ptr_slot.?, ret_ptr_reg);
+                    try self.bindErasedCallableAdapterParams(proc, proc.erased_call_args.get() orelse base.invariant("LIR/codegen invariant violated: erased-callable proc has no erased call args", .{}));
+                    hot_reload_code_ref_slot = try self.emitHotReloadEnterForHostCallable();
+                } else if (proc.abi == .erased_record) {
+                    try self.bindErasedRecordParams(proc);
+                    hot_reload_code_ref_slot = try self.emitHotReloadEnterForHostCallable();
                 } else {
-                    self.ret_ptr_slot = null;
+                    if (needs_ret_ptr) {
+                        self.ret_ptr_slot = self.codegen.allocStackSlot(8);
+                        const first_reg = self.getArgumentRegister(0);
+                        try self.codegen.emitStoreStack(widths.word_width, self.ret_ptr_slot.?, first_reg);
+                    } else {
+                        self.ret_ptr_slot = null;
+                    }
+
+                    // Bind parameters to argument registers. Large returns use a hidden
+                    // first argument register for the return buffer.
+                    const initial_param_reg_idx: u8 = if (needs_ret_ptr) 1 else 0;
+                    try self.bindProcParams(proc.args, initial_param_reg_idx, proc.dyn_result.get(), proc.takesTailCarry(), proc.takesPendingCell());
                 }
+                if (proc.uses_pending_cell and !proc.takesPendingCell()) try self.emitOwnPendingCell(invocation_slot);
 
-                // Bind parameters to argument registers. Large returns use a hidden
-                // first argument register for the return buffer.
-                const initial_param_reg_idx: u8 = if (needs_ret_ptr) 1 else 0;
-                try self.bindProcParams(proc.args, initial_param_reg_idx, proc.dyn_result.get(), proc.takesTailCarry(), proc.takesPendingCell());
-            }
-            if (proc.uses_pending_cell and !proc.takesPendingCell()) try self.emitOwnPendingCell(invocation_slot);
+                if (proc.hosted.get()) |hosted| {
+                    try self.generateCAbiProcWrapper(.{ .hosted = hosted }, proc);
+                } else {
+                    const body = requireProcBody(proc_id, proc);
+                    try self.ensureStableLocationsForStmtLocals(body);
 
-            if (proc.hosted.get()) |hosted| {
-                try self.generateCAbiProcWrapper(.{ .hosted = hosted }, proc);
-            } else {
-                const body = requireProcBody(proc_id, proc);
-                try self.ensureStableLocationsForStmtLocals(body);
-
-                // Generate the body (control flow statements)
-                // Note: .return_stmt emits jumps that are patched to the shared epilogue below
-                try self.generateStmt(body);
+                    // Generate the body (control flow statements)
+                    // Note: .return_stmt emits jumps that are patched to the shared epilogue below
+                    try self.generateStmt(body);
+                }
             }
 
             // Emit shared epilogue using DeferredFrameBuilder with actual stack usage
@@ -22719,7 +22842,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             }
             {
                 const actual_locals: u32 = switch (isa) {
-                    .arm32 => @compileError("arm32: compileProcSpec is not written yet"),
+                    .arm32 => self.arm32FrameLocals(),
                     .aarch64 => @intCast(self.codegen.stack_offset - 16 - CodeGen.CALLEE_SAVED_AREA_SIZE),
                     .x86_64 => @intCast(-self.codegen.stack_offset - CodeGen.CALLEE_SAVED_AREA_SIZE),
                 };
@@ -22738,7 +22861,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             const body_tail_exit_offset = self.codegen.currentOffset();
             if (self.tail_exit_patches.items.len > saved_tail_exit_patches_len) {
                 const actual_locals: u32 = switch (isa) {
-                    .arm32 => @compileError("arm32: compileProcSpec is not written yet"),
+                    .arm32 => self.arm32FrameLocals(),
                     .aarch64 => @intCast(self.codegen.stack_offset - 16 - CodeGen.CALLEE_SAVED_AREA_SIZE),
                     .x86_64 => @intCast(-self.codegen.stack_offset - CodeGen.CALLEE_SAVED_AREA_SIZE),
                 };
@@ -22747,7 +22870,13 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 builder.setCalleeSavedMask(self.codegen.callee_saved_used);
                 builder.setStackSize(actual_locals);
                 switch (isa) {
-                    .arm32 => @compileError("arm32: compileProcSpec is not written yet"),
+                    // Each frame-replacing call reaches this with BL, after
+                    // its arguments are loaded, and moves its own block
+                    // after the return (emitArm32TailExit).
+                    .arm32 => {
+                        try builder.emitRestoreCalleeSaved(&self.codegen.emit);
+                        try self.codegen.emit.ret();
+                    },
                     .aarch64 => {
                         try self.emitReleaseDynRegion();
                         try builder.emitTailCallExitAarch64(&self.codegen.emit, CC.TAIL_CALL_DELTA_REG, tail_call_target_reg);
@@ -22769,12 +22898,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 const prologue_at = self.codegen.currentOffset();
                 const prologue_marks_start = self.frame_marks.list.items.len;
                 const actual_locals: u32 = switch (isa) {
-                    .arm32 => @compileError("arm32: compileProcSpec is not written yet"),
+                    .arm32 => self.arm32FrameLocals(),
                     .x86_64 => @intCast(-self.codegen.stack_offset - CodeGen.CALLEE_SAVED_AREA_SIZE),
                     .aarch64 => @intCast(self.codegen.stack_offset - 16 - CodeGen.CALLEE_SAVED_AREA_SIZE),
                 };
                 const frame_size: u32 = switch (isa) {
-                    .arm32 => @compileError("arm32: compileProcSpec is not written yet"),
+                    .arm32 => try self.emitArm32Prologue(actual_locals, stack_probe_required),
                     .x86_64 => blk: {
                         try self.codegen.emitPrologueWithAllocAndStackProbe(actual_locals, stack_probe_required, &self.frame_marks);
                         break :blk actual_locals;
@@ -22806,9 +22935,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 self.shiftPendingMessageAddrs(body_start, body_end, prologue_size);
                 self.shiftPendingRcRefs(body_start, body_end, prologue_size);
                 switch (isa) {
-                    .arm32 => @compileError("arm32: compileProcSpec is not written yet"),
                     .aarch64 => try self.codegen.shiftBranchSites(body_start, body_end, prologue_size),
-                    .x86_64 => {},
+                    // No branch sites are recorded: B and BL need no islands.
+                    .arm32, .x86_64 => {},
                 }
 
                 // Re-patch internal calls/addr whose targets are outside the shifted body
@@ -22827,12 +22956,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 self.early_return_ret_layout = saved_early_return_ret_layout;
 
                 // Point each frame-replacing call at the shared tail exit: a
-                // jump on aarch64, and on x86_64 a call to the shared
-                // callee-saved restore, which returns to the call site.
+                // jump on aarch64, and on x86_64 and arm32 a call to the
+                // shared callee-saved restore, which returns to the call site.
                 const final_tail_exit = body_tail_exit_offset - body_start + prologue_size + prologue_start;
                 for (self.tail_exit_patches.items[saved_tail_exit_patches_len..]) |site| {
                     switch (isa) {
-                        .arm32 => @compileError("arm32: compileProcSpec is not written yet"),
+                        .arm32 => try self.codegen.patchCall(site + prologue_size, final_tail_exit),
                         .aarch64 => {
                             try self.codegen.patchJump(site + prologue_size, final_tail_exit);
                         },
@@ -24598,9 +24727,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         histogram_offset = offset;
                     }
                     switch (isa) {
-                        .arm32 => @compileError("arm32: generateStmt is not written yet"),
                         .aarch64 => try self.emitBranchIslandIfNeeded(),
-                        .x86_64 => {},
+                        // B and BL need no islands.
+                        .arm32, .x86_64 => {},
                     }
                     const stmt_key = @backingInt(stmt_id);
                     if (self.stmt_locations.get(stmt_key)) |stmt_location| {
@@ -25018,10 +25147,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                                 // Single branch (bool switch): compare and branch
                                 const cond_loc = try self.emitValueLocal(sw.cond);
                                 const branch = GuardedList.at(branches, 0);
-                                const cond_reg = try self.ensureInGeneralReg(cond_loc);
-                                try self.emitCmpImm(widths.scalar_width, cond_reg, @bitCast(branch.value));
+                                const cond_operand = try self.loadCondOperand(sw.cond, cond_loc);
+                                try self.emitSwitchCondCompare(cond_operand, branch.value);
                                 const else_patch = try self.emitJumpIfNotEqual();
-                                self.codegen.freeGeneral(cond_reg);
+                                self.freeCondOperand(cond_operand);
                                 self.restoreStmtEnv(&switch_env);
 
                                 const state = try self.pushStmtState(.{ .switch1 = .{
@@ -25053,19 +25182,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
                         .switch_initialized_payload => |sw| {
                             const cond_loc = try self.emitValueLocal(sw.cond);
-                            const cond_reg = try self.ensureInGeneralReg(cond_loc);
+                            const cond_operand = try self.loadCondOperand(sw.cond, cond_loc);
                             const switch_env = try self.captureStmtEnv();
 
-                            const cond_mask: i64 = @bitCast(sw.cond_mask);
-                            const compare_reg = try self.allocTempGeneral();
-                            try self.emitMovRegReg(widths.scalar_width, compare_reg, cond_reg);
-                            const mask_reg = try self.allocTempGeneral();
-                            try self.emitLoadImm(widths.scalar_width, mask_reg, cond_mask);
-                            try self.codegen.emitAnd(widths.scalar_width, compare_reg, compare_reg, mask_reg);
-                            self.codegen.freeGeneral(mask_reg);
-                            try self.emitCmpImm(widths.scalar_width, compare_reg, cond_mask);
+                            try self.emitMaskedCondCompare(cond_operand, sw.cond_mask);
                             const else_patch = try self.emitJumpIfNotEqual();
-                            self.freeGenerals(.{ compare_reg, cond_reg });
+                            self.freeCondOperand(cond_operand);
                             self.restoreStmtEnv(&switch_env);
 
                             const state = try self.pushStmtState(.{ .switch1 = .{
@@ -25132,17 +25254,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         .decref_if_initialized => |dec_stmt| {
                             const dec = self.store.stmtRow(dec_stmt.data);
                             const cond_loc = try self.emitValueLocal(dec_stmt.cond);
-                            const cond_reg = try self.ensureInGeneralReg(cond_loc);
-                            const cond_mask: i64 = @bitCast(dec.cond_mask);
-                            const compare_reg = try self.allocTempGeneral();
-                            try self.emitMovRegReg(widths.scalar_width, compare_reg, cond_reg);
-                            const mask_reg = try self.allocTempGeneral();
-                            try self.emitLoadImm(widths.scalar_width, mask_reg, cond_mask);
-                            try self.codegen.emitAnd(widths.scalar_width, compare_reg, compare_reg, mask_reg);
-                            self.codegen.freeGeneral(mask_reg);
-                            try self.emitCmpImm(widths.scalar_width, compare_reg, cond_mask);
+                            const cond_operand = try self.loadCondOperand(dec_stmt.cond, cond_loc);
+                            try self.emitMaskedCondCompare(cond_operand, dec.cond_mask);
                             const skip_patch = try self.emitJumpIfNotEqual();
-                            self.freeGenerals(.{ compare_reg, cond_reg });
+                            self.freeCondOperand(cond_operand);
 
                             _ = try self.generateDecref(.{
                                 .value = dec_stmt.value,
@@ -25233,11 +25348,11 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     self.current_stmt_id = state.owner;
                     self.restoreStmtEnv(&state.switch_env);
                     const cond_loc = try self.emitValueLocal(state.cond);
-                    const cond_reg = try self.ensureInGeneralReg(cond_loc);
+                    const cond_operand = try self.loadCondOperand(state.cond, cond_loc);
                     const branch = GuardedList.at(state.branches, state.index);
-                    try self.emitCmpImm(widths.scalar_width, cond_reg, @bitCast(branch.value));
+                    try self.emitSwitchCondCompare(cond_operand, branch.value);
                     const skip_patch = try self.emitJumpIfNotEqual();
-                    self.codegen.freeGeneral(cond_reg);
+                    self.freeCondOperand(cond_operand);
                     try work.append(wa, .{ .switch_branch_after = .{ .state = state_index, .skip_patch = skip_patch } });
                     try work.append(wa, .{ .node = branch.body });
                 },
@@ -26014,10 +26129,22 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// against `expect_site_base_symbol` whose bytes hold the id: an
         /// `abs32_field` immediate that the instruction zero-extends on
         /// x86_64, an `abs64_field` literal in the instruction stream on
-        /// arm64.
+        /// arm64, and an `abs32_field` literal in it on arm32.
         fn emitRelocatableExpectSite(self: *Self, dst: GeneralReg, site: u32) Allocator.Error!void {
             switch (isa) {
-                .arm32 => @compileError("arm32: emitRelocatableExpectSite is not written yet"),
+                .arm32 => {
+                    const start = self.codegen.currentOffset();
+                    // ldr dst, [pc] reads the word 8 bytes past itself;
+                    // b skips that word.
+                    try self.codegen.emit.ldrRegMem(dst, .r15, 0);
+                    try self.codegen.emit.b(8);
+                    try self.codegen.emit.literal32(site);
+                    try self.codegen.relocations.append(self.allocator, .{ .linked_data = .{
+                        .offset = @intCast(start + 8),
+                        .symbol = try self.codegen.symbols.intern(self.allocator, relocation_mod.expect_site_base_symbol, .shared),
+                        .kind = .abs32_field,
+                    } });
+                },
                 .x86_64 => {
                     // [REX.B] B8+rd imm32: the field is the instruction's
                     // last four bytes.
@@ -27639,7 +27766,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// the veneer's address sequence.
         pub fn codeRefEdges(self: *const Self, site: usize, form: CodeRefForm, target_offset: usize) CodeRefEdges {
             switch (isa) {
-                .arm32 => @compileError("arm32: codeRefEdges is not written yet"),
+                .arm32 => unreachable, // unit images are built only for x86_64 and aarch64 (buildUnitImage)
                 .aarch64 => switch (form) {
                     .addr => return .one(.{ .site = site, .target = target_offset, .kind = .pc_sequence, .addend = 0 }),
                     .inline_call => return .one(.{ .site = site, .target = target_offset, .kind = if (self.codegen.directCallBranches(site)) .branch26 else .pc_sequence, .addend = 0 }),
@@ -28052,12 +28179,12 @@ fn compileProcSpecsInOrder(cg: anytype, demand: []const lir.LIR.LirProcSpecId) A
         }
         std.debug.assert(!proc.external);
         switch (comptime @TypeOf(cg.*).code_abi.isa()) {
-            .arm32 => @compileError("arm32: compileProcSpecsInOrder is not written yet"),
             .aarch64 => {
                 try cg.emitBranchIslandIfNeeded();
                 try cg.codegen.compactBranchSites();
             },
-            .x86_64 => {},
+            // B and BL need no islands.
+            .arm32, .x86_64 => {},
         }
         try cg.compileProcSpec(proc_id, proc);
     }
@@ -28974,6 +29101,12 @@ test "the arm32 code generator can be built, with 4-byte-word layouts" {
     _ = &CG.placeArg;
     _ = &CG.generateLowLevel;
     _ = &CG.procHoldsVector;
+    _ = &CG.loadCondOperand;
+    _ = &CG.emitSwitchCondCompare;
+    _ = &CG.emitMaskedCondCompare;
+    _ = &CG.codeRefEdges;
+    _ = &CG.emitRelocatableExpectSite;
+    _ = &CG.generateCAbiCall;
 }
 
 const Arm32CodeGen = LirCodeGen(.arm32_aapcs_vfp);
@@ -29722,6 +29855,239 @@ test "arm32 tail call with no stack arguments leaves as an epilogue does" {
         .{ .offset = @intCast(popped), .state = eh_frame.FrameState.entry(.arm32) },
         .{ .offset = @intCast(want.buf.items.len), .state = FrameBuilder.framedState(.arm32, 0) },
     });
+}
+
+test "arm32 compares a switch condition of one word or of two" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layout_store = try layout.Store.init(allocator, .u32);
+    defer layout_store.deinit();
+    var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
+    defer cg.deinit();
+    const narrow = try addLocal(&store, .u32);
+    const wide = try addLocal(&store, .u64);
+
+    // One word: CMP against the branch value.
+    const one = try cg.loadCondOperand(narrow, .{ .general_reg = .r4 });
+    try std.testing.expectEqual(Arm32CodeGen.CondOperand{ .one = .r4 }, one);
+    try cg.emitSwitchCondCompare(one, 7);
+
+    // Two words: the low words, then the high words only when those match.
+    const pair = try cg.loadCondOperand(wide, .{ .stack = .{ .offset = -16, .size = .qword, .layout_idx = .u64 } });
+    const low = pair.pair.low;
+    const high = pair.pair.high;
+    const compare_at = cg.codegen.getCode().len;
+    try cg.emitSwitchCondCompare(pair, 0x0000_0005_0000_0007);
+    cg.freeCondOperand(pair);
+
+    var want = Arm32CodeGen.EmitType.init(allocator);
+    defer want.deinit();
+    try want.cmpRegModImm(.r4, arm32.ModImm.of(7));
+    try std.testing.expectEqualSlices(u8, want.buf.items, cg.codegen.getCode()[0..4]);
+    want.buf.clearRetainingCapacity();
+    const expected: arm32.GeneralReg = .r2;
+    try std.testing.expect(expected != low and expected != high);
+    try want.movRegImm32(expected, 7);
+    try want.cmpRegReg(low, expected);
+    try want.movRegImm32(expected, 5);
+    try want.dataProc(.eq, .cmp, true, .r0, high, .{ .reg = expected });
+    try std.testing.expectEqualSlices(u8, want.buf.items, cg.codegen.getCode()[compare_at..]);
+}
+
+test "arm32 tests a condition's mask bits only in the words the mask reaches" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layout_store = try layout.Store.init(allocator, .u32);
+    defer layout_store.deinit();
+    const wide = try addLocal(&store, .u64);
+    const wide_loc: Arm32CodeGen.ValueLocation = .{ .stack = .{ .offset = -16, .size = .qword, .layout_idx = .u64 } };
+    const compare_reg: arm32.GeneralReg = .r2;
+    const mask_reg: arm32.GeneralReg = .r3;
+
+    inline for (.{ 0x8, 0x1_0000_0008, 0x1_0000_0000 }) |mask| {
+        var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
+        defer cg.deinit();
+        const pair = try cg.loadCondOperand(wide, wide_loc);
+        const compare_at = cg.codegen.getCode().len;
+        try cg.emitMaskedCondCompare(pair, mask);
+        const low = pair.pair.low;
+        const high = pair.pair.high;
+        cg.freeCondOperand(pair);
+
+        var want = Arm32CodeGen.EmitType.init(allocator);
+        defer want.deinit();
+        const low_mask: u32 = @truncate(mask);
+        const high_mask: u32 = @truncate(mask >> 32);
+        // A mask with no low bits never reads the low word, and its high
+        // word's compare is unconditional.
+        if (low_mask != 0) {
+            try want.movRegReg(compare_reg, low);
+            try want.movRegImm32(mask_reg, low_mask);
+            try want.andRegRegReg(compare_reg, compare_reg, mask_reg);
+            try want.dataProc(.al, .cmp, true, .r0, compare_reg, .{ .reg = mask_reg });
+        }
+        // A mask with no high bits never reads the high word.
+        if (high_mask != 0) {
+            try want.movRegReg(compare_reg, high);
+            try want.movRegImm32(mask_reg, high_mask);
+            try want.andRegRegReg(compare_reg, compare_reg, mask_reg);
+            try want.dataProc(if (low_mask != 0) .eq else .al, .cmp, true, .r0, compare_reg, .{ .reg = mask_reg });
+        }
+        try std.testing.expectEqualSlices(u8, want.buf.items, cg.codegen.getCode()[compare_at..]);
+    }
+
+    // A condition that fits a word, with a mask no data-processing
+    // immediate holds: the compare goes through the address scratch.
+    {
+        const narrow = try addLocal(&store, .u32);
+        var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
+        defer cg.deinit();
+        const one = try cg.loadCondOperand(narrow, .{ .stack = .{ .offset = -8, .size = .dword, .layout_idx = .u32 } });
+        const compare_at = cg.codegen.getCode().len;
+        try cg.emitMaskedCondCompare(one, 0x1_2345);
+        const reg = one.one;
+        cg.freeCondOperand(one);
+
+        var want = Arm32CodeGen.EmitType.init(allocator);
+        defer want.deinit();
+        const one_compare: arm32.GeneralReg = .r1;
+        const one_mask: arm32.GeneralReg = .r2;
+        try std.testing.expectEqual(arm32.GeneralReg.r0, reg);
+        try want.movRegReg(one_compare, reg);
+        try want.movRegImm32(one_mask, 0x1_2345);
+        try want.andRegRegReg(one_compare, one_compare, one_mask);
+        try want.movRegImm32(arm32.Call.ADDRESS_SCRATCH_REG, 0x1_2345);
+        try want.cmpRegReg(one_compare, arm32.Call.ADDRESS_SCRATCH_REG);
+        try std.testing.expectEqualSlices(u8, want.buf.items, cg.codegen.getCode()[compare_at..]);
+    }
+}
+
+test "arm32 loads an expect site from a literal word the code skips" {
+    try expectArm32Code(struct {
+        fn run(cg: *Arm32CodeGen) Arm32TestError!void {
+            try cg.emitRelocatableExpectSite(.r1, 0x1234);
+            const relocations = cg.codegen.relocations.items;
+            try std.testing.expectEqual(1, relocations.len);
+            try std.testing.expectEqual(8, relocations[0].linked_data.offset);
+            try std.testing.expectEqual(@import("Relocation.zig").DataRelocationKind.abs32_field, relocations[0].linked_data.kind);
+        }
+    }.run, struct {
+        fn build(e: *Arm32CodeGen.EmitType) Allocator.Error!void {
+            try e.ldrRegMem(.r1, .r15, 0);
+            try e.b(8);
+            try e.literal32(0x1234);
+        }
+    }.build);
+}
+
+const vector_procs_mod = @import("vector_procs.zig");
+
+/// Expect `code` to hold `words`, in order and next to each other.
+fn expectArm32Words(code: []const u8, words: []const u32) error{TestExpectedEqual}!void {
+    var bytes: [32 * 4]u8 = undefined;
+    for (words, 0..) |word, index| std.mem.writeInt(u32, bytes[index * 4 ..][0..4], word, .little);
+    if (std.mem.find(u8, code, bytes[0 .. words.len * 4]) == null) return error.TestExpectedEqual;
+}
+
+test "arm32 C ABI calls split a value between r1-r3 and the stack, and pass an indirect result's address in r0" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layout_store = try layout.Store.init(allocator, .u32);
+    defer layout_store.deinit();
+    const words5 = try layout_store.putTuple(&@as([5]layout.Layout, @splat(layout_store.getLayout(.u32))));
+    const hosted: lir.LIR.HostedProc = .{ .symbol = try store.insertString("host_function"), .dispatch_index = 0 };
+
+    // (U32, five U32s) -> U32. The arguments are copied to a block at
+    // fp - 80: the U32 at fp - 80 and the five words from fp - 76.
+    {
+        var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
+        defer cg.deinit();
+        cg.generation_mode = .object_file;
+        const value = cg.codegen.allocStackSlot(20);
+        try std.testing.expectEqual(-32, value);
+        _ = try cg.generateCAbiCall(.{ .hosted = hosted }, &.{ .{ .immediate_i64 = 7 }, .{ .stack = .{ .offset = value, .size = .qword, .layout_idx = words5 } } }, &.{ .u32, words5 }, .u32);
+        try expectArm32Words(cg.codegen.getCode(), &.{
+            0xE24DD010, // sub sp, sp, #16
+            // The value's bytes 12 to 19 start the stack argument area.
+            0xE51BC040, // ldr ip, [fp, #-64]
+            0xE58DC000, // str ip, [sp]
+            0xE51BC03C, // ldr ip, [fp, #-60]
+            0xE58DC004, // str ip, [sp, #4]
+            0xE51B0050, // ldr r0, [fp, #-80]: the U32
+            // The value's first three words go in the last core registers.
+            0xE51B104C, // ldr r1, [fp, #-76]
+            0xE51B2048, // ldr r2, [fp, #-72]
+            0xE51B3044, // ldr r3, [fp, #-68]
+            0xEBFFFFFE, // bl host_function
+            0xE28DD010, // add sp, sp, #16
+        });
+    }
+
+    // U32 -> five U32s, returned through memory: r0 holds the result
+    // slot's address, so the U32 moves to r1.
+    {
+        var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
+        defer cg.deinit();
+        cg.generation_mode = .object_file;
+        _ = try cg.generateCAbiCall(.{ .hosted = hosted }, &.{.{ .immediate_i64 = 7 }}, &.{.u32}, words5);
+        try expectArm32Words(cg.codegen.getCode(), &.{
+            0xE24B0020, // sub r0, fp, #32: the result slot
+            0xE51B1028, // ldr r1, [fp, #-40]: the U32
+            0xEBFFFFFE, // bl host_function
+        });
+    }
+}
+test "arm32 compiles a procedure holding a vector to a trap inside its frame" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layout_store = try layout.Store.init(allocator, .u32);
+    defer layout_store.deinit();
+    // A vector argument and result, and no body: the trap replaces both.
+    const vector = try store.addLocal(.{ .layout_idx = .u8x16 });
+    const proc_id = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = lir.ProcIdentity.forTest(1),
+        .args = try store.addLocalSpan(&.{vector}),
+        .frame_locals = try store.addLocalSpan(&.{vector}),
+        .body = .none,
+        .ret_layout = .u8x16,
+    }, .none);
+    var vector_procs = try vector_procs_mod.find(allocator, &store, &layout_store, store.getProcSpecs());
+    defer vector_procs.deinit(allocator);
+    try std.testing.expect(vector_procs.isSet(@backingInt(proc_id)));
+
+    var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
+    defer cg.deinit();
+    cg.vector_procs = &vector_procs;
+    try cg.compileProcSpec(proc_id, store.getProcSpec(proc_id));
+
+    // The prologue, the trap with nothing for the parameters before it, and
+    // the epilogue.
+    const code = cg.codegen.getCode();
+    const want = [_]u32{
+        0xE92D4800, // push {fp, lr}
+        0xE1A0B00D, // mov fp, sp
+        0xE24DD020, // sub sp, sp, #32
+        0xE50BA01C, // str r10, [fp, #-28]: the RocOps register is callee-saved
+        0xE7F000F0, // udf #0
+        0xE51BA01C, // ldr r10, [fp, #-28]
+        0xE1A0D00B, // mov sp, fp
+        0xE8BD8800, // pop {fp, pc}
+    };
+    var want_bytes: [want.len * 4]u8 = undefined;
+    for (want, 0..) |word, index| std.mem.writeInt(u32, want_bytes[index * 4 ..][0..4], word, .little);
+    try std.testing.expectEqualSlices(u8, &want_bytes, code);
+    // The procedure is a region with a frame, as every procedure is.
+    const entry = cg.proc_registry.get(@backingInt(proc_id)).?;
+    try std.testing.expectEqual(@as(?u32, 0), entry.code_start.get());
+    try std.testing.expect(entry.uses_frame_pointer);
+    const region = cg.code_regions.items[cg.code_regions.items.len - 1];
+    try std.testing.expectEqual(proc_id, region.kind.proc);
+    try std.testing.expectEqual(code.len, region.end);
 }
 
 test "arm32 returns both words of a U64 constant through the return pointer" {
@@ -36007,4 +36373,32 @@ test "dev keeps a straight-line chain of integer additions in registers" {
     const short_count = try deadTempChainAArch64LoadStoreCount(8);
     const long_count = try deadTempChainAArch64LoadStoreCount(16);
     try std.testing.expectEqual(short_count, long_count);
+}
+
+// arm32 has no resident locals, so each addition of the same chain at least
+// loads its operands' four words from their slots and stores its total's two.
+test "arm32 keeps a straight-line chain's totals in their stack slots" {
+    const allocator = std.testing.allocator;
+    var counts: [2]usize = undefined;
+    for ([_]u32{ 8, 16 }, &counts) |temp_count, *count| {
+        var store = LirStore.init(allocator);
+        defer store.deinit();
+        var layout_store = try layout.Store.init(allocator, .u32);
+        defer layout_store.deinit();
+        const proc = try addDeadTempChainProc(&store, allocator, temp_count, 3);
+        var vector_procs = try vector_procs_mod.find(allocator, &store, &layout_store, store.getProcSpecs());
+        defer vector_procs.deinit(allocator);
+        var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
+        defer cg.deinit();
+        cg.vector_procs = &vector_procs;
+        try cg.compileAllProcSpecs(store.getProcSpecs());
+        const registered = cg.proc_registry.get(@backingInt(proc)).?;
+        count.* = 0;
+        const code = cg.codegen.getCode()[registered.code_start.get().?..registered.code_end];
+        for (0..code.len / 4) |i| {
+            // LDR and STR with an immediate offset: bits 27 to 25 are 010.
+            if (std.mem.readInt(u32, code[i * 4 ..][0..4], .little) & 0x0E00_0000 == 0x0400_0000) count.* += 1;
+        }
+    }
+    try std.testing.expect(counts[1] - counts[0] >= 8 * (4 + 2));
 }

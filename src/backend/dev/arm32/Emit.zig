@@ -759,6 +759,11 @@ pub fn Emit(comptime machine_abi: Abi) type {
                 imm24;
         }
 
+        /// A 4-byte literal in the instruction stream, which code skips.
+        pub fn literal32(self: *Self, value: u32) Allocator.Error!void {
+            try self.emit32(value);
+        }
+
         /// B label (unconditional branch)
         pub fn b(self: *Self, offset_bytes: i32) Allocator.Error!void {
             try self.emit32(encodeBranch(.al, false, offset_bytes));

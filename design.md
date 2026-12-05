@@ -34995,9 +34995,11 @@ box or a list, does not count, because only a local loaded from it reads
 its lanes. Every SIMD operation has a vector operand or result, so a
 procedure with one holds a vector. On arm32 the object compiler finds
 these procedures before code generation and hands them to the driver
-(`LirCodeGen.vector_procs`), and each one's excerpt carries the mark
-`holds_vector`, which unit pieces encode and which survives extracting
-an excerpt again from an image it was placed in. A unit
+(`LirCodeGen.vector_procs`). The driver compiles each one to a trap
+instead of its body, inside the usual frame, so no SIMD code is
+generated for arm32, and its excerpt carries the mark `holds_vector`,
+which unit pieces encode and which survives extracting an excerpt again
+from an image it was placed in. A unit
 keeps such a procedure rather than dropping it: the Builtin unit holds the
 SIMD types' procedures and Str's UTF-16 and UTF-32 decoders, which call
 them, and a library unit keeps every procedure.

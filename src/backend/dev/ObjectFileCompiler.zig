@@ -178,7 +178,8 @@ fn checkArm32Wrapped(comptime CodeGen: type, code_size: usize) CompilationError!
 }
 
 /// The procedures of `proc_specs` that hold a vector (`vector_procs.find`),
-/// which every arm32 code generator of the program marks in its excerpts.
+/// which every arm32 code generator of the program compiles to traps and
+/// marks in its excerpts.
 /// Empty off arm32, whose code generators never read it.
 fn findVectorProcs(
     comptime CodeGen: type,

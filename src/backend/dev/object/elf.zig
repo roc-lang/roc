@@ -602,8 +602,8 @@ pub const ElfWriter = struct {
             .abs32_field => .{
                 .kind = switch (self.arch) {
                     .x86_64 => ELF.R_X86_64_32,
-                    .aarch64 => invariant("ELF invariant violated: abs32_field data relocation in aarch64 code, which only an x86_64 test unit emits", .{}),
-                    .arm32 => invariant("ELF invariant violated: {t} data relocation in arm32 code, which emits arm32_movw_prel and arm32_movt_prel", .{kind}),
+                    .aarch64 => invariant("ELF invariant violated: abs32_field data relocation in aarch64 code, which only x86_64 and arm32 test units emit", .{}),
+                    .arm32 => ELF.R_ARM_ABS32,
                 },
                 .addend = std.mem.readInt(u32, self.text[@intCast(offset)..][0..4], .little),
             },
@@ -1642,6 +1642,20 @@ test "arm32 DWARF fields hold their addends, since REL records have none" {
     try std.testing.expectEqual(@as(u32, 16), std.mem.readInt(u32, info[second_low_pc.offset..][0..4], .little));
     const first_low_pc = r.reloc(12, 3);
     try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, info[first_low_pc.offset..][0..4], .little));
+}
+
+test "an arm32 expect-site literal is an R_ARM_ABS32 field holding its addend" {
+    var writer = try ElfWriter.init(std.testing.allocator, .arm32, .none);
+    defer writer.deinit();
+    // ldr r1, [pc]; b over the literal; the literal, a site id.
+    var code: [12]u8 = undefined;
+    for ([_]u32{ 0xe59f_1000, 0xea00_0000, 0x1234 }, 0..) |word, index| std.mem.writeInt(u32, code[index * 4 ..][0..4], word, .little);
+    writer.setCode(&code);
+    const base_symbol = try writer.addExternalSymbol("roc__expect_site_base");
+    try writer.addTextDataRelocation(8, base_symbol, .abs32_field);
+    try std.testing.expectEqual(1, writer.text_relocs.items.len);
+    try std.testing.expectEqual(ELF.R_ARM_ABS32, writer.text_relocs.items[0].reloc_type);
+    try std.testing.expectEqual(@as(i64, 0x1234), writer.text_relocs.items[0].addend);
 }
 
 test "arm32 attributes match what zig cc writes for the arm baseline" {

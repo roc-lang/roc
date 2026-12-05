@@ -38,9 +38,10 @@ pub const DataRelocationKind = enum {
     pageoff12,
     /// A 4-byte field holding the symbol's value plus the field's own
     /// little-endian contents (its addend), as an unsigned value the
-    /// instruction zero-extends (x86_64 `R_X86_64_32`). A test unit's
-    /// expect-site immediates take this form against
-    /// `expect_site_base_symbol` on x86_64.
+    /// instruction zero-extends (x86_64 `R_X86_64_32`, arm32
+    /// `R_ARM_ABS32`). A test unit's expect-site immediates take this form
+    /// against `expect_site_base_symbol` on x86_64, and its literals in the
+    /// instruction stream on arm32.
     abs32_field,
     /// An 8-byte field holding the symbol's value plus the field's own
     /// little-endian contents (its addend). A test unit's expect-site

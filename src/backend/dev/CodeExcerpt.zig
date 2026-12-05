@@ -280,8 +280,8 @@ pub const Excerpt = struct {
     /// Empty for a compiler-generated procedure and for every other kind.
     name: []const u8 = "",
     /// A procedure that holds a SIMD vector on a target with no SIMD code
-    /// (arm32, `LirCodeGen.vector_procs`): a program that reaches it is
-    /// refused with `error.UnsupportedSimd`.
+    /// (arm32, `LirCodeGen.vector_procs`): its code is a trap, and a
+    /// program that reaches it is refused with `error.UnsupportedSimd`.
     /// False for every other excerpt.
     holds_vector: bool = false,
 };
