@@ -25,6 +25,8 @@ pub fn handler(comptime ServerType: type) type {
             }
 
             self.state = .shutdown;
+            // Stop watch-driven work before sending the response to the client.
+            self.stopWatching();
             try ServerType.sendNullResponse(self, id);
         }
     };

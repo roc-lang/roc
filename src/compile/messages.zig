@@ -297,6 +297,11 @@ pub const CachedParseResult = struct {
     /// The reports the parse stage produced, rendered from the entry's
     /// recorded tokenizer and parser diagnostics, then its rejected imports.
     reports: std.ArrayList(Report),
+    /// Pre-normalization file state from the parse task's source read when the
+    /// build tracks watch inputs. The coordinator registers imports from this
+    /// message, so the module counts as consumed even if the build aborts
+    /// before `canonicalized_cached` arrives.
+    source_file_state: ?watch_inputs.State,
 };
 
 /// Result of a canonicalized-module cache hit: the parse task loaded this

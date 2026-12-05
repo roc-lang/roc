@@ -623,6 +623,11 @@ pub const ModuleState = struct {
     source_dir_override: ?[]const u8 = null,
     /// Raw source file state observed by the parse worker before normalization.
     source_file_state: ?watch_inputs.State = null,
+    /// Registered parse tasks can remain unconsumed when another task aborts
+    /// the build. Only installed read results contribute consumed watch inputs.
+    source_input_consumption: enum { pending, consumed } = .pending,
+    /// Whether this build installed a canonicalized-cache hit for this module.
+    canonicalized_cache_hit: bool = false,
     /// Compiler role assigned during package discovery for this module.
     module_role: ModuleEnv.ModuleRole = .user,
     /// Top-level names that package metadata requires as compile-time roots.
@@ -6241,6 +6246,7 @@ pub const Coordinator = struct {
         }
 
         // Take ownership of module env and AST
+        mod.source_input_consumption = .consumed;
         mod.source_file_state = result.source_file_state;
         mod.replaceModuleEnv(result.module_env);
         mod.cached_ast = result.cached_ast;
@@ -6679,7 +6685,9 @@ pub const Coordinator = struct {
         const mod = registeredModule(pkg, result.package_name, result.module_id, result.module_name, "for cached canonicalized result");
 
         self.canonicalized_cache_hits += 1;
+        mod.canonicalized_cache_hit = true;
         mod.has_source_version_pin = result.has_source_version_pin;
+        mod.source_input_consumption = .consumed;
         mod.source_file_state = result.source_file_state;
         mod.replaceModuleEnv(result.module_env);
 
@@ -6711,6 +6719,11 @@ pub const Coordinator = struct {
         }
         const pkg = self.registeredPackage(result.package_name, result.module_name, "for cached parse result");
         const mod = registeredModule(pkg, result.package_name, result.module_id, result.module_name, "for cached parse result");
+
+        // Import registration below consumes this read even if another task
+        // aborts the build before `canonicalized_cached` arrives.
+        mod.source_input_consumption = .consumed;
+        mod.source_file_state = result.source_file_state;
 
         for (result.reports.items) |rep| {
             try mod.reports.append(self.gpa, rep);
@@ -7164,7 +7177,13 @@ pub const Coordinator = struct {
             coordinatorInvariant("operational failure named missing package '{s}'", .{failure.package_name});
         const mod = pkg.getModule(failure.module_id) orelse
             coordinatorInvariant("operational failure named missing module {d}", .{failure.module_id});
-        if (failure.source_file_state) |state| mod.source_file_state = state;
+        switch (failure.cause) {
+            .read_source => {
+                mod.source_input_consumption = .consumed;
+                mod.source_file_state = failure.source_file_state;
+            },
+            .type_check => {},
+        }
         const operation_error: messages.WorkerOperationError = switch (failure.cause) {
             .read_source => |err| err,
             .type_check => |err| err,
@@ -7939,6 +7958,7 @@ pub const Coordinator = struct {
             .discovered_local_imports = parse_stage.local_imports,
             .discovered_external_imports = parse_stage.external_imports,
             .reports = parse_stage.reports,
+            .source_file_state = source_read.file_state,
         } });
 
         const serialized: *const ModuleEnv.Serialized = @ptrCast(@alignCast(bodies.env_body.ptr));
@@ -13735,6 +13755,64 @@ test "Coordinator CI failure scenario - app with platform cross-package imports"
     }
 
     try std.testing.expect(coord.isComplete());
+}
+
+test "ROC-12252 early cached parse marks module consumed before failed import aborts build" {
+    const allocator = std.testing.allocator;
+    var coord = try Coordinator.init(
+        allocator,
+        .single_threaded,
+        1,
+        roc_target.RocTarget.detectNative(),
+        undefined,
+        "test",
+        null,
+        CoreCtx.os(allocator, allocator, std.testing.io),
+        .lss,
+    );
+    defer coord.deinit();
+    coord.setWatchInputTracking(true);
+    const pkg = try coord.ensurePackage(package_identity.synthetic_app_identity, "/test/app");
+    const mid_id = try pkg.ensureModule(allocator, "Mid", "/test/app/Mid.roc");
+    pkg.getModule(mid_id).?.phase = .Parsing;
+    pkg.remaining_modules = 1;
+    coord.total_remaining = 1;
+
+    const worker_alloc = coord.getWorkerAllocator();
+    const mid_state: watch_inputs.State = .{ .hash = @as([32]u8, @splat(3)) };
+    var local_imports: std.ArrayList(DiscoveredLocalImport) = .empty;
+    try local_imports.append(worker_alloc, .{
+        .import_name = try worker_alloc.dupe(u8, "Missing"),
+        .target = .{ .resolved = .{
+            .module_name = try worker_alloc.dupe(u8, "Missing"),
+            .path = try worker_alloc.dupe(u8, "/test/app/Missing.roc"),
+        } },
+    });
+    // Deliver `cached_parse` to register `Missing`, then fail `Missing` before
+    // `Mid` delivers `canonicalized_cached`.
+    try coord.handleResult(.{ .cached_parse = .{
+        .package_name = pkg.name,
+        .module_id = mid_id,
+        .module_name = "Mid",
+        .discovered_local_imports = local_imports,
+        .discovered_external_imports = .empty,
+        .reports = .empty,
+        .source_file_state = mid_state,
+    } });
+    const mid = pkg.getModule(mid_id).?;
+    try std.testing.expectEqual(.consumed, mid.source_input_consumption);
+    try std.testing.expectEqual(mid_state, mid.source_file_state.?);
+    const missing_id = pkg.getModuleId("Missing").?;
+    try std.testing.expectEqual(.pending, pkg.getModule(missing_id).?.source_input_consumption);
+    try std.testing.expectError(error.FileNotFound, coord.handleResult(.{ .operation_failed = .{
+        .package_name = pkg.name,
+        .module_id = missing_id,
+        .module_name = "Missing",
+        .cause = .{ .read_source = error.FileNotFound },
+        .source_file_state = .missing,
+    } }));
+    try std.testing.expectEqual(.consumed, pkg.getModule(mid_id).?.source_input_consumption);
+    try std.testing.expectEqual(.consumed, pkg.getModule(missing_id).?.source_input_consumption);
 }
 
 test "Coordinator operational failure aborts without completing dependents" {
