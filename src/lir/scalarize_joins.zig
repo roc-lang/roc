@@ -1220,11 +1220,10 @@ const Pass = struct {
 
     /// The local a join-parameter forward copies from.
     fn forwardSource(self: *const Pass, stmt_id: LIR.CFStmtId) LIR.LocalId {
-        return switch (self.store.getCFStmtImmediate(stmt_id).*) {
-            .set_local => |write| write.value,
-            .assign_ref => |write| write.op.source,
-            else => |other| base.invariant("scalarize joins invariant violated: forward {d} is a {s} statement, not set_local or assign_ref", .{ @backingInt(stmt_id), @tagName(other) }),
-        };
+        const stmt = self.store.getCFStmtImmediate(stmt_id);
+        if (stmt.* == .set_local) return stmt.set_local.value;
+        if (stmt.* == .assign_ref) return stmt.assign_ref.op.source;
+        base.invariant("scalarize joins invariant violated: forward {d} is a {s} statement, not set_local or assign_ref", .{ @backingInt(stmt_id), @tagName(stmt.*) });
     }
 
     /// Claim one statement for one mutation role. A scalarization plan is
