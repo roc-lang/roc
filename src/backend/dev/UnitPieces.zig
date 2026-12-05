@@ -230,14 +230,18 @@ pub fn decode(allocator: Allocator, bytes: []const u8) ReadError!Pieces {
     if (!std.mem.eql(u8, header, magic)) return error.MalformedPieces;
     if (try reader.word() != format_version) return error.UnsupportedPiecesVersion;
     const erased_capture_prefix = try reader.word();
-    const source_files = try a.alloc(SourceFile, try reader.boundedCount(40));
-    for (source_files) |*file| {
-        file.* = .{
-            .name = try a.dupe(u8, try reader.str()),
-            .qualified_name = try a.dupe(u8, try reader.str()),
-            .identity = (try reader.raw(32))[0..32].*,
-        };
+    var source_files_list = std.ArrayList(SourceFile).empty;
+    for (0..try reader.word()) |_| {
+        const name = try reader.str();
+        const qualified_name = try reader.str();
+        const identity = (try reader.raw(32))[0..32].*;
+        try source_files_list.append(a, .{
+            .name = try a.dupe(u8, name),
+            .qualified_name = try a.dupe(u8, qualified_name),
+            .identity = identity,
+        });
     }
+    const source_files = source_files_list.items;
     var set_arena = collections.SingleThreadArena.init(allocator);
     errdefer set_arena.deinit();
     const sa = set_arena.allocator();
@@ -248,9 +252,9 @@ pub fn decode(allocator: Allocator, bytes: []const u8) ReadError!Pieces {
     const table = try readData(a, &reader, .viewed);
     var graph = try CodeExcerpt.PreparedData.init(allocator, &.{}, &.{}, .copy, table);
     errdefer graph.deinit();
-    const excerpt_count = try reader.boundedCount(50);
-    const excerpts = try sa.alloc(CodeExcerpt.Excerpt, excerpt_count);
-    for (excerpts) |*excerpt| {
+    const excerpt_count = try reader.word();
+    var excerpts_list = std.ArrayList(CodeExcerpt.Excerpt).empty;
+    for (0..excerpt_count) |_| {
         const kind: CodeExcerpt.Kind = switch (try reader.byte()) {
             0 => .{ .proc = .{ .bytes = (try reader.raw(32))[0..32].* } },
             1 => .{ .rc_helper = try sa.dupe(u8, try reader.str()) },
@@ -273,9 +277,9 @@ pub fn decode(allocator: Allocator, bytes: []const u8) ReadError!Pieces {
             else => return error.MalformedPieces,
         };
         const code = try sa.dupe(u8, try reader.str());
-        const refs = try sa.alloc(CodeExcerpt.Reference, try reader.boundedCount(17));
-        for (refs) |*ref| {
-            ref.* = .{
+        var refs_list = std.ArrayList(CodeExcerpt.Reference).empty;
+        for (0..try reader.word()) |_| {
+            const ref: CodeExcerpt.Reference = .{
                 .site = try reader.word(),
                 .form = try readForm(&reader),
                 .target = try reader.word(),
@@ -283,9 +287,10 @@ pub fn decode(allocator: Allocator, bytes: []const u8) ReadError!Pieces {
                 .veneer = optionalWord(try reader.word()),
             };
             if (ref.target >= excerpt_count) return error.MalformedPieces;
+            try refs_list.append(sa, ref);
         }
-        const symbolic_refs = try sa.alloc(CodeExcerpt.SymbolicReference, try reader.boundedCount(15));
-        for (symbolic_refs) |*ref| {
+        var symbolic_refs_list = std.ArrayList(CodeExcerpt.SymbolicReference).empty;
+        for (0..try reader.word()) |_| {
             const site = try reader.word();
             const form = try readForm(&reader);
             const veneer = optionalWord(try reader.word()).get();
@@ -304,35 +309,35 @@ pub fn decode(allocator: Allocator, bytes: []const u8) ReadError!Pieces {
                 1 => .{ .rc_helper = try sa.dupe(u8, try reader.str()) },
                 else => return error.MalformedPieces,
             };
-            ref.* = .{ .site = site, .form = form, .veneer = veneer, .binding = binding, .target = target };
+            try symbolic_refs_list.append(sa, .{ .site = site, .form = form, .veneer = veneer, .binding = binding, .target = target });
         }
         const loc = try readLoc(&reader, source_files.len);
         const source_name = try sa.dupe(u8, try reader.str());
-        const lines = try sa.alloc(CodeExcerpt.LineEntry, try reader.boundedCount(24));
-        for (lines) |*line| {
+        var lines_list = std.ArrayList(CodeExcerpt.LineEntry).empty;
+        for (0..try reader.word()) |_| {
             const offset = try reader.word();
             const line_loc = try readLoc(&reader, source_files.len);
             const start = try reader.word();
             const end = try reader.word();
             if (start > end) return error.MalformedPieces;
-            line.* = .{
+            try lines_list.append(sa, .{
                 .offset = offset,
                 .loc = line_loc,
                 .region = base.Region.from_raw_offsets(start, end),
-            };
+            });
         }
-        const failure_sites = try sa.alloc(CodeExcerpt.FailureSite, try reader.boundedCount(5));
-        for (failure_sites) |*site| {
-            site.* = .{ .offset = try reader.word(), .meaning = try readFailureMeaning(&reader) };
+        var failure_sites_list = std.ArrayList(CodeExcerpt.FailureSite).empty;
+        for (0..try reader.word()) |_| {
+            try failure_sites_list.append(sa, .{ .offset = try reader.word(), .meaning = try readFailureMeaning(&reader) });
         }
-        const relocations = try sa.alloc(CodeExcerpt.NamedRelocation, try reader.boundedCount(11));
-        for (relocations) |*relocation| {
+        var relocations_list = std.ArrayList(CodeExcerpt.NamedRelocation).empty;
+        for (0..try reader.word()) |_| {
             const offset = try reader.word();
             const kind_tag = try reader.byte();
             const encoding_raw = try reader.byte();
             const name = try sa.dupe(u8, try reader.str());
             const scope = std.enums.fromInt(CodeExcerpt.SymbolScope, try reader.byte()) orelse return error.MalformedPieces;
-            relocation.* = .{
+            try relocations_list.append(sa, .{
                 .offset = offset,
                 .name = name,
                 .scope = scope,
@@ -341,34 +346,40 @@ pub fn decode(allocator: Allocator, bytes: []const u8) ReadError!Pieces {
                     1 => .{ .data = std.enums.fromInt(RelocationMod.DataRelocationKind, encoding_raw) orelse return error.MalformedPieces },
                     else => return error.MalformedPieces,
                 },
-            };
+            });
         }
-        const roots = try sa.alloc(u32, try reader.boundedCount(4));
-        for (roots) |*index| {
-            index.* = try reader.word();
-            if (index.* >= table.len) return error.MalformedPieces;
+        var roots_list = std.ArrayList(u32).empty;
+        for (0..try reader.word()) |_| {
+            const index = try reader.word();
+            if (index >= table.len) return error.MalformedPieces;
+            try roots_list.append(sa, index);
         }
-        excerpt.* = .{
+        const roots = roots_list.items;
+        try excerpts_list.append(sa, .{
             .kind = kind,
             .code = code,
             .entry = entry,
             .frame = frame,
-            .refs = refs,
-            .symbolic_refs = symbolic_refs,
-            .lines = lines,
-            .failure_sites = failure_sites,
-            .relocations = relocations,
+            .refs = refs_list.items,
+            .symbolic_refs = symbolic_refs_list.items,
+            .lines = lines_list.items,
+            .failure_sites = failure_sites_list.items,
+            .relocations = relocations_list.items,
             .data = &.{},
             .data_graph = if (roots.len == 0) null else .{ .graph = graph.graph, .roots = roots },
             .loc = loc,
             .name = source_name,
-        };
+        });
     }
+    const excerpts = excerpts_list.items;
     const exported_data = try readData(a, &reader, .owned);
-    const helper_aliases = try a.alloc(HelperAlias, try reader.boundedCount(8));
-    for (helper_aliases) |*alias| {
-        alias.* = .{ .helper = try a.dupe(u8, try reader.str()), .alias = try a.dupe(u8, try reader.str()) };
+    var helper_aliases_list = std.ArrayList(HelperAlias).empty;
+    for (0..try reader.word()) |_| {
+        const helper = try reader.str();
+        const alias = try reader.str();
+        try helper_aliases_list.append(a, .{ .helper = try a.dupe(u8, helper), .alias = try a.dupe(u8, alias) });
     }
+    const helper_aliases = helper_aliases_list.items;
     if (reader.at != bytes.len) return error.MalformedPieces;
     const owners = try CodeExcerpt.Set.retainOwners(sa, excerpts);
     return .{
@@ -510,39 +521,39 @@ const DataText = enum {
 };
 
 fn readData(a: Allocator, reader: *Reader, text: DataText) ReadError![]CodeExcerpt.DataItem {
-    const data = try a.alloc(CodeExcerpt.DataItem, try reader.boundedCount(22));
-    for (data) |*item| {
+    var data_list = std.ArrayList(CodeExcerpt.DataItem).empty;
+    for (0..try reader.word()) |_| {
         const name = try readText(a, reader, text);
         const item_bytes = try readText(a, reader, text);
         const alignment = try reader.word();
         const symbol_offset = try reader.word();
         const program_local_name = try reader.flag();
         const pool_image = try reader.flag();
-        const relocations = try a.alloc(CodeExcerpt.DataRelocation, try reader.boundedCount(18));
-        for (relocations) |*relocation| {
+        var relocations_list = std.ArrayList(CodeExcerpt.DataRelocation).empty;
+        for (0..try reader.word()) |_| {
             const offset = try reader.word();
             const addend: i64 = @bitCast(try reader.wide());
             const function = try reader.flag();
             const external = try reader.flag();
-            relocation.* = .{
+            try relocations_list.append(a, .{
                 .offset = offset,
                 .name = try readText(a, reader, text),
                 .addend = addend,
                 .function = function,
                 .external = external,
-            };
+            });
         }
-        item.* = .{
+        try data_list.append(a, .{
             .name = name,
             .bytes = item_bytes,
             .alignment = alignment,
             .symbol_offset = symbol_offset,
             .program_local_name = program_local_name,
             .pool_image = pool_image,
-            .relocations = relocations,
-        };
+            .relocations = relocations_list.items,
+        });
     }
-    return data;
+    return data_list.items;
 }
 
 fn readText(a: Allocator, reader: *Reader, text: DataText) ReadError![]const u8 {
@@ -601,11 +612,6 @@ const Reader = struct {
     }
     fn word(self: *Reader) ReadError!u32 {
         return std.mem.readInt(u32, (try self.raw(4))[0..4], .little);
-    }
-    fn boundedCount(self: *Reader, min_item_bytes: usize) ReadError!usize {
-        const count = try self.word();
-        if (count > (self.bytes.len - self.at) / min_item_bytes) return error.MalformedPieces;
-        return count;
     }
     fn wide(self: *Reader) ReadError!u64 {
         return std.mem.readInt(u64, (try self.raw(8))[0..8], .little);
@@ -699,7 +705,7 @@ test "pieces decode rejects inverted line region offsets" {
     try bytes.appendSlice(allocator, magic);
     var word_buf: [4]u8 = undefined;
     const appendWord = struct {
-        fn call(alloc: std.mem.Allocator, list: *std.ArrayList(u8), buf: *[4]u8, v: u32) !void {
+        fn call(alloc: std.mem.Allocator, list: *std.ArrayList(u8), buf: *[4]u8, v: u32) std.mem.Allocator.Error!void {
             std.mem.writeInt(u32, buf, v, .little);
             try list.appendSlice(alloc, buf);
         }
