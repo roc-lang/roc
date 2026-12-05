@@ -3105,9 +3105,9 @@ pub fn build(b: *std.Build) void {
     roc_modules.eval.addImport("wasm32v1_builtins", wasm32v1_builtins_module);
 
     // The arm32 linked tests compile small Roc programs for arm32musl, link
-    // them with a C host and the arm32 builtins, and run them under
-    // qemu-arm-static. The step needs qemu, so it stays out of the check
-    // list; CI builds the tool and runs it where qemu is installed.
+    // them with a C host, the arm32 builtins and the arm32 Boxy runtime, and
+    // run them under qemu-arm-static. The step needs qemu, so it stays out of
+    // the check list; CI builds the tool and runs it where qemu is installed.
     const arm32_linked_root = b.createModule(.{
         .root_source_file = b.path("ci/arm32_linked_tests.zig"),
         .target = hostToolTarget(b, .debug),
@@ -3122,6 +3122,8 @@ pub fn build(b: *std.Build) void {
     const run_arm32_linked = b.addRunArtifact(arm32_linked_exe);
     run_arm32_linked.addArg(b.graph.zig_exe);
     run_arm32_linked.addFileArg(arm32_builtins_obj.getEmittedBin());
+    const arm32_boxy_runtime_obj = addBoxyRuntimeObject(b, roc_modules, "roc_boxy_runtime_arm32_linked_tests", "src/boxy_runtime/static_lib.zig", b.resolveTargetQuery(roc_target.RocTarget.arm32musl.llvmTargetQuery()), false);
+    run_arm32_linked.addFileArg(arm32_boxy_runtime_obj.getEmittedBin());
     _ = run_arm32_linked.addOutputDirectoryArg("arm32-linked-tests");
     if (run_args.len != 0) run_arm32_linked.addArgs(run_args);
     run_arm32_linked.has_side_effects = true;

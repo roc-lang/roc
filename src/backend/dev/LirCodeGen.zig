@@ -17318,7 +17318,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 // 16-byte aligned, whose refcount word is the frame marker.
                 const prefix: i32 = builtins.erased_callable.payload_alignment;
                 const reg = try self.allocTempGeneral();
-                try self.emitLoadImm(widths.word_width, reg, builtins.utils.REFCOUNT_FRAME);
+                try self.emitLoadImm(widths.word_width, reg, builtins.utils.targetRefcountFrame(target_ptr_size));
                 try self.emitStore(widths.word_width, frame_ptr, storage_slot + prefix - @as(i32, @intCast(target_ptr_size)), reg);
                 try self.emitAddPtrImmAny(reg, frame_ptr, storage_slot + prefix);
                 try self.emitStore(widths.word_width, frame_ptr, heap_ptr_slot, reg);
