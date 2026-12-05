@@ -10252,6 +10252,139 @@ fn unrollSimpleCountedLoops(allocator: Allocator, func: *MachIR.Func) Allocator.
                 factor = 8;
             }
         }
+
+        // 64-byte SIMD bulk fill (`vsplat` + 4x `vstore128`) for counted 1-byte fill loops
+        // (`List.repeat(byte, n)`, e.g. `sieve_2m` array initialization):
+        //   store_mem_idx(.u8/.i8, base, idx, scale=0, val)
+        //   [add_imm(idx, idx, 1) if idx != iv]
+        //   add_imm(iv, iv, 1) | uadd_trap_imm(iv, iv, 1, tb)
+        // Because `body_unr` runs strictly under `iv <u lim - 63`, `iv + 64 <= lim <= maxInt(u64)`
+        // cannot overflow `u64`, so a trapping `+1` step on `iv` is proven trap-free in `body_unr`.
+        const SimdByteFillMatch = struct {
+            base: MachIR.VReg,
+            idx: MachIR.VReg,
+            val: MachIR.VReg,
+        };
+        const simd_byte_fill_match: ?SimdByteFillMatch = blk_sbf: {
+            if (factor != 4 or dual_sum_match != null or bulk_fill_match != null) break :blk_sbf null;
+            if (lim_const_opt != null and lim_const_opt.? >= 0 and lim_const_opt.? < 64) break :blk_sbf null;
+            if (ui.lim_imm != null and ui.lim_imm.? < 64) break :blk_sbf null;
+            const b_insts = func.blocks.items[bi].insts.items;
+            if (b_insts.len != 2 and b_insts.len != 3) break :blk_sbf null;
+            if (b_insts[0] != .store_mem_idx) break :blk_sbf null;
+            const st = b_insts[0].store_mem_idx;
+            if ((st.kind != .u8 and st.kind != .i8) or st.scale != 0) break :blk_sbf null;
+            if (st.base == st.index or st.value == st.index or st.base == ui.iv or st.value == ui.iv) break :blk_sbf null;
+            const isIvStep1 = struct {
+                fn check(inst: MachIR.Inst, iv: MachIR.VReg) bool {
+                    return (inst == .add_imm and inst.add_imm.dst == iv and inst.add_imm.lhs == iv and inst.add_imm.imm == 1) or
+                        (inst == .uadd_trap_imm and inst.uadd_trap_imm.dst == iv and inst.uadd_trap_imm.lhs == iv and inst.uadd_trap_imm.imm == 1);
+                }
+            }.check;
+            if (b_insts.len == 2) {
+                if (st.index == ui.iv and isIvStep1(b_insts[1], ui.iv)) {
+                    break :blk_sbf .{ .base = st.base, .idx = ui.iv, .val = st.value };
+                }
+            } else if (st.index != ui.iv) {
+                const i1_idx = b_insts[1] == .add_imm and b_insts[1].add_imm.dst == st.index and b_insts[1].add_imm.lhs == st.index and b_insts[1].add_imm.imm == 1;
+                const i2_idx = b_insts[2] == .add_imm and b_insts[2].add_imm.dst == st.index and b_insts[2].add_imm.lhs == st.index and b_insts[2].add_imm.imm == 1;
+                if ((i1_idx and isIvStep1(b_insts[2], ui.iv)) or (i2_idx and isIvStep1(b_insts[1], ui.iv))) {
+                    break :blk_sbf .{ .base = st.base, .idx = st.index, .val = st.value };
+                }
+            }
+            break :blk_sbf null;
+        };
+
+        // 64-byte SIMD `u8` compare-and-count reduction (`4x vload128 + cmeq + add + neg/bias + vsum_lanes`)
+        // for counted loops (`sieve_2m` prime-count loop):
+        //   t = load_mem_idx(.u8, base, iv, scale=0)
+        //   c = cmp_imm(.eq/.ne, t, imm)        (0 <= imm <= 255)
+        //   acc = uadd_trap(acc, c, tb) | add_wrap(acc, c)
+        //   iv = add_imm(iv, 1) | uadd_trap_imm(iv, 1, iv_tb)
+        // Preserves exact `u64` overflow trap semantics: `acc + sum(64 bits)` overflows `u64` iff
+        // one of the 64 scalar `acc += (0|1)` steps would overflow `u64`, with no intervening side effects.
+        const SimdByteCountMatch = struct {
+            base: MachIR.VReg,
+            acc: MachIR.VReg,
+            target_byte: u8,
+            is_ne: bool,
+            trap_block: ?MachIR.BlockId,
+        };
+        const simd_byte_count_match: ?SimdByteCountMatch = blk_sbc: {
+            if (factor != 4 or dual_sum_match != null or bulk_fill_match != null or simd_byte_fill_match != null) break :blk_sbc null;
+            if (lim_const_opt != null and lim_const_opt.? >= 0 and lim_const_opt.? < 64) break :blk_sbc null;
+            if (ui.lim_imm != null and ui.lim_imm.? < 64) break :blk_sbc null;
+            const b_insts = func.blocks.items[bi].insts.items;
+            if (b_insts.len != 4) break :blk_sbc null;
+            if (b_insts[0] != .load_mem_idx or b_insts[1] != .cmp_imm) break :blk_sbc null;
+            const ld = b_insts[0].load_mem_idx;
+            const cm = b_insts[1].cmp_imm;
+            if (ld.kind != .u8 or ld.scale != 0 or ld.index != ui.iv) break :blk_sbc null;
+            if (ld.base == ui.iv or ld.base == ld.dst) break :blk_sbc null;
+            if ((cm.cond != .eq and cm.cond != .ne) or cm.lhs != ld.dst or cm.imm > 255) break :blk_sbc null;
+            if (cm.dst == ld.base or cm.dst == ui.iv) break :blk_sbc null;
+
+            const AccInfo = struct { acc: MachIR.VReg, trap_block: ?MachIR.BlockId };
+            const acc_info: ?AccInfo = if (b_insts[2] == .uadd_trap) blk_ai: {
+                const ua = b_insts[2].uadd_trap;
+                if (ua.dst == ua.lhs and ua.rhs == cm.dst) break :blk_ai .{ .acc = ua.dst, .trap_block = ua.trap_block };
+                if (ua.dst == ua.rhs and ua.lhs == cm.dst) break :blk_ai .{ .acc = ua.dst, .trap_block = ua.trap_block };
+                break :blk_ai null;
+            } else if (b_insts[2] == .add_wrap) blk_ai: {
+                const aw = b_insts[2].add_wrap;
+                if (aw.dst == aw.lhs and aw.rhs == cm.dst) break :blk_ai .{ .acc = aw.dst, .trap_block = null };
+                if (aw.dst == aw.rhs and aw.lhs == cm.dst) break :blk_ai .{ .acc = aw.dst, .trap_block = null };
+                break :blk_ai null;
+            } else null;
+            const ai = acc_info orelse break :blk_sbc null;
+            if (ai.acc == ld.base or ai.acc == ui.iv or ai.acc == ld.dst or ai.acc == cm.dst) break :blk_sbc null;
+            if (ai.trap_block) |tb| {
+                const tb_blk = &func.blocks.items[tb.index()];
+                if (tb_blk.insts.items.len != 0 or tb_blk.term != .trap) break :blk_sbc null;
+            }
+
+            const step_ok = (b_insts[3] == .add_imm and b_insts[3].add_imm.dst == ui.iv and b_insts[3].add_imm.lhs == ui.iv and b_insts[3].add_imm.imm == 1) or
+                (b_insts[3] == .uadd_trap_imm and b_insts[3].uadd_trap_imm.dst == ui.iv and b_insts[3].uadd_trap_imm.lhs == ui.iv and b_insts[3].uadd_trap_imm.imm == 1);
+            if (!step_ok) break :blk_sbc null;
+
+            // Ensure neither `ld.dst` nor `cm.dst` is read outside `bid` (so skipping scalar
+            // temps when the trip count is an exact multiple of 64 cannot leave stale values).
+            var temp_escapes = false;
+            for (func.blocks.items, 0..) |*ob, obi| {
+                if (obi == bi) continue;
+                for (ob.insts.items) |oi| {
+                    for (oi.operands().useSlice()) |u| {
+                        if (u == ld.dst or u == cm.dst) {
+                            temp_escapes = true;
+                            break;
+                        }
+                    }
+                    if (temp_escapes) break;
+                }
+                if (temp_escapes) break;
+                const ot_uses = ob.term.uses();
+                for (0..ob.term.useCount()) |k| {
+                    if (ot_uses[k] == ld.dst or ot_uses[k] == cm.dst) {
+                        temp_escapes = true;
+                        break;
+                    }
+                }
+                if (temp_escapes) break;
+            }
+            if (temp_escapes) break :blk_sbc null;
+
+            break :blk_sbc .{
+                .base = ld.base,
+                .acc = ai.acc,
+                .target_byte = @intCast(cm.imm),
+                .is_ne = (cm.cond == .ne),
+                .trap_block = ai.trap_block,
+            };
+        };
+
+        if (simd_byte_fill_match != null or simd_byte_count_match != null) {
+            factor = 64;
+        }
         step_m1 = @intCast(factor - 1);
 
         // Z3 #347(a): Specialized 4x `LDP`/`STP` pointer-offset copy for pure stride-8 array copy loops
@@ -10263,7 +10396,7 @@ fn unrollSimpleCountedLoops(allocator: Allocator, func: *MachIR.Func) Allocator.
             dst_off: ?MachIR.VReg,
         };
         const bulk_copy_match: ?BulkCopyMatch = blk_bc: {
-            if (factor != 4 or has_any_trap or dual_sum_match != null or bulk_fill_match != null) break :blk_bc null;
+            if (factor != 4 or has_any_trap or dual_sum_match != null or bulk_fill_match != null or simd_byte_fill_match != null or simd_byte_count_match != null) break :blk_bc null;
             const b_insts = func.blocks.items[bi].insts.items;
             if (b_insts.len == 4 and
                 b_insts[0] == .add_wrap and
@@ -10365,6 +10498,71 @@ fn unrollSimpleCountedLoops(allocator: Allocator, func: *MachIR.Func) Allocator.
                 try func.appendInst(body_unr, .{ .add_imm = .{ .dst = bf.idx, .lhs = bf.idx, .imm = @intCast(factor) } });
             }
             try func.appendInst(body_unr, .{ .add_imm = .{ .dst = ui.iv, .lhs = ui.iv, .imm = @intCast(factor) } });
+        } else if (simd_byte_fill_match) |sbf| {
+            const ptr_vr = func.newVReg();
+            const v_splat = try func.newVecReg();
+            try func.appendInst(unroll_guard, .{ .add_wrap = .{ .dst = ptr_vr, .lhs = sbf.base, .rhs = sbf.idx } });
+            try func.appendInst(unroll_guard, .{ .vsplat = .{ .dst = v_splat, .src = sbf.val, .kind = .u8x16 } });
+            try func.appendInst(body_unr, .{ .vstore128 = .{ .base = ptr_vr, .offset_bytes = 0, .value = v_splat } });
+            try func.appendInst(body_unr, .{ .vstore128 = .{ .base = ptr_vr, .offset_bytes = 16, .value = v_splat } });
+            try func.appendInst(body_unr, .{ .vstore128 = .{ .base = ptr_vr, .offset_bytes = 32, .value = v_splat } });
+            try func.appendInst(body_unr, .{ .vstore128 = .{ .base = ptr_vr, .offset_bytes = 48, .value = v_splat } });
+            try func.appendInst(body_unr, .{ .add_imm = .{ .dst = ptr_vr, .lhs = ptr_vr, .imm = 64 } });
+            if (sbf.idx != ui.iv) {
+                try func.appendInst(body_unr, .{ .add_imm = .{ .dst = sbf.idx, .lhs = sbf.idx, .imm = 64 } });
+            }
+            try func.appendInst(body_unr, .{ .add_imm = .{ .dst = ui.iv, .lhs = ui.iv, .imm = 64 } });
+        } else if (simd_byte_count_match) |sbc| {
+            const ptr_vr = func.newVReg();
+            const v_target = try func.newVecReg();
+            const rep_word: u64 = @as(u64, sbc.target_byte) *% 0x0101_0101_0101_0101;
+            try func.appendInst(unroll_guard, .{ .add_wrap = .{ .dst = ptr_vr, .lhs = sbc.base, .rhs = ui.iv } });
+            try func.appendInst(unroll_guard, .{ .vconst = .{ .dst = v_target, .lo = rep_word, .hi = rep_word } });
+            const v_four_opt: ?MachIR.VReg = if (sbc.is_ne) blk_vf: {
+                const vf = try func.newVecReg();
+                const four_word: u64 = 0x0404_0404_0404_0404;
+                try func.appendInst(unroll_guard, .{ .vconst = .{ .dst = vf, .lo = four_word, .hi = four_word } });
+                break :blk_vf vf;
+            } else null;
+
+            const v0 = try func.newVecReg();
+            const v1 = try func.newVecReg();
+            const v2 = try func.newVecReg();
+            const v3 = try func.newVecReg();
+            const m0 = try func.newVecReg();
+            const m1 = try func.newVecReg();
+            const m2 = try func.newVecReg();
+            const m3 = try func.newVecReg();
+            const s01 = try func.newVecReg();
+            const s23 = try func.newVecReg();
+            const s_neg = try func.newVecReg();
+            const s_pos = try func.newVecReg();
+            const chunk_sum = func.newVReg();
+
+            try func.appendInst(body_unr, .{ .vload128 = .{ .dst = v0, .base = ptr_vr, .offset_bytes = 0 } });
+            try func.appendInst(body_unr, .{ .vload128 = .{ .dst = v1, .base = ptr_vr, .offset_bytes = 16 } });
+            try func.appendInst(body_unr, .{ .vload128 = .{ .dst = v2, .base = ptr_vr, .offset_bytes = 32 } });
+            try func.appendInst(body_unr, .{ .vload128 = .{ .dst = v3, .base = ptr_vr, .offset_bytes = 48 } });
+            try func.appendInst(body_unr, .{ .vbinop = .{ .op = .eq_lanes, .dst = m0, .lhs = v0, .rhs = v_target, .kind = .u8x16, .dst_kind = .u8x16 } });
+            try func.appendInst(body_unr, .{ .vbinop = .{ .op = .eq_lanes, .dst = m1, .lhs = v1, .rhs = v_target, .kind = .u8x16, .dst_kind = .u8x16 } });
+            try func.appendInst(body_unr, .{ .vbinop = .{ .op = .eq_lanes, .dst = m2, .lhs = v2, .rhs = v_target, .kind = .u8x16, .dst_kind = .u8x16 } });
+            try func.appendInst(body_unr, .{ .vbinop = .{ .op = .eq_lanes, .dst = m3, .lhs = v3, .rhs = v_target, .kind = .u8x16, .dst_kind = .u8x16 } });
+            try func.appendInst(body_unr, .{ .vbinop = .{ .op = .add_wrap, .dst = s01, .lhs = m0, .rhs = m1, .kind = .u8x16, .dst_kind = .u8x16 } });
+            try func.appendInst(body_unr, .{ .vbinop = .{ .op = .add_wrap, .dst = s23, .lhs = m2, .rhs = m3, .kind = .u8x16, .dst_kind = .u8x16 } });
+            try func.appendInst(body_unr, .{ .vbinop = .{ .op = .add_wrap, .dst = s_neg, .lhs = s01, .rhs = s23, .kind = .u8x16, .dst_kind = .u8x16 } });
+            if (v_four_opt) |v_four| {
+                try func.appendInst(body_unr, .{ .vbinop = .{ .op = .add_wrap, .dst = s_pos, .lhs = s_neg, .rhs = v_four, .kind = .u8x16, .dst_kind = .u8x16 } });
+            } else {
+                try func.appendInst(body_unr, .{ .vunop = .{ .op = .neg_wrap, .dst = s_pos, .src = s_neg, .kind = .u8x16, .dst_kind = .u8x16 } });
+            }
+            try func.appendInst(body_unr, .{ .vsum_lanes = .{ .dst = chunk_sum, .src = s_pos, .kind = .u8x16 } });
+            if (sbc.trap_block) |tb| {
+                try func.appendInst(body_unr, .{ .uadd_trap = .{ .dst = sbc.acc, .lhs = sbc.acc, .rhs = chunk_sum, .trap_block = tb } });
+            } else {
+                try func.appendInst(body_unr, .{ .add_wrap = .{ .dst = sbc.acc, .lhs = sbc.acc, .rhs = chunk_sum } });
+            }
+            try func.appendInst(body_unr, .{ .add_imm = .{ .dst = ptr_vr, .lhs = ptr_vr, .imm = 64 } });
+            try func.appendInst(body_unr, .{ .add_imm = .{ .dst = ui.iv, .lhs = ui.iv, .imm = 64 } });
         } else if (bulk_copy_match) |bc| {
             // Z3 #347(a): Disjoint 32-byte `LDP`/`STP` copy (`((dst_p - src_p) + 31) >=u 63`).
             const src_p = func.newVReg();

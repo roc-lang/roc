@@ -7998,6 +7998,244 @@ test "threaded jump_table header tail-duplication: guarded-fetch diamond and dir
     }
 }
 
+test "SIMD 64-byte counted byte fill and u8 compare-and-count reduction" {
+    const allocator = std.testing.allocator;
+
+    // 1. 64-byte SIMD fill (`List.repeat(byte, n)` shape: `idx != iv`, trapping `+1` on `iv`).
+    {
+        var func = MachIR.Func.init(allocator, .c_abi);
+        defer func.deinit();
+
+        const p_buf = func.newVReg();
+        const p_n = func.newVReg();
+        const p_val = func.newVReg();
+        try func.params.appendSlice(allocator, &.{ p_buf, p_n, p_val });
+
+        const entry = try func.newBlock(false);
+        const loop = try func.newBlock(false);
+        const exit_blk = try func.newBlock(false);
+        const trap_blk = try func.newBlock(true);
+
+        const idx = func.newVReg();
+        const iv = func.newVReg();
+        try func.appendInst(entry, .{ .const_i64 = .{ .dst = idx, .value = 0 } });
+        try func.appendInst(entry, .{ .const_i64 = .{ .dst = iv, .value = 0 } });
+        func.setTerm(entry, .{ .branch_cmp = .{
+            .cond = .lt_u,
+            .lhs = iv,
+            .rhs = p_n,
+            .if_true = loop,
+            .if_false = exit_blk,
+        } });
+
+        try func.appendInst(loop, .{ .store_mem_idx = .{ .base = p_buf, .index = idx, .scale = 0, .value = p_val, .kind = .u8 } });
+        try func.appendInst(loop, .{ .add_imm = .{ .dst = idx, .lhs = idx, .imm = 1 } });
+        try func.appendInst(loop, .{ .uadd_trap_imm = .{ .dst = iv, .lhs = iv, .imm = 1, .trap_block = trap_blk } });
+        func.setTerm(loop, .{ .branch_cmp = .{
+            .cond = .lt_u,
+            .lhs = iv,
+            .rhs = p_n,
+            .if_true = loop,
+            .if_false = exit_blk,
+        } });
+
+        func.setTerm(exit_blk, .{ .ret = .{ .values = .{ idx, .none, .none }, .count = 1 } });
+        func.setTerm(trap_blk, .{ .trap = 0 });
+
+        try MachOpt.optimize(allocator, &func);
+
+        var vstore_count: usize = 0;
+        var vsplat_count: usize = 0;
+        for (func.blocks.items) |blk| {
+            for (blk.insts.items) |inst| {
+                if (inst == .vstore128) vstore_count += 1;
+                if (inst == .vsplat) vsplat_count += 1;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 4), vstore_count);
+        try std.testing.expectEqual(@as(usize, 1), vsplat_count);
+
+        var sched = try Schedule.orderBlocks(allocator, &func);
+        defer sched.deinit(allocator);
+        for ([_]MachIR.NativeIsa{ .aarch64, .aarch64_windows, .x86_64, .x86_64_windows }) |isa| {
+            var plan = try RegAlloc.allocate(allocator, isa, &func, sched.block_order);
+            defer plan.deinit();
+            try RegAllocCertify.certify(isa, &func, &plan);
+            var compiled = try EmitPipeline.compileMachFuncWithOptions(allocator, isa, &func, .{ .run_mach_opt = false });
+            defer compiled.deinit();
+            try std.testing.expect(compiled.code.len > 0);
+            if (isa.isX86_64()) {
+                var compiled_v1 = try EmitPipeline.compileMachFuncWithOptions(allocator, isa, &func, .{ .run_mach_opt = false, .is_baseline_v1 = true });
+                defer compiled_v1.deinit();
+                try std.testing.expect(compiled_v1.code.len > 0);
+            }
+        }
+
+        if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag != .freestanding) {
+            var compiled = try EmitPipeline.compileMachFuncWithOptions(allocator, .aarch64, &func, .{ .run_mach_opt = false });
+            defer compiled.deinit();
+            var exec_mem = try dev.ExecutableMemory.init(compiled.code);
+            defer exec_mem.deinit();
+            const FnFill = *const fn ([*]u8, u64, u64) callconv(.c) u64;
+            const runFill: FnFill = @ptrCast(@alignCast(exec_mem.entryPtr()));
+
+            var mem: [300]u8 = undefined;
+            for ([_]usize{ 0, 1, 15, 16, 63, 64, 65, 127, 128, 129, 257 }) |n| {
+                @memset(&mem, 0xCC);
+                const got_len = runFill(mem[8..].ptr, n, 0x12A5);
+                try std.testing.expectEqual(@as(u64, n), got_len);
+                for (0..8) |k| try std.testing.expectEqual(@as(u8, 0xCC), mem[k]);
+                for (0..n) |k| try std.testing.expectEqual(@as(u8, 0xA5), mem[8 + k]);
+                for (8 + n..mem.len) |k| try std.testing.expectEqual(@as(u8, 0xCC), mem[k]);
+            }
+        }
+    }
+
+    // 2. 64-byte SIMD `u8` compare-and-count (`sieve_2m` shape: `is_le = true`, start `iv = 2`,
+    //    `uadd_trap` on `acc`, plus `.ne` variant).
+    inline for ([_]bool{ false, true }) |is_ne| {
+        var func = MachIR.Func.init(allocator, .c_abi);
+        defer func.deinit();
+
+        const p_buf = func.newVReg();
+        const p_lim = func.newVReg();
+        try func.params.appendSlice(allocator, &.{ p_buf, p_lim });
+
+        const entry = try func.newBlock(false);
+        const loop = try func.newBlock(false);
+        const exit_blk = try func.newBlock(false);
+        const trap_blk = try func.newBlock(true);
+
+        const iv = func.newVReg();
+        const acc = func.newVReg();
+        const byte_v = func.newVReg();
+        const cmp_v = func.newVReg();
+
+        try func.appendInst(entry, .{ .const_i64 = .{ .dst = iv, .value = 2 } });
+        try func.appendInst(entry, .{ .const_i64 = .{ .dst = acc, .value = 0 } });
+        func.setTerm(entry, .{ .branch_cmp = .{
+            .cond = .le_u,
+            .lhs = iv,
+            .rhs = p_lim,
+            .if_true = loop,
+            .if_false = exit_blk,
+        } });
+
+        try func.appendInst(loop, .{ .load_mem_idx = .{ .dst = byte_v, .base = p_buf, .index = iv, .scale = 0, .kind = .u8 } });
+        try func.appendInst(loop, .{ .cmp_imm = .{ .dst = cmp_v, .cond = if (is_ne) .ne else .eq, .lhs = byte_v, .imm = 1 } });
+        try func.appendInst(loop, .{ .uadd_trap = .{ .dst = acc, .lhs = acc, .rhs = cmp_v, .trap_block = trap_blk } });
+        try func.appendInst(loop, .{ .add_imm = .{ .dst = iv, .lhs = iv, .imm = 1 } });
+        func.setTerm(loop, .{ .branch_cmp = .{
+            .cond = .le_u,
+            .lhs = iv,
+            .rhs = p_lim,
+            .if_true = loop,
+            .if_false = exit_blk,
+        } });
+
+        func.setTerm(exit_blk, .{ .ret = .{ .values = .{ acc, .none, .none }, .count = 1 } });
+        func.setTerm(trap_blk, .{ .trap = 0 });
+
+        try MachOpt.optimize(allocator, &func);
+
+        var vload_count: usize = 0;
+        var vsum_count: usize = 0;
+        for (func.blocks.items) |blk| {
+            for (blk.insts.items) |inst| {
+                if (inst == .vload128) vload_count += 1;
+                if (inst == .vsum_lanes) vsum_count += 1;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 4), vload_count);
+        try std.testing.expectEqual(@as(usize, 1), vsum_count);
+
+        var sched = try Schedule.orderBlocks(allocator, &func);
+        defer sched.deinit(allocator);
+        for ([_]MachIR.NativeIsa{ .aarch64, .aarch64_windows, .x86_64, .x86_64_windows }) |isa| {
+            var plan = try RegAlloc.allocate(allocator, isa, &func, sched.block_order);
+            defer plan.deinit();
+            try RegAllocCertify.certify(isa, &func, &plan);
+            var compiled = try EmitPipeline.compileMachFuncWithOptions(allocator, isa, &func, .{ .run_mach_opt = false });
+            defer compiled.deinit();
+            try std.testing.expect(compiled.code.len > 0);
+            if (isa.isX86_64()) {
+                var compiled_v1 = try EmitPipeline.compileMachFuncWithOptions(allocator, isa, &func, .{ .run_mach_opt = false, .is_baseline_v1 = true });
+                defer compiled_v1.deinit();
+                try std.testing.expect(compiled_v1.code.len > 0);
+            }
+        }
+
+        if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag != .freestanding) {
+            var compiled = try EmitPipeline.compileMachFuncWithOptions(allocator, .aarch64, &func, .{ .run_mach_opt = false });
+            defer compiled.deinit();
+            var exec_mem = try dev.ExecutableMemory.init(compiled.code);
+            defer exec_mem.deinit();
+            const FnCount = *const fn ([*]const u8, u64) callconv(.c) u64;
+            const runCount: FnCount = @ptrCast(@alignCast(exec_mem.entryPtr()));
+
+            var data: [270]u8 = undefined;
+            for (&data, 0..) |*slot, idx_i| {
+                slot.* = if (idx_i % 3 == 0 or idx_i % 7 == 0) 1 else @intCast((idx_i * 13) & 0xFF);
+            }
+            for ([_]usize{ 0, 1, 2, 3, 64, 65, 66, 129, 130, 131, 260 }) |lim| {
+                var expected: u64 = 0;
+                if (lim >= 2) {
+                    for (2..lim + 1) |k| {
+                        const hit = if (is_ne) data[k] != 1 else data[k] == 1;
+                        if (hit) expected += 1;
+                    }
+                }
+                try std.testing.expectEqual(expected, runCount(&data, lim));
+            }
+            // All-ones buffer (tests max 64 matches per chunk without u8 lane overflow!).
+            @memset(&data, 1);
+            try std.testing.expectEqual(@as(u64, if (is_ne) 0 else 258), runCount(&data, 259));
+        }
+    }
+
+    // 3. Negative regression: escaping `byte_v` read in `exit_blk` MUST NOT vectorize.
+    {
+        var func = MachIR.Func.init(allocator, .c_abi);
+        defer func.deinit();
+
+        const p_buf = func.newVReg();
+        const p_lim = func.newVReg();
+        try func.params.appendSlice(allocator, &.{ p_buf, p_lim });
+
+        const entry = try func.newBlock(false);
+        const loop = try func.newBlock(false);
+        const exit_blk = try func.newBlock(false);
+
+        const iv = func.newVReg();
+        const acc = func.newVReg();
+        const byte_v = func.newVReg();
+        const cmp_v = func.newVReg();
+
+        try func.appendInst(entry, .{ .const_i64 = .{ .dst = iv, .value = 0 } });
+        try func.appendInst(entry, .{ .const_i64 = .{ .dst = acc, .value = 0 } });
+        try func.appendInst(entry, .{ .const_i64 = .{ .dst = byte_v, .value = 0 } });
+        func.setTerm(entry, .{ .branch_cmp = .{ .cond = .lt_u, .lhs = iv, .rhs = p_lim, .if_true = loop, .if_false = exit_blk } });
+
+        try func.appendInst(loop, .{ .load_mem_idx = .{ .dst = byte_v, .base = p_buf, .index = iv, .scale = 0, .kind = .u8 } });
+        try func.appendInst(loop, .{ .cmp_imm = .{ .dst = cmp_v, .cond = .eq, .lhs = byte_v, .imm = 1 } });
+        try func.appendInst(loop, .{ .add_wrap = .{ .dst = acc, .lhs = acc, .rhs = cmp_v } });
+        try func.appendInst(loop, .{ .add_imm = .{ .dst = iv, .lhs = iv, .imm = 1 } });
+        func.setTerm(loop, .{ .branch_cmp = .{ .cond = .lt_u, .lhs = iv, .rhs = p_lim, .if_true = loop, .if_false = exit_blk } });
+
+        const res = func.newVReg();
+        try func.appendInst(exit_blk, .{ .add_wrap = .{ .dst = res, .lhs = acc, .rhs = byte_v } });
+        func.setTerm(exit_blk, .{ .ret = .{ .values = .{ res, .none, .none }, .count = 1 } });
+
+        try MachOpt.optimize(allocator, &func);
+
+        for (func.blocks.items) |blk| {
+            for (blk.insts.items) |inst| {
+                try std.testing.expect(inst != .vsum_lanes);
+            }
+        }
+    }
+}
+
 test "native backend tests" {
     _ = @import("fuzz_test.zig");
     std.testing.refAllDecls(MachIR);
