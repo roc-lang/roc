@@ -434,7 +434,7 @@ pub const TypeTable = struct {
     pub fn isEffectfulFunc(self: *const TypeTable, id: TypeId) bool {
         return switch (self.get(id)) {
             .func => |f| f.effectful,
-            else => false,
+            .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .empty_record, .list, .try_type, .box_type, .dict, .set, .record, .tuple, .tag_union, .nominal, .type_var => false,
         };
     }
 
@@ -571,7 +571,7 @@ pub const TypeTable = struct {
                 .record => true,
                 .tag_union => |tr| tr.len == 1,
             },
-            else => false,
+            .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .list, .try_type, .box_type, .dict, .set, .tag_union, .func, .type_var => false,
         };
     }
 
@@ -672,7 +672,7 @@ pub const TypeTable = struct {
     pub fn hasToStr(self: *const TypeTable, id: TypeId) bool {
         return switch (self.get(id)) {
             .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec => true,
-            else => false,
+            .bool, .empty_record, .list, .try_type, .box_type, .dict, .set, .record, .tuple, .tag_union, .nominal, .func, .type_var => false,
         };
     }
 
@@ -682,7 +682,7 @@ pub const TypeTable = struct {
         return switch (self.get(id)) {
             .dict, .set => true,
             .nominal => |n| self.nominalDef(n.def).has_to_inspect,
-            else => false,
+            .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .empty_record, .list, .try_type, .box_type, .record, .tuple, .tag_union, .func, .type_var => false,
         };
     }
 
@@ -697,7 +697,7 @@ pub const TypeTable = struct {
                 }
                 break :blk true;
             },
-            else => false,
+            .f32, .f64, .empty_record, .list, .try_type, .box_type, .dict, .set, .record, .tuple, .nominal, .func, .type_var => false,
         };
     }
 
@@ -757,24 +757,18 @@ pub const TypeTable = struct {
     /// Check whether a nominal body component type supports derived `is_eq` /
     /// `to_hash` / `encoder_for` / `parser_for` (treating `type_var` as allowed).
     pub fn componentSupportsDerivedEq(self: *const TypeTable, id: TypeId) bool {
-        return switch (self.get(id)) {
-            .type_var => true,
-            else => self.isEq(id),
-        };
+        if (self.get(id) == .type_var) return true;
+        return self.isEq(id);
     }
 
     pub fn componentSupportsDerivedHash(self: *const TypeTable, id: TypeId) bool {
-        return switch (self.get(id)) {
-            .type_var => true,
-            else => self.isHashableEq(id),
-        };
+        if (self.get(id) == .type_var) return true;
+        return self.isHashableEq(id);
     }
 
     pub fn componentSupportsDerivedJson(self: *const TypeTable, id: TypeId) bool {
-        return switch (self.get(id)) {
-            .type_var => true,
-            else => self.isJsonEncodable(id) and self.isJsonParseable(id),
-        };
+        if (self.get(id) == .type_var) return true;
+        return self.isJsonEncodable(id) and self.isJsonParseable(id);
     }
 
     /// Whether every nominal type referenced inside `id` belongs to `module`
@@ -872,10 +866,10 @@ pub const TypeTable = struct {
                 for (args, 0..) |arg, i| {
                     if (i < max_type_vars) {
                         // Resolve arg through outer `subst` if it's a type_var.
-                        nom_subst.bindings[i] = switch (self.get(arg)) {
-                            .type_var => |vidx| subst.bindings[vidx] orelse arg,
-                            else => arg,
-                        };
+                        nom_subst.bindings[i] = if (self.get(arg) == .type_var)
+                            subst.bindings[self.get(arg).type_var] orelse arg
+                        else
+                            arg;
                     }
                 }
                 switch (def.kind) {
@@ -905,10 +899,10 @@ pub const TypeTable = struct {
                 var body_ctx = ctx;
                 for (self.typesOf(f.params)) |p| {
                     // Only simple direct type_var params need binding for inhabitation check.
-                    const resolved_p = switch (self.get(p)) {
-                        .type_var => |vidx| subst.bindings[vidx] orelse p,
-                        else => p,
-                    };
+                    const resolved_p = if (self.get(p) == .type_var)
+                        subst.bindings[self.get(p).type_var] orelse p
+                    else
+                        p;
                     body_ctx = body_ctx.extend(.{ .kind = .value, .id = 0 }, resolved_p);
                 }
                 break :blk self.isInhabitedInner(f.result, subst, body_ctx, depth - 1);

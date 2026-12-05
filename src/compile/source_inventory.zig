@@ -65,6 +65,7 @@ const Serialized = extern struct {
     _padding: u32 = 0,
 };
 
+/// Serialize `inventory` into an aligned buffer owned by `allocator`.
 pub fn encode(allocator: Allocator, inventory: Inventory) Allocator.Error![]const u8 {
     var writer = CompactWriter.init();
     const header = try writer.appendAlloc(allocator, Serialized);

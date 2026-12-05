@@ -2488,7 +2488,7 @@ fn writeFieldAccessExpr(self: *Self, result_type: TypeId, ctx: ExprContext, fuel
                     }
                 }
             },
-            else => {},
+            .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .empty_record, .list, .try_type, .box_type, .dict, .set, .tuple, .tag_union, .func, .type_var => {},
         }
     }
     if (count == 0) return false;
@@ -2654,7 +2654,7 @@ fn writeMatchElimExpr(self: *Self, result_type: TypeId, ctx: ExprContext, fuel: 
         const ok = switch (self.types.get(t)) {
             .nominal, .tag_union, .try_type, .list, .tuple, .u64, .u8, .i64, .str, .bool => true,
             .record => self.types.isDestructurable(t),
-            else => false,
+            .i8, .u16, .i16, .u32, .i32, .u128, .i128, .f32, .f64, .dec, .empty_record, .box_type, .dict, .set, .func, .type_var => false,
         };
         if (ok and count < scrutinees.len) {
             scrutinees[count] = t;
@@ -2668,24 +2668,10 @@ fn writeMatchElimExpr(self: *Self, result_type: TypeId, ctx: ExprContext, fuel: 
         .u64, .u8, .i64 => {
             // Literal patterns + alternative literal pattern + match guard + wildcard!
             const bind_sym = syms.fresh(.value);
-            const lit0 = switch (self.types.get(scrut_type)) {
-                .u64 => "0.U64",
-                .u8 => "0.U8",
-                .i64 => "0.I64",
-                else => unreachable,
-            };
-            const lit1 = switch (self.types.get(scrut_type)) {
-                .u64 => "1.U64",
-                .u8 => "1.U8",
-                .i64 => "1.I64",
-                else => unreachable,
-            };
-            const lit2 = switch (self.types.get(scrut_type)) {
-                .u64 => "2.U64",
-                .u8 => "2.U8",
-                .i64 => "-1.I64",
-                else => unreachable,
-            };
+            const term = self.types.get(scrut_type);
+            const lit0 = if (term == .u64) "0.U64" else if (term == .u8) "0.U8" else "0.I64";
+            const lit1 = if (term == .u64) "1.U64" else if (term == .u8) "1.U8" else "1.I64";
+            const lit2 = if (term == .u64) "2.U64" else if (term == .u8) "2.U8" else "-1.I64";
             try self.write("match ");
             try self.writeTypedExpr(scrut_type, ctx, fuel, visible_methods, reader, syms);
             try self.write(" {\n");
@@ -3000,7 +2986,7 @@ fn writeMatchElimExpr(self: *Self, result_type: TypeId, ctx: ExprContext, fuel: 
             try self.write("}");
             return true;
         },
-        else => return false,
+        .i8, .u16, .i16, .u32, .i32, .u128, .i128, .f32, .f64, .dec, .empty_record, .box_type, .dict, .set, .func, .type_var => return false,
     }
 }
 
@@ -3362,10 +3348,8 @@ fn writeWrappedExprError(
     try self.writeIndent(2);
     try self.writeSymbol(tmp);
     try self.write(" = ");
-    switch (kind) {
-        .wrong_type_interpolation => try self.writeWrongTypeInterpolationExpr(ctx, sub_fuel, visible_methods, reader, syms),
-        else => unreachable,
-    }
+    std.debug.assert(kind == .wrong_type_interpolation);
+    try self.writeWrongTypeInterpolationExpr(ctx, sub_fuel, visible_methods, reader, syms);
     try self.write("\n");
     try self.writeIndent(2);
     try self.genExpr(expected, ctx, sub_fuel, visible_methods, reader, syms);
@@ -3427,7 +3411,7 @@ fn writeFieldAccessErrorExpr(
                     }
                 }
             },
-            else => {},
+            .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .empty_record, .list, .try_type, .box_type, .dict, .set, .tuple, .tag_union, .func, .type_var => {},
         }
     }
 
@@ -3442,7 +3426,7 @@ fn writeFieldAccessErrorExpr(
         .bare_optional_access => self.recordTypeError(.bare_optional_access),
         .required_access_of_optional_field => self.recordTypeError(.required_access_of_optional_field),
         .optional_access_of_required_field => self.recordTypeError(.optional_access_of_required_field),
-        else => unreachable,
+        .wrong_type, .unset_of_required_field, .effectful_top_level_value, .self_import, .import_cycle, .undeclared_value, .undeclared_type, .missing_method, .wrong_arity, .missing_or_extra_field, .unknown_nominal_tag, .mutual_top_level_values, .wrong_type_interpolation, .open_row_mismatch => unreachable,
     }
 
     if (!direct) {
@@ -3473,7 +3457,7 @@ fn writeFieldAccessErrorExpr(
             try self.writeParenthesizedExpr(chosen.field_type, ctx, sub_fuel, visible_methods, reader, syms);
             try self.write(")");
         },
-        else => unreachable,
+        .wrong_type, .unset_of_required_field, .effectful_top_level_value, .self_import, .import_cycle, .undeclared_value, .undeclared_type, .missing_method, .wrong_arity, .missing_or_extra_field, .unknown_nominal_tag, .mutual_top_level_values, .wrong_type_interpolation, .open_row_mismatch => unreachable,
     }
 
     if (!direct) {
@@ -3797,7 +3781,7 @@ fn writeDestructurePatternOrError(
                     },
                 }
             },
-            else => {},
+            .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .empty_record, .list, .try_type, .box_type, .dict, .set, .tuple, .tag_union, .func, .type_var => {},
         }
     }
     return Patterns.writeDestructurePattern(&self.types, self.currentOutput(), self.allocator, syms, typ, ctx);

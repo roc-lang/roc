@@ -107,7 +107,7 @@ pub fn writeDestructurePattern(
                 },
             }
         },
-        else => unreachable,
+        .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .list, .try_type, .box_type, .dict, .set, .tag_union, .func, .type_var => unreachable,
     }
 }
 
@@ -197,6 +197,6 @@ pub fn canNestPattern(types: *const TypeTable, ptyp: TypeId) bool {
     return switch (types.get(ptyp)) {
         .tuple, .empty_record => true,
         .record => types.isDestructurable(ptyp),
-        else => false,
+        .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .list, .try_type, .box_type, .dict, .set, .tag_union, .nominal, .func, .type_var => false,
     };
 }

@@ -240,7 +240,7 @@ pub fn writePrimitiveLiteral(
             try output.appendSlice(allocator, vals[reader.intRangeLessThan(usize, 0, vals.len)]);
         },
         .empty_record => try output.appendSlice(allocator, "{}"),
-        else => unreachable,
+        .list, .try_type, .box_type, .dict, .set, .record, .tuple, .tag_union, .nominal, .func, .type_var => unreachable,
     }
 }
 

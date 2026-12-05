@@ -1426,7 +1426,7 @@ test "LIR image preserves the specialized runtime contract and rejects incompati
     header.static_data_value_count = std.math.maxInt(u32);
     try std.testing.expectError(error.InvalidLirImage, viewMappedImageWithAllocator(header, buffer.ptr, buffer.len, .u64, allocator));
     var align_buf: [64]u8 align(16) = @splat(0);
-    try std.testing.expectError(error.InvalidLirImage, sliceFromRef(u64, &align_buf, align_buf.len, .{ .offset = 1, .len = 1 }));
-    const aligned = try sliceFromRef(u64, &align_buf, align_buf.len, .{ .offset = 8, .len = 1 });
+    try std.testing.expectError(error.InvalidLirImage, sliceFromRef(u64, &align_buf, align_buf.len, .{ .offset = 1, .len = 1, .capacity = 1 }));
+    const aligned = try sliceFromRef(u64, &align_buf, align_buf.len, .{ .offset = 8, .len = 1, .capacity = 1 });
     try std.testing.expectEqual(@as(usize, 1), aligned.len);
 }

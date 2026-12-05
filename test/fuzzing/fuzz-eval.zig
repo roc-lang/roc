@@ -1034,7 +1034,7 @@ fn emitValueObservation(
                 }
             }
         },
-        else => {},
+        .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .empty_record, .list, .try_type, .box_type, .dict, .set, .record, .tuple, .tag_union, .nominal, .type_var => {},
     }
 }
 
