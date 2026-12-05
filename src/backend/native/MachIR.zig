@@ -529,6 +529,8 @@ pub const Inst = union(enum) {
     mem_copy: struct { dst: VReg, src: VReg, size_bytes: u32 },
     /// Broadcast a GPR lane scalar into all lanes of `.vec128` `dst`.
     vsplat: struct { dst: VReg, src: VReg, kind: builtins.simd.Kind },
+    /// Pack two `.fp64` scalar registers `(lo, hi)` into `.vec128` `dst` (`f64x2`: lane 0 = `lo`, lane 1 = `hi`).
+    vpack_f64x2: struct { dst: VReg, lo: VReg, hi: VReg },
     /// Construct a `.vec128` from two 64-bit GPR words `(lo, hi)`.
     vfrom_u128: struct { dst: VReg, lo: VReg, hi: VReg },
     /// Extract a `.vec128` into two 64-bit GPR words `(dst_lo, dst_hi)`.
@@ -999,6 +1001,13 @@ pub const Inst = union(enum) {
                 out.uses[0] = i.src;
                 out.use_count = 1;
             },
+            .vpack_f64x2 => |i| {
+                out.defs[0] = i.dst;
+                out.def_count = 1;
+                out.uses[0] = i.lo;
+                out.uses[1] = i.hi;
+                out.use_count = 2;
+            },
             .vfrom_u128 => |i| {
                 out.defs[0] = i.dst;
                 out.def_count = 1;
@@ -1247,6 +1256,7 @@ pub const Inst = union(enum) {
             .vstore128,
             .mem_copy,
             .vsplat,
+            .vpack_f64x2,
             .vfrom_u128,
             .vto_u128,
             .vextract_lane,
@@ -1330,6 +1340,7 @@ pub const Inst = union(enum) {
             .vmov,
             .vconst,
             .vsplat,
+            .vpack_f64x2,
             .vfrom_u128,
             .vto_u128,
             .vextract_lane,
@@ -1468,6 +1479,7 @@ pub const Inst = union(enum) {
             .vmov,
             .vconst,
             .vsplat,
+            .vpack_f64x2,
             .vfrom_u128,
             .vto_u128,
             .vextract_lane,
@@ -1618,6 +1630,7 @@ pub const Inst = union(enum) {
             .vstore128,
             .mem_copy,
             .vsplat,
+            .vpack_f64x2,
             .vfrom_u128,
             .vto_u128,
             .vextract_lane,
@@ -1741,6 +1754,7 @@ pub const Inst = union(enum) {
             .vstore128,
             .mem_copy,
             .vsplat,
+            .vpack_f64x2,
             .vfrom_u128,
             .vto_u128,
             .vextract_lane,
@@ -1760,7 +1774,7 @@ pub const Inst = union(enum) {
         return switch (self) {
             .mul_wrap, .umulh, .umul_trap, .smul_trap, .madd, .msub, .fadd, .fsub, .int_to_float, .float_to_float, .vunop, .vbinop, .vbit_select, .vext_imm, .vshift, .vbitmask, .vsum_lanes => 3,
             .load64, .load_mem, .load_mem_idx, .load_stack, .load_caller_arg, .vload128, .fmul => 4,
-            .store64, .store_mem, .store_mem_idx, .store_stack, .vstore128, .vconst, .vsplat, .vfrom_u128, .vto_u128, .vextract_lane, .float_to_bits, .bits_to_float, .check_narrow, .sabs_trap, .add_wrap128, .sub_wrap128, .cmp128, .load_addr => 2,
+            .store64, .store_mem, .store_mem_idx, .store_stack, .vstore128, .vconst, .vsplat, .vpack_f64x2, .vfrom_u128, .vto_u128, .vextract_lane, .float_to_bits, .bits_to_float, .check_narrow, .sabs_trap, .add_wrap128, .sub_wrap128, .cmp128, .load_addr => 2,
             .call_direct, .call_rc_helper, .call_builtin, .call_runtime_symbol, .call_indirect, .mem_copy, .udiv_trap, .urem_trap, .sdiv_trap, .srem_trap, .udiv_unchecked, .urem_unchecked => 8,
             .fdiv, .fsqrt => 10,
             .const_i64,

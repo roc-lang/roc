@@ -489,6 +489,15 @@ fn schedulePureRegion(region: []MachIR.Inst) void {
                     if (dep) break;
                 }
             }
+            // Keep upper float lane extracts before lane-0 extracts from the same vector so
+            // `src` dies at lane 0 and RegAlloc can coalesce `dst == src` with zero `fmov`s.
+            if (!dep and orig[i] == .vextract_lane and orig[j] == .vextract_lane) {
+                const ei = orig[i].vextract_lane;
+                const ej = orig[j].vextract_lane;
+                if (ei.src == ej.src and ei.kind.isFloat() and ej.kind.isFloat() and ei.lane > 0 and ej.lane == 0) {
+                    dep = true;
+                }
+            }
             if (dep) {
                 pred_mask[j] |= (@as(u64, 1) << @intCast(i));
                 succ_mask[i] |= (@as(u64, 1) << @intCast(j));

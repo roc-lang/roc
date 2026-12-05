@@ -678,6 +678,12 @@ pub fn allocateWithLayout(
                         mov_edges[m.src.index()].add(@intCast(m.dst.index()), b_weight);
                     }
                 },
+                .vextract_lane => |e| {
+                    if (e.kind.isFloat() and e.lane == 0 and e.dst != e.src and e.dst != .none and e.src != .none) {
+                        mov_edges[e.dst.index()].add(@intCast(e.src.index()), b_weight);
+                        mov_edges[e.src.index()].add(@intCast(e.dst.index()), b_weight);
+                    }
+                },
                 .call_direct => |cd| {
                     var ga: usize = 0;
                     var fa: usize = 0;
@@ -902,9 +908,9 @@ pub fn allocateWithLayout(
                 .vstore128,
                 .mem_copy,
                 .vsplat,
+                .vpack_f64x2,
                 .vfrom_u128,
                 .vto_u128,
-                .vextract_lane,
                 .vbitmask,
                 .vsum_lanes,
                 .vunop,
@@ -1200,8 +1206,12 @@ pub fn allocateWithLayout(
                 var best_mov_w: u32 = 0;
                 for (mov_edges[vi].items[0..mov_edges[vi].len]) |edge| {
                     if (edge.weight <= best_mov_w) continue;
-                    if (locations[edge.partner] == .freg) {
-                        const r = locations[edge.partner].freg;
+                    const partner_r: ?u8 = switch (locations[edge.partner]) {
+                        .freg => |r| r,
+                        .vreg => |r| r,
+                        .reg, .spill, .vspill, .unassigned => null,
+                    };
+                    if (partner_r) |r| {
                         const bit = @as(u32, 1) << @intCast(r);
                         if ((abi.fp_allocatable_mask & bit) != 0 and
                             (forbidden & bit) == 0 and
@@ -1269,8 +1279,12 @@ pub fn allocateWithLayout(
                     var best_mov_w: u32 = 0;
                     for (mov_edges[vi].items[0..mov_edges[vi].len]) |edge| {
                         if (edge.weight <= best_mov_w) continue;
-                        if (locations[edge.partner] == .vreg) {
-                            const r = locations[edge.partner].vreg;
+                        const partner_r: ?u8 = switch (locations[edge.partner]) {
+                            .vreg => |r| r,
+                            .freg => |r| r,
+                            .reg, .spill, .vspill, .unassigned => null,
+                        };
+                        if (partner_r) |r| {
                             const bit = @as(u32, 1) << @intCast(r);
                             if ((abi.fp_allocatable_mask & bit) != 0 and
                                 canFitInBucket(fpr_head[r], next_member, intervals, flat_segs.items, iv, segs))

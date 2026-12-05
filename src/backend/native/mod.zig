@@ -8302,6 +8302,590 @@ test "SIMD 64-byte counted byte fill and u8 compare-and-count reduction" {
     }
 }
 
+test "vpack_f64x2, nested loop unroll, disjoint load/store forwarding, and f64x2 SLP vectorization" {
+    const allocator = std.testing.allocator;
+
+    // 1. `vpack_f64x2` + float `vextract_lane` across all 4 ISAs (including x86-64 SSE2 baseline) + AArch64 live execution.
+    {
+        var func = MachIR.Func.init(allocator, .c_abi);
+        defer func.deinit();
+
+        const p_a = try func.newFReg();
+        const p_b = try func.newFReg();
+        try func.params.appendSlice(allocator, &.{ p_a, p_b });
+
+        const entry = try func.newBlock(false);
+        const vp = try func.newVecReg();
+        const vsq = try func.newVecReg();
+        const l0 = try func.newFReg();
+        const l1 = try func.newFReg();
+        const sum = try func.newFReg();
+        try func.appendInst(entry, .{ .vpack_f64x2 = .{ .dst = vp, .lo = p_a, .hi = p_b } });
+        try func.appendInst(entry, .{ .vunop = .{ .op = .fsqrt, .dst = vsq, .src = vp, .kind = .f64x2, .dst_kind = .f64x2 } });
+        try func.appendInst(entry, .{ .vextract_lane = .{ .dst = l1, .src = vsq, .kind = .f64x2, .lane = 1 } });
+        try func.appendInst(entry, .{ .vextract_lane = .{ .dst = l0, .src = vsq, .kind = .f64x2, .lane = 0 } });
+        try func.appendInst(entry, .{ .fadd = .{ .dst = sum, .lhs = l0, .rhs = l1, .is_f32 = false } });
+        func.setTerm(entry, .{ .ret = .{ .values = .{ sum, .none, .none }, .count = 1 } });
+
+        var sched = try Schedule.orderBlocks(allocator, &func);
+        defer sched.deinit(allocator);
+        for ([_]MachIR.NativeIsa{ .aarch64, .aarch64_windows, .x86_64, .x86_64_windows }) |isa| {
+            var plan = try RegAlloc.allocate(allocator, isa, &func, sched.block_order);
+            defer plan.deinit();
+            try RegAllocCertify.certify(isa, &func, &plan);
+            var compiled = try EmitPipeline.compileMachFuncWithOptions(allocator, isa, &func, .{ .run_mach_opt = false });
+            defer compiled.deinit();
+            try std.testing.expect(compiled.code.len > 0);
+            if (isa.isX86_64()) {
+                var compiled_v1 = try EmitPipeline.compileMachFuncWithOptions(allocator, isa, &func, .{ .run_mach_opt = false, .is_baseline_v1 = true });
+                defer compiled_v1.deinit();
+                try std.testing.expect(compiled_v1.code.len > 0);
+            }
+        }
+        if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag != .freestanding) {
+            var compiled = try EmitPipeline.compileMachFuncWithOptions(allocator, .aarch64, &func, .{ .run_mach_opt = false });
+            defer compiled.deinit();
+            var exec_mem = try dev.ExecutableMemory.init(compiled.code);
+            defer exec_mem.deinit();
+            const FnPack = *const fn (f64, f64) callconv(.c) f64;
+            const runPack: FnPack = @ptrCast(@alignCast(exec_mem.entryPtr()));
+            const got = runPack(9.0, 25.0);
+            try std.testing.expectEqual(@as(u64, @bitCast(@as(f64, 8.0))), @as(u64, @bitCast(got)));
+            const got2 = runPack(2.25, 6.25);
+            try std.testing.expectEqual(@as(u64, @bitCast(@as(f64, 4.0))), @as(u64, @bitCast(got2)));
+        }
+    }
+
+    // 2. 5-body triangular nest (`i in 0..5, j in i+1..5`, 10 pairs -> unrolled + forwarded + 5 f64x2 SLP pairs!).
+    {
+        var func = MachIR.Func.init(allocator, .c_abi);
+        defer func.deinit();
+
+        const p_x = func.newVReg();
+        const p_m = func.newVReg();
+        try func.params.appendSlice(allocator, &.{ p_x, p_m });
+
+        const entry = try func.newBlock(false);
+        const oh = try func.newBlock(false);
+        const ib = try func.newBlock(false);
+        const ol = try func.newBlock(false);
+        const exit_blk = try func.newBlock(false);
+
+        const iv_out = func.newVReg();
+        const iv_in = func.newVReg();
+        const acc = try func.newFReg();
+        const xi = try func.newFReg();
+        const mi = try func.newFReg();
+        const xj = try func.newFReg();
+        const mj = try func.newFReg();
+        const dx = try func.newFReg();
+        const d2 = try func.newFReg();
+        const dist = try func.newFReg();
+        const prod = try func.newFReg();
+        const term = try func.newFReg();
+
+        try func.appendInst(entry, .{ .const_i64 = .{ .dst = iv_out, .value = 0 } });
+        try func.appendInst(entry, .{ .const_f64 = .{ .dst = acc, .bits = @bitCast(@as(f64, 0.0)) } });
+        func.setTerm(entry, .{ .jump = oh });
+
+        try func.appendInst(oh, .{ .load_mem_idx = .{ .dst = xi, .base = p_x, .index = iv_out, .scale = 3, .kind = .f64 } });
+        try func.appendInst(oh, .{ .load_mem_idx = .{ .dst = mi, .base = p_m, .index = iv_out, .scale = 3, .kind = .f64 } });
+        try func.appendInst(oh, .{ .add_imm = .{ .dst = iv_in, .lhs = iv_out, .imm = 1 } });
+        func.setTerm(oh, .{ .branch_cmp_imm = .{ .cond = .lt_u, .lhs = iv_in, .imm = 5, .if_true = ib, .if_false = ol } });
+
+        try func.appendInst(ib, .{ .load_mem_idx = .{ .dst = xj, .base = p_x, .index = iv_in, .scale = 3, .kind = .f64 } });
+        try func.appendInst(ib, .{ .load_mem_idx = .{ .dst = mj, .base = p_m, .index = iv_in, .scale = 3, .kind = .f64 } });
+        try func.appendInst(ib, .{ .fsub = .{ .dst = dx, .lhs = xi, .rhs = xj, .is_f32 = false } });
+        try func.appendInst(ib, .{ .fmul = .{ .dst = d2, .lhs = dx, .rhs = dx, .is_f32 = false } });
+        try func.appendInst(ib, .{ .fsqrt = .{ .dst = dist, .src = d2, .is_f32 = false } });
+        try func.appendInst(ib, .{ .fmul = .{ .dst = prod, .lhs = mi, .rhs = mj, .is_f32 = false } });
+        try func.appendInst(ib, .{ .fdiv = .{ .dst = term, .lhs = prod, .rhs = dist, .is_f32 = false } });
+        try func.appendInst(ib, .{ .fadd = .{ .dst = acc, .lhs = acc, .rhs = term, .is_f32 = false } });
+        try func.appendInst(ib, .{ .add_imm = .{ .dst = iv_in, .lhs = iv_in, .imm = 1 } });
+        func.setTerm(ib, .{ .branch_cmp_imm = .{ .cond = .lt_u, .lhs = iv_in, .imm = 5, .if_true = ib, .if_false = ol } });
+
+        try func.appendInst(ol, .{ .add_imm = .{ .dst = iv_out, .lhs = iv_out, .imm = 1 } });
+        func.setTerm(ol, .{ .branch_cmp_imm = .{ .cond = .lt_u, .lhs = iv_out, .imm = 5, .if_true = oh, .if_false = exit_blk } });
+
+        func.setTerm(exit_blk, .{ .ret = .{ .values = .{ acc, .none, .none }, .count = 1 } });
+
+        try MachOpt.optimize(allocator, &func);
+
+        var vfsqrt_count: usize = 0;
+        var vfdiv_count: usize = 0;
+        var scalar_fdiv_count: usize = 0;
+        var load_mem_count: usize = 0;
+        for (func.blocks.items) |blk| {
+            for (blk.insts.items) |inst| {
+                if (inst == .vunop and inst.vunop.op == .fsqrt) vfsqrt_count += 1;
+                if (inst == .vbinop and inst.vbinop.op == .fdiv) vfdiv_count += 1;
+                if (inst == .fdiv) scalar_fdiv_count += 1;
+                if (inst == .load_mem) load_mem_count += 1;
+            }
+        }
+        // 10 pairs -> 5 f64x2 vector fsqrt + 5 f64x2 vector fdiv, 0 scalar fdiv, and only 10 forwarded loads (5 x + 5 m)!
+        try std.testing.expectEqual(@as(usize, 5), vfsqrt_count);
+        try std.testing.expectEqual(@as(usize, 5), vfdiv_count);
+        try std.testing.expectEqual(@as(usize, 0), scalar_fdiv_count);
+        try std.testing.expectEqual(@as(usize, 10), load_mem_count);
+
+        var sched = try Schedule.orderBlocks(allocator, &func);
+        defer sched.deinit(allocator);
+        for ([_]MachIR.NativeIsa{ .aarch64, .aarch64_windows, .x86_64, .x86_64_windows }) |isa| {
+            var plan = try RegAlloc.allocate(allocator, isa, &func, sched.block_order);
+            defer plan.deinit();
+            try RegAllocCertify.certify(isa, &func, &plan);
+            var compiled = try EmitPipeline.compileMachFuncWithOptions(allocator, isa, &func, .{ .run_mach_opt = false });
+            defer compiled.deinit();
+            try std.testing.expect(compiled.code.len > 0);
+            if (isa.isX86_64()) {
+                var compiled_v1 = try EmitPipeline.compileMachFuncWithOptions(allocator, isa, &func, .{ .run_mach_opt = false, .is_baseline_v1 = true });
+                defer compiled_v1.deinit();
+                try std.testing.expect(compiled_v1.code.len > 0);
+            }
+        }
+        if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag != .freestanding) {
+            var compiled = try EmitPipeline.compileMachFuncWithOptions(allocator, .aarch64, &func, .{ .run_mach_opt = false });
+            defer compiled.deinit();
+            var exec_mem = try dev.ExecutableMemory.init(compiled.code);
+            defer exec_mem.deinit();
+            const FnTri = *const fn ([*]const f64, [*]const f64) callconv(.c) f64;
+            const runTri: FnTri = @ptrCast(@alignCast(exec_mem.entryPtr()));
+            const xs = [_]f64{ 0.0, 1.5, 4.25, 9.75, 16.5 };
+            const ms = [_]f64{ 39.4, 0.037, 0.011, 0.0017, 0.0020 };
+            var expected: f64 = 0.0;
+            for (0..5) |i| {
+                for (i + 1..5) |j| {
+                    const d = xs[i] - xs[j];
+                    expected += (ms[i] * ms[j]) / @sqrt(d * d);
+                }
+            }
+            const got = runTri(&xs, &ms);
+            // Bit-exact IEEE-754 identity!
+            try std.testing.expectEqual(@as(u64, @bitCast(expected)), @as(u64, @bitCast(got)));
+        }
+    }
+
+    // 3. Negative regression: dependent `fdiv` chain (`r1` depends on `r0`) MUST NOT SLP-vectorize.
+    {
+        var func = MachIR.Func.init(allocator, .c_abi);
+        defer func.deinit();
+
+        const p_a = try func.newFReg();
+        const p_b = try func.newFReg();
+        try func.params.appendSlice(allocator, &.{ p_a, p_b });
+
+        const entry = try func.newBlock(false);
+        const s0 = try func.newFReg();
+        const d0 = try func.newFReg();
+        const s1 = try func.newFReg();
+        const d1 = try func.newFReg();
+        try func.appendInst(entry, .{ .fsqrt = .{ .dst = s0, .src = p_a, .is_f32 = false } });
+        try func.appendInst(entry, .{ .fdiv = .{ .dst = d0, .lhs = p_b, .rhs = s0, .is_f32 = false } });
+        try func.appendInst(entry, .{ .fsqrt = .{ .dst = s1, .src = d0, .is_f32 = false } });
+        try func.appendInst(entry, .{ .fdiv = .{ .dst = d1, .lhs = p_b, .rhs = s1, .is_f32 = false } });
+        func.setTerm(entry, .{ .ret = .{ .values = .{ d1, .none, .none }, .count = 1 } });
+
+        try MachOpt.optimize(allocator, &func);
+
+        for (func.blocks.items) |blk| {
+            for (blk.insts.items) |inst| {
+                try std.testing.expect(inst != .vbinop);
+                try std.testing.expect(inst != .vunop);
+            }
+        }
+    }
+
+    // 4. Negative regression: aliasing unknown parameter bases MUST NOT forward across unknown stores.
+    {
+        var func = MachIR.Func.init(allocator, .c_abi);
+        defer func.deinit();
+
+        const p_a = func.newVReg();
+        const p_b = func.newVReg();
+        const p_v = try func.newFReg();
+        try func.params.appendSlice(allocator, &.{ p_a, p_b, p_v });
+
+        const entry = try func.newBlock(false);
+        const l0 = try func.newFReg();
+        const l1 = try func.newFReg();
+        const sum = try func.newFReg();
+        // `p_a` and `p_b` may alias! Storing to `p_b[0]` MUST invalidate cached `p_a[0]`.
+        try func.appendInst(entry, .{ .load_mem = .{ .dst = l0, .base = p_a, .offset_bytes = 0, .kind = .f64 } });
+        try func.appendInst(entry, .{ .store_mem = .{ .base = p_b, .offset_bytes = 0, .value = p_v, .kind = .f64 } });
+        try func.appendInst(entry, .{ .load_mem = .{ .dst = l1, .base = p_a, .offset_bytes = 0, .kind = .f64 } });
+        try func.appendInst(entry, .{ .store_mem = .{ .base = p_b, .offset_bytes = 8, .value = p_v, .kind = .f64 } });
+        try func.appendInst(entry, .{ .fadd = .{ .dst = sum, .lhs = l0, .rhs = l1, .is_f32 = false } });
+        func.setTerm(entry, .{ .ret = .{ .values = .{ sum, .none, .none }, .count = 1 } });
+
+        try MachOpt.optimize(allocator, &func);
+
+        var load_cnt: usize = 0;
+        for (func.blocks.items) |blk| {
+            for (blk.insts.items) |inst| {
+                if (inst == .load_mem) load_cnt += 1;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 2), load_cnt);
+
+        if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag != .freestanding) {
+            var compiled = try EmitPipeline.compileMachFuncWithOptions(allocator, .aarch64, &func, .{ .run_mach_opt = false });
+            defer compiled.deinit();
+            var exec_mem = try dev.ExecutableMemory.init(compiled.code);
+            defer exec_mem.deinit();
+            const FnAlias = *const fn ([*]f64, [*]f64, f64) callconv(.c) f64;
+            const runAlias: FnAlias = @ptrCast(@alignCast(exec_mem.entryPtr()));
+            var buf = [_]f64{ 10.0, 0.0 };
+            // Pass same buffer as both `p_a` and `p_b`: must compute 10.0 + 3.5 = 13.5, NOT 20.0!
+            try std.testing.expectEqual(@as(u64, @bitCast(@as(f64, 13.5))), @as(u64, @bitCast(runAlias(&buf, &buf, 3.5))));
+        }
+    }
+
+    // 5. Rectangular unguarded nest (`i in 0..3, j in 0..4`) unrolls cleanly, while `iv_out = 1` does NOT unroll.
+    {
+        for ([_]i64{ 0, 1 }) |init_i| {
+            var func = MachIR.Func.init(allocator, .c_abi);
+            defer func.deinit();
+
+            const p_arr = func.newVReg();
+            try func.params.append(allocator, p_arr);
+
+            const entry = try func.newBlock(false);
+            const oh = try func.newBlock(false);
+            const ib = try func.newBlock(false);
+            const ol = try func.newBlock(false);
+            const exit_blk = try func.newBlock(false);
+
+            const iv_o = func.newVReg();
+            const iv_i = func.newVReg();
+            const acc = func.newVReg();
+            const vi = func.newVReg();
+            const vj = func.newVReg();
+            const prod = func.newVReg();
+
+            try func.appendInst(entry, .{ .const_i64 = .{ .dst = iv_o, .value = init_i } });
+            try func.appendInst(entry, .{ .const_i64 = .{ .dst = acc, .value = 0 } });
+            func.setTerm(entry, .{ .jump = oh });
+
+            try func.appendInst(oh, .{ .load_mem_idx = .{ .dst = vi, .base = p_arr, .index = iv_o, .scale = 3, .kind = .u64 } });
+            try func.appendInst(oh, .{ .const_i64 = .{ .dst = iv_i, .value = 0 } });
+            func.setTerm(oh, .{ .jump = ib });
+
+            try func.appendInst(ib, .{ .load_mem_idx = .{ .dst = vj, .base = p_arr, .index = iv_i, .scale = 3, .kind = .u64 } });
+            try func.appendInst(ib, .{ .mul_wrap = .{ .dst = prod, .lhs = vi, .rhs = vj } });
+            try func.appendInst(ib, .{ .add_wrap = .{ .dst = acc, .lhs = acc, .rhs = prod } });
+            try func.appendInst(ib, .{ .add_imm = .{ .dst = iv_i, .lhs = iv_i, .imm = 1 } });
+            func.setTerm(ib, .{ .branch_cmp_imm = .{ .cond = .lt_u, .lhs = iv_i, .imm = 4, .if_true = ib, .if_false = ol } });
+
+            try func.appendInst(ol, .{ .add_imm = .{ .dst = iv_o, .lhs = iv_o, .imm = 1 } });
+            func.setTerm(ol, .{ .branch_cmp_imm = .{ .cond = .lt_u, .lhs = iv_o, .imm = 3, .if_true = oh, .if_false = exit_blk } });
+
+            func.setTerm(exit_blk, .{ .ret = .{ .values = .{ acc, .none, .none }, .count = 1 } });
+
+            try MachOpt.optimize(allocator, &func);
+
+            var has_idx_load = false;
+            for (func.blocks.items) |blk| {
+                for (blk.insts.items) |inst| {
+                    if (inst == .load_mem_idx) has_idx_load = true;
+                }
+            }
+            if (init_i == 0) {
+                try std.testing.expect(!has_idx_load);
+            } else {
+                try std.testing.expect(has_idx_load);
+            }
+
+            if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag != .freestanding) {
+                var compiled = try EmitPipeline.compileMachFuncWithOptions(allocator, .aarch64, &func, .{ .run_mach_opt = false });
+                defer compiled.deinit();
+                var exec_mem = try dev.ExecutableMemory.init(compiled.code);
+                defer exec_mem.deinit();
+                const FnRect = *const fn ([*]const u64) callconv(.c) u64;
+                const runRect: FnRect = @ptrCast(@alignCast(exec_mem.entryPtr()));
+                const arr = [_]u64{ 2, 3, 5, 7 };
+                // init_i=0: (2+3+5)*(2+3+5+7) = 10*17 = 170; init_i=1: (3+5)*17 = 136
+                const expected: u64 = if (init_i == 0) 170 else 136;
+                try std.testing.expectEqual(expected, runRect(&arr));
+            }
+        }
+    }
+
+    // 6. Fresh `allocate_with_refcount` provenance across a loop-carried `mov` join-param enables
+    //    disjoint load forwarding + dead-store elimination; `store_stack` invalidates `stack_addr` caches.
+    {
+        var func = MachIR.Func.init(allocator, .c_abi);
+        defer func.deinit();
+
+        const p_n = func.newVReg();
+        const p_v1 = try func.newFReg();
+        const p_v2 = try func.newFReg();
+        try func.params.appendSlice(allocator, &.{ p_n, p_v1, p_v2 });
+
+        const entry = try func.newBlock(false);
+        const loop = try func.newBlock(false);
+        const exit_blk = try func.newBlock(false);
+
+        const sz = func.newVReg();
+        const al = func.newVReg();
+        const raw_a = func.newVReg();
+        const raw_b = func.newVReg();
+        const pa = func.newVReg();
+        const pb = func.newVReg();
+        const iv = func.newVReg();
+        const acc = try func.newFReg();
+        const r_a = try func.newFReg();
+        const s1 = try func.newFReg();
+        const s2 = try func.newFReg();
+
+        try func.appendInst(entry, .{ .const_i64 = .{ .dst = sz, .value = 16 } });
+        try func.appendInst(entry, .{ .const_i64 = .{ .dst = al, .value = 8 } });
+        var alloc_args: [16]MachIR.VReg = @splat(.none);
+        alloc_args[0] = sz;
+        alloc_args[1] = al;
+        try func.appendInst(entry, .{ .call_builtin = .{
+            .builtin_fn = .allocate_with_refcount,
+            .args = alloc_args,
+            .arg_count = 2,
+            .rets = .{ raw_a, .none },
+            .ret_count = 1,
+        } });
+        try func.appendInst(entry, .{ .call_builtin = .{
+            .builtin_fn = .allocate_with_refcount,
+            .args = alloc_args,
+            .arg_count = 2,
+            .rets = .{ raw_b, .none },
+            .ret_count = 1,
+        } });
+        try func.appendInst(entry, .{ .mov = .{ .dst = pa, .src = raw_a } });
+        try func.appendInst(entry, .{ .mov = .{ .dst = pb, .src = raw_b } });
+        try func.appendInst(entry, .{ .const_i64 = .{ .dst = iv, .value = 0 } });
+        try func.appendInst(entry, .{ .const_f64 = .{ .dst = acc, .bits = @bitCast(@as(f64, 0.0)) } });
+        func.setTerm(entry, .{ .jump = loop });
+
+        // Inside `loop`, `pa` and `pb` are loop-carried `mov` join-params (`dc == 2`) from disjoint fresh allocs.
+        // Store 1 to `pa[0]` is overwritten by Store 2 across a disjoint store to `pb[0]` -> Store 1 is dead,
+        // and the load from `pa[0]` forwards `p_v1` directly without touching memory!
+        try func.appendInst(loop, .{ .store_mem = .{ .base = pa, .offset_bytes = 0, .value = p_v1, .kind = .f64 } });
+        try func.appendInst(loop, .{ .store_mem = .{ .base = pb, .offset_bytes = 0, .value = p_v2, .kind = .f64 } });
+        try func.appendInst(loop, .{ .load_mem = .{ .dst = r_a, .base = pa, .offset_bytes = 0, .kind = .f64 } });
+        try func.appendInst(loop, .{ .fadd = .{ .dst = s1, .lhs = r_a, .rhs = p_v2, .is_f32 = false } });
+        try func.appendInst(loop, .{ .store_mem = .{ .base = pa, .offset_bytes = 0, .value = s1, .kind = .f64 } });
+        try func.appendInst(loop, .{ .fadd = .{ .dst = s2, .lhs = acc, .rhs = s1, .is_f32 = false } });
+        try func.appendInst(loop, .{ .fmov = .{ .dst = acc, .src = s2 } });
+        try func.appendInst(loop, .{ .mov = .{ .dst = pa, .src = pa } });
+        try func.appendInst(loop, .{ .mov = .{ .dst = pb, .src = pb } });
+        try func.appendInst(loop, .{ .add_imm = .{ .dst = iv, .lhs = iv, .imm = 1 } });
+        func.setTerm(loop, .{ .branch_cmp = .{ .cond = .lt_u, .lhs = iv, .rhs = p_n, .if_true = loop, .if_false = exit_blk } });
+
+        func.setTerm(exit_blk, .{ .ret = .{ .values = .{ acc, .none, .none }, .count = 1 } });
+
+        try MachOpt.optimize(allocator, &func);
+
+        var loop_loads: usize = 0;
+        var loop_stores: usize = 0;
+        for (func.blocks.items[loop.index()].insts.items) |inst| {
+            if (inst == .load_mem) loop_loads += 1;
+            if (inst == .store_mem) loop_stores += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 0), loop_loads);
+        try std.testing.expectEqual(@as(usize, 2), loop_stores);
+    }
+
+    // 7. `store_stack` MUST invalidate cached `load_mem` from a `stack_addr` base (alloc_id == 0).
+    {
+        var func = MachIR.Func.init(allocator, .c_abi);
+        defer func.deinit();
+
+        const p_v1 = try func.newFReg();
+        const p_v2 = try func.newFReg();
+        try func.params.appendSlice(allocator, &.{ p_v1, p_v2 });
+        const slot = try func.allocStackSlot(16, 8);
+
+        const entry = try func.newBlock(false);
+        const sa = func.newVReg();
+        const l0 = try func.newFReg();
+        const l1 = try func.newFReg();
+        const sum = try func.newFReg();
+        try func.appendInst(entry, .{ .stack_addr = .{ .dst = sa, .slot_offset = slot } });
+        try func.appendInst(entry, .{ .store_mem = .{ .base = sa, .offset_bytes = 0, .value = p_v1, .kind = .f64 } });
+        try func.appendInst(entry, .{ .load_mem = .{ .dst = l0, .base = sa, .offset_bytes = 0, .kind = .f64 } });
+        try func.appendInst(entry, .{ .store_stack = .{ .slot_offset = slot, .value = p_v2, .kind = .f64 } });
+        try func.appendInst(entry, .{ .load_mem = .{ .dst = l1, .base = sa, .offset_bytes = 0, .kind = .f64 } });
+        try func.appendInst(entry, .{ .fadd = .{ .dst = sum, .lhs = l0, .rhs = l1, .is_f32 = false } });
+        func.setTerm(entry, .{ .ret = .{ .values = .{ sum, .none, .none }, .count = 1 } });
+
+        try MachOpt.optimize(allocator, &func);
+
+        if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag != .freestanding) {
+            var compiled = try EmitPipeline.compileMachFuncWithOptions(allocator, .aarch64, &func, .{ .run_mach_opt = false });
+            defer compiled.deinit();
+            var exec_mem = try dev.ExecutableMemory.init(compiled.code);
+            defer exec_mem.deinit();
+            const FnStk = *const fn (f64, f64) callconv(.c) f64;
+            const runStk: FnStk = @ptrCast(@alignCast(exec_mem.entryPtr()));
+            try std.testing.expectEqual(@as(u64, @bitCast(@as(f64, 14.5))), @as(u64, @bitCast(runStk(10.0, 4.5))));
+        }
+    }
+
+    // 8. x86-64 SSE2 `x64VPackF64x2` when `dst == hi and dst != lo` emits a safe temp-guarded sequence
+    //    (never clobbering `hi` before `UNPCKLPD`), and `Schedule` keeps float `vextract_lane(lane=1)`
+    //    before `vextract_lane(lane=0)` so RegAlloc coalesces `lane=0` dst with `src`.
+    {
+        var bytes = std.ArrayList(u8).empty;
+        defer bytes.deinit(allocator);
+        var temps: SimdEmit.X64TempVecs = .{
+            .buf = &bytes,
+            .allocator = allocator,
+            .scratch_disp = -32,
+            .scratch_regs = .{ 14, 15 },
+            .protected_mask = (@as(u32, 1) << 0) | (@as(u32, 1) << 1),
+        };
+        try SimdEmit.x64VPackF64x2(&bytes, allocator, true, 1, 0, 1, &temps);
+        try temps.releaseAll();
+        // Expect 3 SSE2 instructions (MOVAPD tmp, xmm1; MOVAPD xmm1, xmm0; UNPCKLPD xmm1, tmp) -> >= 12 bytes.
+        try std.testing.expect(bytes.items.len >= 12);
+
+        var func = MachIR.Func.init(allocator, .c_abi);
+        defer func.deinit();
+        const p_a = try func.newFReg();
+        const p_b = try func.newFReg();
+        try func.params.appendSlice(allocator, &.{ p_a, p_b });
+        const entry = try func.newBlock(false);
+        const vp = try func.newVecReg();
+        const vsq = try func.newVecReg();
+        const l1 = try func.newFReg();
+        const l0 = try func.newFReg();
+        const t0 = try func.newFReg();
+        const t1 = try func.newFReg();
+        try func.appendInst(entry, .{ .vpack_f64x2 = .{ .dst = vp, .lo = p_a, .hi = p_b } });
+        try func.appendInst(entry, .{ .vunop = .{ .op = .fsqrt, .dst = vsq, .src = vp, .kind = .f64x2, .dst_kind = .f64x2 } });
+        try func.appendInst(entry, .{ .vextract_lane = .{ .dst = l1, .src = vsq, .kind = .f64x2, .lane = 1 } });
+        try func.appendInst(entry, .{ .vextract_lane = .{ .dst = l0, .src = vsq, .kind = .f64x2, .lane = 0 } });
+        // Give `l0` a longer consumer chain than `l1` so height-based scheduling would flip them without our constraint.
+        try func.appendInst(entry, .{ .fmul = .{ .dst = t0, .lhs = l0, .rhs = l0, .is_f32 = false } });
+        try func.appendInst(entry, .{ .fadd = .{ .dst = t1, .lhs = t0, .rhs = l1, .is_f32 = false } });
+        func.setTerm(entry, .{ .ret = .{ .values = .{ t1, .none, .none }, .count = 1 } });
+
+        var sched = try Schedule.orderBlocks(allocator, &func);
+        defer sched.deinit(allocator);
+        Schedule.scheduleInstructions(&func, sched.block_order);
+        var pos_l1: usize = 0;
+        var pos_l0: usize = 0;
+        for (func.blocks.items[entry.index()].insts.items, 0..) |inst, ii| {
+            if (inst == .vextract_lane and inst.vextract_lane.lane == 1) pos_l1 = ii;
+            if (inst == .vextract_lane and inst.vextract_lane.lane == 0) pos_l0 = ii;
+        }
+        try std.testing.expect(pos_l1 < pos_l0);
+
+        var plan = try RegAlloc.allocate(allocator, .aarch64, &func, sched.block_order);
+        defer plan.deinit();
+        try RegAllocCertify.certify(.aarch64, &func, &plan);
+        // `vsq` dies at `l0`, so RegAlloc coalesces `l0` onto the exact same physical FP register as `vsq`!
+        try std.testing.expectEqual(plan.locationOf(vsq).vreg, plan.locationOf(l0).freg);
+    }
+
+    // 9. Adversarial regressions for `forwardDisjointConstantOffsets` and `slpVectorizeF64Pairs`:
+    //    (a) Self-overwriting pointer load `p = load_mem [p + 0]` MUST NOT poison cache (`p->next->next`).
+    //    (b) Narrow `.i8` store-to-load MUST NOT bypass truncation + sign-extension (`0x00FF -> -1`).
+    //    (c) Multi-def leaf redefined between `max_p` and `first_ext_use` MUST NOT SLP-sink across redef.
+    {
+        // (a) Linked-list pointer chasing `p = [p+0]; q = [p+0]`.
+        var f_ptr = MachIR.Func.init(allocator, .c_abi);
+        defer f_ptr.deinit();
+        const p_head = f_ptr.newVReg();
+        try f_ptr.params.append(allocator, p_head);
+        const b0 = try f_ptr.newBlock(false);
+        const p = f_ptr.newVReg();
+        const q = f_ptr.newVReg();
+        const r = f_ptr.newVReg();
+        const s = f_ptr.newVReg();
+        try f_ptr.appendInst(b0, .{ .mov = .{ .dst = p, .src = p_head } });
+        try f_ptr.appendInst(b0, .{ .load_mem = .{ .dst = p, .base = p, .offset_bytes = 0, .kind = .u64 } });
+        try f_ptr.appendInst(b0, .{ .load_mem = .{ .dst = q, .base = p, .offset_bytes = 0, .kind = .u64 } });
+        try f_ptr.appendInst(b0, .{ .load_mem = .{ .dst = r, .base = q, .offset_bytes = 0, .kind = .u64 } });
+        try f_ptr.appendInst(b0, .{ .load_mem = .{ .dst = s, .base = r, .offset_bytes = 0, .kind = .u64 } });
+        f_ptr.setTerm(b0, .{ .ret = .{ .values = .{ s, .none, .none }, .count = 1 } });
+        try MachOpt.optimize(allocator, &f_ptr);
+
+        if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag != .freestanding) {
+            var compiled = try EmitPipeline.compileMachFuncWithOptions(allocator, .aarch64, &f_ptr, .{ .run_mach_opt = false });
+            defer compiled.deinit();
+            var exec_mem = try dev.ExecutableMemory.init(compiled.code);
+            defer exec_mem.deinit();
+            const FnChase = *const fn (usize) callconv(.c) u64;
+            const runChase: FnChase = @ptrCast(@alignCast(exec_mem.entryPtr()));
+            var n4: u64 = 0xCAFE_BABE;
+            var n3: usize = @intFromPtr(&n4);
+            var n2: usize = @intFromPtr(&n3);
+            var n1: usize = @intFromPtr(&n2);
+            try std.testing.expectEqual(@as(u64, 0xCAFE_BABE), runChase(@intFromPtr(&n1)));
+        }
+
+        // (b) Narrow `.i8` store of `0x00FF` followed by `.i8` load MUST sign-extend to `-1`.
+        var f_i8 = MachIR.Func.init(allocator, .c_abi);
+        defer f_i8.deinit();
+        const p_buf = f_i8.newVReg();
+        const p_val = f_i8.newVReg();
+        try f_i8.params.appendSlice(allocator, &.{ p_buf, p_val });
+        const bi0 = try f_i8.newBlock(false);
+        const v1 = f_i8.newVReg();
+        const v2 = f_i8.newVReg();
+        const sum_i8 = f_i8.newVReg();
+        try f_i8.appendInst(bi0, .{ .store_mem = .{ .base = p_buf, .offset_bytes = 0, .value = p_val, .kind = .i8 } });
+        try f_i8.appendInst(bi0, .{ .load_mem = .{ .dst = v1, .base = p_buf, .offset_bytes = 0, .kind = .i8 } });
+        try f_i8.appendInst(bi0, .{ .store_mem = .{ .base = p_buf, .offset_bytes = 1, .value = p_val, .kind = .i8 } });
+        try f_i8.appendInst(bi0, .{ .load_mem = .{ .dst = v2, .base = p_buf, .offset_bytes = 1, .kind = .i8 } });
+        try f_i8.appendInst(bi0, .{ .add_wrap = .{ .dst = sum_i8, .lhs = v1, .rhs = v2 } });
+        f_i8.setTerm(bi0, .{ .ret = .{ .values = .{ sum_i8, .none, .none }, .count = 1 } });
+        try MachOpt.optimize(allocator, &f_i8);
+
+        if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag != .freestanding) {
+            var compiled = try EmitPipeline.compileMachFuncWithOptions(allocator, .aarch64, &f_i8, .{ .run_mach_opt = false });
+            defer compiled.deinit();
+            var exec_mem = try dev.ExecutableMemory.init(compiled.code);
+            defer exec_mem.deinit();
+            const FnI8 = *const fn ([*]u8, u64) callconv(.c) i64;
+            const runI8: FnI8 = @ptrCast(@alignCast(exec_mem.entryPtr()));
+            var mem = [_]u8{ 0, 0, 0, 0 };
+            try std.testing.expectEqual(@as(i64, -2), runI8(&mem, 0x00FF));
+        }
+
+        // (c) Multi-def leaf `x` overwritten between `max_p` and `first_ext_use` MUST NOT SLP-sink across overwrite.
+        var f_sink = MachIR.Func.init(allocator, .c_abi);
+        defer f_sink.deinit();
+        const p_x = try f_sink.newFReg();
+        const p_y = try f_sink.newFReg();
+        const p_z = try f_sink.newFReg();
+        try f_sink.params.appendSlice(allocator, &.{ p_x, p_y, p_z });
+        const bs0 = try f_sink.newBlock(false);
+        const bs1 = try f_sink.newBlock(false);
+        const x_m = try f_sink.newFReg();
+        const s0 = try f_sink.newFReg();
+        const s1 = try f_sink.newFReg();
+        const res = try f_sink.newFReg();
+        try f_sink.appendInst(bs0, .{ .fmov = .{ .dst = x_m, .src = p_x } });
+        f_sink.setTerm(bs0, .{ .jump = bs1 });
+        try f_sink.appendInst(bs1, .{ .fsqrt = .{ .dst = s0, .src = x_m, .is_f32 = false } });
+        try f_sink.appendInst(bs1, .{ .fsqrt = .{ .dst = s1, .src = p_y, .is_f32 = false } });
+        try f_sink.appendInst(bs1, .{ .fmov = .{ .dst = x_m, .src = p_z } });
+        try f_sink.appendInst(bs1, .{ .fadd = .{ .dst = res, .lhs = s0, .rhs = s1, .is_f32 = false } });
+        f_sink.setTerm(bs1, .{ .ret = .{ .values = .{ res, .none, .none }, .count = 1 } });
+        try MachOpt.optimize(allocator, &f_sink);
+
+        if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag != .freestanding) {
+            var compiled = try EmitPipeline.compileMachFuncWithOptions(allocator, .aarch64, &f_sink, .{ .run_mach_opt = false });
+            defer compiled.deinit();
+            var exec_mem = try dev.ExecutableMemory.init(compiled.code);
+            defer exec_mem.deinit();
+            const FnSink = *const fn (f64, f64, f64) callconv(.c) f64;
+            const runSink: FnSink = @ptrCast(@alignCast(exec_mem.entryPtr()));
+            // Must compute sqrt(9.0) + sqrt(16.0) = 7.0, NOT sqrt(100.0) + sqrt(16.0) = 14.0!
+            try std.testing.expectEqual(@as(u64, @bitCast(@as(f64, 7.0))), @as(u64, @bitCast(runSink(9.0, 16.0, 100.0))));
+        }
+    }
+}
+
 test "native backend tests" {
     _ = @import("fuzz_test.zig");
     std.testing.refAllDecls(MachIR);

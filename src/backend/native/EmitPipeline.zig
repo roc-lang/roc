@@ -2081,8 +2081,8 @@ fn emitAArch64(
     const loadVec = struct {
         fn regBit(p: *const RegAlloc.Plan, vr: MachIR.VReg) u32 {
             return switch (p.locationOf(vr)) {
-                .vreg => |r| @as(u32, 1) << @intCast(r),
-                .reg, .freg, .spill, .vspill, .unassigned => 0,
+                .vreg, .freg => |r| @as(u32, 1) << @intCast(r),
+                .reg, .spill, .vspill, .unassigned => 0,
             };
         }
         fn loadWithTemps(b: *std.ArrayList(u8), alloc: Allocator, p: *const RegAlloc.Plan, vr: MachIR.VReg, temps: *SimdEmit.A64TempVecs, vbase: u32, addr_sc: u5) Allocator.Error!u5 {
@@ -4554,6 +4554,22 @@ fn emitAArch64(
                     }
                     try temps.releaseAll();
                 },
+                .vpack_f64x2 => |i| {
+                    var temps: SimdEmit.A64TempVecs = .{
+                        .buf = &buf,
+                        .allocator = allocator,
+                        .scratch_base = simd_scratch_base,
+                        .addr_scratch = ip1,
+                        .protected_mask = loadVec.regBit(plan, i.dst),
+                    };
+                    const lor = try loadFReg.load(&buf, allocator, plan, i.lo, fp_ip0, spill_base_slots);
+                    const hir = try loadFReg.load(&buf, allocator, plan, i.hi, fp_ip1, spill_base_slots);
+                    temps.protected_mask |= (@as(u32, 1) << lor) | (@as(u32, 1) << hir);
+                    const dr = try loadVec.dstWithTemps(plan, i.dst, &temps);
+                    try SimdEmit.a64VPackF64x2(&buf, allocator, dr, lor, hir);
+                    try loadVec.commit(&buf, allocator, plan, i.dst, dr, vec_spill_base, ip1);
+                    try temps.releaseAll();
+                },
                 .vfrom_u128 => |i| {
                     var temps: SimdEmit.A64TempVecs = .{
                         .buf = &buf,
@@ -4591,12 +4607,18 @@ fn emitAArch64(
                         .allocator = allocator,
                         .scratch_base = simd_scratch_base,
                         .addr_scratch = ip1,
-                        .protected_mask = loadVec.regBit(plan, i.src),
+                        .protected_mask = loadVec.regBit(plan, i.src) | (if (i.kind.isFloat()) loadVec.regBit(plan, i.dst) else 0),
                     };
                     const sr = try loadVec.loadWithTemps(&buf, allocator, plan, i.src, &temps, vec_spill_base, ip1);
-                    const dr = loadVReg.dstReg(plan, i.dst, ip0);
-                    try SimdEmit.a64VExtractLane(&buf, allocator, dr, sr, i.kind, i.lane);
-                    try loadVReg.commitDst(&buf, allocator, plan, i.dst, dr, spill_base_slots);
+                    if (i.kind.isFloat()) {
+                        const dr = loadFReg.dstReg(plan, i.dst, fp_ip0);
+                        try SimdEmit.a64VExtractLaneFloat(&buf, allocator, dr, sr, i.kind, i.lane);
+                        try loadFReg.commitDst(&buf, allocator, plan, i.dst, dr, spill_base_slots);
+                    } else {
+                        const dr = loadVReg.dstReg(plan, i.dst, ip0);
+                        try SimdEmit.a64VExtractLane(&buf, allocator, dr, sr, i.kind, i.lane);
+                        try loadVReg.commitDst(&buf, allocator, plan, i.dst, dr, spill_base_slots);
+                    }
                     try temps.releaseAll();
                 },
                 .vbitmask => |i| {
@@ -5861,8 +5883,8 @@ fn emitX86_64(
         }
         fn regBit(p: *const RegAlloc.Plan, vr: MachIR.VReg) u32 {
             return switch (p.locationOf(vr)) {
-                .vreg => |r| @as(u32, 1) << @intCast(r),
-                .reg, .freg, .spill, .vspill, .unassigned => 0,
+                .vreg, .freg => |r| @as(u32, 1) << @intCast(r),
+                .reg, .spill, .vspill, .unassigned => 0,
             };
         }
         fn loadWithTemps(b: *std.ArrayList(u8), alloc: Allocator, p: *const RegAlloc.Plan, vr: MachIR.VReg, temps: *SimdEmit.X64TempVecs, v_end: u32) Allocator.Error!u4 {
@@ -7722,6 +7744,22 @@ fn emitX86_64(
                     }
                     try temps.releaseAll();
                 },
+                .vpack_f64x2 => |i| {
+                    var temps: SimdEmit.X64TempVecs = .{
+                        .buf = &buf,
+                        .allocator = allocator,
+                        .scratch_disp = simd_scratch_disp,
+                        .scratch_regs = .{ fp_sc0, fp_sc1 },
+                        .protected_mask = getVec.regBit(plan, i.dst),
+                    };
+                    const lor = try getFReg.load(&buf, allocator, plan, i.lo, fp_sc0, saved_count);
+                    const hir = try getFReg.load(&buf, allocator, plan, i.hi, fp_sc1, saved_count);
+                    temps.protected_mask |= (@as(u32, 1) << lor) | (@as(u32, 1) << hir);
+                    const dr = try getVec.dstWithTemps(plan, i.dst, &temps);
+                    try SimdEmit.x64VPackF64x2(&buf, allocator, is_baseline_v1, dr, lor, hir, &temps);
+                    try getVec.commit(&buf, allocator, plan, i.dst, dr, vec_spill_end);
+                    try temps.releaseAll();
+                },
                 .vfrom_u128 => |i| {
                     var temps: SimdEmit.X64TempVecs = .{
                         .buf = &buf,
@@ -7773,12 +7811,18 @@ fn emitX86_64(
                         .allocator = allocator,
                         .scratch_disp = simd_scratch_disp,
                         .scratch_regs = .{ fp_sc0, fp_sc1 },
-                        .protected_mask = getVec.regBit(plan, i.src),
+                        .protected_mask = getVec.regBit(plan, i.src) | (if (i.kind.isFloat()) getVec.regBit(plan, i.dst) else 0),
                     };
                     const sr = try getVec.loadWithTemps(&buf, allocator, plan, i.src, &temps, vec_spill_end);
-                    const dr = getReg.dstReg(plan, i.dst, scratch);
-                    try SimdEmit.x64VExtractLane(&buf, allocator, is_baseline_v1, dr, sr, i.kind, i.lane, &temps);
-                    try getReg.commit(&buf, allocator, plan, i.dst, dr, saved_count);
+                    if (i.kind.isFloat()) {
+                        const dr = getFReg.dstReg(plan, i.dst, fp_sc0);
+                        try SimdEmit.x64VExtractLaneFloat(&buf, allocator, is_baseline_v1, dr, sr, i.kind, i.lane);
+                        try getFReg.commit(&buf, allocator, plan, i.dst, dr, saved_count);
+                    } else {
+                        const dr = getReg.dstReg(plan, i.dst, scratch);
+                        try SimdEmit.x64VExtractLane(&buf, allocator, is_baseline_v1, dr, sr, i.kind, i.lane, &temps);
+                        try getReg.commit(&buf, allocator, plan, i.dst, dr, saved_count);
+                    }
                     try temps.releaseAll();
                 },
                 .vbitmask => |i| {
@@ -8549,6 +8593,7 @@ fn emitRiscv64(
                 .vstore128,
                 .mem_copy,
                 .vsplat,
+                .vpack_f64x2,
                 .vfrom_u128,
                 .vto_u128,
                 .vextract_lane,

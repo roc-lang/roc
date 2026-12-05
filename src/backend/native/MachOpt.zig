@@ -341,8 +341,15 @@ pub fn optimize(allocator: Allocator, func: *MachIR.Func) Allocator.Error!void {
     try propagateLocalCopies(allocator, func);
     try coalesceDeadTempMoves(allocator, func);
     try eliminateDeadPureInsts(allocator, func);
+    try unrollSmallNestedLoops(allocator, func);
     try unrollSimpleCountedLoops(allocator, func);
     try canonicalizeTrapBranchesAndMerge(allocator, func);
+    try forwardDisjointConstantOffsets(allocator, func);
+    try propagateLocalCopies(allocator, func);
+    try eliminateDeadPureInsts(allocator, func);
+    try slpVectorizeF64Pairs(allocator, func);
+    try propagateLocalCopies(allocator, func);
+    try eliminateDeadPureInsts(allocator, func);
     try hoistLoopInvariants(allocator, func);
     try coalesceDeadTempMoves(allocator, func);
     try eliminateRedundantMergeLoads(allocator, func);
@@ -955,6 +962,7 @@ fn analyzeSingleDefs(
                 .vstore128,
                 .mem_copy,
                 .vsplat,
+                .vpack_f64x2,
                 .vfrom_u128,
                 .vto_u128,
                 .vextract_lane,
@@ -1236,6 +1244,10 @@ pub fn rewriteInstUses(inst: *MachIR.Inst, copy_src: []const ?MachIR.VReg) void 
             i.src = resolveCopy(copy_src, i.src);
         },
         .vsplat => |*i| i.src = resolveCopy(copy_src, i.src),
+        .vpack_f64x2 => |*i| {
+            i.lo = resolveCopy(copy_src, i.lo);
+            i.hi = resolveCopy(copy_src, i.hi);
+        },
         .vfrom_u128 => |*i| {
             i.lo = resolveCopy(copy_src, i.lo);
             i.hi = resolveCopy(copy_src, i.hi);
@@ -1385,7 +1397,7 @@ fn forwardLocalStackSlots(
                         }
                     }
                 },
-                .store64, .store_mem_idx, .vstore128, .mem_copy, .call_direct, .call_rc_helper, .call_builtin, .call_runtime_symbol, .call_indirect => {
+                .store64, .store_mem_idx, .store_stack, .vstore128, .mem_copy, .call_direct, .call_rc_helper, .call_builtin, .call_runtime_symbol, .call_indirect => {
                     entry_count = 0;
                 },
                 .const_i64,
@@ -1399,6 +1411,7 @@ fn forwardLocalStackSlots(
                 .vconst,
                 .vload128,
                 .vsplat,
+                .vpack_f64x2,
                 .vfrom_u128,
                 .vto_u128,
                 .vextract_lane,
@@ -1491,7 +1504,6 @@ fn forwardLocalStackSlots(
                 .load_addr,
                 .load_mem_idx,
                 .load_stack,
-                .store_stack,
                 .load64,
                 => {},
             }
@@ -2360,6 +2372,7 @@ fn foldAndPropagate(
                 .vstore128,
                 .mem_copy,
                 .vsplat,
+                .vpack_f64x2,
                 .vfrom_u128,
                 .vto_u128,
                 .vextract_lane,
@@ -2628,6 +2641,7 @@ fn foldAndPropagate(
                 .vstore128,
                 .mem_copy,
                 .vsplat,
+                .vpack_f64x2,
                 .vfrom_u128,
                 .vto_u128,
                 .vextract_lane,
@@ -2804,6 +2818,7 @@ fn fuseCompareBranches(
                         .vstore128,
                         .mem_copy,
                         .vsplat,
+                        .vpack_f64x2,
                         .vfrom_u128,
                         .vto_u128,
                         .vextract_lane,
@@ -4920,6 +4935,7 @@ fn eliminateLocalCse(func: *MachIR.Func, def_count: []const u32) bool {
                 .vstore128,
                 .mem_copy,
                 .vsplat,
+                .vpack_f64x2,
                 .vfrom_u128,
                 .vto_u128,
                 .vextract_lane,
@@ -5872,6 +5888,7 @@ fn fuseIdiomsAndAddressing(
                     .vstore128,
                     .mem_copy,
                     .vsplat,
+                    .vpack_f64x2,
                     .vfrom_u128,
                     .vto_u128,
                     .vextract_lane,
@@ -6383,6 +6400,7 @@ fn fuseIdiomsAndAddressing(
                 .vconst,
                 .mem_copy,
                 .vsplat,
+                .vpack_f64x2,
                 .vfrom_u128,
                 .vto_u128,
                 .vextract_lane,
@@ -8550,11 +8568,12 @@ fn propagateLocalCopies(allocator: Allocator, func: *MachIR.Func) Allocator.Erro
 
     // Z3 #307: Single RPO pass propagates copies across arbitrarily long single-predecessor chains
     // (such as `nbody_f64` `j`-loop's 6 consecutive `branch_cmp` trap blocks!).
+    var pairs = std.ArrayList(CopyPair).empty;
+    defer pairs.deinit(allocator);
     for (sched.block_order) |bid| {
         const bi = bid.index();
         const blk = &func.blocks.items[bi];
-        var pairs: [48]CopyPair = undefined;
-        var count: usize = 0;
+        pairs.clearRetainingCapacity();
         var local_consts: [32]MachIR.VReg = undefined;
         var local_const_count: usize = 0;
         if (pred_count[bi] == 1) {
@@ -8562,20 +8581,19 @@ fn propagateLocalCopies(allocator: Allocator, func: *MachIR.Func) Allocator.Erro
             if (pi != bi and exit_states[pi].computed) {
                 const ec: usize = exit_states[pi].count;
                 if (ec > 0) {
-                    @memcpy(pairs[0..ec], exit_states[pi].pairs[0..ec]);
-                    count = ec;
+                    try pairs.appendSlice(allocator, exit_states[pi].pairs[0..ec]);
                 }
             }
         }
 
         for (blk.insts.items) |*inst| {
-            if (count > 0) {
-                rewriteInstUsesFn(inst, pairs[0..count], lookup);
+            if (pairs.items.len > 0) {
+                rewriteInstUsesFn(inst, pairs.items, lookup);
             }
             const ops = inst.operands();
-            if (ops.def_count > 0 and count > 0) {
+            if (ops.def_count > 0 and pairs.items.len > 0) {
                 var wi: usize = 0;
-                for (pairs[0..count]) |p| {
+                for (pairs.items) |p| {
                     var clob = false;
                     for (ops.defSlice()) |d| {
                         if (d == p.dst or d == p.src) {
@@ -8584,36 +8602,39 @@ fn propagateLocalCopies(allocator: Allocator, func: *MachIR.Func) Allocator.Erro
                         }
                     }
                     if (!clob) {
-                        pairs[wi] = p;
+                        pairs.items[wi] = p;
                         wi += 1;
                     }
                 }
-                count = wi;
+                pairs.shrinkRetainingCapacity(wi);
             }
             if (inst.* == .const_i64 and local_const_count < local_consts.len) {
                 local_consts[local_const_count] = inst.const_i64.dst;
                 local_const_count += 1;
             } else if (inst.* == .mov) {
                 const m = inst.mov;
-                if (m.dst != m.src and func.vregClass(m.dst) == func.vregClass(m.src) and count < pairs.len) {
-                    pairs[count] = .{ .dst = m.dst, .src = m.src };
-                    count += 1;
+                if (m.dst != m.src and func.vregClass(m.dst) == func.vregClass(m.src)) {
+                    try pairs.append(allocator, .{ .dst = m.dst, .src = m.src });
                 }
             } else if (inst.* == .fmov) {
                 const m = inst.fmov;
-                if (m.dst != m.src and func.vregClass(m.dst) == func.vregClass(m.src) and count < pairs.len) {
-                    pairs[count] = .{ .dst = m.dst, .src = m.src };
-                    count += 1;
+                if (m.dst != m.src and func.vregClass(m.dst) == func.vregClass(m.src)) {
+                    try pairs.append(allocator, .{ .dst = m.dst, .src = m.src });
+                }
+            } else if (inst.* == .vmov) {
+                const m = inst.vmov;
+                if (m.dst != m.src and func.vregClass(m.dst) == func.vregClass(m.src)) {
+                    try pairs.append(allocator, .{ .dst = m.dst, .src = m.src });
                 }
             }
         }
-        if (count > 0) {
-            rewriteTermUsesFn(&blk.term, pairs[0..count], lookup);
+        if (pairs.items.len > 0) {
+            rewriteTermUsesFn(&blk.term, pairs.items, lookup);
         }
         // Don't export copies whose `src` is a local `const_i64` across block edges (avoids
         // extending a constant's live range across loop preheaders on tight-register ISAs).
         var save_cnt: usize = 0;
-        for (pairs[0..count]) |p| {
+        for (pairs.items) |p| {
             if (save_cnt >= exit_states[bi].pairs.len) break;
             var is_lc = false;
             for (local_consts[0..local_const_count]) |lc| {
@@ -8769,6 +8790,10 @@ fn rewriteInstUsesFn(
             i.src = mapFn(ctx, i.src);
         },
         .vsplat => |*i| i.src = mapFn(ctx, i.src),
+        .vpack_f64x2 => |*i| {
+            i.lo = mapFn(ctx, i.lo);
+            i.hi = mapFn(ctx, i.hi);
+        },
         .vfrom_u128 => |*i| {
             i.lo = mapFn(ctx, i.lo);
             i.hi = mapFn(ctx, i.hi);
@@ -10805,6 +10830,2152 @@ fn unrollSimpleCountedLoops(allocator: Allocator, func: *MachIR.Func) Allocator.
     }
 }
 
+fn newVRegLike(func: *MachIR.Func, orig: MachIR.VReg) Allocator.Error!MachIR.VReg {
+    return switch (func.vregClass(orig)) {
+        .gpr => func.newVReg(),
+        .fpr => try func.newFReg(),
+        .vec128 => try func.newVecReg(),
+    };
+}
+
+fn setAnySingleDst(inst: *MachIR.Inst, new_dst: MachIR.VReg) bool {
+    if (setInstSingleDst(inst, new_dst)) return true;
+    switch (inst.*) {
+        inline .const_i64,
+        .const_f64,
+        .const_f32,
+        .mov,
+        .fmov,
+        .vmov,
+        .fcmp,
+        .int_to_float,
+        .float_to_float,
+        .float_to_bits,
+        .bits_to_float,
+        .small_str_is_inline,
+        .small_str_len,
+        .vconst,
+        .vload128,
+        .vsplat,
+        .vpack_f64x2,
+        .vfrom_u128,
+        .vextract_lane,
+        .vbitmask,
+        .vsum_lanes,
+        .vunop,
+        .vbinop,
+        .vbit_select,
+        .vext_imm,
+        .vshift,
+        => |*i| {
+            i.dst = new_dst;
+            return true;
+        },
+        .stack_addr,
+        .load_caller_arg,
+        .caller_arg_addr,
+        .load_addr,
+        .store_mem,
+        .store_mem_idx,
+        .store_stack,
+        .store64,
+        .vstore128,
+        .mem_copy,
+        .vto_u128,
+        .call_direct,
+        .call_rc_helper,
+        .call_builtin,
+        .call_runtime_symbol,
+        .call_indirect,
+        .cmp_trap,
+        .umul_trap,
+        .smul_trap,
+        .udiv_trap,
+        .urem_trap,
+        .sdiv_trap,
+        .srem_trap,
+        .add_wrap128,
+        .sub_wrap128,
+        .sadd_trap128,
+        .uadd_trap128,
+        .ssub_trap128,
+        .usub_trap128,
+        .cmp128,
+        .sneg_trap,
+        .sabs_trap,
+        .check_narrow,
+        .add_imm,
+        .sub_imm,
+        .add_wrap,
+        .add_wrap32,
+        .sub_wrap,
+        .mul_wrap,
+        .umulh,
+        .udiv_unchecked,
+        .urem_unchecked,
+        .add_shl_imm,
+        .sub_shl_imm,
+        .bit_and,
+        .bit_bic,
+        .bit_or,
+        .bit_xor,
+        .bit_and_imm,
+        .bit_or_imm,
+        .bit_xor_imm,
+        .shl,
+        .lsr,
+        .asr,
+        .ror,
+        .shl_imm,
+        .lsr_imm,
+        .asr_imm,
+        .ror_imm,
+        .madd,
+        .msub,
+        .neg_wrap,
+        .bit_not,
+        .clz,
+        .ctz,
+        .zext,
+        .sext,
+        .sadd_trap,
+        .uadd_trap,
+        .ssub_trap,
+        .usub_trap,
+        .sadd_trap_imm,
+        .uadd_trap_imm,
+        .ssub_trap_imm,
+        .usub_trap_imm,
+        .cmp,
+        .cmp_imm,
+        .select,
+        .select_imm,
+        .select_bit,
+        .fadd,
+        .fsub,
+        .fmul,
+        .fdiv,
+        .fneg,
+        .fabs,
+        .fsqrt,
+        .load_mem,
+        .load_mem_idx,
+        .load_stack,
+        .load64,
+        => return false,
+    }
+}
+
+/// Full constant-trip unrolling of small pure 2-level rotated counted loop nests:
+///   outer_pre (iv_out = 0) -> outer_hdr (iv_in = c or iv_out + c; branch iv_in < K_in ? inner_body : outer_latch)
+///                             inner_body (iv_in += 1; branch iv_in < K_in ? inner_body : outer_latch)
+///                             outer_latch (iv_out += 1; branch iv_out < K_out ? outer_hdr : outer_exit)
+/// Also supports unguarded rectangular nests (`outer_hdr` jumps unconditionally to `inner_body`).
+/// Replaces indexed loads/stores (`load_mem_idx`/`store_mem_idx`) by `iv_out`/`iv_in` with
+/// constant-offset `load_mem`/`store_mem` and threads SSA values cleanly via fresh VRegs.
+fn unrollSmallNestedLoops(allocator: Allocator, func: *MachIR.Func) Allocator.Error!void {
+    const orig_n = func.blocks.items.len;
+    if (orig_n < 4 or func.vreg_count == 0) return;
+
+    const dc = try allocator.alloc(u32, func.vreg_count);
+    defer allocator.free(dc);
+    const cv = try allocator.alloc(?i64, func.vreg_count);
+    defer allocator.free(cv);
+    const cs = try allocator.alloc(?MachIR.VReg, func.vreg_count);
+    defer allocator.free(cs);
+    try analyzeSingleDefs(allocator, func, dc, cv, cs);
+
+    var sched = try Schedule.orderBlocks(allocator, func);
+    defer sched.deinit(allocator);
+
+    const LtBranch = struct {
+        iv: MachIR.VReg,
+        lim: i64,
+        if_lt: MachIR.BlockId,
+        if_ge: MachIR.BlockId,
+    };
+    const matchConstLt = struct {
+        fn run(term: MachIR.Terminator, const_vals: []const ?i64) ?LtBranch {
+            return switch (term) {
+                .branch_cmp_imm => |b| if (b.cond == .lt_u)
+                    .{ .iv = b.lhs, .lim = b.imm, .if_lt = b.if_true, .if_ge = b.if_false }
+                else if (b.cond == .ge_u)
+                    .{ .iv = b.lhs, .lim = b.imm, .if_lt = b.if_false, .if_ge = b.if_true }
+                else
+                    null,
+                .branch_cmp => |b| blk_c: {
+                    const k = constOf(const_vals, b.rhs) orelse break :blk_c null;
+                    if (b.cond == .lt_u) break :blk_c .{ .iv = b.lhs, .lim = k, .if_lt = b.if_true, .if_ge = b.if_false };
+                    if (b.cond == .ge_u) break :blk_c .{ .iv = b.lhs, .lim = k, .if_lt = b.if_false, .if_ge = b.if_true };
+                    break :blk_c null;
+                },
+                .jump, .branch_nz, .branch_bit, .branch_fcmp, .jump_table, .ret, .tail_call, .trap => null,
+            };
+        }
+    }.run;
+
+    const consumed = try allocator.alloc(bool, orig_n);
+    defer allocator.free(consumed);
+    @memset(consumed, false);
+
+    // Precompute exact predecessor lists (up to 3 needed; >= 3 disqualifies).
+    const PredInfo = struct {
+        count: u32 = 0,
+        p0: MachIR.BlockId = .entry,
+        p1: MachIR.BlockId = .entry,
+    };
+    const preds = try allocator.alloc(PredInfo, orig_n);
+    defer allocator.free(preds);
+    @memset(preds, .{});
+    preds[0].count = 1; // implicit function-entry caller edge into `.entry`
+    for (sched.block_order) |pbid| {
+        const pi = pbid.index();
+        if (pi >= orig_n) continue;
+        var sbuf: [2]MachIR.BlockId = undefined;
+        for (func.termSuccs(func.blocks.items[pi].term, &sbuf)) |s| {
+            const si = s.index();
+            if (si >= orig_n) continue;
+            if (preds[si].count == 0) preds[si].p0 = pbid else if (preds[si].count == 1) preds[si].p1 = pbid;
+            preds[si].count += 1;
+        }
+        if (func.blocks.items[pi].term == .jump_table) {
+            const jt = func.blocks.items[pi].term.jump_table;
+            for (func.jump_table_targets.items[jt.targets_start .. jt.targets_start + jt.targets_len + 1]) |s| {
+                const si = s.index();
+                if (si < orig_n) preds[si].count += 2;
+            }
+        }
+        var tbuf_p: [2]MachIR.BlockId = undefined;
+        for (func.blocks.items[pi].insts.items) |inst| {
+            for (inst.trapBlocks(&tbuf_p)) |tb| {
+                const si = tb.index();
+                if (si < orig_n) preds[si].count += 2;
+            }
+        }
+    }
+
+    for (sched.block_order) |ol_bid| {
+        const ol_i = ol_bid.index();
+        if (ol_i >= orig_n or consumed[ol_i]) continue;
+        const ol_blk = &func.blocks.items[ol_i];
+        if (ol_blk.is_cold) continue;
+
+        const out_br = matchConstLt(ol_blk.term, cv) orelse continue;
+        if (out_br.lim < 2 or out_br.lim > 6) continue;
+        const k_out: usize = @intCast(out_br.lim);
+        const iv_out = out_br.iv;
+        const oh_bid = out_br.if_lt;
+        const oe_bid = out_br.if_ge;
+        const oh_i = oh_bid.index();
+        if (oh_i >= orig_n or oh_bid == .entry or ol_bid == .entry or oh_bid == ol_bid or oe_bid == oh_bid or oe_bid == ol_bid) continue;
+        if (consumed[oh_i] or func.blocks.items[oh_i].is_cold) continue;
+
+        // `oh` must have exactly 2 predecessors: `ol` (back-edge) and unique `outer_pre`.
+        if (preds[oh_i].count != 2) continue;
+        const outer_pre = if (preds[oh_i].p0 == ol_bid)
+            preds[oh_i].p1
+        else if (preds[oh_i].p1 == ol_bid)
+            preds[oh_i].p0
+        else
+            continue;
+        if (outer_pre == oh_bid or outer_pre == ol_bid) continue;
+
+        // Determine `ib` and inner branch (`oh` either guards `iv_in < K_in` or jumps directly to `ib`).
+        var ib_bid: MachIR.BlockId = undefined;
+        var guarded_inner = false;
+        const oh_term = func.blocks.items[oh_i].term;
+        const oh_br_opt = matchConstLt(oh_term, cv);
+        if (oh_br_opt) |oh_br| {
+            if (oh_br.if_ge != ol_bid) continue;
+            ib_bid = oh_br.if_lt;
+            guarded_inner = true;
+            if (preds[ol_i].count != 2) continue;
+            if (!((preds[ol_i].p0 == oh_bid and preds[ol_i].p1 == ib_bid) or
+                (preds[ol_i].p0 == ib_bid and preds[ol_i].p1 == oh_bid))) continue;
+        } else if (oh_term == .jump) {
+            ib_bid = oh_term.jump;
+            guarded_inner = false;
+            if (preds[ol_i].count != 1 or preds[ol_i].p0 != ib_bid) continue;
+        } else {
+            continue;
+        }
+        const ib_i = ib_bid.index();
+        if (ib_i >= orig_n or ib_bid == .entry or ib_bid == oh_bid or ib_bid == ol_bid or ib_bid == oe_bid or ib_bid == outer_pre) continue;
+        if (consumed[ib_i] or func.blocks.items[ib_i].is_cold) continue;
+
+        // `ib` must have exactly 2 predecessors: `oh` and `ib` itself.
+        if (preds[ib_i].count != 2) continue;
+        if (!((preds[ib_i].p0 == oh_bid and preds[ib_i].p1 == ib_bid) or
+            (preds[ib_i].p0 == ib_bid and preds[ib_i].p1 == oh_bid))) continue;
+
+        const ib_br = matchConstLt(func.blocks.items[ib_i].term, cv) orelse continue;
+        if (ib_br.if_lt != ib_bid or ib_br.if_ge != ol_bid) continue;
+        if (ib_br.lim < 2 or ib_br.lim > 8) continue;
+        const k_in: usize = @intCast(ib_br.lim);
+        const iv_in = ib_br.iv;
+        if (iv_in == iv_out) continue;
+        if (oh_br_opt) |oh_br| {
+            if (oh_br.iv != iv_in or oh_br.lim != ib_br.lim) continue;
+        }
+
+        // Prove `iv_out == 0` at exit of `outer_pre` (walking up single-pred blocks up to 4 hops).
+        const iv_out_zero = blk_z: {
+            var cur_b = outer_pre;
+            var alias = iv_out;
+            for (0..5) |_| {
+                if (cur_b.index() >= orig_n or consumed[cur_b.index()]) break :blk_z false;
+                const c_insts = func.blocks.items[cur_b.index()].insts.items;
+                var pk: usize = c_insts.len;
+                var resolved = false;
+                while (pk > 0) {
+                    pk -= 1;
+                    const pi = c_insts[pk];
+                    if (pi == .const_i64 and pi.const_i64.dst == alias) {
+                        break :blk_z (pi.const_i64.value == 0);
+                    }
+                    if (pi == .mov and pi.mov.dst == alias) {
+                        alias = pi.mov.src;
+                        continue;
+                    }
+                    for (pi.operands().defSlice()) |d| {
+                        if (d == alias) {
+                            resolved = true;
+                            break;
+                        }
+                    }
+                    if (resolved) break :blk_z false;
+                }
+                if (constOf(cv, alias)) |v| break :blk_z (v == 0);
+                if (cur_b == .entry or preds[cur_b.index()].count != 1 or preds[cur_b.index()].p0 == cur_b) break :blk_z false;
+                cur_b = preds[cur_b.index()].p0;
+            }
+            break :blk_z false;
+        };
+        if (!iv_out_zero) continue;
+
+        // Validate `oh`: single def of `iv_in` (`const_i64 c` or `add_imm(iv_out, c)`), no other uses of `iv_in`,
+        // zero defs of `iv_out`, pure/trap-free/call-free/renamable.
+        const oh_insts = func.blocks.items[oh_i].insts.items;
+        const ib_insts = func.blocks.items[ib_i].insts.items;
+        const ol_insts = func.blocks.items[ol_i].insts.items;
+
+        var iv_in_init_idx: ?usize = null;
+        var iv_in_from_out = false;
+        var iv_in_offset: usize = 0;
+        var bad = false;
+        for (oh_insts, 0..) |inst, ii| {
+            const ops = inst.operands();
+            var tb_buf: [2]MachIR.BlockId = undefined;
+            if (ops.is_call or inst == .stack_addr or inst.trapBlocks(&tb_buf).len > 0 or ops.def_count > 1) {
+                bad = true;
+                break;
+            }
+            if (ops.def_count == 1) {
+                var probe = inst;
+                if (!setAnySingleDst(&probe, ops.defs[0])) {
+                    bad = true;
+                    break;
+                }
+            }
+            for (ops.useSlice()) |u| {
+                if (u == iv_in) {
+                    bad = true;
+                    break;
+                }
+            }
+            if (bad) break;
+            for (ops.defSlice()) |d| {
+                if (d == iv_out) {
+                    bad = true;
+                    break;
+                }
+                if (d == iv_in) {
+                    if (iv_in_init_idx != null) {
+                        bad = true;
+                        break;
+                    }
+                    if (inst == .const_i64 and inst.const_i64.value >= 0 and inst.const_i64.value <= ib_br.lim) {
+                        iv_in_init_idx = ii;
+                        iv_in_from_out = false;
+                        iv_in_offset = @intCast(inst.const_i64.value);
+                    } else if (inst == .add_imm and inst.add_imm.lhs == iv_out and inst.add_imm.imm <= ib_br.lim) {
+                        iv_in_init_idx = ii;
+                        iv_in_from_out = true;
+                        iv_in_offset = @intCast(inst.add_imm.imm);
+                    } else {
+                        bad = true;
+                        break;
+                    }
+                }
+            }
+            if (bad) break;
+        }
+        if (bad or iv_in_init_idx == null) continue;
+
+        // Validate `ib`: single `+1` step on `iv_in`, no uses of `iv_in` after step, zero defs of `iv_out`, pure/renamable.
+        var in_step_idx: ?usize = null;
+        for (ib_insts, 0..) |inst, ii| {
+            const ops = inst.operands();
+            var tb_buf: [2]MachIR.BlockId = undefined;
+            if (ops.is_call or inst == .stack_addr or inst.trapBlocks(&tb_buf).len > 0 or ops.def_count > 1) {
+                bad = true;
+                break;
+            }
+            if (ops.def_count == 1) {
+                var probe = inst;
+                if (!setAnySingleDst(&probe, ops.defs[0])) {
+                    bad = true;
+                    break;
+                }
+            }
+            if (in_step_idx != null) {
+                for (ops.useSlice()) |u| {
+                    if (u == iv_in) {
+                        bad = true;
+                        break;
+                    }
+                }
+                if (bad) break;
+            }
+            for (ops.defSlice()) |d| {
+                if (d == iv_out) {
+                    bad = true;
+                    break;
+                }
+                if (d == iv_in) {
+                    if (in_step_idx != null or inst != .add_imm or inst.add_imm.lhs != iv_in or inst.add_imm.imm != 1) {
+                        bad = true;
+                        break;
+                    }
+                    in_step_idx = ii;
+                }
+            }
+            if (bad) break;
+        }
+        if (bad or in_step_idx == null) continue;
+
+        // Validate `ol`: single `+1` step on `iv_out`, no uses of `iv_out` after step, no def/use of `iv_in`, pure/renamable.
+        var out_step_idx: ?usize = null;
+        for (ol_insts, 0..) |inst, ii| {
+            const ops = inst.operands();
+            var tb_buf: [2]MachIR.BlockId = undefined;
+            if (ops.is_call or inst == .stack_addr or inst.trapBlocks(&tb_buf).len > 0 or ops.def_count > 1) {
+                bad = true;
+                break;
+            }
+            if (ops.def_count == 1) {
+                var probe = inst;
+                if (!setAnySingleDst(&probe, ops.defs[0])) {
+                    bad = true;
+                    break;
+                }
+            }
+            for (ops.useSlice()) |u| {
+                if (u == iv_in or (out_step_idx != null and u == iv_out)) {
+                    bad = true;
+                    break;
+                }
+            }
+            if (bad) break;
+            for (ops.defSlice()) |d| {
+                if (d == iv_in) {
+                    bad = true;
+                    break;
+                }
+                if (d == iv_out) {
+                    if (out_step_idx != null or inst != .add_imm or inst.add_imm.lhs != iv_out or inst.add_imm.imm != 1) {
+                        bad = true;
+                        break;
+                    }
+                    out_step_idx = ii;
+                }
+            }
+            if (bad) break;
+        }
+        if (bad or out_step_idx == null) continue;
+
+        // Compute total inner iterations and check unguarded invariant + instruction budget.
+        var total_in_trips: usize = 0;
+        var final_iv_in: i64 = @intCast(k_in);
+        for (0..k_out) |i_val| {
+            const j_start = if (iv_in_from_out) i_val + iv_in_offset else iv_in_offset;
+            if (!guarded_inner and j_start >= k_in) {
+                bad = true;
+                break;
+            }
+            if (j_start < k_in) {
+                total_in_trips += k_in - j_start;
+                final_iv_in = @intCast(k_in);
+            } else {
+                final_iv_in = @intCast(j_start);
+            }
+        }
+        if (bad or total_in_trips == 0) continue;
+        const est_insts = k_out * (oh_insts.len + ol_insts.len) + total_in_trips * ib_insts.len;
+        if (est_insts > 512) continue;
+
+        // Find all VRegs defined in `{oh, ib, ol}` that are used anywhere outside `{oh, ib, ol}`.
+        const orig_vc: usize = func.vreg_count;
+        const def_in_nest = try allocator.alloc(bool, orig_vc);
+        defer allocator.free(def_in_nest);
+        @memset(def_in_nest, false);
+        for ([_][]const MachIR.Inst{ oh_insts, ib_insts, ol_insts }) |slice| {
+            for (slice) |inst| {
+                for (inst.operands().defSlice()) |d| {
+                    if (d.index() < orig_vc) def_in_nest[d.index()] = true;
+                }
+            }
+        }
+        const used_outside = try allocator.alloc(bool, orig_vc);
+        defer allocator.free(used_outside);
+        @memset(used_outside, false);
+        for (func.blocks.items, 0..) |*blk, b_idx| {
+            if (b_idx == oh_i or b_idx == ib_i or b_idx == ol_i) continue;
+            for (blk.insts.items) |inst| {
+                for (inst.operands().useSlice()) |u| {
+                    if (u.index() < orig_vc) used_outside[u.index()] = true;
+                }
+            }
+            for (blk.term.uses()) |u| {
+                if (u != .none and u.index() < orig_vc) used_outside[u.index()] = true;
+            }
+        }
+
+        // Check if `iv_out` or `iv_in` is ever needed as a non-index scalar value.
+        const ivNeededNonIdx = struct {
+            fn check(insts: []const MachIR.Inst, iv: MachIR.VReg, skip_idx: usize) bool {
+                for (insts, 0..) |inst, ii| {
+                    if (ii == skip_idx) continue;
+                    if (inst == .load_mem_idx and inst.load_mem_idx.index == iv and inst.load_mem_idx.base != iv) continue;
+                    if (inst == .store_mem_idx and inst.store_mem_idx.index == iv and inst.store_mem_idx.base != iv and inst.store_mem_idx.value != iv) continue;
+                    for (inst.operands().useSlice()) |u| {
+                        if (u == iv) return true;
+                    }
+                }
+                return false;
+            }
+        }.check;
+        const need_out_const = ivNeededNonIdx(oh_insts, iv_out, iv_in_init_idx.?) or
+            ivNeededNonIdx(ib_insts, iv_out, in_step_idx.?) or
+            ivNeededNonIdx(ol_insts, iv_out, out_step_idx.?);
+        const need_in_const = ivNeededNonIdx(ib_insts, iv_in, in_step_idx.?);
+
+        // Emit fully unrolled SSA straight-line block with exact `cur_val` threading.
+        const cur_val = try allocator.alloc(MachIR.VReg, orig_vc);
+        defer allocator.free(cur_val);
+        for (0..orig_vc) |vi| cur_val[vi] = @fromBackingInt(@as(u32, @intCast(vi)));
+
+        const MapCtx = struct {
+            cur: []const MachIR.VReg,
+            fn map(self: @This(), vr: MachIR.VReg) MachIR.VReg {
+                if (vr == .none or vr.index() >= self.cur.len) return vr;
+                return self.cur[vr.index()];
+            }
+        };
+
+        var unrolled = std.ArrayList(MachIR.Inst).empty;
+        errdefer unrolled.deinit(func.allocator);
+        try unrolled.ensureTotalCapacity(func.allocator, est_insts + 16);
+
+        const emitMapped = struct {
+            fn emit(
+                f: *MachIR.Func,
+                out_list: *std.ArrayList(MachIR.Inst),
+                cv_map: []MachIR.VReg,
+                raw_inst: MachIR.Inst,
+                iv_o: MachIR.VReg,
+                o_val: usize,
+                iv_i: ?MachIR.VReg,
+                i_val: usize,
+            ) Allocator.Error!void {
+                var inst = raw_inst;
+                if (inst == .load_mem_idx) {
+                    const l = inst.load_mem_idx;
+                    if (l.index == iv_o and l.base != iv_o) {
+                        inst = .{ .load_mem = .{
+                            .dst = l.dst,
+                            .base = l.base,
+                            .offset_bytes = @intCast(o_val << l.scale),
+                            .kind = l.kind,
+                        } };
+                    } else if (iv_i != null and l.index == iv_i.? and l.base != iv_i.?) {
+                        inst = .{ .load_mem = .{
+                            .dst = l.dst,
+                            .base = l.base,
+                            .offset_bytes = @intCast(i_val << l.scale),
+                            .kind = l.kind,
+                        } };
+                    }
+                } else if (inst == .store_mem_idx) {
+                    const s = inst.store_mem_idx;
+                    if (s.index == iv_o and s.base != iv_o and s.value != iv_o) {
+                        inst = .{ .store_mem = .{
+                            .base = s.base,
+                            .offset_bytes = @intCast(o_val << s.scale),
+                            .value = s.value,
+                            .kind = s.kind,
+                        } };
+                    } else if (iv_i != null and s.index == iv_i.? and s.base != iv_i.? and s.value != iv_i.?) {
+                        inst = .{ .store_mem = .{
+                            .base = s.base,
+                            .offset_bytes = @intCast(i_val << s.scale),
+                            .value = s.value,
+                            .kind = s.kind,
+                        } };
+                    }
+                }
+                const mctx = MapCtx{ .cur = cv_map };
+                rewriteInstUsesFn(&inst, mctx, MapCtx.map);
+                const ops = inst.operands();
+                if (ops.def_count == 1) {
+                    const orig_d = ops.defs[0];
+                    const fresh_d = try newVRegLike(f, orig_d);
+                    const ok = setAnySingleDst(&inst, fresh_d);
+                    std.debug.assert(ok);
+                    if (orig_d.index() < cv_map.len) cv_map[orig_d.index()] = fresh_d;
+                }
+                try out_list.append(f.allocator, inst);
+            }
+        }.emit;
+
+        for (0..k_out) |i_val| {
+            if (need_out_const) {
+                const c_vr = func.newVReg();
+                try unrolled.append(func.allocator, .{ .const_i64 = .{ .dst = c_vr, .value = @intCast(i_val) } });
+                cur_val[iv_out.index()] = c_vr;
+            }
+            for (oh_insts, 0..) |inst, ii| {
+                if (ii == iv_in_init_idx.?) continue;
+                try emitMapped(func, &unrolled, cur_val, inst, iv_out, i_val, null, 0);
+            }
+            const j_start = if (iv_in_from_out) i_val + iv_in_offset else iv_in_offset;
+            if (j_start < k_in) {
+                for (j_start..k_in) |j_val| {
+                    if (need_in_const) {
+                        const j_vr = func.newVReg();
+                        try unrolled.append(func.allocator, .{ .const_i64 = .{ .dst = j_vr, .value = @intCast(j_val) } });
+                        cur_val[iv_in.index()] = j_vr;
+                    }
+                    for (ib_insts, 0..) |inst, ii| {
+                        if (ii == in_step_idx.?) continue;
+                        try emitMapped(func, &unrolled, cur_val, inst, iv_out, i_val, iv_in, j_val);
+                    }
+                }
+            }
+            for (ol_insts, 0..) |inst, ii| {
+                if (ii == out_step_idx.?) continue;
+                try emitMapped(func, &unrolled, cur_val, inst, iv_out, i_val, null, 0);
+            }
+        }
+
+        // Restore live-out VRegs used outside `{oh, ib, ol}`.
+        for (0..orig_vc) |vi| {
+            if (!def_in_nest[vi] or !used_outside[vi]) continue;
+            const orig_v: MachIR.VReg = @fromBackingInt(@as(u32, @intCast(vi)));
+            if (orig_v == iv_out) {
+                try unrolled.append(func.allocator, .{ .const_i64 = .{ .dst = iv_out, .value = @intCast(k_out) } });
+            } else if (orig_v == iv_in) {
+                try unrolled.append(func.allocator, .{ .const_i64 = .{ .dst = iv_in, .value = final_iv_in } });
+            } else if (cur_val[vi] != orig_v) {
+                switch (func.vregClass(orig_v)) {
+                    .gpr => try unrolled.append(func.allocator, .{ .mov = .{ .dst = orig_v, .src = cur_val[vi] } }),
+                    .fpr => try unrolled.append(func.allocator, .{ .fmov = .{ .dst = orig_v, .src = cur_val[vi] } }),
+                    .vec128 => try unrolled.append(func.allocator, .{ .vmov = .{ .dst = orig_v, .src = cur_val[vi] } }),
+                }
+            }
+        }
+
+        func.blocks.items[oh_i].insts.deinit(func.allocator);
+        func.blocks.items[oh_i].insts = unrolled;
+        func.blocks.items[oh_i].term = .{ .jump = oe_bid };
+
+        func.blocks.items[ib_i].insts.clearRetainingCapacity();
+        func.blocks.items[ib_i].term = .{ .trap = 0 };
+        func.blocks.items[ol_i].insts.clearRetainingCapacity();
+        func.blocks.items[ol_i].term = .{ .trap = 0 };
+
+        consumed[oh_i] = true;
+        consumed[ib_i] = true;
+        consumed[ol_i] = true;
+    }
+}
+
+/// Shared exact non-loop `allocate_with_refcount` provenance analysis using a flat
+/// constant-allocation lattice `{ 0 = top, 1..64 = unique alloc_id, CONFLICT = bottom }`.
+/// Propagates across arbitrary `mov` join-param cycles (including loop back-edges), proving
+/// exact disjointness of non-escaping fresh allocations even when `def_count > 1`.
+const FreshAllocOrigin = struct {
+    def_blk: u32,
+    def_idx: usize,
+};
+
+const max_fresh_allocs: usize = 64;
+
+fn computeFreshAllocProvenance(
+    allocator: Allocator,
+    func: *const MachIR.Func,
+    sched: *const Schedule.Layout,
+    origins_out: *[max_fresh_allocs]FreshAllocOrigin,
+    vreg_alloc_out: []u32,
+) Allocator.Error!usize {
+    const nblocks = func.blocks.items.len;
+    const vc = vreg_alloc_out.len;
+    @memset(vreg_alloc_out, 0);
+    if (nblocks == 0 or vc == 0) return 0;
+
+    const conflict: u32 = std.math.maxInt(u32);
+    const meet = struct {
+        fn run(cur: u32, inc: u32) u32 {
+            if (inc == 0) return cur;
+            if (cur == 0) return inc;
+            if (cur == inc) return cur;
+            return conflict;
+        }
+    }.run;
+
+    // Function parameters come from caller -> bottom (`conflict`).
+    for (func.params.items) |p| {
+        if (p.index() < vc) vreg_alloc_out[p.index()] = conflict;
+    }
+
+    var num_allocs: usize = 0;
+    const has_any_def = try allocator.alloc(bool, vc);
+    defer allocator.free(has_any_def);
+    @memset(has_any_def, false);
+    const vis = try allocator.alloc(bool, nblocks);
+    defer allocator.free(vis);
+    const bfs = try allocator.alloc(u32, nblocks);
+    defer allocator.free(bfs);
+
+    // Exact cycle check (handles both natural loops and irreducible CFGs): `bi` executes at most
+    // once per function invocation iff `bi` is not reachable from any of its own CFG successors.
+    const canReachSelf = struct {
+        fn check(f: *const MachIR.Func, target: usize, visited: []bool, queue: []u32) bool {
+            const nb = f.blocks.items.len;
+            @memset(visited, false);
+            var qh: usize = 0;
+            var qt: usize = 0;
+            const enqueue = struct {
+                fn push(s: MachIR.BlockId, tgt: usize, n_b: usize, v: []bool, q: []u32, tail: *usize) bool {
+                    const si = s.index();
+                    if (si == tgt) return true;
+                    if (si < n_b and !v[si]) {
+                        v[si] = true;
+                        q[tail.*] = @intCast(si);
+                        tail.* += 1;
+                    }
+                    return false;
+                }
+            }.push;
+
+            var sbuf: [2]MachIR.BlockId = undefined;
+            for (f.termSuccs(f.blocks.items[target].term, &sbuf)) |s| {
+                if (enqueue(s, target, nb, visited, queue, &qt)) return true;
+            }
+            if (f.blocks.items[target].term == .jump_table) {
+                const jt = f.blocks.items[target].term.jump_table;
+                for (f.jump_table_targets.items[jt.targets_start .. jt.targets_start + jt.targets_len + 1]) |s| {
+                    if (enqueue(s, target, nb, visited, queue, &qt)) return true;
+                }
+            }
+            var tbuf: [2]MachIR.BlockId = undefined;
+            for (f.blocks.items[target].insts.items) |inst| {
+                for (inst.trapBlocks(&tbuf)) |tb| {
+                    if (enqueue(tb, target, nb, visited, queue, &qt)) return true;
+                }
+            }
+
+            while (qh < qt) : (qh += 1) {
+                const cur = queue[qh];
+                for (f.termSuccs(f.blocks.items[cur].term, &sbuf)) |s| {
+                    if (enqueue(s, target, nb, visited, queue, &qt)) return true;
+                }
+                if (f.blocks.items[cur].term == .jump_table) {
+                    const jt = f.blocks.items[cur].term.jump_table;
+                    for (f.jump_table_targets.items[jt.targets_start .. jt.targets_start + jt.targets_len + 1]) |s| {
+                        if (enqueue(s, target, nb, visited, queue, &qt)) return true;
+                    }
+                }
+                for (f.blocks.items[cur].insts.items) |inst| {
+                    for (inst.trapBlocks(&tbuf)) |tb| {
+                        if (enqueue(tb, target, nb, visited, queue, &qt)) return true;
+                    }
+                }
+            }
+            return false;
+        }
+    }.check;
+
+    // Pass 0: seed acyclic (at-most-once) `allocate_with_refcount` results; mark all non-`mov` defs `conflict`.
+    for (sched.block_order) |bid| {
+        const bi = bid.index();
+        var blk_once_checked = false;
+        var blk_executes_once = false;
+        for (func.blocks.items[bi].insts.items, 0..) |inst, ii| {
+            if (inst == .call_builtin and inst.call_builtin.builtin_fn == .allocate_with_refcount and inst.call_builtin.ret_count >= 1) {
+                const r0 = inst.call_builtin.rets[0];
+                if (r0 != .none and r0.index() < vc) {
+                    has_any_def[r0.index()] = true;
+                    if (!blk_once_checked) {
+                        blk_once_checked = true;
+                        blk_executes_once = sched.loop_depth[bi] == 0 and !canReachSelf(func, bi, vis, bfs);
+                    }
+                    if (blk_executes_once and num_allocs < max_fresh_allocs) {
+                        origins_out[num_allocs] = .{ .def_blk = @intCast(bi), .def_idx = ii };
+                        num_allocs += 1;
+                        vreg_alloc_out[r0.index()] = meet(vreg_alloc_out[r0.index()], @intCast(num_allocs));
+                    } else {
+                        vreg_alloc_out[r0.index()] = conflict;
+                    }
+                }
+                if (inst.call_builtin.ret_count >= 2) {
+                    const r1 = inst.call_builtin.rets[1];
+                    if (r1 != .none and r1.index() < vc) {
+                        has_any_def[r1.index()] = true;
+                        vreg_alloc_out[r1.index()] = conflict;
+                    }
+                }
+            } else if (inst == .mov) {
+                if (inst.mov.dst.index() < vc) has_any_def[inst.mov.dst.index()] = true;
+            } else {
+                for (inst.operands().defSlice()) |d| {
+                    if (d.index() < vc) {
+                        has_any_def[d.index()] = true;
+                        vreg_alloc_out[d.index()] = conflict;
+                    }
+                }
+            }
+        }
+    }
+    if (num_allocs == 0) {
+        @memset(vreg_alloc_out, 0);
+        return 0;
+    }
+
+    // Any undef/implicit VReg is conservatively `conflict`.
+    for (0..vc) |vi| {
+        if (!has_any_def[vi] and vreg_alloc_out[vi] == 0) vreg_alloc_out[vi] = conflict;
+    }
+
+    // Propagate across all `mov` instructions (including loop back-edge join copies) to exact fixed point
+    // (lattice height is 2 per VReg: 0 -> alloc_id -> conflict, so guaranteed to terminate).
+    while (true) {
+        var changed = false;
+        for (sched.block_order) |bid| {
+            for (func.blocks.items[bid.index()].insts.items) |inst| {
+                if (inst == .mov) {
+                    const d = inst.mov.dst;
+                    const s = inst.mov.src;
+                    if (d == s or d.index() >= vc or s.index() >= vc) continue;
+                    const next = meet(vreg_alloc_out[d.index()], vreg_alloc_out[s.index()]);
+                    if (next != vreg_alloc_out[d.index()]) {
+                        vreg_alloc_out[d.index()] = next;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if (!changed) break;
+    }
+
+    for (vreg_alloc_out) |*slot| {
+        if (slot.* == conflict) slot.* = 0;
+    }
+    return num_allocs;
+}
+
+/// Exact intra-block constant-offset load forwarding and dead-store elimination
+/// over proven disjoint bases (fresh non-escaping `allocate_with_refcount` calls
+/// outside loops, plus exact same-base constant offsets).
+fn forwardDisjointConstantOffsets(allocator: Allocator, func: *MachIR.Func) Allocator.Error!void {
+    const nblocks = func.blocks.items.len;
+    const vc: usize = func.vreg_count;
+    if (nblocks == 0 or vc == 0) return;
+
+    // Fast-skip: check if any non-cold block has >= 4 constant-offset `load_mem`/`store_mem`.
+    var any_candidate = false;
+    for (func.blocks.items) |*blk| {
+        if (blk.is_cold or blk.insts.items.len < 4) continue;
+        var mem_cnt: usize = 0;
+        for (blk.insts.items) |inst| {
+            if (inst == .load_mem or inst == .store_mem) {
+                mem_cnt += 1;
+                if (mem_cnt >= 4) {
+                    any_candidate = true;
+                    break;
+                }
+            }
+        }
+        if (any_candidate) break;
+    }
+    if (!any_candidate) return;
+
+    var sched = try Schedule.orderBlocks(allocator, func);
+    defer sched.deinit(allocator);
+
+    // Build reverse-CFG adjacency list for exact path-scoped escape checks.
+    const pred_counts = try allocator.alloc(u32, nblocks);
+    defer allocator.free(pred_counts);
+    @memset(pred_counts, 0);
+    for (sched.block_order) |pbid| {
+        const pi = pbid.index();
+        var sbuf: [2]MachIR.BlockId = undefined;
+        for (func.termSuccs(func.blocks.items[pi].term, &sbuf)) |s| {
+            if (s.index() < nblocks) pred_counts[s.index()] += 1;
+        }
+        if (func.blocks.items[pi].term == .jump_table) {
+            const jt = func.blocks.items[pi].term.jump_table;
+            for (func.jump_table_targets.items[jt.targets_start .. jt.targets_start + jt.targets_len + 1]) |s| {
+                if (s.index() < nblocks) pred_counts[s.index()] += 1;
+            }
+        }
+        var tbuf_c: [2]MachIR.BlockId = undefined;
+        for (func.blocks.items[pi].insts.items) |inst| {
+            for (inst.trapBlocks(&tbuf_c)) |tb| {
+                if (tb.index() < nblocks) pred_counts[tb.index()] += 1;
+            }
+        }
+    }
+    const pred_offs = try allocator.alloc(u32, nblocks + 1);
+    defer allocator.free(pred_offs);
+    var total_preds: u32 = 0;
+    for (0..nblocks) |bi| {
+        pred_offs[bi] = total_preds;
+        total_preds += pred_counts[bi];
+    }
+    pred_offs[nblocks] = total_preds;
+    const pred_list = try allocator.alloc(u32, total_preds);
+    defer allocator.free(pred_list);
+    const pred_fill = try allocator.alloc(u32, nblocks);
+    defer allocator.free(pred_fill);
+    @memcpy(pred_fill, pred_offs[0..nblocks]);
+    for (sched.block_order) |pbid| {
+        const pi: u32 = @intCast(pbid.index());
+        var sbuf: [2]MachIR.BlockId = undefined;
+        for (func.termSuccs(func.blocks.items[pi].term, &sbuf)) |s| {
+            if (s.index() < nblocks) {
+                pred_list[pred_fill[s.index()]] = pi;
+                pred_fill[s.index()] += 1;
+            }
+        }
+        if (func.blocks.items[pi].term == .jump_table) {
+            const jt = func.blocks.items[pi].term.jump_table;
+            for (func.jump_table_targets.items[jt.targets_start .. jt.targets_start + jt.targets_len + 1]) |s| {
+                if (s.index() < nblocks) {
+                    pred_list[pred_fill[s.index()]] = pi;
+                    pred_fill[s.index()] += 1;
+                }
+            }
+        }
+        var tbuf_f: [2]MachIR.BlockId = undefined;
+        for (func.blocks.items[pi].insts.items) |inst| {
+            for (inst.trapBlocks(&tbuf_f)) |tb| {
+                if (tb.index() < nblocks) {
+                    pred_list[pred_fill[tb.index()]] = pi;
+                    pred_fill[tb.index()] += 1;
+                }
+            }
+        }
+    }
+
+    const max_allocs = max_fresh_allocs;
+    var origins: [max_allocs]FreshAllocOrigin = undefined;
+    const vreg_alloc = try allocator.alloc(u32, vc);
+    defer allocator.free(vreg_alloc);
+    const num_allocs = try computeFreshAllocProvenance(allocator, func, &sched, &origins, vreg_alloc);
+
+    const can_reach = try allocator.alloc(bool, nblocks);
+    defer allocator.free(can_reach);
+    const bfs_q = try allocator.alloc(u32, nblocks);
+    defer allocator.free(bfs_q);
+
+    const KnownMem = struct {
+        base: MachIR.VReg,
+        alloc_id: u32,
+        offset_bytes: i32,
+        kind: MachIR.MemKind,
+        val_vr: MachIR.VReg,
+        pending_store_idx: ?usize,
+        from_store: bool,
+    };
+    var entries = std.ArrayList(KnownMem).empty;
+    defer entries.deinit(allocator);
+    var dead_stores = std.ArrayList(bool).empty;
+    defer dead_stores.deinit(allocator);
+
+    const MemHelpers = struct {
+        fn sameBase(a_base: MachIR.VReg, a_id: u32, b_base: MachIR.VReg, b_id: u32) bool {
+            if (a_id != 0 or b_id != 0) return a_id != 0 and a_id == b_id;
+            return a_base == b_base;
+        }
+        fn disjointBase(a_base: MachIR.VReg, a_id: u32, b_base: MachIR.VReg, b_id: u32) bool {
+            if (sameBase(a_base, a_id, b_base, b_id)) return false;
+            return a_id != 0 or b_id != 0;
+        }
+        fn rangesOverlap(off1: i32, sz1: u32, off2: i32, sz2: u32) bool {
+            const s1: i64 = off1;
+            const e1: i64 = s1 + @as(i64, sz1);
+            const s2: i64 = off2;
+            const e2: i64 = s2 + @as(i64, sz2);
+            return s1 < e2 and s2 < e1;
+        }
+        fn useEscapes(inst: MachIR.Inst, u: MachIR.VReg, v_alloc: []const u32, id: u32) bool {
+            if (inst == .load_mem) return inst.load_mem.base != u;
+            if (inst == .store_mem) return inst.store_mem.base != u or inst.store_mem.value == u;
+            if (inst == .load_mem_idx) return inst.load_mem_idx.base != u or inst.load_mem_idx.index == u;
+            if (inst == .store_mem_idx) return inst.store_mem_idx.base != u or inst.store_mem_idx.index == u or inst.store_mem_idx.value == u;
+            if (inst == .vload128) return inst.vload128.base != u;
+            if (inst == .vstore128) return inst.vstore128.base != u or inst.vstore128.value == u;
+            if (inst == .mov) {
+                const m = inst.mov;
+                return !(m.src == u and m.dst.index() < v_alloc.len and v_alloc[m.dst.index()] == id);
+            }
+            if (inst == .cmp or inst == .cmp_imm) return false;
+            return true;
+        }
+        fn termEscapes(term: MachIR.Terminator) bool {
+            return switch (term) {
+                .branch_nz, .branch_cmp, .branch_cmp_imm => false,
+                .jump, .branch_bit, .branch_fcmp, .jump_table, .ret, .tail_call, .trap => true,
+            };
+        }
+    };
+
+    for (sched.block_order) |bid| {
+        const bi = bid.index();
+        const blk = &func.blocks.items[bi];
+        if (blk.is_cold or blk.insts.items.len < 4) continue;
+
+        var mem_cnt: usize = 0;
+        for (blk.insts.items) |inst| {
+            if (inst == .load_mem or inst == .store_mem) mem_cnt += 1;
+        }
+        if (mem_cnt < 4) continue;
+
+        // Compute which `alloc_id`s are proven non-escaping on all paths to `bid`.
+        var valid_alloc: [max_allocs + 1]bool = @splat(false);
+        if (num_allocs > 0) {
+            @memset(can_reach, false);
+            can_reach[bi] = true;
+            bfs_q[0] = @intCast(bi);
+            var qh: usize = 0;
+            var qt: usize = 1;
+            while (qh < qt) : (qh += 1) {
+                const cur = bfs_q[qh];
+                for (pred_list[pred_offs[cur]..pred_offs[cur + 1]]) |p| {
+                    if (!can_reach[p]) {
+                        can_reach[p] = true;
+                        bfs_q[qt] = p;
+                        qt += 1;
+                    }
+                }
+            }
+
+            for (0..num_allocs) |ai| {
+                const id: u32 = @intCast(ai + 1);
+                if (!can_reach[origins[ai].def_blk]) continue;
+                var ok = true;
+                for (0..qt) |qi| {
+                    const r = bfs_q[qi];
+                    const r_blk = &func.blocks.items[r];
+                    const start_ii: usize = if (r == origins[ai].def_blk) origins[ai].def_idx + 1 else 0;
+                    for (r_blk.insts.items[start_ii..]) |inst| {
+                        for (inst.operands().useSlice()) |u| {
+                            if (u.index() < vc and vreg_alloc[u.index()] == id) {
+                                if (MemHelpers.useEscapes(inst, u, vreg_alloc, id)) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!ok) break;
+                    }
+                    if (!ok) break;
+                    if (r != bi) {
+                        for (r_blk.term.uses()) |u| {
+                            if (u != .none and u.index() < vc and vreg_alloc[u.index()] == id and MemHelpers.termEscapes(r_blk.term)) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (!ok) break;
+                    }
+                }
+                valid_alloc[id] = ok;
+            }
+        }
+
+        const effectiveAlloc = struct {
+            fn get(vr: MachIR.VReg, v_alloc: []const u32, valid: *const [max_allocs + 1]bool) u32 {
+                if (vr.index() >= v_alloc.len) return 0;
+                const id = v_alloc[vr.index()];
+                return if (id != 0 and valid[id]) id else 0;
+            }
+        }.get;
+
+        entries.clearRetainingCapacity();
+        dead_stores.clearRetainingCapacity();
+        try dead_stores.resize(allocator, blk.insts.items.len);
+        @memset(dead_stores.items, false);
+        var any_dead_store = false;
+
+        for (blk.insts.items, 0..) |*inst_ptr, ii| {
+            const inst = inst_ptr.*;
+            if (inst == .load_mem) {
+                const l = inst.load_mem;
+                const l_id = effectiveAlloc(l.base, vreg_alloc, &valid_alloc);
+                var hit_val: ?MachIR.VReg = null;
+                for (entries.items) |e| {
+                    // Store-to-load plain `mov` forwarding is only exact for full-width kinds
+                    // (`.u64`, `.f32`, `.f64`); narrow integer stores require truncation + zero/sign-extension
+                    // on load. Load-to-load forwarding is exact for all kinds since the first load extended.
+                    const can_fwd = !e.from_store or (l.kind == .u64 or l.kind == .f32 or l.kind == .f64);
+                    if (can_fwd and MemHelpers.sameBase(e.base, e.alloc_id, l.base, l_id) and
+                        e.offset_bytes == l.offset_bytes and e.kind == l.kind)
+                    {
+                        hit_val = e.val_vr;
+                        break;
+                    }
+                }
+                if (hit_val) |hv| {
+                    if (func.vregClass(l.dst) == func.vregClass(hv)) {
+                        inst_ptr.* = switch (func.vregClass(l.dst)) {
+                            .gpr => .{ .mov = .{ .dst = l.dst, .src = hv } },
+                            .fpr => .{ .fmov = .{ .dst = l.dst, .src = hv } },
+                            .vec128 => .{ .vmov = .{ .dst = l.dst, .src = hv } },
+                        };
+                        var ei: usize = entries.items.len;
+                        while (ei > 0) {
+                            ei -= 1;
+                            if (entries.items[ei].val_vr == l.dst or entries.items[ei].base == l.dst) {
+                                _ = entries.swapRemove(ei);
+                            }
+                        }
+                        continue;
+                    }
+                }
+                for (entries.items) |*e| {
+                    if (e.pending_store_idx == null) continue;
+                    if (MemHelpers.disjointBase(e.base, e.alloc_id, l.base, l_id)) continue;
+                    if (MemHelpers.sameBase(e.base, e.alloc_id, l.base, l_id) and
+                        !MemHelpers.rangesOverlap(e.offset_bytes, e.kind.byteSize(), l.offset_bytes, l.kind.byteSize()))
+                    {
+                        continue;
+                    }
+                    e.pending_store_idx = null;
+                }
+                var ei: usize = entries.items.len;
+                while (ei > 0) {
+                    ei -= 1;
+                    const e = entries.items[ei];
+                    const same_slot = MemHelpers.sameBase(e.base, e.alloc_id, l.base, l_id) and
+                        e.offset_bytes == l.offset_bytes and e.kind == l.kind;
+                    if (e.val_vr == l.dst or e.base == l.dst or same_slot) {
+                        _ = entries.swapRemove(ei);
+                    }
+                }
+                // Never cache `[base + off] == dst` when `dst == base` (e.g. `p = p->next`),
+                // because `base` now holds the NEW pointer rather than the address loaded from.
+                if (l.dst != l.base and entries.items.len < 128) {
+                    try entries.append(allocator, .{
+                        .base = l.base,
+                        .alloc_id = l_id,
+                        .offset_bytes = l.offset_bytes,
+                        .kind = l.kind,
+                        .val_vr = l.dst,
+                        .pending_store_idx = null,
+                        .from_store = false,
+                    });
+                }
+            } else if (inst == .store_mem) {
+                const s = inst.store_mem;
+                const s_id = effectiveAlloc(s.base, vreg_alloc, &valid_alloc);
+                var updated = false;
+                var ei: usize = entries.items.len;
+                while (ei > 0) {
+                    ei -= 1;
+                    const e = &entries.items[ei];
+                    if (MemHelpers.sameBase(e.base, e.alloc_id, s.base, s_id)) {
+                        if (e.offset_bytes == s.offset_bytes and e.kind == s.kind) {
+                            if (e.pending_store_idx) |prev_si| {
+                                dead_stores.items[prev_si] = true;
+                                any_dead_store = true;
+                            }
+                            e.val_vr = s.value;
+                            e.pending_store_idx = ii;
+                            e.from_store = true;
+                            updated = true;
+                        } else if (MemHelpers.rangesOverlap(e.offset_bytes, e.kind.byteSize(), s.offset_bytes, s.kind.byteSize())) {
+                            _ = entries.swapRemove(ei);
+                        }
+                    } else if (!MemHelpers.disjointBase(e.base, e.alloc_id, s.base, s_id)) {
+                        _ = entries.swapRemove(ei);
+                    }
+                }
+                if (!updated and entries.items.len < 128) {
+                    try entries.append(allocator, .{
+                        .base = s.base,
+                        .alloc_id = s_id,
+                        .offset_bytes = s.offset_bytes,
+                        .kind = s.kind,
+                        .val_vr = s.value,
+                        .pending_store_idx = ii,
+                        .from_store = true,
+                    });
+                }
+            } else if (inst == .load_mem_idx) {
+                const l = inst.load_mem_idx;
+                const l_id = effectiveAlloc(l.base, vreg_alloc, &valid_alloc);
+                for (entries.items) |*e| {
+                    if (e.pending_store_idx != null and !MemHelpers.disjointBase(e.base, e.alloc_id, l.base, l_id)) {
+                        e.pending_store_idx = null;
+                    }
+                }
+                var ei: usize = entries.items.len;
+                while (ei > 0) {
+                    ei -= 1;
+                    if (entries.items[ei].val_vr == l.dst or entries.items[ei].base == l.dst) {
+                        _ = entries.swapRemove(ei);
+                    }
+                }
+            } else if (inst == .vload128) {
+                const l = inst.vload128;
+                const l_id = effectiveAlloc(l.base, vreg_alloc, &valid_alloc);
+                for (entries.items) |*e| {
+                    if (e.pending_store_idx == null) continue;
+                    if (MemHelpers.disjointBase(e.base, e.alloc_id, l.base, l_id)) continue;
+                    if (MemHelpers.sameBase(e.base, e.alloc_id, l.base, l_id) and
+                        !MemHelpers.rangesOverlap(e.offset_bytes, e.kind.byteSize(), l.offset_bytes, 16))
+                    {
+                        continue;
+                    }
+                    e.pending_store_idx = null;
+                }
+                var ei: usize = entries.items.len;
+                while (ei > 0) {
+                    ei -= 1;
+                    if (entries.items[ei].val_vr == l.dst or entries.items[ei].base == l.dst) {
+                        _ = entries.swapRemove(ei);
+                    }
+                }
+            } else if (inst == .store_mem_idx) {
+                const s = inst.store_mem_idx;
+                const s_id = effectiveAlloc(s.base, vreg_alloc, &valid_alloc);
+                var ei: usize = entries.items.len;
+                while (ei > 0) {
+                    ei -= 1;
+                    if (!MemHelpers.disjointBase(entries.items[ei].base, entries.items[ei].alloc_id, s.base, s_id)) {
+                        _ = entries.swapRemove(ei);
+                    }
+                }
+            } else if (inst == .vstore128) {
+                const s = inst.vstore128;
+                const s_id = effectiveAlloc(s.base, vreg_alloc, &valid_alloc);
+                var ei: usize = entries.items.len;
+                while (ei > 0) {
+                    ei -= 1;
+                    const e = entries.items[ei];
+                    if (MemHelpers.disjointBase(e.base, e.alloc_id, s.base, s_id)) continue;
+                    if (MemHelpers.sameBase(e.base, e.alloc_id, s.base, s_id) and
+                        !MemHelpers.rangesOverlap(e.offset_bytes, e.kind.byteSize(), s.offset_bytes, 16))
+                    {
+                        continue;
+                    }
+                    _ = entries.swapRemove(ei);
+                }
+            } else if (inst == .load64) {
+                const l = inst.load64;
+                for (entries.items) |*e| e.pending_store_idx = null;
+                var ei: usize = entries.items.len;
+                while (ei > 0) {
+                    ei -= 1;
+                    if (entries.items[ei].val_vr == l.dst or entries.items[ei].base == l.dst) {
+                        _ = entries.swapRemove(ei);
+                    }
+                }
+            } else if (inst == .load_stack or inst == .load_caller_arg) {
+                const dst_vr = if (inst == .load_stack) inst.load_stack.dst else inst.load_caller_arg.dst;
+                for (entries.items) |*e| {
+                    if (e.alloc_id == 0) e.pending_store_idx = null;
+                }
+                var ei: usize = entries.items.len;
+                while (ei > 0) {
+                    ei -= 1;
+                    if (entries.items[ei].val_vr == dst_vr or entries.items[ei].base == dst_vr) {
+                        _ = entries.swapRemove(ei);
+                    }
+                }
+            } else if (inst == .store_stack) {
+                var ei: usize = entries.items.len;
+                while (ei > 0) {
+                    ei -= 1;
+                    if (entries.items[ei].alloc_id == 0) _ = entries.swapRemove(ei);
+                }
+            } else if (inst == .store64 or inst == .mem_copy or inst.operands().is_call) {
+                entries.clearRetainingCapacity();
+            } else {
+                var tb_buf: [2]MachIR.BlockId = undefined;
+                if (inst.trapBlocks(&tb_buf).len > 0) {
+                    for (entries.items) |*e| e.pending_store_idx = null;
+                }
+                const ops = inst.operands();
+                if (ops.def_count > 0) {
+                    var ei: usize = entries.items.len;
+                    while (ei > 0) {
+                        ei -= 1;
+                        var hit = false;
+                        for (ops.defSlice()) |d| {
+                            if (entries.items[ei].val_vr == d or entries.items[ei].base == d) {
+                                hit = true;
+                                break;
+                            }
+                        }
+                        if (hit) _ = entries.swapRemove(ei);
+                    }
+                }
+            }
+        }
+
+        if (any_dead_store) {
+            var old_def_idx: [max_allocs]usize = undefined;
+            for (0..num_allocs) |ai| old_def_idx[ai] = origins[ai].def_idx;
+            var write_idx: usize = 0;
+            for (blk.insts.items, 0..) |inst, ii| {
+                if (!dead_stores.items[ii]) {
+                    for (0..num_allocs) |ai| {
+                        if (origins[ai].def_blk == bi and old_def_idx[ai] == ii) {
+                            origins[ai].def_idx = write_idx;
+                        }
+                    }
+                    blk.insts.items[write_idx] = inst;
+                    write_idx += 1;
+                }
+            }
+            blk.insts.shrinkRetainingCapacity(write_idx);
+        }
+    }
+}
+
+/// General 2-wide `f64x2` SLP vectorizer for straight-line basic blocks containing
+/// independent isomorphic `f64` `fdiv`/`fsqrt` expression trees (strict IEEE-754:
+/// exact lane-wise `fadd`/`fsub`/`fmul`/`fdiv`/`fneg`/`fabs`/`fsqrt`, no FMA contraction,
+/// no FP reassociation; scalar accumulation order outside paired trees is preserved verbatim).
+fn slpVectorizeF64Pairs(allocator: Allocator, func: *MachIR.Func) Allocator.Error!void {
+    const nblocks = func.blocks.items.len;
+    const orig_vc: usize = func.vreg_count;
+    if (nblocks == 0 or orig_vc == 0) return;
+
+    // Fast-skip: check if any non-cold block has >= 2 `f64` fdiv/fsqrt ops.
+    var any_candidate = false;
+    for (func.blocks.items) |*blk| {
+        if (blk.is_cold or blk.insts.items.len < 4) continue;
+        var expensive_fp: usize = 0;
+        for (blk.insts.items) |inst| {
+            if ((inst == .fdiv and !inst.fdiv.is_f32) or (inst == .fsqrt and !inst.fsqrt.is_f32)) {
+                expensive_fp += 1;
+                if (expensive_fp >= 2) {
+                    any_candidate = true;
+                    break;
+                }
+            }
+        }
+        if (any_candidate) break;
+    }
+    if (!any_candidate) return;
+
+    const dc = try allocator.alloc(u32, orig_vc);
+    defer allocator.free(dc);
+    const cv = try allocator.alloc(?i64, orig_vc);
+    defer allocator.free(cv);
+    const cs = try allocator.alloc(?MachIR.VReg, orig_vc);
+    defer allocator.free(cs);
+    try analyzeSingleDefs(allocator, func, dc, cv, cs);
+
+    var sched = try Schedule.orderBlocks(allocator, func);
+    defer sched.deinit(allocator);
+
+    const pred_counts = try allocator.alloc(u32, nblocks);
+    defer allocator.free(pred_counts);
+    @memset(pred_counts, 0);
+    for (sched.block_order) |pbid| {
+        const pi = pbid.index();
+        var sbuf: [2]MachIR.BlockId = undefined;
+        for (func.termSuccs(func.blocks.items[pi].term, &sbuf)) |s| {
+            if (s.index() < nblocks) pred_counts[s.index()] += 1;
+        }
+        if (func.blocks.items[pi].term == .jump_table) {
+            const jt = func.blocks.items[pi].term.jump_table;
+            for (func.jump_table_targets.items[jt.targets_start .. jt.targets_start + jt.targets_len + 1]) |s| {
+                if (s.index() < nblocks) pred_counts[s.index()] += 1;
+            }
+        }
+        var tbuf_c: [2]MachIR.BlockId = undefined;
+        for (func.blocks.items[pi].insts.items) |inst| {
+            for (inst.trapBlocks(&tbuf_c)) |tb| {
+                if (tb.index() < nblocks) pred_counts[tb.index()] += 1;
+            }
+        }
+    }
+    const pred_offs = try allocator.alloc(u32, nblocks + 1);
+    defer allocator.free(pred_offs);
+    var total_preds: u32 = 0;
+    for (0..nblocks) |bi| {
+        pred_offs[bi] = total_preds;
+        total_preds += pred_counts[bi];
+    }
+    pred_offs[nblocks] = total_preds;
+    const pred_list = try allocator.alloc(u32, total_preds);
+    defer allocator.free(pred_list);
+    const pred_fill = try allocator.alloc(u32, nblocks);
+    defer allocator.free(pred_fill);
+    @memcpy(pred_fill, pred_offs[0..nblocks]);
+    for (sched.block_order) |pbid| {
+        const pi: u32 = @intCast(pbid.index());
+        var sbuf: [2]MachIR.BlockId = undefined;
+        for (func.termSuccs(func.blocks.items[pi].term, &sbuf)) |s| {
+            if (s.index() < nblocks) {
+                pred_list[pred_fill[s.index()]] = pi;
+                pred_fill[s.index()] += 1;
+            }
+        }
+        if (func.blocks.items[pi].term == .jump_table) {
+            const jt = func.blocks.items[pi].term.jump_table;
+            for (func.jump_table_targets.items[jt.targets_start .. jt.targets_start + jt.targets_len + 1]) |s| {
+                if (s.index() < nblocks) {
+                    pred_list[pred_fill[s.index()]] = pi;
+                    pred_fill[s.index()] += 1;
+                }
+            }
+        }
+        var tbuf_f: [2]MachIR.BlockId = undefined;
+        for (func.blocks.items[pi].insts.items) |inst| {
+            for (inst.trapBlocks(&tbuf_f)) |tb| {
+                if (tb.index() < nblocks) {
+                    pred_list[pred_fill[tb.index()]] = pi;
+                    pred_fill[tb.index()] += 1;
+                }
+            }
+        }
+    }
+
+    const max_allocs = max_fresh_allocs;
+    var origins: [max_allocs]FreshAllocOrigin = undefined;
+    const vreg_alloc = try allocator.alloc(u32, orig_vc);
+    defer allocator.free(vreg_alloc);
+    const num_allocs = try computeFreshAllocProvenance(allocator, func, &sched, &origins, vreg_alloc);
+
+    const SlpOp = enum { fadd, fsub, fmul, fdiv, fneg, fabs, fsqrt };
+    const SlpInstInfo = struct {
+        op: SlpOp,
+        dst: MachIR.VReg,
+        lhs: MachIR.VReg,
+        rhs: MachIR.VReg, // .none for unary ops
+        is_unary: bool,
+    };
+    const SlpHelpers = struct {
+        fn decodeF64(inst: MachIR.Inst) ?SlpInstInfo {
+            if (inst == .fadd and !inst.fadd.is_f32) return .{ .op = .fadd, .dst = inst.fadd.dst, .lhs = inst.fadd.lhs, .rhs = inst.fadd.rhs, .is_unary = false };
+            if (inst == .fsub and !inst.fsub.is_f32) return .{ .op = .fsub, .dst = inst.fsub.dst, .lhs = inst.fsub.lhs, .rhs = inst.fsub.rhs, .is_unary = false };
+            if (inst == .fmul and !inst.fmul.is_f32) return .{ .op = .fmul, .dst = inst.fmul.dst, .lhs = inst.fmul.lhs, .rhs = inst.fmul.rhs, .is_unary = false };
+            if (inst == .fdiv and !inst.fdiv.is_f32) return .{ .op = .fdiv, .dst = inst.fdiv.dst, .lhs = inst.fdiv.lhs, .rhs = inst.fdiv.rhs, .is_unary = false };
+            if (inst == .fneg and !inst.fneg.is_f32) return .{ .op = .fneg, .dst = inst.fneg.dst, .lhs = inst.fneg.src, .rhs = .none, .is_unary = true };
+            if (inst == .fabs and !inst.fabs.is_f32) return .{ .op = .fabs, .dst = inst.fabs.dst, .lhs = inst.fabs.src, .rhs = .none, .is_unary = true };
+            if (inst == .fsqrt and !inst.fsqrt.is_f32) return .{ .op = .fsqrt, .dst = inst.fsqrt.dst, .lhs = inst.fsqrt.src, .rhs = .none, .is_unary = true };
+            return null;
+        }
+        fn useEscapes(inst: MachIR.Inst, u: MachIR.VReg, v_alloc: []const u32, id: u32) bool {
+            if (inst == .load_mem) return inst.load_mem.base != u;
+            if (inst == .store_mem) return inst.store_mem.base != u or inst.store_mem.value == u;
+            if (inst == .load_mem_idx) return inst.load_mem_idx.base != u or inst.load_mem_idx.index == u;
+            if (inst == .store_mem_idx) return inst.store_mem_idx.base != u or inst.store_mem_idx.index == u or inst.store_mem_idx.value == u;
+            if (inst == .vload128) return inst.vload128.base != u;
+            if (inst == .vstore128) return inst.vstore128.base != u or inst.vstore128.value == u;
+            if (inst == .mov) {
+                const m = inst.mov;
+                return !(m.src == u and m.dst.index() < v_alloc.len and v_alloc[m.dst.index()] == id);
+            }
+            if (inst == .cmp or inst == .cmp_imm) return false;
+            return true;
+        }
+        fn termEscapes(term: MachIR.Terminator) bool {
+            return switch (term) {
+                .branch_nz, .branch_cmp, .branch_cmp_imm => false,
+                .jump, .branch_bit, .branch_fcmp, .jump_table, .ret, .tail_call, .trap => true,
+            };
+        }
+        fn effectiveAlloc(vr: MachIR.VReg, v_alloc: []const u32, valid: *const [max_allocs + 1]bool) u32 {
+            if (vr.index() >= v_alloc.len) return 0;
+            const id = v_alloc[vr.index()];
+            return if (id != 0 and valid[id]) id else 0;
+        }
+        fn sameBase(a_base: MachIR.VReg, a_id: u32, b_base: MachIR.VReg, b_id: u32) bool {
+            if (a_id != 0 or b_id != 0) return a_id != 0 and a_id == b_id;
+            return a_base == b_base;
+        }
+        fn disjointBase(a_base: MachIR.VReg, a_id: u32, b_base: MachIR.VReg, b_id: u32) bool {
+            if (sameBase(a_base, a_id, b_base, b_id)) return false;
+            return a_id != 0 or b_id != 0;
+        }
+        fn rangesOverlap(off1: i32, sz1: u32, off2: i32, sz2: u32) bool {
+            const s1: i64 = off1;
+            const e1: i64 = s1 + @as(i64, sz1);
+            const s2: i64 = off2;
+            const e2: i64 = s2 + @as(i64, sz2);
+            return s1 < e2 and s2 < e1;
+        }
+    };
+
+    const NodePair = struct {
+        i0: usize,
+        i1: usize,
+        v0: MachIR.VReg,
+        v1: MachIR.VReg,
+        op: SlpOp,
+        lhs0: MachIR.VReg,
+        lhs1: MachIR.VReg,
+        rhs0: MachIR.VReg,
+        rhs1: MachIR.VReg,
+        is_unary: bool,
+        vec_vr: MachIR.VReg = .none,
+    };
+    const LeafPack = struct {
+        lo: MachIR.VReg,
+        hi: MachIR.VReg,
+        vec_vr: MachIR.VReg,
+    };
+
+    const can_reach = try allocator.alloc(bool, nblocks);
+    defer allocator.free(can_reach);
+    const bfs_q = try allocator.alloc(u32, nblocks);
+    defer allocator.free(bfs_q);
+    const used_outside = try allocator.alloc(bool, orig_vc);
+    defer allocator.free(used_outside);
+    const def_in_blk = try allocator.alloc(usize, orig_vc);
+    defer allocator.free(def_in_blk);
+
+    const no_def: usize = std.math.maxInt(usize);
+
+    for (sched.block_order) |bid| {
+        const bi = bid.index();
+        if (func.blocks.items[bi].is_cold or func.blocks.items[bi].insts.items.len < 4) continue;
+
+        // Verify >= 2 f64 fdiv/fsqrt ops in `bid`.
+        {
+            var expensive_fp: usize = 0;
+            for (func.blocks.items[bi].insts.items) |inst| {
+                if ((inst == .fdiv and !inst.fdiv.is_f32) or (inst == .fsqrt and !inst.fsqrt.is_f32)) {
+                    expensive_fp += 1;
+                }
+            }
+            if (expensive_fp < 2) continue;
+        }
+
+        // Compute `valid_alloc` for `bid`.
+        var valid_alloc: [max_allocs + 1]bool = @splat(false);
+        if (num_allocs > 0) {
+            @memset(can_reach, false);
+            can_reach[bi] = true;
+            bfs_q[0] = @intCast(bi);
+            var qh: usize = 0;
+            var qt: usize = 1;
+            while (qh < qt) : (qh += 1) {
+                const cur = bfs_q[qh];
+                for (pred_list[pred_offs[cur]..pred_offs[cur + 1]]) |p| {
+                    if (!can_reach[p]) {
+                        can_reach[p] = true;
+                        bfs_q[qt] = p;
+                        qt += 1;
+                    }
+                }
+            }
+            for (0..num_allocs) |ai| {
+                const id: u32 = @intCast(ai + 1);
+                if (!can_reach[origins[ai].def_blk]) continue;
+                var ok = true;
+                for (0..qt) |qi| {
+                    const r = bfs_q[qi];
+                    const r_blk = &func.blocks.items[r];
+                    const start_ii: usize = if (r == origins[ai].def_blk) origins[ai].def_idx + 1 else 0;
+                    for (r_blk.insts.items[start_ii..]) |inst| {
+                        for (inst.operands().useSlice()) |u| {
+                            if (u.index() < orig_vc and vreg_alloc[u.index()] == id) {
+                                if (SlpHelpers.useEscapes(inst, u, vreg_alloc, id)) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!ok) break;
+                    }
+                    if (!ok) break;
+                    if (r != bi) {
+                        for (r_blk.term.uses()) |u| {
+                            if (u != .none and u.index() < orig_vc and vreg_alloc[u.index()] == id and SlpHelpers.termEscapes(r_blk.term)) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (!ok) break;
+                    }
+                }
+                valid_alloc[id] = ok;
+            }
+        }
+
+        // Compute `used_outside` for `bid` (all uses in other blocks or in `bid.term`).
+        @memset(used_outside, false);
+        for (func.blocks.items, 0..) |*ob, ob_i| {
+            if (ob_i == bi) {
+                for (ob.term.uses()) |u| {
+                    if (u != .none and u.index() < orig_vc) used_outside[u.index()] = true;
+                }
+                continue;
+            }
+            for (ob.insts.items) |inst| {
+                for (inst.operands().useSlice()) |u| {
+                    if (u.index() < orig_vc) used_outside[u.index()] = true;
+                }
+            }
+            for (ob.term.uses()) |u| {
+                if (u != .none and u.index() < orig_vc) used_outside[u.index()] = true;
+            }
+        }
+
+        var pairs = std.ArrayList(NodePair).empty;
+        defer pairs.deinit(allocator);
+        var leaf_packs = std.ArrayList(LeafPack).empty;
+        defer leaf_packs.deinit(allocator);
+        var hoisted_loads = std.ArrayList(usize).empty;
+        defer hoisted_loads.deinit(allocator);
+        var roots = std.ArrayList(usize).empty;
+        defer roots.deinit(allocator);
+
+        // Iteratively pair and vectorize one isomorphic `fdiv`/`fsqrt` pair per round (bounded by 16 rounds).
+        for (0..16) |_| {
+            const insts = func.blocks.items[bi].insts.items;
+            @memset(def_in_blk, no_def);
+            for (insts, 0..) |inst, ii| {
+                const ops = inst.operands();
+                if (ops.def_count == 1) {
+                    const d = ops.defs[0];
+                    if (d.index() < orig_vc and dc[d.index()] == 1) {
+                        def_in_blk[d.index()] = ii;
+                    }
+                }
+            }
+
+            // Collect candidate `fdiv` roots first, then `fsqrt` roots.
+            roots.clearRetainingCapacity();
+            for (insts, 0..) |inst, ii| {
+                if (inst == .fdiv and !inst.fdiv.is_f32 and inst.fdiv.dst.index() < orig_vc and def_in_blk[inst.fdiv.dst.index()] == ii) {
+                    try roots.append(allocator, ii);
+                }
+            }
+            for (insts, 0..) |inst, ii| {
+                if (inst == .fsqrt and !inst.fsqrt.is_f32 and inst.fsqrt.dst.index() < orig_vc and def_in_blk[inst.fsqrt.dst.index()] == ii) {
+                    try roots.append(allocator, ii);
+                }
+            }
+            if (roots.items.len < 2) break;
+
+            var did_pair = false;
+            var ri0: usize = 0;
+            while (ri0 < roots.items.len and !did_pair) : (ri0 += 1) {
+                const r0 = roots.items[ri0];
+                const info0 = SlpHelpers.decodeF64(insts[r0]) orelse continue;
+
+                var ri1: usize = ri0 + 1;
+                while (ri1 < roots.items.len and !did_pair) : (ri1 += 1) {
+                    const r1 = roots.items[ri1];
+                    const info1 = SlpHelpers.decodeF64(insts[r1]) orelse continue;
+                    if (info0.op != info1.op) continue;
+
+                    // 1. Recursively match isomorphic upward FP DAG from `(r0, r1)`.
+                    pairs.clearRetainingCapacity();
+                    const MatchCtx = struct {
+                        insts: []const MachIR.Inst,
+                        def_idx: []const usize,
+                        out_pairs: *std.ArrayList(NodePair),
+                        alloc: Allocator,
+
+                        fn matchVals(self: *@This(), v0: MachIR.VReg, v1: MachIR.VReg, depth: u8) Allocator.Error!bool {
+                            if (v0 == v1 or depth >= 16 or self.out_pairs.items.len >= 32) return true;
+                            for (self.out_pairs.items) |p| {
+                                if (p.v0 == v0 and p.v1 == v1) return true;
+                                if (p.v0 == v0 or p.v1 == v1 or p.v0 == v1 or p.v1 == v0) return true; // treat as pack leaf
+                            }
+                            if (v0.index() >= self.def_idx.len or v1.index() >= self.def_idx.len) return true;
+                            const idx0 = self.def_idx[v0.index()];
+                            const idx1 = self.def_idx[v1.index()];
+                            if (idx0 == no_def or idx1 == no_def or idx0 == idx1) return true;
+                            const d0 = SlpHelpers.decodeF64(self.insts[idx0]) orelse return true;
+                            const d1 = SlpHelpers.decodeF64(self.insts[idx1]) orelse return true;
+                            if (d0.op != d1.op) return true;
+                            if (!try self.matchVals(d0.lhs, d1.lhs, depth + 1)) return false;
+                            if (!d0.is_unary) {
+                                if (!try self.matchVals(d0.rhs, d1.rhs, depth + 1)) return false;
+                            }
+                            // Re-check conflict after recursion.
+                            for (self.out_pairs.items) |p| {
+                                if (p.v0 == v0 and p.v1 == v1) return true;
+                                if (p.i0 == idx0 or p.i1 == idx1 or p.i0 == idx1 or p.i1 == idx0) return true;
+                            }
+                            try self.out_pairs.append(self.alloc, .{
+                                .i0 = idx0,
+                                .i1 = idx1,
+                                .v0 = v0,
+                                .v1 = v1,
+                                .op = d0.op,
+                                .lhs0 = d0.lhs,
+                                .lhs1 = d1.lhs,
+                                .rhs0 = d0.rhs,
+                                .rhs1 = d1.rhs,
+                                .is_unary = d0.is_unary,
+                            });
+                            return true;
+                        }
+                    };
+                    var mctx = MatchCtx{
+                        .insts = insts,
+                        .def_idx = def_in_blk,
+                        .out_pairs = &pairs,
+                        .alloc = allocator,
+                    };
+                    _ = try mctx.matchVals(info0.dst, info1.dst, 0);
+                    if (pairs.items.len == 0) continue;
+
+                    // 2. Extend downward across isomorphic pure `fmul` chains consuming paired values.
+                    for (0..3) |_| {
+                        var added_any = false;
+                        const cur_len = pairs.items.len;
+                        if (cur_len >= 48) break;
+                        // Look for unclaimed f64 `fmul` pairs `(m0, m1)` whose lhs is an existing pair.
+                        for (0..cur_len) |pi| {
+                            if (pairs.items.len >= 48) break;
+                            const pv0 = pairs.items[pi].v0;
+                            const pv1 = pairs.items[pi].v1;
+                            // Collect up to 4 fmul consumers of pv0 and pv1 in program order.
+                            var c0s: [4]usize = undefined;
+                            var c0_n: usize = 0;
+                            var c1s: [4]usize = undefined;
+                            var c1_n: usize = 0;
+                            for (insts, 0..) |cand, ci| {
+                                if (cand != .fmul or cand.fmul.is_f32) continue;
+                                if (cand.fmul.dst.index() >= orig_vc or def_in_blk[cand.fmul.dst.index()] != ci) continue;
+                                var already = false;
+                                for (pairs.items) |ep| {
+                                    if (ep.i0 == ci or ep.i1 == ci) {
+                                        already = true;
+                                        break;
+                                    }
+                                }
+                                if (already) continue;
+                                if (cand.fmul.lhs == pv0 and c0_n < 4) {
+                                    c0s[c0_n] = ci;
+                                    c0_n += 1;
+                                }
+                                if (cand.fmul.lhs == pv1 and c1_n < 4) {
+                                    c1s[c1_n] = ci;
+                                    c1_n += 1;
+                                }
+                            }
+                            const n_match = @min(c0_n, c1_n);
+                            for (0..n_match) |mi| {
+                                if (pairs.items.len >= 48) break;
+                                const ci0 = c0s[mi];
+                                const ci1 = c1s[mi];
+                                if (ci0 == ci1) continue;
+                                var clash = false;
+                                for (pairs.items) |ep| {
+                                    if (ep.i0 == ci0 or ep.i1 == ci0 or ep.i0 == ci1 or ep.i1 == ci1) {
+                                        clash = true;
+                                        break;
+                                    }
+                                }
+                                if (clash) continue;
+                                const f0 = insts[ci0].fmul;
+                                const f1 = insts[ci1].fmul;
+                                // Only attach `fmul` pairs whose rhs is already paired or is a safe leaf/load (never
+                                // pulling in an unhoistable scalar computation that would reject the root pair).
+                                const rhsOk = struct {
+                                    fn ok(rv: MachIR.VReg, ps: []const NodePair, d_map: []const usize, b_insts: []const MachIR.Inst) bool {
+                                        for (ps) |ep| {
+                                            if (ep.v0 == rv or ep.v1 == rv) return true;
+                                        }
+                                        if (rv.index() >= d_map.len) return true;
+                                        const rdi = d_map[rv.index()];
+                                        if (rdi == no_def) return true;
+                                        return b_insts[rdi] == .load_mem and b_insts[rdi].load_mem.kind == .f64;
+                                    }
+                                }.ok;
+                                if (!rhsOk(f0.rhs, pairs.items, def_in_blk, insts) or !rhsOk(f1.rhs, pairs.items, def_in_blk, insts)) continue;
+                                try pairs.append(allocator, .{
+                                    .i0 = ci0,
+                                    .i1 = ci1,
+                                    .v0 = f0.dst,
+                                    .v1 = f1.dst,
+                                    .op = .fmul,
+                                    .lhs0 = f0.lhs,
+                                    .lhs1 = f1.lhs,
+                                    .rhs0 = f0.rhs,
+                                    .rhs1 = f1.rhs,
+                                    .is_unary = false,
+                                });
+                                added_any = true;
+                            }
+                        }
+                        if (!added_any) break;
+                    }
+
+                    // 3. Build `in_pset` bitmap and find `first_ext_use` (earliest instruction outside
+                    //    `P_set` that reads any `v0`/`v1` defined in `P_set`).
+                    const in_pset = try allocator.alloc(bool, insts.len);
+                    defer allocator.free(in_pset);
+                    @memset(in_pset, false);
+                    var min_pset_idx: usize = insts.len;
+                    var max_pset_idx: usize = 0;
+                    for (pairs.items) |p| {
+                        in_pset[p.i0] = true;
+                        in_pset[p.i1] = true;
+                        if (p.i0 < min_pset_idx) min_pset_idx = p.i0;
+                        if (p.i1 < min_pset_idx) min_pset_idx = p.i1;
+                        if (p.i0 > max_pset_idx) max_pset_idx = p.i0;
+                        if (p.i1 > max_pset_idx) max_pset_idx = p.i1;
+                    }
+
+                    var first_ext_use: usize = insts.len;
+                    for (insts, 0..) |inst, ii| {
+                        if (in_pset[ii]) continue;
+                        var uses_p = false;
+                        for (inst.operands().useSlice()) |u| {
+                            if (u.index() < orig_vc) {
+                                const di = def_in_blk[u.index()];
+                                if (di != no_def and in_pset[di]) {
+                                    uses_p = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (uses_p) {
+                            first_ext_use = ii;
+                            break;
+                        }
+                    }
+
+                    // Forbid moving any paired op or hoisted load across a call or trap (either hoisting OR sinking).
+                    var crosses_hazard = false;
+                    const haz_lo = @min(min_pset_idx, first_ext_use);
+                    const haz_hi = @max(max_pset_idx + 1, first_ext_use);
+                    if (haz_lo < haz_hi) {
+                        for (insts[haz_lo..haz_hi]) |mid| {
+                            var tb_buf: [2]MachIR.BlockId = undefined;
+                            if (mid.operands().is_call or mid.trapBlocks(&tb_buf).len > 0) {
+                                crosses_hazard = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (crosses_hazard) continue;
+
+                    // 4. Verify EVERY external leaf operand of `P_set` is either already available before
+                    //    `first_ext_use` OR is a safely-hoistable `load_mem` (disjoint from all intervening stores).
+                    hoisted_loads.clearRetainingCapacity();
+                    var sched_ok = true;
+                    const checkLeaf = struct {
+                        fn run(
+                            lv: MachIR.VReg,
+                            blk_insts: []const MachIR.Inst,
+                            d_idx_map: []const usize,
+                            p_set: []const bool,
+                            ins_pos: usize,
+                            max_p: usize,
+                            v_alloc: []const u32,
+                            v_valid: *const [max_allocs + 1]bool,
+                            hoist_list: *std.ArrayList(usize),
+                            alloc: Allocator,
+                        ) Allocator.Error!bool {
+                            if (lv == .none or lv.index() >= d_idx_map.len) return true;
+                            const di = d_idx_map[lv.index()];
+                            if (di == no_def) {
+                                // Defined outside `blk` (or multi-def). Verify not redefined inside `blk`
+                                // before either its original use (`max_p`) or the vector insertion point (`ins_pos`).
+                                const redef_end = @max(max_p + 1, ins_pos);
+                                for (blk_insts[0..redef_end]) |bi_inst| {
+                                    for (bi_inst.operands().defSlice()) |d| {
+                                        if (d == lv) return false;
+                                    }
+                                }
+                                return true;
+                            }
+                            if (p_set[di]) return true; // internal paired node
+                            if (di < ins_pos) return true; // already defined before `ins_pos`
+
+                            // `di >= ins_pos`: allow hoisting ONLY for `load_mem(.f64)` with base unchanged in `[ins_pos .. di)`
+                            // and zero aliasing stores/calls/traps in `[ins_pos .. di)`.
+                            if (blk_insts[di] != .load_mem) return false;
+                            const ld = blk_insts[di].load_mem;
+                            if (ld.kind != .f64) return false;
+                            for (blk_insts[ins_pos..di]) |mid_def| {
+                                for (mid_def.operands().defSlice()) |d| {
+                                    if (d == ld.base) return false;
+                                }
+                            }
+                            const l_id = SlpHelpers.effectiveAlloc(ld.base, v_alloc, v_valid);
+                            for (blk_insts[ins_pos..di]) |mid| {
+                                if (mid == .store_mem) {
+                                    const s = mid.store_mem;
+                                    const s_id = SlpHelpers.effectiveAlloc(s.base, v_alloc, v_valid);
+                                    if (SlpHelpers.disjointBase(ld.base, l_id, s.base, s_id)) continue;
+                                    if (SlpHelpers.sameBase(ld.base, l_id, s.base, s_id) and
+                                        !SlpHelpers.rangesOverlap(ld.offset_bytes, 8, s.offset_bytes, s.kind.byteSize()))
+                                    {
+                                        continue;
+                                    }
+                                    return false;
+                                } else if (mid == .vstore128) {
+                                    const s = mid.vstore128;
+                                    const s_id = SlpHelpers.effectiveAlloc(s.base, v_alloc, v_valid);
+                                    if (SlpHelpers.disjointBase(ld.base, l_id, s.base, s_id)) continue;
+                                    if (SlpHelpers.sameBase(ld.base, l_id, s.base, s_id) and
+                                        !SlpHelpers.rangesOverlap(ld.offset_bytes, 8, s.offset_bytes, 16))
+                                    {
+                                        continue;
+                                    }
+                                    return false;
+                                } else if (mid == .store_mem_idx) {
+                                    const s = mid.store_mem_idx;
+                                    const s_id = SlpHelpers.effectiveAlloc(s.base, v_alloc, v_valid);
+                                    if (!SlpHelpers.disjointBase(ld.base, l_id, s.base, s_id)) return false;
+                                } else if (mid == .store_stack) {
+                                    if (l_id == 0) return false;
+                                } else if (mid == .store64 or mid == .mem_copy or mid.operands().is_call) {
+                                    return false;
+                                } else {
+                                    var tb_buf: [2]MachIR.BlockId = undefined;
+                                    if (mid.trapBlocks(&tb_buf).len > 0) return false;
+                                }
+                            }
+                            for (hoist_list.items) |h| {
+                                if (h == di) return true;
+                            }
+                            try hoist_list.append(alloc, di);
+                            return true;
+                        }
+                    }.run;
+
+                    for (pairs.items) |p| {
+                        if (!try checkLeaf(p.lhs0, insts, def_in_blk, in_pset, first_ext_use, max_pset_idx, vreg_alloc, &valid_alloc, &hoisted_loads, allocator) or
+                            !try checkLeaf(p.lhs1, insts, def_in_blk, in_pset, first_ext_use, max_pset_idx, vreg_alloc, &valid_alloc, &hoisted_loads, allocator))
+                        {
+                            sched_ok = false;
+                            break;
+                        }
+                        if (!p.is_unary) {
+                            if (!try checkLeaf(p.rhs0, insts, def_in_blk, in_pset, first_ext_use, max_pset_idx, vreg_alloc, &valid_alloc, &hoisted_loads, allocator) or
+                                !try checkLeaf(p.rhs1, insts, def_in_blk, in_pset, first_ext_use, max_pset_idx, vreg_alloc, &valid_alloc, &hoisted_loads, allocator))
+                            {
+                                sched_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (!sched_ok) continue;
+
+                    // Verify topological order of `pairs` (every internal operand pair precedes its consumer).
+                    for (pairs.items, 0..) |p, pi| {
+                        const checkInternalOrder = struct {
+                            fn ok(ps: []const NodePair, limit: usize, a: MachIR.VReg, b: MachIR.VReg, p_set: []const bool, d_map: []const usize) bool {
+                                const a_in = a.index() < d_map.len and d_map[a.index()] != no_def and p_set[d_map[a.index()]];
+                                const b_in = b.index() < d_map.len and d_map[b.index()] != no_def and p_set[d_map[b.index()]];
+                                if (!a_in and !b_in) return true;
+                                if (a_in and b_in) {
+                                    for (ps[0..limit]) |prev| {
+                                        if (prev.v0 == a and prev.v1 == b) return true;
+                                    }
+                                    return false;
+                                }
+                                // One lane in `P_set` and one outside: require the in-`P_set` lane to have an earlier def.
+                                for (ps[0..limit]) |prev| {
+                                    if ((a_in and (prev.v0 == a or prev.v1 == a)) or (b_in and (prev.v0 == b or prev.v1 == b))) return true;
+                                }
+                                return false;
+                            }
+                        }.ok;
+                        if (!checkInternalOrder(pairs.items, pi, p.lhs0, p.lhs1, in_pset, def_in_blk)) {
+                            sched_ok = false;
+                            break;
+                        }
+                        if (!p.is_unary and !checkInternalOrder(pairs.items, pi, p.rhs0, p.rhs1, in_pset, def_in_blk)) {
+                            sched_ok = false;
+                            break;
+                        }
+                    }
+                    if (!sched_ok) continue;
+
+                    // 5. Check which scalar results in `pairs` need `vextract_lane` (used outside `P_set`,
+                    //    or used in a mixed non-paired lane inside `P_set`).
+                    const need_ext0 = try allocator.alloc(bool, pairs.items.len);
+                    defer allocator.free(need_ext0);
+                    const need_ext1 = try allocator.alloc(bool, pairs.items.len);
+                    defer allocator.free(need_ext1);
+                    @memset(need_ext0, false);
+                    @memset(need_ext1, false);
+                    for (pairs.items, 0..) |p, pi| {
+                        if (used_outside[p.v0.index()]) need_ext0[pi] = true;
+                        if (used_outside[p.v1.index()]) need_ext1[pi] = true;
+                        for (insts, 0..) |inst, ii| {
+                            if (in_pset[ii]) continue;
+                            for (inst.operands().useSlice()) |u| {
+                                if (u == p.v0) need_ext0[pi] = true;
+                                if (u == p.v1) need_ext1[pi] = true;
+                            }
+                        }
+                    }
+                    // Also check mixed uses inside `pairs` (where a pair operand isn't an exact earlier `(v0, v1)` pair).
+                    for (pairs.items, 0..) |p, pi| {
+                        const markMixed = struct {
+                            fn run(ps: []const NodePair, limit: usize, a: MachIR.VReg, b: MachIR.VReg, e0: []bool, e1: []bool) void {
+                                for (ps[0..limit]) |prev| {
+                                    if (prev.v0 == a and prev.v1 == b) return;
+                                }
+                                for (ps[0..limit], 0..) |prev, qi| {
+                                    if (prev.v0 == a or prev.v0 == b) e0[qi] = true;
+                                    if (prev.v1 == a or prev.v1 == b) e1[qi] = true;
+                                }
+                            }
+                        }.run;
+                        markMixed(pairs.items, pi, p.lhs0, p.lhs1, need_ext0, need_ext1);
+                        if (!p.is_unary) markMixed(pairs.items, pi, p.rhs0, p.rhs1, need_ext0, need_ext1);
+                    }
+
+                    // 6. Emit the hoisted loads + packed leaves + vector ops + required lane extracts at `first_ext_use`!
+                    var emitted = std.ArrayList(MachIR.Inst).empty;
+                    defer emitted.deinit(allocator);
+                    leaf_packs.clearRetainingCapacity();
+
+                    const hoisted_mask = try allocator.alloc(bool, insts.len);
+                    defer allocator.free(hoisted_mask);
+                    @memset(hoisted_mask, false);
+                    for (hoisted_loads.items) |hi| {
+                        hoisted_mask[hi] = true;
+                        try emitted.append(allocator, insts[hi]);
+                    }
+
+                    const resolveVecOperand = struct {
+                        fn get(
+                            f: *MachIR.Func,
+                            out_emitted: *std.ArrayList(MachIR.Inst),
+                            ps: []const NodePair,
+                            limit: usize,
+                            packs: *std.ArrayList(LeafPack),
+                            a: MachIR.VReg,
+                            b: MachIR.VReg,
+                            alloc: Allocator,
+                        ) Allocator.Error!MachIR.VReg {
+                            for (ps[0..limit]) |prev| {
+                                if (prev.v0 == a and prev.v1 == b) return prev.vec_vr;
+                            }
+                            for (packs.items) |lp| {
+                                if (lp.lo == a and lp.hi == b) return lp.vec_vr;
+                            }
+                            const v = try f.newVecReg();
+                            if (a == b) {
+                                try out_emitted.append(alloc, .{ .vsplat = .{ .dst = v, .src = a, .kind = .f64x2 } });
+                            } else {
+                                try out_emitted.append(alloc, .{ .vpack_f64x2 = .{ .dst = v, .lo = a, .hi = b } });
+                            }
+                            try packs.append(alloc, .{ .lo = a, .hi = b, .vec_vr = v });
+                            return v;
+                        }
+                    }.get;
+
+                    for (pairs.items, 0..) |*p, pi| {
+                        const vl = try resolveVecOperand(func, &emitted, pairs.items, pi, &leaf_packs, p.lhs0, p.lhs1, allocator);
+                        const vd = try func.newVecReg();
+                        p.vec_vr = vd;
+                        if (p.is_unary) {
+                            const uop: MachIR.SimdUnaryOp = switch (p.op) {
+                                .fneg => .fneg,
+                                .fabs => .fabs,
+                                .fsqrt => .fsqrt,
+                                .fadd, .fsub, .fmul, .fdiv => unreachable, // unary SLP ops are only fneg/fabs/fsqrt
+                            };
+                            try emitted.append(allocator, .{ .vunop = .{
+                                .op = uop,
+                                .dst = vd,
+                                .src = vl,
+                                .kind = .f64x2,
+                                .dst_kind = .f64x2,
+                            } });
+                        } else {
+                            const vr = try resolveVecOperand(func, &emitted, pairs.items, pi, &leaf_packs, p.rhs0, p.rhs1, allocator);
+                            const bop: MachIR.SimdBinaryOp = switch (p.op) {
+                                .fadd => .fadd,
+                                .fsub => .fsub,
+                                .fmul => .fmul,
+                                .fdiv => .fdiv,
+                                .fneg, .fabs, .fsqrt => unreachable, // binary SLP ops are only fadd/fsub/fmul/fdiv
+                            };
+                            try emitted.append(allocator, .{ .vbinop = .{
+                                .op = bop,
+                                .dst = vd,
+                                .lhs = vl,
+                                .rhs = vr,
+                                .kind = .f64x2,
+                                .dst_kind = .f64x2,
+                            } });
+                        }
+                        // Emit lane 1 before lane 0 so `vd` dies at lane 0 and RegAlloc can coalesce `p.v0 == vd` (0 `fmov`s).
+                        if (need_ext1[pi]) {
+                            try emitted.append(allocator, .{ .vextract_lane = .{
+                                .dst = p.v1,
+                                .src = vd,
+                                .kind = .f64x2,
+                                .lane = 1,
+                            } });
+                        }
+                        if (need_ext0[pi]) {
+                            try emitted.append(allocator, .{ .vextract_lane = .{
+                                .dst = p.v0,
+                                .src = vd,
+                                .kind = .f64x2,
+                                .lane = 0,
+                            } });
+                        }
+                    }
+
+                    // 7. Rebuild `blk.insts` with `emitted` spliced at `first_ext_use` and `in_pset`/`hoisted_mask` removed.
+                    var rebuilt = std.ArrayList(MachIR.Inst).empty;
+                    errdefer rebuilt.deinit(func.allocator);
+                    try rebuilt.ensureTotalCapacity(func.allocator, insts.len + emitted.items.len);
+                    var old_def_idx: [max_allocs]usize = undefined;
+                    for (0..num_allocs) |ai| old_def_idx[ai] = origins[ai].def_idx;
+                    for (insts, 0..) |inst, ii| {
+                        if (ii == first_ext_use) {
+                            try rebuilt.appendSlice(func.allocator, emitted.items);
+                        }
+                        if (!in_pset[ii] and !hoisted_mask[ii]) {
+                            for (0..num_allocs) |ai| {
+                                if (origins[ai].def_blk == bi and old_def_idx[ai] == ii) {
+                                    origins[ai].def_idx = rebuilt.items.len;
+                                }
+                            }
+                            try rebuilt.append(func.allocator, inst);
+                        }
+                    }
+                    if (first_ext_use == insts.len) {
+                        try rebuilt.appendSlice(func.allocator, emitted.items);
+                    }
+                    func.blocks.items[bi].insts.deinit(func.allocator);
+                    func.blocks.items[bi].insts = rebuilt;
+                    did_pair = true;
+                }
+            }
+            if (!did_pair) break;
+        }
+    }
+}
+
 fn setInstSingleDst(inst: *MachIR.Inst, new_dst: MachIR.VReg) bool {
     switch (inst.*) {
         inline .add_imm,
@@ -10917,6 +13088,7 @@ fn setInstSingleDst(inst: *MachIR.Inst, new_dst: MachIR.VReg) bool {
         .vstore128,
         .mem_copy,
         .vsplat,
+        .vpack_f64x2,
         .vfrom_u128,
         .vto_u128,
         .vextract_lane,

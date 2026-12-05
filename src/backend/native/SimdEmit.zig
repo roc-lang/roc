@@ -67,6 +67,31 @@ pub fn a64VSplatFloat(buf: *std.ArrayList(u8), allocator: Allocator, dst: u5, fp
     try a64Simd2(buf, allocator, opcode, dst, fpr_src);
 }
 
+/// Emit `ZIP1 Vd.2D, Vlo.2D, Vhi.2D` on AArch64 (packing two `f64` scalars `(lo, hi)` into `f64x2`).
+pub fn a64VPackF64x2(buf: *std.ArrayList(u8), allocator: Allocator, dst: u5, lo: u5, hi: u5) Allocator.Error!void {
+    try a64Simd3(buf, allocator, 0x4EC03800, dst, lo, hi);
+}
+
+/// Emit scalar float lane extraction `FMOV`/`DUP` from `.vec128` `src` into `.fpr` `dst` on AArch64.
+pub fn a64VExtractLaneFloat(buf: *std.ArrayList(u8), allocator: Allocator, dst: u5, src: u5, kind: SimdKind, lane: u4) Allocator.Error!void {
+    if (lane == 0) {
+        if (dst == src) return;
+        const fmov_op: u32 = switch (kind) {
+            .f32x4 => 0x1E204000, // FMOV Sd, Sn
+            .f64x2 => 0x1E604000, // FMOV Dd, Dn
+            .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => unreachable, // float extract requires f32x4 or f64x2
+        };
+        try a64Simd2(buf, allocator, fmov_op, dst, src);
+        return;
+    }
+    const imm5: u5 = switch (kind) {
+        .f32x4 => (@as(u5, lane) << 3) | 4,
+        .f64x2 => (@as(u5, lane) << 4) | 8,
+        .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => unreachable, // float extract requires f32x4 or f64x2
+    };
+    try emit32(buf, allocator, 0x5E000400 | (@as(u32, imm5) << 16) | (@as(u32, src) << 5) | dst); // DUP Sd/Dd, Vn.S/D[lane]
+}
+
 fn a64Simd3(buf: *std.ArrayList(u8), allocator: Allocator, opcode: u32, dst: u5, lhs: u5, rhs: u5) Allocator.Error!void {
     std.debug.assert((opcode & 0x001F03FF) == 0);
     try emit32(buf, allocator, opcode | (@as(u32, rhs) << 16) | (@as(u32, lhs) << 5) | dst);
@@ -767,6 +792,51 @@ pub fn x64VSplatFloat(buf: *std.ArrayList(u8), allocator: Allocator, is_v1: bool
             }
         },
         .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => unreachable, // float splat requires f32x4 or f64x2
+    }
+}
+
+/// Emit `UNPCKLPD` / `VUNPCKLPD` on x86-64 (packing two `f64` XMM scalars `(lo, hi)` into `f64x2`).
+pub fn x64VPackF64x2(buf: *std.ArrayList(u8), allocator: Allocator, is_v1: bool, dst: u4, lo: u4, hi: u4, temps: *X64TempVecs) Allocator.Error!void {
+    if (!is_v1) {
+        try x64VexRRR(buf, allocator, .map_0f, .p66, 0x14, dst, lo, hi); // VUNPCKLPD dst, lo, hi
+        return;
+    }
+    if (dst == hi and dst != lo) {
+        const tmp = try temps.alloc();
+        try x64VMov(buf, allocator, tmp, hi);
+        try x64VMov(buf, allocator, dst, lo);
+        try x64SseRR(buf, allocator, .map_0f, .p66, 0x14, dst, tmp); // UNPCKLPD dst, tmp
+    } else {
+        if (dst != lo) try x64VMov(buf, allocator, dst, lo);
+        try x64SseRR(buf, allocator, .map_0f, .p66, 0x14, dst, hi); // UNPCKLPD dst, hi
+    }
+}
+
+/// Emit float lane extraction from XMM vector `src` into XMM FPR `dst` on x86-64.
+pub fn x64VExtractLaneFloat(buf: *std.ArrayList(u8), allocator: Allocator, is_v1: bool, dst: u4, src: u4, kind: SimdKind, lane: u4) Allocator.Error!void {
+    if (lane == 0) {
+        if (dst != src) try x64VMov(buf, allocator, dst, src);
+        return;
+    }
+    switch (kind) {
+        .f64x2 => {
+            if (is_v1) {
+                if (dst != src) try x64VMov(buf, allocator, dst, src);
+                try x64SseRR(buf, allocator, .map_0f, .p66, 0x15, dst, dst); // UNPCKHPD dst, dst
+            } else {
+                try x64VexRRR(buf, allocator, .map_0f, .p66, 0x15, dst, src, src); // VUNPCKHPD dst, src, src
+            }
+        },
+        .f32x4 => {
+            const imm: u8 = @intCast(lane);
+            if (is_v1) {
+                if (dst != src) try x64VMov(buf, allocator, dst, src);
+                try x64SseRRI(buf, allocator, .map_0f, .none, 0xC6, dst, dst, imm); // SHUFPS dst, dst, lane
+            } else {
+                try x64VexRRRI(buf, allocator, .map_0f, .none, 0xC6, dst, src, src, imm); // VSHUFPS dst, src, src, lane
+            }
+        },
+        .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => unreachable, // float extract requires f32x4 or f64x2
     }
 }
 
