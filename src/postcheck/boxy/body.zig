@@ -32,6 +32,7 @@ const Match = @import("match.zig");
 const Allocator = std.mem.Allocator;
 const CIR = can.CIR;
 const checked = check.CheckedModule;
+const checked_names = check.CheckedNames;
 const static_dispatch = check.StaticDispatchRegistry;
 const NumeralLiteral = can.ModuleEnv.NumeralLiteral;
 const LIR = lir_core.LIR;
@@ -145,8 +146,11 @@ pub const Task = union(enum) {
     numeral_arg: struct { literal: NumeralLiteral, ty: TypeId },
     /// Pop a `for` loop's iterable and run the loop.
     for_start: struct { loop: u32, pattern: PatternId, body: ExprId, plan: static_dispatch.IteratorForPlanId },
-    /// Rebind a merge's binders to their values before its construct.
+    /// Rebind a merge's binders to their values where its branches start.
     restore_merge: MergeId,
+    /// Rebind the binders a match guard reassigns to their versions after
+    /// it, where its branch body starts.
+    bind_guard_versions: []const GuardVersion,
     /// Rebind a merge's binders to its join's parameters.
     enter_merge: MergeId,
     /// Pop a loop condition: enter the body or leave the loop.
@@ -160,6 +164,8 @@ pub const Task = union(enum) {
     /// Leave the instantiation a destructured alias use lowered its
     /// declaration at.
     restore_env: types.Env,
+    /// Leave a destructured alias use (`Builder.destructured_use`).
+    restore_destructured_use: ?DestructuredUse,
     /// Lower the forwarded lookup `expr` of a generalized scheme alias, in
     /// the alias's scope, at the function type `ty` of the alias's use
     /// (`Builder.lowerAliasUse`).
@@ -257,13 +263,15 @@ pub const Task = union(enum) {
     ret,
     /// Pop the left operand of a short-circuit operator.
     short_circuit: struct { is_and: bool, rhs: ExprId, join: LIR.JoinPointId },
-    /// Pop the scrutinee of a match and compile its branches.
-    match_start: ExprId,
+    /// Pop the scrutinee of a match and compile its branches. `binders` are
+    /// what the match merges: those it reassigns that were bound before its
+    /// scrutinee, which may declare more.
+    match_start: struct { expr: ExprId, binders: []const BinderId },
     /// Continue a match's decision-tree emission with the statement that
     /// answers its outstanding request (null on its first step).
     match_advance: struct { state: *Match.State, input: ?CFStmtId },
     /// Pop a match guard's value into `cond`, continuing at `next`.
-    match_guard_done: struct { cond: LocalId, next: CFStmtId },
+    match_guard_done: struct { cond: LocalId, next: CFStmtId, versions: []const GuardVersion },
 };
 
 /// A literal conversion the compile-time evaluator runs where the literal
@@ -286,12 +294,23 @@ pub const LiteralAt = union(enum) {
 };
 
 /// A control-flow construct's merge of the binders it reassigns (a checked
-/// state merge plan): their values before it, and the join parameters that
-/// carry their values after it.
+/// state merge plan): their values where its branches start, and the join
+/// parameters that carry their values after it.
 pub const Merge = struct {
     binders: []const BinderId,
+    /// The binders' values where the branches lowered next start: those the
+    /// construct starts with, until an `if` level's condition, which runs
+    /// before both of its sides, records the values it leaves.
     pre: []LocalId,
     params: []LocalId,
+};
+
+/// A local holding the version a match guard leaves of a binder its match
+/// merges. The guarded body lowers before its guard, so it reads this local,
+/// which the guard's path assigns once the guard is lowered.
+pub const GuardVersion = struct {
+    binder: BinderId,
+    local: LocalId,
 };
 
 /// Names a `Merge` by its index among the builder's merges.
@@ -492,6 +511,10 @@ const LocalProcScope = struct {
 /// A `literal_argument` root of a module, whose thunk a body composes once.
 const RootThunkKey = struct { module: ModuleIndex, root: checked.ComptimeRootId };
 
+/// A destructuring scheme alias's lookup being lowered at a use of a name it
+/// binds (`Builder.destructured_use`).
+const DestructuredUse = struct { module: ModuleIndex, lookup: ExprId, use: ExprId };
+
 /// The lowering state a literal chain restores once its tasks have run.
 const SavedScope = struct {
     module: ModuleIndex,
@@ -582,6 +605,10 @@ pub const Builder = struct {
     layout: Tables.InputLayout = .{},
     /// The thunk composed for each `literal_argument` root this body reads.
     root_thunks: std.AutoHashMapUnmanaged(RootThunkKey, Word) = .empty,
+    /// While lowering a destructuring scheme alias's declaration at a use
+    /// of a name it binds: its lookup is instantiated at that use, whose
+    /// edge checking recorded (design.md "Polymorphic Constants").
+    destructured_use: ?DestructuredUse = null,
     /// While lowering a literal thunk's or literal argument root's chain:
     /// where its frames start in `alias_scopes`. An edge argument or
     /// dictionary naming a scope outside them is one the chain never reads.
@@ -609,6 +636,8 @@ pub const Builder = struct {
     /// innermost last.
     type_descs: collections.DenseMapUnmanaged(TypeId, LocalId) = .empty,
     product_shapes: collections.DenseMapUnmanaged(TypeId, LIR.StmtRowId(LIR.ProductShape)) = .empty,
+    /// Some shape in `product_shapes` marks a field boxable.
+    has_boxable_shape: bool = false,
 
     constant_slots: collections.DenseMapUnmanaged(LocalId, LIR.StaticDataId) = .empty,
     /// The recipes of the hidden words this body reads (`tables.zig`).
@@ -764,17 +793,18 @@ pub const Builder = struct {
         try pending.append(self.allocator, root);
         while (pending.pop()) |expr| {
             try self.result_exprs.put(self.allocator, expr, {});
-            switch (self.bodies().exprData(expr)) {
-                .block => |block| try pending.append(self.allocator, block.final_expr),
-                .if_ => |if_| {
+            switch (self.bodies().exprDataKind(expr)) {
+                .block => try pending.append(self.allocator, self.bodies().exprDataOf(expr, .block).final_expr),
+                .if_ => {
+                    const if_ = self.bodies().exprDataOf(expr, .if_);
                     for (if_.branches) |branch| try pending.append(self.allocator, self.bodies().ifBranch(branch).body);
                     try pending.append(self.allocator, if_.final_else);
                 },
-                .match_ => |match| for (match.branches) |branch| try pending.append(self.allocator, self.bodies().matchBranch(branch).value),
-                .tag => |tag| try pending.appendSlice(self.allocator, tag.args),
-                .tuple => |elems| try pending.appendSlice(self.allocator, elems),
-                .record => |record| for (record.fields) |field| try pending.append(self.allocator, self.bodies().recordField(field).value),
-                .nominal => |nominal| try pending.append(self.allocator, nominal.backing_expr),
+                .match_ => for (self.bodies().exprDataOf(expr, .match_).branches) |branch| try pending.append(self.allocator, self.bodies().matchBranch(branch).value),
+                .tag => try pending.appendSlice(self.allocator, self.bodies().exprDataOf(expr, .tag).args),
+                .tuple => try pending.appendSlice(self.allocator, self.bodies().exprDataOf(expr, .tuple)),
+                .record => for (self.bodies().exprDataOf(expr, .record).fields) |field| try pending.append(self.allocator, self.bodies().recordField(field).value),
+                .nominal => try pending.append(self.allocator, self.bodies().exprDataOf(expr, .nominal).backing_expr),
                 .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .call, .empty_record, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => {},
             }
         }
@@ -868,7 +898,7 @@ pub const Builder = struct {
         return self.program.worker(self.worker_id);
     }
 
-    pub fn bodies(self: *const Builder) checked.CheckedBodies {
+    pub fn bodies(self: *const Builder) *const checked.CheckedBodies {
         return self.view.bodies();
     }
 
@@ -902,8 +932,8 @@ pub const Builder = struct {
     /// Payload `payload_index` of the active tag of the dynamic tag union
     /// `union_value`, the tag at position `variant` among its union's tags, into
     /// `target`; `only` is set when that payload is its tag's only one. A
-    /// tag's only inline payload that can hold refcounted data is the whole
-    /// active variant, so it is read as an ownership-complete tag payload read of
+    /// tag's only payload that can hold refcounted data is the whole active
+    /// variant, so it is read as an ownership-complete tag payload read of
     /// the union (`tag_payload_struct`) into independent frame storage: ARC can
     /// move the union's unit into it and take its fields. Any other payload
     /// is a component address borrowed from the union.
@@ -914,12 +944,24 @@ pub const Builder = struct {
             .record, .tuple => true,
             .primitive, .empty_record, .tag_union, .list, .box, .nominal, .function, .variable => false,
         };
-        if (only and self.holdsRefcounted(target) and (product or try self.program.layouts.alwaysInlineComponent(payload_ty))) {
+        // A payload whose slot some instantiation stores in a recursion box
+        // moves out whole, and the read that moves it releases the box. A
+        // product would give up its fields one at a time through a view of
+        // that box instead, so such a payload stays a borrowed component.
+        const stored_inline = product or try self.program.layouts.alwaysInlineComponent(payload_ty);
+        const target_local = self.store.getLocal(target);
+        const moves_whole = target_local.product == .none and self.program.result.layouts.getLayout(target_local.layout_idx).tag != .struct_;
+        if (only and self.holdsRefcounted(target) and (stored_inline or moves_whole)) {
             if (self.store.localDyn(target)) |dyn| {
                 if (dyn.storage == .view) self.store.getLocalPtr(target).dyn_storage = .frame;
             }
             const index: layout.VariantIndex = @intCast(variant);
-            return self.emitLinear(.{ .assign_ref = .{ .target = target, .op = LIR.RefOp.tagPayloadStruct(union_value, index, index), .next = undefined } });
+            return self.emitLinear(.{ .assign_ref = .{
+                .target = target,
+                .op = LIR.RefOp.tagPayloadStruct(union_value, index, index),
+                .extra = try self.store.addOptionalStmtRow(LIR.RefExtra, .{ .payload_boxable = !stored_inline }),
+                .next = undefined,
+            } });
         }
         try self.emitDyn(target, .{ .tag_payload_addr = .{ .base = union_value, .desc = desc, .payload_index = payload_index } });
     }
@@ -945,17 +987,29 @@ pub const Builder = struct {
         }
         const components = try self.structComponentTypes(structural);
         defer self.allocator.free(components);
-        // A ProductShape permits residual releases as well as takes. It is
-        // valid only when every described field owns precisely its logical
-        // value. A descriptor-driven field read transparently opens a recursion box;
-        // the payload alone cannot take or release that box's ownership unit.
-        for (components) |component| {
-            if (!try self.program.layouts.alwaysInlineComponent(component)) {
+        // A field whose slot some instantiation stores in a recursion box
+        // is marked boxable: a field read opens the box, so a take of the
+        // field also releases the box it leaves behind. Such a field is one
+        // ownership slot. A committed struct would spread over several,
+        // each takeable out of the one box, so a product holding one keeps
+        // its whole-value ownership.
+        const boxable = try self.allocator.alloc(u32, components.len);
+        defer self.allocator.free(boxable);
+        var any_boxable = false;
+        for (components, boxable) |component, *mark| {
+            const is_boxable = !try self.program.layouts.alwaysInlineComponent(component);
+            mark.* = @intFromBool(is_boxable);
+            if (!is_boxable) continue;
+            any_boxable = true;
+            if (!try self.closed(component)) continue;
+            const committed = try self.program.layouts.layoutOf(component);
+            if (self.program.result.layouts.getLayout(committed).tag == .struct_) {
                 try self.product_shapes.put(self.allocator, ty, .none);
                 return .none;
             }
         }
-        const shape = try self.productShapeFields(0, components);
+        const shape = try self.productShapeFields(0, components, if (any_boxable) boxable else &.{});
+        if (any_boxable) self.has_boxable_shape = true;
         try self.product_shapes.put(self.allocator, ty, shape);
         return shape;
     }
@@ -963,7 +1017,7 @@ pub const Builder = struct {
     /// Ownership fields of a complete product, in field-index order. Leading
     /// ABI words are opaque, non-owning fields; offsets still come from the
     /// producer's record descriptor, never from this ownership row.
-    fn productShapeFields(self: *Builder, leading: usize, components: []const TypeId) Allocator.Error!LIR.StmtRowId(LIR.ProductShape) {
+    fn productShapeFields(self: *Builder, leading: usize, components: []const TypeId, boxable: []const u32) Allocator.Error!LIR.StmtRowId(LIR.ProductShape) {
         const count = leading + components.len;
         const field_layouts = try self.allocator.alloc(u32, count);
         defer self.allocator.free(field_layouts);
@@ -993,6 +1047,7 @@ pub const Builder = struct {
             .layouts = try self.store.addU32Span(field_layouts),
             .slots = try self.store.addU32Span(slots),
             .descriptors = try self.store.addLocalSpan(descriptors),
+            .boxable = try self.store.addU32Span(boxable),
         });
     }
 
@@ -1069,12 +1124,13 @@ pub const Builder = struct {
     /// given up.
     fn returnsConstructedTag(self: *Builder, construct: ExprId) Allocator.Error!bool {
         if (self.result_local != null) return false;
-        switch (self.bodies().exprData(construct)) {
-            .if_ => |if_| {
+        switch (self.bodies().exprDataKind(construct)) {
+            .if_ => {
+                const if_ = self.bodies().exprDataOf(construct, .if_);
                 for (if_.branches) |branch| if (!self.constructsTag(self.bodies().ifBranch(branch).body)) return false;
                 if (!self.constructsTag(if_.final_else)) return false;
             },
-            .match_ => |match| for (match.branches) |branch| {
+            .match_ => for (self.bodies().exprDataOf(construct, .match_).branches) |branch| {
                 if (!self.constructsTag(self.bodies().matchBranch(branch).value)) return false;
             },
             .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => unreachable, // only an `if` or a `match` asks how its branches return
@@ -1088,10 +1144,10 @@ pub const Builder = struct {
     /// a tag, a nominal constructed from one, or a block ending in either.
     fn constructsTag(self: *Builder, expr: ExprId) bool {
         var current = expr;
-        while (true) switch (self.bodies().exprData(current)) {
+        while (true) switch (self.bodies().exprDataKind(current)) {
             .tag, .zero_argument_tag => return true,
-            .block => |block| current = block.final_expr,
-            .nominal => |nominal| return switch (self.bodies().exprData(nominal.backing_expr)) {
+            .block => current = self.bodies().exprDataOf(current, .block).final_expr,
+            .nominal => return switch (self.bodies().exprDataKind(self.bodies().exprDataOf(current, .nominal).backing_expr)) {
                 .tag, .zero_argument_tag => true,
                 .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .nominal, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => false,
             },
@@ -1108,7 +1164,7 @@ pub const Builder = struct {
     pub fn retagTarget(self: *Builder, expr: ExprId, own: TypeId) Allocator.Error!?TypeId {
         const destination = self.ownDestination(expr) orelse return null;
         if (destination == own) return null;
-        switch (self.bodies().exprData(expr)) {
+        switch (self.bodies().exprDataKind(expr)) {
             .block, .if_, .match_, .nominal, .dbg, .tag, .zero_argument_tag, .record, .empty_record, .tuple, .list, .empty_list, .numeral, .str_segment, .str, .interpolation, .lambda, .closure, .runtime_error, .crash, .return_ => return null,
             .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .call, .binop, .unary_minus, .field_access, .dispatch_call, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .expect_err, .expect, .ellipsis, .anno_only, .break_, .for_, .hosted_lambda, .run_low_level => {},
         }
@@ -1158,7 +1214,7 @@ pub const Builder = struct {
     /// scopes the body's statements to this location's file; glue workers,
     /// with no source body, stay unlocated.
     fn locateProc(self: *Builder, body: ExprId) void {
-        const loc = self.program.sourceLoc(self.module, self.bodies().expr(body).source_region);
+        const loc = self.program.sourceLoc(self.module, self.bodies().exprRegion(body));
         self.store.setProcLoc(self.currentWorker().proc, loc);
     }
 
@@ -1328,16 +1384,21 @@ pub const Builder = struct {
     /// only restores the binders' starting values for each branch.
     pub const MergeEnd = enum { joined, tail };
 
+    /// Those of a construct's reassigned binders that are bound here, where
+    /// the construct starts. One that isn't is declared inside it, and goes
+    /// out of scope with it.
+    fn boundBinders(self: *Builder, plan_binders: []const BinderId) Allocator.Error![]const BinderId {
+        var bound: std.ArrayList(BinderId) = .empty;
+        for (plan_binders) |binder| {
+            if (self.binders.contains(binder)) try bound.append(self.program.arena.allocator(), binder);
+        }
+        return bound.items;
+    }
+
     /// Start a merge of `binders`, recording their current values.
     pub fn beginMerge(self: *Builder, plan_binders: []const BinderId, end: MergeEnd) Allocator.Error!?MergeId {
-        // A binder the construct reassigns but that is not bound before it
-        // is declared inside it, and goes out of scope with it.
         const arena = self.program.arena.allocator();
-        var in_scope: std.ArrayList(BinderId) = .empty;
-        for (plan_binders) |binder| {
-            if (self.binders.contains(binder)) try in_scope.append(arena, binder);
-        }
-        const binders = in_scope.items;
+        const binders = try self.boundBinders(plan_binders);
         if (binders.len == 0) return null;
         const pre = try arena.alloc(LocalId, binders.len);
         for (binders, pre) |binder, *before| before.* = self.binders.get(binder).?;
@@ -1345,13 +1406,7 @@ pub const Builder = struct {
             .tail => &.{},
             .joined => blk: {
                 const params = try arena.alloc(LocalId, binders.len);
-                for (pre, params) |before, *param| {
-                    var local = self.store.getLocal(before);
-                    if (local.dyn) |*dyn| {
-                        dyn.storage = .frame;
-                    }
-                    param.* = try self.addLocal(local);
-                }
+                for (pre, params) |before, *param| param.* = try self.mergedVersionLocal(before);
                 break :blk params;
             },
         };
@@ -1371,6 +1426,45 @@ pub const Builder = struct {
         while (self.join_infos.items.len <= index) try self.join_infos.append(self.allocator, .{ .value = .none, .merge = .none });
         self.join_infos.items[index] = .{ .value = .of(value), .merge = .of(merge) };
         return try self.declareJoin(id, params.items);
+    }
+
+    /// A fresh frame local for another version of a merged binder whose
+    /// version `before` is.
+    fn mergedVersionLocal(self: *Builder, before: LocalId) Allocator.Error!LocalId {
+        var local = self.store.getLocal(before);
+        if (local.dyn) |*dyn| {
+            dyn.storage = .frame;
+        }
+        return try self.addLocal(local);
+    }
+
+    /// For each guarded branch of a match merging `merge`, a local per merged
+    /// binder its guard reassigns (the guard's checked state merge plan).
+    fn reserveGuardVersions(self: *Builder, state: *Match.State, match: @FieldType(bodies_mod.ExprData, "match_"), merge: MergeId) Allocator.Error!void {
+        const m = self.merges.items[merge];
+        const arena = state.arena.allocator();
+        for (match.branches) |branch_idx| {
+            const branch = self.bodies().matchBranch(branch_idx);
+            const guard = branch.guard orelse continue;
+            const reassigned = try self.bodies().stateMergeBinders(guard);
+            var versions: std.ArrayList(GuardVersion) = .empty;
+            for (m.binders, m.pre) |binder, before| {
+                if (std.mem.findScalar(BinderId, reassigned, binder) == null) continue;
+                try versions.append(arena, .{ .binder = binder, .local = try self.mergedVersionLocal(before) });
+            }
+            if (versions.items.len == 0) continue;
+            try state.guard_versions.put(arena, guard, versions.items);
+            try state.guard_versions.put(arena, branch.value, versions.items);
+        }
+    }
+
+    /// Record the merge's binders' current values as where its next
+    /// branches start.
+    pub fn markMergeStart(self: *Builder, merge: MergeId) void {
+        const m = self.merges.items[merge];
+        for (m.binders, m.pre) |binder, *start| {
+            start.* = self.binders.get(binder) orelse invariant("a merged binder went out of scope inside its construct");
+        }
     }
 
     pub fn restoreMerge(self: *Builder, merge: MergeId) Allocator.Error!void {
@@ -1481,6 +1575,13 @@ pub const Builder = struct {
     /// The discriminant of the tag `name` under the tag union `ty`'s
     /// descriptor (through nominal wrappers), as an index operand.
     pub fn tagIndex(self: *Builder, ty: TypeId, name: types.NameId) Allocator.Error!LIR.DynIndex {
+        // Only the row extension can change label order. Open payload types
+        // affect storage, not the discriminant; expose its value in LIR.
+        const structural = try self.structuralType(try self.program.rowNodesAsVariables(self.worker_id, ty));
+        const represented = self.program.store.get(structural);
+        if (represented == .tag_union and represented.tag_union.ext == null) {
+            return .{ .immediate = try self.program.static_descs.variantPosition(structural, name) };
+        }
         return try self.tagIndexIn(try self.descWord(ty), name);
     }
 
@@ -1623,7 +1724,7 @@ pub const Builder = struct {
         while (current != scope) : (levels += 1) {
             switch (self.program.worker(current).key) {
                 .lambda => |key| current = key.outer,
-                .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .callable_eval_entry => invariant("a scope's table is read outside its chain of lambdas"),
+                .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => invariant("a scope's table is read outside its chain of lambdas"),
             }
         }
         if (self.table_local == null) invariant("a worker without a type table read a scope's table");
@@ -1811,6 +1912,7 @@ pub const Builder = struct {
         if (callee == self.worker_id and self.table_local != null and self.isOwnInputs(inputs)) {
             return .{ .recipe = try self.recipes.intern(.{ .scope_table = 0 }) };
         }
+        try self.program.demandBody(callee);
         return .{ .recipe = try self.recipes.intern(.{ .table = .{ .worker = callee, .inputs = inputs } }) };
     }
 
@@ -2068,6 +2170,7 @@ pub const Builder = struct {
             .convert => |key| return try self.lowerConvertBody(key.from, key.to),
             .literal_thunk => |key| return try self.lowerLiteralThunkBody(key),
             .root_slot => |key| return try self.lowerRootSlotThunkBody(key),
+            .root_restore => |key| return try self.lowerRootRestoreBody(key),
         };
         // Signature: explicit parameters, then the type table, which holds
         // the descriptors, dictionaries, and literal arguments.
@@ -2096,11 +2199,12 @@ pub const Builder = struct {
         self.hole = body_start;
         switch (template.body) {
             .checked_body => |root_expr| {
-                switch (self.bodies().exprData(root_expr)) {
-                    .lambda => |lambda| {
+                switch (self.bodies().exprDataKind(root_expr)) {
+                    .lambda => {
+                        const lambda = self.bodies().exprDataOf(root_expr, .lambda);
                         if (lambda.args.len != params.len) invariant("a template's lambda arity differs from its signature");
                         self.locateProc(lambda.body);
-                        for (lambda.args, params, worker.params) |pattern, param, param_ty| try self.bindIrrefutable(pattern, param, param_ty);
+                        for (lambda.args, params, worker.params) |pattern, param, param_ty| try self.bindPattern(pattern, param, param_ty);
                         try self.tasks.append(self.allocator, .ret);
                         // The body's value is built at the function's result
                         // type, which its rows join (design.md "Row Joins").
@@ -2247,6 +2351,9 @@ pub const Builder = struct {
 
     /// Whether any local of this procedure lives in the dynamic frame region.
     fn hasDynamicFrame(self: *const Builder) bool {
+        // ARC releases a boxable field it does not take through a frame
+        // temporary of its own.
+        if (self.has_boxable_shape) return true;
         for (self.frame_locals.items) |local| {
             const dyn = self.store.localDyn(local) orelse continue;
             if (dyn.storage == .frame) return true;
@@ -2346,8 +2453,8 @@ pub const Builder = struct {
     /// values followed by the outer worker's descriptors.
     pub fn lowerLambdaBody(self: *Builder, lambda_expr: ExprId) Allocator.Error!void {
         const worker = self.currentWorker().*;
-        const lambda = switch (self.bodies().exprData(lambda_expr)) {
-            .lambda => |lambda| lambda,
+        const lambda = switch (self.bodies().exprDataKind(lambda_expr)) {
+            .lambda => self.bodies().exprDataOf(lambda_expr, .lambda),
             .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a lambda worker's expression is not a lambda"),
         };
         self.locateProc(lambda.body);
@@ -2432,7 +2539,7 @@ pub const Builder = struct {
                 try self.argsRecordField(record_param.?, @intCast(own_words + index), param_ty)
             else
                 try self.erasedParamValue(record_param.?, worker.params, @intCast(index));
-            try self.bindIrrefutable(pattern, value, param_ty);
+            try self.bindPattern(pattern, value, param_ty);
         }
         try self.tasks.append(self.allocator, .ret);
         try self.destination_types.put(self.allocator, lambda.body, worker.ret);
@@ -2486,7 +2593,7 @@ pub const Builder = struct {
 
         const body_start = try self.newHole();
         self.hole = body_start;
-        for (lambda.args, worker.params, args.items[params_start..instance_start]) |pattern, param_ty, param| try self.bindIrrefutable(pattern, param, param_ty);
+        for (lambda.args, worker.params, args.items[params_start..instance_start]) |pattern, param_ty, param| try self.bindPattern(pattern, param, param_ty);
         try self.tasks.append(self.allocator, .ret);
         try self.destination_types.put(self.allocator, lambda.body, worker.ret);
         try self.tail_exprs.put(self.allocator, lambda.body, {});
@@ -2752,7 +2859,7 @@ pub const Builder = struct {
         try self.beginTable(table);
         const full_desc = try self.argsDesc(1, try self.descWords(worker.params));
         try self.emitEntry(.{ .assign_ref = .{ .target = desc_hole, .op = LIR.RefOp.local(full_desc), .next = undefined } });
-        const product = try self.productShapeFields(1, worker.params);
+        const product = try self.productShapeFields(1, worker.params, &.{});
         self.store.getLocalPtr(record).product = product;
         return record;
     }
@@ -2923,7 +3030,7 @@ pub const Builder = struct {
             .direct_template => |direct| .{ .worker = try self.program.templateRefWorker(Program.directTemplate(direct.template)) },
             // An exact procedure alias calls what it names.
             .callable_eval_template => |template| if (self.view.view.callable_eval_templates.templates[@backingInt(template)].forwarded_lookup != .none)
-                .{ .alias = try self.aliasCallee(self.module, template) }
+                .{ .alias = try self.aliasCallee(self.module, template, .body) }
             else
                 .{ .callable_eval = .{ .module = self.module, .template = template } },
             .checked_error => null,
@@ -3268,7 +3375,7 @@ pub const Builder = struct {
     pub fn argsRecordLocal(self: *Builder, params: []const TypeId, storage: LIR.DynStorage) Allocator.Error!LocalId {
         if (try self.allClosed(params)) return self.closedLocal(try self.argsRecordLayout(params));
         const desc = try self.argsRecordDesc(params);
-        const product = try self.productShapeFields(0, params);
+        const product = try self.productShapeFields(0, params, &.{});
         return self.addLocal(.{ .layout_idx = try self.program.result.layouts.dynamicLayout(), .dyn = .{ .desc = desc, .storage = storage }, .product = product });
     }
 
@@ -3375,7 +3482,7 @@ pub const Builder = struct {
                 // A destructure that can miss has the checked site of the
                 // pending diagnostic checking left it.
                 const failure = if (self.view.view.exhaustiveness_sites.lookupByDestructurePattern(bind.pattern)) |site| try self.comptimeFailure(site) else null;
-                const miss = try self.store.addCFStmt(Match.ComptimeFailure.terminal(failure), self.origin(.lowering_glue));
+                const miss = try self.store.addCFStmt(try Match.ComptimeFailure.terminal(failure, self.store), self.origin(.lowering_glue));
                 try self.testPattern(bind.pattern, value, bind.ty, miss);
             },
             .discard => _ = self.popValue(),
@@ -3396,7 +3503,7 @@ pub const Builder = struct {
             .unreachable_value => |ty| try self.pushValue(try self.localOf(ty, .frame)),
             .unreachable_or_unit => try self.pushValue(try self.unitValue()),
             .segments_arg => |arg| {
-                const interpolation = self.bodies().exprData(arg.expr).interpolation;
+                const interpolation = self.bodies().exprDataOf(arg.expr, .interpolation);
                 const elems = try self.allocator.alloc(LocalId, interpolation.segmentCount());
                 defer self.allocator.free(elems);
                 for (elems, 0..) |*elem, index| {
@@ -3428,14 +3535,14 @@ pub const Builder = struct {
             .finish_str_from_parts => |call| {
                 const values = try self.popValues(call.count);
                 defer self.allocator.free(values);
-                const interpolation = self.bodies().exprData(call.expr).interpolation;
+                const interpolation = self.bodies().exprDataOf(call.expr, .interpolation);
                 var parts: std.ArrayList(LocalId) = .empty;
                 defer parts.deinit(self.allocator);
                 for (0..interpolation.segmentCount()) |i| {
                     const segment = interpolation.segment(i);
                     if (!self.bodies().isEmptyStrSegment(segment)) {
-                        const text = switch (self.bodies().exprData(segment)) {
-                            .str_segment => |literal| self.bodies().text(literal),
+                        const text = switch (self.bodies().exprDataKind(segment)) {
+                            .str_segment => self.bodies().text(self.bodies().exprDataOf(segment, .str_segment)),
                             .numeral, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("an interpolation segment is not a string segment"),
                         };
                         try parts.append(self.allocator, try self.strLiteral(text));
@@ -3485,6 +3592,7 @@ pub const Builder = struct {
             .jump => |join| try self.emitJump(join, self.popValue()),
             .jump_without_value => |join| try self.emitJump(join, null),
             .restore_merge => |merge| try self.restoreMerge(merge),
+            .bind_guard_versions => |versions| for (versions) |version| try self.binders.put(self.allocator, version.binder, version.local),
             .enter_merge => |merge| try self.enterMerge(merge),
             .loop_test => |loop| try self.loopTest(loop.body, loop.head, loop.exit),
             .fill_recursive_slots => |pattern| try self.fillRecursiveSlots(pattern),
@@ -3507,11 +3615,12 @@ pub const Builder = struct {
             },
             .read_binder => |binder| try self.pushValue(self.binders.get(binder) orelse invariant("a destructured alias's declaration did not bind the binder its use reads")),
             .restore_env => |saved| self.env = saved,
+            .restore_destructured_use => |saved| self.destructured_use = saved,
             .forwarded_lookup => |lookup| if (self.hole == null) {
                 try self.pushValue(try self.localOf(lookup.ty, .frame));
             } else {
                 try self.push(.{ .restore_region = self.region });
-                self.region = self.bodies().expr(lookup.expr).source_region;
+                self.region = self.bodies().exprRegion(lookup.expr);
                 if (self.bodies().resolvedRef(lookup.expr)) |id| {
                     try self.lowerResolvedValueAt(lookup.expr, self.resolvedRef(id).ref, lookup.ty);
                 } else {
@@ -3560,9 +3669,18 @@ pub const Builder = struct {
                         if (payload == .pending and root.request_eligibility != .ineligible) {
                             return try self.pendingValueRead(eval.module, template.root, eval.ty);
                         }
-                        const wrapper = self.program.wrapper_by_root.get(.{ .module = eval.module, .root = template.root }) orelse
-                            invariant("a callable-eval binding's root has no entry wrapper");
-                        const callee = try self.program.templateRefWorker(wrapper);
+                        const callee = try self.callableEvalWrapper(eval.module, eval.template);
+                        // A polymorphic binding is the instance its use's
+                        // edge names, or, read with no edge (a dictionary
+                        // entry), the root of its instance at the read's
+                        // closed type (design.md "Polymorphic Constants").
+                        if (self.constantInstanceRequirement(callee)) |own| {
+                            if (eval.use) |use| return try self.readConstantInstance(callee, self.useEdge(use), eval.ty);
+                            const site = self.program.worker(callee).literal_scopes[0][own].site;
+                            const instance = try self.program.constantInstance(site, eval.ty) orelse
+                                invariant("a polymorphic callable binding is read at a closed instance no compile-time root evaluates");
+                            return try self.callInstanceThunk(try self.composeDictionary(try self.program.rootThunkEntry(instance.module, instance.root, eval.ty), &.{}), eval.ty);
+                        }
                         const callee_worker = self.program.worker(callee).*;
                         if (callee_worker.params.len != 0) invariant("a callable-eval entry wrapper takes arguments");
                         const bound = try self.relateWorkerVariables(callee, callee_worker.ret, eval.ty);
@@ -3629,7 +3747,7 @@ pub const Builder = struct {
             .finish_field_access => |expr| try self.finishFieldAccess(expr),
             .finish_discriminant_eq => |eq| try self.finishDiscriminantEq(eq.value_ty, eq.tag, eq.negated),
             .finish_tuple_access => |expr| {
-                const access = self.bodies().exprData(expr).tuple_access;
+                const access = self.bodies().exprDataOf(expr, .tuple_access);
                 const tuple = self.popValue();
                 const tuple_ty = try self.structuralType(try self.valueType(access.tuple));
                 const elems = switch (self.program.store.get(tuple_ty)) {
@@ -3675,11 +3793,15 @@ pub const Builder = struct {
                 try self.pushValue(try self.unitValue());
             },
             .if_test => |test_| try self.ifTest(test_.expr, test_.index, test_.join, test_.merge),
-            .match_start => |expr| try self.matchStart(expr),
+            .match_start => |start| try self.matchStart(start.expr, start.binders),
             .short_circuit => |sc| try self.shortCircuit(sc.is_and, sc.rhs, sc.join),
             .match_advance => |advance| try self.matchAdvance(advance.state, advance.input),
             .match_guard_done => |done| {
                 const value = self.popValue();
+                for (done.versions) |version| {
+                    const current = self.binders.get(version.binder) orelse invariant("a binder a match merges went out of scope in a guard");
+                    try self.emitLinear(.{ .assign_ref = .{ .target = version.local, .op = LIR.RefOp.local(current), .next = undefined } });
+                }
                 try self.fill(try self.currentHole(), .{ .assign_ref = .{ .target = done.cond, .op = LIR.RefOp.local(value), .next = done.next } }, .source);
                 self.hole = null;
             },
@@ -3780,7 +3902,7 @@ pub const Builder = struct {
         if (!self.view.view.compile_time_roots.isInlineLiteral(expr_id)) return null;
         switch (self.currentWorker().key) {
             .inline_literal => |key| if (key.expr == expr_id and key.module == self.module) return null,
-            .template, .adapter, .default, .lambda, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .crash_dictionary, .convert, .literal_thunk, .root_slot, .callable_eval_entry => {},
+            .template, .adapter, .default, .lambda, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => {},
         }
         const ty = try self.exprType(expr_id);
         const layouts = &self.program.result.layouts;
@@ -3925,7 +4047,7 @@ pub const Builder = struct {
                 for (plan.argsSlice(self.view.view.static_dispatch_plans)) |operand| switch (operand) {
                     .checked_expr => |operand_expr| try operands.append(self.allocator, operand_expr),
                     .generated_interpolation_segments => |interpolation_expr| {
-                        const interpolation = self.bodies().exprData(interpolation_expr).interpolation;
+                        const interpolation = self.bodies().exprDataOf(interpolation_expr, .interpolation);
                         try operands.append(self.allocator, interpolation.first);
                         try operands.appendSlice(self.allocator, interpolation.parts);
                     },
@@ -3959,7 +4081,7 @@ pub const Builder = struct {
         while (index > 0) {
             index -= 1;
             const operand = operands[index];
-            if (checked.exprEvaluationHasNoEffect(std.meta.activeTag(self.bodies().exprData(operand)))) continue;
+            if (checked.exprEvaluationHasNoEffect(self.bodies().exprDataKind(operand))) continue;
             try self.push(.discard);
             try self.push(.{ .expr = operand });
         }
@@ -4130,7 +4252,7 @@ pub const Builder = struct {
                     try self.tail_exprs.put(self.allocator, if_.final_else, {});
                     // Each branch returns; nothing reads the construct's
                     // own value, and each branch starts from the binder
-                    // values the construct started with.
+                    // values its condition leaves.
                     const merge = try self.beginMerge(try self.bodies().stateMergeBinders(expr_id), .tail);
                     try self.push(.unreachable_or_unit);
                     try self.push(.{ .if_test = .{ .expr = expr_id, .index = 0, .join = null, .merge = merge } });
@@ -4161,12 +4283,12 @@ pub const Builder = struct {
                 // checking relates no pattern to it, so it has no decision
                 // tree.
                 if (try self.bodies().exprDiverges(match.cond, self.inlineExpectMode())) {
-                    const match_ty = self.bodies().expr(expr_id).ty;
+                    const match_ty = self.bodies().exprType(expr_id);
                     try self.push(.{ .diverged = if (try self.program.hasError(self.module, match_ty)) null else try self.exprType(expr_id) });
                     try self.push(.discard);
                     return try self.push(.{ .expr = match.cond });
                 }
-                try self.push(.{ .match_start = expr_id });
+                try self.push(.{ .match_start = .{ .expr = expr_id, .binders = try self.boundBinders(try self.bodies().stateMergeBinders(expr_id)) } });
                 try self.push(.{ .expr = match.cond });
             },
             .binop => |binop| switch (binop.op) {
@@ -4333,7 +4455,7 @@ pub const Builder = struct {
             .u128, .i128, .dec => 16,
             .bool, .str, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => return null,
         };
-        for (items) |item| switch (self.bodies().exprData(item)) {
+        for (items) |item| switch (self.bodies().exprDataKind(item)) {
             .numeral => if (self.bodies().numeralPlan(@backingInt(item)) != null or self.bodies().literalConversionRoot(@backingInt(item)) != null) return null,
             .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => return null,
         };
@@ -4701,7 +4823,7 @@ pub const Builder = struct {
     /// scheme, from the checked edge arguments (`literalEdgeArgs`).
     pub fn fillLiteralArgs(self: *Builder, callee: ?WorkerId, edge: checked.LiteralEdge, out: []Word) Allocator.Error!void {
         if (out.len == 0) return;
-        const args = self.view.view.checked_procedure_templates.literalEdgeArgs(edge);
+        const args = self.edgeArgs(edge);
         if (args.len != out.len) invariantFmt("an edge's {d} literal arguments do not cover its callee's {d} literal requirements (caller {s}, callee {s}{s})", .{
             args.len,
             out.len,
@@ -4721,7 +4843,7 @@ pub const Builder = struct {
                 const export_name = view.nameStore().procBase(template.proc_base).export_name.get() orelse break :blk "a template";
                 break :blk view.nameStore().exportNameText(export_name);
             },
-            inline .adapter, .default, .lambda, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .callable_eval_entry => |_, kind| @tagName(kind),
+            inline .adapter, .default, .lambda, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => |_, kind| @tagName(kind),
         };
     }
 
@@ -4754,21 +4876,8 @@ pub const Builder = struct {
 
     /// `rootThunk`'s callable.
     fn composeRootThunk(self: *Builder, root: checked.ComptimeRootId) Allocator.Error!Word {
-        const compile_time_root = self.view.view.compile_time_roots.root(root);
-        const argument = compile_time_root.literal_argument orelse invariant("a literal argument root records no literal argument");
-        // In the compile-time program evaluating the root, a reader reads
-        // its value from its slot once it completes; its wrapper converts
-        // the literal only as the root's own evaluation. A validate-only
-        // root stores no value, so its wrapper converts for every reader.
-        const slot_read = compile_time_root.payloadFor(.boxy) == .pending and !argument.validate_only and self.program.evaluatesRoot(self.module, root);
-        const entry = if (slot_read)
-            try self.program.rootSlotThunkWorker(self.module, root, try self.convert(argument.ty))
-        else blk: {
-            const wrapper = self.program.wrapper_by_root.get(.{ .module = self.module, .root = root }) orelse
-                invariant("a literal argument root has no entry wrapper");
-            break :blk try self.program.methodEntryWorker(try self.program.templateRefWorker(wrapper));
-        };
-        return try self.composeDictionary(entry, &.{});
+        const argument = self.view.view.compile_time_roots.root(root).literal_argument orelse invariant("a literal argument root records no literal argument");
+        return try self.composeDictionary(try self.program.rootThunkEntry(self.module, root, try self.convert(argument.ty)), &.{});
     }
 
     /// The literal arguments of `worker` whose scheme takes `bound`, for an
@@ -4910,7 +5019,7 @@ pub const Builder = struct {
         // A miss fails as the destructure's checked site reports
         // (`comptimeFailure`).
         const failure = try self.comptimeFailure(self.view.view.exhaustiveness_sites.lookupByDestructurePattern(scrutinee_pattern));
-        const miss = try self.store.addCFStmt(Match.ComptimeFailure.terminal(failure), self.origin(.lowering_glue));
+        const miss = try self.store.addCFStmt(try Match.ComptimeFailure.terminal(failure, self.store), self.origin(.lowering_glue));
         try self.testPattern(scrutinee_pattern, scrutinee, try self.exprType(base_expr), miss);
         if (result_pattern) |pattern| {
             try self.pushValue(self.binders.get(pattern) orelse invariant("a hoisted extraction root's pattern never bound its result binder"));
@@ -4990,6 +5099,25 @@ pub const Builder = struct {
         try self.finishErasedProc(start.entry, body_start, &.{}, ret_layout, start.capture_ptr);
     }
 
+    /// The body of a root restore thunk (`WorkerKey.root_restore`): the
+    /// restore of the polymorphic constant instance its root stored.
+    pub fn lowerRootRestoreBody(self: *Builder, key: @FieldType(lower.WorkerKey, "root_restore")) Allocator.Error!void {
+        const worker = self.currentWorker().*;
+        const node = switch (self.program.module(key.module).view.compile_time_roots.root(key.root).payloadFor(.boxy)) {
+            .const_node => |node| node,
+            .fn_value, .pending, .unevaluated, .discarded, .expect, .runtime => invariant("a root restore thunk's root stored no Boxy value"),
+        };
+        const start = try self.beginErasedWorker(&.{}, .none);
+        defer self.allocator.free(start.captures);
+        const ret_layout = try self.program.layouts.layoutOf(worker.ret);
+        const body_start = try self.newHole();
+        self.hole = body_start;
+        try self.tasks.append(self.allocator, .ret);
+        try self.push(.{ .restore = .{ .source = .{ .module = key.module }, .node = node, .ty = worker.ret, .root = key.root } });
+        try self.run();
+        try self.finishErasedProc(start.entry, body_start, &.{}, ret_layout, start.capture_ptr);
+    }
+
     /// Begin a literal chain: the frames it enters are left once the
     /// pushed tasks have run (`restore_scope`), and an edge argument naming
     /// a scope outside them is unreachable.
@@ -5023,6 +5151,10 @@ pub const Builder = struct {
                     // Forwarding can enter an imported scheme whose linked
                     // worker needed no body index. Reading its literal does.
                     try self.bodies().demandIndex();
+                    // A polymorphic constant's own value is its entry
+                    // wrapper's at the instance (design.md "Polymorphic
+                    // Constants").
+                    if (literal_requirement.site.kind == .constant_instance) return try self.callConstantWrapper(literal_requirement.site.constantRoot(), index, result_ty);
                     // A custom literal pattern's literal converts at the
                     // pattern's type.
                     if (self.bodies().index().nodeKind(node) == .pattern) {
@@ -5033,19 +5165,60 @@ pub const Builder = struct {
                         };
                         return try self.lowerLiteralConversion(node, kind, conversion.plan orelse invariant("a literal literal_requirement's pattern literal has no conversion plan"), result_ty);
                     }
-                    return switch (self.bodies().exprData(@fromBackingInt(node))) {
+                    return switch (self.bodies().exprDataKind(@fromBackingInt(node))) {
                         .numeral => try self.lowerLiteralConversion(node, .numeral, self.bodies().numeralPlan(node) orelse invariant("a literal literal_requirement's numeral has no conversion plan"), result_ty),
                         .str => try self.lowerLiteralConversion(node, .quote, self.bodies().quotePlan(node) orelse invariant("a literal literal_requirement's quote has no conversion plan"), result_ty),
                         .interpolation => try self.lowerLiteralConversion(node, .interpolation, self.bodies().dispatchPlan(node) orelse invariant("a literal literal_requirement's interpolation has no conversion plan"), result_ty),
                         .str_segment, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a literal literal_requirement's literal is not a literal expression"),
                     };
                 },
-                .node, .use, .requirement => {
+                .node, .use, .requirement, .canonical => {
                     literal_requirements = try self.enterEdge(literal_requirement.edge);
                     index = literal_requirement.callee_requirement;
                 },
             }
         }
+    }
+
+    /// Call the entry wrapper of polymorphic constant `root` of the innermost
+    /// entered frame's module, the frame being its scheme's at the instance
+    /// whose value has type `result_ty`: the wrapper takes that instance's
+    /// descriptors, the frame's dictionaries (a constant hoisted out of a
+    /// generic function keeps the requirements of its variables) and
+    /// literal arguments, and for its own requirement `own`, which its body
+    /// never reads, a crash nothing calls. This is the instance root's
+    /// evaluation, the only place a polymorphic constant's body runs.
+    fn callConstantWrapper(self: *Builder, root: checked.ComptimeRootId, own: u32, result_ty: TypeId) Allocator.Error!void {
+        const wrapper = self.program.wrapper_by_root.get(.{ .module = self.module, .root = root }) orelse
+            invariant("a polymorphic constant's root has no entry wrapper");
+        const callee = try self.program.templateRefWorker(wrapper);
+        const callee_worker = self.program.worker(callee).*;
+        if (callee_worker.params.len != 0) invariant("a polymorphic constant's entry wrapper takes arguments");
+        // The entered frame is the wrapper's scheme at the instance: each
+        // variable takes the frame's type for it, including one the value's
+        // type does not mention, and each row node its position in the
+        // value's type.
+        const bound = try self.program.arena.allocator().alloc(TypeId, callee_worker.scheme_vars.len);
+        const row_node_start = callee_worker.scheme_vars.len - callee_worker.row_nodes.len;
+        for (callee_worker.scheme_vars[0..row_node_start], bound[0..row_node_start]) |variable, *slot| slot.* = try self.convert(variable);
+        const captured = try self.allocator.alloc(lower.Related, callee_worker.row_nodes.len);
+        defer self.allocator.free(captured);
+        @memset(captured, .none);
+        if (callee_worker.row_nodes.len != 0) {
+            const related = try self.program.relateVariablesCapturing(self.allocator, &.{.{ callee_worker.ret, result_ty }}, callee_worker.scheme_vars.len, null, callee_worker.row_nodes, captured);
+            self.allocator.free(related);
+        }
+        try self.program.fillRowNodes(callee, bound, captured);
+        const dictionaries = callee_worker.dictionary_params.len;
+        const hidden = try self.allocator.alloc(Word, bound.len + dictionaries + callee_worker.literal_params);
+        defer self.allocator.free(hidden);
+        for (bound, hidden[0..bound.len]) |ty, *desc| desc.* = try self.descWord(ty);
+        const frame = self.alias_scopes.items.len - 1;
+        for (callee_worker.dictionary_params, hidden[bound.len..][0..dictionaries]) |param, *dictionary| dictionary.* = try self.frameDictionary(frame, param);
+        for (hidden[bound.len + dictionaries ..], 0..) |*literal, index| {
+            literal.* = if (index == own) try self.unreadLiteralArg() else try self.frameLiteral(frame, @intCast(index));
+        }
+        try self.finishCall(callee, hidden, bound, &.{}, try self.program.signatureAt(callee, callee_worker.ret, bound), result_ty);
     }
 
     /// Enter the frame of the scheme the edge `edge` of this body's module
@@ -5060,9 +5233,22 @@ pub const Builder = struct {
                 const node = table.evidenceNode(node_id);
                 const procedure = switch (node.target.kind) {
                     .procedure => |procedure| procedure,
-                    .local_proc, .structural, .callable_binding => invariant("a literal argument's edge instantiates no procedure template"),
+                    // A method bound to a polymorphic callable binding: the
+                    // binding's entry wrapper at the substitution checking
+                    // recorded for the dispatch.
+                    .callable_binding => |target| {
+                        const binding = self.program.callableEvalBinding(target);
+                        const callee = try self.callableEvalWrapper(binding.module, binding.template);
+                        const callable = switch (node.instantiation) {
+                            .callable => |callable| callable,
+                            .monomorphic, .alias, .derived_from_callable => invariant("a literal argument's edge to a callable binding has no callable"),
+                        };
+                        const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
+                        return try self.enterSubstitutedWorkerFrame(callee, subst, table.nestedEvidence(node), edge, .{ .value = callable });
+                    },
+                    .local_proc, .structural => invariant("a literal argument's edge instantiates no procedure template"),
                 };
-                const callee = try self.program.templateRefWorker(procedure.template);
+                const callee = try self.program.templateRefScope(procedure.template);
                 const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
                 return switch (node.instantiation) {
                     .alias => try self.enterLiteralAliasTarget(node, callee),
@@ -5077,13 +5263,29 @@ pub const Builder = struct {
                     },
                 };
             },
+            // The instantiation every compilation evaluates a polymorphic
+            // constant at (design.md "Polymorphic Constants"): its entry
+            // wrapper's scheme with every variable sealed, as a scope that
+            // binds none seals it; the frame derives its dictionaries and
+            // literal arguments from those types.
+            .canonical => |template| {
+                const callee = try self.program.templateRefWorker(self.view.view.checked_procedure_templates.templateRef(self.view.key, template));
+                const wrapper_template = self.view.view.checked_procedure_templates.templates.items()[@backingInt(template)];
+                const sealed_fn = try self.program.converter().convert(self.module, wrapper_template.checked_fn_root, .{ .module = self.module, .vars = &.{}, .bound = &.{} });
+                const owned = try self.boundTypesAt(callee, &.{}, sealed_fn);
+                defer self.allocator.free(owned);
+                const bound = try self.program.arena.allocator().dupe(TypeId, owned);
+                try self.enterDerivedFrame(callee, bound);
+                const worker = self.program.worker(callee).*;
+                return if (worker.literal_scopes.len == 0) &.{} else worker.literal_scopes[0];
+            },
             // The platform's invocation of the app procedure: its frame
             // derives its dictionaries and literal arguments from its types,
             // as the invocation's literal thunks do.
             .requirement => |requirement| {
                 const solution = self.view.view.platform_requirement_solutions.lookupByRequiredIndex(requirement.requires_idx) orelse
                     invariant("a requirement edge names no solution of its module");
-                const callee = try self.program.templateRefWorker(self.view.view.checked_procedure_templates.templateRef(self.view.key, requirement.template));
+                const callee = try self.program.templateRefScope(self.view.view.checked_procedure_templates.templateRef(self.view.key, requirement.template));
                 const subst = self.view.view.static_dispatch_plans.site_substitutions.items()[solution.root_subst.start..][0..solution.root_subst.len];
                 const invoked = try self.convert(solution.solved_root);
                 const call_fn = switch (requirement.invokes) {
@@ -5098,8 +5300,16 @@ pub const Builder = struct {
                 return if (worker.literal_scopes.len == 0) &.{} else worker.literal_scopes[0];
             },
             .use => |expr| {
+                // A use of a name a destructuring scheme alias binds
+                // instantiates the declaration's lookup at that use.
+                if (self.destructuredLookup(expr)) |lookup| {
+                    const saved = self.destructured_use;
+                    defer self.destructured_use = saved;
+                    self.destructured_use = .{ .module = self.module, .lookup = lookup, .use = if (saved) |outer| outer.use else expr };
+                    return try self.enterEdge(.{ .use = lookup });
+                }
                 if (self.view.view.resolved_value_refs.lookupIdByExpr(expr)) |ref_id| {
-                    const record = self.view.view.resolved_value_refs.records.items()[@backingInt(ref_id)];
+                    const record = self.view.view.resolved_value_refs.get(ref_id);
                     switch (record.ref) {
                         .local_proc => |local| {
                             const scope_id = local.dispatch_scope orelse invariant("a literal argument's edge uses a local procedure without a scheme");
@@ -5107,13 +5317,16 @@ pub const Builder = struct {
                         },
                         inline .top_level_proc, .imported_proc, .hosted_proc, .promoted_top_level_proc, .platform_required_proc => |ref, tag| {
                             const use = if (tag == .platform_required_proc) ref.procedure else ref;
-                            const callee = switch (try self.procedureUseCallee(use)) {
+                            const callee = switch (try self.bindingCallee(use.binding, .scope)) {
                                 .worker => |worker_id| worker_id,
                                 .alias => |alias| {
                                     if (tag == .platform_required_proc) invariant("a platform requirement's use is no literal argument edge");
                                     return try self.enterAliasFrame(alias, expr);
                                 },
-                                .callable_eval => invariant("a literal argument's edge uses a computed callable"),
+                                // A use of a callable binding instantiates
+                                // its entry wrapper's scheme, as a read of a
+                                // constant does.
+                                .callable_eval => |eval| return try self.enterSubstitutedWorkerFrame(try self.callableEvalWrapper(eval.module, eval.template), self.siteSubstitution(expr), self.view.view.static_dispatch_plans.siteEvidence(expr) orelse &.{}, edge, .{ .value = self.bodies().exprType(expr) }),
                             };
                             if (tag == .platform_required_proc) invariant("a platform requirement's use is no literal argument edge");
                             return try self.enterSubstitutedWorkerFrame(callee, self.siteSubstitution(expr), self.view.view.static_dispatch_plans.siteEvidence(expr) orelse &.{}, edge, .{ .function = self.bodies().exprType(expr) });
@@ -5127,7 +5340,7 @@ pub const Builder = struct {
                                 .eval_template => |eval| eval,
                                 .reserved, .stored_const, .unimplemented => invariant("a literal argument's edge uses a constant with no entry procedure"),
                             };
-                            const callee = try self.program.templateRefWorker(eval.entry_template);
+                            const callee = try self.program.templateRefScope(eval.entry_template);
                             return try self.enterSubstitutedWorkerFrame(callee, self.siteSubstitution(expr), self.view.view.static_dispatch_plans.siteEvidence(expr) orelse &.{}, edge, .{ .value = self.bodies().exprType(expr) });
                         },
                         .local_param, .local_value, .local_mutable_version, .pattern_binder, .platform_required_const, .platform_required_declaration, .platform_required_checked_error => invariant("a literal argument's edge uses no procedure"),
@@ -5157,7 +5370,7 @@ pub const Builder = struct {
         dictionaries.callable = callable;
         dictionaries.substitution = subst;
         const literal_requirements: []const checked.LiteralRequirement = if (target.literal_scopes.len == 0) &.{} else target.literal_scopes[0];
-        const args = self.view.view.checked_procedure_templates.literalEdgeArgs(edge);
+        const args = self.edgeArgs(edge);
         if (args.len != target.literal_params) invariant("an edge's literal arguments do not cover its callee's literal requirements");
         const deferred: DeferredLiterals = .{ .edge = .{ .args = args, .module = self.module, .view = self.view, .env = self.env } };
         self.module = target.module;
@@ -5201,13 +5414,13 @@ pub const Builder = struct {
             subst = self.siteSubstitution(lookup);
             evidence = self.view.view.static_dispatch_plans.siteEvidence(lookup) orelse &.{};
             const ref_id = self.view.view.resolved_value_refs.lookupIdByExpr(lookup) orelse invariant("an alias's forwarded lookup has no resolved reference");
-            const ref = self.view.view.resolved_value_refs.records.items()[@backingInt(ref_id)].ref;
+            const ref = self.view.view.resolved_value_refs.ref(ref_id);
             switch (ref) {
                 .local_proc => |local| {
                     if (!local.is_alias) invariant("an alias chain reaches a non-alias local procedure");
                     alias_step = self.localAliasStep(self.module, local.expr, local.dispatch_scope);
                 },
-                .top_level_proc, .imported_proc, .hosted_proc, .promoted_top_level_proc => |use| switch (try self.procedureUseCallee(use)) {
+                .top_level_proc, .imported_proc, .hosted_proc, .promoted_top_level_proc => |use| switch (try self.bindingCallee(use.binding, .scope)) {
                     .alias => |alias| alias_step = self.callableEvalAliasStep(alias.module, alias.template),
                     .worker => |target| {
                         if (target != callee) invariant("an alias's forwarded lookup reaches another target");
@@ -5229,7 +5442,7 @@ pub const Builder = struct {
         const env = try types.LazySubstitution.init(self.program.arena.allocator(), alias_step.module, alias_step.vars, self.siteSubstitution(site), self.module, self.env, .{ .module = alias_step.module, .vars = &.{}, .bound = &.{} });
         const requirements: ParamContext = .{ .module = alias_step.module, .params = alias_step.params, .env = env };
         const deferred_dicts = try self.deferredDictionaries(evidence, requirements, alias_step.params.len);
-        const args = self.view.view.checked_procedure_templates.literalEdgeArgs(.{ .use = site });
+        const args = self.view.view.checked_procedure_templates.literalEdgeArgs(self.useEdge(site));
         if (args.len != alias_step.literal_requirements.len) invariant("an alias's use has no literal arguments for its literal_requirements");
         const deferred: DeferredLiterals = .{ .edge = .{ .args = args, .module = self.module, .view = self.view, .env = self.env } };
         self.module = alias_step.module;
@@ -5260,7 +5473,7 @@ pub const Builder = struct {
         };
         const evidence = self.view.view.static_dispatch_plans.siteEvidence(site) orelse &.{};
         const deferred_dicts = try self.deferredDictionaries(evidence, context, scheme.dictionaries.len);
-        const args = self.view.view.checked_procedure_templates.literalEdgeArgs(.{ .use = site });
+        const args = self.view.view.checked_procedure_templates.literalEdgeArgs(self.useEdge(site));
         if (args.len != scheme.literal_requirements.len) invariant("a local scope's site has no literal arguments for its literal_requirements");
         const deferred: DeferredLiterals = .{ .edge = .{ .args = args, .module = self.module, .view = self.view, .env = self.env } };
         self.env = context.env;
@@ -5348,7 +5561,7 @@ pub const Builder = struct {
             .empty_record, .record, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => false,
         };
         if (dispatcher_is_str) {
-            const interpolation = self.bodies().exprData(expr_id).interpolation;
+            const interpolation = self.bodies().exprDataOf(expr_id, .interpolation);
             try self.push(.{ .finish_str_from_parts = .{ .expr = expr_id, .count = @intCast(interpolation.valueCount()), .result = try self.exprType(expr_id) } });
             var index = interpolation.valueCount();
             while (index > 0) {
@@ -5389,7 +5602,7 @@ pub const Builder = struct {
 
     pub fn finishInterpolation(self: *Builder, expr_id: ExprId) Allocator.Error!void {
         const assembler = self.popValue();
-        const interpolation = self.bodies().exprData(expr_id).interpolation;
+        const interpolation = self.bodies().exprDataOf(expr_id, .interpolation);
         const assembler_ty = try self.convert(self.bodies().interpolationAssemblerType(expr_id));
         const plan = self.bodies().iteratorForPlan(@backingInt(expr_id)) orelse invariant("an interpolation has no checked iterator plan");
         // The values are lowered after the assembler, in order.
@@ -5466,7 +5679,7 @@ pub const Builder = struct {
     }
 
     pub fn resolvedRef(self: *const Builder, id: checked.ResolvedValueRefId) checked.ResolvedValueRefRecord {
-        return self.view.view.resolved_value_refs.records.items()[@backingInt(id)];
+        return self.view.view.resolved_value_refs.get(id);
     }
 
     pub fn lowerLookupLocal(self: *Builder, expr_id: ExprId, pattern: PatternId, resolved: ?checked.ResolvedValueRefId) Allocator.Error!void {
@@ -5527,7 +5740,7 @@ pub const Builder = struct {
     /// mention seals as a variable no use relates. The declaration's lookup
     /// resolves its own requirements at those types.
     fn lowerDestructuredAliasUse(self: *Builder, expr_id: ExprId, binder: BinderId, stmt_id: StatementId) Allocator.Error!void {
-        const decl = switch (self.bodies().statement(stmt_id).data) {
+        const decl = switch (self.bodies().statementData(stmt_id)) {
             .decl => |decl| decl,
             .promoted_proc, .var_, .var_uninitialized, .reassign, .crash, .dbg, .expr, .expect, .for_, .while_, .infinite_loop, .breakable_loop, .break_, .return_, .rejected_method_decl, .import_, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => invariant("a destructured alias binder's declaration is not a declaration"),
         };
@@ -5555,6 +5768,15 @@ pub const Builder = struct {
         @memcpy(bound[own.items.len..], self.env.bound);
         try self.push(.{ .restore_env = self.env });
         self.env = .{ .module = self.module, .vars = vars, .bound = bound };
+        // A use nested in an outer destructured use's declaration is
+        // instantiated at the outer use, whose edge composes both.
+        const outer_use = self.destructured_use;
+        try self.push(.{ .restore_destructured_use = outer_use });
+        self.destructured_use = .{
+            .module = self.module,
+            .lookup = decl.expr,
+            .use = if (outer_use) |outer| outer.use else expr_id,
+        };
         try self.push(.{ .read_binder = binder });
         try self.push(.{ .bind = .{ .pattern = decl.pattern, .ty = try self.valueType(decl.expr) } });
         try self.push(.{ .expr = decl.expr });
@@ -5591,7 +5813,7 @@ pub const Builder = struct {
         // variable no use relates.
         const subst = self.siteSubstitution(expr_id);
         for (bound[0..scheme.scheme_vars.len], related[outer_count..], scheme.scheme_vars, 0..) |*slot, ty, variable, index| slot.* = ty.get() orelse
-            if (index < subst.len and self.view.types().payload(subst[index]) != .err)
+            if (index < subst.len and self.view.types().payloadTag(subst[index]) != .err)
                 try self.convert(subst[index])
             else
                 try self.program.converter().sealedScheme(self.module, variable);
@@ -5604,7 +5826,7 @@ pub const Builder = struct {
             dict.* = try self.paramDictionary(evidence, param_index, context);
         }
         const literals = try self.program.arena.allocator().alloc(Word, scheme.literal_requirements.len);
-        const literal_args = self.view.view.checked_procedure_templates.literalEdgeArgs(.{ .use = expr_id });
+        const literal_args = self.view.view.checked_procedure_templates.literalEdgeArgs(self.useEdge(expr_id));
         if (literal_args.len != literals.len) invariant("an alias use has no literal arguments for its scheme's literal_requirements");
         for (literal_args, literals) |source, *word| word.* = try self.literalArg(source);
         try self.alias_scopes.append(self.allocator, .{ .params = scheme.dictionaries, .requirements = context, .dicts = dicts, .literals = literals, .literal_requirements = scheme.literal_requirements, .saved_env = self.env });
@@ -5725,9 +5947,9 @@ pub const Builder = struct {
     /// one its declaration bound (`localProcClosure`).
     fn localProcClosureAt(self: *Builder, local: checked.LocalProcedureBinding, use_ty: TypeId, evidence: ?[]const static_dispatch.CheckedEvidence, edge: ?checked.LiteralEdge, subst: []const checked.CheckedTypeId, site: ?*const types.ModuleView, comptime static_captures: bool) Allocator.Error!?LocalProcClosure {
         const arena = self.program.arena.allocator();
-        const lambda_expr = switch (self.bodies().exprData(local.expr)) {
+        const lambda_expr = switch (self.bodies().exprDataKind(local.expr)) {
             .lambda => local.expr,
-            .closure => |closure| closure.lambda,
+            .closure => self.bodies().exprDataOf(local.expr, .closure).lambda,
             .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a local procedure's expression is not a lambda or closure"),
         };
         const scope_id = (try self.program.localScope(self.module, lambda_expr)) orelse return null;
@@ -5844,7 +6066,7 @@ pub const Builder = struct {
         const declaring_module = self.module;
         const declaring_view = self.view;
         for (own_types, own_related, scheme.scheme_vars, 0..) |*own_ty, ty, variable, index| {
-            own_ty.* = ty.get() orelse if (index < subst.len and (site orelse declaring_view).types().payload(subst[index]) != .err) blk: {
+            own_ty.* = ty.get() orelse if (index < subst.len and (site orelse declaring_view).types().payloadTag(subst[index]) != .err) blk: {
                 self.enterSiteView(site);
                 defer self.leaveSiteView(declaring_module, declaring_view);
                 break :blk try self.convert(subst[index]);
@@ -5942,7 +6164,7 @@ pub const Builder = struct {
         while (!self.isTemplateWorker(chain, owner)) {
             switch (self.program.worker(chain).key) {
                 .lambda => |key| chain = key.outer,
-                .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .callable_eval_entry => return try self.ownerDeclaration(innermost, owner),
+                .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => return try self.ownerDeclaration(innermost, owner),
             }
         }
         return null;
@@ -5982,7 +6204,7 @@ pub const Builder = struct {
     fn isTemplateWorker(self: *Builder, id: WorkerId, template: TemplateKey) bool {
         return switch (self.program.worker(id).key) {
             .template => |key| key.module == template.module and key.template == template.template,
-            .lambda, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .callable_eval_entry => false,
+            .lambda, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => false,
         };
     }
 
@@ -6178,9 +6400,9 @@ pub const Builder = struct {
     /// and their types after the body's.
     fn enterForwardingLocalScope(self: *Builder, local: checked.LocalProcedureBinding, use: ExprId, use_ty: TypeId, evidence: []const static_dispatch.CheckedEvidence, outer_vars: []const checked.CheckedTypeId, outer_bound: []const TypeId) Allocator.Error!struct { params: []const static_dispatch.EvidenceParamRecord, vars: []const checked.CheckedTypeId, bound: []const TypeId } {
         const arena = self.program.arena.allocator();
-        const lambda_expr = switch (self.bodies().exprData(local.expr)) {
+        const lambda_expr = switch (self.bodies().exprDataKind(local.expr)) {
             .lambda => local.expr,
-            .closure => |closure| closure.lambda,
+            .closure => self.bodies().exprDataOf(local.expr, .closure).lambda,
             .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a local procedure's expression is not a lambda or closure"),
         };
         const scope_id = (try self.program.localScope(self.module, lambda_expr)) orelse
@@ -6239,7 +6461,7 @@ pub const Builder = struct {
         const view = self.program.module(alias_step.module);
         const ref_id = view.view.resolved_value_refs.lookupIdByExpr(alias_step.lookup) orelse
             invariant("a forwarded procedure alias lookup has no resolved reference");
-        return switch (view.view.resolved_value_refs.records.items()[@backingInt(ref_id)].ref) {
+        return switch (view.view.resolved_value_refs.ref(ref_id)) {
             inline .top_level_proc, .imported_proc, .hosted_proc, .promoted_top_level_proc => |ref| switch (try self.procedureUseCallee(ref)) {
                 .worker => |id| id,
                 .alias, .callable_eval => invariant("an alias chain's last lookup names no procedure template"),
@@ -6254,7 +6476,7 @@ pub const Builder = struct {
         const view = self.program.module(alias_step.module);
         const ref_id = view.view.resolved_value_refs.lookupIdByExpr(alias_step.lookup) orelse
             invariant("a forwarded procedure alias lookup has no resolved reference");
-        return switch (view.view.resolved_value_refs.records.items()[@backingInt(ref_id)].ref) {
+        return switch (view.view.resolved_value_refs.ref(ref_id)) {
             .local_proc => |local| if (local.is_alias)
                 self.localAliasStep(alias_step.module, local.expr, local.dispatch_scope)
             else
@@ -6323,7 +6545,7 @@ pub const Builder = struct {
                         break try self.declaredLambdaWorker(scope_worker, lambda_expr, closure_expr.ty, captures)
                     else
                         invariant("a local procedure's function value is built outside its declaring body with no declaration context"),
-                    .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .callable_eval_entry => invariant("a local procedure's function value is built outside its declaring body with no declaration context"),
+                    .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => invariant("a local procedure's function value is built outside its declaring body with no declaration context"),
                 }
             };
             const declaring = self.program.worker(scope_worker).*;
@@ -6425,20 +6647,22 @@ pub const Builder = struct {
         defer stack.deinit(self.allocator);
         try stack.append(self.allocator, pattern);
         while (stack.pop()) |current| {
-            switch (self.bodies().patternData(current)) {
+            switch (self.bodies().patternDataKind(current)) {
                 .assign => if (self.bodies().binder(current).recursive_value) try out.append(self.allocator, current),
-                .as => |as| {
+                .as => {
+                    const as = self.bodies().patternDataOf(current, .as);
                     if (self.bodies().binder(current).recursive_value) try out.append(self.allocator, current);
                     try stack.append(self.allocator, as.pattern);
                 },
-                .applied_tag => |tag| try stack.appendSlice(self.allocator, tag.args),
-                .nominal => |nominal| try stack.append(self.allocator, nominal.backing_pattern),
-                .record_destructure => |destructs| for (destructs) |destruct| try stack.append(self.allocator, self.bodies().recordDestructPattern(destruct)),
-                .list => |list| {
+                .applied_tag => try stack.appendSlice(self.allocator, self.bodies().patternDataOf(current, .applied_tag).args),
+                .nominal => try stack.append(self.allocator, self.bodies().patternDataOf(current, .nominal).backing_pattern),
+                .record_destructure => for (self.bodies().patternDataOf(current, .record_destructure)) |destruct| try stack.append(self.allocator, self.bodies().recordDestructPattern(destruct)),
+                .list => {
+                    const list = self.bodies().patternDataOf(current, .list);
                     try stack.appendSlice(self.allocator, list.patterns);
                     if (list.rest) |rest| if (rest.pattern) |sub| try stack.append(self.allocator, sub);
                 },
-                .tuple => |items| try stack.appendSlice(self.allocator, items),
+                .tuple => try stack.appendSlice(self.allocator, self.bodies().patternDataOf(current, .tuple)),
                 .numeral_literal, .str_literal, .str_interpolation, .underscore, .runtime_error => {},
             }
         }
@@ -6484,9 +6708,9 @@ pub const Builder = struct {
     /// bound, or, inside the procedure's own body, the same closure rebuilt
     /// from the captures the body received (`localProcClosure`).
     pub fn localProcValue(self: *Builder, local: checked.LocalProcedureBinding) Allocator.Error!LocalId {
-        const declaration = if (local.is_alias) null else try self.localProcDeclaration(switch (self.bodies().expr(local.expr).data) {
+        const declaration = if (local.is_alias) null else try self.localProcDeclaration(switch (self.bodies().exprDataKind(local.expr)) {
             .lambda => local.expr,
-            .closure => |closure| closure.lambda,
+            .closure => self.bodies().exprDataOf(local.expr, .closure).lambda,
             .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a local procedure's expression is not a lambda or closure"),
         });
         if (declaration == null) {
@@ -6530,9 +6754,9 @@ pub const Builder = struct {
     }
 
     fn localProcClosureWithCaptures(self: *Builder, local: checked.LocalProcedureBinding, comptime static_captures: bool) Allocator.Error!LocalProcClosure {
-        const lambda_expr = switch (self.bodies().exprData(local.expr)) {
+        const lambda_expr = switch (self.bodies().exprDataKind(local.expr)) {
             .lambda => local.expr,
-            .closure => |closure| closure.lambda,
+            .closure => self.bodies().exprDataOf(local.expr, .closure).lambda,
             .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a local procedure's expression is not a lambda or closure"),
         };
         const scope = try self.localProcWorker(local, try self.localProcDeclaration(lambda_expr));
@@ -6593,9 +6817,9 @@ pub const Builder = struct {
         // The procedure's own variables take the types the call's
         // instantiation of its type gives them; the enclosing scope's stay as
         // they are here.
-        const lambda_expr = switch (self.bodies().exprData(local.expr)) {
+        const lambda_expr = switch (self.bodies().exprDataKind(local.expr)) {
             .lambda => local.expr,
-            .closure => |closure_expr| closure_expr.lambda,
+            .closure => self.bodies().exprDataOf(local.expr, .closure).lambda,
             .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a local procedure's expression is not a lambda or closure"),
         };
         const outer_count = self.env.vars.len;
@@ -6616,7 +6840,7 @@ pub const Builder = struct {
         // seals as a variable no use relates.
         const subst = self.siteSubstitution(call.func);
         for (own_types, related[outer_count..], scheme.scheme_vars, 0..) |*slot, ty, variable, index| slot.* = ty.get() orelse
-            if (index < subst.len and self.view.types().payload(subst[index]) != .err)
+            if (index < subst.len and self.view.types().payloadTag(subst[index]) != .err)
                 try self.convert(subst[index])
             else
                 try self.program.converter().sealedScheme(self.module, variable);
@@ -6691,7 +6915,7 @@ pub const Builder = struct {
             return self.pushValue(try self.adaptValue(target, ret, result_ty));
         }
         const desc = try self.argsDesc(@intCast(words.len), try self.descWords(params));
-        const product = try self.productShapeFields(words.len, params);
+        const product = try self.productShapeFields(words.len, params, &.{});
         const record = try self.addLocal(.{ .layout_idx = try self.program.result.layouts.dynamicLayout(), .dyn = .{ .desc = desc, .storage = .frame }, .product = product });
         const fields = try std.mem.concat(self.allocator, LocalId, &.{ words, args });
         defer self.allocator.free(fields);
@@ -6828,6 +7052,64 @@ pub const Builder = struct {
         try self.push(.{ .restore = .{ .source = source, .node = stored.node, .ty = stored_ty, .root = root } });
     }
 
+    /// The edge a use `expr` of this body's module instantiates its scheme
+    /// at: its own, or, for a destructuring scheme alias's lookup lowered at
+    /// a use of a name it binds, that use's.
+    fn useEdge(self: *const Builder, expr: ExprId) checked.LiteralEdge {
+        if (self.destructured_use) |destructured| {
+            if (destructured.module == self.module and destructured.lookup == expr) return .{ .use = destructured.use };
+        }
+        return .{ .use = expr };
+    }
+
+    /// The literal requirement of the scheme of `wrapper`, a polymorphic
+    /// constant's entry wrapper, that is the constant's own value.
+    fn constantInstanceRequirement(self: *Builder, wrapper: WorkerId) ?u32 {
+        const worker = self.program.worker(wrapper).*;
+        if (worker.literal_scopes.len == 0) return null;
+        for (worker.literal_scopes[0], 0..) |requirement, index| {
+            if (requirement.edge == .literal and requirement.site.kind == .constant_instance) return @intCast(index);
+        }
+        return null;
+    }
+
+    /// Push the value at `ty` of the polymorphic constant whose entry
+    /// wrapper is `wrapper`, read through edge `edge` of this body: the
+    /// stored instance a closed use's root holds, or the instance this
+    /// body's own literal argument forwards (design.md "Polymorphic
+    /// Constants"). Nothing computes the constant here.
+    fn readConstantInstance(self: *Builder, wrapper: WorkerId, edge: checked.LiteralEdge, ty: TypeId) Allocator.Error!void {
+        const own = self.constantInstanceRequirement(wrapper) orelse invariant("a read of a polymorphic constant names an entry wrapper that carries no instance");
+        const args = self.edgeArgs(edge);
+        if (own >= args.len) invariant("a read of a polymorphic constant has no instance argument");
+        switch (args[own]) {
+            .root => |root| switch (self.view.view.compile_time_roots.root(root).payloadFor(.boxy)) {
+                .const_node => |node| return try self.push(.{ .restore = .{ .source = .{ .module = self.module }, .node = node, .ty = ty, .root = root } }),
+                .pending, .unevaluated, .fn_value, .discarded, .expect, .runtime => {},
+            },
+            .forwarded => {},
+            // An instance whose variables no use fixes is a sealed root.
+            .unbound => invariant("a polymorphic constant's instance is unbound"),
+        }
+        try self.callInstanceThunk(try self.literalArg(args[own]), ty);
+    }
+
+    /// Push the value of `ty` the immortal thunk `word` produces.
+    fn callInstanceThunk(self: *Builder, word: Word, ty: TypeId) Allocator.Error!void {
+        const thunk = try self.literalThunkLocal(word);
+        const fn_ty = try self.program.store.intern(.{ .function = .{ .args = &.{}, .ret = ty, .effectful = false } });
+        try self.pushValue(try self.emitErasedCall(thunk, fn_ty, &.{}, ty));
+    }
+
+    /// The entry wrapper worker of callable-eval binding `template` of
+    /// `module`: the procedure computing the binding's value.
+    fn callableEvalWrapper(self: *Builder, module: ModuleIndex, template: checked.CallableEvalTemplateId) Allocator.Error!WorkerId {
+        const root = self.program.module(module).view.callable_eval_templates.templates[@backingInt(template)].root;
+        const wrapper = self.program.wrapper_by_root.get(.{ .module = module, .root = root }) orelse
+            invariant("a callable-eval binding's root has no entry wrapper");
+        return try self.program.templateRefWorker(wrapper);
+    }
+
     /// The compile-time root whose value a stored constant reference is.
     fn rootOfConstRef(owner: *const types.ModuleView, const_ref: checked.ConstRef) ?checked.ComptimeRootId {
         return switch (const_ref.owner) {
@@ -6847,18 +7129,21 @@ pub const Builder = struct {
         }
         switch (template.state) {
             .stored_const => |stored| try self.pushStoredRestore(.{ .module = owner.index }, stored, ty, rootOfConstRef(owner, use.const_ref)),
-            // A constant this compile-time program evaluates is read from
-            // its slot. A polymorphic constant compile-time evaluation did
-            // not store is its entry procedure's value at the read's
-            // instantiation.
+            // A polymorphic constant is the instance its use's edge names
+            // (design.md "Polymorphic Constants"). A constant this
+            // compile-time program evaluates is read from its slot. A
+            // constant whose type is a platform's abstract type is its entry
+            // procedure's value at the app's type, which no compile-time
+            // evaluation of the platform could produce.
             .eval_template => |eval| {
+                const wrapper = try self.program.templateRefWorker(eval.entry_template);
+                if (self.constantInstanceRequirement(wrapper) != null) return try self.readConstantInstance(wrapper, self.useEdge(expr_id), ty);
                 if (rootOfConstRef(owner, use.const_ref)) |root| if (try self.program.readsRootSlot(owner.index, root)) return try self.pendingValueRead(owner.index, root, ty);
-                const callee = try self.program.templateRefWorker(eval.entry_template);
                 const read_ty = try self.exprType(expr_id);
                 const fn_ty = try self.program.store.intern(.{ .function = .{ .args = &.{}, .ret = read_ty, .effectful = false } });
-                const instance = try self.callInstanceAt(callee, self.siteSubstitution(expr_id), self.view.view.static_dispatch_plans.siteEvidence(expr_id) orelse &.{}, fn_ty, .{ .use = expr_id });
+                const instance = try self.callInstanceAt(wrapper, self.siteSubstitution(expr_id), self.view.view.static_dispatch_plans.siteEvidence(expr_id) orelse &.{}, fn_ty, .{ .use = expr_id });
                 defer self.allocator.free(instance.hidden);
-                try self.finishCall(callee, instance.hidden, instance.bound, &.{}, instance.ret, read_ty);
+                try self.finishCall(wrapper, instance.hidden, instance.bound, &.{}, instance.ret, read_ty);
             },
             .unimplemented => |unimplemented| {
                 self.region = unimplemented.region;
@@ -6885,39 +7170,23 @@ pub const Builder = struct {
         if (!store.isClosed(raw_ty)) invariant("a stored value is restored at an open type");
         const ty = try self.structuralType(raw_ty);
         const key: lower.Program.StoredValueKey = .{ .module = source.module, .node = node, .ty = raw_ty };
+        if (const_store.imageOf(node)) |image| return try self.restoreImageStep(source, node, image, raw_ty);
         const data = const_store.get(node);
         // A discriminant-only tag is a scalar value: its read is its
         // construction (design.md "Compile-Time Evaluation").
         const enum_tag = try self.storedEnumTag(source, node, raw_ty);
-        if (data != .scalar) if (self.program.stored_value_slots.get(key)) |slot| {
+        if (self.program.stored_value_slots.get(key)) |slot| {
             return self.pushValue(if (enum_tag) |name| try self.enumConstant(raw_ty, name, slot) else try self.staticRead(slot));
-        };
+        }
         // A value built from parts is remembered where its parts are
         // restored (`restorePartStep`), and a failed value has no slot.
         const remembered_here = switch (data) {
-            .scalar, .zst, .str, .boxy_fn, .nominal, .fn_value => true,
+            .image, .boxy_fn, .nominal, .fn_value => true,
             .pending, .crash, .checked_error, .box, .tuple, .record, .tag, .list => false,
         };
         if (remembered_here) try self.push(.{ .remember_static_value = key });
         switch (data) {
             .pending => invariant("a stored constant was never filled"),
-            .scalar => |scalar| {
-                const local = try self.localOf(raw_ty, .frame);
-                const value: LIR.LiteralValue = switch (scalar) {
-                    inline .i8, .i16, .i32, .i64, .u8, .u16, .u32 => |v| .{ .i64_literal = .{ .value = v, .layout_idx = self.store.getLocal(local).layout_idx } },
-                    .u64 => |v| .{ .i64_literal = .{ .value = @bitCast(v), .layout_idx = self.store.getLocal(local).layout_idx } },
-                    .i128 => |v| .{ .i128_literal = try self.store.addStmtRow(LIR.I128Literal, .{ .value = v, .layout_idx = self.store.getLocal(local).layout_idx }) },
-                    .u128 => |v| .{ .i128_literal = try self.store.addStmtRow(LIR.I128Literal, .{ .value = @bitCast(v), .layout_idx = self.store.getLocal(local).layout_idx }) },
-                    .f32_bits => |bits| .{ .f32_literal = @bitCast(bits) },
-                    .f64_bits => |bits| .{ .f64_literal = @bitCast(bits) },
-                    .dec_bits => |bits| .{ .dec_literal = bits },
-                };
-                try self.emitLinear(.{ .assign_literal = .{ .target = local, .value = value, .next = undefined } });
-                const slot = try self.storedDataSlot(source, node, raw_ty);
-                try self.constant_slots.put(self.allocator, local, slot);
-                try self.pushValue(local);
-            },
-            .zst, .str => try self.pushValue(try self.storedDataLocal(source, node, raw_ty)),
             .crash => |message| {
                 if (root) |failed| {
                     // The value is a root's whose evaluation failed and was
@@ -6941,6 +7210,7 @@ pub const Builder = struct {
                 try self.pushValue(try self.localOf(raw_ty, .frame));
             },
             .boxy_fn => |function| try self.restoreStoredFn(source, const_store.strBytes(function.recipe), function.captures),
+            .image => invariant("a stored image reached a node restore"),
             .nominal => |nominal| try self.push(.{ .restore = .{ .source = source, .node = nominal.backing, .ty = ty } }),
             // The body reads the whole value once: its parts are static
             // data, never values of this body.
@@ -6958,6 +7228,51 @@ pub const Builder = struct {
         }
     }
 
+    /// Restore stored number `scalar`, the value of `node` of `source`, at
+    /// `ty` as its literal, whose immutable data is the node's slot.
+    fn restoreScalar(self: *Builder, source: lower.ConstSource, node: checked.ConstNodeId, ty: TypeId, scalar: check.ConstStore.ConstScalar) Allocator.Error!void {
+        const local = try self.localOf(ty, .frame);
+        const value: LIR.LiteralValue = switch (scalar) {
+            inline .i8, .i16, .i32, .i64, .u8, .u16, .u32 => |v| .{ .i64_literal = .{ .value = v, .layout_idx = self.store.getLocal(local).layout_idx } },
+            .u64 => |v| .{ .i64_literal = .{ .value = @bitCast(v), .layout_idx = self.store.getLocal(local).layout_idx } },
+            .i128 => |v| .{ .i128_literal = try self.store.addStmtRow(LIR.I128Literal, .{ .value = v, .layout_idx = self.store.getLocal(local).layout_idx }) },
+            .u128 => |v| .{ .i128_literal = try self.store.addStmtRow(LIR.I128Literal, .{ .value = @bitCast(v), .layout_idx = self.store.getLocal(local).layout_idx }) },
+            .f32_bits => |bits| .{ .f32_literal = @bitCast(bits) },
+            .f64_bits => |bits| .{ .f64_literal = @bitCast(bits) },
+            .dec_bits => |bits| .{ .dec_literal = bits },
+        };
+        try self.emitLinear(.{ .assign_literal = .{ .target = local, .value = value, .next = undefined } });
+        const slot = try self.storedDataSlot(source, node, ty);
+        try self.constant_slots.put(self.allocator, local, slot);
+        try self.pushValue(local);
+    }
+
+    /// Restore root `node` of `source`, stored as image `image`, at
+    /// `raw_ty` from its image alone (design.md "Stored Images"): a number
+    /// or a discriminant-only tag is its literal, and every other value is
+    /// one static datum.
+    fn restoreImageStep(self: *Builder, source: lower.ConstSource, node: checked.ConstNodeId, image: check.ConstStore.ConstImageId, raw_ty: TypeId) Allocator.Error!void {
+        const names = self.program.constNames(source);
+        const key: lower.Program.StoredValueKey = .{ .module = source.module, .node = node, .ty = raw_ty };
+        const literal = self.program.constStore(source).imageLiteral(image);
+        const enum_tag: ?types.NameId = if (literal) |decoded| switch (decoded) {
+            .tag => |name| try self.enumTagOf(raw_ty, names.tagLabelText(name)),
+            .scalar, .str => null,
+        } else null;
+        if (literal) |decoded| switch (decoded) {
+            .scalar => |scalar| {
+                try self.push(.{ .remember_static_value = key });
+                return try self.restoreScalar(source, node, try self.structuralType(raw_ty), scalar);
+            },
+            .tag, .str => {},
+        };
+        if (self.program.stored_value_slots.get(key)) |slot| {
+            return self.pushValue(if (enum_tag) |name| try self.enumConstant(raw_ty, name, slot) else try self.staticRead(slot));
+        }
+        try self.push(if (enum_tag) |name| .{ .read_static_enum = .{ .ty = raw_ty, .name = name } } else .read_static_part);
+        try self.pushStoredDataPart(source, node, raw_ty);
+    }
+
     /// The tag name of stored constant `node` when it is a payload-free tag,
     /// possibly inside nominal wrappers, of a closed `ty` whose committed
     /// tag union stores its discriminant alone.
@@ -6967,13 +7282,19 @@ pub const Builder = struct {
         const tag = while (true) switch (const_store.get(current)) {
             .nominal => |nominal| current = nominal.backing,
             .tag => |tag| break tag,
-            .pending, .scalar, .zst, .str, .boxy_fn, .fn_value, .crash, .checked_error, .box, .tuple, .record, .list => return null,
+            .image, .pending, .boxy_fn, .fn_value, .crash, .checked_error, .box, .tuple, .record, .list => return null,
         };
         if (tag.payloads.len != 0) return null;
+        return try self.enumTagOf(ty, tag.tag_name);
+    }
+
+    /// The payload-free tag `tag_name` of a closed `ty` when its committed
+    /// tag union stores its discriminant alone.
+    fn enumTagOf(self: *Builder, ty: TypeId, tag_name: []const u8) Allocator.Error!?types.NameId {
         const layouts = &self.program.result.layouts;
         const committed = layouts.getLayout(try self.program.layouts.layoutOf(ty));
         if (committed.tag != .tag_union or layouts.getTagUnionInfo(committed).discriminant_offset != 0) return null;
-        return try self.program.store.internName(tag.tag_name);
+        return try self.program.store.internName(tag_name);
     }
 
     /// The stored discriminant-only tag `name` of `ty` as its construction,
@@ -6997,15 +7318,12 @@ pub const Builder = struct {
         const key: lower.Program.StoredValueKey = .{ .module = source.module, .node = node, .ty = raw_ty };
         if (self.program.stored_value_slots.get(key)) |slot| return try self.static_parts.append(self.allocator, slot);
         const data = const_store.get(node);
-        // A value that is data alone is one slot, frozen from the store
-        // through its type's const plan, however many values it holds.
-        switch (data) {
-            .nominal, .box, .tuple, .record, .tag, .list => if (try self.program.storedDataAlone(source, node)) return try self.pushStoredDataPart(source, node, raw_ty),
-            .pending, .scalar, .zst, .str, .crash, .checked_error, .boxy_fn, .fn_value => {},
-        }
+        // A value that is data alone is its image, one slot however many
+        // values it holds; a value stored as nodes holds a function.
+        if (const_store.imageOf(node) != null) return try self.pushStoredDataPart(source, node, raw_ty);
         switch (data) {
             .pending => invariant("a stored constant was never filled"),
-            .scalar, .zst, .str => try self.pushStoredDataPart(source, node, raw_ty),
+            .image => try self.pushStoredDataPart(source, node, raw_ty),
             // A function value is built by its own restore, and a failed
             // value fails where it is restored: each is restored as a value,
             // whose slot is the part.
@@ -7084,7 +7402,9 @@ pub const Builder = struct {
                             self.tasks.appendAssumeCapacity(.{ .restore_part = .{ .source = source, .node = nodes[index], .ty = elem } });
                         }
                     },
-                    .empty, .packed_bytes => invariant("a stored list without item nodes is not data alone"),
+                    // An empty list of an open type (a part of a capture of
+                    // a polymorphic function) is frozen from its node.
+                    .empty => try self.pushStoredDataPart(source, node, raw_ty),
                 }
             },
         }
@@ -7149,7 +7469,7 @@ pub const Builder = struct {
     pub fn templateEvidenceParams(self: *Builder, worker_id: WorkerId) []const static_dispatch.EvidenceParamRecord {
         const key = switch (self.program.worker(worker_id).key) {
             .template => |key| key,
-            .adapter, .default, .lambda, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .callable_eval_entry => invariant("evidence parameters of a worker that is not a procedure template's"),
+            .adapter, .default, .lambda, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => invariant("evidence parameters of a worker that is not a procedure template's"),
         };
         const view = self.program.module(key.module).view;
         const template = view.checked_procedure_templates.templates.items()[@backingInt(key.template)];
@@ -7162,10 +7482,6 @@ pub const Builder = struct {
         try self.emitLinear(.{ .assign_literal = .{ .target = local, .value = .{ .static_data = .{ .id = slot } }, .next = undefined } });
         try self.constant_slots.put(self.allocator, local, slot);
         return local;
-    }
-
-    fn storedDataLocal(self: *Builder, source: lower.ConstSource, node: checked.ConstNodeId, ty: TypeId) Allocator.Error!LocalId {
-        return self.staticRead(try self.storedDataSlot(source, node, ty));
     }
 
     fn storedDataSlot(self: *Builder, source: lower.ConstSource, node: checked.ConstNodeId, ty: TypeId) Allocator.Error!LIR.StaticDataId {
@@ -7250,34 +7566,48 @@ pub const Builder = struct {
     };
 
     pub fn procedureUseCallee(self: *Builder, use: checked.ProcedureUseTemplate) Allocator.Error!Callee {
-        return try self.bindingCallee(use.binding);
+        return try self.bindingCallee(use.binding, .body);
     }
+
+    /// How much of a procedure a reference to it reaches: its body, which a
+    /// call or a function value runs, or only its scope, which a literal
+    /// chain frame enters to convert a literal there.
+    pub const Reach = enum { body, scope };
 
     /// What a procedure binding calls: for an exact procedure alias, the
     /// alias and the worker its chain reaches.
-    pub fn bindingCallee(self: *Builder, binding: @FieldType(checked.ProcedureUseTemplate, "binding")) Allocator.Error!Callee {
+    pub fn bindingCallee(self: *Builder, binding: @FieldType(checked.ProcedureUseTemplate, "binding"), reach: Reach) Allocator.Error!Callee {
         const resolved = self.program.procedureBinding(binding);
         switch (resolved.body) {
-            .direct_template => |direct| return .{ .worker = try self.program.templateRefWorker(Program.directTemplate(direct.template)) },
+            .direct_template => |direct| return .{ .worker = try self.templateRefReached(Program.directTemplate(direct.template), reach) },
             .checked_error => invariant("a call reached a rejected procedure binding"),
             .callable_eval_template => |template_id| {
                 const owner = self.program.module(resolved.module);
                 const template = owner.view.callable_eval_templates.templates[@backingInt(template_id)];
                 if (template.forwarded_lookup == .none) return .{ .callable_eval = .{ .module = resolved.module, .template = template_id } };
-                return .{ .alias = try self.aliasCallee(resolved.module, template_id) };
+                return .{ .alias = try self.aliasCallee(resolved.module, template_id, reach) };
             },
         }
+    }
+
+    /// The worker of the template `ref` names, with its body queued for
+    /// lowering when `reach` is its body.
+    fn templateRefReached(self: *Builder, ref: checked_names.ProcedureTemplateRef, reach: Reach) Allocator.Error!WorkerId {
+        return switch (reach) {
+            .body => try self.program.templateRefWorker(ref),
+            .scope => try self.program.templateRefScope(ref),
+        };
     }
 
     /// The exact procedure alias `template_id` of `module`, with the worker
     /// its chain reaches. Checking forwards only to a procedure or another
     /// forwarding alias, so a chain ends in no computed callable.
-    pub fn aliasCallee(self: *Builder, module: ModuleIndex, template_id: checked.CallableEvalTemplateId) Allocator.Error!AliasCallee {
+    pub fn aliasCallee(self: *Builder, module: ModuleIndex, template_id: checked.CallableEvalTemplateId, reach: Reach) Allocator.Error!AliasCallee {
         var binding = self.forwardedBinding(module, template_id);
         while (true) {
             const resolved = self.program.procedureBinding(binding);
             switch (resolved.body) {
-                .direct_template => |direct| return .{ .target = try self.program.templateRefWorker(Program.directTemplate(direct.template)), .module = module, .template = template_id },
+                .direct_template => |direct| return .{ .target = try self.templateRefReached(Program.directTemplate(direct.template), reach), .module = module, .template = template_id },
                 .checked_error => invariant("a procedure alias forwards to a rejected binding"),
                 .callable_eval_template => |next| binding = self.forwardedBinding(resolved.module, next),
             }
@@ -7292,12 +7622,12 @@ pub const Builder = struct {
         const forwarded = template.forwarded_lookup.get() orelse invariant("a callable-eval template that is no alias forwards nothing");
         const ref_id = owner.view.resolved_value_refs.lookupIdByExpr(forwarded) orelse
             invariant("a procedure alias's lookup has no resolved reference");
-        var ref = owner.view.resolved_value_refs.records.items()[@backingInt(ref_id)].ref;
+        var ref = owner.view.resolved_value_refs.ref(ref_id);
         while (true) switch (ref) {
             .local_proc => |local| {
                 if (!local.is_alias) invariant("a top-level procedure alias names a top-level procedure, as checking forwards only those");
                 const final = local.alias_target orelse invariant("a callable alias has no recorded target");
-                ref = owner.view.resolved_value_refs.records.items()[@backingInt(final)].ref;
+                ref = owner.view.resolved_value_refs.ref(final);
             },
             .local_param, .local_value, .local_mutable_version, .pattern_binder, .selected_hoisted_const, .top_level_const, .imported_const, .top_level_proc, .imported_proc, .hosted_proc, .platform_required_declaration, .platform_required_checked_error, .platform_required_const, .platform_required_proc, .promoted_top_level_proc => break,
         };
@@ -7628,7 +7958,7 @@ pub const Builder = struct {
                 slot.* = try self.program.store.emptyRecord();
                 continue;
             }
-            if (recorded and self.view.types().payload(subst[index]) != .err) {
+            if (recorded and self.view.types().payloadTag(subst[index]) != .err) {
                 slot.* = try self.convert(subst[index]);
                 continue;
             }
@@ -7805,7 +8135,7 @@ pub const Builder = struct {
         const target = self.program.worker(callee).*;
         const key = switch (target.key) {
             .template => |key| key,
-            .adapter, .default, .lambda, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .callable_eval_entry => invariant("a worker with dictionary parameters is not a template's"),
+            .adapter, .default, .lambda, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => invariant("a worker with dictionary parameters is not a template's"),
         };
         const templates = self.program.module(key.module).view.checked_procedure_templates;
         return .{
@@ -8164,7 +8494,7 @@ pub const Builder = struct {
         if (subst.len != 0 and subst.len != alias_step.vars.len) invariant("a use's substitution differs from its alias's scope");
         const bound = try self.program.arena.allocator().alloc(TypeId, alias_step.vars.len);
         var unrecorded = subst.len != alias_step.vars.len;
-        for (subst) |checked_ty| unrecorded = unrecorded or self.view.types().payload(checked_ty) == .err;
+        for (subst) |checked_ty| unrecorded = unrecorded or self.view.types().payloadTag(checked_ty) == .err;
         if (!unrecorded) {
             for (subst, bound) |checked_ty, *ty| ty.* = try self.convert(checked_ty);
             return bound;
@@ -8177,7 +8507,7 @@ pub const Builder = struct {
         const related = try self.relateVariablesPartial(&.{.{ generic_fn, call_fn }}, alias_step.vars.len);
         defer self.allocator.free(related);
         for (bound, related, alias_step.vars, 0..) |*slot, ty, variable, index| {
-            slot.* = if (index < subst.len and self.view.types().payload(subst[index]) != .err)
+            slot.* = if (index < subst.len and self.view.types().payloadTag(subst[index]) != .err)
                 try self.convert(subst[index])
             else
                 ty.get() orelse try self.program.converter().sealedScheme(alias_step.module, variable);
@@ -8230,7 +8560,7 @@ pub const Builder = struct {
             const evidence = self.view.view.static_dispatch_plans.siteEvidence(alias_step.lookup) orelse &.{};
             const ref_id = self.view.view.resolved_value_refs.lookupIdByExpr(alias_step.lookup) orelse
                 invariant("a forwarded procedure alias lookup has no resolved reference");
-            const lookup_ref = self.view.view.resolved_value_refs.records.items()[@backingInt(ref_id)].ref;
+            const lookup_ref = self.view.view.resolved_value_refs.ref(ref_id);
             const next: AliasStep = switch (lookup_ref) {
                 .local_proc => |local| if (local.is_alias)
                     self.localAliasStep(alias_step.module, local.expr, local.dispatch_scope)
@@ -8921,7 +9251,41 @@ pub const Builder = struct {
     }
 
     pub fn siteSubstitution(self: *Builder, site: ExprId) []const checked.CheckedTypeId {
+        // A destructuring scheme alias's lookup lowered at a use of a name it
+        // binds is instantiated at that use (`destructured_use`), when the
+        // lookup instantiates a scheme at all.
+        if (self.destructured_use) |destructured| {
+            if (destructured.module == self.module and destructured.lookup == site) {
+                if (self.view.view.static_dispatch_plans.destructuredUseSubstitution(destructured.use)) |subst| return subst;
+            }
+        }
         return self.view.view.static_dispatch_plans.siteSubstitution(site) orelse &.{};
+    }
+
+    /// The lookup of the destructuring scheme alias that binds the name a
+    /// use `expr` reads, when `expr` is such a use.
+    fn destructuredLookup(self: *Builder, expr: ExprId) ?ExprId {
+        if (self.view.view.static_dispatch_plans.destructuredUseFormals(expr) == null) return null;
+        const ref_id = self.view.view.resolved_value_refs.lookupIdByExpr(expr) orelse invariant("a destructured use has no resolved reference");
+        const binder = switch (self.view.view.resolved_value_refs.ref(ref_id)) {
+            .pattern_binder, .local_value => |binding| binding.binder,
+            .local_param, .local_mutable_version, .local_proc, .selected_hoisted_const, .top_level_const, .imported_const, .top_level_proc, .imported_proc, .hosted_proc, .platform_required_declaration, .platform_required_checked_error, .platform_required_const, .platform_required_proc, .promoted_top_level_proc => invariant("a destructured use reads no local binder"),
+        };
+        const statement = self.bodies().index().destructuredAliasDecl(binder) orelse invariant("a destructured use's name is bound by no destructuring scheme alias");
+        return switch (self.bodies().statement(statement).data) {
+            .decl => |decl| decl.expr,
+            .promoted_proc, .var_, .var_uninitialized, .reassign, .crash, .dbg, .expr, .expect, .for_, .while_, .infinite_loop, .breakable_loop, .break_, .return_, .rejected_method_decl, .import_, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => invariant("a destructured alias binder's declaration is not a declaration"),
+        };
+    }
+
+    /// The checked literal arguments of edge `edge` of this body's module,
+    /// a destructuring scheme alias's lookup's being its use's.
+    fn edgeArgs(self: *const Builder, edge: checked.LiteralEdge) []const checked.LiteralArgSource {
+        const mapped: checked.LiteralEdge = switch (edge) {
+            .use => |expr| self.useEdge(expr),
+            .literal, .node, .requirement, .canonical => edge,
+        };
+        return self.view.view.checked_procedure_templates.literalEdgeArgs(mapped);
     }
 
     /// Redirect an immediately returned call or constructor from its fresh
@@ -9341,7 +9705,7 @@ pub const Builder = struct {
             .dec_mul_saturated => {},
             .box_box => if (store.get(result_ty) == .box and store.get(store.get(result_ty).box) == .function) return try self.pushValue(args[0]),
             .box_unbox, .box_unbox_borrowed => if (store.get(result_ty) == .function) return try self.pushValue(args[0]),
-            .str_is_eq, .str_is_eq_static_small, .str_static_small_word_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_len, .list_capacity, .list_get_unsafe, .list_prefetched, .list_prefetch, .list_append_unsafe, .list_concat, .list_append_range_within, .list_copy_range_within, .list_append_range_within_unsafe, .list_append_sublist, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_slack_unique, .list_owned_unique, .list_set_in_place_unsafe, .list_with_capacity, .list_drop_at, .list_sublist, .list_sublist_borrowed, .list_set, .list_replace_unsafe, .list_swap, .list_prepend, .list_reverse, .list_reserve, .list_reserve_for_append, .list_release_excess_capacity, .list_clear, .list_map_prepare_reuse, .list_map_can_reuse, .list_map_cast_unsafe, .list_map_extract_unsafe, .list_move_out_unsafe, .list_map_write_unsafe, .list_item_size_at_most, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => {},
+            .str_is_eq, .str_is_eq_static_small, .str_static_small_word_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_len, .list_capacity, .list_get_unsafe, .list_prefetched, .list_prefetch, .list_append_unsafe, .list_concat, .list_append_range_within, .list_copy_range_within, .list_append_range_within_unsafe, .list_append_sublist, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_slack_unique, .list_owned_unique, .list_set_in_place_unsafe, .list_with_capacity, .list_drop_at, .list_sublist, .list_sublist_borrowed, .list_set, .list_replace_unsafe, .list_swap, .list_prepend, .list_reverse, .list_reserve, .list_reserve_for_append, .list_release_excess_capacity, .list_clear, .list_map_prepare_reuse, .list_map_can_reuse, .list_map_cast_unsafe, .list_map_extract_unsafe, .list_move_out_unsafe, .list_map_write_unsafe, .list_item_size_at_most, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => {},
         }
         if (!open) {
             const target = try self.localOf(result_ty, .frame);
@@ -9364,7 +9728,7 @@ pub const Builder = struct {
                 try self.emitDyn(target, .{ .copy = .{ .src = view, .desc = try self.descOf(result_ty) } });
                 return try self.pushValue(target);
             },
-            .str_is_eq, .str_is_eq_static_small, .str_static_small_word_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_len, .list_capacity, .list_get_unsafe, .list_prefetched, .list_prefetch, .list_append_unsafe, .list_concat, .list_append_range_within, .list_copy_range_within, .list_append_range_within_unsafe, .list_append_sublist, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_slack_unique, .list_owned_unique, .list_set_in_place_unsafe, .list_with_capacity, .list_drop_at, .list_sublist, .list_sublist_borrowed, .list_set, .list_replace_unsafe, .list_swap, .list_prepend, .list_reverse, .list_reserve, .list_reserve_for_append, .list_release_excess_capacity, .list_clear, .list_map_prepare_reuse, .list_map_can_reuse, .list_map_cast_unsafe, .list_map_extract_unsafe, .list_move_out_unsafe, .list_map_write_unsafe, .list_item_size_at_most, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => {},
+            .str_is_eq, .str_is_eq_static_small, .str_static_small_word_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_len, .list_capacity, .list_get_unsafe, .list_prefetched, .list_prefetch, .list_append_unsafe, .list_concat, .list_append_range_within, .list_copy_range_within, .list_append_range_within_unsafe, .list_append_sublist, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_slack_unique, .list_owned_unique, .list_set_in_place_unsafe, .list_with_capacity, .list_drop_at, .list_sublist, .list_sublist_borrowed, .list_set, .list_replace_unsafe, .list_swap, .list_prepend, .list_reverse, .list_reserve, .list_reserve_for_append, .list_release_excess_capacity, .list_clear, .list_map_prepare_reuse, .list_map_can_reuse, .list_map_cast_unsafe, .list_map_extract_unsafe, .list_move_out_unsafe, .list_map_write_unsafe, .list_item_size_at_most, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => {},
         }
         // Every Builtin low-level whose operands or result can mention a type
         // variable is a list or box operation; every other one is declared
@@ -9400,11 +9764,11 @@ pub const Builder = struct {
     /// branch tests an integer literal or nothing, and the answer is the
     /// same on every pointer width.
     fn layoutResolvedBranch(self: *Builder, cond: ExprId, branches: []const CIR.Expr.Match.Branch.Idx) Allocator.Error!?ExprId {
-        const call = switch (self.bodies().exprData(cond)) {
-            .call => |call| call,
+        const call = switch (self.bodies().exprDataKind(cond)) {
+            .call => self.bodies().exprDataOf(cond, .call),
             .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => return null,
         };
-        const resolved = switch (self.bodies().exprData(call.func)) {
+        const resolved = switch (self.bodies().exprDataKind(call.func)) {
             .lookup_external, .lookup_local => self.bodies().resolvedRef(call.func) orelse return null,
             .numeral, .str_segment, .str, .bytes_literal, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => return null,
         };
@@ -9419,14 +9783,14 @@ pub const Builder = struct {
         };
         const owner = self.program.moduleByKey(.{ .bytes = template_ref.artifact.bytes });
         const op = (owner.view.checked_procedure_templates.templates.items()[@backingInt(template_ref.template)].provided_low_level orelse return null).layoutResolved() orelse return null;
-        for (call.args) |arg| switch (self.bodies().exprData(arg)) {
+        for (call.args) |arg| switch (self.bodies().exprDataKind(arg)) {
             .lookup_local => {},
             .numeral, .str_segment, .str, .bytes_literal, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => return null,
         };
         for (branches) |branch_idx| {
             const branch = self.bodies().matchBranch(branch_idx);
             if (branch.guard != null) return null;
-            for (branch.patterns) |pattern| switch (self.bodies().patternData(self.bodies().matchBranchPattern(pattern).pattern)) {
+            for (branch.patterns) |pattern| switch (self.bodies().patternDataKind(self.bodies().matchBranchPattern(pattern).pattern)) {
                 .underscore => {},
                 .numeral_literal => if (self.bodies().literalPatternIsCustom(self.bodies().matchBranchPattern(pattern).pattern)) return null,
                 .assign, .as, .applied_tag, .nominal, .record_destructure, .list, .tuple, .str_literal, .str_interpolation, .runtime_error => return null,
@@ -9446,7 +9810,7 @@ pub const Builder = struct {
         };
         for (branches) |branch_idx| {
             const branch = self.bodies().matchBranch(branch_idx);
-            for (branch.patterns) |pattern| switch (self.bodies().patternData(self.bodies().matchBranchPattern(pattern).pattern)) {
+            for (branch.patterns) |pattern| switch (self.bodies().patternDataKind(self.bodies().matchBranchPattern(pattern).pattern)) {
                 .underscore => return branch.value,
                 .numeral_literal => {
                     const literal = self.bodies().numeralLiteral(@backingInt(self.bodies().matchBranchPattern(pattern).pattern));
@@ -9566,9 +9930,9 @@ pub const Builder = struct {
     /// it binds no value, and only creates the procedure's worker and
     /// records the values it captures, which each call in this body passes.
     fn declareDirectLocalProc(self: *Builder, expr_id: ExprId) Allocator.Error!bool {
-        const lambda_expr = switch (self.bodies().exprData(expr_id)) {
+        const lambda_expr = switch (self.bodies().exprDataKind(expr_id)) {
             .lambda => expr_id,
-            .closure => |closure| closure.lambda,
+            .closure => self.bodies().exprDataOf(expr_id, .closure).lambda,
             .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => return false,
         };
         if (!try self.program.directCallsOnly(self.module, expr_id)) return false;
@@ -9612,7 +9976,7 @@ pub const Builder = struct {
             const own_types = try self.allocator.alloc(TypeId, scheme.scheme_vars.len);
             defer self.allocator.free(own_types);
             for (own_types, scheme.scheme_vars, 0..) |*own_ty, variable, index| {
-                own_ty.* = if (index < subst.len and self.view.types().payload(subst[index]) != .err)
+                own_ty.* = if (index < subst.len and self.view.types().payloadTag(subst[index]) != .err)
                     try self.convert(subst[index])
                 else
                     try self.program.converter().sealedScheme(self.module, variable);
@@ -9721,7 +10085,7 @@ pub const Builder = struct {
         if (values.len != 0) {
             const record_layout = try self.captureLayout(capture_types, words.len);
             const record = try self.closedLocal(record_layout);
-            try self.emitLinear(.{ .assign_struct = .{ .target = record, .fields = try self.store.addLocalSpan(values), .next = undefined } });
+            try self.emitStruct(record, values);
             capture = record;
             capture_layout = record_layout;
             const layouts = &self.program.result.layouts;
@@ -9830,7 +10194,7 @@ pub const Builder = struct {
             if (self.store.localDyn(local)) |dyn| {
                 try self.emitDyn(local, .{ .record = .{ .desc = dyn.desc, .fields = try self.store.addLocalSpan(args) } });
             } else {
-                try self.emitLinear(.{ .assign_struct = .{ .target = local, .fields = try self.store.addLocalSpan(args), .next = undefined } });
+                try self.emitStruct(local, args);
             }
             record = local;
         }
@@ -9909,8 +10273,8 @@ pub const Builder = struct {
     // -- Aggregates --
 
     pub fn finishRecord(self: *Builder, expr_id: ExprId) Allocator.Error!void {
-        const record: @FieldType(bodies_mod.ExprData, "record") = switch (self.bodies().exprData(expr_id)) {
-            .record => |record| record,
+        const record: @FieldType(bodies_mod.ExprData, "record") = switch (self.bodies().exprDataKind(expr_id)) {
+            .record => self.bodies().exprDataOf(expr_id, .record),
             .empty_record => .{ .fields = &.{}, .unsets = &.{}, .ext = null },
             .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a record construction is not a record expression"),
         };
@@ -10025,6 +10389,15 @@ pub const Builder = struct {
         try self.pushValue(try self.buildStruct(ty, slots));
     }
 
+    /// Assign `target` the struct of `fields`. A struct whose committed
+    /// layout is zero-sized stores no fields, so its `assign_struct` names
+    /// none, as every LIR producer writes it and every consumer reads it.
+    fn emitStruct(self: *Builder, target: LocalId, fields: []const LocalId) Allocator.Error!void {
+        const stored = self.program.result.layouts.getLayout(self.store.getLocal(target).layout_idx).tag != .zst;
+        const span = if (stored) try self.store.addLocalSpan(fields) else LIR.LocalSpan.empty();
+        try self.emitLinear(.{ .assign_struct = .{ .target = target, .fields = span, .next = undefined } });
+    }
+
     /// A record or tuple of `ty` from its fields in checked field order.
     pub fn buildStruct(self: *Builder, ty: TypeId, fields: []const LocalId) Allocator.Error!LocalId {
         const target = try self.localOf(ty, .frame);
@@ -10040,7 +10413,7 @@ pub const Builder = struct {
                 else
                     field;
             }
-            try self.emitLinear(.{ .assign_struct = .{ .target = target, .fields = try self.store.addLocalSpan(slots), .next = undefined } });
+            try self.emitStruct(target, slots);
         } else {
             try self.emitDyn(target, .{ .record = .{ .desc = try self.descOf(ty), .fields = try self.store.addLocalSpan(fields) } });
         }
@@ -10048,7 +10421,7 @@ pub const Builder = struct {
     }
 
     pub fn finishTuple(self: *Builder, expr_id: ExprId) Allocator.Error!void {
-        const items = self.bodies().exprData(expr_id).tuple;
+        const items = self.bodies().exprDataOf(expr_id, .tuple);
         const ty = try self.exprType(expr_id);
         const values = try self.popValues(@intCast(items.len));
         defer self.allocator.free(values);
@@ -10108,7 +10481,7 @@ pub const Builder = struct {
                 slot.* = try self.intoSlot(value, payload_ty, self.structFieldLayout(payload_layout, @intCast(index)));
             }
             const payload_struct = try self.closedLocal(payload_layout);
-            try self.emitLinear(.{ .assign_struct = .{ .target = payload_struct, .fields = try self.store.addLocalSpan(slots), .next = undefined } });
+            try self.emitStruct(payload_struct, slots);
             break :blk payload_struct;
         };
         if (committed.tag != .tag_union) {
@@ -10151,12 +10524,14 @@ pub const Builder = struct {
     // -- Control flow --
 
     pub fn ifTest(self: *Builder, expr_id: ExprId, index: u32, join: ?LIR.JoinPointId, merge: ?MergeId) Allocator.Error!void {
-        const if_ = self.bodies().exprData(expr_id).if_;
+        const if_ = self.bodies().exprDataOf(expr_id, .if_);
         const cond = self.popValue();
         const holes = try self.emitBoolSwitch(cond);
+        // The condition runs before either side, so each side starts from the
+        // binder values it leaves, not those the construct started with.
+        if (merge) |m| self.markMergeStart(m);
         // Pushed in reverse execution order: the then-branch runs first, then
-        // the else side continues at its own hole. Each side starts from the
-        // binder values the construct started with.
+        // the else side continues at its own hole.
         if (index + 1 < if_.branches.len) {
             try self.push(.{ .if_test = .{ .expr = expr_id, .index = index + 1, .join = join, .merge = merge } });
             try self.push(.{ .expr = self.bodies().ifBranch(if_.branches[index + 1]).cond });
@@ -10184,9 +10559,9 @@ pub const Builder = struct {
         return try self.comptimeFailure(self.view.view.exhaustiveness_sites.lookupByMatchExpr(expr_id));
     }
 
-    pub fn matchStart(self: *Builder, expr_id: ExprId) Allocator.Error!void {
+    pub fn matchStart(self: *Builder, expr_id: ExprId, merge_binders: []const BinderId) Allocator.Error!void {
         const scrutinee = self.popValue();
-        const match = self.bodies().exprData(expr_id).match_;
+        const match = self.bodies().exprDataOf(expr_id, .match_);
         const scrutinee_ty = try self.valueType(match.cond);
         const tail = self.isTail(expr_id) and !try self.returnsConstructedTag(expr_id);
         const state = try self.program.arena.allocator().create(Match.State);
@@ -10198,7 +10573,6 @@ pub const Builder = struct {
             .remainder = undefined,
             .comptime_failure = try self.comptimeMatchFailure(expr_id, match),
         };
-        const merge_binders = try self.bodies().stateMergeBinders(expr_id);
         if (tail) {
             // Each branch returns; nothing reads the construct's own value,
             // and each branch starts from the binder values the construct
@@ -10215,6 +10589,7 @@ pub const Builder = struct {
             if (state.merge) |m| try self.push(.{ .enter_merge = m });
             try self.push(.{ .resume_at = after });
         }
+        if (state.merge) |m| try self.reserveGuardVersions(state, match, m);
         state.remainder = try self.currentHole();
         self.hole = null;
 
@@ -10281,13 +10656,15 @@ pub const Builder = struct {
                     try self.push(.{ .match_advance = .{ .state = state, .input = answer } });
                     try self.pushBranchEnd(if (state.tail) null else state.done);
                     try self.push(.{ .expr = requested.body });
+                    // A guarded body starts from the versions its guard leaves.
+                    if (state.guard_versions.get(requested.body)) |versions| try self.push(.{ .bind_guard_versions = versions });
                     if (state.merge) |m| try self.push(.{ .restore_merge = m });
                     try self.push(.{ .resume_at = body_hole });
                 },
                 .guard => |guard| {
                     const guard_hole = try self.newHole();
                     try self.push(.{ .match_advance = .{ .state = state, .input = guard_hole } });
-                    try self.push(.{ .match_guard_done = .{ .cond = guard.cond, .next = guard.next } });
+                    try self.push(.{ .match_guard_done = .{ .cond = guard.cond, .next = guard.next, .versions = state.guard_versions.get(guard.guard) orelse &.{} } });
                     try self.push(.{ .expr = guard.guard });
                     if (state.merge) |m| try self.push(.{ .restore_merge = m });
                     try self.push(.{ .resume_at = guard_hole });
@@ -10298,7 +10675,7 @@ pub const Builder = struct {
                     try self.binders.put(self.allocator, guard.pat, guard.value);
                     const guard_hole = try self.newHole();
                     try self.push(.{ .match_advance = .{ .state = state, .input = guard_hole } });
-                    try self.push(.{ .match_guard_done = .{ .cond = guard.cond, .next = guard.next } });
+                    try self.push(.{ .match_guard_done = .{ .cond = guard.cond, .next = guard.next, .versions = &.{} } });
                     try self.push(.{ .literal_pattern_guard = guard.pat });
                     try self.push(.{ .resume_at = guard_hole });
                 },
@@ -10373,15 +10750,17 @@ pub const Builder = struct {
         defer pending.deinit(self.allocator);
         try pending.append(self.allocator, .{ .pattern = root_pattern, .value = root_value, .ty = root_ty });
         while (pending.pop()) |item| {
-            switch (self.bodies().patternData(item.pattern)) {
+            switch (self.bodies().patternDataKind(item.pattern)) {
                 .assign => try self.binders.put(self.allocator, item.pattern, item.value),
                 .underscore => {},
-                .as => |as| {
+                .as => {
+                    const as = self.bodies().patternDataOf(item.pattern, .as);
                     try self.binders.put(self.allocator, item.pattern, item.value);
                     try pending.append(self.allocator, .{ .pattern = as.pattern, .value = item.value, .ty = item.ty });
                 },
-                .nominal => |nominal| try pending.append(self.allocator, .{ .pattern = nominal.backing_pattern, .value = item.value, .ty = try self.structuralType(item.ty) }),
-                .applied_tag => |tag| {
+                .nominal => try pending.append(self.allocator, .{ .pattern = self.bodies().patternDataOf(item.pattern, .nominal).backing_pattern, .value = item.value, .ty = try self.structuralType(item.ty) }),
+                .applied_tag => {
+                    const tag = self.bodies().patternDataOf(item.pattern, .applied_tag);
                     const ty = item.ty;
                     const name = try self.program.store.internName(self.view.nameStore().tagLabelText(self.bodies().tagLabel(tag.name)));
                     if (!try self.closed(ty)) {
@@ -10423,7 +10802,8 @@ pub const Builder = struct {
                         .empty_record, .record, .tuple, .list, .box, .nominal, .function, .variable => invariant("a tag pattern's type is not a tag union"),
                     }
                 },
-                .tuple => |items| {
+                .tuple => {
+                    const items = self.bodies().patternDataOf(item.pattern, .tuple);
                     const ty = try self.structuralType(item.ty);
                     const elems = switch (self.program.store.get(ty)) {
                         .tuple => |span| self.program.store.span(span),
@@ -10434,7 +10814,8 @@ pub const Builder = struct {
                         try pending.append(self.allocator, .{ .pattern = sub, .value = local, .ty = elems[index] });
                     }
                 },
-                .record_destructure => |destruct_ids| {
+                .record_destructure => {
+                    const destruct_ids = self.bodies().patternDataOf(item.pattern, .record_destructure);
                     const ty = try self.structuralType(item.ty);
                     const record = switch (self.program.store.get(ty)) {
                         .record => |record| record,
@@ -10449,7 +10830,7 @@ pub const Builder = struct {
                             .required, .sub_pattern => |p| p,
                             .rest => |rest| {
                                 // `..` with nothing to bind reads nothing.
-                                if (self.bodies().patternData(rest) == .underscore) continue;
+                                if (self.bodies().patternDataKind(rest) == .underscore) continue;
                                 // The rest is the fields the pattern does
                                 // not name, read by name.
                                 const rest_ty = try self.patternType(rest);
@@ -10486,7 +10867,10 @@ pub const Builder = struct {
                         }
                     }
                 },
-                .list => |list| try self.testListPattern(item, list.patterns, list.rest, miss, &pending),
+                .list => list_blk: {
+                    const list = self.bodies().patternDataOf(item.pattern, .list);
+                    break :list_blk try self.testListPattern(item, list.patterns, list.rest, miss, &pending);
+                },
                 .numeral_literal => {
                     if (self.bodies().literalPatternIsCustom(item.pattern)) {
                         try self.literalPatternGuard(item, miss);
@@ -10497,7 +10881,8 @@ pub const Builder = struct {
                         try self.branchOrMiss(matches, miss);
                     }
                 },
-                .str_literal => |literal| {
+                .str_literal => {
+                    const literal = self.bodies().patternDataOf(item.pattern, .str_literal);
                     if (self.bodies().literalPatternIsCustom(item.pattern)) {
                         try self.literalPatternGuard(item, miss);
                     } else {
@@ -10507,7 +10892,8 @@ pub const Builder = struct {
                         try self.branchOrMiss(matches, miss);
                     }
                 },
-                .str_interpolation => |str| {
+                .str_interpolation => {
+                    const str = self.bodies().patternDataOf(item.pattern, .str_interpolation);
                     // The match binds each captured span as a `Str` view of
                     // the matched string.
                     const str_ty = try self.program.store.primitive(.str);
@@ -10574,7 +10960,7 @@ pub const Builder = struct {
             try pending.append(self.allocator, .{ .pattern = sub, .value = elem, .ty = elem_ty });
         }
         if (rest) |rest_info| if (rest_info.pattern) |rest_pattern| {
-            if (self.bodies().patternData(rest_pattern) == .underscore) return;
+            if (self.bodies().patternDataKind(rest_pattern) == .underscore) return;
             const rest_len = try self.closedLocal(.u64);
             try self.emitLowLevel(rest_len, .num_int_sub_wrap, &.{ len, count });
             // `{ len, start }` in field-name order.
@@ -10673,7 +11059,7 @@ pub const Builder = struct {
     /// A record field access: each segment reads one field of the record
     /// the previous segment produced.
     pub fn finishFieldAccess(self: *Builder, expr_id: ExprId) Allocator.Error!void {
-        const access = self.bodies().exprData(expr_id).field_access;
+        const access = self.bodies().exprDataOf(expr_id, .field_access);
         var value = self.popValue();
         var record_ty = try self.valueType(access.receiver);
         var misses: std.ArrayList(CFStmtId) = .empty;
@@ -10872,7 +11258,7 @@ pub const Builder = struct {
                 // An annotation-only declaration (a method requesting its
                 // derivation) has no value, and every use of it resolves to
                 // what it requests.
-                if (self.bodies().exprData(decl.expr) == .anno_only) return;
+                if (self.bodies().exprDataKind(decl.expr) == .anno_only) return;
                 // A local procedure only direct calls reach binds no value.
                 if (try self.declareDirectLocalProc(decl.expr)) return;
                 // A recursive value's binders get slots before its value is
@@ -10923,7 +11309,7 @@ pub const Builder = struct {
             .var_uninitialized => |var_| {
                 const local = try self.localOf(try self.patternType(var_.pattern), .frame);
                 try self.emitLinear(.{ .init_uninitialized = .{ .target = local, .next = undefined } });
-                try self.bindIrrefutable(var_.pattern, local, try self.patternType(var_.pattern));
+                try self.bindPattern(var_.pattern, local, try self.patternType(var_.pattern));
             },
             .while_ => |loop| try self.lowerLoop(@backingInt(stmt_id), loop, true),
             // `while True`: the body runs unconditionally, and only a break
@@ -11077,7 +11463,7 @@ pub const Builder = struct {
         const payload = try self.tagPayloadValue(step_value, step_ty, one, 0);
         const item = try self.recordFieldValue(payload.value, payload.ty, item_name);
         const rest = try self.recordFieldValue(payload.value, payload.ty, rest_name);
-        try self.bindIrrefutable(pattern, item.value, item.ty);
+        try self.bindPattern(pattern, item.value, item.ty);
         try self.loops.append(self.allocator, .{ .join = exit, .reached = true });
         try self.push(.end_loop);
         if (exit_merge) |m| try self.push(.{ .enter_merge = m });
@@ -11236,6 +11622,15 @@ pub const Builder = struct {
         const payload_layout = try self.variantPayloadLayout(union_ty, variant);
         const whole = LIR.RefOp.tagPayloadStruct(value, @intCast(variant), @intCast(variant));
         if (payloads.len == 1) return try self.readSlotInto(target, whole, payloads[0], payload_layout);
+        if (payload_layout == .zst) {
+            // A variant whose payloads are all zero-sized commits a
+            // zero-sized payload struct, which has no stored fields to read:
+            // each payload is the zero-sized value of its type, as a field
+            // of a zero-sized record is (`readFieldInto`).
+            if (self.store.getLocal(target).layout_idx != .zst) invariant("a zero-sized variant payload has a payload with storage");
+            try self.emitLinear(.{ .assign_struct = .{ .target = target, .fields = LIR.LocalSpan.empty(), .next = undefined } });
+            return;
+        }
         const payload_struct = try self.closedLocal(payload_layout);
         try self.emitLinear(.{ .assign_ref = .{ .target = payload_struct, .op = whole, .next = undefined } });
         const field_layout = self.structFieldLayout(payload_layout, @intCast(index));
@@ -11326,11 +11721,11 @@ pub const Builder = struct {
         try self.push(.{ .expr = body });
     }
 
-    /// Bind an irrefutable pattern (a parameter or a `decl`) to `value`.
-    /// Destructuring binds through the same tests a match uses; an
-    /// irrefutable pattern never takes their miss path.
-    pub fn bindIrrefutable(self: *Builder, pattern_id: PatternId, value: LocalId, ty: TypeId) Allocator.Error!void {
-        const miss = try self.newHole();
+    /// Bind a parameter's, `var`'s or loop's pattern to `value`.
+    /// Destructuring binds through the same tests a match uses; a value the
+    /// pattern does not cover fails as an unmatched value does.
+    pub fn bindPattern(self: *Builder, pattern_id: PatternId, value: LocalId, ty: TypeId) Allocator.Error!void {
+        const miss = try self.store.addCFStmt(try Match.ComptimeFailure.terminal(null, self.store), self.origin(.lowering_glue));
         try self.testPattern(pattern_id, value, ty, miss);
     }
 };

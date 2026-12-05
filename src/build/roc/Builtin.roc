@@ -3284,7 +3284,7 @@ Builtin :: [].{
 		## expect Iter.fold([1.I64, 2].iter().concat([3, 4].iter()), [], |acc, item| acc.append(item)) == [1, 2, 3, 4]
 		## ```
 		concat : Iter(item), Iter(item) -> Iter(item)
-		concat = |first, second| {
+		concat = |first_iterator, second_iterator| {
 			make = |remaining_first, remaining_second|
 				iter_from_step(
 					match remaining_first.len_if_known {
@@ -3316,7 +3316,7 @@ Builtin :: [].{
 						},
 				)
 
-			make(first, second)
+			make(first_iterator, second_iterator)
 		}
 
 		## Returns an iterator that yields everything from the given iterator,
@@ -3361,6 +3361,23 @@ Builtin :: [].{
 
 		next : Iter(item) -> [One({ item : item, rest : Iter(item) }), Skip({ rest : Iter(item) }), Done]
 		next = |iterator| (iterator.step)()
+
+		## Returns the first item of an iterator, or `Err(IterWasEmpty)` if the
+		## iterator is empty.
+		## ```roc
+		## expect [3.I64, 1, 2].iter().first() == Ok(3)
+		##
+		## expect [1.I64, 2, 3, 4].iter().keep_if(|n| n > 2).first() == Ok(3)
+		##
+		## expect [7.I64].iter().drop_first(1).first() == Err(IterWasEmpty)
+		## ```
+		first : Iter(item) -> Try(item, [IterWasEmpty])
+		first = |iterator|
+			match Iter.next(iterator) {
+				Done => Err(IterWasEmpty)
+				One({ item, .. }) => Ok(item)
+				Skip({ rest }) => Iter.first(rest)
+			}
 
 		map : Iter(a), (a -> b) -> Iter(b)
 		map = |iterator, transform|
@@ -3422,6 +3439,58 @@ Builtin :: [].{
 					},
 			)
 
+		## Run the given function on each item of an iterator, and return an
+		## iterator of the values it wrapped in `Ok`. Items the function maps
+		## to `Err` are dropped. Use [Iter.keep_errs] to keep the `Err`
+		## values instead.
+		## ```roc
+		## expect [1.I64, 2, 3, 4].iter()
+		## 	   .keep_oks(|n| if n.is_even() Ok(n) else Err(n))
+		## 	   .collect() == [2, 4]
+		## ```
+		keep_oks : Iter(before), (before -> Try(after, _err)) -> Iter(after)
+		keep_oks = |iterator, transform|
+			iter_from_step(
+				Err(Unknown),
+				|| match Iter.next(iterator) {
+					Done => Done
+					Skip({ rest }) => Skip({ rest: Iter.keep_oks(rest, transform) })
+					One({ item, rest }) => match transform(item) {
+						Ok(after) => One({
+							item: after,
+							rest: Iter.keep_oks(rest, transform),
+						})
+						Err(_) => Skip({ rest: Iter.keep_oks(rest, transform) })
+					}
+				},
+			)
+
+		## Run the given function on each item of an iterator, and return an
+		## iterator of the values it wrapped in `Err`. Items the function maps
+		## to `Ok` are dropped. Use [Iter.keep_oks] to keep the `Ok`
+		## values instead.
+		## ```roc
+		## expect [1.I64, 2, 3, 4].iter()
+		## 	   .keep_errs(|n| if n.is_even() Ok(n) else Err(n))
+		## 	   .collect() == [1, 3]
+		## ```
+		keep_errs : Iter(before), (before -> Try(_ok, after)) -> Iter(after)
+		keep_errs = |iterator, transform|
+			iter_from_step(
+				Err(Unknown),
+				|| match Iter.next(iterator) {
+					Done => Done
+					Skip({ rest }) => Skip({ rest: Iter.keep_errs(rest, transform) })
+					One({ item, rest }) => match transform(item) {
+						Err(after) => One({
+							item: after,
+							rest: Iter.keep_errs(rest, transform),
+						})
+						Ok(_) => Skip({ rest: Iter.keep_errs(rest, transform) })
+					}
+				},
+			)
+
 		fold : Iter(a), acc, (acc, a -> acc) -> acc
 		fold = |iterator, init, step| {
 			var $state = init
@@ -3455,7 +3524,7 @@ Builtin :: [].{
 			match Iter.next(iterator) {
 				Done => Item.default()
 				Skip({ rest }) => Iter.sum(rest)
-				One({ item: first, rest }) => Iter.fold(rest, first, |acc, item| acc + item)
+				One({ item: initial, rest }) => Iter.fold(rest, initial, |acc, item| acc + item)
 			}
 		}
 
@@ -3479,7 +3548,7 @@ Builtin :: [].{
 			match Iter.next(iterator) {
 				Done => Err(IterWasEmpty)
 				Skip({ rest }) => Iter.product(rest)
-				One({ item: first, rest }) => Ok(Iter.fold(rest, first, |acc, item| acc * item))
+				One({ item: initial, rest }) => Ok(Iter.fold(rest, initial, |acc, item| acc * item))
 			}
 
 		## Find the minimum item of an iterator, or `Err(IterWasEmpty)` if the
@@ -3495,7 +3564,7 @@ Builtin :: [].{
 			match Iter.next(iterator) {
 				Done => Err(IterWasEmpty)
 				Skip({ rest }) => Iter.min(rest)
-				One({ item: first, rest }) => Ok(Iter.fold(rest, first, |best_so_far, item| best_so_far.min(item)))
+				One({ item: initial, rest }) => Ok(Iter.fold(rest, initial, |best_so_far, item| best_so_far.min(item)))
 			}
 
 		## Find the maximum item of an iterator, or `Err(IterWasEmpty)` if the
@@ -3511,7 +3580,7 @@ Builtin :: [].{
 			match Iter.next(iterator) {
 				Done => Err(IterWasEmpty)
 				Skip({ rest }) => Iter.max(rest)
-				One({ item: first, rest }) => Ok(Iter.fold(rest, first, |best_so_far, item| best_so_far.max(item)))
+				One({ item: initial, rest }) => Ok(Iter.fold(rest, initial, |best_so_far, item| best_so_far.max(item)))
 			}
 
 		## Returns the iterator's length if it is known up front, so collections
@@ -4599,10 +4668,13 @@ Builtin :: [].{
 		map : List(a), (a -> b) -> List(b)
 		map = |list, transform| {
 			prepared_list = list_map_prepare_reuse(list)
-			match list_map_can_reuse(prepared_list, transform) {
+			# Read only for its type, the returned list's, which the reuse check
+			# compares with the input's and the retyped buffer takes.
+			output = []
+			match list_map_can_reuse(prepared_list, transform, output) {
 				1 => {
 					length = prepared_list.len()
-					var $out = list_map_cast_unsafe(prepared_list)
+					var $out = list_map_cast_unsafe(prepared_list, output)
 					var $index = 0
 					while $index < length {
 						item = list_map_extract_unsafe($out, $index, prepared_list)
@@ -25736,127 +25808,73 @@ quad_swap = |items, start, len, swap, compare_items| {
 	var $reverse_head = start
 	var $count = len // 8
 	var $skip_tail_swap = False
-	# The run the previous block of eight continued, if any.
-	var $run = NoRun
+	# Whether the previous block of eight was reversed, continuing a reversed
+	# run that starts at `$reverse_head`.
+	var $reversing = False
 	var $done = False
 	# `$count` blocks of eight remain from `$block` on, so while it is not
-	# zero the eight slots from `$block` exist; in the `Reversed` state a
-	# block came before this one, so the slot before `$block` exists too.
+	# zero the eight slots from `$block` exist; while `$reversing` a block
+	# came before this one, so the slot before `$block` exists too.
 	while !$done {
 		block = $block
 		at = |k| plus_infallible(block, k)
-		match $run {
-			NoRun => {
-				if $count == 0 {
-					$done = True
-				} else {
-					$count = minus_infallible($count, 1)
-					v1 = if (sort_after($items, block, at(1), compare_items)) 1 else 0
-					v2 = if (sort_after($items, at(2), at(3), compare_items)) 1 else 0
-					v3 = if (sort_after($items, at(4), at(5), compare_items)) 1 else 0
-					v4 = if (sort_after($items, at(6), at(7), compare_items)) 1 else 0
-					pairs = plus_infallible(plus_infallible(v1, v2), plus_infallible(v3, v4))
-					if pairs == 0 {
-						if !sort_after($items, at(1), at(2), compare_items) and !sort_after($items, at(3), at(4), compare_items) and !sort_after($items, at(5), at(6), compare_items) {
-							$run = Ordered
-						} else {
-							(merged, scratch) = quad_swap_merge($items, block, $swap, compare_items)
-							$items = merged
-							$swap = scratch
-						}
-					} else if pairs == 4 and sort_after($items, at(1), at(2), compare_items) and sort_after($items, at(3), at(4), compare_items) and sort_after($items, at(5), at(6), compare_items) {
-						$reverse_head = block
-						$run = Reversed
-					} else {
-						(merged, scratch) = quad_swap_merge(quad_swap_pairs($items, block, v1, v2, v3, v4), block, $swap, compare_items)
-						$items = merged
-						$swap = scratch
+		if $count == 0 {
+			if $reversing {
+				before = minus_infallible(block, 1)
+				# Reverse the run, including the tail if it continues it. The
+				# tail holds `rem` items, so each probe exists when its `rem`
+				# test lets it run.
+				rem = len % 8
+				tail_reversed = (rem < 7 or sort_after($items, at(5), at(6), compare_items)) and (rem < 6 or sort_after($items, at(4), at(5), compare_items)) and (rem < 5 or sort_after($items, at(3), at(4), compare_items)) and (rem < 4 or sort_after($items, at(2), at(3), compare_items)) and (rem < 3 or sort_after($items, at(1), at(2), compare_items)) and (rem < 2 or sort_after($items, block, at(1), compare_items)) and (rem < 1 or sort_after($items, before, block, compare_items))
+				if tail_reversed {
+					$items = quad_reversal($items, $reverse_head, minus_infallible(at(rem), 1))
+					if $reverse_head == start {
+						return { items: $items, swap: $swap, sorted: True }
 					}
-					$block = at(8)
+					$skip_tail_swap = True
+				} else {
+					$items = quad_reversal($items, $reverse_head, before)
 				}
 			}
-			Ordered => {
-				# The previous block was ordered; see whether this one continues it.
-				if $count == 0 {
-					$done = True
+			$done = True
+		} else {
+			$count = minus_infallible($count, 1)
+			# 1 for a pair whose first item orders after its second.
+			v1 = if (sort_after($items, block, at(1), compare_items)) 1 else 0
+			v2 = if (sort_after($items, at(2), at(3), compare_items)) 1 else 0
+			v3 = if (sort_after($items, at(4), at(5), compare_items)) 1 else 0
+			v4 = if (sort_after($items, at(6), at(7), compare_items)) 1 else 0
+			pairs = plus_infallible(plus_infallible(v1, v2), plus_infallible(v3, v4))
+			if ($reversing and pairs == 4 and sort_after($items, minus_infallible(block, 1), block, compare_items) and sort_after($items, at(1), at(2), compare_items) and sort_after($items, at(3), at(4), compare_items) and sort_after($items, at(5), at(6), compare_items)) {
+				# Still reversed, across the block boundary too.
+			} else {
+				# Any reversed run ends before this block.
+				ended_reversal = $reversing
+				if ended_reversal {
+					$items = quad_reversal($items, $reverse_head, minus_infallible(block, 1))
+				}
+				if pairs == 0 and !sort_after($items, at(1), at(2), compare_items) and !sort_after($items, at(3), at(4), compare_items) and !sort_after($items, at(5), at(6), compare_items) {
+					# Already ordered.
+					$reversing = False
+				} else if pairs == 4 and sort_after($items, at(1), at(2), compare_items) and sort_after($items, at(3), at(4), compare_items) and sort_after($items, at(5), at(6), compare_items) {
+					$reverse_head = block
+					$reversing = True
 				} else {
-					$count = minus_infallible($count, 1)
-					v1 = if (sort_after($items, block, at(1), compare_items)) 1 else 0
-					v2 = if (sort_after($items, at(2), at(3), compare_items)) 1 else 0
-					v3 = if (sort_after($items, at(4), at(5), compare_items)) 1 else 0
-					v4 = if (sort_after($items, at(6), at(7), compare_items)) 1 else 0
-					pairs = plus_infallible(plus_infallible(v1, v2), plus_infallible(v3, v4))
+					# Order the block's pairs, then merge them. After a reversed
+					# run they are merged only when they do not already form a
+					# sorted run.
 					if pairs != 0 {
-						if pairs == 4 and sort_after($items, at(1), at(2), compare_items) and sort_after($items, at(3), at(4), compare_items) and sort_after($items, at(5), at(6), compare_items) {
-							$reverse_head = block
-							$run = Reversed
-						} else {
-							(merged, scratch) = quad_swap_merge(quad_swap_pairs($items, block, v1, v2, v3, v4), block, $swap, compare_items)
-							$items = merged
-							$swap = scratch
-							$run = NoRun
-						}
-					} else if (!sort_after($items, at(1), at(2), compare_items) and !sort_after($items, at(3), at(4), compare_items) and !sort_after($items, at(5), at(6), compare_items)) {
-						# Still ordered.
-					} else {
+						$items = quad_swap_pairs($items, block, v1, v2, v3, v4)
+					}
+					if !ended_reversal or sort_after($items, at(1), at(2), compare_items) or sort_after($items, at(3), at(4), compare_items) or sort_after($items, at(5), at(6), compare_items) {
 						(merged, scratch) = quad_swap_merge($items, block, $swap, compare_items)
 						$items = merged
 						$swap = scratch
-						$run = NoRun
 					}
-					$block = at(8)
+					$reversing = False
 				}
 			}
-			Reversed => {
-				# The previous block was reversed; see whether this one continues it.
-				before = minus_infallible(block, 1)
-				if $count == 0 {
-					# Reverse the run, including the tail if it continues it. The
-					# tail holds `rem` items, so each probe exists when its `rem`
-					# test lets it run.
-					rem = len % 8
-					tail_reversed = (rem < 7 or sort_after($items, at(5), at(6), compare_items)) and (rem < 6 or sort_after($items, at(4), at(5), compare_items)) and (rem < 5 or sort_after($items, at(3), at(4), compare_items)) and (rem < 4 or sort_after($items, at(2), at(3), compare_items)) and (rem < 3 or sort_after($items, at(1), at(2), compare_items)) and (rem < 2 or sort_after($items, block, at(1), compare_items)) and (rem < 1 or sort_after($items, before, block, compare_items))
-					if tail_reversed {
-						$items = quad_reversal($items, $reverse_head, minus_infallible(at(rem), 1))
-						if $reverse_head == start {
-							return { items: $items, swap: $swap, sorted: True }
-						}
-						$skip_tail_swap = True
-					} else {
-						$items = quad_reversal($items, $reverse_head, before)
-					}
-					$done = True
-				} else {
-					$count = minus_infallible($count, 1)
-					# 1 for a pair that is in order, so not reversed.
-					u1 = if (sort_after($items, block, at(1), compare_items)) 0 else 1
-					u2 = if (sort_after($items, at(2), at(3), compare_items)) 0 else 1
-					u3 = if (sort_after($items, at(4), at(5), compare_items)) 0 else 1
-					u4 = if (sort_after($items, at(6), at(7), compare_items)) 0 else 1
-					ordered_pairs = plus_infallible(plus_infallible(u1, u2), plus_infallible(u3, u4))
-					if (ordered_pairs == 0 and sort_after($items, before, block, compare_items) and sort_after($items, at(1), at(2), compare_items) and sort_after($items, at(3), at(4), compare_items) and sort_after($items, at(5), at(6), compare_items)) {
-						# Still reversed, across the block boundary too.
-					} else {
-						$items = quad_reversal($items, $reverse_head, before)
-						if ordered_pairs == 4 and !sort_after($items, at(1), at(2), compare_items) and !sort_after($items, at(3), at(4), compare_items) and !sort_after($items, at(5), at(6), compare_items) {
-							$run = Ordered
-						} else if ordered_pairs == 0 and sort_after($items, at(1), at(2), compare_items) and sort_after($items, at(3), at(4), compare_items) and sort_after($items, at(5), at(6), compare_items) {
-							$reverse_head = block
-						} else {
-							# An unordered block: order its pairs in place, then
-							# merge them unless they already form a sorted run.
-							$items = quad_swap_pairs($items, block, minus_infallible(1, u1), minus_infallible(1, u2), minus_infallible(1, u3), minus_infallible(1, u4))
-							if sort_after($items, at(1), at(2), compare_items) or sort_after($items, at(3), at(4), compare_items) or sort_after($items, at(5), at(6), compare_items) {
-								(merged, scratch) = quad_swap_merge($items, block, $swap, compare_items)
-								$items = merged
-								$swap = scratch
-							}
-							$run = NoRun
-						}
-					}
-					$block = at(8)
-				}
-			}
+			$block = at(8)
 		}
 	}
 	if !$skip_tail_swap {
@@ -28054,13 +28072,16 @@ list_map_prepare_reuse : List(input) -> List(input)
 # layouts are interchangeable, and at runtime the list is uniquely owned and
 # not a seamless slice. Lowered to a constant 0 when the layouts are not
 # interchangeable, which lets lowering drop the in-place branch entirely.
+# The output list is never evaluated: its type is the returned list's, so its
+# item is the one the in-place loop writes.
 # Note: success is U8 (0 = false, 1 = true) since Bool is not available at top level
-list_map_can_reuse : List(input), (input -> output) -> U8
+list_map_can_reuse : List(input), (input -> output), List(output) -> U8
 
 # Implemented by the compiler. Retypes a unique, non-slice list in place so
 # List.map can overwrite its items without allocating a new list. Must only
-# be called on a list for which list_map_can_reuse returned 1.
-list_map_cast_unsafe : List(input) -> List(output)
+# be called on a list for which list_map_can_reuse returned 1. The output list is
+# never evaluated: the result has its type.
+list_map_cast_unsafe : List(input), List(output) -> List(output)
 
 # Implemented by the compiler. Moves ownership of the item at the given
 # index out of the list's buffer; the slot keeps stale bytes until

@@ -4408,12 +4408,27 @@ fn runExprStatementKernel(
                         first_token_tag == .UpperIdent
                     else
                         qual_result.is_upper;
+                    // A value followed directly by a field, as in `rec.f`,
+                    // is a field access, as it is after `|>`: no module or
+                    // package qualifier names a value.
+                    const is_field_access = first_token_tag == .LowerIdent and
+                        qual_result.qualifiers.span.len == 1 and !qual_result.is_upper;
                     const rhs = if (is_tag)
                         try self.store.addExpr(.{ .tag = .{
                             .region = .{ .start = ident_start, .end = self.pos },
                             .token = qual_result.final_token,
                             .qualifiers = qual_result.qualifiers,
                         } })
+                    else if (is_field_access)
+                        try self.store.addOrExtendFieldAccess(
+                            try self.store.addExpr(.{ .ident = .{
+                                .region = .{ .start = ident_start, .end = ident_start + 1 },
+                                .token = ident_start,
+                                .qualifiers = .{ .span = base.DataSpan.empty() },
+                            } }),
+                            .{ .field_token = qual_result.final_token, .mode = .required },
+                            .{ .start = ident_start, .end = self.pos },
+                        )
                     else
                         try self.store.addExpr(.{ .ident = .{
                             .region = .{ .start = ident_start, .end = self.pos },
@@ -6609,10 +6624,12 @@ fn runExprStatementKernel(
                 open_syntax.peekPayload(StatementAssociatedStatementState).expr_block_depth == expr_blocks.depth())
             {
                 const state = open_syntax.popStatementPayload(.statement_type_associated_statement, StatementAssociatedStatementState);
-                if (self.peek() == .CloseCurly or self.peek() == .EndOfFile) {
-                    const stmt = self.store.getStatement(completed);
-                    if (stmt == .expr and self.peek() == .CloseCurly) {
-                        try self.pushDiagnostic(.nominal_associated_cannot_have_final_expression, .{
+                const node_tags = self.store.nodes.field(.tag);
+                if (node_tags[@backingInt(completed)] == .expr) {
+                    // A malformed expression already has its own report.
+                    const expr_node = self.store.nodes.field(.data)[@backingInt(completed)].lhs;
+                    if (node_tags[expr_node] != .malformed) {
+                        try self.pushDiagnostic(.associated_block_cannot_have_expression, .{
                             .start = state.statement_pos,
                             .end = self.pos,
                         });

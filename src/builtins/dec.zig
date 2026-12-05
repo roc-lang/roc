@@ -328,7 +328,7 @@ pub const RocDec = extern struct {
     /// Rescale the exact product toward zero, returning the signed bound on overflow.
     pub fn mulWithOverflow(self: RocDec, other: RocDec) WithOverflow(RocDec) {
         const negative = (self.num < 0) != (other.num < 0);
-        const magnitude = mul_and_decimalize(@abs(self.num), @abs(other.num));
+        const magnitude = @call(.always_inline, mul_and_decimalize, .{ @abs(self.num), @abs(other.num) });
         // Bounds apply after rescaling, and the negative range has one extra
         // representable magnitude. Neither input needs to fit as a positive i128.
         const limit = @as(u128, std.math.maxInt(i128)) + @intFromBool(negative);
@@ -453,7 +453,7 @@ pub const RocDec = extern struct {
         other: RocDec,
         roc_ops: *RocOps,
     ) RocDec {
-        const answer = RocDec.mulWithOverflow(self, other);
+        const answer = @call(.always_inline, RocDec.mulWithOverflow, .{ self, other });
 
         if (answer.has_overflowed) {
             roc_ops.crash("Decimal multiplication overflowed!");

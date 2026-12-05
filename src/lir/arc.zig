@@ -611,6 +611,8 @@ pub fn insert(store: *LirStore, layouts: *const layout_mod.Store, options: Inser
 
     const uniqueness_options: arc_solve.UniquenessOptions = .{
         .prove = options.prove_uniqueness,
+        // Uniqueness is settled once below, against the committed takes.
+        .settle_in_solve = false,
         .executor = options.post_check_executor,
         .metrics = if (options.metrics_out) |metrics| &metrics.uniqueness else null,
     };
@@ -657,31 +659,6 @@ pub fn insert(store: *LirStore, layouts: *const layout_mod.Store, options: Inser
         }
         try solution.adoptHeldBindings(store.allocator, held.items);
     }
-    // A borrowed parameter whose owned variant takes every stored unit on
-    // every returning path is owned by the base signature: the borrowed base
-    // would retain each unit where the variant takes it, so borrowing saves
-    // no caller any work and would only emit a second body. A position that
-    // lends the return, or holds a demand hole, keeps its borrowed mode.
-    // Exported workers additionally own positions with a field-take benefit:
-    // their importers cannot demand an owned variant. The producer commits
-    // this convention independently of callers, which retain kept arguments.
-    for (0..store.procSpecCount()) |proc_index| {
-        const proc: LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(proc_index))));
-        if (solution.isPinnedProc(proc)) continue;
-        const sig = solution.sigOf(proc);
-        var mask = dismantles.ownedOnlyParamTotals(proc);
-        if (store.getProcSpecImmediate(proc).exported) mask |= dismantles.ownedOnlyParamBenefits(proc);
-        mask &= sig.borrowed_params;
-        if (sig.ret_mode == .borrowed) mask &= ~sig.ret_lenders;
-        if (mask == 0) continue;
-        const params = store.getLocalSpan(store.getProcSpecImmediate(proc).args);
-        for (0..@min(GuardedList.borrowLen(params), arc_sig.tracked_param_count)) |position| {
-            const bit = arc_sig.paramBit(position).?;
-            if ((mask & bit) != 0 and layouts.layoutHoldsHole(store.getLocal(GuardedList.at(params, position)).layout_idx)) mask &= ~bit;
-        }
-        if (mask != 0) solution.ownParams(proc, mask);
-    }
-
     step_started = timingLap(timing, step_started, .signatures);
     const base_proc_count = store.procSpecCount();
     const sources = try store.allocator.alloc(SourceCache, base_proc_count);
@@ -727,9 +704,10 @@ pub fn insert(store: *LirStore, layouts: *const layout_mod.Store, options: Inser
         projection_decisions = try CompleteProjectionDecisions.init(store.allocator, store.cfStmtCount(), sources);
         inserter.projection_decisions = &projection_decisions.?;
 
-        // Committed takes carry field uniqueness to the locals they define;
-        // the solver settled without them, so re-derive against the takes and
-        // the complete projections emission retains.
+        // Committed takes carry field uniqueness to the locals they define,
+        // so uniqueness is settled here, once, against the takes and the
+        // complete projections emission retains. Nothing between the solve
+        // and this point reads a uniqueness verdict.
         var take_stmts = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(store.allocator, store.cfStmtCount());
         defer take_stmts.deinit(store.allocator);
         var take_iter = dismantles.takes.keyIterator();
@@ -738,9 +716,10 @@ pub fn insert(store: *LirStore, layouts: *const layout_mod.Store, options: Inser
             take_stmts.set(@backingInt(stmt.*));
             any_take = true;
         }
-        if (any_take and options.prove_uniqueness) {
+        if (options.prove_uniqueness) {
             const planned: arc_solve.PlannedTakes = .{ .takes = &take_stmts, .retaining_projections = &projection_decisions.?.retaining };
-            try arc_solve.settleUniquenessWithOptions(store.allocator, store, layouts, local_contains_refcounted, &solution, .{ .set = planned }, options.consume_dead_boxes, uniqueness_options);
+            const takes: arc_solve.TakeSource = if (any_take) .{ .set = planned } else .none;
+            try arc_solve.settleUniquenessWithOptions(store.allocator, store, layouts, local_contains_refcounted, &solution, takes, options.consume_dead_boxes, uniqueness_options);
         }
         try recordProcedureFacts(store, &solution);
         step_started = timingLap(timing, step_started, .settle);
@@ -779,7 +758,7 @@ pub fn insert(store: *LirStore, layouts: *const layout_mod.Store, options: Inser
                 base_index += 1;
                 break :blk .{ .variant = proc, .source = proc, .sig = solution.sigOf(proc) };
             } else if (!variants_wait and variant_index < variants.queue.items.len) blk: {
-                const queued = variants.queue.items[variant_index];
+                const queued = variants.dequeue(variant_index);
                 variant_index += 1;
                 break :blk queued;
             } else break;
@@ -799,11 +778,20 @@ pub fn insert(store: *LirStore, layouts: *const layout_mod.Store, options: Inser
         if (count == 0) continue;
         if (options.metrics_out) |metrics| metrics.waves += 1;
         if (fused) {
+            try prepareVariantSources(owners[0..count], &inline_tasks, options);
             try runFusedWave(store, owners[0..count], &variants, &inline_tasks, options);
         } else {
             try runPhasedWave(store, owners[0..count], &variants, &inline_tasks, options);
         }
         step_started = timingNow(timing);
+        // Appending is split so only the cheap part is serial: the
+        // coordinator assigns every shard its rows in owner order, which
+        // fixes every identity, and the lanes then write the rows. No lane
+        // reads the store while they do; each writes only its own rows.
+        var fill: ShardFill = .{ .store = store, .owners = owners[0..count] };
+        // A reserved shard's rows hold nothing until it is filled, so a
+        // failure fills every reserved shard before it is reported.
+        errdefer fill.fillReserved();
         for (owners[0..count]) |*owner| {
             const shard = &owner.shard.?;
             // A shard emitted before its wave's variants were reserved has a
@@ -813,10 +801,12 @@ pub fn insert(store: *LirStore, layouts: *const layout_mod.Store, options: Inser
                 error.OutOfMemory => return error.OutOfMemory,
                 else => arcInvariant("ARC emitted unsupported shard metadata"),
             };
-            const appended = store.appendBodyShard(body_shard, owner.root, owner.frame, null) catch |err| switch (err) {
+            const reserved = store.reserveBodyShard(body_shard, owner.root, owner.frame, null) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => arcInvariant("ARC could not append its body shard"),
             };
+            owner.reserved = reserved;
+            const appended = reserved.appended;
             store.setProcSpecBodyAndJoinPoints(owner.job.variant, appended.root, appended.relocation.joinPointSpan(prefix, owner.joins));
             store.getProcSpecPtr(owner.job.variant).frame_locals = appended.frame_locals;
             if (owner.inserter.deferred_erased_call) deferred_erased_calls = true;
@@ -824,6 +814,15 @@ pub fn insert(store: *LirStore, layouts: *const layout_mod.Store, options: Inser
                 metrics.emission_tasks_committed += 1;
             };
         }
+        try TaskExecutor.runOrdered(ShardFill, inline_tasks.allocator, &fill, count, if (options.post_check_executor) |executor| executor.* else null, &inline_tasks.ordered_lane, .{
+            .min_chunk_weight = shard_fill_min_chunk_stmts,
+        });
+        // A fused wave's base owners released their sources as they
+        // finished; a variant's source stays prepared while a queued
+        // variant still names it.
+        if (fused) for (owners[0..count]) |owner| {
+            if (owner.source.queued_variants == 0) owner.source.release();
+        };
         step_started = timingLap(timing, step_started, .shard_append);
     }
     step_started = timingNow(timing);
@@ -967,12 +966,101 @@ fn runFusedWave(store: *LirStore, owners: []EmissionOwner, variants: *VariantTab
     };
 }
 
+/// Prepare, in one ordered run, the sources the variants of a fused wave
+/// read that no earlier wave left prepared, each once however many of the
+/// wave's variants share it. A wave of base owners prepares each owner's
+/// source in the owner's own task instead.
+fn prepareVariantSources(owners: []EmissionOwner, inline_tasks: *InlineArcTasks, options: InsertOptions) ResourceError!void {
+    var pending = std.ArrayList(*SourceCache).empty;
+    defer pending.deinit(inline_tasks.allocator);
+    for (owners) |*owner| {
+        if (FusedWave.isBaseOwner(owner) or owner.source.prepared != null or owner.source.body == null) continue;
+        if (std.mem.findScalar(*SourceCache, pending.items, owner.source) != null) continue;
+        try pending.append(inline_tasks.allocator, owner.source);
+    }
+    if (pending.items.len == 0) return;
+    const timing = options.timing;
+    const executor: ?TaskExecutor.Executor = if (options.post_check_executor) |value| value.* else null;
+    var preparation: SourcePreparation = .{ .sources = pending.items };
+    var ordered: ?TaskExecutor.OrderedTiming = if (timing) |active| .{ .std_io = active.std_io } else null;
+    const started = timingNow(timing);
+    try TaskExecutor.runOrdered(SourcePreparation, inline_tasks.allocator, &preparation, pending.items.len, executor, &inline_tasks.ordered_lane, .{
+        .min_chunk_weight = fused_min_chunk_locals,
+        .timing = if (ordered) |*active| active else null,
+    });
+    if (timing) |active| {
+        _ = active.lap(started, .source_prep);
+        active.add(.source_prep_workers, ordered.?.worker_ns);
+        if (executor != null) active.add(.parallel_capacity, ordered.?.capacity_ns);
+    }
+}
+
+/// The sources `prepareVariantSources` prepares, as the items of an ordered
+/// run.
+const SourcePreparation = struct {
+    pub const Error = ResourceError;
+
+    sources: []const *SourceCache,
+
+    pub fn weight(self: *const SourcePreparation, index: usize) u64 {
+        return 1 + @as(u64, self.sources[index].frame.len);
+    }
+
+    pub fn runItem(self: *SourcePreparation, index: usize, worker: TaskExecutor.Worker) Error!void {
+        try self.sources[index].execute(.{
+            .allocator = worker.allocator,
+            .scratch = worker.scratch,
+            .lane = try ArcLaneScratch.forLane(worker.lane_state),
+        });
+    }
+
+    pub fn commitItem(_: *SourcePreparation, _: usize) Error!void {}
+};
+
 /// The smallest summed frame size of the procedures one lane claims at a
 /// time in a fused wave.
 const fused_min_chunk_locals = 64;
 
 /// The items of one `runFusedWave` ordered run: the wave's owners, or the
 /// owners left to emit once their variants are reserved.
+/// The fewest statements a lane claims at once when filling reserved shards,
+/// so the many small bodies of a wave share a claim.
+const shard_fill_min_chunk_stmts = 512;
+
+/// The reserved shards of one wave as the items of an ordered run: each item
+/// writes one shard's rows into the store and frees the shard.
+const ShardFill = struct {
+    pub const Error = ResourceError;
+
+    store: *LirStore,
+    owners: []EmissionOwner,
+
+    pub fn weight(self: *const ShardFill, index: usize) u64 {
+        return 1 + @as(u64, self.owners[index].reserved.?.appended.chunk.cf_stmts.len);
+    }
+
+    pub fn runItem(self: *ShardFill, index: usize, _: TaskExecutor.Worker) Error!void {
+        self.fillOne(&self.owners[index]);
+    }
+
+    pub fn commitItem(_: *ShardFill, _: usize) Error!void {}
+
+    fn fillOne(self: *ShardFill, emission_owner: *EmissionOwner) void {
+        self.store.fillReservedBodyShard(emission_owner.reserved.?);
+        emission_owner.reserved = null;
+        emission_owner.shard.?.deinit();
+        emission_owner.shard = null;
+    }
+
+    /// Fill every shard that is reserved and not yet filled, on the calling
+    /// thread. No lane may be running an item.
+    fn fillReserved(self: *ShardFill) void {
+        for (self.owners) |*emission_owner| {
+            if (emission_owner.reserved != null) self.fillOne(emission_owner);
+        }
+    }
+};
+
 const FusedWave = struct {
     pub const Error = ResourceError;
 
@@ -994,18 +1082,26 @@ const FusedWave = struct {
             .scratch = worker.scratch,
             .lane = try ArcLaneScratch.forLane(worker.lane_state),
         };
-        if (self.emit_after_reservation.len != 0) {
-            emission_owner.phase = .emission;
-            return emission_owner.execute(env);
+        if (self.emit_after_reservation.len == 0) {
+            // A base owner's source is its own procedure, prepared here; a
+            // variant's source was prepared before its wave
+            // (`prepareVariantSources`).
+            if (isBaseOwner(emission_owner)) try emission_owner.source.execute(env);
+            emission_owner.phase = .planning;
+            try emission_owner.execute(env);
+            if (emission_owner.inserter.variant_requests.items.len != 0) return;
         }
-        // A base owner's source is its own procedure, prepared here; a
-        // variant's source was prepared in the base wave that holds it.
-        if (emission_owner.job.variant == emission_owner.job.source) try emission_owner.source.execute(env);
-        emission_owner.phase = .planning;
-        try emission_owner.execute(env);
-        if (emission_owner.inserter.variant_requests.items.len != 0) return;
         emission_owner.phase = .emission;
         try emission_owner.execute(env);
+        emission_owner.releasePlan();
+        // No other owner reads a base owner's source: a wave of base owners
+        // holds each procedure once. A variant's source may serve several
+        // owners of its wave, so its wave releases it.
+        if (isBaseOwner(emission_owner)) emission_owner.source.release();
+    }
+
+    fn isBaseOwner(emission_owner: *const EmissionOwner) bool {
+        return emission_owner.job.variant == emission_owner.job.source;
     }
 
     pub fn commitItem(_: *FusedWave, _: usize) Error!void {}
@@ -1048,30 +1144,35 @@ fn recordProcedureFacts(store: *LirStore, solution: *const arc_solve.Solution) R
 /// Stamp the procedures joined by same-SCC tail calls with their group. The
 /// group is the connected component of those calls, named by its
 /// lowest-numbered member; ownership variants inherit their source's group.
-/// A Roc-ABI member with a dynamic parameter takes a tail carry
-/// (`LIR.LirProcSpec.takesTailCarry`), which variants inherit too.
+/// Only groups which introduce new dynamic storage need a carry ABI.
 fn recordTailGroups(store: *LirStore, solution: *const arc_solve.Solution) ResourceError!void {
     const proc_count = store.procSpecCount();
     var groups = try collections.DisjointSets.init(store.allocator, proc_count);
     defer groups.deinit(store.allocator);
     var grouped = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(store.allocator, proc_count);
     defer grouped.deinit(store.allocator);
+    var relocates = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(store.allocator, proc_count);
+    defer relocates.deinit(store.allocator);
 
     for (0..proc_count) |proc_index| {
         const caller: LIR.LirProcSpecId = @fromBackingInt(@as(u32, @intCast(proc_index)));
         for (solution.tailCallsOf(caller)) |tail_call| {
             const callee = store.getCFStmtImmediate(tail_call.stmt).assign_call.proc;
+            if (tail_call.frame_call == .relocate) relocates.set(proc_index);
             grouped.set(proc_index);
             grouped.set(@backingInt(callee));
             groups.unite(@intCast(proc_index), @backingInt(callee));
         }
     }
+    var origins = relocates.iterator(.{});
+    while (origins.next()) |i| relocates.set(groups.find(@intCast(i)));
     var members = grouped.iterator(.{});
     while (members.next()) |proc_index| {
         const proc: LIR.LirProcSpecId = @fromBackingInt(@as(u32, @intCast(proc_index)));
         const spec = store.getProcSpecPtr(proc);
-        spec.tail_group = .some(@fromBackingInt(groups.find(@intCast(proc_index))));
-        spec.tail_carry = spec.abi == .roc and hasDynamicParam(store, spec.args);
+        const group = groups.find(@intCast(proc_index));
+        spec.tail_group = .some(@fromBackingInt(group));
+        spec.tail_carry = relocates.isSet(group) and spec.abi == .roc and hasDynamicParam(store, spec.args);
     }
 }
 
@@ -1262,48 +1363,98 @@ const ArcLaneScratch = struct {
     }
 };
 
-/// Stable source storage is initialized in place: domains point at the embedded
-/// sparse map, while retained graph rows contain only source-frame ordinals.
+/// Prepared source storage is initialized in place: domains point at the
+/// sparse map beside them, while retained graph rows contain only
+/// source-frame ordinals.
+///
+/// The prepared data is present exactly while `prepared` is. The phased schedule prepares every source before any wave and keeps
+/// it until insertion returns. The fused schedule prepares a source when an
+/// emission is about to read it and releases it once no emission of the
+/// running or of a queued wave still does (`FusedWave`): a base procedure's
+/// source when its own emission finishes, a variant's after its wave when no
+/// queued variant names it. Preparation reads only the ownership-neutral
+/// body and the frozen solution and dismantle results, so preparing a
+/// source again produces the same data.
 const SourceCache = struct {
     template: *const Inserter,
     proc: LIR.LirProcSpecId,
     /// Ownership-neutral roots and frames never follow emitted proc metadata.
     body: ?LIR.CFStmtId,
     frame: LIR.LocalSpan,
-    arena: ?collections.SingleThreadArena = null,
-    local_index: collections.DenseMap(LIR.LocalId, u32) = undefined,
-    domain: ProcArcDomain = undefined,
-    liveness: SourceLiveness = undefined,
-    /// The procedure's complete projection reads whose target every emission
-    /// binds owned, decided against the frozen liveness.
-    projection_decisions: []const CompleteProjectionDecision = &.{},
+    /// Variants of this procedure reserved and not yet taken into a wave.
+    queued_variants: u32 = 0,
+    /// The prepared data, which lives in its own arena, or null while the
+    /// source is not prepared. Only prepared sources pay for it.
+    prepared: ?*Prepared = null,
     failed: bool = false,
     completed: bool = false,
     phase: ArcTaskPhase = .source,
 
+    const Prepared = struct {
+        /// Holds this struct and everything it points to.
+        arena: collections.SingleThreadArena,
+        local_index: collections.DenseMap(LIR.LocalId, u32),
+        domain: ProcArcDomain,
+        liveness: SourceLiveness,
+        /// The procedure's complete projection reads whose target every
+        /// emission binds owned, decided against the frozen liveness.
+        projection_decisions: []const CompleteProjectionDecision,
+    };
+
     fn deinit(self: *SourceCache) void {
-        if (self.arena) |*arena| arena.deinit();
+        self.release();
+    }
+
+    fn data(self: *const SourceCache) *Prepared {
+        return self.prepared orelse arcInvariant("ARC read a source that was not prepared");
+    }
+
+    /// The procedure's complete projection decisions; empty while the source
+    /// is not prepared.
+    fn projectionDecisions(self: *const SourceCache) []const CompleteProjectionDecision {
+        const prepared = self.prepared orelse return &.{};
+        return prepared.projection_decisions;
+    }
+
+    /// Free the prepared data; `execute` prepares it again.
+    fn release(self: *SourceCache) void {
+        const prepared = self.prepared orelse return;
+        self.prepared = null;
+        // The arena holds the struct it is read from, so it is copied out
+        // before it frees its chunks.
+        const arena = prepared.arena;
+        arena.deinit();
     }
 
     fn execute(self: *SourceCache, env: ArcTaskEnv) ResourceError!void {
         const body = self.body orelse return;
-        self.arena = collections.SingleThreadArena.init(env.allocator);
-        const arena = self.arena.?.allocator();
-        self.local_index = collections.DenseMap(LIR.LocalId, u32).init(arena);
-        self.domain = try ProcArcDomain.init(arena, self.template.store, self.template.solution, self.template.local_contains_refcounted, &self.local_index, self.frame);
-        self.domain.installResidualDomains(self.template.solution, self.template.dismantles);
-        self.liveness = SourceLiveness.init(arena, env.scratch);
+        if (self.prepared != null) arcInvariant("ARC prepared a source that was already prepared");
+        var building = collections.SingleThreadArena.init(env.allocator);
+        const prepared = building.allocator().create(Prepared) catch |err| {
+            building.deinit();
+            return err;
+        };
+        // From here on the arena is the copy inside the struct it holds.
+        prepared.arena = building;
+        self.prepared = prepared;
+        errdefer self.release();
+        const arena = prepared.arena.allocator();
+        prepared.local_index = collections.DenseMap(LIR.LocalId, u32).init(arena);
+        prepared.projection_decisions = &.{};
+        prepared.domain = try ProcArcDomain.init(arena, self.template.store, self.template.solution, self.template.local_contains_refcounted, &prepared.local_index, self.frame);
+        prepared.domain.installResidualDomains(self.template.solution, self.template.dismantles);
+        prepared.liveness = SourceLiveness.init(arena, env.scratch);
         var preparer = self.template.*;
-        preparer.current_domain = &self.domain;
+        preparer.current_domain = &prepared.domain;
         preparer.current_proc = self.proc;
         preparer.current_source_proc = self.proc;
         preparer.current_sig = preparer.solution.sigOf(self.proc);
         preparer.current_proc_body = body;
-        preparer.source_liveness = &self.liveness;
+        preparer.source_liveness = &prepared.liveness;
         preparer.join_bodies = preparer.solution.joinBodiesOf(self.proc);
         try preparer.prepareSourceLiveness();
-        self.liveness.freeze();
-        self.projection_decisions = try preparer.decideCompleteProjections(arena, env.scratch);
+        prepared.liveness.freeze();
+        prepared.projection_decisions = try preparer.decideCompleteProjections(arena, env.scratch);
     }
 };
 
@@ -1360,7 +1511,7 @@ const CompleteProjectionDecisions = struct {
         self.retains = try .initEmpty(allocator, stmt_count);
         self.retains_restituting = try .initEmpty(allocator, stmt_count);
         self.retaining = try .initEmpty(allocator, stmt_count);
-        for (sources) |source| for (source.projection_decisions) |decision| {
+        for (sources) |*source| for (source.projectionDecisions()) |decision| {
             const index = @backingInt(decision.stmt);
             self.decided.set(index);
             self.retains.setValue(index, decision.retains);
@@ -1464,6 +1615,160 @@ fn installOwnedBindingOverrides(
     }
 }
 
+/// One emission's settled ownership places. For every local of the frame it
+/// records the binding mode this emission gives the local, the local whose
+/// ownership unit an occurrence of it moves, and the leader of its ownership
+/// place. It is built once, from the solved modes, the dismantle plan and the
+/// bindings this emission's signature overrides to owned, before any planning;
+/// planning and emission only read it, so every ownership-place decision of an
+/// emission has this one source.
+const OwnershipPlan = struct {
+    domain: *const ProcArcDomain,
+    solution: *const arc_solve.Solution,
+    dismantles: *const arc_dismantle.Dismantles,
+    /// The bindings solved borrowed that this emission binds owned.
+    overrides: *const OwnedSet,
+    /// By frame index: bound borrowed in this emission.
+    borrowed: std.bit_set.DynamicBitSetUnmanaged,
+    /// By frame index: read through a complete projection, whose root's
+    /// unit a borrowed binding of it keys.
+    projected: std.bit_set.DynamicBitSetUnmanaged,
+    /// By frame index: the local whose unit an occurrence moves.
+    units: []const LIR.LocalId,
+    /// By frame index: the leader of the local's ownership place.
+    place_leaders: []const LIR.LocalId,
+
+    fn build(
+        allocator: Allocator,
+        domain: *const ProcArcDomain,
+        solution: *const arc_solve.Solution,
+        dismantles: *const arc_dismantle.Dismantles,
+        overrides: *const OwnedSet,
+    ) ResourceError!OwnershipPlan {
+        const frame = domain.frame_locals;
+        var borrowed = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, frame.len);
+        var projected = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, frame.len);
+        const units = try allocator.alloc(LIR.LocalId, frame.len);
+        const place_leaders = try allocator.alloc(LIR.LocalId, frame.len);
+        for (frame, units, 0..) |local, *unit, frame_index| {
+            if (solution.isBorrowed(local) and !overrides.contains(local)) borrowed.set(frame_index);
+            const projection_root = dismantles.projectionUnitOf(local);
+            if (projection_root != null) projected.set(frame_index);
+            // A borrowed complete projection keys its root's unit; a take
+            // binding through that same projection owns the stored unit it
+            // took and keys itself.
+            unit.* = if (projection_root != null and borrowed.isSet(frame_index))
+                projection_root.?
+            else
+                solution.unitLocalOf(local);
+        }
+
+        // Every local's place is its chain of place parents followed to a
+        // local with none; each link is resolved once.
+        var resolved = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, frame.len);
+        for (frame) |local| {
+            var cursor = local;
+            var steps: usize = 0;
+            const place = while (true) {
+                const frame_index = domain.frameIndexOf(cursor);
+                if (resolved.isSet(frame_index)) break place_leaders[frame_index];
+                const parent = placeParent(solution, dismantles, overrides, cursor) orelse {
+                    const root = if (overrides.contains(cursor)) cursor else solution.leaderOf(cursor);
+                    place_leaders[frame_index] = root;
+                    resolved.set(frame_index);
+                    break root;
+                };
+                cursor = parent;
+                steps += 1;
+                if (steps > frame.len) arcInvariant("ARC ownership-place borrow chain contained a cycle");
+            };
+            cursor = local;
+            while (true) {
+                const frame_index = domain.frameIndexOf(cursor);
+                if (resolved.isSet(frame_index)) break;
+                place_leaders[frame_index] = place;
+                resolved.set(frame_index);
+                cursor = placeParent(solution, dismantles, overrides, cursor) orelse arcInvariant("ARC unresolved place has no parent");
+            }
+        }
+
+        const plan: OwnershipPlan = .{
+            .domain = domain,
+            .solution = solution,
+            .dismantles = dismantles,
+            .overrides = overrides,
+            .borrowed = borrowed,
+            .projected = projected,
+            .units = units,
+            .place_leaders = place_leaders,
+        };
+        if (builtin.mode == .debug) plan.verify();
+        return plan;
+    }
+
+    /// The local `local`'s place continues through in this emission: none
+    /// for a binding this emission owns, else the representative its
+    /// projection alias reads, else its solved lender.
+    fn placeParent(
+        solution: *const arc_solve.Solution,
+        dismantles: *const arc_dismantle.Dismantles,
+        overrides: *const OwnedSet,
+        local: LIR.LocalId,
+    ) ?LIR.LocalId {
+        if (overrides.contains(local)) return null;
+        return dismantles.projectionAliasRoot(local) orelse solution.borrowSourceOf(local);
+    }
+
+    /// Checks the table against the facts it was built from, so a
+    /// disagreement between the solved modes, the dismantle plan and the
+    /// emission's overrides stops here rather than in an emitted body.
+    fn verify(self: *const OwnershipPlan) void {
+        for (self.domain.frame_locals, 0..) |local, frame_index| {
+            if (self.overrides.contains(local)) {
+                if (self.borrowed.isSet(frame_index)) arcInvariant("ARC ownership plan binds an owned override borrowed");
+                if (self.place_leaders[frame_index] != local) arcInvariant("ARC ownership plan put an owned override in another binding's place");
+            }
+            if (self.domain.resourceBitOf(local) != null and self.dismantles.isTakeBinding(local) and self.borrowed.isSet(frame_index)) {
+                arcInvariant("ARC ownership plan binds a take binding borrowed");
+            }
+            _ = self.domain.frameIndexOf(self.place_leaders[frame_index]);
+        }
+    }
+
+    /// Whether this emission binds `local` borrowed. A local outside the
+    /// frame is one the emission itself created, which is never borrowed.
+    fn isBorrowed(self: *const OwnershipPlan, local: LIR.LocalId) bool {
+        if (self.domain.global_local_index.get(local)) |frame_index| return self.borrowed.isSet(frame_index);
+        if (self.solution.isBorrowed(local)) arcInvariant("ARC ownership plan queried a borrowed local outside its frame");
+        return false;
+    }
+
+    /// The local whose ownership resource an occurrence of `local` moves.
+    fn unitOf(self: *const OwnershipPlan, local: LIR.LocalId) LIR.LocalId {
+        if (self.domain.global_local_index.get(local)) |frame_index| return self.units[frame_index];
+        if (self.dismantles.projectionUnitOf(local)) |root| {
+            if (self.isBorrowed(local)) return root;
+        }
+        return self.solution.unitLocalOf(local);
+    }
+
+    /// The leader of `local`'s ownership place.
+    fn placeLeader(self: *const OwnershipPlan, local: LIR.LocalId) LIR.LocalId {
+        return self.place_leaders[self.domain.frameIndexOf(local)];
+    }
+
+    /// Whether `local` is read through a complete projection.
+    fn isProjection(self: *const OwnershipPlan, local: LIR.LocalId) bool {
+        if (self.domain.global_local_index.get(local)) |frame_index| return self.projected.isSet(frame_index);
+        return self.dismantles.projectionUnitOf(local) != null;
+    }
+
+    /// Whether this emission binds owned a local the solve bound borrowed.
+    fn overridesOwned(self: *const OwnershipPlan, local: LIR.LocalId) bool {
+        return self.overrides.contains(local);
+    }
+};
+
 /// Every pointer retained by planning refers to this fixed owner or its arena,
 /// never a worker scratch allocation or a callback stack frame.
 const EmissionOwner = struct {
@@ -1472,6 +1777,9 @@ const EmissionOwner = struct {
     job: QueuedVariant,
     arena: ?collections.SingleThreadArena = null,
     shard: ?LirStore = null,
+    /// The shard's rows in the coordinator store, from when they are
+    /// reserved until they are written.
+    reserved: ?LirStore.ReservedBodyShard = null,
     domain: ProcArcDomain = undefined,
     arc_plans: ArcPlans = .{},
     restitution_switches: collections.DenseMapUnmanaged(LIR.CFStmtId, RestitutionSwitch) = .empty,
@@ -1485,7 +1793,19 @@ const EmissionOwner = struct {
 
     fn deinit(self: *EmissionOwner) void {
         if (self.shard) |*shard| shard.deinit();
+        self.releasePlan();
+    }
+
+    /// Free the plan and every other emission state once the shard is
+    /// emitted: appending the shard reads only the shard and the owner's
+    /// own fields.
+    fn releasePlan(self: *EmissionOwner) void {
         if (self.arena) |*arena| arena.deinit();
+        self.arena = null;
+        self.arc_plans = .{};
+        self.restitution_switches = .empty;
+        self.inserter.variant_requests = .empty;
+        self.inserter.resolved_variants = &.{};
     }
 
     fn execute(self: *EmissionOwner, env: ArcTaskEnv) ResourceError!void {
@@ -1513,11 +1833,12 @@ const EmissionOwner = struct {
         inserter.current_proc = self.job.variant;
         inserter.current_source_proc = source_proc;
         inserter.current_sig = emit_sig;
-        inserter.source_liveness = &self.source.liveness;
-        inserter.source_projections = self.source.projection_decisions;
+        const source = self.source.data();
+        inserter.source_liveness = &source.liveness;
+        inserter.source_projections = source.projection_decisions;
         inserter.emission_allocator = self.arena.?.allocator();
-        self.domain = self.source.domain;
-        self.domain.resource_full_masks = try inserter.emission_allocator.dupe(u64, self.source.domain.resource_full_masks);
+        self.domain = source.domain;
+        self.domain.resource_full_masks = try inserter.emission_allocator.dupe(u64, source.domain.resource_full_masks);
         self.domain.set_allocator = inserter.emission_allocator;
         const domain = &self.domain;
         inserter.current_domain = domain;
@@ -1650,7 +1971,7 @@ const VariantTable = struct {
     queue: std.ArrayList(QueuedVariant),
     /// Variants inherit only the source's ownership-neutral body and frame,
     /// never temporaries introduced by an earlier base emission.
-    sources: []const SourceCache,
+    sources: []SourceCache,
 
     fn intern(self: *VariantTable, store: *LirStore, request: VariantRequest) ResourceError!LIR.LirProcSpecId {
         const entry = try self.map.getOrPut(request.selector());
@@ -1663,7 +1984,7 @@ const VariantTable = struct {
             const variant = try self.addPublishedVariant(store, callee, source_spec, identity, request.demanded);
             entry.value_ptr.* = variant;
             try self.sigs.append(store.allocator, request.demanded);
-            try self.queue.append(store.allocator, .{ .variant = variant, .source = callee, .sig = request.demanded });
+            try self.enqueue(store, .{ .variant = variant, .source = callee, .sig = request.demanded });
             return variant;
         }
         const variant = try store.addProcSpec(.{
@@ -1694,8 +2015,20 @@ const VariantTable = struct {
         try store.copyProcDebugInfo(variant, callee);
         entry.value_ptr.* = variant;
         try self.sigs.append(store.allocator, request.demanded);
-        try self.queue.append(store.allocator, .{ .variant = variant, .source = callee, .sig = request.demanded });
+        try self.enqueue(store, .{ .variant = variant, .source = callee, .sig = request.demanded });
         return variant;
+    }
+
+    fn enqueue(self: *VariantTable, store: *const LirStore, job: QueuedVariant) ResourceError!void {
+        try self.queue.append(store.allocator, job);
+        self.sources[@backingInt(job.source)].queued_variants += 1;
+    }
+
+    /// The next queued variant, which leaves the queue for a wave.
+    fn dequeue(self: *VariantTable, index: usize) QueuedVariant {
+        const job = self.queue.items[index];
+        self.sources[@backingInt(job.source)].queued_variants -= 1;
+        return job;
     }
 
     /// The body-less procedure of the outcome-restitution variant another
@@ -2072,9 +2405,7 @@ const ArcPlanStep = struct {
     /// effect is that variant's own.
     low_level_selection: ?LIR.LowLevel = null,
     retain_call_result: bool = false,
-    /// The call is a same-SCC tail call whose caller frame owns nothing once
-    /// the call starts.
-    replaces_frame: bool = false,
+    tail: packed struct { direct: LIR.FrameCall = .ordinary, defer_erased: bool = false } = .{},
     call_callee: collections.OptionalId(LIR.LirProcSpecId) = .none,
     call_demanded: arc_sig.RcSig = arc_sig.RcSig.all_owned,
     variant_request: collections.OptionalId(VariantRequestId) = .none,
@@ -2107,7 +2438,7 @@ const ArcPlanStep = struct {
         self.unique_args = 0;
         self.low_level_selection = null;
         self.retain_call_result = false;
-        self.replaces_frame = false;
+        self.tail = .{};
         self.call_callee = .none;
         self.call_demanded = arc_sig.RcSig.all_owned;
         self.variant_request = .none;
@@ -2284,7 +2615,8 @@ const Inserter = struct {
     /// These facts belong to one frozen binding-override context, not to
     /// the source shared by its base and owned variants. Places are indexed
     /// by frame ordinal; span and view facts are allocated only when queried.
-    ownership_places: []collections.OptionalId(LIR.LocalId) = &.{},
+    /// The current emission's settled ownership places.
+    ownership: OwnershipPlan = undefined,
     operand_first: []collections.OptionalU32 = &.{},
     operand_sharing: std.AutoHashMapUnmanaged(LIR.LocalSpan, []const bool) = .empty,
     view_shell_shapes: collections.DenseMapUnmanaged(LIR.LocalId, ViewShellShape) = .empty,
@@ -2784,6 +3116,13 @@ const Inserter = struct {
             shape.piece_mask;
     }
 
+    /// Whether `op` reads a field its source's product shape marks boxable
+    /// (`LIR.ProductShape.boxable`).
+    fn readsBoxableField(self: *const Inserter, op: LIR.RefOp) bool {
+        if (op.kind != .field or self.store.getLocal(op.source).product == .none) return false;
+        return arc_dismantle.ProductFields.of(self.store, self.layouts, op.source).?.at(op.index).boxable;
+    }
+
     fn materializeArcPlanStep(self: *Inserter, step: *const ArcPlanStep, tail: LIR.CFStmtId) ResourceError!LIR.CFStmtId {
         const stmt = self.store.getCFStmt(step.stmt);
         const saved_rewrite_stmt = self.current_rewrite_stmt;
@@ -2808,6 +3147,9 @@ const Inserter = struct {
                     .op = assign.op,
                     .extra = try self.store.addOptionalStmtRow(LIR.RefExtra, .{
                         .take_kind = if (step.take_assign_ref_target) .take else .none,
+                        .payload_boxable = self.store.stmtRowOrDefault(assign.extra).payload_boxable,
+                        .releases_recursion_box = step.take_assign_ref_target and
+                            (self.readsBoxableField(assign.op) or self.store.stmtRowOrDefault(assign.extra).payload_boxable),
                         .residual_shell_absent_fields = try self.materializeResidualShellAbsentFields(
                             assign,
                             step.residual_shell_absent_mask,
@@ -2825,15 +3167,15 @@ const Inserter = struct {
             } }, origin),
             .assign_call => |assign| blk: {
                 if (step.retain_call_result) next = try self.retainLocalIfRc(assign.target, .{ .stmt = at, .reason = .borrowed_call_result }, next);
-                if (step.replaces_frame) {
+                if (step.tail.direct != .ordinary) {
                     const returned = self.store.getCFStmtImmediate(next);
                     if (returned.* != .ret or returned.ret.value != assign.target) {
                         arcInvariant("ARC frame-replacing call was not immediately followed by the return of its result");
                     }
                 }
                 var extra = self.store.stmtRowOrDefault(assign.extra);
-                const extra_row = if (extra.replaces_frame == step.replaces_frame) assign.extra else row: {
-                    extra.replaces_frame = step.replaces_frame;
+                const extra_row = if (extra.frame_call == step.tail.direct) assign.extra else row: {
+                    extra.frame_call = step.tail.direct;
                     break :row try self.store.addOptionalStmtRow(LIR.CallExtra, extra);
                 };
                 break :blk try self.store.addCFStmt(.{ .assign_call = .{
@@ -2850,7 +3192,7 @@ const Inserter = struct {
             .assign_call_erased => |assign_stmt| blk_assign: {
                 const assign = self.store.stmtRow(assign_stmt.data);
                 break :blk_assign blk: {
-                    if (step.replaces_frame) self.deferred_erased_call = true;
+                    if (step.tail.defer_erased) self.deferred_erased_call = true;
                     break :blk try self.store.addCFStmt(.{ .assign_call_erased = .{
                         .target = assign_stmt.target,
                         .data = try self.store.addStmtRow(LIR.ErasedCallData, .{
@@ -2860,7 +3202,7 @@ const Inserter = struct {
                             .reuse_closure = step.transfer_closure,
                             .reuse_source = assign.reuse_source,
                             .result_reuse = assign.result_reuse,
-                            .deferred = step.replaces_frame,
+                            .deferred = step.tail.defer_erased,
                         }),
                         .next = next,
                     } }, origin);
@@ -2961,10 +3303,10 @@ const Inserter = struct {
             .dyn => |dyn_stmt| blk: {
                 const op = self.store.stmtRow(dyn_stmt.data);
                 if (op == .call_erased) {
-                    if (step.replaces_frame) self.deferred_erased_call = true;
+                    if (step.tail.defer_erased) self.deferred_erased_call = true;
                     var call = op;
                     call.call_erased.reuse_closure = step.transfer_closure;
-                    call.call_erased.deferred = step.replaces_frame;
+                    call.call_erased.deferred = step.tail.defer_erased;
                     break :blk try self.store.addCFStmt(.{ .dyn = .{
                         .target = dyn_stmt.target,
                         .data = try self.store.addStmtRow(LIR.DynOp, call),
@@ -3321,7 +3663,7 @@ const Inserter = struct {
                     step.call_callee = .some(assign.proc);
                     step.call_demanded = transfer.args.demanded;
                     self.death_scratch.clearRetainingCapacity();
-                    if (tail_call != null) {
+                    if (tail_call) |fact| {
                         // The recursive frame is replaced at this call. The
                         // call result is not produced until afterwards; every
                         // other unit still in the exact state belongs to the
@@ -3329,7 +3671,10 @@ const Inserter = struct {
                         try self.releaseTailCallerFrame(&segment.owned, assign.target, self.death_scratch);
                         try step.pre_release_extra.append(ReleaseDecision, self.solve_allocator, &self.arc_plans.releases, self.death_scratch.items);
                         step.pre_release_extra_reason = .some(.tail_call_frame);
-                        step.replaces_frame = self.sharesReturnContract(assign);
+                        step.tail.direct = if (fact.frame_call == .forward and self.store.getProcSpecImmediate(assign.proc).takesTailCarry())
+                            .transfer
+                        else
+                            fact.frame_call;
                     } else {
                         try self.noteCallResultDeathIfUnused(&segment.owned, assign.target, transfer.args.demanded.ret_mode, assign.next, self.death_scratch);
                         try self.postStmtDeaths(&segment.owned, &.{}, assign.args, assign.next, self.death_scratch);
@@ -3344,23 +3689,19 @@ const Inserter = struct {
                     step.pre_release = if (transfer.release_old_target) self.releaseDecision(assign_stmt.target) else null;
                     for (transfer.args.retain_args) |arg| try self.appendStepRetain(step, .{ .local = arg, .reason = .owned_param_demand });
                     self.death_scratch.clearRetainingCapacity();
+                    const owner = LIR.erasedCallOwner(assign);
+                    if (self.ownsUnit(&segment.owned, owner) and !try self.groupUsedInPath(assign_stmt.next, owner)) {
+                        _ = try self.takeUnit(&segment.owned, owner);
+                        step.transfer_closure = true;
+                    }
                     if (self.erasedCallIsDeferred(assign_stmt)) {
-                        // The call is left pending and made after this frame
-                        // returns. It keeps a retained closure reference;
-                        // everything else the frame owns ends first.
-                        try self.appendStepRetain(step, .{ .local = assign.closure, .reason = .closure_call_capture });
+                        // The pending record needs one unit even for a borrow.
+                        if (!step.transfer_closure) try self.appendStepRetain(step, .{ .local = assign.closure, .reason = .closure_call_capture });
                         try self.releaseTailCallerFrame(&segment.owned, assign_stmt.target, self.death_scratch);
                         try step.pre_release_extra.append(ReleaseDecision, self.solve_allocator, &self.arc_plans.releases, self.death_scratch.items);
                         step.pre_release_extra_reason = .some(.tail_call_frame);
-                        step.replaces_frame = true;
+                        step.tail.defer_erased = true;
                     } else {
-                        // The closure's unit moves into the callee exactly
-                        // when it dies here; otherwise the call borrows it.
-                        const owner = LIR.erasedCallOwner(assign);
-                        if (self.ownsUnit(&segment.owned, owner) and !try self.groupUsedInPath(assign_stmt.next, owner)) {
-                            _ = try self.takeUnit(&segment.owned, owner);
-                            step.transfer_closure = true;
-                        }
                         try self.noteCallResultDeathIfUnused(&segment.owned, assign_stmt.target, .owned, assign_stmt.next, self.death_scratch);
                         const singles = [_]LIR.LocalId{ assign.closure, owner };
                         try self.postStmtDeaths(&segment.owned, &singles, assign.args, assign_stmt.next, self.death_scratch);
@@ -3382,14 +3723,19 @@ const Inserter = struct {
                     const step = try self.nextArcPlanStep(segment.plan_index, segment.cursor);
                     const borrowed_variant = assign.op.arcBorrowedResultVariant();
                     var use_borrowed = borrowed_variant != null and self.isBindingBorrowed(assign.target);
-                    if (assign.op.deadLenderArg()) |lender_position| {
+                    // Child ownership need not wait for the final use of the
+                    // hidden owner. The worker reads its capture record once;
+                    // the remaining owner can only be dropped or repacked.
+                    const take_capture = assign.op == .erased_capture_load and self.localContainsRefcounted(assign.target) and
+                        !self.isBindingBorrowed(assign.target) and self.store.getProcSpecImmediate(self.current_source_proc).erased_capture_arg != .none;
+                    if (!take_capture) if (assign.op.deadLenderArg()) |lender_position| {
                         const args = self.store.getLocalSpan(assign.args);
                         const lender = GuardedList.at(args, lender_position);
                         use_borrowed = !self.options.consume_dead_boxes or
                             !self.ownsUnit(&segment.owned, lender) or
                             try self.groupUsedInPathExcept(assign.next, lender, assign.target);
-                    }
-                    const selected_op = if (use_borrowed) borrowed_variant.? else assign.op;
+                    };
+                    const selected_op = if (take_capture) LIR.LowLevel.erased_capture_take else if (use_borrowed) borrowed_variant.? else assign.op;
                     const selected_effect = if (borrowed_variant != null) selected_op.rcEffect() else self.store.stmtRow(assign.rc_effect);
                     const transfer = try self.transferForLowLevel(
                         &segment.owned,
@@ -3887,18 +4233,6 @@ const Inserter = struct {
                 if (join.id == stmt.jump.target) break join.body;
             } else return false;
         }
-    }
-
-    /// Whether the callee of a tail call can return on the current
-    /// procedure's behalf: both use the Roc procedure ABI and the callee's
-    /// value is the procedure's whole result.
-    fn sharesReturnContract(self: *const Inserter, call: anytype) bool {
-        const caller = self.store.getProcSpec(self.current_proc);
-        const callee = self.store.getProcSpec(call.proc);
-        return caller.abi == .roc and callee.abi == .roc and
-            callee.hosted.get() == null and
-            self.store.getLocal(call.target).layout_idx == caller.ret_layout and
-            callee.ret_layout == caller.ret_layout;
     }
 
     /// Ends the exact ownership state of a caller frame before a same-SCC
@@ -4918,8 +5252,7 @@ const Inserter = struct {
     }
 
     fn isBindingBorrowed(self: *const Inserter, local: LIR.LocalId) bool {
-        if (!self.solution.isBorrowed(local)) return false;
-        return !self.owned_binding_override.contains(local);
+        return self.ownership.isBorrowed(local);
     }
 
     // Ownership-transfer keying layer
@@ -4963,10 +5296,7 @@ const Inserter = struct {
     /// itself, so the root's residual shell and the taken field never share
     /// a resource.
     fn unitOf(self: *const Inserter, local: LIR.LocalId) LIR.LocalId {
-        if (self.dismantles.projectionUnitOf(local)) |root| {
-            if (self.isBindingBorrowed(local)) return root;
-        }
-        return self.solution.unitLocalOf(local);
+        return self.ownership.unitOf(local);
     }
 
     fn ownsUnit(self: *const Inserter, owned: *const OwnedSet, local: LIR.LocalId) bool {
@@ -5110,6 +5440,8 @@ const Inserter = struct {
         const base_sig = self.solution.sigOf(proc);
         try installOwnedBindingOverrides(&overrides, self.store, self.solution, self.dismantles, self.current_domain.?, proc, base_sig);
         self.owned_binding_override = &overrides;
+        self.emission_allocator = scratch;
+        try self.initOwnershipQueries();
 
         const Pending = struct { decision: CompleteProjectionDecision, next: LIR.CFStmtId, unit: LIR.LocalId };
         var pending = std.ArrayList(Pending).empty;
@@ -5129,8 +5461,6 @@ const Inserter = struct {
         }
         if (pending.items.len == 0) return &.{};
 
-        self.emission_allocator = scratch;
-        try self.initOwnershipQueries();
         self.place_query_seen = .{};
         self.place_query_visited = .empty;
         self.place_query_stack = .empty;
@@ -5572,7 +5902,7 @@ const Inserter = struct {
                     try self.releaseTailCallerFrame(owned, target, self.death_scratch);
                     try step.pre_release_extra.append(ReleaseDecision, self.solve_allocator, &self.arc_plans.releases, self.death_scratch.items);
                     step.pre_release_extra_reason = .some(.tail_call_frame);
-                    step.replaces_frame = true;
+                    step.tail.defer_erased = true;
                     return;
                 }
                 try self.noteCallResultDeathIfUnused(owned, target, .owned, next, self.death_scratch);
@@ -6293,45 +6623,17 @@ const Inserter = struct {
         return self.ownershipPlaceLeader(local) == place;
     }
 
+    /// Settle the emission's ownership places from its installed owned
+    /// binding overrides, and empty the caches keyed on them.
     fn initOwnershipQueries(self: *Inserter) ResourceError!void {
-        self.ownership_places = try self.emission_allocator.alloc(collections.OptionalId(LIR.LocalId), self.domain().frame_locals.len);
-        @memset(self.ownership_places, .none);
+        self.ownership = try OwnershipPlan.build(self.emission_allocator, self.domain(), self.solution, self.dismantles, self.owned_binding_override);
         self.operand_first = &.{};
         self.operand_sharing = .empty;
         self.view_shell_shapes = .empty;
     }
 
-    fn ownershipPlaceParent(self: *const Inserter, local: LIR.LocalId) ?LIR.LocalId {
-        if (self.owned_binding_override.contains(local)) return null;
-        return self.dismantles.projectionAliasRoot(local) orelse self.solution.borrowSourceOf(local);
-    }
-
     fn ownershipPlaceLeader(self: *const Inserter, local: LIR.LocalId) LIR.LocalId {
-        var cursor = local;
-        var steps: usize = 0;
-        const place = while (true) {
-            const slot = &self.ownership_places[self.domain().frameIndexOf(cursor)];
-            if (slot.get()) |resolved| break resolved;
-            const parent = self.ownershipPlaceParent(cursor) orelse {
-                const root = if (self.owned_binding_override.contains(cursor)) cursor else self.solution.leaderOf(cursor);
-                slot.* = .some(root);
-                break root;
-            };
-            cursor = parent;
-            steps += 1;
-            if (steps > self.ownership_places.len) arcInvariant("ARC ownership-place borrow chain contained a cycle");
-        };
-        // Compress only this context's index, never the solved borrow links.
-        // Each newly visited link is resolved once, without a walk stack.
-        cursor = local;
-        while (true) {
-            const slot = &self.ownership_places[self.domain().frameIndexOf(cursor)];
-            if (slot.* != .none) break;
-            const parent = self.ownershipPlaceParent(cursor) orelse arcInvariant("ARC unresolved place has no parent");
-            slot.* = .some(place);
-            cursor = parent;
-        }
-        return place;
+        return self.ownership.placeLeader(local);
     }
 
     /// What one statement does to ownership places, as the place-use query
@@ -6512,6 +6814,9 @@ const Inserter = struct {
         side_entry_starts: []u32,
         side_entries: []u32,
         rebinds: []collections.OptionalId(LIR.LocalId),
+        /// The bit of each rebound root in `rebound_roots`; a root no
+        /// statement rebinds has no entry.
+        rebind_slots: collections.DenseMap(LIR.LocalId, u32),
         /// Statements using each place leader: `place_users[place_user_starts[i]..]`
         /// for the leader `place_slots` numbers `i`.
         place_slots: collections.DenseMap(LIR.LocalId, u32),
@@ -6521,8 +6826,8 @@ const Inserter = struct {
         /// Each statement's strongly connected component, in the topological
         /// numbering of `collections.scc`.
         component: []u32,
-        /// By component, the place leaders used by some statement the
-        /// component reaches, itself included.
+        /// By component, the place leaders (as `place_slots` numbers them)
+        /// used by some statement the component reaches, itself included.
         places_used_from: []Row,
         /// By rebound root, one more than the highest-numbered component of
         /// a statement that rebinds it; a root no statement rebinds has no
@@ -6559,13 +6864,10 @@ const Inserter = struct {
         const preds = graph.liveness.preds;
         const forest = try LoopForest.build(allocator, succ_starts, succs, pred_starts, preds);
         const loop_count = forest.loops.len;
-        const local_count = self.store.localCount();
 
         const rebinds = try allocator.alloc(collections.OptionalId(LIR.LocalId), node_count);
-        const rebound_roots = try allocator.alloc(Row, loop_count);
-        for (rebound_roots) |*rebound| rebound.* = Row.initEmpty(local_count);
         var every_place = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, node_count);
-        const PlaceUser = struct { place: u32, slot: u32, node: u32 };
+        const PlaceUser = struct { slot: u32, node: u32 };
         var place_user_list = std.ArrayList(PlaceUser).empty;
         var place_slots = collections.DenseMap(LIR.LocalId, u32).init(allocator);
         var place_slot_counts = std.ArrayList(u32).empty;
@@ -6575,9 +6877,6 @@ const Inserter = struct {
             const facts = try self.stmtPlaceFacts(node.stmt, &uses);
             if (facts.uses_every_place) every_place.set(node_index);
             rebinds[node_index] = .of(facts.rebinds);
-            if (facts.rebinds) |root| {
-                if (forest.innermostOf(node_index)) |loop| try rebound_roots[loop].set(allocator, @backingInt(root));
-            }
             for (uses.items) |local| {
                 const leader = self.ownershipPlaceLeader(local);
                 const slot = try place_slots.getOrPut(leader);
@@ -6586,8 +6885,23 @@ const Inserter = struct {
                     try place_slot_counts.append(allocator, 0);
                 }
                 place_slot_counts.items[slot.value_ptr.*] += 1;
-                try place_user_list.append(allocator, .{ .place = @backingInt(leader), .slot = slot.value_ptr.*, .node = @intCast(node_index) });
+                try place_user_list.append(allocator, .{ .slot = slot.value_ptr.*, .node = @intCast(node_index) });
             }
+        }
+        // Rebound roots are numbered in statement-node order, so a loop's row
+        // spans the roots this procedure rebinds rather than every local.
+        var rebind_slots = collections.DenseMap(LIR.LocalId, u32).init(allocator);
+        for (rebinds) |maybe_root| {
+            const root = maybe_root.get() orelse continue;
+            const slot = try rebind_slots.getOrPut(root);
+            if (!slot.found_existing) slot.value_ptr.* = @intCast(rebind_slots.count() - 1);
+        }
+        const rebound_roots = try allocator.alloc(Row, loop_count);
+        for (rebound_roots) |*rebound| rebound.* = Row.initEmpty(rebind_slots.count());
+        for (rebinds, 0..) |maybe_root, node_index| {
+            const root = maybe_root.get() orelse continue;
+            const loop = forest.innermostOf(node_index) orelse continue;
+            try rebound_roots[loop].set(allocator, rebind_slots.get(root).?);
         }
         var order = loop_count;
         while (order > 0) {
@@ -6612,9 +6926,9 @@ const Inserter = struct {
         const components = try collections.scc.compute(allocator, succ_starts, succs, pred_starts, preds);
         const component_count = components.count();
         const places_used_from = try allocator.alloc(Row, component_count);
-        for (places_used_from) |*places| places.* = Row.initEmpty(local_count);
+        for (places_used_from) |*places| places.* = Row.initEmpty(place_user_starts.len - 1);
         for (place_user_list.items) |entry| {
-            try places_used_from[components.component_of[entry.node]].set(allocator, entry.place);
+            try places_used_from[components.component_of[entry.node]].set(allocator, entry.slot);
         }
         var component_index = component_count;
         while (component_index > 0) {
@@ -6685,6 +6999,7 @@ const Inserter = struct {
             .side_entries = side_entries,
             .rebinds = rebinds,
             .place_slots = place_slots,
+            .rebind_slots = rebind_slots,
             .place_user_starts = place_user_starts,
             .place_users = place_users,
             .reaches_every_place_use = reaches,
@@ -6701,10 +7016,17 @@ const Inserter = struct {
     /// one of its statements exactly when it is after all of them.
     const PlaceRootTransparency = struct {
         facts: *const PlaceUseFacts,
-        root_bit: usize,
+        /// The root's bit in `rebound_roots`, absent when no statement
+        /// rebinds it: every loop is then transparent.
+        root_bit: ?u32,
+
+        fn of(facts: *const PlaceUseFacts, root: LIR.LocalId) @This() {
+            return .{ .facts = facts, .root_bit = facts.rebind_slots.get(root) };
+        }
 
         fn transparent(ctx: @This(), loop: u32) bool {
-            return !ctx.facts.rebound_roots[loop].isSet(ctx.root_bit);
+            const bit = ctx.root_bit orelse return true;
+            return !ctx.facts.rebound_roots[loop].isSet(bit);
         }
 
         /// The largest loop around `node` that never rebinds the root.
@@ -6721,7 +7043,7 @@ const Inserter = struct {
     fn solvePlaceUseRegion(self: *Inserter, facts: *PlaceUseFacts, root: LIR.LocalId) ResourceError!*const PlaceUseRegion {
         const allocator = self.emission_allocator;
         const graph = self.source_liveness.graphFor(self.current_sig);
-        const transparency = PlaceRootTransparency{ .facts = facts, .root_bit = @backingInt(root) };
+        const transparency = PlaceRootTransparency.of(facts, root);
         facts.node_seen.reset();
         facts.loop_seen.reset();
         const Unit = PlaceUseRegion.Unit;
@@ -6800,12 +7122,14 @@ const Inserter = struct {
             // `start` reaches a use of it or a statement using every place.
             // Every root of a place shares this answer, so it is never
             // solved per root.
-            const place: usize = @backingInt(self.ownershipPlaceLeader(root));
-            return facts.places_used_from[start_component].isSet(place) or
-                facts.reaches_every_place_use.isSet(start_node);
+            const used_later = if (facts.place_slots.get(self.ownershipPlaceLeader(root))) |slot|
+                facts.places_used_from[start_component].isSet(slot)
+            else
+                false;
+            return used_later or facts.reaches_every_place_use.isSet(start_node);
         }
         const region = facts.solved_regions.getPtr(root) orelse try self.solvePlaceUseRegion(facts, root);
-        const transparency = PlaceRootTransparency{ .facts = facts, .root_bit = @backingInt(root) };
+        const transparency = PlaceRootTransparency.of(facts, root);
         if (transparency.outermost(start_node)) |loop| {
             if (region.loops.isSet(loop)) return true;
         } else if (region.nodes.isSet(start_node)) {
@@ -6875,26 +7199,27 @@ const Inserter = struct {
         sig: arc_sig.RcSig,
     ) ResourceError!?OutcomeRestitution {
         const bit = arc_sig.paramBit(position) orelse return null;
-        const refinement = try arc_solve.findOutcomeRefinement(self.emission_allocator, self.store, target, next, sig.outcomes, .absent) orelse return null;
+        const refinement = try arc_solve.findOutcomeRefinement(self.emission_allocator, self.store, self.layouts, target, next, sig.outcomes, .absent) orelse return null;
         const switch_stmt = self.store.getCFStmtImmediate(refinement).switch_stmt;
         const branches = self.store.getCFSwitchBranches(switch_stmt.branches);
         const outcomes = self.solution.sigTable().outcomesOf(sig);
+        // An arm no outcome reaches restores nothing, so it must not use the
+        // argument's place either.
         var has_restored_outcome = false;
         for (0..GuardedList.borrowLen(branches)) |index| {
             const branch = GuardedList.at(branches, index);
-            const mask = arc_sig.outcomeMaskForValue(outcomes, branch.value) orelse continue;
+            const mask = arc_sig.outcomeMaskForValue(outcomes, branch.value) orelse 0;
             if ((mask & bit) != 0) {
                 has_restored_outcome = true;
             } else if (try self.ownershipPlaceUsedInPath(branch.body, local)) {
                 return null;
             }
         }
-        if (arc_sig.defaultOutcomeMask(outcomes, branches)) |mask| {
-            if ((mask & bit) != 0) {
-                has_restored_outcome = true;
-            } else if (try self.ownershipPlaceUsedInPath(switch_stmt.default_branch, local)) {
-                return null;
-            }
+        const default_mask = arc_sig.defaultOutcomeMask(outcomes, branches) orelse 0;
+        if ((default_mask & bit) != 0) {
+            has_restored_outcome = true;
+        } else if (try self.ownershipPlaceUsedInPath(switch_stmt.default_branch, local)) {
+            return null;
         }
         if (!has_restored_outcome) return null;
         return .{
@@ -6939,7 +7264,7 @@ const Inserter = struct {
             self.outcomeArgumentsHaveDistinctPlaces(span, outcome_sig);
         const outcome_mask = self.outcomeRestitutableMask(outcome_sig);
         const outcome_refinement = if (outcome_places_distinct)
-            try arc_solve.findOutcomeRefinement(self.emission_allocator, self.store, target, next, outcome_sig.outcomes, .absent)
+            try arc_solve.findOutcomeRefinement(self.emission_allocator, self.store, self.layouts, target, next, outcome_sig.outcomes, .absent)
         else
             null;
 
@@ -7018,7 +7343,7 @@ const Inserter = struct {
                 next,
                 outcome_sig,
             );
-            const projected_alias_conflict = self.dismantles.projectionUnitOf(local) != null and
+            const projected_alias_conflict = self.ownership.isProjection(local) and
                 try self.groupSharesOtherOperand(span, position);
             const can_transfer = owned.contains(owner) and
                 (!used_after_call or restitution != null) and
@@ -7148,7 +7473,7 @@ const Inserter = struct {
                 )
             else
                 null;
-            const projected_alias_conflict = self.dismantles.projectionUnitOf(local) != null and
+            const projected_alias_conflict = self.ownership.isProjection(local) and
                 try self.groupSharesOtherOperand(span, position);
             const can_transfer = owned.contains(owner) and (!used_after_call or restitution != null) and !projected_alias_conflict;
             if (restitution) |claim| try self.setOutcomeRestoration(claim, can_transfer);
@@ -7879,7 +8204,7 @@ const Inserter = struct {
     fn takeForEmission(self: *const Inserter, stmt: LIR.CFStmtId) ?arc_dismantle.Take {
         if (self.dismantles.takeAt(stmt)) |take| return take;
         if (self.dismantles.ownedOnlyTake(stmt)) |take| {
-            if (self.owned_binding_override.contains(take.root)) return take;
+            if (self.ownership.overridesOwned(take.root)) return take;
         }
         return null;
     }
@@ -7890,7 +8215,7 @@ const Inserter = struct {
     fn operandTakeForEmission(self: *const Inserter, stmt: LIR.CFStmtId, position: usize) ?arc_dismantle.Take {
         if (self.dismantles.operandTakeAt(stmt, position)) |take| return take;
         if (self.dismantles.ownedOnlyOperandTake(stmt, position)) |take| {
-            if (self.owned_binding_override.contains(take.root)) return take;
+            if (self.ownership.overridesOwned(take.root)) return take;
         }
         return null;
     }
@@ -7945,7 +8270,7 @@ const Inserter = struct {
     fn viewForEmission(self: *const Inserter, local: LIR.LocalId) ?arc_dismantle.View {
         const view = self.dismantles.viewOf(local) orelse return null;
         const holder = view.holder orelse return view;
-        if (!self.owned_binding_override.contains(holder)) return view;
+        if (!self.ownership.overridesOwned(holder)) return view;
         if (view.is_holder or self.dismantleFor(holder) == null) return null;
         return .{ .root = holder, .base = view.base - view.holder_base };
     }
@@ -7957,7 +8282,7 @@ const Inserter = struct {
         // for one call position and restore the same committed place twice.
         if (self.dismantles.completeTakeRoot(receipt.projection) != null) return null;
         if (self.dismantles.ownedOnlyContainerOf(receipt.place.root) != null and
-            !self.owned_binding_override.contains(receipt.place.root)) return null;
+            !self.ownership.overridesOwned(receipt.place.root)) return null;
         // A tag-union container's fields are numbered in its payload view,
         // which holds no unit: the union's unit is the resource whose residual
         // mask a restituting edge refills.
@@ -7971,7 +8296,7 @@ const Inserter = struct {
     fn dismantleFor(self: *const Inserter, local: LIR.LocalId) ?arc_dismantle.Container {
         if (self.dismantles.containerOf(local)) |container| return container;
         if (self.dismantles.ownedOnlyContainerOf(local)) |container| {
-            if (self.owned_binding_override.contains(local)) return container;
+            if (self.ownership.overridesOwned(local)) return container;
         }
         return null;
     }
@@ -8155,13 +8480,16 @@ const Inserter = struct {
             var coverage: SlotCoverage = .{};
             self.residualCoverage(container, residual_mask, field.layout, first, &coverage);
             if (!coverage.residual) continue;
+            // A boxable field leaves its slot when it is taken, so its
+            // temporary holds the value in storage of its own.
             const temp = try self.store.addLocal(.{
                 .layout_idx = field.layout,
-                .dyn = if (self.layouts.getLayout(field.layout).tag == .dynamic) .{ .desc = field.desc.?, .storage = .view } else null,
+                .dyn = if (self.layouts.getLayout(field.layout).tag == .dynamic) .{ .desc = field.desc.?, .storage = if (field.boxable) .frame else .view } else null,
             });
             try self.dismantle_temps.append(self.lane_allocator, temp);
             const read_op: LIR.RefOp = LIR.RefOp.field(source, @intCast(field.index));
             if (coverage.absent) {
+                std.debug.assert(!field.boxable);
                 tail = try self.releaseResidualSlots(local, temp, field.layout, first, container, residual_mask, cause, tail);
                 var absent = std.ArrayList(u32).empty;
                 defer absent.deinit(self.emission_allocator);
@@ -8188,6 +8516,7 @@ const Inserter = struct {
                 .op = read_op,
                 .extra = try self.store.addOptionalStmtRow(LIR.RefExtra, .{
                     .take_kind = .take,
+                    .releases_recursion_box = field.boxable,
                 }),
                 .next = tail,
             } }, self.dismantleOrigin(cause, local));
@@ -8599,8 +8928,9 @@ test "arc insertion boundary exists" {
     std.testing.refAllDecls(@This());
 }
 
-test "RC exported field-take convention owns conditional partial consumers" {
-    for ([_]bool{ false, true }) |exported| {
+test "RC cross-unit field-take convention owns conditional partial consumers" {
+    const Boundary = enum { private, program_worker, exported };
+    for (std.enums.values(Boundary)) |boundary| {
         var f = try ArcTest.init(testing.allocator);
         defer f.deinit();
         const pair_layout = try f.layouts.putStructFields(&.{
@@ -8620,17 +8950,34 @@ test "RC exported field-take convention owns conditional partial consumers" {
         ));
         const untouched = try f.assignList(empty, &.{}, try f.ret(empty));
         const proc = try f.addProc(&.{ pair, condition }, try f.switchStmt(condition, consuming, untouched, null), f.list_i64);
-        f.store.getProcSpecPtr(proc).exported = exported;
+        f.store.getProcSpecPtr(proc).exported = boundary == .exported;
+        f.store.getProcSpecPtr(proc).module_worker = boundary != .private;
+        // An isolated helper can never request a variant. Its only use of
+        // the argument is this forward, so it should agree with the worker's
+        // actual base convention, including a producer-selected promotion.
+        const incoming = try f.local(pair_layout);
+        const flag = try f.local(.i64);
+        const result = try f.local(f.list_i64);
+        const forward = try f.store.addCFStmt(.{ .assign_call = .{
+            .proc = proc,
+            .target = result,
+            .args = try f.span(&.{ incoming, flag }),
+            .next = try f.ret(result),
+        } }, .test_fixture);
+        const helper = try f.addProc(&.{ incoming, flag }, forward, f.list_i64);
+        f.store.getProcSpecPtr(helper).emission_unit = .isolated;
         _ = try insert(&f.store, &f.layouts, .{ .specialize = false });
 
-        const borrowed: u64 = if (exported) 0 else 1;
+        const borrowed: u64 = @intFromBool(boundary == .private);
         try testing.expectEqual(borrowed, f.store.getProcSpecImmediate(proc).rc_borrowed_params);
-        try testing.expectEqual(@as(usize, if (exported) 0 else 1), f.countRc(field, .incref));
-        try testing.expectEqual(@as(usize, 1), f.store.procSpecCount());
+        try testing.expectEqual(borrowed, f.store.getProcSpecImmediate(helper).rc_borrowed_params);
+        try f.expectRc(incoming, 0, 0, 0);
+        try testing.expectEqual(@as(usize, @intCast(borrowed)), f.countRc(field, .incref));
+        try testing.expectEqual(@as(usize, 2), f.store.procSpecCount());
         // Certification is explicit so the ReleaseFast unit test checks both
         // paths, including the untouched residual field and early return.
         var diag: arc_certify.Diagnostic = .{};
-        const sigs = [_]arc_sig.RcSig{.{ .borrowed_params = @intCast(borrowed) }};
+        const sigs: [2]arc_sig.RcSig = @splat(.{ .borrowed_params = @intCast(borrowed) });
         try arc_certify.certifyStore(testing.allocator, &f.store, &f.layouts, .{ .sigs = &sigs }, &.{}, &diag);
     }
 }
@@ -11408,6 +11755,44 @@ test "RC complete payload moves while parent representation has a later scalar f
     try testing.expectEqual(@as(usize, 0), f.countRc(extracted, .incref));
 }
 
+test "RC owned complete payload takes only the enclosing record slot" {
+    for ([_]bool{ false, true }) |reads_old_tag| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const fields = try f.layouts.putStructFields(&.{
+            .{ .index = 0, .layout = f.tag_str },
+            .{ .index = 1, .layout = .str },
+        });
+        const text = try f.local(.str);
+        const tag = try f.local(f.tag_str);
+        const sibling = try f.local(.str);
+        const record = try f.local(fields);
+        const field = try f.local(f.tag_str);
+        const alias = try f.local(f.tag_str);
+        const extracted = try f.local(.str);
+        const result = try f.local(.i64);
+        const later = try f.local(.str);
+
+        const ret = try f.ret(later);
+        const read_sibling = try f.assignRefField(later, record, 1, ret);
+        const next = if (reads_old_tag) next: {
+            const old = try f.local(.str);
+            const ignored = try f.local(.i64);
+            break :next try f.assignTagPayload(old, field, try f.assignCall(ignored, &.{old}, read_sibling));
+        } else read_sibling;
+        const consume = try f.assignCall(result, &.{extracted}, next);
+        const project = try f.assignTagPayload(extracted, alias, consume);
+        const bind = try f.assignRefLocal(alias, field, project);
+        const read_tag = try f.assignRefField(field, record, 0, bind);
+        const build = try f.assignStruct(record, &.{ tag, sibling }, read_tag);
+        const make_tag = try f.assignTag(tag, 1, text, build);
+        const body = try f.assignStr(text, "payload", try f.assignStr(sibling, "sibling", make_tag));
+        _ = try f.addProc(&.{}, body, .str);
+        try f.run();
+        try testing.expectEqual(@as(usize, @intFromBool(reads_old_tag)), f.countRc(extracted, .incref));
+    }
+}
+
 test "RC residual shell metadata uses semantic field indices" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
@@ -13529,6 +13914,96 @@ test "RC atomicity: bodyless callee arguments keep atomic counts" {
     try f.expectRcAtomicity(list, .atomic);
 }
 
+fn visibleLocals(f: *ArcTest, roots: []const LIR.LirProcSpecId) error{OutOfMemory}!std.bit_set.DynamicBitSetUnmanaged {
+    var pinned = try arc_solve.computePinnedProcs(testing.allocator, &f.store, roots);
+    defer pinned.deinit(testing.allocator);
+    return arc_solve.computeVisibility(testing.allocator, &f.store, &f.layouts, &pinned);
+}
+
+/// Two lists, each stored in memory of its own and loaded back through a copy
+/// of its address.
+const AddressedLists = struct {
+    stored: [2]LIR.LocalId,
+    loaded: [2]LIR.LocalId,
+    body: LIR.CFStmtId,
+
+    fn build(f: *ArcTest, comptime memory: enum { slot, cell, caller_struct }) error{OutOfMemory}!AddressedLists {
+        const pair = try f.layouts.putStructFields(&.{.{ .index = 0, .layout = f.list_i64 }});
+        const held = if (memory == .caller_struct) pair else f.list_i64;
+        const ptr = try f.layouts.insertPtr(held);
+        var lists: AddressedLists = .{ .stored = undefined, .loaded = undefined, .body = try f.ret(try f.local(.i64)) };
+        for (&lists.stored, &lists.loaded) |*stored, *loaded| {
+            stored.* = try f.local(f.list_i64);
+            loaded.* = try f.local(held);
+            const address = try f.local(ptr);
+            const copy = try f.local(ptr);
+            const done = try f.local(.zst);
+            const load = try f.store.addLowLevelStmt(loaded.*, .ptr_load, &.{copy}, lists.body, .test_fixture);
+            switch (memory) {
+                // address = alloca; copy = address; *address = stored; loaded = *copy
+                .slot => {
+                    const write = try f.store.addLowLevelStmt(done, .ptr_store, &.{ address, stored.* }, load, .test_fixture);
+                    const alias = try f.assignRefLocal(copy, address, write);
+                    lists.body = try f.store.addLowLevelStmt(address, .ptr_alloca, &.{}, alias, .test_fixture);
+                },
+                // cell = box; copy = address of cell; *cell = stored; loaded = *copy
+                .cell => {
+                    const cell = try f.local(try f.layouts.insertBox(f.list_i64));
+                    const write = try f.store.addLowLevelStmt(done, .ptr_store, &.{ cell, stored.* }, load, .test_fixture);
+                    const cast = try f.store.addLowLevelStmt(copy, .ptr_cast, &.{cell}, write, .test_fixture);
+                    lists.body = try f.store.addLowLevelStmt(cell, .box_alloc_zeroed, &.{}, cast, .test_fixture);
+                },
+                // fill(out, list) = *out = { list }
+                // address = alloca; copy = address; fill(address, stored); loaded = *copy
+                .caller_struct => {
+                    const out = try f.local(ptr);
+                    const list = try f.local(f.list_i64);
+                    const result = try f.local(.i64);
+                    const write = try f.store.addCFStmt(.{ .store_struct = .{
+                        .dest = out,
+                        .struct_layout = pair,
+                        .fields = try f.span(&.{list}),
+                        .next = try f.assignI64(result, 1, try f.ret(result)),
+                    } }, .test_fixture);
+                    const fill = try f.addProc(&.{ out, list }, write, .i64);
+                    const call = try f.store.addCFStmt(.{ .assign_call = .{
+                        .target = try f.local(.i64),
+                        .proc = fill,
+                        .args = try f.span(&.{ address, stored.* }),
+                        .next = load,
+                    } }, .test_fixture);
+                    const alias = try f.assignRefLocal(copy, address, call);
+                    lists.body = try f.store.addLowLevelStmt(address, .ptr_alloca, &.{}, alias, .test_fixture);
+                },
+            }
+        }
+        return lists;
+    }
+};
+
+test "RC atomicity: a value loaded through an address is what was stored there" {
+    inline for (.{ .slot, .cell, .caller_struct }) |memory| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const lists = try AddressedLists.build(&f, memory);
+        // main(host) = stored0 = host, ...: the first list comes from the host.
+        const host = try f.local(f.list_i64);
+        const second = try f.assignList(lists.stored[1], &.{}, lists.body);
+        const first = try f.assignRefLocal(lists.stored[0], host, second);
+        const main = try f.addProc(&.{host}, first, .i64);
+
+        var visible = try visibleLocals(&f, &.{main});
+        defer visible.deinit(testing.allocator);
+        // caller_struct's two calls reach two procedures, so nothing joins
+        // the two lists' memory.
+        try testing.expect(visible.isSet(@backingInt(lists.loaded[0])));
+        try testing.expect(!visible.isSet(@backingInt(lists.stored[1])));
+        try testing.expect(!visible.isSet(@backingInt(lists.loaded[1])));
+        // The solver's facts and this walk must agree.
+        _ = try insert(&f.store, &f.layouts, .{ .roots = &.{main}, .thread_confined_rc = true });
+    }
+}
+
 test "uniqueness: freshly built list consumed by a checked op elides the check" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
@@ -15053,6 +15528,50 @@ test "uniqueness: the owned flag read through a borrowed alias of a fresh list i
     try testing.expectEqual(@as(u64, 1), f.uniqueArgsFor(appended));
 }
 
+test "uniqueness: the owned flag stays check-free in every copy of an unshared suffix" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const choice = try f.local(.u64);
+    const other = try f.local(f.list_i64);
+    const list = try f.local(f.list_i64);
+    const view = try f.local(f.list_i64);
+    const flag = try f.local(.u64);
+    const elem = try f.local(.i64);
+    const used = try f.local(f.list_i64);
+    const appended = try f.local(f.list_i64);
+    const result = try f.local(.i64);
+
+    // switch choice { 1 => used := checked_op(other); _ => {} }
+    // list = []; view = list; flag = list_owned_unique(view); appended = checked_op(list).
+    // Only the second arm releases `other`, so emission gives each arm its
+    // own copy of the suffix and binds `view` once per copy.
+    const ret = try f.ret(result);
+    const result_assign = try f.assignI64(result, 1, ret);
+    const append = try f.assignLowLevel(appended, &.{ list, elem }, LIR.LowLevel.RcEffect.runtimeUniqueness(1), result_assign);
+    const measure = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = flag,
+        .op = .list_owned_unique,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_owned_unique.rcEffect()),
+        .args = try f.span(&.{view}),
+        .next = append,
+    } }, .test_fixture);
+    const view_assign = try f.assignRefLocal(view, list, measure);
+    const suffix = try f.assignList(list, &.{}, view_assign);
+    const use_other = try f.assignLowLevel(used, &.{ other, elem }, LIR.LowLevel.RcEffect.runtimeUniqueness(1), suffix);
+    const dispatch = try f.switchStmt(choice, use_other, suffix, null);
+    const body = try f.assignI64(elem, 5, dispatch);
+    _ = try f.addProc(&.{ choice, other }, body, .i64);
+
+    try f.run();
+    var copies: usize = 0;
+    for (0..f.store.cfStmtCount()) |index| {
+        const stmt = f.store.getCFStmt(@fromBackingInt(@intCast(@as(u32, @intCast(index)))));
+        if (stmt != .assign_low_level or stmt.assign_low_level.target != flag) continue;
+        if (f.store.stmtRowOrDefault(stmt.assign_low_level.extra).unique_args == 1) copies += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), copies);
+}
+
 test "uniqueness: a record handed through a result join keeps its field births" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
@@ -16265,7 +16784,7 @@ test "RC emission units: a call demands an outcome-restitution variant within it
         _ = try addFailureReadingCaller(&f, .{ .callee = callee, .result_layout = try_list, .input = input, .reads_on_failure = case.reads_on_failure, .unit = case.caller });
         f.store.getProcSpecPtr(callee).emission_unit = case.callee;
         f.store.getProcSpecPtr(callee).exported = case.exported;
-        f.store.getProcSpecPtr(callee).outcome_publisher = case.exported or case.publisher;
+        f.store.getProcSpecPtr(callee).module_worker = case.exported or case.publisher;
 
         const base_proc_count = f.store.procSpecCount();
         _ = try insert(&f.store, &f.layouts, .{ .specialize = case.specialize });
@@ -16424,7 +16943,7 @@ test "RC published outcome variant: a failure join reached after a retained subl
     const worker = try f.addProc(&.{bytes}, body, try_list);
     f.store.getProcSpecPtr(worker).emission_unit = LIR.EmissionUnit.module(0);
     f.store.getProcSpecPtr(worker).exported = true;
-    f.store.getProcSpecPtr(worker).outcome_publisher = true;
+    f.store.getProcSpecPtr(worker).module_worker = true;
 
     const base_proc_count = f.store.procSpecCount();
     _ = try insert(&f.store, &f.layouts, .{ .specialize = false });
@@ -17457,6 +17976,57 @@ test "RC outcome restitution refuses transfer when success still uses the old in
     try testing.expectEqual(base_proc_count, f.store.procSpecCount());
     try testing.expectEqual(@as(usize, 1), f.countRc(input, .incref));
     try testing.expectEqual(@as(u64, 0), try f.uniqueArgsInProc(callee.proc, callee.changed));
+}
+
+test "RC outcome restitution refuses transfer when an arm no outcome reaches still uses the old input" {
+    // The callee returns only discriminants 0 and 1. The caller also reads
+    // `input` on an arm for discriminant 2: an explicit one, then the default
+    // one left over once every returned discriminant is named.
+    for ([_]bool{ true, false }) |explicit_arm| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const outcome_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
+            try f.layouts.ensureZstLayout(),
+            f.list_i64,
+            try f.layouts.ensureZstLayout(),
+        });
+        const callee = try addOutcomeMutationCallee(&f, f.list_i64, outcome_layout);
+
+        const input = try f.local(f.list_i64);
+        const choose = try f.local(.i64);
+        const call_result = try f.local(outcome_layout);
+        const discriminant = try f.local(.u8);
+        const done = try f.local(.i64);
+        const success = try f.assignI64(done, 1, try f.ret(done));
+        const failure = try f.expectStmt(input, try f.assignI64(done, 0, try f.ret(done)));
+        const unreached = try f.expectStmt(input, try f.assignI64(done, 2, try f.ret(done)));
+        const refine = try f.store.addCFStmt(.{ .switch_stmt = .{
+            .cond = discriminant,
+            .branches = try f.store.addCFSwitchBranches(&[_]LIR.CFSwitchBranch{
+                .{ .value = 1, .body = success },
+                if (explicit_arm) .{ .value = 2, .body = unreached } else .{ .value = 0, .body = failure },
+            }),
+            .default_branch = if (explicit_arm) failure else unreached,
+            .default_is_cold = false,
+            .continuation = null,
+        } }, .test_fixture);
+        const read_discriminant = try f.assignDiscriminant(discriminant, call_result, refine);
+        const call = try f.store.addCFStmt(.{ .assign_call = .{
+            .target = call_result,
+            .proc = callee.proc,
+            .args = try f.span(&.{ input, choose }),
+            .next = read_discriminant,
+        } }, .test_fixture);
+        const choose_assign = try f.assignI64(choose, 1, call);
+        const caller_body = try f.assignList(input, &.{}, choose_assign);
+        _ = try f.addProc(&.{}, caller_body, .i64);
+
+        const base_proc_count = f.store.procSpecCount();
+        _ = try insert(&f.store, &f.layouts, .{ .specialize = true });
+
+        try testing.expectEqual(base_proc_count, f.store.procSpecCount());
+        try testing.expectEqual(@as(usize, 1), f.countRc(input, .incref));
+    }
 }
 
 test "RC unrefined outcome uses the unconditional base ownership schedule" {
@@ -20023,9 +20593,9 @@ test "ARC ownership query cache separates contexts and resolves deep borrow chai
         try inserter.initOwnershipQueries();
         const expected = if (owns_held) held else chain[0];
         try testing.expectEqual(expected, inserter.ownershipPlaceLeader(chain[chain.len - 1]));
-        // One query fills every traversed link, not just its starting local.
+        // The plan settles every link of the chain, not just the queried local.
         for (chain[chain.len / 2 ..]) |local| {
-            try testing.expectEqual(expected, inserter.ownership_places[domain.frameIndexOf(local)].get().?);
+            try testing.expectEqual(expected, inserter.ownership.place_leaders[domain.frameIndexOf(local)]);
         }
         try testing.expectEqual(!owns_held, try inserter.groupSharesOtherOperand(operands, 0));
         try testing.expect(!try inserter.groupSharesOtherOperand(operands, 1));
@@ -20454,6 +21024,48 @@ const DynFixture = struct {
     }
 };
 
+test "ARC descriptor-backed outcome publishes only instantiation-independent discriminants" {
+    for ([_]bool{ false, true }) |fixed| {
+        var d = try DynFixture.init();
+        defer d.deinit();
+        const desc = try d.desc();
+        const input = try d.f.local(.str);
+        const choice = try d.f.local(.u32);
+        const result = try d.value(desc, .result);
+        const success = try d.op(result, .{ .tag = .{
+            .desc = desc,
+            .discriminant = .{ .immediate = 1 },
+            .payloads = try d.f.span(&.{input}),
+        } }, try d.f.ret(result));
+        const failure = try d.op(result, .{ .tag = .{
+            .desc = desc,
+            .discriminant = if (fixed) .{ .immediate = 0 } else .{ .local = choice },
+            .payloads = try d.f.span(&.{}),
+        } }, try d.f.ret(result));
+        const proc = try d.proc(&.{ input, choice, desc }, try d.f.switchStmt(choice, success, failure, null), d.dynamic, result);
+        const spec = d.f.store.getProcSpecPtr(proc);
+        spec.exported = true;
+        spec.module_worker = true;
+        try d.run(&.{});
+        try expectU32Span(&d.f.store, d.f.store.getProcSpec(proc).rc_outcomes, if (fixed) &.{ 0, 1, 1, 0 } else &.{});
+    }
+}
+
+test "ARC descriptor-backed outcome requires a tracked result at its call site" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    for ([_]layout_mod.Idx{ .u64, f.list_i64 }) |payload| {
+        const result_layout = try f.layouts.putTagUnion(&.{ try f.layouts.ensureZstLayout(), payload });
+        const result = try f.local(result_layout);
+        const disc = try f.local(.u32);
+        const ret = try f.ret(result);
+        const refine = try f.switchStmt(disc, ret, ret, null);
+        const read = try f.assignDiscriminant(disc, result, refine);
+        const actual = try arc_solve.findOutcomeRefinement(testing.allocator, &f.store, &f.layouts, result, read, .{ .start = 0, .len = 2 }, .absent);
+        try testing.expectEqual(if (payload == .u64) null else @as(?LIR.CFStmtId, refine), actual);
+    }
+}
+
 test "ARC dynamic product takes independently stored fields and preserves aliases" {
     for ([_]bool{ false, true }) |keep_record| {
         var d = try DynFixture.init();
@@ -20485,6 +21097,50 @@ test "ARC dynamic product takes independently stored fields and preserves aliase
             return err;
         };
     }
+}
+
+test "ARC stamps the box release on every take of a boxable dynamic product field" {
+    var d = try DynFixture.init();
+    defer d.deinit();
+    const record_desc = try d.desc();
+    const field_desc = try d.desc();
+    const param = try d.value(record_desc, .param);
+    const field = try d.value(field_desc, .frame);
+    const result = try d.value(field_desc, .result);
+    const product = try d.f.store.addStmtRow(LIR.ProductShape, .{
+        .layouts = try d.f.store.addU32Span(&.{ @backingInt(d.dynamic), @backingInt(d.dynamic) }),
+        .slots = try d.f.store.addU32Span(&.{ 0, 1, 2 }),
+        .descriptors = try d.f.span(&.{ field_desc, field_desc }),
+        .boxable = try d.f.store.addU32Span(&.{ 1, 1 }),
+    });
+    d.f.store.getLocalPtr(param).product = product;
+    const ret = try d.f.ret(result);
+    const append = try d.f.assignLowLevel(result, &.{field}, LIR.LowLevel.RcEffect.runtimeUniqueness(1), ret);
+    const read = try d.f.assignRefField(field, param, 0, append);
+    const proc = try d.proc(&.{ record_desc, field_desc, param }, read, d.dynamic, result);
+    _ = try insert(&d.f.store, &d.f.layouts, .{ .roots = &.{proc}, .specialize = false });
+    try testing.expectEqual(@as(usize, 0), d.f.countRc(field, .incref));
+    try d.f.expectRc(param, 0, 0, 0);
+    // The field moved to the append and the one released in its place both
+    // leave their slots by a stamped take into storage of their own.
+    var seen = [_]bool{ false, false };
+    for (0..d.f.store.cfStmtCount()) |stmt_index| {
+        const stmt = d.f.store.getCFStmtImmediate(@fromBackingInt(@intCast(@as(u32, @intCast(stmt_index)))));
+        if (stmt.* != .assign_ref) continue;
+        const assign = stmt.assign_ref;
+        const extra = d.f.store.stmtRowOrDefault(assign.extra);
+        if (assign.op.kind != .field or assign.op.source != param or extra.take_kind != .take) continue;
+        try testing.expect(extra.releases_recursion_box);
+        try testing.expectEqual(LIR.DynStorage.frame, d.f.store.getLocal(assign.target).dyn.?.storage);
+        seen[assign.op.index] = true;
+    }
+    try testing.expectEqualSlices(bool, &.{ true, true }, &seen);
+    var diag: arc_certify.Diagnostic = .{};
+    const sigs = [_]arc_sig.RcSig{.{}};
+    arc_certify.certifyStore(testing.allocator, &d.f.store, &d.f.layouts, .{ .sigs = &sigs }, &.{proc}, &diag) catch |err| {
+        std.debug.print("boxable dynamic product certification failed: {any}\n", .{diag});
+        return err;
+    };
 }
 
 test "ARC erased argument products take fields and preserve prefix and scalar reads" {

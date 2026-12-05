@@ -109,6 +109,8 @@ pub const ProductFields = struct {
         layout: layout_mod.Idx,
         is_padding: bool = false,
         desc: ?LIR.LocalId = null,
+        /// The field's stored slot can be a recursion box (`ProductShape.boxable`).
+        boxable: bool = false,
     };
 
     pub fn of(store: *const LirStore, layouts: *const layout_mod.Store, local: LIR.LocalId) ?ProductFields {
@@ -127,6 +129,7 @@ pub const ProductFields = struct {
             .index = index,
             .layout = @fromBackingInt(@intCast(GuardedList.at(self.store.getU32Span(shape.layouts), index))),
             .desc = GuardedList.at(self.store.getLocalSpan(shape.descriptors), index),
+            .boxable = shape.boxable.len != 0 and GuardedList.at(self.store.getU32Span(shape.boxable), index) != 0,
         };
         const field = self.layouts.getStructInfo(self.layouts.getLayout(self.layout_idx)).fields.get(index);
         return .{ .index = field.index, .layout = field.layout, .is_padding = field.is_padding };
@@ -202,7 +205,10 @@ pub fn projectionOwnsAllRc(
                     const field = fields.at(@intCast(i));
                     if (!layouts.layoutContainsRefcounted(layouts.getLayout(field.layout))) continue;
                     rc_count += 1;
-                    if (field.index == projection.first and field.layout == target_layout_idx) selected = true;
+                    // A boxable field's value is not its whole slot: the
+                    // slot can hold a recursion box, which only a stamped
+                    // take releases.
+                    if (field.index == projection.first and field.layout == target_layout_idx and !field.boxable) selected = true;
                 }
                 return selected and rc_count == 1;
             }
@@ -359,12 +365,6 @@ pub const Dismantles = struct {
     /// Parameter positions whose owned variant activates an exact field take,
     /// indexed directly by source procedure id.
     owned_only_param_benefits: []arc_sig.ParamMask,
-    /// Parameter positions whose owned variant takes every stored unit of
-    /// the parameter on every returning path, indexed by source procedure
-    /// id. The borrowed base retains each of those units where the variant
-    /// takes it, so borrowing saves no work for any caller: the parameter's
-    /// base signature owns the position instead (`arc.zig`).
-    owned_only_param_totals: []arc_sig.ParamMask,
     /// Bindings that hold a stored unit taken from their container: the
     /// owned targets of unconditional field takes, projected containers
     /// solved borrowed whose read moves their root's unit, and views solved
@@ -472,14 +472,6 @@ pub const Dismantles = struct {
             dismantleInvariant("ARC owned-only benefit lookup exceeded the analyzed source-procedure table");
         }
         return self.owned_only_param_benefits[index];
-    }
-
-    pub fn ownedOnlyParamTotals(self: *const Dismantles, proc: LIR.LirProcSpecId) arc_sig.ParamMask {
-        const index = @backingInt(proc);
-        if (index >= self.owned_only_param_totals.len) {
-            dismantleInvariant("ARC owned-only total lookup exceeded the analyzed source-procedure table");
-        }
-        return self.owned_only_param_totals[index];
     }
 
     pub fn ownedOnlyBindingRoot(self: *const Dismantles, local: LIR.LocalId) ?LIR.LocalId {
@@ -917,6 +909,25 @@ const Analysis = struct {
         entry.disqualified = true;
     }
 
+    /// An owned projection of the complete active payload can spend the union's
+    /// slot at the read, even if a sibling keeps the containing record live.
+    fn noteOwnedPayloadRead(self: *Analysis, stmt: LIR.CFStmtId, target: LIR.LocalId, op: LIR.RefOp) Error!bool {
+        if (self.solution.isBorrowed(target)) return false;
+        const view = self.unionViewOf(op.source) orelse return false;
+        if (!projectionOwnsAllRc(self.store, self.layouts, op.source, target, encodeProjection(op).?)) return false;
+        // If the view itself takes the union, the ordinary complete-projection
+        // move applies instead. It cannot also dismantle via a borrowed payload.
+        try self.touchUnion(op.source);
+        const candidate = (try self.entryOf(self.resolveRoot(op.source))) orelse return false;
+        try self.recordSlotRead(candidate, .{
+            .stmt = stmt,
+            .target = target,
+            .slots = .{ .first = self.view_base[view], .count = 1 },
+            .through = .some(view),
+        }, self.view_parent.get(view));
+        return true;
+    }
+
     /// A borrowed payload view of a union root that owns every refcounted
     /// byte of the union's active variant. The view is the struct candidate
     /// the union dismantles through; a second view or variant leaves the
@@ -1052,28 +1063,28 @@ const Analysis = struct {
             self.view_parent.set(target_index, through);
             try self.view_candidates.put(self.gpa, target_index, .{ .def_stmt = .some(stmt), .def_count = 1 });
         }
-        try candidate.reads.append(self.gpa, .{
+        try self.recordSlotRead(candidate, .{
             .stmt = stmt,
             .target = target,
             .slots = slots,
             .view = view,
             .through = through,
-        });
+        }, through);
+        return view;
+    }
+
+    fn recordSlotRead(self: *Analysis, candidate: *Candidate, read: Read, enclosing_view: OptionalU32) Error!void {
+        try candidate.reads.append(self.gpa, read);
         // Every view the read went through reads the same slots, from its
         // own base, as the container it becomes when it holds them.
-        var next_enclosing = through.get();
+        var next_enclosing = enclosing_view.get();
         while (next_enclosing) |enclosing| : (next_enclosing = self.view_parent.get(enclosing).get()) {
             const enclosing_candidate = self.view_candidates.getPtr(enclosing) orelse
                 dismantleInvariant("ARC dismantle view had no container entry");
-            try enclosing_candidate.reads.append(self.gpa, .{
-                .stmt = stmt,
-                .target = target,
-                .slots = .{ .first = slots.first - self.view_base[enclosing], .count = slots.count },
-                .view = view,
-                .through = through,
-            });
+            var relative = read;
+            relative.slots.first -= self.view_base[enclosing];
+            try enclosing_candidate.reads.append(self.gpa, relative);
         }
-        return view;
     }
 
     /// A complete read canonicalized to a dominating representative. If the
@@ -2286,7 +2297,7 @@ const ComponentDominance = struct {
             for (successors.items) |next| try edges.append(gpa, .{ .from = @intCast(index), .to = self.denseOf(next) });
         }
         for (procs) |proc| {
-            const body = store.getProcSpec(@fromBackingInt(@intCast(proc))).arcBody() orelse continue;
+            const body = store.getProcSpecImmediate(@fromBackingInt(@intCast(proc))).arcBody() orelse continue;
             try edges.append(gpa, .{ .from = entry, .to = self.denseOf(body) });
         }
         return StatementDominance.initGraph(gpa, stmts.items.len + 1, entry, edges.items);
@@ -2498,12 +2509,12 @@ fn classifyStatement(
                     if (!analysis.isView(stmt.op.source)) analysis.disqualify(stmt.op.source);
                     try analysis.noteDef(stmt.target, current);
                 },
-                .tag_payload => {
-                    try analysis.useWhole(current, stmt.op.source);
-                    try analysis.noteDef(stmt.target, current);
-                },
-                .tag_payload_struct => {
-                    if (!try analysis.notePayloadView(current, stmt.target, stmt.op)) try analysis.useWhole(current, stmt.op.source);
+                .tag_payload, .tag_payload_struct => {
+                    if (!try analysis.noteOwnedPayloadRead(current, stmt.target, stmt.op) and
+                        !(stmt.op.kind == .tag_payload_struct and try analysis.notePayloadView(current, stmt.target, stmt.op)))
+                    {
+                        try analysis.useWhole(current, stmt.op.source);
+                    }
                     try analysis.noteDef(stmt.target, current);
                 },
                 inline .list_reinterpret, .nominal => {
@@ -2838,7 +2849,7 @@ fn forwardsWholeOnEveryReturn(
     store: *const LirStore,
     solution: *const arc_solve.Solution,
     analysis: *const Analysis,
-    result: *const Dismantles,
+    component_totals: []const arc_sig.ParamMask,
     borrow_child_heads: []const OptionalU32,
     borrow_child_edges: []const BorrowChildEdge,
     borrow_stack: *std.ArrayList(u32),
@@ -2878,7 +2889,7 @@ fn forwardsWholeOnEveryReturn(
                         if (found or position >= arc_sig.tracked_param_count) return false;
                         if (!carriesReadValue(analysis, solution, arg, root)) return false;
                         const bit = arc_sig.paramBit(position).?;
-                        const total = (result.owned_only_param_totals[@backingInt(stmt.proc)] & bit) != 0;
+                        const total = (component_totals[@backingInt(stmt.proc)] & bit) != 0;
                         if (callee_sig.paramMode(position) != .owned and !total) return false;
                         found = true;
                     }
@@ -3463,13 +3474,14 @@ fn materializedPlaceLink(
     return placeLinkOf(store, layouts, solution, read.stmt, .{ .target = assign.target, .op = LIR.RefOp.local(representative_local) });
 }
 
-/// Solve takes for every reachable statement in the store.
+/// Solve field takes and commit each component's base signatures before its
+/// callers decide whether fields flow into owning operands.
 pub fn compute(
     gpa: Allocator,
     store: *LirStore,
     layouts: *const layout_mod.Store,
     rc_local: []const bool,
-    solution: *const arc_solve.Solution,
+    solution: *arc_solve.Solution,
     options: ComputeOptions,
 ) Error!Dismantles {
     if (rc_local.len != store.localCount()) {
@@ -3766,7 +3778,6 @@ pub fn compute(
         .owned_only_takes = .init(gpa),
         .owned_only_containers = .init(gpa),
         .owned_only_param_benefits = &.{},
-        .owned_only_param_totals = &.{},
         .take_bindings = &.{},
         .owned_only_binding_roots = .{},
         .field_restitution_args = .empty,
@@ -3778,8 +3789,6 @@ pub fn compute(
     errdefer result.deinit();
     result.owned_only_param_benefits = try result.arena.allocator().alloc(arc_sig.ParamMask, store.procSpecCount());
     @memset(result.owned_only_param_benefits, 0);
-    result.owned_only_param_totals = try result.arena.allocator().alloc(arc_sig.ParamMask, store.procSpecCount());
-    @memset(result.owned_only_param_totals, 0);
     result.take_bindings = try result.arena.allocator().alloc(bool, store.localCount());
     @memset(result.take_bindings, false);
     result.owned_only_binding_roots = try SparseIndexColumn.init(gpa, store.localCount());
@@ -4061,6 +4070,10 @@ pub fn compute(
     // Every parameter benefit published so far, which classifies operands.
     const operand_benefits = try scc_allocator.alloc(arc_sig.ParamMask, proc_count);
     @memset(operand_benefits, 0);
+    // Parameters whose entire unit moves on every returning path. These
+    // are working facts of the current component, not another call ABI.
+    const component_totals = try scc_allocator.alloc(arc_sig.ParamMask, proc_count);
+    @memset(component_totals, 0);
     const proc_values = try scc_allocator.alloc(u32, proc_count);
     for (proc_values, 0..) |*value, index| value.* = @intCast(index);
     const proc_buckets = try ComponentBuckets.build(scc_allocator, component_count, component_of_proc, proc_values);
@@ -4202,7 +4215,7 @@ pub fn compute(
                 for (component_place_keys.items) |key| _ = places.remove(key);
                 for (scc_procs) |proc_index| {
                     result.owned_only_param_benefits[proc_index] = 0;
-                    result.owned_only_param_totals[proc_index] = 0;
+                    component_totals[proc_index] = 0;
                 }
             }
             solved = true;
@@ -4353,7 +4366,7 @@ pub fn compute(
                 if (!joins_ready[owner]) {
                     joins_ready[owner] = true;
                     try collectProcJoinBodies(store, solution.procStatements(@fromBackingInt(@intCast(owner))), &proc_joins[owner]);
-                    const proc_body = store.getProcSpec(@fromBackingInt(@intCast(owner))).body.get().?;
+                    const proc_body = store.getProcSpecImmediate(@fromBackingInt(@intCast(owner))).body.get().?;
                     proc_graphs[owner] = try future_fields.buildProcGraph(gpa, store, &.{proc_body}, &proc_joins[owner]);
                 }
                 const join_bodies = &proc_joins[owner];
@@ -4469,7 +4482,7 @@ pub fn compute(
                         const callee_sig = solution.sigOf(call_stmt.assign_call.proc);
                         if (callee_sig.paramMode(position) != .owned) continue;
                         const outcomes = solution.outcomeSpanForCall(store, @fromBackingInt(@intCast(owner)), call_stmt.assign_call.proc);
-                        const refinement = (try arc_solve.findOutcomeRefinement(gpa, store, call_stmt.assign_call.target, call_stmt.assign_call.next, outcomes, .absent)) orelse continue;
+                        const refinement = (try arc_solve.findOutcomeRefinement(gpa, store, layouts, call_stmt.assign_call.target, call_stmt.assign_call.next, outcomes, .absent)) orelse continue;
                         const position_bit = arc_sig.paramBit(position).?;
                         var any_restitution = false;
                         for (solution.sigTable().outcomesOf(.{ .outcomes = outcomes })) |outcome| {
@@ -4815,7 +4828,7 @@ pub fn compute(
                 {
                     if (param_info.get(candidate_index)) |info| {
                         if (!info.ambiguous and !solution.isPinnedProc(@fromBackingInt(info.proc))) {
-                            result.owned_only_param_totals[info.proc] |= arc_sig.paramBit(info.position).?;
+                            component_totals[info.proc] |= arc_sig.paramBit(info.position).?;
                         }
                     }
                 }
@@ -5211,16 +5224,39 @@ pub fn compute(
             const params = store.getLocalSpan(store.getProcSpecImmediate(proc_id).args);
             for (0..@min(GuardedList.borrowLen(params), arc_sig.tracked_param_count)) |position| {
                 const bit = arc_sig.paramBit(position).?;
-                if ((result.owned_only_param_totals[proc_index] & bit) != 0) continue;
+                if ((component_totals[proc_index] & bit) != 0) continue;
                 if (sig.paramMode(position) != .borrowed) continue;
                 const param = GuardedList.at(params, position);
                 if (!rc_local[@backingInt(param)]) continue;
                 const info = param_info.get(@backingInt(param)) orelse continue;
                 if (info.ambiguous) continue;
-                if (try forwardsWholeOnEveryReturn(gpa, store, solution, &analysis, &result, borrow_child_heads, borrow_child_edges.items, &borrow_stack, &forest, forest_mark, &forward_scratch, proc_id, sig, param)) {
-                    result.owned_only_param_totals[proc_index] |= bit;
+                if (try forwardsWholeOnEveryReturn(gpa, store, solution, &analysis, component_totals, borrow_child_heads, borrow_child_edges.items, &borrow_stack, &forest, forest_mark, &forward_scratch, proc_id, sig, param)) {
+                    component_totals[proc_index] |= bit;
                 }
             }
+        }
+
+        // Publish the whole component together. A later component sees the
+        // same owning call positions as an importer of a compiled object:
+        // a projected argument can move its field, and an isolated helper
+        // that only forwards its parameter need not borrow and retain it.
+        for (scc_procs) |proc_index| {
+            const proc: LIR.LirProcSpecId = @fromBackingInt(proc_index);
+            var mask = component_totals[proc_index];
+            component_totals[proc_index] = 0;
+            if (solution.isPinnedProc(proc)) continue;
+            const sig = solution.sigOf(proc);
+            const spec = store.getProcSpecImmediate(proc);
+            if (spec.exported or spec.module_worker) mask |= result.owned_only_param_benefits[proc_index];
+            mask &= sig.borrowed_params;
+            if (sig.ret_mode == .borrowed) mask &= ~sig.ret_lenders;
+            if (mask == 0) continue;
+            const params = store.getLocalSpan(spec.args);
+            for (0..@min(GuardedList.borrowLen(params), arc_sig.tracked_param_count)) |position| {
+                const bit = arc_sig.paramBit(position).?;
+                if ((mask & bit) != 0 and layouts.layoutHoldsHole(store.getLocal(GuardedList.at(params, position)).layout_idx)) mask &= ~bit;
+            }
+            if (mask != 0) solution.ownParams(proc, mask);
         }
     }
     // Materialize only equivalences whose representative holds a committed

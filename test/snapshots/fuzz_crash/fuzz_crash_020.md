@@ -1981,8 +1981,7 @@ expect {
 						(if-branch
 							(e-runtime-error (tag "ident_not_in_scope"))
 							(e-block
-								(s-dbg
-									(e-runtime-error (tag "ident_not_in_scope")))
+								(s-runtime-error (tag "ident_not_in_scope"))
 								(e-runtime-error (tag "ident_not_in_scope")))))
 					(if-else
 						(e-block

@@ -374,6 +374,39 @@ preserve padding and value-byte initialization, prove its lifecycle,
 and pass the corpus performance gate. Reservation thresholds and commit-ahead
 policy remain measurement decisions, not guarantees of a speedup.
 
+### General-Purpose Allocator
+
+`base.defaultGpa()` is the compiler's general-purpose allocator. It is two
+layers. `base.LargeBlockAllocator` owns requests above 32 KiB: it keeps them
+in power-of-two classes and recycles freed blocks through a bounded cache, so
+a list that grows by doubling reuses pages that are already faulted in.
+Smaller requests go to `base.SmallBlockAllocator` on musl, the default ABI of
+every Linux build of the compiler, and on targets without libc; with any other libc they
+go to libc's malloc, so ASan, Valgrind and `LD_PRELOAD` allocators keep
+working there. Freestanding targets use `std.heap.wasm_allocator`. A Debug
+compiler wraps `defaultGpa()` in `base.StaleBorrowAllocator`, and its CLI
+uses the leak-checking `DebugAllocator` (also wrapped) instead, as does a
+compiler built with `-Ddebug-gpa`; under Valgrind the CLI uses libc's malloc.
+
+On targets that use the small-block pool, the in-process Roc host draws
+runtime bytes from the same pool so execution can reuse pages that lowering
+has freed. The host tracks its own live allocations; it does not use the
+compiler's tracing wrappers.
+
+`SmallBlockAllocator` exists because the compiler frees much of its data on a
+different thread from the one that built it, and grows lists through many
+sizes. Its memory is never tied to a thread: each size class has a central
+store of free slots and of spans with free slots, shared under a per-class
+lock, and a freed slot goes back to the span it came from. A small cache per
+class in each thread slot keeps most requests off the class lock, and is
+bounded so that idle threads hold little. A span whose slots are all free
+returns to a buddy page heap shared by all classes, which releases pages to
+the operating system once the free memory it keeps resident passes a fixed
+bound. Size classes step by a quarter of each power of two, bounding rounding
+at a quarter and averaging about a tenth. The size-class table, the cache
+bounds and the resident bound are measured engineering constants, each
+documented where it is defined; none is a correctness property.
+
 ### Dense IDs and structural keys
 
 Compiler-owned identity domains prefer dense, store-local integer IDs. The
@@ -745,6 +778,7 @@ reads that distinction, or anything else, back out of the spelling:
 | `roc__d{N}` | the value owner `N` holds | program |
 | `roc__d{N}_{k}` | the `k`th further node (from 1) of owner `N`'s value | program |
 | `roc__h{hash}` | a datum named by content: a string literal's backing, a carried constant, or a constant a wasm unit defines for itself (`UnitCompile.contentNamedStaticData`) | shared |
+| `roc__i{digest}` | a stored constant's image, by its digest in hex (`lir.Program.poolImageSymbolName`; design "Constant Pool") | shared |
 | `roc__p{hash}` | a procedure, by its `ProcIdentity` | shared |
 | `roc__p{hash}.{k}` | the `k`th fragment function (from 1) of a procedure's wasm code ("Wasm Function Limits") | shared |
 
@@ -762,8 +796,11 @@ another kept value still points into its data, so compaction renames every kept
 node after the first kept value in export order whose data graph reaches it, in
 the order a walk from that value finds them. `lir.Program`
 (`staticDataSymbolName`, `staticDataNodeSymbolName`,
-`content_data_symbol_prefix`) and `ProcIdentity.symbol_name_prefix` are the
-only places these forms are spelled.
+`content_data_symbol_prefix`, `pool_image_symbol_prefix`) and
+`ProcIdentity.symbol_name_prefix` are the only places these forms are
+spelled; a unit image reads the pool form back
+(`UnitImage.poolDigestOfName`), and the backend asserts at compile time that
+its prefix is `lir.Program`'s.
 
 Debug information shows a procedure by its source name and states its
 `roc__p{hash}` symbol as the linkage name ("Procedure Source Names"), so
@@ -1105,8 +1142,21 @@ generator the object is encoded from (`arrange`, `assembleArranged`):
   excerpt's location) and every helper with a frame, whether the program
   declares it or only spliced code reaches it.
 
-A prepared data catalog owns one immutable copy of its payload bytes, names,
-and relocations. It records exact outgoing data and code-symbol edges once;
+A prepared data catalog owns one immutable copy of its items' names and
+relocations. Payload bytes have one owner, and every later holder borrows
+them: each item names the owner keeping its bytes alive (`DataItem.
+payload_owner`), and a catalog, set or unit's pieces holding an item retains
+that owner instead of copying the bytes. A catalog built from exports either
+copies their bytes into its own storage, when the exports go away first, or
+borrows them from exports a keeper owns (`DataOwner.initKeeper`), which the
+catalog retains: a unit's pieces borrow the bytes of the unit's literal
+backings and frozen constants this way, and the keeper frees those exports
+with the last catalog retaining it. Object writers are given the read-only
+data as pieces borrowed from the data items (`UnitImage.PiecedBytes`), and a
+unit image writes its block and writable data straight from the sections
+into the image, patching the block's in-place references there, so each
+datum's bytes are copied once, into the encoded object or image. The
+catalog records exact outgoing data and code-symbol edges once;
 each catalog entry holds both its datum and its edges. Fragments carry only dense
 root indices into this shared graph, and an excerpt set retains each graph owner
 once. Copying, pruning and object assembly preserve these graph references.
@@ -1116,8 +1166,9 @@ The graph producer propagates the code-pointer property along reverse data edges
 once, including cycles.
 The catalog, workers, and copied sets can be destroyed independently. This is
 compiler-storage ownership; it changes no generated reference-count operation.
-Renaming data first gives the new set its own metadata and backing, preserving
-the catalog's immutable contents. Catalogs belong to one program's symbol
+Renaming data first gives the new set its own metadata, preserving the
+catalog's immutable contents; the renamed items share the catalog's payload
+bytes and retain its owner. Catalogs belong to one program's symbol
 domain; equal program-local names from other programs never establish sharing.
 
 ### Read-Only Type Analysis
@@ -1600,6 +1651,10 @@ many roots hoisting selected, how many of those an evaluator
 completes and the checked-value writer completes, and how many value-form
 expressions their bodies keep.
 
+`ROC_CHECKER_SPECULATION_STATS` prints, for each module the type checker
+checks, how many of each probe site's probes (Probes) were kept and how many
+were discarded.
+
 ### Every Rejection Is Explicit Recovery
 
 `roc check`, `roc build`, and `roc run` all lower every checked program, so
@@ -1703,8 +1758,18 @@ checker recovery. The recovery rules:
   relation reads the items up to it, since an erroneous item poisons
   the item type every later item meets; and a conditional's or match's
   branch join reads that branch, and the branches before it only when every
-  one of them is erroneous, since an erroneous branch joins nothing. A
-  dispatch requirement records the relation whose checking queued it, and the
+  one of them is erroneous, since an erroneous branch joins nothing. A block
+  statement is no expression: every relation it makes once its child
+  expression is checked (an expression statement's value related to `{}`, a
+  reassigned or destructured binder, a loop condition, an `expect` body, a
+  returned value) belongs to that child expression, not to the block whose
+  frame resumes the statement, so a requirement such a relation makes
+  concrete fails at, and retires, that expression alone
+  (`Check.resumeBlockStatements`). A returned value's relation to its
+  function's result belongs to the returned expression wherever it runs,
+  including an inferred function's deferred returns, which relate in the
+  lambda's frame (`Check.checkReturnRelation`).
+  A dispatch requirement records the relation whose checking queued it, and the
   problems its resolution reports belong to that relation. An expression's own
   dispatch (an operator, a unary operator, or a method call) is the exception:
   when its receiver is still open as the expression is checked, the
@@ -1774,6 +1839,9 @@ checker recovery. The recovery rules:
   its binders are erroneous and the declaration is a runtime error.
 - An expression statement whose expression's checked type contains an error
   is a runtime error; it introduces no `{}` relation for that expression.
+  Likewise a reassignment whose value's checked type contains an error is a
+  runtime error and relates nothing to its `var`, so an uninitialized `var`
+  typed only by such reassignments keeps no erroneous type.
 - A pattern rejected while it is checked binds nothing. Each name it
   introduces is erroneous, and its solved class is marked `.err`: no owner has
   related the pattern to a value, an annotation, or a use yet, so that class
@@ -2443,7 +2511,10 @@ CIR kinds (as the checked body reader presents them) and checked types:
   (`exact_numeral.fits`; a float literal always converts, to its nearest
   value);
 - a string literal whose quote dispatches to no `from_quote`, made of literal
-  segments only, whose checked type is the builtin `Str`;
+  segments only, whose checked type is the builtin `Str`, and a file imported
+  as `Str`, which is one such segment on its own;
+- a bytes literal (`import "file" as bytes : List(U8)`), whose checked type is
+  always `List(U8)`;
 - an empty list, a tag with no payload, or an empty record whose checked
   type is the empty record (at a record type of optional fields it builds
   each field's presence slot);
@@ -2472,7 +2543,8 @@ roots (`CompileTimeRootTable.fromModule`), after it has published the
 module's dispatch plans: a numeral with a `from_numeral` plan is not in value
 form, and a literal with a conversion root always has such a plan, so the
 conversion roots published later decide nothing. Deciding reads the checked
-types and changes none.
+types and changes none. The walk classifies each part by its node kind before it decodes the
+part, so a part that cannot be in value form is never decoded.
 
 A lookup is decided last, once every root of the module exists with its
 request eligibility: publication resolves it from checked CIR to the root it
@@ -2512,31 +2584,33 @@ root. A root for which any of these could happen is not in value form.
 The writer stores the root under the plan, layout and stored type the
 `.boxy` compile-time evaluator stores it under, computed from the root's
 result type exactly as that evaluator's lowering computes them, by a program
-of the same modules that lowers nothing (`postcheck.Boxy.ValueSchema`). Under
-`.lss` too, every root that reads no function value is the `.boxy`
-evaluator's ("Compile-Time Evaluation Under `.lss`"), so this is the one
-representation either strategy stores such a root in. One store writer
-serves both producers (`eval/const_store_writer.zig`): the plan-directed walk,
-the node shapes it fills, the field and variant order, packed scalar and
-product lists, nominal wrapping, and the stored type are shared, and only
-where a value's parts come from differs: an evaluator's result memory, the
-checked expression's parts, or the stored value of a constant the expression
-reads. A numeral's bytes are the bytes lowering gives the literal
-(`exact_numeral.encodeBits`), and a literal list or string has no capacity
-beyond its items (Static Lists And Strings Keep Their Capacity). A read of a
-constant is the constant's stored value, capacity included: the writer
-copies the read root's nodes into the reading root's store under the
-reading root's own plan, choosing each tag's variant by name, so a read at a
-wider tag row stores the same value, and copying a packed list's bytes as
-they are, since a list of one item type packs one way. It reads a root of
-the module being written from the store being written, since every artifact
-of one checked identity owns its own store, and an imported root from the
-schema's view of its module.
-Every part of a value-form root is a node of its own: the writer shares no
-node between two parts, equal or not, nor with the root it reads. Sharing is
-an evaluator's record that two parts were one allocation, and a checked
-expression has no allocations to record. Equal string and packed list bytes
-are still stored once, because the store interns blob data by content.
+of the same modules that lowers nothing (`postcheck.Boxy.ValueSchema`).
+The writer is the same under either strategy, so this is the one
+representation either strategy stores a value-form root in. A value-form
+root is data alone, so it is stored as its image (Stored Images), and the
+writer (`ConstStoreWriter.ValueFormImage`) writes that image straight from the
+checked expression, part by part at the 64-bit layout of the root's type,
+exactly as `NativeRootExport.imageRoot` writes an evaluation of the same
+expression, and as `NativeRootExport.imageRootAt` writes one a Solved
+program evaluated at rows its joins widened (Stored Images): a numeral's bytes are the bytes lowering gives the literal
+(`exact_numeral.encodeBits`), a literal list or string has no capacity
+beyond its items (Static Lists And Strings Keep Their Capacity), a bytes
+literal's items are the imported file's bytes and a file imported as `Str` is
+a string of that one segment, each list's items are in an allocation of their
+own, and each tag is written as the
+discriminant of the variant its plan names. A read of a constant is the
+constant's stored value, capacity included: the read root's image,
+relocated into memory, is copied through the reading part's plan by the
+pass that copies an evaluation's memory (`NativeRootExport.imagePart`), so
+each of its allocations lands where an evaluation reading the constant
+would put it. It reads a root of the module being written from the store
+being written, since every artifact of one checked identity owns its own
+store, and an imported root from the schema's view of its module. An image
+holds each content once: finishing it merges allocations of equal bytes
+whose pointer words name allocations of equal content into the first of
+them (`ImageGraph.mergeEqualAllocations`), as an evaluation reads equal
+literals from one static allocation, so the writer's image and the
+evaluator's agree whatever either shared.
 
 A value-form root reads only roots the writer completes, so finalization
 completes every pending one before any evaluator starts: the evaluators'
@@ -2807,11 +2881,12 @@ retain and remap both child slots and referenced procedures. Identical frozen
 nodes can share storage by their contents and relocations.
 
 A stored value that is data alone, holding no function value and no failed
-value anywhere inside it, is one slot naming its ConstStore node
-(`Program.storedDataAlone`), whatever it holds: the data encoder writes it
-from the store through its type's plan, so the work of every pass and backend
-is independent of how many values it holds, and only the encoder's is
-proportional to them. The encoder writes each stored value straight into
+value anywhere inside it, is an image (Stored Images), and is one slot naming
+its ConstStore node whatever it holds: a root's image, or the image of a
+part of a stored function value, which the data encoder copies as one block,
+or re-encodes at a reader's other layout, so the work of every pass and
+backend is independent of how many values it holds, and only the encoder's
+is proportional to them. The encoder writes each stored value straight into
 the bytes of the value holding it, and shares among its readers the frozen
 descriptor of every value that owns an allocation (a stored list, a box, an
 allocated string, and a product or tag a recursive type keeps behind a box),
@@ -2843,6 +2918,9 @@ graph in their LLVM module, including callable and explicit helper relocations.
 They never embed compiler-process addresses: installed generators must survive
 another process. The loaded image outlives copying the generator's result,
 because returned values can borrow its immutable storage.
+A `roc glue --opt=dev` generator object is compiled with no LLVM optimization
+passes, and its functions carry no inlining attributes, so each procedure's
+code is generated once.
 A node whose bytes are all zero and that no relocation writes into is
 declared, not stored: the object writers place it in their format's zero-fill
 section (`.bss` for ELF and COFF, `__DATA,__bss` for Mach-O) by size and
@@ -3013,17 +3091,15 @@ values, their representation metadata, and the procedures' own identities.
 
 Boxy runtime lowering is a distinct declared specialization strategy: that
 consumer's runtime roots are excluded from the LSS union and lowered by the
-separate Boxy pipeline after checking completes. Under either strategy the
-`.boxy` evaluator completes every compile-time root that reads no function
-value ("Compile-Time Evaluation Under `.lss`"). This split follows the
-selected strategy, never a failed specialization attempt.
+separate Boxy pipeline after checking completes. Compile-time evaluation uses
+the same selected strategy ("Compile-Time Evaluation Under `.lss`").
+This split follows the selected strategy, never a failed specialization attempt.
 
 #### Demand-Driven Compile-Time Specialization
 
 Compile-time evaluation runs the compile-time roots, and the literal roots
-that specializations register. Under `.lss`, the `.boxy` evaluator has
-completed every compile-time root that reads no function value before the
-Solved program is specialized ("Compile-Time Evaluation Under `.lss`").
+that specializations register. Under `.lss`, pending constants are evaluated
+in the Solved program ("Compile-Time Evaluation Under `.lss`").
 Checking already gave every literal whose
 conversion is closed a compile-time root of its own (an interpolation's
 included, which is validate-only), and every literal whose conversion depends
@@ -3569,29 +3645,41 @@ An entry-block slot is allocated for the whole activation, so LLVM can overlap
 two slots only through `llvm.lifetime.start` and `llvm.lifetime.end`. The LLVM
 backend brackets the slot of every local whose address it passes to an
 out-of-line Roc procedure call (a result returned through memory, or an
-argument passed by pointer) or an explicit RC helper call with markers at that
-storage owner's exact lifetime boundaries, which the shared LIR stack planner
-solves over the procedure's explicit control-flow graph. Other slots carry no
-markers: SROA removes slots whose addresses never escape, and markers on them
-would only add optimizer work. RC argument emission and lifetime planning
-share the same size rule: small values use the shared RC scratch slot; larger
-values pass their own storage. Views extend their owner's lifetime. Procedure
-arguments, which the prologue writes, and locals in deferred string-match
-captures, which the backend materializes outside the statements that access
-them, keep their activation lifetime.
+argument passed by pointer), an explicit RC helper call, or a low-level
+operation's operand that `ValuePlan.lowLevelAccess` declares is accessed by
+address, with markers at that storage owner's exact lifetime boundaries, which
+the shared LIR stack planner solves over the procedure's explicit control-flow
+graph. A builtin reads and writes those operands only during its own
+statement. Other slots carry no markers: SROA removes slots whose addresses
+never escape, and markers on them would only add optimizer work. RC argument
+emission and lifetime planning share the same size rule: small values use the
+shared RC scratch slot; larger values pass their own storage. Views and parts
+extend their owner's lifetime: a view's definition writes none of its owner's
+bytes, the owner's first part's definition starts them, and each later part's
+keeps the bytes before it live. Procedure arguments, which the prologue
+writes, and locals in deferred string-match captures, which the backend
+materializes outside the statements that access them, keep their activation
+lifetime.
+
+The operands of a `str_from_parts` concatenation are copied into one array per
+procedure, sized for the procedure's largest concatenation, which the value
+plan records. The builtin reads the parts before it returns, so every
+concatenation in the procedure reuses the same frame bytes.
 
 A speed build marks two kinds of procedure `alwaysinline`: a wrapper, a
-loop-free body of a few statements of its own, and a leaf, a moderate body
-that calls nothing. A leaf is judged by the body LLVM emits for it, with its
-always-inline callees expanded: it calls nothing only when every procedure it
-calls is always-inline and calls nothing itself, and its size counts a copy
-of each such callee at each of its call sites, so the leaf budget bounds what
-every call site of a leaf duplicates. A helper is therefore a leaf whether
-SpecConstr inlined its callees into it or the backend does; a builtin like
-`dict_insert_new_data`, whose shift-up loop SpecConstr leaves a call because
-no known value crosses it, still expands completely into `Dict.insert`. A
-procedure on a cycle of direct calls keeps a call however much is expanded,
-so it is never a leaf.
+loop-free body of a few statements of its own, and a leaf, a moderate
+loop-free body that emits no calls. A leaf is judged by the body LLVM emits
+for it, with its always-inline callees expanded: it emits no calls only when
+it contains no runtime-calling low-level operations, refcount helper calls,
+allocating list literals, erased or dynamic calls, or diagnostic calls, and
+every procedure it calls is always-inline and emits no calls itself; it is
+loop-free only when neither it nor any always-inline callee contains a loop;
+and its size counts a copy of each such callee at each of its call sites, so
+the leaf budget bounds what every call site of a leaf duplicates. A helper is
+therefore a leaf whether SpecConstr inlined its callees into it or the backend
+does, while looping or runtime-calling procedures remain ordinary `inlinehint`
+calls for LLVM's inliner cost model to evaluate. A procedure on a cycle of
+direct calls keeps a call however much is expanded, so it is never a leaf.
 
 Application entry procedures, identified by the backend's explicit entrypoint
 list, do not gain mandatory inlining through transitive leaf expansion. Their
@@ -3667,6 +3755,15 @@ word count and flag-byte encoding, the target pointer width and byte order, and
 zeroed unused bytes. Longer literals use the allocating runtime constructor.
 This is representation lowering of explicit LIR literal bytes; it introduces no
 ownership decisions and leaves all explicit LIR ARC statements intact.
+
+LLVM reads a string's length as a select between the small length in its last
+byte and the length word with the small-string bit cleared. The bit is already
+clear whenever the heap arm is taken, so clearing it changes no value; it
+states in the arm itself that the word's sign bit is zero. LLVM otherwise
+learns that only from the select's condition, and InstCombine then proves the
+loaded word is not undef by walking the dominator chain to the function entry
+for every checked arithmetic operation the length reaches, which is quadratic
+in a function of many such operations.
 
 The runtime encoding of values is defined once, by the structs
 and constants in `src/builtins`: `RocStr` and `RocList` field order and word
@@ -3764,6 +3861,10 @@ or return, grouping parentheses preserve it, and an `if` with an `else` or
 a `match` propagates it to its branch bodies. A return's operand also occupies
 that position. Bindings, operands of other expressions, conditions, guards,
 loops and `if` without `else` do not propagate it. Nested lambdas start their own independent result positions.
+A return in such a position is still not redundant when deleting its keyword
+would join its operand to a multiline string: the token before the keyword
+(after any redundant `return` keywords it follows) ends a multiline string
+line, and the operand starts with a multiline string, which would continue it.
 Canonicalization consumes this inventory to warn on redundant returns and to
 canonicalize each one to its operand, so a redundant `return` produces the same
 CIR, types and generated code as the program written without it; no later stage
@@ -4253,6 +4354,13 @@ advances statements one at a time, and `block_finish` performs local
 forward-reference classification, constructs the block expression, exits
 scopes, and restores saved state.
 
+Block-local forward references are keyed by name in the active parser
+inventory, not by the statement currently being lowered. Duplicate names
+select the latest inventoried slot, and leaving a block restores the outer
+slot. Similarly, capture and binder membership is relative to a frame's
+start: an enclosing frame may already contain the same pattern. Membership
+queries must not rescan the growing block or change first-use capture order.
+
 Lists, tuples, calls, method calls, tags, match branches, and other repeated
 child forms should use sequence state instead of nested calls. A sequence state
 tracks the source items, the next item index, output scratch ranges, and the
@@ -4619,7 +4727,7 @@ rank is not `Descriptor.rank`: descriptor rank is the Hindley-Milner scope level
 used to decide generalization, while union-find rank is private data-structure
 metadata. On a union, the lower structural rank redirects to the higher one; a
 tie keeps the second storage root and increments its structural rank. Path
-compression may change storage parents at any time outside a solver savepoint.
+compression may change storage parents at any time outside a probe (Probes).
 Neither operation may change the class descriptor or checked representative.
 
 Each live storage root names one descriptor whose root metadata contains the
@@ -4647,13 +4755,11 @@ last-in-first-out, so the indices a module's check produces, and the bytes
 written to its cache, stay deterministic. The free list is runtime-only: a
 loaded store starts with none, and nothing outside the store may hold a
 descriptor index across a merge, since the index may name another class once
-reused. While a savepoint is open a merge does not free its orphan, because
-rollback restores the slot that named it; the orphan waits on a pending list
-that commit frees and rollback discards. A probe may still reissue descriptors
-from the free list: those predate the probe, so the writes that reissue them
-journal like any other pre-probe write, and the probe only counts them as
-taken rather than removing them, so commit removes them and rollback forgets
-the count.
+reused. While a probe is open a merge does not free its orphan, because
+discarding the probe restores the slot that named it; the orphan waits on a
+pending list that keeping the probe frees and discarding it drops. An open probe
+sets the free list aside, so it reissues no descriptor and every class it
+creates is appended.
 
 `resolveVar` returns the checked representative and class descriptor;
 storage-root traversal is a private store operation. Consequently a checked
@@ -4661,8 +4767,8 @@ representative is not required to be a storage root slot. `is_root` on a
 resolved variable means that the queried variable is the checked
 representative, which is the only root notion checker consumers may use.
 
-Solver savepoints journal storage-parent, structural-rank, and root-metadata
-mutations and restore all three byte-for-byte. Serializing the sealed store
+The unifier's writes inside a probe journal storage-parent, structural-rank,
+and root-metadata mutations, and discarding it restores all three byte-for-byte. Serializing the sealed store
 includes both metadata stores, so loading a cached store preserves its checked
 representatives and balanced structure. A declared solver-mutating redirect
 joins whole classes through the same balanced mechanism while explicitly
@@ -4670,15 +4776,14 @@ adopting the redirect destination's descriptor and checked representative; it
 must not directly graft one storage root beneath another and recreate an
 unbounded chain.
 
-A solver savepoint runs only non-poisoning unification. Successful speculative
-relations may be committed in place, but a mismatch returns without poisoning
-either top-level operand so the savepoint owner can roll the relation back.
+A probe runs only non-poisoning unification. Successful speculative
+relations may be kept in place, but a mismatch returns without poisoning
+either top-level operand so the probe's owner can discard the relation.
 Occurrence-directed mismatch poisoning is permanent recovery against the live
-equivalence classes; running it inside a savepoint would both do work whose
+equivalence classes; running it inside a probe would both do work whose
 result must be discarded and make correctness depend on the queried
-occurrence's current representative. The commit-probe API fixes the
-non-poisoning behavior for every relation it runs, and ordinary poisoning
-unification asserts that no savepoint is active.
+occurrence's current representative. Poisoning unification asserts that no
+probe is open.
 
 A failed unification is different from a successful class union. Either
 operand can be one checked occurrence already connected to a shared binding: a
@@ -5375,7 +5480,14 @@ corrupt and is a miss.
 
 A data file a module imports is likewise hashed once, when the canonicalize
 task reads it. Its digest is the file dependency's `content_hash`, which both
-the module's source-input hash and watch mode read.
+the module's source-input hash and watch mode read. The resolved literal names
+that dependency. Storing or copying its exact bytes as a checked constant
+preserves the digest; evaluating a new value does not infer one. A stored
+image remains self-contained: its sorted file ranges name the unchanged
+bytes within it, not a file the loader must reopen. Emission can therefore
+give two different constants one immutable file backing without confusing
+their types, descriptors, or whole-image identities. Bytes that fit inline
+in a string descriptor need no backing allocation.
 
 Watch mode's file state for a readable file is the source digest of the file's
 bytes exactly as they are on disk, because that is what a refresh check can
@@ -5884,7 +5996,10 @@ debug invariant checks it against the serialized `display_module_name_idx`.
 
 The cache id does not include target ABI, pointer width, layout ids, field offsets,
 alignment decisions, backend choice, object format, code-generation options,
-post-check lowering strategy, or post-check specialization state.
+post-check lowering strategy, or post-check specialization state. The checked
+module cache files an entry under that id and the compilation's strategy
+(`coordinator.checkedEntryKey`), because the stored images in it are at the
+layouts of the strategy whose evaluator wrote them (Stored Images).
 
 Module boundaries are cache boundaries only. They must never change the final
 runtime behavior or performance of the compiled program, except for debug
@@ -5917,11 +6032,13 @@ LIR, LirImage data, object code, or executable binary output must include the lo
 strategy and every target/backend input that can change the lowered
 representation.
 
-The checked module cache stores checked Roc values only. Roc language values are
-target-independent except for pointer-sized Roc values if the language exposes
-them to compile-time evaluation. Compiler runtime representation data are not
-Roc values and must never enter `ConstStore`: runtime addresses, allocation
-identity, layout ids, runtime discriminants, field offsets, LIR proc ids,
+The checked module cache stores checked Roc values. A value that is data
+alone is stored as its image, the memory it occupies at the 64-bit layout of
+its stored type (Stored Images), so its bytes hold that layout's field
+offsets and discriminants and its pointer words hold block offsets; the
+entry is therefore filed per strategy. Beyond that, compiler runtime
+representation data must never enter `ConstStore`: runtime addresses,
+allocation identity, layout ids, LIR proc ids,
 backend symbols, object-format details, and backend state are all outside the
 checked value domain. Host interaction exists only at runtime, so host handles
 and host results cannot be compile-time values. If Roc exposes pointer-sized
@@ -5949,6 +6066,30 @@ included—plus statically-resolvable type-qualified method-call targets and
 associated values named through a local type alias (Associated Item Lookup
 Through Aliases). It is transient checking input computed from canonicalization output when
 checking starts and freed with the checker; a checked module never stores it.
+
+The walk that collects a def's name references does not enter a
+literal-only subtree. Canonicalization decides, as it adds each expression
+from its kind and its already-added children, whether the expression's whole
+subtree is literals and structural constructions (numeric, string and bytes
+literals, empty and payload-free constructions, and lists, tuples, tags and
+records without an update base built from such subtrees), and records it in
+a bit column of the node store (`NodeStore.exprIsLiteralOnly`), serialized
+with the module. Nominal constructions are never literal-only, because the
+defaults a construction omits contribute references. Such a subtree names
+no definition. Checking rewrites no node of it into a lookup, call,
+procedure or nominal construction: its in-place rewrites target lookups,
+operators, method and dispatch calls, interpolations and nominal
+constructions, and the one that can reach a literal replaces it with a
+runtime error whose evaluated operands are its own literal-only children.
+So skipping the subtree leaves every def's references unchanged, including
+when the order is computed again after strict cycles reject definitions.
+
+Top-level demand dependencies (`buildCheckedDependencyGraph`) walk every
+body without that skip. A literal that converts through a custom or
+specialized `from_numeral` or `from_quote` is a demand edge
+(`DemandAnalyzer.visitLiteralNode`), and checking decides which literals do
+only after canonicalization, inside literal-only subtrees; with no parent
+links, the checker cannot clear the bit of the subtrees that hold one.
 
 Because groups are checked in dependency order, a name reference between
 groups always points at an already-checked def. There is no re-entrant
@@ -6057,6 +6198,26 @@ function's use, would be quantified by that function while the value still
 shares it. Pinned by `src/check/test/issue_13011_test.zig`, the rank tests
 in `src/check/test/unify_test.zig`, and `test/cli/Issue13011StoreWrites.roc`.
 
+### Type Store Pools
+
+A type store keeps the variables, record fields and tags its descriptors
+hold in three pools, and while checking runs it only appends to them: no
+entry is rewritten once appended, and a discarded probe drops only what it
+appended. A range is therefore interchangeable with any other range holding
+the same entries, and ranges may be shared by several descriptors and tags.
+Two consequences keep checking from appending entries no class will hold:
+
+- An empty vars range is `Range.empty()`, which a descriptor stores as
+  `stored_empty_var_range`. Appending no variables appends nothing, not even
+  the length slot a non-empty range keeps before its start.
+- A row merge whose merged row comes out equal, entry for entry, to the own
+  row of either operand stores that operand's range instead of a copy
+  (`Unifier.storedRowEntries`). Merging two rows with the same labels gives
+  the second row's entries whenever their payloads and marks are the second's,
+  so most merges append no row. A merged row that differs from both, such as
+  one whose shared tag stops being pattern-only or whose field takes a kind
+  variable from one side and a value variable from the other, is appended.
+
 ### Descriptor Words
 
 A type store keeps each descriptor as a 16-byte row: a 32-bit word and a
@@ -6107,7 +6268,7 @@ The fold relates arguments in order, so the parameter type a rejected argument
 met already carries what earlier operands gave the function's shared
 variables. Only once a relation has been rejected, and only when the callee's
 type is an instance of a scheme, the checker asks whether the argument is
-wrong by itself: in a commit-probe it relates the argument to its parameter in
+wrong by itself: in a probe it relates the argument to its parameter in
 a fresh copy of that scheme, then relates one earlier operand (an earlier
 argument, or a method call's receiver) to the same copy. The first earlier
 operand whose relation fails there is reported with the argument as a
@@ -6191,7 +6352,14 @@ shared rank frame: members' patterns are ranked in it first, an in-group
 reference to an unannotated member unifies monomorphically with the member's
 in-flight type (call-site constraints flow into the inferred scheme), unannotated
 members' top-level lambdas stay in the frame instead of generalizing on their
-own, and the whole group generalizes at the frame's boundary. References to
+own, and the whole group generalizes at the frame's boundary. A member that
+is a value (its right-hand side is no function definition or value alias,
+Value Bindings Generalize By Expression) is weak in the group exactly as it
+would be alone: before the boundary's literal defaulting and again before it
+generalizes, every class the member's type reaches is pinned at the enclosing
+rank (`Check.keepWeakGroupMembersWeak`), so a member function sharing one of
+those classes shares it monomorphically, and the value is no polymorphic
+constant, which needs a group of its own. References to
 annotated members instantiate the pre-declared scheme, so a recursive use is
 typed like any other use; which instantiations a recursion may make is decided
 once the module's types are settled (Polymorphic Recursion). The same rule
@@ -6824,10 +6992,9 @@ recorded separately: evidence already finds them through the type.
 ### Value Bindings Generalize By Expression
 
 Adding an annotation may only make a binding's type less flexible, never more.
-Whether a binding generalizes is therefore decided by its right-hand side
-alone, never by its annotation (`Check.shouldGeneralize`,
-`Check.bindingRhsGeneralizes`); this follows Roc RFC 0010 ("Let-generalization:
-Let's not?"), except that number literals do not generalize either:
+Whether a binding generalizes is therefore decided by its right-hand side and
+its position, never by its annotation (`Check.shouldGeneralize`,
+`Check.bindingRhsGeneralizes`, `Check.topLevelConstantGeneralizes`):
 
 - A binding whose right-hand side is a function definition (a lambda, a
   closure, an annotation-only signature, a hosted lambda, or a derived method)
@@ -6836,19 +7003,32 @@ Let's not?"), except that number literals do not generalize either:
   (local, imported, or associated, as in `shorthand = FooBar.myfunc`),
   generalizes. The reference does no work, and it is exactly as polymorphic
   as the binding it names.
+- A top-level constant generalizes over every type variable of its type that
+  carries no requirement, and keeps every one that carries one weak
+  (Polymorphic Constants, below). `empty = []` and `id = mk({})` are
+  polymorphic; `five = 5` is weak, because its type carries a literal
+  conversion requirement ("weak top-level literal rejects second use at
+  different type", below).
 - Every other value binding is weak: it has one type, shared by every use.
-  This includes `empty = []`, `id = mk({})`, a number literal ("weak top-level
-  literal rejects second use at different type", below), and a conditional,
-  match, or block whose value is a lambda.
+  This includes every local value binding (`empty = []` inside a function
+  body) and a conditional, match, or block whose value is a lambda, when it is
+  local.
 
-A weak top-level value's type may keep a variable that nothing pins, like the
-item type of `empty = []`. The checker rejects such a value with
-`polymorphic_value` ("Polymorphic Value") only when that variable carries a
-static-dispatch requirement (`reportPolymorphicTopLevelValues`), as `expect
-empty == []` gives it one: nothing chooses the type the method comes from.
-Without a requirement the variable is decided (Decided Variables), and every
-use of the value is accepted, whichever function it is passed to:
-`Str.inspect(empty)` renders `[]`.
+A weak top-level value's type may keep a variable that nothing pins. The
+checker rejects such a value with `polymorphic_value` ("Polymorphic Value")
+when that variable carries a static-dispatch requirement
+(`reportPolymorphicTopLevelValues`): nothing chooses the type the method comes
+from. A binding that generalized by its right-hand side can be reported too:
+a function definition under a non-function annotation whose where clause
+constrains a variable it introduces (`f : {..a} where [a.g : a -> Str]` /
+`f = |_v| _v`) fails that annotation, and its scheme quantifies the
+constrained variable. Such a reported binding is retired (Every Rejection Is
+Explicit Recovery): its name is erroneous, so every use is a runtime error,
+and its own solved class is erroneous, so its compile-time root's type holds
+no quantified requirement. A variable without a requirement is never weak at the top level: the
+constant quantifies it, and each use instantiates it (`expect empty == []`
+compares the `expect`'s own instance, whose item type nothing else fixes, so
+it is decided; Decided Variables).
 
 An expression-position function generalizes only where its consumer
 instantiates it: a binding's right-hand side, or a stored-value construction
@@ -6874,12 +7054,18 @@ construction edge still instantiates whatever it quantifies.
 An annotation cannot make a weak binding polymorphic. An annotation on a weak
 binding that introduces a type variable, named (`a`, `_a`) or an anonymous
 `..`, claims a polymorphism the binding does not have and is rejected with
-`polymorphic_value_annotation` ("Value Is Not Polymorphic"):
+`polymorphic_value_annotation` ("Value Is Not Polymorphic"). A top-level
+constant quantifies every variable its annotation introduces, so its
+annotation is rejected exactly when it has a where clause, which gives an
+introduced variable a requirement (`Check.topLevelValueAnnotationIsRejected`):
+`items : List(a) where [a.to_str : a -> Str]` / `items = []` is rejected, and
+`empty : List(a)` / `empty = []`, `id : a -> a` / `id = mk({})` and
+`parse_left : Parser(List(U8), [Left(U64), ..], _)` are accepted. A local
+binding's annotation is rejected by the rules below:
 
-- `empty : List(a)` / `empty = []`, `id : a -> a` / `id = mk({})`,
-  `f : a -> a` / `f = if c |x| x else |x| x`, `pair : (List(a), U8)`, and a
-  local `xs : List(b)` whose `b` no enclosing annotation introduced are all
-  rejected.
+- A local `xs : List(b)` / `xs = []` whose `b` no enclosing annotation
+  introduced, a local `f : a -> a` / `f = if c |x| x else |x| x`, and a
+  local `pair : (List(a), U8)` are all rejected.
 - A type variable the annotation looks up from an enclosing annotation is not
   introduced by it: inside `f : a -> List(a)`, a local `empty : List(a)` /
   `empty = []` is accepted, because the enclosing binding quantifies `a`.
@@ -6888,11 +7074,13 @@ binding that introduces a type variable, named (`a`, `_a`) or an anonymous
 - A where clause constrains a variable the annotation introduces, so a value
   annotation with one is rejected through that variable.
 - An implicitly opened row extension (an extensionless tag union in an output
-  position, Polarity) is not written, so it is not rejected: on a value it is
-  the row the Polarity table's VALUE rows describe. An explicit
+  position, Polarity) is not written, so it is not rejected: on a local value
+  it is the row the Polarity table's VALUE rows describe. An explicit
   `..` is written. In an output position it means exactly what its absence
-  means, so on a value binding it can only ask for a quantified row; it is
-  rejected, and the report says to remove it.
+  means, so on a local value binding it can only ask for a quantified row; it
+  is rejected, and the report says to remove it. On a top-level constant, as
+  on a function's result, the implicitly opened row is quantified already,
+  and an explicit `..` there is reported as a redundant open tag union.
 
 The report never names a type the program did not write. Its headline says
 the binding "isn't defined as a function (like `|x| ...`)", which is accurate
@@ -6941,17 +7129,250 @@ Both sides are pinned in `src/check/test/value_binding_generalization_test.zig`
 and `src/check/test/issue_12016_test.zig`. Accepted: annotated syntactic
 functions used at two types, value aliases, concrete annotations, `_` holes, a
 local annotation naming only an enclosing variable, the thunk form used at two
-types, a lambda stub, and the issue 12016 program. Rejected: each annotation
-listed above, `...` and `crash` stubs (with their dedicated hint), and a
-rejected binding used at two types (a list, a function value called at two
-types, a local, and a top-level binding used from two functions), each with
-exactly one error; an unannotated weak value used at two types is an ordinary
-mismatch. Using an unannotated top-level value at two wider tag unions is not
-two types either: its uses share one row and widen it together (Value Rows:
-Uses Share One Row).
+types, a lambda stub, the issue 12016 program, and every polymorphic constant
+form (an annotated or unannotated empty list, an eta-reduced call result, a
+tuple and a record holding a type variable, a tag row read at two unions, a
+placeholder constant, and a constant mixing an unconstrained and a
+constrained variable). A top-level value in a recursive group with a
+function it reads without calling stays weak: used at two number types it
+is a mismatch, and otherwise its number defaults to `Dec`. Rejected: each
+local annotation listed above, a
+top-level annotation with a where clause, `...` and `crash` stubs in a local
+binding (with their dedicated hint), and a rejected binding used at two types
+(a list, a function value called at two types, a local, and a top-level
+binding used from two functions), each with exactly one error; an
+unannotated weak value used at two types (a local list, or a top-level number
+literal) is an ordinary mismatch.
 `test/echo/value_annotation_not_polymorphic.roc` runs a program past its
 unreached rejected bindings until it reaches one and crashes there, and
 `test/echo/issue_12016_stored_branch_lambdas.roc` runs the stored lambdas.
+
+### Polymorphic Constants
+
+A top-level constant generalizes over every type variable of its type that
+carries no requirement, whether or not it is annotated. Open tag rows and
+open record rows count as such variables. A variable that carries a
+requirement does not generalize: the constant keeps it weak, exactly as a
+weak value keeps every variable, so number literals keep one shared type. A
+local value binding is weak, including one the compiler hoists into a
+compile-time root (a hoisted constant), so a hoisted constant never
+generalizes and has one type (see below).
+
+```roc
+empty : List(_a)
+empty = []
+
+parse_left : Parser(List(U8), [Left(U64), ..], _)
+parse_left = Parser.const(|n| Left(n)).skip(Parser.Utf8.codeunit('L')).keep(Parser.Utf8.digits({}))
+
+parse_line : Parser(List(U8), [Left(U64), Right(U64)], _)
+parse_line = Parser.one_of([parse_left, parse_right])
+```
+
+`empty` is read at `List(U8)` and `List(Str)`; `parse_left`'s open output row
+is read at the closed union `parse_line` names.
+
+**What counts as a requirement.** The constant's right-hand side is a
+generalization boundary of its own (`Check.topLevelConstantGeneralizes`: a
+value definition bound to one name, in a binding group of its own, that no
+platform requirement types). Before boundary defaulting and again before the
+boundary generalizes, `Check.keepRequirementVarsWeak` pins at the enclosing
+rank every class at the boundary's rank that carries a requirement, with every
+class the requirement reaches:
+
+- a static-dispatch constraint on a flexible or rigid variable, a literal
+  conversion's among them, and a literal's undetermined type
+  (`Flex.literal`, Deferred Literal Conversion);
+- every dispatch the boundary still has waiting: the deferred
+  static-dispatch queues, a recursive dispatch judged once inference finishes
+  (`open_recursive_dispatches`), a generated codec parked for module
+  finalization (`final_codec_dispatch_constraints`), and a requirement the
+  body copied from a scheme onto a receiver it shares with an enclosing scope,
+  which waits in `instantiation_dispatchers` until that receiver is grounded;
+- the undetermined field kind of a record literal and a record literal's
+  uncommitted tail (the rule below).
+
+**A record literal's uncommitted tail and undetermined field kinds are not
+open rows.** Neither is a variable the program can write: the record has
+exactly its fields, and its tail only lets a use lift it into a nominal type
+(Uncommitted Record Tails), or a kind decide whether a field is optional. A
+polymorphic constant therefore keeps both weak, and every use shares the one
+lift and the one kind decision, as uses of a weak value do. Accepted:
+`shared = { count: 1.U64 }` read once as `c : Counter` and once as
+`shared.describe()` ("a value binding's uses share its lift",
+`uncommitted_record_tail_test.zig`), and an optional field supplied on one
+branch and omitted on the other under a `?:` annotation ("record - opt -
+conditional presence accepted (annotated)", `type_checking_integration.zig`).
+Rejected: the same `shared` read once as `Counter` and once as another
+nominal with the same backing is a mismatch ("a value binding committed by one
+use rejects another nominal"). Quantifying the tail instead would let each use
+lift the constant into a different nominal, and the record literal's one
+construction could no longer carry an omitted optional field for one use and
+not another.
+
+A pinned class is weak: it is one variable shared by every use, related to the
+program by its uses, and closed, defaulted, or reported when the module
+finishes, as a weak value's variable is. Everything else at the boundary's
+rank generalizes. Because the constant quantifies only variables that carry no
+requirement, it owns no requirement: its frame activates no scheme owner, and
+every requirement its body records belongs where a weak value's would.
+
+An annotation introducing a variable is accepted unless a where clause gives
+one of them a requirement (Value Bindings Generalize By Expression). A rigid
+annotation variable cannot acquire a requirement except through such a clause,
+because an unconstrained rigid accepts no method.
+
+Pinned on both sides by `value_binding_generalization_test.zig`,
+`let_polymorphism_integration_test.zig`, the value-row and polarity tests in
+`type_checking_integration.zig`, `issue_13011_test.zig`,
+`issue_11246_test.zig`, `test/echo/polymorphic_constant_empty.roc` and
+`test/echo/polymorphic_constant_parser.roc`.
+
+Only a binding checking generalized is a polymorphic constant: literal
+argument publication reads that decision from the binding's solved
+variable (its rank is `generalized`), never from how many variables its
+entry wrapper's type still mentions. A weak value whose type keeps a
+variable (one a platform requirement types, an unresolved requirement
+checking reported, an uncommitted record tail no use committed) is one
+value, evaluated once at its own root. An unannotated top-level value that
+always crashes binds nothing (`hoist_roots.Body.valueless_binding`): its
+valueless-binding root is the one evaluation of its right-hand side, which
+reports its `dbg`, `expect` and `crash`, so it has no instances either.
+
+**Polymorphic recursion cannot reach a constant at a growing type.** A use of
+a constant inside a generic function gives the constant's quantified
+variables types over the function's variables; nothing flows back, so a
+constant takes part in no recursion of the flow graph Polymorphic Recursion
+judges. A generic function that reaches itself at a growing type is rejected
+there whatever constants it reads, so every instance of a constant that a
+program reaches is finite in number and is reached from a closed
+instantiation.
+
+**Evaluation.** Every closed type instance at which a constant is used is
+evaluated at compile time and stored as a constant of its own, one root per
+constant and closed type, as a literal argument root is one per literal and
+closed type (Literal Arguments). The constant's own value is a literal
+requirement of its entry wrapper's scheme (`LiteralArgumentKind.constant_instance`,
+whose site names the constant's root), so the machinery that places literal
+conversions places instances: every use of the constant, a call or method
+dispatch of a polymorphic callable binding among them, is an edge
+instantiating that scheme; an edge at a closed type is a `literal_argument`
+root of the edge's module holding the instance, and an edge at an open type
+inside a generic function forwards the instance as a literal requirement of
+that function's scheme, up the call chain to the call site where the type is
+closed. A dispatch to a method bound to a polymorphic callable binding
+(`wrap = mk(empty)`) instantiates the binding's scheme where checking
+resolves the dispatch (`Check.instantiateDispatchTargetMethodVar`), which
+records that instantiation as the dispatch's scheme use; the evidence node
+carries it as its substitution, and the edge instantiates every literal
+requirement of the binding's entry wrapper at it: the binding's own value
+and every instance the binding's body forwards (`empty` at the binding's
+variable).
+Inspection's call of a `to_inspect` override is a dispatch edge too, held by
+no template: checking records the override's instance at `T -> Str`
+(Inspect Overrides), and where `T` takes no type argument that instance is
+closed, so a polymorphic binding the override is bound to has a root there.
+A use whose instance no edge names (a frame that derives its literal
+arguments from its types, a dictionary entry) reads the root of some module
+holding that constant at that closed type (`Program.constantInstance`,
+Monotype's instance index): every root of one constant at one type holds
+one value.
+
+An instance root's value is stored whatever it holds: an image for data, and
+nodes for a value holding a function. The evaluator of the compilation's own
+strategy evaluates it, as it evaluates every constant: under `.lss`, the
+Solved program. Its
+evaluation is the only place the constant's body runs: the root enters the
+frames of the schemes its edge instantiates and calls the constant's entry
+wrapper there with that frame's descriptors, dictionaries and literal
+arguments. Under `.boxy` a use reads the stored instance its edge names, and
+a forwarded use reads its own literal argument, a word of its type table
+holding an immortal callable that restores the stored instance; a value of a
+type the body does not know cannot be one table word, so the word is the
+callable, which never recomputes. The callable's code is a generated worker
+of the reading program (`WorkerKey.root_restore`, `Program.rootRestoreWorker`),
+not the root's entry wrapper: it restores the root's stored value where it
+is read, and is named by that value's content (the stored value's digest
+and its type), so every unit restoring one instance defines one procedure,
+which a link keeps once. No unit emits the wrapper of a stored instance, and
+a unit reading an instance another module holds embeds the value, so a
+module's importer-facing digest covers the stored value of each of its
+unsealed instance roots (`boxy_interface.Digests.hashStoredValues`): a
+program deriving an instance from its types reads whichever module's root
+holds it. In a compile-time program evaluating the instance, the word reads
+the root's slot instead (`WorkerKey.root_slot`). Under `.lss` a use
+reads the stored instance its edge names, or, in a compile-time program
+evaluating that instance, the instance's slot. A forwarded use inside a
+generalized local scope that a use of the scope lowers (a scheme alias, `pick
+= color` read by `dbg pick`) is named by that use's edge, outward through the
+edges of the scopes the instance is forwarded through until one names a root
+(`EvidenceChain.entered_by`): the root may be at a type that only the graph's
+sealing would fix in the reading body, as `pick : [Purple, Mauve]` read by
+nothing that closes its row. The lookup of a destructuring scheme alias,
+lowered at a use of a name it binds, is named by that use's edge
+(`BodyContext.destructured_alias_use`). A forwarded use in a specialization of
+a top-level scheme reads the instance its closed type names: the variables
+the instance is forwarded over are the scheme's, which the specialization
+fixes, and every other variable of the read's type is decided (Decided
+Variables), which checking sealed the instance's root at its one
+instantiation. The read takes that instantiation for those variables before
+it compares types (`InstGraph.specializationChoiceTypeViewForNode`), as the
+graph's relation freeze would give them; `items = match node { Leaf(_, x)
+=> [x], Empty => [] }` reads `node` at `Leaf`'s `_` payload, which no
+instance of `items` fixes. A read that finds no instance is a compiler bug,
+with one exception:
+inspection's call of a `to_inspect` override whose owner takes type arguments
+(`T(a) -> Str`) computes the binding it is bound to in place
+(`InstanceRead.open_inspect_override`). Inspection reaches the owner at
+whatever arguments the inspected value has, in generic code too, where
+`Str.inspect` carries no requirement that could forward the instance to a
+caller, so no checked edge can name the instance at a closed type. The
+binding's body computes at the call the value an instance root at that type
+would store, and a `dbg` or `expect` in it runs there too.
+No global mutable state and no adapter or re-tagging wrapper exists. Each
+instance's stored functions are built at that closed instance, so their type
+descriptors are that instance's.
+
+One evaluation of each polymorphic constant, the *canonical* one, instantiates
+every generalized variable at its row default, or the empty tag union `[]`
+(`LiteralEdge.canonical`, `LiteralArgumentRoot.canonical`). It runs in every
+compilation, `roc check` included, whether or not a use requests that
+instance (a use at that very instance shares its root), and it is the one
+evaluation that reports the constant's `dbg`, `expect` and `crash`. Every
+other instance's evaluation suppresses `dbg` and `expect` output
+(`reportsObservations`); its failure (a crash, an allocation failure) is
+reported as an ordinary compile-time failure. `roc check` and `roc build`
+report the same things. A reader with no use type (the wasm target
+configuration's) reads the canonical instance. N instances cost N
+compile-time evaluations and N copies in the binary, and an unannotated
+constant can gain instances silently; both are accepted.
+
+A use of a name a destructuring scheme alias binds (`(f, _) = Hooks.pair`,
+`{ twice } = rec`) instantiates the declaration's lookup at that use: the
+evidence pass records the quantified variables of the name's scheme beside
+the use's site substitution (`StaticDispatchPlanTable.destructured_uses`),
+and the use's edge (`LiteralEdge.use` at the use) instantiates the lookup's
+callee at the lookup's substitution with those variables at the use's
+types. The lookup itself is no edge. Boxy lowers the declaration at each use
+and reads the lookup's literal arguments from the use's edge
+(`Builder.destructured_use`); Monotype reads the instance its closed type
+names. A variable of the declaration the name does not mention, and any
+variable no scheme around an edge quantifies and that is not decided, is
+fixed by no use: the instance at such a type is a sealed root, as a literal
+there is converted at the sealed type, so every read names an instance.
+
+A constant hoisted out of a function body is never polymorphic: it is a
+local value binding, which is weak (Value Bindings Generalize By
+Expression), so every read shares its one type, its own root is its one
+value, and every read restores it.
+
+A constant whose type mentions a platform's abstract type (`[Model : model]
+for main`) has the type of the app it is paired with, which checking the
+platform does not know. Its type is closed but for those types, so its root
+is requested (`CompileTimeRoot.pairing_typed`) with a request that waits for
+the pairing (`RootRequest.requires_pairing`), and the pairing evaluates it at
+the app's types (Platform/App Composition) and stores it. Every read restores
+that value; such a constant has no other instance.
 
 ## Checked Boundary
 
@@ -7051,21 +7472,84 @@ sealed. It consists of exactly these parts:
   nothing else does.
 
 **Sealing.** Checking canonicalizes the solver store in place as its last
-write before sealing it (`types.Store.canonicalizeAndSeal`). Every slot comes
-to name its class's storage root directly; every variable a descriptor, a type
-argument or record field pool, or a nominal declaration holds becomes its
-class's checked representative; and every record and tag union row absorbs the
-rows its extension chain reaches, so a sealed row is flat and its extension is
-never itself a row. Canonicalization walks the slots once, the variable and
-field pools once, and the live descriptors once. The descriptor pass reads
-each descriptor's kind and goes further only for a function, a record or a tag
-union, the kinds that hold a variable inline: it replaces a function's return
-or a row's extension by its representative, and resolving an extension also
-tells whether the extension is itself a row, so a row that must absorb its
-chain is found and flattened in that same step. A static-dispatch constraint
+write before sealing it (`types.Store.canonicalizeAndSealReached`). Every class
+comes to be stored at its checked representative, which every other member
+names directly; every variable a descriptor, a type argument or record field
+pool, or a nominal declaration holds becomes its class's checked
+representative; and every record and tag union row a reader
+can name absorbs the rows its extension chain reaches, so such a row is flat
+and its extension is never itself a row. Canonicalization walks the slots
+once and the live descriptors once before any row is flattened. The
+descriptor pass reads each descriptor's kind and goes further only for a
+function, a record or a tag union, the kinds that hold a variable inline: it
+replaces a function's return or a row's extension by its representative, and
+resolving an extension also tells whether the extension is itself a row. Pool
+entries are not canonicalized in place: closing the gaps (below) rewrites
+each surviving entry to its representative as it moves, so an entry no class
+reaches is never canonicalized.
+
+When some row's extension is a row, sealing traces the store from its roots
+and flattens each row the trace reaches, before reading that row's children.
+The roots are every variable a reader may start from: each CIR node's own
+variable, each variable a node or a recorded checker output names besides
+(`Check.SealRoots`), and each nominal declaration's backing. Every root
+publication or a later producer reaches is one of these, so no root is added
+after sealing. A row no root reaches keeps its chain and is never read: the
+solver's superseded row parts, such as the tails an inferred union outgrew,
+cost nothing to seal. Reading a sealed row whose extension is a row is a
+compiler bug, asserted in debug builds. When no row's extension is a row,
+there is nothing to flatten and no trace runs. A static-dispatch constraint
 keeps the function variable checking recorded for it, because that variable
-identifies the constraint; a reader resolves it with one slot read. The
-checked type id of a source type is its checked representative's bit pattern,
+identifies the constraint; a reader resolves it with one slot read.
+
+Canonicalization then closes the gaps the store's dead entries leave. The
+sealed store is the same store with its gaps closed, not a second
+representation. Every class survives, stored at its checked representative:
+the slot pass makes the representative's slot hold the descriptor and every
+other member's slot name the representative. A variable survives when
+canonicalization made it (every variable below the count the store held when
+checking began, which covers every CIR node's variable), when it is a
+class's representative, when a holder outside the store names it, or when a
+surviving static-dispatch constraint or interpolation row names it as its
+own variable. Every variable the store's descriptors, pools and nominal
+declarations hold is a representative, so this is complete. Every other
+variable dies: a merged-away member nothing names. A pool or identity row
+survives when a surviving descriptor names it, directly, through a tag's
+argument range or through a constraint's numeral and interpolation rows, or
+when a nominal declaration's formals name it. A constraint row also survives
+when a holder names its index, or when a holder names its function variable,
+because a reader finds a constraint by the function variable checking
+recorded at its dispatch site. A derived-map selection survives with its
+class.
+
+Every column keeps its survivors in their original order and slides each down
+to its rank: the number of survivors before it, read from the column's
+liveness bit set as a running count per mask word plus a population count
+within the word. No translation table is built, a survivor only ever moves
+down, so each column closes in place in one forward pass, a range shared by
+two descriptors stays shared, and anything sorted by index stays sorted.
+Variables below the canonical count keep their numbers. Representatives are
+marked in the slot and descriptor passes above; the pool and identity rows
+are marked by one more pass over the live descriptors once flattening has
+made every row final, and one pass over the constraint pool keeps the rows
+holders reach by function variable. Closing then
+walks each column once: the pools first, rewriting their variables to
+representatives and renumbering them as they move, then the slots, which
+name only representatives and so are renumbered without reading one another,
+then the descriptors.
+
+The holders outside the store are exactly what checking recorded before
+sealing: the `ModuleEnv` side tables and CIR node payloads that name a
+variable or a constraint index (`ModuleEnv.visitSealHolders`) and the
+checking problems (`problem.Store.visitSealHolders`). A holder keeps the
+variable it recorded, representative or not, since several holders identify
+a relation by its raw variable; checking hands each one to sealing once to
+keep it alive and once to renumber it. Snapshots name variables only as keys
+of their own presentation stores and are not holders. Everything published
+after sealing (`CheckedTypeStore`, `sealed_var_facts`, type keys) is sized
+and numbered by the sealed store.
+
+The checked type id of a source type is its checked representative's bit pattern,
 so a rendered payload's children
 alias the store's own variable pools and every reader receives
 representatives. Five columns beside the module's synthesized-type store
@@ -7088,7 +7572,14 @@ These buffers are reset to empty owners so later destruction is safe. The
 solved columns, nominal declarations, derived-map selections, stable variable
 ids, and borrowed slices into the solved pools remain owned by the sealed
 store until its last consumer is done. No serialized layout changes at this
-boundary, and releasing checker buffers neither allocates nor walks types.
+boundary, and releasing checker buffers walks no types.
+
+Once the gaps have closed, sealing moves every column into storage that
+holds exactly its entries: an allocated column is reallocated to its length
+and a reservation returns its unused tail ("Table Storage Lifecycles"). When
+checking finishes a module it does the same for the module's CIR node store,
+string literal bytes and side lists (`ModuleEnv.releaseUnusedCapacity`), so
+no finished module keeps growth room alive for the rest of the build.
 
 There is no second representation of any of this. No pass copies types,
 bodies, templates, names, plans or roots into another table after checking.
@@ -7123,7 +7614,10 @@ checked procedure templates for promoted callables. It does not store
 post-check representation data. In particular, the checked module does not
 contain runtime type payloads, value conversion plans, callable-set
 descriptors, boxy `TypeDesc` data, boxy dictionaries, erased callable ABI
-decisions, layout ids, runtime tag discriminants, or backend encodings.
+decisions, layout ids, or backend encodings. A stored image's bytes are the
+value at the 64-bit layout of its stored type, so they hold that layout's
+field offsets and discriminants (Stored Images); nothing else in the checked
+module does.
 
 The method registry is a view over the checked module: each retained method's
 callable type is the solver variable of its definition. Derived declarations
@@ -7238,7 +7732,8 @@ checking. When checking completes (`checkFileInternal`, after
 the dispatch relation merges and `finalizeLiteralDispatchResolutions`),
 the checker records, in the module's own check task, every node that is
 erroneous in its own right (`ModuleEnv.erroneous_nodes`,
-`Check.recordErroneousNodes`): a runtime error node; an expression or
+`Check.recordErroneousNodes`), other than a runtime error node, which is
+erroneous by its kind alone: an expression or
 pattern whose type reaches erroneous content (a top-level definition's
 pattern is read at the definition's type); a call whose function constraint
 type, or an interpolation whose assembler type, reaches erroneous content; a
@@ -7256,12 +7751,13 @@ after checking, are on-demand analyses of the sealed module
   checked error or unreachable, propagated through evaluation order), inspect
   elision, and the state merges and loop mutations Monotype threads through
   control flow;
-- per module: whether an expression contains a diagnostic error (its own
-  `erroneous_nodes` entry, any child's, a dispatch total resolution rejected,
-  and, when a dispatch was rejected, a resolved local constant reference to
-  an erroneous value; the constant-following part crosses definitions, so it
-  is one slot for the module), and which templates and nested procedure sites
-  are single-source calls.
+- per module: which templates and nested procedure sites are single-source
+  calls.
+
+Publication alone asks whether an expression contains a diagnostic error (its
+own `erroneous_nodes` entry, a runtime error, a retired expression, or any
+child's), and only
+before it seals template references; see "Static Dispatch In Monotype".
 
 There is no propagation pass over finished bodies during checking or
 checked module assembly, and no analysis result is serialized.
@@ -7284,6 +7780,9 @@ type is created the first time something asks for it, through the module's
 slot for that request ("On-Demand Analyses And Write-Once Slots"), and lives
 as long as the module. A type id names either a solver variable of a module or
 an entry of its synthesized-type store; readers never need to know which.
+Publication ends by moving the store's columns, and those of the module's
+published tables, into allocations that hold exactly their entries; a column
+that a later request grows regrows from its length.
 
 Ids are not interned across solver classes: two solver variables whose types
 are equal keep two ids, and creating a synthesized type computes no key, so
@@ -7295,8 +7794,11 @@ consumer that needs one entry per type asks the module's view for the one id
 its key index holds for the type's key (`canonicalId`) or compares two ids
 with `sameType`. A type that reaches an identity variable is identified by
 its id alone, because its key names its variables only by position. Whether
-a type reaches an identity variable is found by walking the types it reaches,
-never through its key.
+a type reaches an identity variable is stored with the type, never read
+through its key: publication marks it on each source type when it first
+reaches that type (`SealedVarFacts.identity_variables`), and a synthesized
+type settles it from its children once its payload is filled
+(`CheckedTypeRoot.identity`).
 
 A synthesized type's key is computed on first demand through its own key
 slot, like a source type's. A synthesized function type records that its key
@@ -7379,7 +7881,10 @@ its variables, equal across modules for equal types, and stable across
 compilations. Keys exist because procedure identities, evidence digests,
 generated-codec content digests and the constant store need an identity with
 exactly those properties. A key is computed on first demand for one root,
-through that root's key slot, and never eagerly for a whole module.
+through that root's key slot, and never eagerly for a whole module. A
+synthesized-type store keeps its key slots in pages of 64 behind a
+write-once page directory, so a page is allocated only when a key of one of
+its roots is first requested.
 In-workspace memos that only need "the same type within this program" use
 in-workspace structural identity, not keys.
 
@@ -7470,8 +7975,8 @@ cache entry stores one: a cache hit recomputes each result on its first demand.
   strongly connected component of the module's call graph, never per root.
 - Per-module slots: the key index (one over source types, one over
   synthesized types), interface capabilities, the method registry view,
-  provided exports, the nodes whose dispatch plan cannot run, diagnostic
-  errors, and single-source calls.
+  provided exports, the nodes whose dispatch plan cannot run, and
+  single-source calls.
 
 A slot (`collections.OnceSlot`) is a state word with three states: empty,
 claimed and done; a claimed word also records whether a consumer is parked on
@@ -7535,6 +8040,13 @@ scan the native mapping. A concurrent snapshot can count a successful result
 before its slot reaches `done`; quiescent counts equal completed keys. No key
 storage, diagnostic counter or derived result is serialized.
 
+A module's key writers (the source-key writer and the synthesized-key writer)
+keep the descriptions, classes and keys of every type they have digested, so
+later requests share that work. Publication ends by freeing both writers
+(`releaseWriter`): the slots keep every key it computed, and a request made
+after publication starts a fresh writer under the same lock. The writers'
+descriptions therefore never outlive publication alongside the module.
+
 There is no scheduling edge between modules. A module's analyses are never
 ordered after its importers, nothing waits for demand to flow top-down, and
 the read path takes no lock.
@@ -7591,6 +8103,22 @@ of a node's shape costs what reading the node costs:
   declaration bits (a top-level definition's pattern, a rejected method
   declaration, a promoted procedure's pattern, a recursive value
   declaration and its binders, a scheme-alias binder, a field default).
+  While it visits each reached node it also lists, by kind, the nodes
+  publication looks for: calls, statically dispatched expressions, value
+  lookups, binding statements, lambdas and closures, and whether a runtime
+  error node is reached. Publication's retired-call, dispatch-plan,
+  dispatch-constraint, dispatch-type-root, resolved-reference,
+  local-pattern-role and callable-derived-scheme passes read those lists
+  instead of scanning every node of the module.
+  The index also records each reached node's parent and, bottom up as it
+  finishes each unit, which expressions have a subtree made only of
+  literals and constructions (`ModuleIndex.inertExprs`). Template
+  reference collection and nested procedure site collection skip such a
+  subtree whole, after clearing from that set every subtree holding a
+  literal with a conversion plan or an expression where the walk records
+  something of its own (a generalized local scope, a nested function use,
+  a callable-derived scheme): nothing in what is skipped would be
+  recorded, so every collected list keeps its contents and order.
   The analyses themselves are computed on first demand. A unit's analyses
   keep their memos in dense arrays indexed by position in the unit and
   touch each node of the unit once per analysis; divergence is decided for
@@ -7926,7 +8454,11 @@ right-hand side can be stored. After the pattern checks successfully, the
 checker selects one pattern-extraction root for each binder, carrying the shared
 right-hand side and complete scrutinee pattern. Those roots are emitted in
 dependency-first order and later lookups resolve through the selected binder,
-never as runtime-local pattern references.
+never as runtime-local pattern references. A top-level destructure whose
+pattern binds nothing (`Pair(_, _) = value`) has no extraction root, so when
+exhaustiveness leaves it for compile-time evaluation the checker selects a
+validation-only root for it instead (below): its demand, like a runtime
+destructure's, does not depend on whether the pattern contains a binder.
 
 These top-level extraction roots are required binding definitions, not optional
 runtime-body hoists. Post-solve pruning must retain every well-checked top-level
@@ -7969,6 +8501,19 @@ code can reach is decided statically even when it was classified for empirical
 validation, because runtime code can arrive there with any value of its type.
 Empirical validation decides only the sites that compile-time evaluation alone
 reaches.
+
+One site can be evaluated by more than one root. Every pattern root of a
+top-level destructure matches the shared right-hand side against the complete
+pattern, so a site the first of them replaces is evaluated by each: checked
+publication names all of them in the site's `compile_time_replaced_by_roots`
+policy, the first being the root that replaces the site's source occurrence,
+and any of them may decide it. Every instance root of a polymorphic constant
+runs the constant's body. (A function's sites are checked as runtime code, so
+checking reports a missing case there statically, and a root reaching it
+crashes.) The first failure reports the site's diagnostic; it stays pending,
+marked reported, so each later root's identical failure matches it and
+reports nothing more (`appendCompileTimeExhaustivenessProblem`). Pinned by
+`src/compile/test/shared_exhaustiveness_site_test.zig`.
 
 A requested callable binding root replaces its source occurrence too: runtime
 code reads the root's completed callable instead of computing it, so the
@@ -9355,6 +9900,11 @@ placeholder whose instantiated callable is valid. Its arguments consume
 its message's `Str` demand the same way: an erroneous message retires the
 crash, and a message whose own type is not `Str` is rejected by an owned
 relation that retires the crash while the message keeps its solved type.
+A `dbg` inspects its operand's value, so an erroneous operand retires a `dbg`
+expression the same way, and rejects a `dbg` statement exactly as an
+expression statement over an erroneous value is rejected: either becomes the
+evaluation of the operand's runtime error, and no lowering inspects a value of
+the erroneous type.
 A record field access and a tuple access consume their receiver the same way.
 An erroneous receiver retires the access before the access relates a row or a
 tuple shape to it, so the access never takes an error-free type from a field
@@ -9387,7 +9937,7 @@ order up to and including the first erroneous one: a call's callee then its
 arguments, a method call's receiver then its arguments, a binary operator's
 two operands, an interpolation's parts, a tuple's, list's, or tag's items, a
 record's update base then its fields in source order, a field or tuple
-access's receiver, and a `for` loop's iterable. The erroneous-value sweep records that sequence as the runtime
+access's receiver, a `dbg`'s operand, and a `for` loop's iterable. The erroneous-value sweep records that sequence as the runtime
 error's `evaluated` operands (`CIR.Expr.e_runtime_error.evaluated`, checked
 `CheckedRuntimeError.evaluated`) and keeps those operands' subtrees live;
 only the operands after the erroneous one are invalidated. An operand whose
@@ -10866,6 +11416,8 @@ checked modules
   -> TRMC, join scalarization, box reuse, return-slot rewriting
   -> optional tag reachability
   -> reachable-procedure pruning
+  -> optional pre-ARC scoped GVN / value numbering
+  -> optional PureTotal single-arm sinking
   -> ARC insertion
   -> backend, interpreter, or LirImage
 ```
@@ -11068,7 +11620,20 @@ single-use bodies stay inlined, which keeps a recursion through a lambda a
 self-call; a cycle with no wrapper, including one among the single-use bodies
 a first pass kept, leaves every member a procedure. The components depend on the
 call graph alone, never on the order a program numbers its functions in, so
-every program that contains a procedure makes the same decisions inside it. The
+every program that contains a procedure makes the same decisions inside it.
+Under `.wrappers`, whole-program single-use inlining is also bounded bottom-up
+over the acyclic single-use call-owner forest (`boundSingleUseExpansion`) so
+calling many distinct single-use monomorphizations from one caller cannot
+collapse them into one unbounded mega-procedure. Each function's size is its
+lifted expression count, counting `.static_data_candidate` and `.comptime_value`
+reads as one expression so cache restoration never changes the count. Following
+single-call wrapper owners outward to the enclosing single-use or non-inlined
+procedure, any single-use child whose expanded size exceeds `200` expressions
+remains a procedure, and any caller whose own size plus remaining single-use
+children exceeds `512` expressions demotes its remaining single-use children in
+descending expanded-size tie-groups until within `512`. Because every tie-group
+is demoted together, the bound depends only on body sizes and the call-owner
+graph, never on function numbering order. Wrappers are unaffected. The
 analyzer records the complete decision before LIR generation; direct
 Solved-to-LIR lowering only substitutes arguments and dumbly lowers a selected
 body at its unique call site. An argument that is a plain read of a caller
@@ -11155,6 +11720,69 @@ child tag-reachability data into a recursively unfolded tree:
 an iterator successor can change a tag nested below both a step payload and the
 loop-carried state record, while recursive values and shared constructor DAGs
 must keep analysis state bounded by the finite LIR graph.
+
+Optional pre-ARC scoped GVN (`src/lir/scoped_gvn.zig`) runs under `--opt=speed`
+and `--opt=size` after `ReachableProcs` and before `SinkPure`, `ErasedOwner`,
+and ARC insertion. Over each rewritable non-static-initializer procedure's exact
+structural DAG dominator tree (built in `O((V + E) log V)` with binary-lifting
+LCA), it runs an iterative pre-order walk with scoped undo trails performing
+five deterministic rewrites on single-definition non-dynamic SSA locals
+(`def_count == 1`, not a `join` parameter, not a `store_struct`/`store_tag`
+destination, and `local.dyn == null and local.product == .none`):
+1. copy propagation (`assign_ref(.local)` with matching layout and `extra == .none`);
+2. scoped value numbering for unguarded non-refcounted literals, structs, tags,
+   pure total non-mutating non-refcount-observing low-levels (backed by
+   `base.LowLevel.totality()`, `mutatesMemory()`, and `observesRefcount()`,
+   excluding `box_unbox`), and `assign_ref` field/payload reads (`extra == .none`),
+   preserving ARC static uniqueness on refcounted containers;
+3. struct-field and tag discriminant/payload beta-reduction;
+4. constant and branch-dominance `switch_stmt` folding (`continuation == null`);
+5. single-jump non-loop `join` inlining (converting each param's sole
+   `set_local(.initialize_join_param)` to `assign_ref(.local)`), uniform
+   `join`-parameter collapse, and worklist dead pure-definition / unreachable
+   `join` / dead `join`-parameter elimination (pinning guarded `static_data`
+   reads, `Local.dyn.?.desc`, `ProductShape.descriptors`, `JoinExtra`,
+   `switch_initialized_payload.payload`, and hidden ABI parameters).
+Follow-up rounds repeat strictly when a switch folds, a single-jump join is
+inlined, or a uniform join parameter collapses, guaranteeing finite monotonic
+termination with zero heuristic caps.
+
+Optional `PureTotal` single-arm sinking (`src/lir/pure_total.zig` and
+`src/lir/sink_pure.zig`) runs in optimized builds (`--opt=speed` and
+`--opt=size`) after `ScopedGvn` and before `ErasedOwner` and ARC.
+`PureTotal` derives primitive totality from `base.LowLevel.totality()` (the
+single source of truth in `src/base/LowLevel.zig`'s `OpInfo` table, defaulting
+to `.partial` and separating layout-dependent `.total_non_dec` ops that crash
+on `Dec` while excluding all crashing, precondition-bearing, and mutating ops)
+and computes an exact bottom-up summary of acyclic, non-trapping, non-hosted,
+Roc-ABI procedures free of observable side effects or guarded compile-time
+reads via Kahn's topological sort in `O(procs + stmts + calls)` time.
+`SinkPure` skips procedures without `ProcShapes.switch_stmt` (verifying the
+superset property in Debug builds), builds each eligible procedure's exact
+structural DAG dominator tree in `O((V + E) log V)` time with binary-lifting
+LCA, and processes each `switch_stmt` once in reverse topological
+order—relinking any single-entry `PureTotal` statement chain preceding a
+`switch_stmt` directly to the entry of the one exclusive switch arm
+(`pred_count == 1`) that dominates all of its reads, while synchronizing
+`LirProcSpec.join_points` when sinking from a `join.body`. Backward chain
+collection steps across a `join` only from `join.remainder` (never `join.body`),
+which is a 1-to-1 fallthrough edge that no `jump` can target, preserving exact
+loop nesting depth even for merge joins inside outer loops, shared `jump` loops,
+and mutually recursive joins. It never sinks across joins with non-empty
+`JoinExtra` (`retained`, `maybe_uninitialized_*`), `.dyn` statements (with
+`.boxy` `Local.dyn.?.desc` and `ProductShape.descriptors` additionally pinned
+at entry so they never sink past `frame_alloc` or ARC product dismantling),
+writes to dynamic `.boxy` locals (`Local.dyn != null`, which overwrite frame
+buffers potentially aliased by `.view` locals), RC statements (`incref`,
+`decref`, `decref_if_initialized`, `free`), refcount-observing primitives
+(`LowLevel.observesRefcount()`, such as `list_owned_unique`,
+`list_slack_unique`, and `list_map_can_reuse`, so moving a consumer cannot
+shift ARC `incref` placement past a uniqueness check), memory mutations
+(`store_struct`, `store_tag`, non-`PureTotal`/special `assign_call`,
+`assign_call_erased`, or `LowLevel.mutatesMemory()`), or writes to its
+operands, and allocates zero new LIR statements or locals. Moving conditionally
+used allocations inside the cold arm before ARC lets ARC confine both the
+allocation and its RC traffic to that arm.
 
 `SolvedLirLower` computes the logical Lambda Mono callable, capture, procedure,
 and function-free type decisions while directly consuming Lambda Solved syntax.
@@ -11502,7 +12130,9 @@ when the copied body pays for itself. Three kinds of call always qualify: a
 wrapper whose body does less work than its
 call (the definition solved inline analysis uses, shared in `wrapper_body.zig`),
 that lies on no cycle of direct calls, where inlining it would only unroll the
-recursion, and that passes none of its own calls a value it builds itself where
+recursion, that is not a layout-resolved Builtin wrapper (`list_map_can_reuse`,
+`list_item_size_at_most`), which stays a direct call until LIR lowering folds
+its `match`, and that passes none of its own calls a value it builds itself where
 the callee consumes it; a call whose captures the context substituted,
 which cannot stay residual; and, in a callable worker's body, a call whose
 callee builds the worker's source function (below). A body like `|msg| for_each!(msg, Stdout.line!)`
@@ -11515,13 +12145,26 @@ and meets a consumer that gains from it on the other side:
 - a known part of an argument or capture reaches a `match` on a known tag, a
   call of a known callable, or a loop entered with a known tag or callable,
   inside the callee's extent, or through the callee's result in the caller's
+  continuation. Outside a loop or callable worker, when no result or capture
+  crosses, the callee's return type holds neither a tag union nor a function
+  (`typeHoldsTagOrFunction`), and every crossing argument is consumed inside
+  the callee through a parameter tracked by call-pattern specialization
+  (`used_args`, which tracks `field_access`, `tuple_access`, `match_`, `loop_`,
+  and direct-call argument propagation), the call stays residual so
+  `stepCallProc` specializes it into an out-of-line call-pattern worker rather
+  than merging the callee's body and loops into the caller; a callee whose
+  return type can hold a tag union or function still inlines so any tag or
+  callable derived from its known arguments remains visible in the caller's
   continuation;
 - a part of the result that the callee constructs on every path that returns
   (or passes through from an argument or capture the clone knows) reaches a
-  `match`, a call, a loop entry with a tag or callable, or a field or item
-  read in the caller's continuation. A projected result is read without
-  building the aggregate. A projected argument gains nothing from inlining,
-  since the call-pattern worker already takes a known argument apart.
+  `match`, a call, or a loop entry with a tag or callable in the caller's
+  continuation. A projected argument gains nothing from inlining, since the
+  call-pattern worker already takes a known argument apart, and a projected
+  record or tuple result gains nothing from inlining by itself either: records
+  and tuples are flat value types whose fields the caller reads without heap
+  allocation, while the walk still descends through projected fields to any
+  `match`, call, or loop entry on a known tag or callable inside them.
   Returning a result, or storing it in a constructor, is not such a use: the
   callee already builds it where the caller receives it, and a result the
   caller returns is read by whatever reads the caller's result.
@@ -11884,7 +12527,9 @@ body still sees the shape; and a join with exactly one jump site is inlined only
 when its body is closed under lexical loop control. A body containing a `break`
 or `continue` for an enclosing loop retains the typed join, because moving that
 body beneath a different loop would retarget the transfer. Otherwise its body
-is cloned directly at the site against the site's full symbolic values.
+is cloned directly at the site against the site's full symbolic values, whose
+strict parts are bound there first: the body can use a binder any number of
+times, and each part still runs once, before it.
 
 Case-of-case distribution follows the same rule by counting, before it clones
 anything, how many inner leaves select each outer arm from the arm values
@@ -12065,60 +12710,24 @@ have zero runtime list allocation in a size cart even though the eval allocation
 harness, which does not perform final constant hoisting, observes one base-list
 allocation.
 
-Strings and flat scalar or fixed-product lists use one shared content-interned blob store.
-`List(U8)` therefore has the same constant-storage cost as a `Str` containing
-the same bytes, and equal string/list contents reuse one blob. A packed list
-view records its scalar encoding or fixed-product width and item count separately
-from its byte view. Fixed products are records, tuples, and nominal wrappers
-composed entirely of scalars, discriminant-only tag unions and zero-sized
-products; a list of a discriminant-only tag union is a list of such products
-with one leaf. A tag union is discriminant-only when its const plan's
-payloads are all fixed products and its committed layout is its
-discriminant alone on every target (`PackedData.Plan.discriminantOnly`):
-every payload is zero-sized, as `{}`, a record or tuple of zero-sized
-fields, a union of one tag, or a nominal wrapping one is, so `Bool`, `[A,
-B]` and `[A({}), B]` are, and `[A(U8), B]` is not. Their existing checked
-types define checked field order; bytes concatenate leaves in that order
-without host padding. A discriminant-only union's leaf is as wide as its
-discriminant (one byte up to 256 tags, two up to 65536) and holds the index
-of the item's tag among its union's tags in byte-wise name order, which is
-the order that assigns discriminants, so it is the discriminant's
-little-endian bytes and every reader lays it out as it lays out a scalar;
-the payloads have no bytes to store or restore, and a union of one tag is
-zero-sized and has no leaf. The tag a leaf holds is read through the
-checked type, as a scalar's bits are, and a value's reads share its type,
-tags included (Value Rows: Uses Share One Row). Lists containing other value shapes retain explicit
-child nodes so their graph edges and sharing stay visible. A restored list of
-such values that is data alone is a stored list (see "Compile-Time Evaluation
-And Static Storage"), which no stage represents item by item.
+A stored value that is data alone is an image (Stored Images), whatever it
+holds: a list of scalars or products is one block holding its items as the
+evaluation's memory held them, at the 64-bit layout, with every F32 or F64
+NaN Roc's one quiet NaN. A value-form literal (a string, or a file imported
+as bytes) is data alone, so its root is stored as its image, whose allocation
+holds a copy of the literal's bytes: an image is one block, which a read
+copies whole and a digest covers whole, so its bytes are the image's own. A
+list holding a function is stored as nodes, its items one node each; a
+restored list of values that is data alone is a stored list (see
+"Compile-Time Evaluation And Static Storage"), which no stage represents item
+by item.
 
 Constant writing and target lowering compile a field-copy plan once per explicit
 representation. Plans use committed layout field indexes and offsets, preserve
 stored scalar bits, and initialize target padding. Compatible contiguous
 regions use bulk copies.
 
-The constant store writer stores an evaluated list of scalars or fixed
-products with one decision per list, never one per item. A packed item is its
-leaves' little-endian bits, except that every F32 or F64 NaN is Roc's one
-quiet NaN whatever bits the evaluation produced, as a stored scalar's is. A
-discriminant is little-endian in memory on every host. On a
-little-endian host an integer, `Dec` or vector list's memory, and a product
-list's memory when its layout has no padding and no float leaf (a list of
-`Bool`s or of other discriminant-only tag unions among them), already is that
-encoding and is stored as it is. A float list is copied in one vectorized pass
-that replaces NaN lanes, and a product list with float leaves is copied by its
-plan's regions and then has each float leaf's NaN replaced. A big-endian host
-packs each item on its own. A value-form list of numerals that reads no
-constant encodes its numerals at the item type, decided once for the list,
-into the memory a list of them occupies, and packs that memory as an
-evaluated list's. A value-form list of products writes each item's leaves,
-a discriminant-only tag union as the discriminant of the variant its plan
-names, into
-the memory the list occupies and packs that memory as an evaluated list's, so
-a literal list and an evaluated one store the same bytes. Debug builds check a
-bulk-stored scalar list, and every tag leaf of a packed product
-list, against storing each item on its own, and check every tag leaf a
-packing plan encodes or decodes names one of its union's tags. Packed data remains a literal through specialization;
+A packed list literal (below) remains a literal through specialization;
 list length must not create per-item LIR statements, including in static
 initializers. Literal backings are shared by explicit owner-relative identity
 through IR stages. Boxy consumes its committed layout without unrolling the
@@ -12129,6 +12738,16 @@ alignment required by every view. Each view offset must also satisfy its own
 item alignment. Static-data materialization aligns the backing to that
 maximum while keeping the Roc list length and capacity in items rather than
 bytes.
+
+Workers may give equal literal bytes different store offsets. When assigning
+runtime addresses, equal bytes share one backing at the maximum alignment of
+all their entries. Neither the emitted constants nor their alignment depend
+on how many workers lowered the program.
+
+String literals and unchanged `U8` literal views known during Solved-LIR
+preparation refer to the coordinator's backing. A worker copies the view, not
+the asset bytes. Packed products that need decoding or realignment still get
+the backing required by their committed layout, not the file's identity.
 
 Monotype lowering also packs source lists whose items are all checked builtin
 numeric literals, before constructing per-item IR. It consumes the checked
@@ -12242,6 +12861,99 @@ under—an unreasoned redirect does not compile, and adding a caller means
 adding or citing a member, which is greppable and reviewable. A new
 probe-then-mutate rewrite requires a declared rule in this document first;
 "it makes a test pass" is not a rule.
+
+### Probes
+
+A site that must relate two types to learn whether they relate, and keep
+the relation only when they do, probes the unifier (`Check.beginProbe`,
+`probeRelate`, `probeKeep`, `probeYes`/`probeNo`, and `unifyIfRelates` for
+a site that keeps or drops one relation as it stands). Probes never nest: a
+probe begins only when none is open, which debug builds assert.
+
+Only the unifier runs inside a probe. A site prepares what it relates by
+appending only (fresh variables, a copy of an expected shape, a function
+over a lambda's parameters) after the probe begins and before the unifier
+runs, so discarding the probe drops it with everything else appended. What
+a relation leaves for the checker (fresh variables to rank and give
+regions, deferred dispatch constraints, literals it determined, defaults it
+absorbed) stays in the unifier's scratch until the site keeps the relation
+(`probeKeep`), and the literals and defaults are settled only once the
+probe is kept (`probeYes`), exactly as after a direct relation
+(`finishUnify`). A site that reads the tentative result before deciding
+reads it through non-compressing resolves. A relation inside a probe
+records no problem and poisons nothing.
+
+There is one unifier, and the type store has two families of in-place
+writes. The unifier's writes (`Store.unifierUnion` and the other `unifier*`
+functions, and the store internals they reach) compare the entry's index
+with the open probe's baseline, and when the entry predates the probe
+journal its old value before writing it. The baselines are the slot and
+descriptor counts when the probe began, and 0 while no probe is open, so
+outside a probe the one comparison never holds. Every other write is plain:
+it compares and journals nothing. That only the unifier overwrites an entry
+that predates an open probe is a compiler invariant: debug builds assert
+that a plain write reaches only entries the probe appended, and that a
+unifier write while a probe is open comes from the running unifier
+(`Store.enterUnifier`). The unifier compresses a storage path only when the
+slot baseline is 0, so no compression happens inside a probe.
+
+The journal is one undo log of tagged entries: a slot, descriptor, root or
+union rank, and the insertion, removal or replacement of a derived map plan
+row or tag tail closing row. Discarding the probe first drops the plan and
+closing rows of classes the probe created, which sort after every older
+class, and then replays the log strictly backwards. What a probe remembers
+when it begins (`ProbeMark`) is the lengths of the lists the unifier can
+grow: variables, record fields, tags, interpolation parts and metadata
+(which a nominal backing the unifier opens, or a deferred requirement
+callable it links, can copy), numeral facts, static dispatch constraints,
+folded dispatch relations and pattern-only tag copies. The baselines are
+the slot and descriptor counts, and the log needs no length, since it is
+empty whenever a probe begins. While the probe is open the type store's
+free list is set aside, so every class created is appended, and the
+descriptors the relation's merges orphan wait until the probe ends.
+
+Kept, the probe's writes stand and the orphaned descriptors are freed;
+discarded, every journaled entry is restored, everything appended is
+dropped, and the free list is put back, so the store is as it was; what
+the unifier's scratch holds about the relation's mismatch stays for the
+site's report. The one piece of checker code the unifier runs is the
+deferred requirement callable link (Deferred requirement callables): its
+redirect is one of the unifier's writes, the use it links is recorded, and
+a discarded probe unlinks it and drops the regions of the copies it made; a
+kept probe registers the copies.
+
+A relation inside a probe that meets a row repeating a label stops there.
+When that row predates the probe, the probe is discarded and the row is
+normalized (Row Union Normalization), which reports the row's conflict when
+it has one. A site whose probe holds one relation, or that relates first
+and then reads, probes again; a site whose probe holds several relations
+treats the probe as failed.
+
+Five sites instantiate schemes inside their probe (an inspect override's
+instance, a flexible constraint's default method, a rejected call's fresh
+function type, an interpolation part's method, the constructor an owned tag
+lifts into). Such a probe (`InstantiatingProbe`) also holds the lengths of
+the checker lists instantiation grows (`InstantiationMark`: scheme uses,
+dispatchers, open literals and the like) and truncates them when
+discarded, and sets the probe flags (`probe_depth`, `commit_probe_active`)
+while it is open, because what instantiation and the dispatch passes do
+depends on running inside a probe: an instantiation inside one journals
+the ambiguity candidates it flips so a discarded probe resets them
+(`recordAmbiguityCandidate`), registers no use for whole-use replay and
+defers no requirement callable (`instantiateVarHelpFromScheme`), and the
+literals its kept relations determine wait for the next dispatch pass
+(`settlePendingLiteralsAt`). Moving that instantiation out of the probe
+would change those decisions, so these sites keep the wide probe.
+
+The invariants that make a probe safe are compiler invariants, asserted in
+debug builds: probes never nest; while one is open, no plain write and no
+compressing resolve reaches an entry that predates it, and every unifier
+write comes from the unifier; and a discarded probe leaves every other
+checker list as long as it was when the probe began. The module test "a
+probe relates random small type pairs as a direct relation does, and a
+discarded probe changes nothing" pins that a kept probe solves the same
+types as a direct relation and a discarded one restores the store byte for
+byte.
 
 ### Concrete Builtin Numeral Introduction
 
@@ -12418,7 +13130,7 @@ constraints and off-root scheme requirements. Every omitted requirement remains
 on its source type and is enforced by the ordinary enclosing relation and the
 actual stored-value instantiation. Shape copies never enter literal, dispatch,
 ambiguity, or evidence worklists. The copy and its projected relation belong to
-one commit-probe, so a rejected aggregate relation retains neither the copy nor any
+one probe, so a rejected aggregate relation retains neither the copy nor any
 partial unification. Rejection is diagnosed by the owning full-shape relation.
 
 Record constructions retain the complete accepted projected row, not just
@@ -12456,7 +13168,7 @@ slots are copied together with one substitution map, preserving repeated-variabl
 equalities. Omitted variants remain authoritative in the enclosing full
 relation, and no declaration-template cell is exposed to mutation. Missing
 tags, arity disagreement, or erroneous context establish no slot copy. The
-selected copy and projected relations share one commit-probe; rejection leaves
+selected copy and projected relations share one probe; rejection leaves
 diagnostic ownership with the full enclosing relation. This is expected-shape
 guidance, not permission to discard a structural row's complement or the
 dispatch requirements it came with.
@@ -12465,6 +13177,120 @@ The accepted and rejected sides are pinned in `issue_11229_test.zig`: let-bound
 arithmetic remains polymorphic, and mixed-type user methods stay callable by name;
 nominal and extended rows still guide nested defaulted/optional construction;
 inconsistent shared type variables and unsupported real dispatches still fail.
+
+### The Literal Typing Rule
+
+**A literal checked against an expected type that is fully known is checked
+by one structural walk of literal and type together, and each literal node's
+type is the corresponding part of the expected type.** Where the expected type
+has nothing left to decide, unification can learn nothing from relating the
+literal to it, so the literal gets no skeleton, no expected-shape copy and no
+probe. Whether the rule applies is decided once, up front, from explicit data
+alone (the literal's syntax and the expected type as it stands), before
+anything is written (`literalTypingRuleCovers`, through
+`literalTypingRulePart`); a literal outside the rule is checked by the general
+path (Expected Shape Context) from the start. The rule is never tried and then
+retried: a literal it covers cannot fail it.
+
+The literal forms are: a record construction with no update base and no unset
+field, `{}`, a tuple, a list, `[]`, a tag with or without payloads, a number
+literal with no suffix, and a string literal with no suffix and no
+interpolation.
+
+The rule starts at a literal whose expected type reaches it through a channel
+whose owner relates the literal to that type anyway: the literal's own
+annotation or expected type (its expression frame owns that relation), or a
+cell of an enclosing construction's projected shape, which is already a fresh
+copy that the construction relates to the literal's value. Context that only
+guides, without that relation (a branch body's, a call or method argument's,
+a binary operand's or a nominal constructor backing's contextual type, a
+lambda's seeded result), and a borrowed record-update field, do not start it:
+the general path copies such context and never unifies into it. A tag starts
+no walk of its own either: on the general path a tag relates to the union it
+is expected at by extending it, which leaves the merged union holding the
+tags the literal lacked as an extension row rather than the union's own one
+row; as a part of a literal under the rule, the general path's owning
+relation relates the whole union to the union's one row, which is the
+union's own content. Every literal
+part of a literal under the rule is under the rule with the part of the
+expected type it matched (`ExpectedType.literal_rule`).
+
+The decision walks literal and type together, following aliases, and the
+rule applies exactly when every pair matches:
+
+- a record construction: a record row, ending in the empty record, of exactly
+  the literal's fields, each `required`;
+- `{}`: the empty record, or a row of no fields ending in it;
+- a tuple: a tuple of the literal's arity;
+- a list, and `[]`: the builtin `List` of one argument, which each item
+  matches and which for `[]` is fully known;
+- a tag: a structural tag union of one row closed directly by the empty tag
+  union, holding the tag once with the literal's arity, each payload matching
+  its slot and every other tag's payloads fully known;
+- a number: a builtin number type holding the literal's exact value (the fit
+  Concrete Builtin Numeral Introduction uses);
+- a string: the builtin `Str`.
+
+A type is fully known when nothing reachable from it is a flex variable (a
+deferred literal's, a `_` hole's, a row extension), a rigid, an error, a
+function, or a variable at generalized rank, and every field kind in it is
+decided. Everything else is outside the rule, so the whole literal keeps the
+general path: a nominal type other than `List`, `Str` and the builtin number
+types (a record or tag lifted into a declared nominal), an optional or
+defaulted field whether supplied or omitted, an open or uncommitted row, a
+tag union written over an extension, a number that does not fit or whose type
+is custom, a suffixed literal, an interpolation, a lambda, and any
+sub-expression that is not a literal form (a lookup, a call). A literal part
+outside the rule does not stop a literal nested inside it from starting the
+rule again at its own projected cell.
+
+Each node takes its part by one ordinary unification of its own variable with
+that part, after its children, and a record construction first gives its
+variable its own row. A record construction's fields keep kind variables of
+their own (Field Kinds), and the expected row decides each `required`; the
+relation of a required field to a field of kind variable keeps the kind
+variable as the merged field's kind. Every record a literal built therefore
+reaches its fields through kind variables, which makes its type no ground
+type, and a use of a checked definition shares a type that is not ground
+where it copies a ground one. So under the rule the record's row is its
+fields at their parts, each over a fresh kind already decided `required`,
+ending in the part's own tail, and that row relates to the part: the merged
+row is the one the general path leaves. `{}` builds its row over an
+uncommitted tail exactly as the general path does before relating it.
+
+This is a mechanism (Solver-Mutating Rewrites). Inside the rule every relation
+the general path runs succeeds: the skeleton's relation to the expected copy,
+each item's relation to its cell, the construction's relation to its
+projected row, the list fold, and the owning relation. None of them can decide
+anything, so each node's class ends merged with the corresponding part of the
+expected type, with the content the owning relation's merge gives it, which
+is the content the rule gives it; the only difference is the variables the
+general path minted and merged, so only variable numbering changes. A literal
+the rule covers yields no diagnostic on either path, and a literal that would
+yield one is outside the rule, so every diagnostic, with its region, its
+rendered types and its count, is the general path's.
+
+What the general path leaves behind for such a literal, and what the rule
+leaves:
+
+- every node's own expression frame runs as for any expression (rank,
+  hoisting and value-form roots, dispatch checks, relation operands);
+- a record construction and `{}` are registered as record constructions;
+- a record construction's field kinds are its own variables, decided
+  `required`; they are not listed for `defaultLiteralFieldKinds`, which skips
+  a decided kind;
+- a number literal records its literal plan with no conversion function and a
+  string literal its quote plan, exactly as Concrete Builtin Numeral
+  Introduction and Concrete Builtin Quote Introduction do, so finalization
+  seals both `builtin_direct`;
+- a record construction mints no uncommitted tail: its row ends in the
+  part's committed tail, which is what the tail commits to;
+- no default is absorbed and no literal is deferred, determined or left open,
+  since no field is omitted and every number and string has its builtin type.
+
+`ROC_CHECKER_SPECULATION_STATS` also prints how many literal nodes each module
+checked by the rule and by the general path. Accepted and rejected sides are
+pinned in `literal_typing_rule_test.zig`.
 
 ### Lambda Parameters Seeded From Context
 
@@ -12500,9 +13326,9 @@ polymorphism a program could use. The rule reads only explicit context:
   aliases) seeds anything; an unknown slot leaves the lambda as it was.
 - A projected cell is already the construction's own fresh shape copy and is
   related directly. A record update's borrowed field is copied
-  (`copyExpectedShape`) inside the seed's commit-probe, so the base's own
+  (`copyExpectedShape`) inside the seed's probe, so the base's own
   type is never constrained by the seed.
-- The relation runs in one commit-probe. An expectation the lambda does not
+- The relation runs in one probe. An expectation the lambda does not
   fit (a different arity, or erroneous context) is rolled back with its copy,
   and the owning relation reports the mismatch exactly as without the seed.
 - An annotated lambda is checked against its annotation and is not seeded.
@@ -12620,13 +13446,14 @@ rules:
 | --- | --- | --- |
 | A FUNCTION signature | A quantified flex in the generalized scheme, instantiated fresh at every call | Each caller may use the result at a wider union, independently of every other caller |
 | A LOCAL VALUE binding | ONE weak flex shared by every use in the enclosing body | Uses may widen the shared row, and what accumulates is what every use sees |
-| A TOP-LEVEL VALUE binding | ONE weak flex shared by every use in the module, bounded by the annotation, closed when the module finishes checking | Nothing: the row lists exactly the annotation's tags at every use, and a use needing another tag is a mismatch at the use (Value Rows: Uses Share One Row) |
+| A TOP-LEVEL CONSTANT | A quantified flex in the constant's scheme, instantiated fresh at every use (Polymorphic Constants); one weak flex closed when the module finishes checking only when a requirement keeps the row weak | Each use may read the constant at a wider union, independently of every other use |
 | A HOST-BOUNDARY annotation (a hosted lambda, a `provides` def, a platform `requires` type) | None: the row is generated exactly as written (`AnnotationGenCtx.opening = .as_written`) | Nothing |
 
-A value binding generalizes only when its right-hand side does (Value
+A value binding generalizes by its right-hand side and its position (Value
 Bindings Generalize By Expression), so a FUNCTION row covers functions and
-value aliases and the two VALUE rows cover every other value binding; an
-annotation never moves a binding between them. A host boundary opts out
+value aliases, the CONSTANT row covers top-level constants, and the LOCAL
+VALUE row covers every other value binding; an annotation never moves a
+binding between them. A host boundary opts out
 because the host is a fixed ABI rather than a Roc producer participating in
 unification.
 
@@ -12753,14 +13580,15 @@ positions, shared across its sequential files and paths and released at invocati
 exit. Standalone formatting owns the same data for that call; independent
 workers never share mutable analysis state.
 
-The two VALUE rows treat an inferred value (`x = Boom`) and an annotated one
-alike: the value's body is bounded by the audit, and writing `..` on a value
-is rejected (Value Bindings Generalize By Expression), because a value cannot
-quantify a row. A local value's shared row behaves like any inferred local
-row and is sealed by Monotype's row defaults. A top-level value's row is
-shared by its module's uses and closes when the module finishes checking;
-Value Rows: Uses Share One Row states that rule and why each alternative was
-rejected.
+The LOCAL VALUE row treats an inferred value (`x = Boom`) and an annotated one
+alike: the value's body is bounded by the audit, and writing `..` on a local
+value is rejected (Value Bindings Generalize By Expression), because a local
+value cannot quantify a row. A local value's shared row behaves like any
+inferred local row and is sealed by Monotype's row defaults. A top-level
+constant's row is quantified like a function result's, and a written `..`
+on it is redundant; a row a requirement keeps weak is shared by its module's
+uses and closes when the module finishes checking. Value Rows: Uses Share One
+Row states the weak rule and why each alternative was rejected.
 
 An ALIAS carries its implicit row variables as hidden ordinary rigid
 parameters. `MyResult(a) : Try(a, [MyError])` has an additional internal
@@ -13540,9 +14368,13 @@ decides.
 
 ### Value Rows: Uses Share One Row
 
-A value binding (one that does not generalize; Value Bindings Generalize By
-Expression) has exactly one type and is evaluated once. Its tag rows follow
-one rule whether the value is local or top-level:
+A value binding that does not generalize (a local value binding, or a
+top-level constant's variables that carry a requirement; Value Bindings
+Generalize By Expression, Polymorphic Constants) has exactly one type and is
+evaluated once. A top-level constant's open tag rows carry no requirement, so
+it quantifies them and each use instantiates its own copy; the rules below
+are the rules of a weak row, which is a local value's row or a row a
+requirement keeps weak:
 
 - An UNANNOTATED value's open row is one weak flex shared by every use in the
   enclosing scope. Uses that need wider unions widen the shared row, and the
@@ -13579,6 +14411,21 @@ A value's record follows the same rule through its uncommitted tail
 into a nominal type does so for every use, and the tail commits to the empty record when the module finishes
 checking.
 
+A field access or direct tag pattern demands a member, not a remainder. Its
+fresh, unnamed tail is existential: when relating the member merely binds its
+payload to the receiver's slot, the joined type is the receiver's row itself.
+No other use observes a copy of its remaining labels. This does not apply to
+a rest binder, a shared extension, or a relation that changes field kind or
+tag provenance.
+
+When a field access or pattern introduces a previously absent member into an
+inferred open row, every existing reference to the old extension must see the
+new member. The row may combine adjacent disjoint runs of members, but an
+absorbed part remains valid in isolation, and a marked tag copied out of it
+remains the same diagnostic fact (Pattern-Only Tags). A later demand for a
+member one of those runs holds binds to that entry and leaves the row as it
+is. A bounded or rigid tail cannot be extended by this rule.
+
 A use of a top-level value is therefore never a widening of the value: no
 row coercion and no `ModuleEnv` record exist for value uses. Where a
 value with a closed row flows into an annotated function's RESULT, Row
@@ -13608,15 +14455,14 @@ rebuilds the tag or asks for the annotation it needs.
 
 #### Rejected alternatives
 
-- Generalizing a top-level value over its implicitly opened rows and
-  evaluating it at compile time once per concrete specialization. Each use
-  type would get its own evaluation of the value's body: duplicated work, and
-  `dbg`, `expect`, and compile-time failures observed once per type, which
-  then need deduplication rules; a specialization needed by more than one
-  finalization program evaluates more than once; and a use inside a stored
-  closure's runtime body recomputes the value on every call. Roc RFC 0010
-  rejects generalizing values precisely because a value's computation must
-  not multiply with its uses.
+- Keeping every top-level constant weak (Roc RFC 0010's rule). A constant
+  such as `empty = []` or a parser whose output row is open could then be used
+  at one type only, and an annotation saying otherwise would be rejected.
+  Polymorphic Constants generalize instead and evaluate each closed instance
+  at compile time; the reporting rules there (one canonical evaluation
+  reports `dbg`, `expect` and `crash`) answer the duplication this rule
+  avoided, and a use inside a generic function reads a stored instance passed
+  to it rather than recomputing the constant.
 - A widening copy per use with a conversion at each read (the rule this one
   replaces), or with the value materialized once per read layout at compile
   time. The first converts at runtime; the second needs the frozen-image
@@ -13669,7 +14515,7 @@ one tag (`Store.pattern_only_tag_copies`: the part that keeps its entry, the
 merged row, and the tag's name), at the merge that makes the copy. A relation
 that copies no marked tag journals nothing, which is every relation of a
 single-part pattern row with the row it matches. The journal is diagnostic
-metadata like the mark, and a savepoint's rollback truncates it with the rest
+metadata like the mark, and a discarded probe truncates it with the rest
 of the store.
 
 The judgment reads a tag as pattern-only when the entry its row lists is
@@ -14008,7 +14854,7 @@ value to the return as it relates any return, and `.boxy` joins the two
 checked types' rows (Row Joins). No lowering stage reconstructs the relation
 from the two types on its own.
 
-If the inferred body has not yet lifted to `Try`, the checker commit-probes a
+If the inferred body has not yet lifted to `Try`, the checker probes a
 fresh `Try` seed using the first concrete `?` success parameter and a fresh
 error row. An established relation is already the ordinary unifier's exact
 commit and becomes the composition target. A rejected relation rolls back all
@@ -14307,10 +15153,16 @@ Five consumers keep the rule exact:
   must lose its pattern-only mark (Pattern-Only Tags); that changes no type.
   A part left with no labels redirects to its extension
   (`RedirectRule.row_union_normalization`), taking the lower of the two ranks
-  as unification would. A row's repeated pairs relate together or not at
-  all: they are first probed as one set against throwaway problem stores,
-  with an occurs check of the row after each, and rolled back, so a rejected
-  row records nothing and leaves no relation on the types it shares. Relations can bind further tails and expose further repeats; the
+  as unification would. A row's repeated pairs relate in order; the first
+  pair whose relation fails, or makes an acyclic row anonymously recursive,
+  is the row's conflict, and a row the relation meets that repeats a label
+  of its own is a mismatch of that relation, so the conflict stays the
+  outer row's. The pairs relate together or not at all: they are first
+  probed as one set (Probes), with an occurs check of the row after each, and
+  the probe is discarded, so a rejected row records nothing and leaves no
+  relation on the types it shares. Normalization never runs inside a probe:
+  a probe's relation that meets a repeating row stops there, and the row is
+  normalized once the probe is discarded. Relations can bind further tails and expose further repeats; the
   chain is rescanned until none remain, and each pass removes a label.
 - The type-key writer reports a repeated label to the checker
   instead of keying it, in the requests the checker makes while inference is
@@ -14944,7 +15796,7 @@ through a method named `foo` (`test/cli/MethodsOnOpenRows*.roc`).
 Builtin `Str` interpolation accepts a part only when ordinary unification can
 make the part `Str` and every static-dispatch constraint already carried by the
 part is satisfiable by builtin `Str`. The checker decides both conditions in one
-commit-probe: success commits the unification and any method evidence; failure
+probe: success commits the unification and any method evidence; failure
 rolls the whole attempt back and reports the interpolation-part type mismatch.
 
 Builtin quote and interpolation literal constraints are discharged directly by
@@ -15067,14 +15919,14 @@ descriptor slots, none of which hold that context, so such a method is not an
 inspect override. A top-level method bound to a computed callable (see
 "Procedure Aliases") has no such context: its stored value is restored
 wherever inspection calls it, so it is an override when its instance
-qualifies. `Wrap(a) -> Str` qualifies, and so do an unannotated method
+qualifies. `Wrap(a) -> Str` qualifies, and so do an unconstrained `a -> Str`, whose
+instance at `T -> Str` takes the owner, an unannotated method
 whose argument is a record its owner's backing matches (`|c| "N(${c.count.to_str()})"`
 for an owner backed by `{ count : U64 }`) and an unannotated method whose
 result is a string literal: its declared result is a variable constrained by
 `from_quote` or `from_interpolation`, which `Str` satisfies. `Wrap(I64) -> Str`,
 `Pair(a, a) -> Str`,
-`Wrap(a) -> Str where [a.to_inspect : a -> Str]`, an unconstrained `a -> Str`,
-extra arguments, effectful functions, results `Str` cannot be (a numeral, `I64`,
+`Wrap(a) -> Str where [a.to_inspect : a -> Str]`, extra arguments, effectful functions, results `Str` cannot be (a numeral, `I64`,
 a rigid variable), and results that are `Str` only when one of `T`'s variables
 is (interpolating a payload of type `a`) do not. Inspection ignores an
 ineligible method and renders the value's default form; per the method-naming
@@ -15087,8 +15939,11 @@ type variables and its result with `Str`, and satisfies every requirement the
 copy carries exactly as the dispatch pass does, repeating as satisfying one
 binds further variables—a numeral by a builtin number type that fits it, a
 quote or interpolation conversion by `Str` (an interpolation's parts by
-becoming `Str`), any other requirement by its receiver's method. The method's
-own type is never changed. When the instance exists, is pure, and still takes
+becoming `Str`), any other requirement by its receiver's method. A method
+whose scheme is generalized keeps its own type; a method whose type is not
+generalized (a value computed by a call) is its own instance, so when it
+qualifies its argument and result become the owner and `Str`, and when it
+does not its type is left as it was. When the instance exists, is pure, and still takes
 the owner over distinct type variables that carry no requirements, checking
 records it as inspection's use of the method
 (`ModuleEnv.inspect_override_instances`) with its scheme-use record,
@@ -15452,7 +16307,7 @@ poisons that use's own occurrences and never the instance other uses share.
 Checking a module ends by thawing every frozen class, so no later stage,
 serialized store, or import sees the mark. Builds with runtime safety check
 the mechanism against what it replaces: every replay first relates a fresh
-copy of the method's scheme to the edge's callable on a savepoint and requires
+copy of the method's scheme to the edge's callable in a discarded probe and requires
 the result to equal the frozen instance exactly, expanding transparent aliases
 at every depth (including row extensions) and comparing each record or tag
 union row as its fields or tags sorted by name, however many extensions store
@@ -15541,10 +16396,11 @@ instantiation would have, and extending its substitution and relations with
 them. A use is linked when a drain is about to process one of its relations,
 when a unification is about to relate one of its placeholders, before an
 error report snapshots any type, before the rank it was instantiated at is
-generalized, and when module finalization begins. A link inside a speculative
-probe is part of the speculation: its copies and redirects are in the
-probe's savepoint, a rollback undoes them and leaves the use unlinked, and
-the outermost commit registers them. Builds with runtime safety check that
+generalized, and when module finalization begins. A link inside a probe is
+part of the speculation: its redirect is one of the unifier's writes, which
+the probe journals; discarding the
+probe undoes it and its copies and leaves the use unlinked, and keeping the probe
+registers them. Builds with runtime safety check that
 no instantiation copies a placeholder, and that by the end of checking every
 use not replayed is linked.
 
@@ -16949,11 +17805,18 @@ two uses of `h` share it.
 
 This is a policy rewrite: it accepts programs that rank-minimum unification
 alone rejects with an unresolved requirement at the local function's use. The
-cost is confined to deferred relations whose owning scheme has already
-generalized: one walk of the relation's callable and receiver before it
-resolves, and one walk from each merged variable after. Every other deferred
-relation pays one owner lookup per constraint, and none when no scheme
-boundary has captured.
+snapshot covers the **whole queue entry** before its first relation can
+resolve, not one method at a time: one method can merge an enclosing variable
+that a sibling reaches, including when the sibling re-defers. A flex receiver
+that only waits has nothing to restore. No snapshot survives from one attempt
+to the next; once the receiver grounds, its relations see the current graph.
+
+Repeated drains can leave an unchanged prefix of flex waits in queue order.
+The queue remains visible to diagnostics and boundary judgments. Skipping a
+visit requires that it would neither link nor settle a use, neither consume a
+settled callable nor resolve a receiver. A receiver changing class or kind,
+a rollback, a callable changing use owner, or a newly settled callable can
+invalidate that proof; it is not a test of whether the flex is quantified.
 
 The accepted side is pinned by `issue 12970: returned callback preserves
 captured method requirements across a where use` and `issue 12970: an
@@ -17051,6 +17914,16 @@ site to any family below must classify it here.
 
 Other solved-graph mutations:
 
+- `keepRequirementVarsWeak`—policy: Polymorphic Constants. At a polymorphic
+  constant's generalization boundary, every class at the boundary's rank that
+  carries a requirement, with every class the requirement reaches, is pinned
+  at the enclosing rank (`pinVarAtRank`, the primitive Invariant D pins
+  dispatch obligations with), so the constant quantifies only variables that
+  carry no requirement. Accepted side: `value_binding_generalization_test.zig`
+  (a constant used at two types, a constant mixing an unconstrained and a
+  constrained variable); rejected side: a number-literal constant used at two
+  number types is a mismatch, and a where-clause annotation is rejected.
+
 - `Store.rebindSourceReferences`—mechanism: checking-interface declaration
   normalization (Checked cache identity and native checking interfaces). The
   producer establishes declaration slots before this store-owned operation
@@ -17063,6 +17936,21 @@ Other solved-graph mutations:
   Introduction (above). Uses the existing `unifyWith` descriptor-introduction
   mechanism for a proved concrete builtin conversion; does not mutate the
   context's type or introduce a redirect rule.
+- `literalTypingRulePart`—mechanism: The Literal Typing Rule (above). A
+  read-only match of a literal's syntax against its fully known expected
+  type gates one ordinary unification of each literal node's variable (a
+  record construction's over its own row of decided field kinds) with the
+  part of that type it matched, in place of the general path's skeleton,
+  shape copy and probes, whose relations would all succeed and decide
+  nothing. It writes nothing outside unification, restamps no plan, and
+  introduces no redirect rule.
+- `projectExpectedTagPayload` without a borrowed record field—mechanism:
+  Expected Shape Context (above). Every refusal is read before the copy
+  writes anything, and the copy cannot fail, so it opens no probe.
+- `relateSameMethodRequirements`—mechanism: a relation whose probe
+  succeeded and was discarded, to read the conflict's description or the
+  method type's finiteness from the types as they were, is related again
+  directly, where it succeeds as it did in the probe.
 - `bindSchemeAliasDestructs` / `optionalDestructBinderType`—policy: Field
   Kinds, scheme alias destructure binding (above). A probe of whether a
   declaration's value is a binding scheme, and of whether each field kind of
@@ -17095,12 +17983,6 @@ Other solved-graph mutations:
   before the default commits and withdrawn when the decision left the class
   flex. The write never changes content or links classes; only diagnostics
   consult it, under Diagnostics About Defaulted Types (below).
-- `snapshotPreDefaultType` (`setClassContentInSavepoint`)—mechanism: restores
-  each default-decided class's recorded pre-default flex content solely to
-  render a diagnostic, under a store savepoint that is always rolled back
-  before returning. The write is to the class itself, a frozen class included,
-  since the view is of the whole class and the rollback restores it. No solved
-  type, dispatch decision, or plan metadata observes it.
 - `stateRowVariableRequirementsOnTheirValues`—policy: Methods On Open Rows
   (above). After an annotation's type is generated and before anything is
   related to it, each `where` requirement on a row variable the annotation
@@ -17311,7 +18193,7 @@ Other solved-graph mutations:
   then its whole error type is unified with the parent parser's error type.
 - `processReturnConstraints` / `collectTryReturnRowUses` /
   `projectTryReturnRow`—policy: Try Return-Row Composition (above).
-  A commit-probe seeds an unsettled inferred body only when ordinary
+  A probe seeds an unsettled inferred body only when ordinary
   unification establishes a `Try`. A lambda with a `?` return owns a composed `Try`: the annotated result,
   or a fresh `Try` sharing the body's success type. The body participates in
   the same batch, with a tagless body row always included in the residual
@@ -17332,12 +18214,16 @@ Other solved-graph mutations:
   over every settled tag and record row normalizes the rows that repeat a
   label; rows with invalid content or conflicting occurrences are set to `err`
   after every diagnostic has snapshotted the graph, so no checked module data
-  can contain an invalid row.
+  can contain an invalid row. A tag row whose open tail also ends a record row
+  is invalid content: a row variable is one kind of row, and a variable that
+  is only ever a row's tail (a rigid written as both `{ ..a }` and `[A, ..a]`)
+  is never unified with either row's structure. Alias declarations, which no
+  value reaches, apply the same rule in `validateAliasRows`.
 - `omitRowLabels` (`setVarContent`)—policy: Row Union Normalization
   (above). Rewrites the row part holding an outer copy of a repeated label to
   omit it, after relating the occurrences through ordinary unification.
 - `recordInspectOverrideInstances`—policy: Inspect Overrides (above). One
-  commit-probe per `to_inspect` declaration instantiates the method's scheme as
+  probe per `to_inspect` declaration instantiates the method's scheme as
   a dispatch target, unifies the copy's argument with its owner over fresh
   type variables and its result with `Str`, and accepts every requirement the
   copy carries (and an interpolated result's parts) against the types those
@@ -17348,7 +18234,7 @@ Other solved-graph mutations:
   are pinned by test/cli/InspectUnannotatedOverride.roc and
   test/cli/InspectIneligibleOverride.roc.
 - `constrainInterpolationPartToStr`—policy: Builtin Str Interpolation Part
-  Compatibility (above). One commit-probe unifies the part with `Str` and
+  Compatibility (above). One probe unifies the part with `Str` and
   validates every attached dispatch constraint; only full success is committed.
 - Literal defaulting (`commitLiteralDefault`)—policy: literal defaulting as
   declared in Static Dispatch At The Checked Boundary (the `LITERAL DEFAULTED`
@@ -17363,7 +18249,7 @@ Other solved-graph mutations:
   literal is open. The dispatch pass then checks each method
   requirement of a default-decided receiver against the default. The default
   is a type the program never chose, so that unification runs in a
-  commit-probe: a requirement the default satisfies is kept, and one it
+  probe: a requirement the default satisfies is kept, and one it
   rejects is rewound, reported as an undetermined type, and rejected without
   retyping anything reachable through the relation's argument graph.
   A pending use copy of a scheme requirement counts among its receiver's
@@ -17458,7 +18344,7 @@ Other solved-graph mutations:
   value against the complete expected type.
 - `seedCallResultFromContext`—policy: Expected Shape Context (above). Projects
   result context onto an instantiated call's return slot before argument
-  construction, using the same commit-probe and copy policy as aggregates.
+  construction, using the same probe and copy policy as aggregates.
   The ordinary owning result relation remains authoritative.
 - `relateSameMethodRequirementsAtBoundary` (`relateSameMethodRequirements`
   committed probe)—policy: one requirement per method on a type about to be
@@ -17560,10 +18446,11 @@ const SpecializationStrategy = enum {
 ```
 
 The command-line spelling is `--specialize=yes` for `.lss` and
-`--specialize=no` for `.boxy`. Every command accepts the flag. A command with
-no runtime consumer (`roc check`, `roc docs`, `roc bump`, `roc bundle`,
-`roc repl`, the language server) ignores it and compiles under `.boxy`, whose
-compile-time evaluator completes every root. If the flag is omitted,
+`--specialize=no` for `.boxy`. Every command accepts the flag. `roc check`
+honors it for compile-time evaluation, defaulting to `.boxy` independently
+of `--opt`. Other commands with no runtime consumer (`roc docs`, `roc bump`,
+`roc bundle`, `roc repl`, the language server) compile under `.boxy`.
+For runtime commands, if the flag is omitted,
 `--opt=speed` uses `.lss` and
 every other optimization level (`dev`, `interpreter`, `size`) uses `.boxy`
 (`currentRuntimeSpecializationStrategy`); an explicit flag selects the
@@ -17597,11 +18484,9 @@ to drive the trampoline, just as for ordinary calls. Specialized results pass
 unchanged through these tail positions; representation conversions execute as
 LIR before returning, never as runtime descriptor operations.
 
-Compile-time evaluation follows its own rule ("Compile-Time Evaluation
-Strategy"): the `.boxy` compile-time evaluator completes every root that
-neither holds a function value nor reads one under either strategy, and the
-selected strategy's evaluator completes the rest, so a `.boxy` compilation
-evaluates every root as `.boxy` programs (`finalizeProgramBoxy`).
+Compile-time evaluation uses the selected strategy for constants as well as
+function-valued roots ("Compile-Time Evaluation Strategy"). A `.boxy`
+compilation evaluates its roots as Boxy programs (`finalizeProgramBoxy`).
 
 Compiler progress text follows the selected strategy. `.lss` reports the
 lambda-set-specializing work as `Specializing`. `.boxy` reports the same
@@ -18791,9 +19676,9 @@ special-cased: a literal at a builtin number type takes the same path as one
 at a user type, through the builtin type's own `from_numeral`.
 
 The checker records the data in every checked module, whatever strategy
-the compilation runs under: the data describes the program, and a checked
-module serves both strategies' programs (its cache identity names no
-strategy).
+the compilation runs under: the data describes the program, and checking
+computes it from the module's typing inputs alone (a checked module's entry
+is filed per strategy only because of its stored images, Stored Images).
 
 - A scheme's *literal requirements* (`CheckedProcedureTemplate.literal_requirements`,
   and the dispatch scope's `literal_requirements`): one per literal of its own body
@@ -18828,24 +19713,40 @@ strategy).
   its one instantiation, so `_made = make("good")` with `make : Str ->
   Sql(a)` and nothing else fixing `a` has a root at `Sql([])`. An
   instantiation at an open type, one naming a variable that a scheme around
-  the edge quantifies and otherwise only decided variables, is forwarded:
-  the value is one of the enclosing scheme's own literal arguments
-  (`.forwarded`). An instantiation at a type naming a variable that no scheme
-  around the edge quantifies and that is not decided (a use's constrained or
-  numeric-default copy that nothing relates to the program) is fixed by no
-  use. When the literal's own type is that copy, as in `_ = local` for a
+  the edge quantifies, is forwarded: the value is one of the enclosing
+  scheme's own literal arguments (`.forwarded`), because each instantiation
+  of that scheme fixes the variable. This holds whatever else the type
+  names. A variable beside it that is not decided stays in the forwarded
+  type, and the edge where every quantified variable is fixed seals it as
+  below; sealing it at the inner edge would give every instantiation of the
+  enclosing scheme one root at a type still naming that scheme's variable,
+  which no evaluation can close (`items = match tagged(node) { Branch(_,
+  x) => [x], _ => [] }`, where a where clause of `tagged` constrains
+  `Branch`'s first payload, reads `node` at `[Branch(p, x), ..]`:
+  `items` quantifies `x`, and nothing quantifies or decides `p`). An
+  instantiation at a type naming no variable a scheme
+  around the edge quantifies but one that is not decided (a use's
+  constrained or numeric-default copy that nothing relates to the program)
+  is fixed by no use. When the literal's own type is that copy, as in `_ = local` for a
   generalized local function nothing calls, the copy is the conversion's
   dispatcher, which checking left undefaulted, so no value reaches the
   conversion (the unpinned-dispatch rule, `unpinnedDispatchResolution`)
   and nothing reads the argument (`.unbound`). Otherwise, as in
   `x = helper({})` where `helper : {} -> Sql(a)` and nothing fixes `a`, the
   variable seals and the edge is where the literal's type stops changing: it
-  is a *sealed* root (`LiteralArgumentRoot.sealed`), a validate-only
-  `literal_argument` root at the sealed type. Its conversion cannot depend on
-  the variable, which no value of the program has, so compile-time
-  evaluation runs it once and reports its rejection, and the runtime program
-  converts the literal through the root's wrapper. A sealed root is always
-  requested, although its type is not concrete. A
+  is a *sealed* root (`LiteralArgumentRoot.sealed`), a `literal_argument`
+  root at the sealed type. Its conversion cannot depend on the variable,
+  which no value of the program has, so compile-time evaluation runs it once,
+  reports its rejection, and stores its value like any other literal
+  argument root's, which the root's wrapper restores for every reader. A
+  sealed root is always requested, although its type is not concrete. A
+  polymorphic constant's instance at such a type is a sealed root too, and
+  reads restore it: a constant is never `.unbound`. Monotype relates such
+  a read to the root's type with each variable no use fixes at the one type
+  it gives an unresolved checked variable (`constantInstanceRootMono`),
+  which is the type the root's own request lowers to and the one a reading
+  body's relation freeze gives the same variable; measuring it as a closed
+  type would find none. A
   template's `literal_argument_demand` lists the
   roots its edges read, so compile-time evaluation orders them before any
   evaluation of the template.
@@ -18892,19 +19793,16 @@ strategy).
   whose stored result holds the failure, so a compilation that restores the
   result from the checked-module cache reports it again without converting
   the literal again.
-- A literal argument root is the `.boxy` evaluator's, and every compilation
-  evaluates it like any pending root of its modules, under either strategy,
-  so a checked module holds the same values whichever strategy completed
-  it. A `.boxy` compilation evaluates it in dependency order: the request
+- A literal argument root that is no polymorphic constant's instance is the
+  `.boxy` evaluator's, and every compilation evaluates it like any pending
+  root of its modules, under either strategy, so a checked module holds the
+  same values whichever strategy completed it. A `.boxy` compilation evaluates it in dependency order: the request
   scheduler (`CompileTimeRequestScheduler`) and the finalizer's completion
   state walk the scheme a root's edge instantiates and treat a template's
   `literal_argument_demand` as reads, so each root completes before any root
   whose evaluation calls through it. A `.lss` compilation hands these roots
-  to the `.boxy` evaluator with every other root whose evaluation reads no
-  function value, in the one program that evaluates them before its Solved
-  program is specialized ("Compile-Time Evaluation Under `.lss`"); one that
-  reads a value of a root holding a function value completes once the
-  Solved program's roots have, with every pending root whose value it reads
+  to the `.boxy` evaluator once the Solved program's roots have completed
+  ("Compile-Time Evaluation Under `.lss`"), with every pending root whose value it reads
   that the Solved program did not demand. A module's own finalization
   outside a program session (the baked Builtin's among them) hands each
   batch's literal argument roots to the `.boxy` evaluator.
@@ -18942,8 +19840,10 @@ from its type table where the literal is (`Body.literalThunkLocal`), not in
 its entry chain: only that literal reads the word, so a body holds each of
 its literal arguments only across the call that converts it, and the
 ownership facts of a body with many literals do not carry every one of them
-across every join. The callable is the root's entry wrapper composed as a
-dictionary entry (`Body.rootThunk`): its body restores the stored value
+across every join. For a polymorphic constant's stored instance the
+callable is the reading program's own restore thunk (`WorkerKey.root_restore`,
+Polymorphic Constants). For any other root it is the root's entry wrapper
+composed as a dictionary entry (`Body.rootThunk`): its body restores the stored value
 (`CompileTimeRootPayload.const_node`), or, where none is stored (the root is
 being evaluated, or holds a function), converts the literal in the frames of
 the schemes its edge instantiates (`Body.lowerLiteralArgumentRoot`,
@@ -18953,6 +19853,17 @@ types, its dictionaries from the edge's evidence, its literal arguments from
 the edge's literal arguments), follows a forwarded literal requirement into the next
 scheme the same way, and lowers the literal's own conversion plan where it
 ends, unwrapping its `Try` as an in-place conversion does.
+
+Entering a scheme reaches its scope and not its body. A frame reads the
+scheme's variables, dictionary parameters and literal requirements, which
+its worker's record holds before any lowering (`Program.templateScope`), so
+a chain queues no worker it enters: a compile-time program evaluating a
+literal argument root holds the conversion and what the conversion calls,
+never the procedure whose literal it converts or anything only that
+procedure reaches. A body is queued where something needs it: a call, a
+function value, or a type table naming the worker (`Program.demandBody`),
+which is filled from the needs the worker's lowering declares, as the
+declaration table of a local procedure a frame's dictionary calls is.
 
 A root exists once the literal's own type is closed, which says nothing about
 the other types at its edge: `inner({ w: y }, 0)` with `0 : U64` has a root
@@ -19312,8 +20223,9 @@ nothing to a callable whose refcount word is `REFCOUNT_FRAME` (Frame
 Callables), and the wasm backend's inline erased-callable reference counts
 test the same word. The Boxy runtime reads descriptors and nothing else: descriptor-guided copy,
 incref, decref, equality, hashing, inspection, and representation
-adaptation, component addressing and construction, the list operations that
-take an item descriptor, and the shared capture drop. It composes,
+adaptation, component addressing and construction, the release of the
+recursion box a field take leaves, the list operations that take an item
+descriptor, and the shared capture drop. It composes,
 interns, and allocates no descriptor or dictionary, and holds no state of its
 own: no cache, no lock, no atomic, and no thread-local. It has no procedure
 registry, no sidecar, no descriptor numbering, no deferred or pending calls,
@@ -19329,10 +20241,9 @@ Overlapping operands therefore copy as `memmove` copies them, whatever the
 size.
 
 Traversal stacks and other temporary buffers do not escape the operation
-that allocates them. In-process execution allocates these from the
-reclaiming SMP allocator (the wasm allocator in the freestanding compiler)
-and frees them when the operation finishes; platform runtimes use their
-host allocation and free operations.
+that allocates them. In-process execution frees them through its runtime
+allocator when the operation finishes; platform runtimes use their host
+allocation and free operations.
 
 #### Lowering Implementation Constraints
 
@@ -19342,9 +20253,11 @@ host allocation and free operations.
 - Every memo is a hash map keyed by checked identity (type, expression,
   template, derivation). Linear scans over program-sized tables are forbidden.
 - A worker's body converts its checked types in one environment per scope
-  (`Program.scopeEnv`), whose variables are indexed: a lambda whose scope adds
-  no variable shares its creator's, and conversions in it are remembered per
-  checked type and environment, so a nest of lambdas converts each type once.
+  (`Program.scopeEnv`). A scope indexes only its own variables, which can be
+  sparse across the module's checked type ids, and a repeated variable names
+  its first position in the scope. A lambda whose scope adds no variable shares
+  its creator's environment. Conversions are remembered per checked type and
+  environment, so a nest of lambdas converts each type once.
 - Lowering is iterative under the Stack Safety rules: explicit frames and work
   stacks, no recursion over source structure.
 - The lowerer emits no conversions between representations of one type, no
@@ -19388,12 +20301,15 @@ Nothing a module emits depends on a module that imports it:
   not, since every use of a converted literal restores the root's stored
   value or converts the literal in place, and neither is a validation root's,
   which has no value for any body to read;
-  nor is the wrapper of a constant whose stored value is data alone
-  (`Program.storedDataAlone`) and whose template no longer names an entry
-  procedure, because every read of such a constant restores the stored value
-  into the reading body, so a constant no body reads puts no data in any
-  object; a stored function value's wrapper is emitted, since its restore
-  lowers the workers the value names, which other objects link against;
+  nor is the wrapper of a constant whose value is stored and whose
+  template no longer names an entry procedure, of a callable binding whose
+  value is stored, or of a polymorphic constant's stored instance, because
+  every read of such a value restores it into the reading body, so a
+  constant no body reads puts no data in any object, and an object imports
+  an image a body reads from the constant pool rather than carrying it
+  (Constant Pool); the workers a stored function value names, which
+  readers restoring it link against, are set up by the unit directly
+  (Stored Function Values), without lowering the lambdas' owner;
 - its conversion workers are its own and memoized within it alone;
 - ARC solves each of its procedures' ownership signatures from the procedure's
   body and its callees, and a call from another module demands no ownership
@@ -19472,6 +20388,8 @@ With `--specialize=no`, every command writes what `roc check` writes, and
 `roc build` adds its remaining module objects, as does a dev run whose run
 image is composed from unit images (Hot Loading For Default Dev-Shim Runs),
 which also files its root unit and the host executable binary it launches.
+A dev glue run whose spec runs from unit images (Unit-Image Glue Execution)
+adds the same units for its spec, root unit included, and no executable.
 Checked module and pairing entries, the canonicalized
 module cache, and the evaluation output `roc check` produces
 (`ConstStore` constants) are written exactly as `roc check` writes them.
@@ -19495,10 +20413,8 @@ outcome files"), which it writes under either strategy.
 and program output. `roc
 check` accepts `--opt` and `--specialize` and ignores both: it has no runtime
 consumer, so it compiles under `.boxy`, whose evaluator completes every one
-of the module's roots. The checked module itself names no strategy: both evaluators store
-the same values, and every compilation hands a literal argument root
-("Literal Arguments") to the `.boxy` evaluator, so a module checked under
-one strategy is served to the other.
+of the module's roots. A checked module's cache entry is filed per strategy (Stored Images): a
+module checked under one strategy is not served to the other.
 
 The per-module Boxy cache is exactly as simple as the checked-module cache,
 and Per-Module Output is the invariant that makes it possible:
@@ -19855,21 +20771,21 @@ objects.
 
 ### Compile-Time Evaluation Strategy
 
-`--specialize` selects the runtime lowering, and which evaluator completes
-the roots holding function values (`CompileTimeFinalization.Options.strategy`).
-In a program's compilation, every other compile-time root is the `.boxy`
-compile-time evaluator's under either strategy, so the compilation lowers and
-compiles each procedure its compile-time roots reach once, and a checked
-module holds the same values whichever strategy completed it ("Compile-Time
-Evaluation Under `.lss`"). A module finalized on its own, outside a program
-session (the baked Builtin's among them), is a program of that module alone
-and splits its roots between the two evaluators the same way.
+`--specialize` selects both runtime lowering and compile-time evaluation
+(`CompileTimeFinalization.Options.strategy`): `.lss` specializes ordinary
+constants and function-valued roots alike; `.boxy` evaluates them without
+specialization. Value-form roots require no execution, and literal argument
+and interpolation conversion roots retain their Boxy-only validation
+("Literal Arguments"). A module finalized on its own, including the baked
+Builtin, follows the same rule as a program of that module alone.
 
 Every producer of checked modules names its strategy; the finalization option
 has no default, and neither do the `BuildEnv` and `Coordinator` that drive a
-compilation, which take the strategy as a parameter of `init`. One rule
-decides it everywhere: the strategy of the runtime program that consumes the
-modules, and `.boxy` when nothing lowers them for runtime. The coordinator's
+compilation, which take the strategy as a parameter of `init`. Runtime commands
+use their runtime program's strategy for evaluation too. `roc check` defaults
+to `.boxy`, regardless of `--opt`, but honors both explicit `--specialize`
+settings for compile-time evaluation. Other clients without a runtime consumer
+name `.boxy`. The coordinator's
 compilations take it from their command (`CliBuildEnvOptions.specialization_strategy`).
 The REPL session
 (`roc repl` and the REPL WebAssembly module) evaluates each expression as a
@@ -19926,8 +20842,8 @@ reports the same diagnostics. Neither runs a value-form root: the
 checked-value writer completes those first, under the `.boxy` evaluator's
 plans and stored types ("Value-Form Roots").
 
-Selecting a root's compile-time evaluator by whether its value contains a
-function resolves nominal backings against the **complete checked program**:
+Classifying Boxy roots whose values contain a function resolves nominal
+backings against the **complete checked program**:
 the lowering root, its platform relation modules, and its imports. The pending
 evaluation module list is not a type lookup universe. In particular, a cached
 module with no pending roots can still declare a nominal used by a fresh root
@@ -20140,36 +21056,19 @@ Boundary").
 
 #### Compile-Time Evaluation Under `.lss`
 
-A pending root's routing follows its reachable checked references through every
-visible module, including cached imports. Visibility does not grant permission
-to finalize an imported root. A completed value available only to LSS blocks
-its readers from the pre-Solved Boxy batch; it is not a ready Boxy dependency
-merely because it is absent from that batch's pending roots. Direct template
-dependency and readiness summaries are decoded once per batch and shared by
-the roots that reach them, including through recursive calls.
+A `.lss` compilation (`finalizeProgram`) completes value-form roots directly,
+then evaluates every pending ordinary constant and function-valued root in
+the Solved program's dependency-ordered stages, together with the literal
+roots its specializations register. Boxy-only literal argument and
+interpolation validation follows once those values exist. No ordinary root
+is routed to Boxy merely because its result contains no functions.
 
-A `.lss` compilation (`finalizeProgram`) hands the `.boxy` evaluator every
-pending root that neither holds a function value nor reads, directly or
-through other roots, the value of a root that does; a literal argument root
-counts as holding none, since the `.boxy` evaluator owns it whatever its
-value ("Literal Arguments"). They complete in one program before the Solved
-program is specialized (`evaluateBoxyRoots`, `.before_solved`), so the
-specialization restores every value it reads exactly as a compilation of
-cached modules does: the Solved program of a cold compilation and of a warm
-one are the same program, and an LSS runtime consumer continues it without
-the program being specialized again when it has no root left to evaluate and
-no discovery root to specialize ("Runtime Programs Read Stored Values").
-A root holding a function value is the
-Solved program's, since a `.boxy` function value means nothing to Monotype
-("Stored Function Values"), and so is every root reading one; the Solved
-program evaluates them, and the literal roots its specializations register,
-in dependency-ordered stages, as Compile-Time Constants describes. A literal
-argument root reading a value of a root holding a function value completes
-after the Solved program's roots (`.after_solved`). A compilation whose
-roots hold no function value therefore compiles its compile-time code in one
-program, and specializes nothing for compile-time evaluation but the bodies
-that can register a literal root ("Demand-Driven Compile-Time
-Specialization").
+Each strategy's checked cache entry holds the values its own evaluator
+stored ("Stored Images"), so a cache hit reuses values completed under the
+selected strategy. After fresh evaluation, a runtime consumer specializes from the
+stored values just as a warm compilation does ("Runtime Programs Read Stored
+Values"). A warm LSS compilation with no pending root or discovery work can
+continue its runtime specialization directly.
 
 #### Demanded Checked Body Indexes
 
@@ -20323,6 +21222,26 @@ in a program that stores function values, each table's word past its needs
 holds its position among the program's tables, whose inputs the lowering
 kept as the static words they were filled with.
 
+Every reader restores a stored value where it reads it, so a module unit
+emits no procedure that restores a stored value for other objects: the
+entry wrapper of a constant, of a callable binding, or of a polymorphic
+constant's instance whose value is stored is not emitted for that purpose
+(`unitEmitsTemplate`). The unit instead sets up the workers each stored
+function value's recipe names exactly as a reader's restore does
+(`seedStoredValueWorkers`, `StoredFn.recipeWorkers`): the recipe's worker
+and the workers of its capture graph's callables and tables, which it
+lowers and exports, each importer-visible (`recordExports`), since a reader
+restoring the value names them. Restoring a lambda reads its owner's scope
+alone (`Decoder.workerAs(.lambda_owner)`, `Program.templateScope`): the
+owner's body ran at compile time, and a lambda reads only the variables,
+dictionaries and literal requirements its owner's worker record holds before
+any lowering. So a lambda written in a constant's own body has the
+constant's entry wrapper as its owner's scope, and the wrapper is neither
+lowered nor emitted for it. A unit defines and exports exactly the workers it
+lowers (`seedUnitWorkers`), so a scope no body of the unit lowers is no
+procedure of its object. A compile-time program evaluating a root enters it
+through its own root procedure, never through another object's wrapper.
+
 A function value has no slot for another root to read, so a module's roots
 holding one, with every pending root they read, run first in their own
 programs, in the order their checked reads give
@@ -20426,10 +21345,17 @@ owner returns the error once it has received every task. Without an executor,
 the items run and commit in order on one sequential lane through the same
 callbacks.
 
-Each lane lends every item it runs one scratch arena, registered in the lane's
-state and reset after each item to a single retained chunk of at most
+A run gives every lane that runs its items a lane state of the run's own,
+created by the lane's first item and destroyed when the run returns, so the
+scratch a pass keeps per lane (its lane buffers, the item arena below) serves
+every procedure that lane runs in the run and none of it outlives the run: an
+idle worker holds no capacity grown by a pass that finished. Each lane lends
+every item it runs one scratch arena, registered in that lane state and reset
+after each item to a single retained chunk of at most
 `lane_scratch_retain_limit` (4 MiB), so a lane's steady-state items allocate
 nothing from the backing allocator and idle scratch is bounded per lane.
+Without an executor the items run on the caller's sequential lane, whose
+lifetime the caller chooses.
 
 A commit runs while lanes run later items, so it may change nothing an item
 reads. Native code generation commits in the run: lanes read only the frozen
@@ -21012,9 +21938,8 @@ type. Reading the source-value cell neither commits the field kind nor relates
 the value to its storage slot; ordinary interface relations and relation freeze
 retain ownership of those decisions.
 
-The per-expression `contains_diagnostic_error` flag ("Per-Expression Checking
-Data") excludes rejected
-expression sites from this relation table; an error-containing checked type is
+Whether an expression contains a diagnostic error ("Per-Expression Checking
+Data") excludes rejected expression sites from this relation table; an error-containing checked type is
 not a valid specialization constraint and never reaches Monotype instantiation.
 Monotype consumes both relation sources before applying defaults or sealing a
 specialization request. It does not scan a checked body to rediscover them.
@@ -22076,16 +23001,49 @@ inside the scope of those bindings. Discarding unit never discards mutations.
 
 Monotype threads reassigned binders through `if`, `match`, `for`, and
 expression statements as explicit state, and checked output records those
-binders the same way. Every `if`, `match`, and `for` expression and every
-expression statement references a state merge plan: the binders reassigned
-anywhere inside it, in source order with each binder's first occurrence kept,
-excluding nested function bodies and `expect` bodies. A `for` expression's
-plan is its iterable's binders followed by its loop's. One pass over the
+binders the same way. Every `if`, `match`, and `for` expression, every
+`match` scrutinee and guard, and every expression statement references a
+state merge plan: the binders reassigned anywhere inside it, in source order
+with each binder's first occurrence kept, excluding nested function bodies and
+`expect` bodies. A `for` expression's plan is its iterable's binders followed
+by its loop's, and a `match`'s plan includes its scrutinee's and its guards'
+plans. One pass over the
 checked bodies records loop and state merge plans together, reusing each
 nested construct's plan instead of revisiting its parts, and an expression
 statement over control flow shares that expression's plan. Monotype reads
 these plans and keeps no memo of its own, so parallel lanes never each
 recompute them.
+
+A construct's branches start from the binder versions its earlier parts
+leave. An `if` condition runs before both of its sides, so a variable the
+condition reassigns is read in either side, and carried out of the `if`, at
+the version the condition leaves, never the one the `if` started with. Each
+later level of an `if` chain starts from the versions its own condition
+leaves. Boxy declares an `if`'s join and records its merge before lowering the
+first condition, so it records the merge's starting versions again once each
+level's condition is lowered, and starts both of that level's sides from them.
+
+Likewise a `match` scrutinee runs before every guard, branch body and shared
+arm, which all read a variable the scrutinee reassigns at the version it
+leaves. Boxy begins a match's merge once its scrutinee is lowered. Monotype
+lowers a match's branches before its scrutinee, so it reserves one local per
+binder the match merges that the scrutinee's plan names, for the version the
+scrutinee leaves, and every guard, branch body and shared arm reads that
+local. Once the scrutinee is lowered, the match binds it to a local and then
+each reserved local to its binder's current version, ahead of the match and
+of its shared arms' joins, so all of them have those bindings in scope. A
+match whose scrutinee reassigns no binder it merges reserves and binds
+nothing, and lowers exactly as it would without this rule.
+
+A guard runs before its branch body, so the body reads a variable the guard
+reassigns, and carries it out of the match, at the version the guard leaves.
+Monotype lowers each guard before its body, in the branch's context. Boxy's
+decision tree lowers a guarded body before its guard, so for each guarded
+branch it reserves one local per binder the match merges that the guard's
+plan names, starts the body from those locals instead of the versions the
+scrutinee left, and assigns them on the guard's path once the guard is
+lowered, ahead of the guard's test. A guard that reassigns nothing the match
+merges reserves nothing.
 
 Monotype normally preserves source control structure, but compiler-generated
 algorithms may introduce typed `join_point` and `jump` expressions when their
@@ -23028,40 +23986,28 @@ ineligible method's decision; neither stage branches on `rejected` to choose
 inspection's rendering. The program still reports the declaration's diagnostic
 and cannot be mistaken for valid.
 
-Checked-module construction computes the `contains_diagnostic_error` column
-once every source runtime error and rejected binding use is explicit in the
-bodies: after rejected procedure uses are rewritten to `runtime_error` and
+Checked-module publication computes which reached nodes contain a diagnostic
+error once every source runtime error and rejected binding use is explicit in
+the bodies: after reference resolution retires rejected procedure uses and
 before template references are sealed, because sealing excludes erroneous sites
-from the specialization-interface relation table. Compile-time roots take their
-context-free request eligibility from solved types when the root table is
-built, and each computation of the column only removes eligibility. Runtime
-divergence is computed once, after total dispatch resolution, because rejected
-and unreachable dispatch resolutions diverge.
+from the specialization-interface relation table. A diagnostic error starts
+only at a node checking recorded as erroneous (`ModuleEnv.erroneous_nodes`), at
+a runtime error node, or at an expression reference resolution retired. The
+module index records whether the bodies reach a runtime error node as it
+visits each one, so a module with none of the three contains no diagnostic
+error, and publication answers without walking its bodies. The result is publication scratch, released when
+publication finishes and never serialized. Runtime divergence is computed once,
+after total dispatch resolution, because rejected and unreachable dispatch
+resolutions diverge.
 
-Total dispatch resolution also records a diagnostic-error seed on that exact
-checked expression. A literal's earlier `custom_dispatch` selection proves its
-callable relation, but its selected declaration can subsequently be rejected,
-including by final strict-demand cycle checking. These seeds cannot join the
-ordinary computation: a generic-codec requirement forwarded through the
-enclosing templates' evidence chains takes precedence over a rejected concrete
-target, and those chains come from sealing, which consumes the ordinary column.
-Once all plans are resolved, checked-module construction propagates these seeds through the existing body
-diagnostic analysis before creating compile-time root requests. The conversion
-root and any enclosing constant root evaluate to the checked error they reach;
-independent roots evaluate normally. `unreachable` is not a diagnostic
-seed. The existing `contains_diagnostic_error` field carries this state through serialization;
-the resolution pass merely records whether recovery propagation is needed, so
-successful modules allocate no new index and perform no additional traversal.
-The ordinary body scan is specialized at compile time to omit recovery-graph
-bookkeeping. Error propagation only removes newly erroneous root requests; it
-does not repeat the already-completed context-free type traversal.
-On that recovery path, resolved local constant references supply initializer
-dependencies as well as the ordinary expression, pattern, and statement edges.
-The body traversal records reverse edges in contiguous scratch storage, and a
-monotone worklist propagates each new error once. References through delayed
-function bodies may form cycles; their provisional traversal answers are not
-final until the worklist closes the graph. Independent cycles remain error-free.
-This scratch is released before compile-time evaluation and is never serialized.
+A dispatch whose total resolution is a checked error is not a diagnostic-error
+seed. A literal's earlier `custom_dispatch` selection proves its callable
+relation, but its selected declaration can subsequently be rejected, including
+by final strict-demand cycle checking, and a generic-codec requirement
+forwarded through the enclosing templates' evidence chains takes precedence
+over a rejected concrete target. Lowering crashes for the rejected dispatch, so
+the conversion root and any enclosing constant root evaluate to the checked
+error they reach, and independent roots evaluate normally.
 
 `checked_error` and `unreachable` are rejected, non-returning
 dispatches. Monotype lowers both to an ordinary Roc runtime crash instead of a
@@ -23455,7 +24401,15 @@ dispatch-target record. It never matches records by union-find root, because
 unrelated dispatches whose callables later unify would then share a record.
 Same-name relations must agree on fixed outer function properties:
 rank-1 instantiation can vary types but cannot vary a declaration's argument
-count or known effect mode. Once a scheme's public type is fixed, equivalent
+count or known effect mode. A requirement is held to this where it joins a
+receiver's requirements, against the argument count and effect mode already
+known for its name there. The unifier indexes a long list by method name:
+alternating uses of different methods need not revisit unrelated callables.
+A fixed literal conversion can absorb a joining requirement without rebuilding
+the list only if its representative and metadata stay unchanged. The callable
+relation and the evidence for the dropped requirement must still be recorded. A
+callable whose outer shape becomes known only later is held to it where the
+boundary relates the receiver's requirements or the receiver resolves. Once a scheme's public type is fixed, equivalent
 requirements whose only differences are private generalized variables collapse;
 public type variables remain identity anchors. Collapsing unifies the duplicate's
 callable with the retained one before dropping it, so the union-find records
@@ -23831,14 +24785,14 @@ replay"), which carries no flag, and the entry's remaining requirements are
 still requirements of the default. A default-decided receiver's dispatch
 replays like any other. A replay shares an instance whose relation to an equal
 callable already succeeded, so it cannot reject the default and runs outside
-the commit-probe that brackets the receiver's other requirements.
+the probe that brackets the receiver's other requirements.
 
 The report's type is the class as the program wrote it: every default-decided
 class reachable from the receiver is shown with the union of its recorded
 pre-default requirements, and literal-conversion requirements are omitted,
 since a literal's own conversion is the literal rather than a requirement on
-its type. That restoration is written under a store savepoint that is always
-rolled back, so no solved type changes. The report is about the recorded
+its type. The snapshot only shows those classes that way
+(`snapshotVarForErrorWithFlexViews`); no solved type is written. The report is about the recorded
 variable that stated the failed requirement (`defaultDecidedRecordStating`):
 a default can merge two recorded variables' classes, as when a selected
 method makes two literals one type, and whether it has yet depends on the
@@ -24255,8 +25209,8 @@ whose results hold no function (numbers, strings, byte lists, answers about an
 operand), and the operations later stages build from LIR, which solving never
 sees.
 
-`list_map_extract_unsafe` is the one operation that reads a value its operand
-types do not describe: `List.map`'s buffer is typed by the output item while
+`list_map_extract_unsafe` is the one operation that reads a value its other
+operands' types do not describe: `List.map`'s buffer is typed by the output item while
 its unwritten slots hold input items. Its third operand is the input list the
 buffer was retyped from, whose item type is the extracted item's. The operand
 exists for its type alone (`LowLevel.typeOnlyOperands`): Lambda Solved reads
@@ -24269,6 +25223,22 @@ SpecConstr specializes `List.map` for a known transform by rebuilding the
 transform at each use, each a reference that instantiates the transform's
 binding group on its own. The extracted item would then take a callable set
 nothing produces, which is empty and cannot be called.
+
+`list_map_can_reuse` and `list_map_cast_unsafe` take the output list as a
+type-only operand for the same reason. `List.map` binds an empty list that only
+these operands read and passes it to both. The cast's result has that list's
+type, so every callable set that reaches the returned list's items reaches the
+operand's item type, and the reuse decision compares the input's items with
+exactly the items the in-place loop writes. The transform's result type cannot
+be what it compares: the reference the reuse test holds is an instance of its
+own that is never called, so it lacks the callables that reach the returned
+items from elsewhere, and an item laid out without their captures can be
+smaller than the one written. `list_map_can_reuse` keeps the transform as an
+operand, which relates the transform's parameter to the input's items. The
+binding is a value no runtime operation reads: `.lss` lowering emits nothing
+for it, while `.boxy`, which lowers every statement and compares the
+transform's result type (every closure there has one layout), builds and drops
+the empty list on each call.
 
 Every lifted function's type is registered before any body is solved.
 Definitions are output in `FnId` order because consumers reach functions only
@@ -25139,7 +26109,8 @@ The property is declared, never inferred. `LowLevel.procedureKeyedByLayout` is
 the explicit allow list of operations whose lowering is layout-only; a new
 operation is not on it until someone adds it after checking its lowering. An
 operation stays off the list when its lowering reads anything but operand and
-result layouts: `list_map_can_reuse` reads its transform's solved function type,
+result layouts: `list_map_can_reuse` takes a transform for its solved function
+type and reads its type-only output list,
 `dict_pseudo_seed` reads the program's seed mode, and operations over fixed
 types gain nothing from the key and are not listed. A template carries its
 operation explicitly: the Builtin low-level transform records the operation
@@ -25464,13 +26435,33 @@ once; a guard failure re-enters the residual tree for the rows below it without
 re-testing columns already known. Exhaustiveness is consumed, never re-derived:
 a tag test whose arms cover the occurrence type's committed variant set emits
 its last arm as the switch default (a single-variant union emits no dispatch at
-all); open matches keep the `comptime_exhaustiveness_failed` / `runtime_error`
-terminal. Both lowerers end a failed match or destructure in
-`comptime_exhaustiveness_failed`, naming its checked exhaustiveness site,
-exactly when the site is in a compile-time root's own expression (not in a
-function it calls or defines) and checking left the site a pending diagnostic,
-so the evaluator reports the site's empirical failure whichever strategy
-lowered the root; every other failed test ends in `runtime_error`.
+all); open matches keep a failure terminal. Both lowerers end a failed match
+or destructure in `comptime_exhaustiveness_failed`, naming its checked
+exhaustiveness site, exactly when the site is in a compile-time root's own
+expression (not in a function it calls or defines) and checking left the site
+a pending diagnostic, so the evaluator reports the site's empirical failure
+whichever strategy lowered the root; every other failed test ends in a
+`crash` with the message `pattern match failed`, so both strategies report
+the same crash.
+
+A `str_match_set` tries its arms in order, and a backend may decide any group
+of arms together when the outcome equals trying them in order. The LLVM
+backend does so for each maximal run of exact arms, the arms that match one
+literal and capture nothing: no two of them match the same source, so it
+switches on the source's length and then on the source's bytes a chunk of at
+most eight at a time, and reaches the one candidate literal's arm or the miss
+edge after reading each byte a bounded number of times, however many arms the
+run has. Arms with captures keep their own tests, in arm order relative to the
+runs around them.
+
+A backend may likewise read a `str_is_eq` operand as a literal when the LIR
+says it is one: the operand's local has exactly one definition, and that
+definition assigns a string literal or copies a local that holds one, so
+every read of it reads those bytes. The LLVM backend records those locals in
+its per-procedure value plan and compares the other operand's length and
+bytes against constants, for literals of at most 64 bytes; a longer literal,
+and every comparison of two computed strings, uses the general comparison,
+which stops at the first differing chunk.
 
 Named record-rest binders are derived values, not durable pattern decisions.
 Monotype pattern lowering removes the rest binder from the record pattern,
@@ -26764,23 +27755,36 @@ every unrolled occurrence, which matches the typing rule below that nested
 modes are uniform through an owning rc.
 
 A dynamic local normally carries one opaque owned unit. For a closed-row
-record or tuple whose logical fields account for all its stored ownership,
-Boxy lowering also emits its checked product shape:
+record or tuple, Boxy lowering also emits its checked product shape:
 the fields' layouts and descriptor locals. This is ownership data,
 not a memory layout: field addresses and representation sizes still come
 from runtime descriptors. A dynamic field occupies one ownership slot;
 a concrete struct field expands into its concrete slots. An open row or an
-unknown type has no enumerated product shape and remains opaque. The same
-applies when a substitution can put a recursion box around a field: projecting
-the logical payload does not transfer the box. The parent descriptor must
-remain responsible for its release. Type arguments reached only through a
-list, explicit box, or callable do not affect inline size.
+unknown type has no enumerated product shape and remains opaque.
+
+A substitution can put a recursion box around a field. A field read opens
+the box and yields the field's value, so the value is not all its slot
+holds. The shape marks each such field boxable (`ProductShape.boxable`):
+every field whose inline size some substitution leaves unbounded, a type
+variable included. Type arguments reached only through a list, explicit box,
+or callable do not affect inline size. ARC stamps a take of a boxable field
+(`RefExtra.releases_recursion_box`): the read moves the value into storage of
+the target's own, and the backend then releases the slot through the
+product's descriptor (`roc_desc_field_release_box`). A slot that is a
+recursion box holding the last reference frees its allocation without
+releasing the value that left; one that other holders share gives the moved
+value a reference of its own and drops the slot's reference to the box; a
+slot that is the value itself holds nothing further. A boxable field is one
+ownership slot and never an ownership-complete field read of its product, so
+its unit leaves only by a stamped take, and ARC releases a boxable field it
+does not take by taking it into a frame temporary and releasing that. A
+boxable field whose committed layout is a struct would spread over several
+slots of one box, so a product holding one has no shape.
 
 A dynamic tag union has no enumerated shape, but each of its payload reads
 names the variant it reads: the read sits under the arm that matched the tag,
 or follows the constructor that built it. Boxy lowering, which knows the tag's
-payload count from its checked type, reads the only payload of a tag that is
-known to be stored inline, into a
+payload count from its checked type, reads the only payload of a tag, into a
 local whose layout can hold refcounted data, as an `assign_ref`
 `tag_payload_struct` of the dynamic union into independent frame storage
 (backends copy it with the union's descriptor as `dyn.tag_payload_addr` of
@@ -26807,6 +27811,15 @@ none of them is the variant's whole contents, so none can carry the union's
 unit, and such a union is released whole. The certifier models a dynamic
 value without a product shape as one claim, which a complete payload
 projection spends.
+
+A tag's only payload can sit in a recursion box as a boxable field can.
+Lowering marks the read of such a payload `RefExtra.payload_boxable`, and
+where ARC moves the union's unit into the payload it stamps the read exactly
+as it stamps a take of a boxable field; the backend then releases the slot
+with `roc_desc_tag_payload_release_box`. That covers a payload that moves out
+whole. A boxable payload that is itself a product would give up its fields
+one at a time through a view of the box, so lowering reads it as a component
+borrowed from the union instead.
 
 An erased argument product's recorded slot boundaries are authoritative for
 both the start and width of each field read. Its non-owning prefix and scalar
@@ -27039,26 +28052,17 @@ generates constraints per statement:
   (`LowLevel.deadLenderArg`). An erased procedure reads its capture record
   from the capture pointer once, at entry, and names its reuse argument as
   the load's owner: the allocation holding the capture bytes whenever the
-  caller transferred it. The neutral load consumes the owner, emission
-  selects `erased_capture_load_borrowed` while the owner stays live (a
-  repack of the allocation as the procedure's result), and an owned
-  selection is normalized into the borrowing copy, a capture-record `incref`
-  and a reuse-argument `decref`. A transferred unique closure therefore hands
-  its captures to the body with their counts unchanged; a borrowed call
-  passes a null reuse argument, whose `decref` does nothing, and the
-  `incref` gives the captures the body's own unit. Either way the record is
-  an owned container that the body reads, takes fields out of, and hands to
-  restituting calls exactly like a finite procedure's capture parameter, so
-  a captured list the body updates is updated in place even when the body
-  reads it again on a failure path. The owner operand keeps the allocation
-  live across the read of its capture bytes, so no release of the reuse
-  argument can precede it. Post-ARC LIR contains only the borrowing load.
-  Where the selection is off and every dead-lender read borrows, the load
-  is solved as a non-consuming read whose record takes its own unit
-  (`LowLevel.arcLiveLenderRcEffect`): the borrowing copy and a capture-record
-  `incref`, with the reuse argument left live. The record is still an owned
-  container rather than a borrow of the reuse argument, so a repack of that
-  allocation as the result never has to preserve it for later capture reads.
+  caller transferred it. When a worker needs ownership of a closed-layout,
+  refcounted record, ARC's `erased_capture_take` acquires the captures
+  independently of the allocation's lifetime. Reading just the descriptor
+  of a dynamic capture does not acquire the record it describes.
+  If the transfer is a unique heap allocation, its child units move directly
+  to the body; only a reusable shell remains. The shell still owns any
+  interpreter or hot-reload generation reference and must be repacked or
+  released even when the chosen return variant holds no callable. A null,
+  shared, static or frame owner cannot surrender children: the record's
+  layout retain acquires a separate unit without altering the original.
+  Borrowing loads remain appropriate where the record needs no unit.
 - `join` / `jump`: each join parameter's resources get modes and lifetime
   relations like an intra-proc signature. `set_local` with
   `initialize_join_param` followed by `jump` is a flow edge from the
@@ -27192,6 +28196,12 @@ Signatures solve in two phases:
    whose lender mask names exactly one refcounted argument is borrow-capable
    in the caller, anchored on that argument.
 
+A chain of borrow-capable bindings ends at the first one that isn't. When that
+one can't anchor a borrow, such as a local bound more than once, the link
+nearest it owns its unit and anchors the rest of the chain. The groups are the
+same whichever link resolution starts from, so re-resolving only the changed
+bindings agrees with a full solve.
+
 Unique-return bits use a separate monotone worklist over typed uniqueness
 entries collected by the same structural walk. A proc bit feeds only its
 direct-call result locals;
@@ -27237,7 +28247,7 @@ and mode constraints because they cannot participate in unbounded recursive
 frame growth.
 
 Emission then states the result explicitly. A same-SCC tail call whose callee
-can return on the caller's behalf is emitted with `replaces_frame` set: both
+can return on the caller's behalf is emitted with a non-ordinary `frame_call`: both
 procedures use the Roc procedure ABI, the callee is not hosted, its result is
 the caller's whole result at the same layout, and neither returns a runtime
 descriptor with it. Emission checks that the statement after such a call is
@@ -27245,9 +28255,8 @@ the return of its target with no ownership statement between them. Every
 procedure that makes or receives a same-SCC tail call also carries a
 `tail_group`: the connected component of those calls, which ownership variants
 inherit from their source procedure. ARC also commits `LirProcSpec.tail_carry`
-on every Roc-ABI member of a group with a dynamic parameter: a frame-replacing
-call can enter exactly those, so each takes a tail carry
-(`LirProcSpec.takesTailCarry`, Frame-Replacing Calls). The carry is a hidden
+on Roc-ABI members with dynamic parameters **only when the group has a
+relocating edge** (Frame-Replacing Calls). The carry is a hidden
 parameter, so it is part of the procedure's calling contract. Variants inherit
 it, a module unit publishes it in each exported worker's export record, and an
 importer binds it onto the worker's body-less procedure, whose group only the
@@ -27255,10 +28264,10 @@ defining unit's bodies show. Backends read the fact and never derive it.
 
 ### Frame-Replacing Calls
 
-A `replaces_frame` call is a guarantee, not an optimization: a cycle of calls
+A frame-replacing call is a guarantee, not an optimization: a cycle of calls
 that are all in tail position runs in constant stack space in every execution
-mode. Backends do not look for tail positions. They follow the flag, and on a
-flagged call the caller's frame ends before the callee's begins, the callee
+mode. Backends do not look for tail positions. They follow the plan, and on a
+frame-replacing call the caller's frame ends before the callee's begins, the callee
 returns directly to the caller's caller, and the statement after the call is
 never emitted. A stack trace taken in the callee therefore does not contain
 the caller, exactly as a loop does not contain its earlier iterations. When
@@ -27267,6 +28276,20 @@ address the caller was given for its own.
 
 What each backend must arrange is where the callee's arguments live once the
 caller's frame is gone.
+
+For `.boxy`, ownership of the **bytes holding a value** is distinct from
+ownership of the value. ARC stamps one storage plan per edge, irrespective
+of arity. A dynamic parameter holds an incoming address; the ordinary caller
+or an incoming carry owns those bytes. When every dynamic argument is such
+a parameter, `forward` passes its address unchanged, or `transfer` passes
+both the addresses and the incoming carry when the callee takes one. A
+closed local, frame local or view passed to a dynamic parameter instead
+requires `relocate`: copy **all** dynamic arguments into one new carry before
+releasing the old one, which may own even the unchanged arguments. This
+never retains or drops the Roc values in those bytes. A wholly forwarding
+group has no carry ABI, so even its base returns have no carry to free.
+Ordinary calls into a carry-taking procedure pass null; its base return
+releases its carry after writing the result.
 
 - The dev backend gives every Roc-ABI procedure ownership of its argument
   block: the words passed on the stack, followed by storage for every
@@ -27278,14 +28301,6 @@ caller's frame is gone.
   the frame has been read, because the two overlap when the callee's block is
   the larger. The part of the teardown that depends on the final callee-saved
   set and frame size is emitted once per procedure, after its body.
-  A `.boxy` procedure's dynamic parameters are addresses whose bytes have
-  sizes only descriptors know, so they cannot sit in the block. A procedure
-  with a dynamic parameter and a `tail_group` takes a hidden carry after its
-  other parameters (`LirProcSpec.takesTailCarry`): a frame-replacing call
-  copies every argument of a dynamic parameter into one fresh carry
-  allocation and passes those addresses, an ordinary call passes none, from
-  another unit included, and the callee releases its carry when it returns or
-  replaces its own frame.
 - The LLVM backend emits `musttail` calls between `tailcc` functions. An
   argument passed in memory cannot point into the caller's frame, so each tail
   group whose members take such arguments shares one block of storage for
@@ -27322,10 +28337,9 @@ returns, and every ordinary call to a tail-group member is followed by a call
 to the group's driver with the address of the call's result.
 
 Both driver schemes carry `.boxy` values the way a frame-replacing call does
-everywhere else. The call moves its dynamic arguments into one fresh carry,
-leaves their addresses and the carry in static storage for the driver to pass
-on, and releases its own carry once it has read its arguments, since they may
-live there. A dynamic result is written to the storage the entry call passed,
+everywhere else. The call leaves the planned addresses and, if the callee
+takes one, their carry in static storage for the driver to pass on.
+A dynamic result is written to the storage the entry call passed,
 so that one address reaches every member of the chain: the LLVM driver already
 has it as the address of the call's result, and the WebAssembly backend's
 frame-replacing call leaves it in the tail area, because that backend's driver
@@ -27350,10 +28364,10 @@ representation conversions. A deferred call is not made. Everything else the
 frame owns is released first, the call is recorded as pending together with
 its packed arguments, one owned reference to its closure, and the layout and
 result descriptor the statement calls with, and the procedure returns. Its
-target holds no value. The reference is retained through the closure local, so
-when the call's reuse source is an outer wrapper of the closure, the wrapper's
-unit is one of the units released first; Debug LIR certification requires a
-deferred call's reuse source to be live only when the call transfers it.
+target holds no value. A dying unit moves from the reuse source to the
+pending record. Otherwise ARC retains through the closure local and may
+release its outer wrapper before recording the call. Debug LIR certification
+requires a deferred call's reuse source to be live only for a transfer.
 
 Whoever awaits that procedure's result makes the pending call and repeats
 while the call it made leaves another pending. The pending record owns one
@@ -27831,7 +28845,7 @@ and moving one that dies. A position that lends a borrowed return, or holds a
 demand hole, keeps its borrowed mode, and a pinned signature is never
 changed.
 
-An exported worker additionally commits owned parameter positions for which
+A worker callable from another module additionally commits owned parameter positions for which
 dismantle analysis proved an owned-only field-take benefit, including benefits
 forwarded through its callees. This is a producer-selected boundary convention:
 the module emits it whether or not any importer exists, and records that
@@ -27844,6 +28858,17 @@ early-error path the owning convention can add a retain/drop pair for a caller
 that keeps its argument; on a consuming path it permits the field transfer
 that a fixed borrowed import convention would prevent. No importer requests
 another body, and no extra vector combinations are enumerated for export.
+Whole-program `.boxy` lowering marks the same kinds of workers as module
+lowering (`LirProcSpec.module_worker`): their linkage is local, but their
+base convention must agree with the corresponding module export.
+
+Field-take analysis commits those base conventions when the callee's
+call-graph component is complete, before solving its callers. A caller
+planning a field transfer or a whole-parameter forward sees the same
+signature as an importer of the compiled worker. Looking only at the
+initial borrow solution here would keep a reference across an owning
+call, even though no body variant is needed. This uses the existing
+callee-first component order; it does not rerun ownership solving.
 
 Variant bodies are cloned with the existing statement-cloning machinery and
 added with `LirStore.addProcSpec`. Root procs are never specialized; their
@@ -27915,7 +28940,19 @@ its plan requests no variant. A variant reads its base procedure's prepared
 source, so a wave holds base owners or variants, never both, and every base
 wave precedes every variant wave. The wave then reserves its variants in owner
 order, emits the owners whose plans requested any in a second run, and
-appends every shard in owner order. A shard emitted before the wave's
+appends every shard in owner order: the coordinator reserves each shard's rows
+in owner order, which fixes every identity it is given, and one more ordered
+run writes the reserved rows, each item writing only its own shard's. A
+failure after any shard is reserved writes every reserved shard before it is
+reported, so no reserved row is left unwritten. A source's prepared data and an owner's
+plan live only as long as an emission reads them: an owner frees its plan as
+soon as its shard is emitted, a base owner's task frees its source once the
+owner is emitted, a variant wave first prepares, in one ordered run, each
+source its variants read that is not prepared, and after the wave frees every
+source no queued variant names, and each shard is freed once it is appended.
+Preparation reads only the ownership-neutral body and the frozen solution and
+dismantle results, so a source prepared again for a variant wave is the one
+its base wave prepared. A shard emitted before the wave's
 reservations names the shorter procedure prefix it was cloned from; appending
 relocates it exactly like one emitted after them. Proving uniqueness settles
 against every source's prepared projections, so that schedule prepares every
@@ -27990,7 +29027,7 @@ failure path and `List.set` would copy it on every call. Every exported
 worker (`LIR.LirProcSpec.exported`: the template, integer list, lambda,
 dictionary-entry and default workers a module unit defines for other
 objects, of which the erased-ABI dictionary entries are pinned) is an
-outcome publisher (`LIR.LirProcSpec.outcome_publisher`), and a publisher
+outcome publisher (`LIR.LirProcSpec.module_worker`), and a publisher
 whose signature nothing pins and whose solved capability is nonempty
 publishes its outcome-restitution variant
 (`Solution.publishesOutcomeVariant`). ARC reserves an exported worker's
@@ -28043,10 +29080,9 @@ is needed. A nonempty
 capability retains every outcome row, including zero masks on consuming paths.
 
 The initial closed capability is deliberately exact and total. It applies only
-to a direct Roc procedure whose committed return layout is a top-level tag
-union whose committed representation contains RC state (so the certifier can
-track the result value), whose every normal return is reached with one
-statically known `assign_tag` discriminant for the current binding of the
+to a direct Roc procedure whose result is an RC-bearing tag union or
+descriptor-backed result storage, whose every normal return is reached with one
+statically known tag-constructor discriminant for the current binding of the
 returned local, and whose ownership-neutral
 control-flow graph can account mechanically for every ownership-moving
 statement on every path. The solver propagates one bit per represented owned
@@ -28088,7 +29124,11 @@ parameter mask is forbidden, because independent branches can otherwise
 materialize every subset of sixteen parameters.
 
 Every write to the returned local first kills the current discriminant witness;
-only an `assign_tag` to that exact binding establishes a replacement. Thus an
+only an `assign_tag` or a `dyn.tag` with an immediate discriminant to that
+exact binding establishes a replacement. A fixed tag row has the same
+label-ordered discriminants at every instantiation, even if a payload needs a
+descriptor. Lowering emits those indices directly; when the row itself is
+open, a table-supplied index proves no outcome. Thus an
 alias, `set_local`, call result, store, or other rebind between tag construction
 and return rejects the capability rather than reusing stale tag information.
 The initial join rule carries a known witness only across a jump whose body is
@@ -28104,7 +29144,8 @@ for the staged feature, not a fallback that later stages may compensate for.
 Expanding the boundary requires declaring the additional transfer equation
 here first and pinning both its accepted and rejected cases with tests.
 
-A caller uses restitution only when the result-control relation is explicit in
+A caller uses restitution only when its instantiated result carries RC state
+(so the certifier can track the call receipt) and the result-control relation is explicit in
 LIR. Until that proof succeeds the call continues to target the unconditional
 base procedure, which releases every unreturned owned argument itself. The
 direct call result may pass through pure same-value aliases and join
@@ -28114,7 +29155,8 @@ statement `match` over a call result declares its merge join before switching.
 Each explicit switch arm is
 matched by its integer value; the default arm denotes exactly the signature's
 outcome rows not named by explicit arms. For an argument position, an arm may
-restore the unit only when every outcome reaching that arm carries the bit.
+restore the unit only when every outcome reaching that arm carries the bit,
+and an arm no outcome reaches restores nothing.
 The caller proves that no occurrence of the argument's ownership place exists
 between the call and refinement or on an arm where the bit is absent. Uses
 after a shared continuation therefore reject the transfer unless every outcome
@@ -28335,8 +29377,12 @@ is a view of the slots it covers. It holds no unit: its field reads are
 reads of the container's slots offset by the view's first slot, so a
 consumed read through it takes those slots from the container, and its
 other uses observe its whole range. A borrowed tag union read out of a
-container is a view of its one slot: nothing reads through it except an
-ownership-complete payload view, which carries the union's whole unit. It is
+container is a view of its one slot. An owned read of the active variant's
+complete refcounted payload can take that slot at the read. Later reads of
+sibling fields need no retain; a later observation of the same slot or intact
+record still needs its unit. The union view itself remains borrowed unless
+it has a separate reason to hold the slot. A borrowed payload view also
+carries the union's whole unit. The union view is
 held when that payload reaches a consuming operand (the closure read out of a
 record of closures, whose captures are unwrapped and passed to the closure
 body), or when it dismantles through that payload view (the held tag-union
@@ -28489,6 +29535,18 @@ match likewise uses only its source:
 a borrowed capture view reaches the source's place through its borrow link,
 and an owned capture retains through the source at the match. Only releases
 use every place.
+
+Each emission settles its ownership places once, before it plans anything
+(`OwnershipPlan`). For every local of the procedure's frame the plan records
+the binding mode this emission gives the local, the local whose ownership unit
+an occurrence of it moves, and the leader of its ownership place: the binding
+reached by following, from the local, the representative its projection alias
+reads or else its solved lender, stopping at the first binding this emission
+owns. The plan is built from the solved modes, the dismantle plan, and the
+bindings the emission's signature overrides to owned, and planning and emission
+read binding modes, units, and places only from it, so no decision of one
+emission can combine answers taken from those sources at different points. A
+Debug compiler checks the plan against its inputs as it is built.
 
 The ownership-place query asks whether a path from a statement reaches a use
 of a root's place before a statement that rebinds the root. Its cost is linear
@@ -29273,6 +30331,10 @@ edges the solver already walks:
   visible container is visible
 - direct-call argument-to-parameter and return-to-result relations, and the
   ordinary return-to-result relations
+- addresses: the address of memory that holds counted values is visible with
+  them, in both directions, so it links to the box it was cast from, to each
+  value a store puts there, to each load's result, and, like a value, to its
+  copies and to the parameters it is passed to
 - low-level ops, from explicit `RcEffect` data
 
 Bidirectional containment keeps every reachable-value tree uniformly
@@ -29293,6 +30355,15 @@ spreads further than strictly necessary, which only keeps counts atomic
 that could have been plain, never the reverse. The mask is explicit
 primitive data, exactly like the rest of `RcEffect`; the analysis never
 guesses an op's sharing from its name or shape.
+
+A store's result is nothing, so no mask about the result can describe it.
+`args_stored_into` names the arguments whose memory an op stores its consumed
+arguments into, and links the two.
+
+An address is not counted, so the analysis runs over more locals than the rest
+of the solver: those that hold counted values and those that address memory that
+does. The tail loop of a constructor builder, the slot a caller gives its callee
+for a result, and an updated box reach their contents through addresses alone.
 
 Emission attaches the chosen atomicity to each `incref`, `decref`, and
 `free` statement as explicit data; backends and the interpreter follow it
@@ -29465,19 +30536,26 @@ the base solver's combined definition and use constraints. Direct calls establis
 directed signature dependencies between components rather than merging a call
 graph into one ownership domain.
 
-Every component begins dirty. A dirty component is reseeded and solved against
+Components are settled callees first. A component's level is one more than the
+highest level among the components its procedures call, and components that
+call each other share a level; the levels are settled in ascending order, so a
+component is first analyzed against the final signatures of everything it
+calls outside its own level and is analyzed again only when a signature of its
+own level changes. Every component of a level begins that level dirty. A dirty
+component is reseeded and solved against
 a frozen signature/return-row snapshot; independent components may run on
 workers with private compact domains and query state. The coordinator commits
 results in deterministic procedure order after the wave drains and dirties
-callers only when signature bits or return-row contents change. Moving an
+callers of the same level only when signature bits or return-row contents
+change. Moving an
 unchanged row to a different table offset does not change its contents. Clean
 component results remain valid while those inputs stay fixed; newly discovered
 return capabilities must not inherit a stale poisoned lattice verdict.
 
 A consuming-use proof is reused only while its exact
 consumption inventory is unchanged; holder-adding uses remain
-signature-dependent. Committed takes still require their own settlement, and
-every component starts that settlement dirty. Only the converged result
+signature-dependent. ARC insertion settles once, after its takes are
+committed and against them. Only the converged result
 outlives reusable analysis scratch. The whole-program analysis remains a test
 oracle, not a production replay or fallback.
 
@@ -29567,8 +30645,9 @@ the per-field propagation. A complete aggregate field read whose root's ownershi
 place is used after it is such an occurrence, since emission retains the
 projected value right after the read (see the place rule under field takes);
 the analysis reads that decision rather than re-deriving it. Takes are decided
-after the borrow modes, so the solver settles without
-them and emission re-derives uniqueness against the committed takes, settling
+after the borrow modes, and nothing between the mode solve and emission reads a
+uniqueness verdict, so uniqueness is settled exactly once, after the takes are
+committed and against them, settling
 the unique-return bits and the per-field unique-return mask of each signature
 to a fixpoint; a caller taking a field out of a callee's dying `Try` record
 result thus holds the callee's fresh birth, and a caller taking back a
@@ -29596,7 +30675,9 @@ with every link of the borrowed alias chain down to it free of holder-adding
 occurrences. This is the shape a Builtin wrapper leaves behind when its inlined
 parameter feeds an op that only inspects the list, such as `list_owned_unique`.
 The certifier accepts such a claim when the birth holds at the end of the
-argument's chain of single alias definitions.
+argument's chain of aliases. Each link is one source that every definition of
+the alias names: emission unshares a statement suffix that several paths reach
+into one copy per path, so one view can have a definition in each copy.
 
 The first two conditions are one more monotone bit per local in the ARC
 solver—born unique, destroyed by any flow edge that can add a holder—
@@ -30040,9 +31121,9 @@ passes null, with no refcount statement. Lowering records the call's
 ownership source on every erased call, which ARC solves as demanding the
 closure's unit, so a closure parameter is owned and can die at its call,
 and marks a call whose result holds exactly one erased-callable slot
-(`result_reuse`), which consumes the unit there. A deferred `.lss` call keeps a retained
-closure reference for whoever drives it and never transfers; a deferred
-`.boxy` call transfers when the closure dies there.
+(`result_reuse`), which consumes the unit there. Deferral does not change
+the transfer decision: the pending record moves that unit to the callee or
+holds a separate retain for the duration of a borrowed call.
 
 The packed arguments are one fixed-arity struct whose fields remain in source
 parameter order and use each runtime representation's natural alignment. The
@@ -30175,10 +31256,19 @@ all argument registers and introduce no new callee-save or frame requirements.
 
 ## LLVM Value Representation
 
-Aggregate transport preserves storage identity. Records, tuples, and inline tag
-payloads use the same memory-view plan: an immutable alias or field read names
-its ultimate storage owner and a committed byte offset. LLVM does not rebuild
-these aliases or field reads field by field. The existing per-proc
+Aggregate transport preserves storage identity. Records, tuples, inline tag
+payloads, strings, lists, and boxes use the same memory-view plan: an
+immutable alias (an `assign_ref` of kind `local`, `nominal`, or
+`list_reinterpret`) of any of these layouts, or a record or tag payload
+component read of a record or tag union, names its ultimate storage owner and
+a committed byte offset. LLVM does not rebuild these aliases or field reads
+field by field, and does not copy a string, list, or box header into a slot of
+its own. Every emitter of these layouts writes a local's slot only at the
+local's own definition: builtins read headers by value and write only through
+the target's address, and in-place list and string updates change heap memory
+only. Locals in deferred string-match captures are the exception, because
+emission writes them outside their LIR definition, so they are never views or
+view sources. The existing per-proc
 value planner uses the shared LIR access inventory and liveness solution to
 prove these views. A join declaration does not mutate its parameters: an
 `initialize_join_param` write is an ordinary definition. Single-definition join
@@ -30188,6 +31278,19 @@ execute repeatedly: a view may not remain live across its storage owner's next
 definition. View chains are resolved once, and all reads through them extend the
 owner's LLVM slot lifetime. A view's definition does not overwrite its owner's
 bytes.
+
+The inverse also holds: a record field or tag payload operand of a
+construction is a part of the construction's target, defined directly at the
+byte offset where the construction stores it, so the construction leaves it in
+place instead of copying it. The plan admits a part when the operand has
+exactly the stored layout, when the operand and the target each have one
+static definition and are immutable, non-parameter, memory locals outside
+deferred captures, when every definition writing the owner's bytes lies in the
+owner's definition's straight-line block, and when no local that reads the
+bytes a part's definitions write (the owner, a view of it, or an enclosing
+aggregate the target is itself a part of) is live on entry to any of those
+definitions. A box target's bytes live in a fresh heap cell, so its operands
+are never parts.
 
 An ordinary indirect fast-call parameter with no body writes can use the
 caller's storage directly. Tail-group parameters keep their snapshots because
@@ -30274,9 +31377,14 @@ A record or tag literal writes each byte of its storage once: its fields, or
 its payload and discriminant, and then zeroes only the bytes those leave (the
 padding between fields, the bytes between a short payload and the
 discriminant, and the alignment tail). It never zero-fills its storage and
-then overwrites it. LLVM's SROA rewrites an `llvm.memset` that lands on a part
-of a slot it promotes as a vector by first loading that part's old value. The
-load makes the slot live into its block, so mem2reg gives every join inside a
+then overwrites it. A gap shorter than the aggregate's alignment is padding
+and is zeroed by aligned integer stores; only a short variant's unused payload
+bytes take an `llvm.memset`. A constructed aggregate is often copied whole
+right after it is built, into a list item, a box, or a parent, and LLVM's
+memcpy optimization pass rewrites a `memset` followed by such a copy by
+updating its memory SSA at a cost proportional to the block, once per pair.
+LLVM's SROA rewrites an `llvm.memset` that lands on a part of a slot it
+promotes as a vector by first loading that part's old value. The load makes the slot live into its block, so mem2reg gives every join inside a
 loop around the write a phi of the slot's previous-iteration bytes, which
 nothing reads. A zero-fill under every field puts such a memset on every part
 of the slot; zeroing only the gaps puts it only on bytes nothing else writes.
@@ -30362,8 +31470,8 @@ into a reused allocation that the capture points into.
 
 The dev backend's shared driver (`LirCodeGen`, `FrameBuilder`,
 `CallingConvention`) serves every instruction set listed in
-`backend/dev/isa.zig`'s `Isa`. Each component computes its `Isa` once from the
-target with `isaOf`, and every instruction-set choice is an exhaustive
+`backend/dev/isa.zig`'s `Isa`. Each component computes its `Isa` once from its
+`Abi`, and every instruction-set choice is an exhaustive
 `switch (isa)` that names each instruction set's answer. The driver never
 compares `isa` with `==` or `!=` and never gives a `switch (isa)` an `else`
 prong: adding an instruction set must make every choice a compile error until
@@ -30374,6 +31482,68 @@ set. Code that builds a backend for a specific target asks `isaOfOrNull`, so
 the list of instruction sets lives only in `isa.zig`. Code that runs generated
 code in-process asks `isa.host`, never `RocTarget.detectNative`, which maps an
 architecture without a code generator to one that has one.
+
+The code generator family (`LirCodeGen`, the per-instruction-set `CodeGen` and
+`Emit`, `CallBuilder`, `DeferredFrameBuilder`) is parameterized by
+`isa.Abi`, never by `RocTarget`. An `Abi` names exactly what the generated
+machine code depends on: the instruction set and the calling convention
+(System V or Windows on x86-64; AAPCS64, Apple or Windows on AArch64). Every
+`RocTarget` with the same `Abi` shares one instantiation, which `abiOfOrNull`
+selects; what differs between those targets, such as the object format, symbol
+naming and CPU level, is runtime data the generator's callers pass in. A
+generator that read anything else about its target at compile time would be
+instantiated once per `RocTarget` again, and each instantiation is compiled
+into every binary that contains the backend.
+
+The shared driver is written for every word size, which is part of the `Abi`
+(`Abi.ptrBitWidth`; the driver asserts an 8-byte word until a 32-bit
+instruction set has a code generator), and names each register width by the
+kind of value, from `backend/dev/widths.zig`: `word_width` for a target word
+(pointers, lengths, sizes, addresses), `wide64_width` for a value that is 64
+bits on every target (U64, I64, F64 bits, an i128 or Dec half), and
+`scalar_width` for an integer or bit pattern of up to 8 bytes held in one
+register whose width follows its layout. Shared code never writes `.w64`, which
+names no kind of value. `ci/zig_lints.zig` rejects a `.w64` outside code for
+one instruction set: a `switch (isa)` arm, the code after a `switch (isa)` that
+only one instruction set reaches, an `if` on a `comptime switch (isa)` that is
+true for one instruction set, a function on the lint's list of
+single-instruction-set functions, or a test. A width follows the kind of value,
+never an immediate's numeric value: a small U64 is still 64 bits. Every helper
+that works on a register says how wide the register is. Most take a `comptime
+width: widths.RegisterWidth` argument, so a call without one does not compile.
+The rest have the width in their name (`emitLoadW8`), or always use the word
+width because they work on addresses (`emitLeaStack`). A `u64` or `i64`
+argument to a C function is passed with a `…Wide64` builder method. In debug
+builds, each call checks its arguments against the function's parameters: there
+must be one argument per parameter, and the `…Wide64` arguments must sit
+exactly at the `u64` and `i64` parameters. A struct that the generated code
+shares with the runtime, such as a request it passes to a builtin, is laid out
+at the target's pointer width by the runtime's own target-width function where
+it has one, such as
+`native_callable.pendingByteSize`, and otherwise by
+`boxy_runtime.desc.externLayout`; never by `@offsetOf` or `@sizeOf`, which
+describe the compiler's own machine. Word sizes and register bit counts use
+`target_ptr_size`, `word_bits` or `scalar_bits`, never a literal 8 or 64. A
+64-bit value's own size stays 8. Stack argument slots stay 8 bytes until the
+32-bit calling convention. On a 4-byte-word target `wide64_width` and
+`scalar_width` are compile errors, and a 32-bit instruction set's
+`RegisterWidth` has no `w64` member, so a stray `.w64` is one too, until the
+driver routes those values through register pairs.
+
+Outside code for one instruction set, the driver reads every register that
+plays a fixed role from the instruction set's `Emit(target).CC`, never from a
+`switch (isa)`: the argument registers (`PARAM_REGS`, `FLOAT_PARAM_REGS`), the
+frame, stack and scratch registers (`BASE_PTR`, `STACK_PTR`, `SCRATCH_REG`),
+the C and Roc return registers (`RETURN_REGS`, `ROC_RET_REGS`), the register
+that holds an immediate result stored through the hidden return pointer
+(`RET_PTR_COPY_REG`), the tail-call registers (`TAIL_CALL_TARGET_REG`,
+`TAIL_CALL_DELTA_REG`), the caller's stack-argument base and the incoming
+stack-argument offset (`CALLER_STACK_ARG_BASE_REG`,
+`INCOMING_STACK_ARG_BASE_OFFSET`), and the callee-saved registers the entry
+code keeps the result and `RocOps` pointers in (`RESULT_PTR_SAVE_REG`,
+`ROC_OPS_SAVE_REG`). A new instruction set supplies its roles by defining its
+`CC`. The entry wrappers keep their own registers, because there the roles
+differ from the `CC` names.
 
 An explicit reference-count statement on a stack value computes the value's
 address directly into the helper's first argument register and loads an
@@ -30799,9 +31969,9 @@ Compile-time constants use checked finalization after the coordinator's
 frontend tasks have completed. Standalone checking clients complete their
 prepared modules directly. The compilation's strategy decides which of two
 evaluators completes each root ("Compile-Time Evaluation Strategy"). The
-`.boxy` evaluator completes every root of a `.boxy` compilation, and of an
-`.lss` compilation every root that neither holds a function value nor reads
-one, along with every literal argument root:
+`.boxy` evaluator executes the pending roots of a `.boxy` compilation, and
+the Boxy-only literal argument and interpolation validation of an `.lss`
+compilation:
 
 ```text
 checked CIR
@@ -30814,8 +31984,8 @@ checked CIR
   -> store eval result in ConstStore
 ```
 
-The Solved program of an `.lss` compilation completes the roots holding a
-function value and the roots reading one:
+The Solved program of an `.lss` compilation completes pending ordinary
+constants and function-valued roots alike:
 
 ```text
 checked CIR
@@ -30878,14 +32048,15 @@ stored constants is a compiler bug in one of the evaluators or
 in the data they consume.
 
 Both evaluators store the same checked values in `ConstStore`, so a checked
-module holds the same values whichever strategy completed it. A function
+module holds the same values whichever strategy completed it; each strategy
+still files its own entry, since an image is at its writer's layouts and no
+stored value is shared between strategies (Stored Images). A function
 value alone is stored in the representation of the strategy that completed
 it ("Stored Function Values"), which is why a root holding one, and every
 root reading it, belongs to the evaluator of the compilation's own strategy.
-`roc check` and every other compilation with no runtime consumer name
-`.boxy`, so the `.boxy` evaluator completes all of their roots. The
-code-generation backend `--opt` selects affects compile-time evaluation only
-through the strategy it defaults to.
+`roc check` defaults to `.boxy` and honors an explicit `--specialize` for
+compile-time evaluation. The code-generation backend `--opt` selects affects
+compile-time evaluation only through a runtime command's default strategy.
 
 Check-only ARC insertion runs the borrow-inference solver in its single-variant
 form. A shared host/runtime LIR program instead applies its declared runtime
@@ -30895,11 +32066,13 @@ specialization and each commit their own LIR and ARC output; they do not repeat
 checked-to-Monotype lowering.
 
 The evaluator produces a runtime value. Checking then stores that eval
-result as checked-stage data in the checked module's `ConstStore`. `ConstStore`
-stores checked Roc values only. It does not contain Monotype nodes, Lambda
-Solved data, Lambda Mono decision data, runtime addresses, allocation identity,
-layout ids, runtime discriminants, field offsets, LIR locals, LIR procedure
-ids, backend symbols, backend bytes, or host handles.
+result as checked-stage data in the checked module's `ConstStore`: a value
+that is data alone as its image, the memory it occupies at the 64-bit layout
+of its stored type (Stored Images), and a value holding a function or a
+failure as nodes. `ConstStore` contains no Monotype nodes, Lambda Solved
+data, Lambda Mono decision data, runtime addresses, allocation identity,
+layout ids, LIR locals, LIR procedure ids, backend symbols, or host handles;
+an image's pointer words hold offsets into its own block.
 
 Compile-time finalization evaluates dependency-ready roots in batches. Each
 batch is lowered to LIR once, ARC is inserted once, the dev backend emits native
@@ -31055,6 +32228,200 @@ signaling overhead, not the reporting period. Roots that exceed the threshold
 are reported, then the worker waits interruptibly until the next per-root report
 deadline or finalization stop.
 
+### Stored Images
+
+A compile-time root whose value is data alone, holding no function value
+and no failed value, is stored as an image (`ConstStore.ConstImage`), the
+root node's value (`ConstValue.image`): one block holding the value at
+offset 0 and then every live allocation it reaches, at the 64-bit
+little-endian layout of the root's stored type, with the offsets of the
+words that point into the block, the type the value was stored at
+(`ConstImage.root_type`), the content digest of its layout, and its own
+digest. A pointer word holds the block offset it points at. Allocations
+carry static refcount headers, lists and strings keep their capacity (Static
+Lists And Strings Keep Their Capacity), every NaN is Roc's one NaN, and no
+list or string is a seamless slice. The producer decides the form: a root
+whose const plan can hold no function is data alone. A value holding a
+function or a failure is stored as nodes, and each of its parts whose value
+holds no function is an image of its own, the child node's value
+(`ConstStoreWriter.fillPartImage`), at the type the part has in the value's
+stored type, whenever the part's layout is a function of that type alone:
+its const plan holds no function, or holds `.boxy` functions, which every
+layout holds as erased callables, and its type is closed. Two kinds of
+function-free part therefore stay nodes: one of an `.lss` type that can hold
+a function (an empty list of functions, `None` of `[Some(a -> a), None]`),
+whose layout is its lambda sets', which its type does not decide, and a part
+of a `.boxy` capture of a polymorphic function whose type holds a variable
+in the type of a function it could hold. No list is stored as packed bytes,
+and `ConstValue` has no number, string or zero-sized form: a number or a
+string is only ever part of an image. Every
+reader takes an image child as it takes a root's image: Boxy restores it
+through `restoreImageStep`, static data freezes or re-encodes it into the
+value holding it (`StaticInitializerMachine.writeStored`), and Monotype
+restores it as its literal or as one stored static data candidate named by
+the image's node (`BodyContext.restoredImagePart`,
+`StaticDataValue.stored_image`). Whether a root is data alone is whether
+its node is an image (a root's type is closed, and a root holding no
+`.lss` function has a layout its type decides).
+
+Every producer of a data root writes its image. An evaluated root's image is
+written by one copying pass over evaluator memory guided by the root's const
+plan (`NativeRootExport.imageRoot` over `frozen_graph.ImageGraph`, the
+freezer static-data slots use): a list of scalars is one copy, and a shared
+allocation is copied once. That pass writes the 64-bit layout whatever the
+width of the evaluation, reading the evaluator's memory at its own width, so
+a 32-bit compiler host (the interpreter path) stores the images a 64-bit one
+does. A Solved program's root is stored at its declaring module's rows,
+which the program's row joins can widen past (`declaredRootType`); the root's
+plan then carries the stored type's shape (`ConstRootPlan.stored`), and the
+pass writes the image at that shape (`NativeRootExport.imageRootAt`): each
+tag as the stored union's variant of the same name, at the discriminant and
+payload layout the stored type gives it, and each part at its stored
+offsets. The declared row holds each of its labels once, and the value
+inhabits it, so a tag whose name the stored union lacks is a compiler bug. A
+part whose evaluated and stored shapes are one is copied by the ordinary
+pass. This is the inverse of a read's re-encoding below, so every image is at
+the layout of the type it is stored at, whichever program evaluated it.
+A value-form root (Value-Form Roots) is written as its image straight
+from its checked expression (`ConstStoreWriter.ValueFormImage`), part by
+part at the 64-bit layout exactly as the evaluation of the same expression
+is written: each list's items in an allocation of their own, and a constant
+it reads is that constant's image copied through the part's plan
+(`NativeRootExport.imagePart`). Every image holds each allocation content
+once (`ImageGraph.mergeEqualAllocations`). A literal argument root is an
+evaluated root.
+
+The image's digest is computed once, as the image is stored, over the
+identity of the type the value was stored at (`ConstTypeStore.identityDigest`:
+its structure, with tag and field names by their text and named types by
+their declaring module, name and arguments), the content digest of the root's
+layout (`layout.Digests`, a function of the layout's structure alone, the
+same in every program and on every target), the block, and the pointer
+offsets. Two values with one layout and one block at different types (`A` of
+`[A, B]` and `C` of `[C, D]`, or a `Celsius` and a `Fahrenheit` of one
+backing) are different values with different digests, so nothing keyed by a
+digest takes a renamed tag for an unchanged value. Everything that names the value by
+content reads that digest: a module's interface and object-input digests
+(`boxy_interface.Digests.hashRootValue`) never walk an imaged value. Object
+keys are needed without a cache manager too: a runtime unit takes the object
+compile-time evaluation built in the same compilation by its key
+(`BuildEnv.boxyObjectWithKey`).
+
+**Reads.** A read at the image's own layout copies the block once as one
+static data node and relocates each pointer word by the node's address; the
+root's own bytes are the slot's value, its pointer words relocated into the
+block (`StaticInitializerMachine.freezeImage`). The read's layout digest
+equal to the image's decides it. A read at another layout, a 32-bit target's
+or a tag row an LSS row join widened past the stored one, re-encodes the
+image at compile time (`reencodeImage`): the reader commits the stored
+type's layout at the 64-bit width from the type alone, through the shared
+layout graph every strategy's layouts are committed through
+(`ImageLayouts`), reads the image's bytes at that layout and writes each
+part at its own layout through the read's const plan, tags matched by name.
+No second description of the producer's layout is stored: layout is a
+function of type and pointer width only, and a debug compiler asserts that
+the committed layout's digest is the image's.
+
+Reads of number roots, discriminant-only tags and strings stay literals in
+LIR (range proving, branch folding and overflow elision read them). A reader
+decodes such a literal from the image through its stored type
+(`ConstStore.imageLiteral`), never from the reader's own type, which an LSS
+row join may have widened: a number is the root's bytes at its primitive; a
+string is its descriptor's bytes and capacity; and a payload-free tag of a
+union whose value is its discriminant alone (the root is exactly the
+discriminant's width, `layout_shape.discriminantSize`) is the tag at the
+index the root's bytes hold among the union's tags in byte-wise name order
+(the order that assigns discriminants). Each reader then applies its own
+rule: Boxy keeps a number, and a tag its committed layout stores as a
+discriminant alone, as its literal and reads everything else as static data
+(`Builder.restoreImageStep`); Monotype keeps a number, a tag, and a string
+without spare capacity as its literal (`BodyContext.imageLiteralExpr`),
+wrapped in one `.nominal` per nominal layer of the read's type, and makes
+every other image root a stored static data candidate, which Solved-to-LIR
+lowering never treats as immediate. The wasm target-configuration reader
+reads its constants' literals the same way.
+
+An image is at the layouts of the strategy whose evaluator wrote it, so a
+checked module's cache entry is filed under its typing inputs and the
+compilation's strategy (`coordinator.checkedEntryKey`): each strategy keeps
+its own entry, and no stored value is shared between `--specialize=yes` and
+`--specialize=no`. Layout depends on pointer width alone, so one image serves
+every 64-bit target.
+
+Compiler hosts are little-endian, as the checked cache's raw-byte format
+already requires (a big-endian host fails to compile), so an image's bytes
+are the evaluation's own.
+
+### Constant Pool
+
+A stored image is named by its digest wherever it is emitted: static data
+materialization emits a read image's block as one node named
+`roc__i{digest}` (`StaticDataExport.pool_image`), with its pointer words
+relocated to itself, so every program and every unit carrying one image
+names it alike and the name is exact, the digest being the image's identity
+(Stored Images). A whole-program object (`--specialize=yes`, `--opt=speed`
+or `--opt=size`, a pieces composition) defines each image it reads once,
+since one static-data build keeps one block per digest and a composition
+keeps one datum per name.
+
+A `.boxy` unit image holds no image. Its composition leaves every image its
+kept code names out of the unit's data and imports it by name instead, the
+import marked as the pool's (`UnitImage.import_pool`), so a unit's cache
+entry records the digests of the images it reads and none of their bytes.
+The images live in the checked modules' constant stores, which the
+compilation already holds; a consumer finds one by digest through an index
+over the stores (`ConstStore.ImageIndex`). A digest no store holds is a
+compiler invariant: a unit's key covers the stored values its lowering read.
+
+Every consumer of unit images places the images their atoms name:
+
+- A link that places images (the ELF, Mach-O and COFF fast dev links and a
+  dev run's composed run image) resolves pool imports during its atom walk
+  (`unit_walk.Pool`), keeps an image exactly when an edge of a reached atom
+  names it, lays the kept images out in digest order after the placed
+  images' writable data, copies each kept image once, writing its pointer
+  words as the absolute addresses they point at in the same pass, and adds
+  one loader relocation per pointer word (an ELF relative relocation, a
+  Mach-O rebase, a COFF base relocation, a run image rebase). An image no
+  reached atom names is never read.
+- An in-process loader (compile-time evaluation's, `roc test`'s and a glue
+  run's) places an image the first time a loaded image names it, once for
+  the loader's lifetime (`UnitImageLoader.Pool`).
+
+What a link keeps is decided by the atoms of the images, built with each
+unit's image in parallel and exact. A unit's writable data divides into
+atoms like its block: one per datum of the static data a format keeps
+writable (an ELF object's pointer-bearing `.data.rel.ro`, Mach-O's
+`__DATA,__const`), each reached only through an edge of a reached atom, and
+roots for the rest of the writable data (the global offset table, data an
+object keeps outside its static data), which a placed image always reaches.
+A field in writable data reaches its target from its own atom. Writable
+data is still placed whole; a site in an unreached data atom is neither
+written nor given a loader relocation. So a constant is kept exactly when a
+kept function references it, directly or through another kept datum: the
+walk starts from the `provides`, follows every call, address and datum, and
+never consults the checked program's own reachability walk
+(`compile.boxy_reach`), which may miss what only the images know.
+
+The wasm link keeps its own form: a wasm unit defines each image it reads
+as a weak data segment under the image's name (`contentNamedStaticData`),
+and its atom walk keeps one definition of a name, and only the segments
+reached code names. A wasm unit therefore still carries the bytes of the
+images it reads; the walk decides what the module holds exactly as above,
+so a linked wasm module holds each reached image once, as a pooled native
+link does. What the pool would add for wasm is only a smaller unit cache
+entry, and it is not built: a wasm unit's data pointers are not absolute
+words a link writes and a loader rebases but relocations of the unit's
+own module form (`__memory_base` plus an offset, kept as the unit image's
+sites, `UnitCompile.imageOfModule`), and a wasm unit image's data imports
+resolve only to data another linked unit defines (it has no pool marking
+like `UnitImage.import_pool`). Pooling wasm images would take a pool import
+in `WasmUnitImage` and a wasm-side placement emitting those relocations for
+each kept image's pointer words.
+
+`--timings` reports, per fast dev link and composed run image, the images
+the units name, the ones placed, and their bytes.
+
 ## Test Root Ownership
 
 `roc test` runs the `expect`s the developer wrote. Whether a module's roots
@@ -31192,6 +32559,69 @@ and, for a hosted symbol, a stub that crashes exactly as a hosted call in an
 in-process test does. It then calls the planned roots' wrappers, found by module
 and source root index through the test-root tables, with the existing
 bool-root runner.
+
+### Unit-Image Glue Execution
+
+A `roc glue --opt=dev --specialize=no` with a cache, on a compiler whose host
+loads unit images, runs its glue spec from unit images loaded into the
+compiler's own process, not from a plugin object compiled for the run. The
+choice is the same switch on optimization, strategy, cache presence and host
+as a composed dev run (`unitImageGlueApplies`, `unitImageRunApplies`), never a
+reaction to a failure, and it is what `roc glue` does by default. Every other
+glue run that compiles its spec lowers the whole spec and persists nothing it
+compiled. A dev run
+(`--opt=dev` with `--no-cache` or `--specialize=yes`) compiles that program
+with the dev backend into the compiler's own executable memory, beside its
+frozen data (`DevGlueCode`); `--opt=dev` never reaches LLVM. `--opt=size` and
+`--opt=speed` compile it through LLVM into a plugin object and load that
+object. An installed shorthand names a spec that is already compiled: its
+plugin object, built specialized with `--opt=speed` at install time, is
+loaded whatever `--opt` says, and only an explicit `--specialize=no` compiles
+the installed source instead, as any other spec. Loading it lowers nothing:
+the spec is checked, the plugin's stamp is verified against the checked
+root's identity, and the marshaller reads the entrypoint's host boundary
+(below), which is the host ABI the plugin's wrapper was compiled against
+under either strategy (`InstalledGlueSpec`).
+
+A glue spec is an app on the glue platform, so its program is rooted and
+divided exactly as a composed dev run's is: the spec and every module it
+imports, the glue platform's modules among them, are library units, and the
+platform's main module, which has the `make_glue` requirement, lowers with
+the spec's types in the root unit, whose image exports the `roc_make_glue`
+wrapper in the `(ret_ptr, args_ptr)` convention. The command builds those
+units as a composed dev run does (`lowerRunUnits`), each restored from the
+per-module cache or lowered, compiled by the dev backend and filed there
+under the key a run or build of the same program would use, so the three
+commands serve one another's units. The units run in the compiler's process,
+so they are compiled for the CPU level this machine executes
+(`host_cpu.nativeTarget`), the one target of every unit the compiler runs
+in its own process: compile-time evaluation's objects, `roc test`'s test
+units and these (`inProcessUnitTarget`). It then loads the builtins' unit, every other library unit after
+everything it imports, and the root unit, binding imports as a test unit's
+are bound (`LoadedUnitImages`), and calls the wrapper under the in-process
+host. The loaded images outlive the copying of the generator's result, which
+can borrow their immutable data.
+
+A unit's key covers everything its code is a function of (Caching Under
+`.boxy`): the module's source and stored values, its imports' interfaces and
+export records, the compiler, the target and the optimization level. An
+unchanged spec therefore costs a glue run its checked-module cache reads and
+the loading of its images, with no lowering and no code generation; an edit
+to the spec, to a module it imports or to a glue platform module rebuilds the
+units whose keys the edit changes and no others. The platform being described
+is input data to the generator and is in no unit's key.
+
+With every unit restored, no program lowered by the run names the layouts
+`roc_make_glue` takes and returns. The marshaller reads them from the
+entrypoint's host boundary instead (`postcheck.Boxy.EntrypointSchema`,
+`CheckedPipeline.BoxyEntrypointBoundary`): a `.boxy` program over the root
+unit's module set that lowers nothing, converts the entrypoint's checked type
+and commits the layout of each argument and of the result, and collects the
+named record and tag union schemas they reach. A layout is a function of its
+type alone (Per-Module Output), so these are the layouts the root unit's
+wrapper was compiled against, whichever run compiled it. The boundary is
+computed the same way whether the root unit was restored or built, so the
+marshaller has one source for it.
 
 ### Command-level execution
 
@@ -31443,18 +32873,14 @@ tuple, record, and tag-payload fields are slices.
 const ConstStr = ConstBlobDataId;
 ```
 
-A stored string or packed list is a whole blob, never a view into a longer
-one. How evaluation's allocations shared bytes (a seamless slice of a longer
-allocation) is runtime representation and does not enter `ConstStore`; the writer stores each string's own bytes, and equal
-contents share a blob because interning is by content. Capacity is not
+A stored string is a whole blob, never a view into a longer one. How
+evaluation's allocations shared bytes (a seamless slice of a longer
+allocation) is runtime representation and does not enter `ConstStore`; an
+image holds each string's own bytes (Stored Images). Capacity is not
 representation: `ConstList.capacity` records a list's beside its items, which
-may be nodes, a packed blob, or nothing, and `ConstString.capacity` records a
-string's beside its blob (Static Lists And Strings Keep Their Capacity).
-Strings and packed scalar lists intern into the same exact-content namespace.
-Packed multi-byte scalars use little-endian checked-value bytes;
-this is target-independent `ConstStore` data, not a captured host allocation or
-backend-owned byte sequence. Post-check lowering validates the byte count
-against the scalar layout before making a runtime static-data view.
+are nodes or nothing, and `ConstString.capacity` records a string's beside its
+blob (Static Lists And Strings Keep Their Capacity). A string node has no
+producer: a string is data alone, so it is part of an image.
 
 `ConstScalar` is a closed checked scalar representation:
 
@@ -31735,8 +33161,8 @@ expression is read outside its owner.
   parent holds, becomes a read of that local. Each later read is a fresh read
   of the local. Static-data candidates and parts reached again in one restore
   are promoted the same way.
-- A leaf (scalar, string, empty or packed list, zero-sized value, crash) is
-  never bound. Each read restores its own literal, which costs nothing where
+- A leaf (an image, an empty list, a crash) is
+  never bound. Each read restores its own literal or static datum, which costs nothing where
   a shared local would cost a reference count.
 - The let of a promoted node goes around the restore's result, outermost first
   in node completion order, so each let follows the lets its value reads. A
@@ -31924,7 +33350,7 @@ lambda sets the runtime program shares with it, and the runtime program would
 then reach the test's values. Which case applies is decided before anything is
 specialized, from the pending compile-time roots and the discovery roots that
 can register a literal root (`planRoots`). When there are any, evaluation
-specializes exactly what `roc check` specializes, with the program roots as
+specializes exactly what `roc check --specialize=yes` specializes, with the program roots as
 discovery roots, and afterwards the program roots alone are specialized from
 the checked modules, now holding every value stored, exactly as a compilation
 that found them all in the cache specializes it
@@ -31979,8 +33405,14 @@ instead of rescanning checked bodies and dispatch evidence. Evidence visitation
 belongs to the individual summary, so evidence shared by two templates appears
 in both summaries. Per-root template visitation still terminates recursive
 calls, and each root's final dependency list is sorted, deduplicated, and excludes
-itself. These summaries cache no transitive closure, live only for this graph
-build, and never enter checked modules or cache identities.
+itself. A read that also visits a pending constant's own entry wrapper
+shares the producer's dependencies rather than copying them into the reader.
+This is not a change in which templates the graph reaches: when scheduling
+only part of the graph, a read through an omitted wrapper still orders its
+reader after the producers that wrapper reaches. A value read that names
+only a slot (for example, a literal argument) does not visit its initializer.
+These summaries live only for this graph build and never enter checked
+modules or cache identities.
 
 
 Each level is lowered as its own consumer of the Solved program once every
@@ -32153,6 +33585,19 @@ Hosted proc entries keep their exact checked hosted ABI in both strategies. A
 boxy caller passes its arguments and receives the result in that ABI
 directly. It must not change the hosted dispatch index, hosted symbol
 name, natural C ABI signature, ownership rule, or generated glue declaration.
+
+Every hosted lambda a module holds is one of its recorded hosted definitions
+(`ModuleEnv.hosted_defs`), and so has a row in the checked module's hosted
+procedure table: the platform declarations the hosted transform rewrote, and
+the `echo!` canonicalization gives a default app. That table is the only
+source of a hosted procedure's host symbol and dispatch slot, so a hosted
+lambda outside it could not be lowered. A default app compiled without its
+staged platform (as `roc test` compiles it) has no platform header in scope,
+and each of its declarations takes its own dispatch slot in a stable order.
+Lowering reaches a hosted procedure wherever code that calls it is lowered,
+whether or not anything runs the call: a compile-time program lowers a
+function value a constant holds without ever calling the hosted procedure
+the function calls.
 
 ## Root Application Preparation
 
@@ -32398,6 +33843,20 @@ during the final link. Undefined functions referenced by the linked objects may
 remain host imports, but the linker must not treat a missing declared export as
 such an import or silently discard it.
 
+A wasm target's `minimum_memory`, `maximum_memory` and `initial_stack_size`
+are sizes `roc_target.wasm_memory` accepts: whole pages from one page to 4 GiB
+for the two memory sizes, and a multiple of the stack alignment below 4 GiB
+for the stack. The platform header is held to those rules where it is read
+(`TargetsConfig.fromAST` for a literal, `resolveCheckedConstants` for a named
+constant), and the `--wasm-memory` and `--wasm-stack-size` flags that override
+it take their accepted values from the same rules. Every size a link receives
+is therefore one both the composed link and wasm-ld can express, so neither
+re-validates a size's form: a link reports only what depends on the program,
+which is a configured size the laid-out program does not fit. Both links
+report that as the same `wasm_memory_layout` problem; the wasm-ld link reads
+the needed size from wasm-ld's diagnostic, since only the linker lays the
+program out.
+
 A wasm target's `global_base` is the first address the Roc program may use;
 the host owns every address below it, so it is at least 1. Whether a target
 has one selects the stack layout (`linker.wasmStackLayout`), and nothing else
@@ -32547,6 +34006,8 @@ Generated Zig and Rust bindings provide a `RocHost` helper for host-owned
 allocation state. Its fields are exactly the `env` and callback prefix of
 `RocOps`, with callback self pointers referring to `RocHost`. It has no
 `hosted_fns` member: hosted calls use the platform's declared linker symbols.
+Rust spells each callback as an `unsafe extern "C" fn` pointer, because a
+callback's contract is on the pointers its caller hands it.
 This helper is not passed across compiled Roc entrypoints. The glue ABI lock
 compares its complete prefix size, alignment, field offsets, and callback
 signatures with the interpreter types defined by builtins. C bindings call the runtime
@@ -32556,7 +34017,9 @@ signatures; template-local numeric assertions alone do not establish agreement
 with builtins.
 
 The glue script input and output are written using checked runtime record
-schemas and committed LIR layouts. No handwritten Zig extern record mirrors
+schemas and committed LIR layouts: those of the whole program a run lowered,
+or the entrypoint's host boundary when the spec runs from unit images
+(Unit-Image Glue Execution). No handwritten Zig extern record mirrors
 stand between `src/glue/platform/*.roc` and the glue runner. Named fields select
 schema logical indices; the layout store supplies their byte offsets and
 layouts. A checked-source schema regression test locks the remaining marshaller
@@ -32565,7 +34028,8 @@ field names and leaf types.
 The compiled glue script retains its readonly data image alongside its code.
 Code-to-data and data-to-function relocations are resolved together, and both
 images outlive extraction of the returned files; returned static strings must
-not become dangling pointers when the entrypoint returns.
+not become dangling pointers when the entrypoint returns. A spec run from unit
+images holds its data in those images, which stay loaded for as long.
 
 Glue's type table gives every row a shape id, the id of the first row that
 describes the same host type. Two rows have the same shape id exactly when
@@ -32618,6 +34082,45 @@ CheckedModule's provided export table, never from the shape of its type.
 Application `requires` declarations are Roc-internal bindings that never cross
 the host boundary, so they are neither glue layout roots nor part of the glue
 input.
+
+A generated file has one namespace for its top-level names. A generator builds
+most of them by joining other names (a module and a type, a type and a helper
+suffix, a union, a tag and a suffix, a hosted function and a suffix), and it
+declares each of the platform's linker symbols under the symbol's own name.
+Joined names can be equal to each other, to a symbol, and to the names of the
+generator's own runtime support, so each generator states every name it
+declares, and `TypeNamePlan` gives each name to one declaration. A name the
+generator owns yields to a name it does not:
+
+- A linker symbol and a name of the runtime support are both fixed: the
+  platform header chose the first, and host code is written against the
+  second. A symbol that the generated file cannot declare (a keyword of the
+  file's language, a name of its runtime support, or a helper name the
+  generator derives from a type id, a list item type or another symbol) stops
+  the glue run with an error naming the symbol. Which names those are depends
+  on the language the file is written in, so the generator decides, not the
+  platform header check: that check rejects only what no host in any language
+  could define, the runtime symbols and the `roc__` prefix.
+- The names derived from a hosted function or a provided entry yield to the
+  fixed names and to each other: every function or entry involved takes names
+  derived from its hosted index or its place in the provides list.
+- A host type's names yield to all of those and to other host types': a name
+  declared for two host types denotes neither, and both take the names derived
+  from their shape ids, exactly like shapes that share a Roc name.
+- A preferred name is granted only when every name its type would declare
+  under it is free, and an alias is emitted only under a name nothing else
+  declares.
+
+If two declarations still collide under their id-derived names, the glue run
+fails with an error naming both. A generator never emits two declarations
+under one name, and never lets one declaration stand for another.
+
+The members of one record or tag union have a namespace of their own, and a
+generator can spell two of them alike after converting case or escaping a
+reserved word. A spelling two members share denotes neither: each takes it
+followed by a marker and its rank among the members that share it, ordered by
+Roc name, so every place that names a member derives the same name from the
+member names alone.
 
 The platform header maps linker symbols explicitly, symbol-string first, in
 both directions:
@@ -33037,7 +34540,11 @@ inside its atom, after the header), each recording what it references and,
 for every reference the image resolved between two of its atoms (and every
 page-relative one inside an atom), where the field is and how it encodes
 its target: an x86_64 displacement, an arm64 branch, page or page offset, or
-the arm64 dev backend's PC-relative address sequence. A link writes only the
+the arm64 dev backend's PC-relative address sequence. The writable data
+divides into atoms too, one per datum of the static data a format keeps
+writable, which decide what is reached but are placed with the rest of the
+writable data (Constant Pool). An image's stored constants are no part of
+it: it imports each from the constant pool. A link writes only the
 atoms the program reaches. An ELF link packs each image's reached atoms
 together in image order and fixes a resolved reference again only when the
 atoms it left out changed what the field encodes; a Mach-O or COFF link
@@ -33428,8 +34935,11 @@ data entries it needs into one page-aligned static pool chunk at the end of its
 allocation, and records in that chunk each entry whose relocations reach no
 code and no address cycle: its bytes, alignment, symbol offset, and relocations,
 with a content hash. Recursive type descriptors point at one another, so an
-entry on such a cycle has no content independent of its placement; it and
-every entry reaching it are written locally.
+entry on a cycle through other entries has no content independent of its
+placement; it and every entry reaching it are written locally. A relocation
+into the entry itself, as a stored image's pointer words are, is placement
+independent: it is hashed as such and matches a candidate's relocation into
+that candidate.
 The shim marks a descriptor accepted before any of that image's code runs.
 Once a descriptor is accepted, the compiler parent links its chunk into the
 session's static pool, whose newest chunk the control block names, and never

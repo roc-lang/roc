@@ -110,7 +110,13 @@ pub const MAGIC: u32 = 0x52494c52; // "RLIR" in little-endian bytes.
 /// v84: procedure specs record whether they take a tail carry
 ///      (`tail_carry`).
 /// v85: absent optional ids and indices are stored as zero.
-pub const FORMAT_VERSION: u32 = 86;
+/// v87: dynamic product shapes mark their boxable fields, and field takes
+///      record the recursion box they release.
+/// v88: ARC can acquire erased captures while preserving the allocation.
+/// v89: direct calls state their frame replacement storage plan.
+/// v90: an effect names the arguments it stores others into
+///      (`args_stored_into`).
+pub const FORMAT_VERSION: u32 = 90;
 const StaticDataImage = @import("lir_image_static_data.zig").Schema(@This());
 
 /// Public `ImageError` declaration.

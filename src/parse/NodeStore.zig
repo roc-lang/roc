@@ -12,6 +12,7 @@ const AST = @import("AST.zig");
 const Node = @import("Node.zig");
 const NumericLiteral = @import("NumericLiteral.zig");
 const Token = @import("tokenize.zig").Token;
+const TokenizedBuffer = @import("tokenize.zig").TokenizedBuffer;
 const Region = AST.TokenizedRegion;
 const Diagnostic = AST.Diagnostic;
 
@@ -2551,18 +2552,25 @@ pub fn getRequiresEntry(store: *const NodeStore, idx: AST.RequiresEntry.Idx) AST
 /// Record returns whose value flows directly to the enclosing function result.
 /// Only function bodies and their final blocks/conditional branches propagate
 /// this context. Operands, bindings, conditions and loop bodies do not.
-pub fn collectRedundantReturns(store: *const NodeStore) Allocator.Error!std.DynamicBitSetUnmanaged {
+///
+/// Such a return is still not redundant when deleting its keyword would join
+/// its value to a multiline string. A multiline string line ends with a string
+/// part token, and a next line that starts another multiline string continues
+/// it, so a return written right after such a line, whose value starts with a
+/// multiline string, is what ends the string before it.
+pub fn collectRedundantReturns(store: *const NodeStore, tokens: *const TokenizedBuffer) Allocator.Error!std.DynamicBitSetUnmanaged {
     var returns = try std.DynamicBitSetUnmanaged.initEmpty(store.gpa, store.nodes.len());
     errdefer returns.deinit(store.gpa);
-    var pending: std.ArrayList(AST.Expr.Idx) = .empty;
+    var pending: std.ArrayList(TailPosition) = .empty;
     defer pending.deinit(store.gpa);
 
     const tags = store.nodes.field(.tag);
     // A lambda node keeps its body's index in `main_token`.
     for (tags, store.nodes.field(.main_token)) |tag, body| {
-        if (tag == .lambda) try pending.append(store.gpa, @fromBackingInt(body));
+        if (tag == .lambda) try pending.append(store.gpa, .{ .expr = @fromBackingInt(body) });
     }
-    while (pending.pop()) |idx| {
+    while (pending.pop()) |tail| {
+        const idx = tail.expr;
         // Only these expressions pass a tail position on, so no other node
         // is decoded.
         switch (narrowNodeTag(ExprNodeTag, tags[@backingInt(idx)]).?) {
@@ -2632,11 +2640,11 @@ pub fn collectRedundantReturns(store: *const NodeStore) Allocator.Error!std.Dyna
                     => continue,
                 }
                 switch (store.getStatement(last)) {
-                    .expr => |expr| try pending.append(store.gpa, expr.expr),
-                    .@"return" => |ret| {
-                        returns.set(@backingInt(last));
-                        try pending.append(store.gpa, ret.expr);
-                    },
+                    .expr => |expr| try pending.append(store.gpa, .{ .expr = expr.expr }),
+                    .@"return" => |ret| try pending.append(
+                        store.gpa,
+                        tailReturn(&returns, tokens, @backingInt(last), ret.region.start, null, ret.expr),
+                    ),
                     .decl,
                     .@"var",
                     .crash,
@@ -2654,24 +2662,24 @@ pub fn collectRedundantReturns(store: *const NodeStore) Allocator.Error!std.Dyna
                 }
             },
             .if_then_else => |cond| {
-                try pending.append(store.gpa, cond.then);
-                try pending.append(store.gpa, cond.@"else");
+                try pending.append(store.gpa, .{ .expr = cond.then });
+                try pending.append(store.gpa, .{ .expr = cond.@"else" });
             },
             .tuple => |tuple| {
                 const items = store.exprSlice(tuple.items);
                 if (items.len == 1 and store.getCollectionLayout(idx) == .compact) {
-                    try pending.append(store.gpa, items[0]);
+                    try pending.append(store.gpa, .{ .expr = items[0] });
                 }
             },
             .match => |match| {
                 for (store.matchBranchSlice(match.branches)) |branch| {
-                    try pending.append(store.gpa, store.getBranch(branch).body);
+                    try pending.append(store.gpa, .{ .expr = store.getBranch(branch).body });
                 }
             },
-            .@"return" => |ret| {
-                returns.set(@backingInt(idx));
-                try pending.append(store.gpa, ret.expr);
-            },
+            .@"return" => |ret| try pending.append(
+                store.gpa,
+                tailReturn(&returns, tokens, @backingInt(idx), ret.region.start, tail.after_dropped_return, ret.expr),
+            ),
             .int,
             .frac,
             .typed_int,
@@ -2710,4 +2718,35 @@ pub fn collectRedundantReturns(store: *const NodeStore) Allocator.Error!std.Dyna
         }
     }
     return returns;
+}
+
+/// An expression whose value flows directly to the enclosing function result.
+const TailPosition = struct {
+    expr: AST.Expr.Idx,
+    /// When `expr` is the operand of a redundant return, the token before
+    /// that return's keyword, which `expr` follows once the keyword is gone.
+    after_dropped_return: ?Token.Idx = null,
+};
+
+/// Records the return `node` in a tail position as redundant unless deleting
+/// its `keyword` would join its operand to a multiline string, and returns
+/// the operand's tail position.
+fn tailReturn(
+    returns: *std.DynamicBitSetUnmanaged,
+    tokens: *const TokenizedBuffer,
+    node: u32,
+    keyword: Token.Idx,
+    after_dropped_return: ?Token.Idx,
+    operand: AST.Expr.Idx,
+) TailPosition {
+    std.debug.assert(tokens.tokenTag(keyword) == .KwReturn);
+    const before = after_dropped_return orelse keyword - 1;
+    // Only a multiline string line ends with a string part token: a single
+    // line string part is always followed by its closing quote or an
+    // interpolation.
+    const before_tag = tokens.tokenTag(before);
+    const ends_string_line = before_tag == .StringPart or before_tag == .MalformedStringPart;
+    if (ends_string_line and tokens.tokenTag(keyword + 1) == .MultilineStringStart) return .{ .expr = operand };
+    returns.set(node);
+    return .{ .expr = operand, .after_dropped_return = before };
 }

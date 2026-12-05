@@ -285,7 +285,7 @@ pub fn appendSuccessorsInOrder(
         }
     };
     var appender: Appender = .{ .work = work, .allocator = allocator };
-    forEachSuccessor(store, store.getCFStmt(stmt_id), order, &appender, Appender.push);
+    forEachSuccessor(store, store.getCFStmtImmediate(stmt_id), order, &appender, Appender.push);
     if (appender.failure) |err| return err;
 }
 
@@ -293,15 +293,16 @@ pub fn appendSuccessorsInOrder(
 /// `order`: a straight-line `next`, switch branches, default and
 /// continuation, both payload-initialization arms, match hits before misses,
 /// and a join's body and remainder. A jump's target is not a structural
-/// successor; callers resolve it through their own join index.
+/// successor; callers resolve it through their own join index. `stmt` may
+/// point into `store`, so `visit` must not add statements to it.
 pub fn forEachSuccessor(
     store: *const LirStore,
-    stmt: LIR.CFStmt,
+    stmt: *const LIR.CFStmt,
     comptime order: EdgeOrder,
     ctx: anytype,
     comptime visit: fn (@TypeOf(ctx), CFStmtId) void,
 ) void {
-    switch (stmt) {
+    switch (stmt.*) {
         inline .assign_ref,
         .assign_literal,
         .init_uninitialized,
@@ -798,6 +799,20 @@ pub fn writtenLocal(stmt: LIR.CFStmt) ?LocalId {
     };
 }
 
+/// The tag a statement constructs, if its discriminant is independent of the
+/// instantiation. A descriptor-backed constructor may have a known tag even
+/// though it cannot know the representation of its payload.
+pub fn constructedDiscriminant(store: *const LirStore, stmt: LIR.CFStmt) ?u32 {
+    if (stmt == .assign_tag) return stmt.assign_tag.discriminant;
+    if (stmt != .dyn) return null;
+    const op = store.stmtRow(stmt.dyn.data);
+    if (op != .tag) return null;
+    return switch (op.tag.discriminant) {
+        .immediate => |index| index,
+        .local => null,
+    };
+}
+
 /// Call `visit(ctx, successor)` for every statement control can transfer to
 /// directly from `stmt`: a straight-line `next`, switch arms before the
 /// default, both payload-initialization arms, match hits before misses, and
@@ -825,7 +840,7 @@ pub fn forEachFlowSuccessor(
         }
     };
     var visitor: Visitor = .{ .ctx = ctx };
-    forEachSuccessor(store, stmt, .{ .switch_edges = .arms_only, .join_body = false }, &visitor, Visitor.call);
+    forEachSuccessor(store, &stmt, .{ .switch_edges = .arms_only, .join_body = false }, &visitor, Visitor.call);
     if (visitor.failure) |err| return err;
 }
 
@@ -2001,7 +2016,7 @@ pub fn CallResultFusion(comptime Spec: type) type {
             const proc_count = store.procSpecCount();
             for (0..proc_count) |proc_index| {
                 const proc_id: LIR.LirProcSpecId = @fromBackingInt(@intCast(proc_index));
-                const admitted = @field(store.getProcSpec(proc_id).shapes, Spec.shape);
+                const admitted = @field(store.getProcSpecImmediate(proc_id).shapes, Spec.shape);
                 if (!admitted and builtin.mode != .debug) continue;
                 const rewrote = try pass.transformProc(proc_id);
                 if (rewrote and !admitted) base.invariant("{s}", .{Spec.name ++ " pass rewrote a procedure whose shapes excluded it"});
@@ -2979,6 +2994,7 @@ pub fn BodyCloner(comptime Rewriter: type) type {
                 .layouts = shape.layouts,
                 .slots = shape.slots,
                 .descriptors = try self.mapLocalSpan(shape.descriptors),
+                .boxable = shape.boxable,
             });
             try self.product_map.put(self.allocator, old, mapped);
             return mapped;

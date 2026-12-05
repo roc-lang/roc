@@ -92,6 +92,42 @@ pub fn fieldAddr(desc: *const TypeDesc, base: [*]u8, field_index: u32, ops: *Roc
     return componentAddr(field.desc, base + field.offset);
 }
 
+/// Release the slot of field `field_index` of the record or tuple at `base`
+/// once the field's value has moved out of it. A slot that is a recursion box
+/// gives up its reference to the box: the last one frees the allocation
+/// without releasing the value that left, and any other one leaves the box to
+/// its remaining holders, whose value the moved copy now shares. Every other
+/// slot is the value itself and holds nothing further.
+pub fn fieldReleaseBox(desc: *const TypeDesc, base: [*]u8, field_index: u32, ops: *RocOps) void {
+    const record = recordOf(desc, ops);
+    if (field_index >= record.count) invariant(ops, "a field index past its record's fields");
+    const field = record.fieldBySemanticIndex(field_index);
+    releaseSlotBox(field.desc, base + field.offset, ops);
+}
+
+/// `fieldReleaseBox` for the only payload of the active variant of the tag
+/// union at `base`.
+pub fn tagPayloadReleaseBox(desc: *const TypeDesc, base: [*]u8, ops: *RocOps) void {
+    const union_desc = unionOf(desc, ops);
+    const variant = &union_desc.variants()[union_desc.readDiscriminant(base)];
+    if (variant.payload_count != 1) invariant(ops, "a moved tag payload that is not its tag's only payload");
+    releaseSlotBox(payloadDesc(variant, 0), base + payloadOffset(variant, 0), ops);
+}
+
+/// Release the component slot `desc` describes once its value has moved out.
+fn releaseSlotBox(desc: *const TypeDesc, slot: [*]u8, ops: *RocOps) void {
+    if (desc.kind != .recursive_box) return;
+    const payload = desc.child.?;
+    if (payload.size == 0) return;
+    const box: ?[*]u8 = @as(*const ?[*]u8, @ptrCast(@alignCast(slot))).*;
+    if (utils.isUnique(box, ops)) {
+        utils.freeDataPtrC(box, payload.alignment, payload.flags.contains_refcounted, ops);
+        return;
+    }
+    walk.incref(payload, boxPayloadAddr(payload, @ptrCast(@alignCast(slot))), 1, ops);
+    walk.decref(desc, slot, ops);
+}
+
 /// The discriminant of the tag union value at `base`.
 pub fn tagDiscriminant(desc: *const TypeDesc, base: [*]const u8, ops: *RocOps) u32 {
     const union_desc = backing(desc);
@@ -602,4 +638,25 @@ pub fn listOp(req: *const ListOpRequest, ops: *RocOps) void {
         else
             list.listReverse(a, e.alignment, e.width, e.rc, e.context, e.inc, e.context, e.dec, m0, &walk.elemCopy, ops)),
     }
+}
+
+test "list op requests and erased callable payloads at 32-bit" {
+    // The dev backend lays these out at the target's pointer width; a 32-bit
+    // target cannot build the backend yet, so pin the 32-bit layouts here.
+    const request = desc_mod.externLayout(ListOpRequest, .u32);
+    try std.testing.expectEqual(@as(u32, 0), request.of(.op));
+    try std.testing.expectEqual(@as(u32, 4), request.of(.unique_args));
+    try std.testing.expectEqual(@as(u32, 8), request.of(.elem));
+    try std.testing.expectEqual(@as(u32, 12), request.of(.out));
+    try std.testing.expectEqual(@as(u32, 32), request.of(.element));
+    try std.testing.expectEqual(@as(u32, 40), request.of(.n));
+    try std.testing.expectEqual(@as(u32, 64), request.size);
+
+    const payload = desc_mod.externLayout(builtins.erased_callable.Payload, .u32);
+    try std.testing.expectEqual(@as(u32, 4), payload.of(.on_drop));
+    try std.testing.expectEqual(@as(u32, 8), payload.of(.on_copy));
+    try std.testing.expectEqual(@as(u32, 12), payload.of(.capture_size));
+    try std.testing.expectEqual(@as(u32, 16), payload.size);
+    try std.testing.expectEqual(@as(u32, 16), std.mem.alignForward(u32, payload.size, builtins.erased_callable.capture_alignment));
+    try std.testing.expectEqual(@as(u32, 16), builtins.erased_callable.captureOffset(4));
 }

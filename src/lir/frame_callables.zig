@@ -221,12 +221,12 @@ fn builtRecord(store: *const LirStore, stmt: LIR.CFStmt) ?struct { record: Local
 }
 
 /// The capture container `stmt` reads out of `capture`, an erased-callable
-/// procedure's capture argument: a borrowed load of the capture record, or a
-/// view over it.
+/// procedure's capture argument: a load of the capture record, or a view
+/// over it. A frame call passes null, so a take acquires a separate record.
 fn captureContainer(store: *const LirStore, stmt: LIR.CFStmt, capture: LocalId) ?LocalId {
     if (stmt == .assign_low_level) {
         const s = stmt.assign_low_level;
-        if (s.op != .erased_capture_load_borrowed) return null;
+        if (s.op != .erased_capture_load_borrowed and s.op != .erased_capture_take) return null;
         const args = store.getLocalSpan(s.args);
         if (GuardedList.borrowLen(args) == 0 or GuardedList.at(args, 0) != capture) return null;
         return s.target;
@@ -400,7 +400,7 @@ pub fn classifyUse(store: *const LirStore, stmt_id: CFStmtId, local: LocalId) Us
             break :blk .{ .direct_arg = .{
                 .callee = s.proc,
                 .positions = positions,
-                .replaces_frame = store.stmtRowOrDefault(s.extra).replaces_frame,
+                .replaces_frame = store.stmtRowOrDefault(s.extra).frame_call != .ordinary,
             } };
         },
         .assign_call_erased => |s| blk: {
@@ -1394,7 +1394,7 @@ fn rewriteSites(allocator: Allocator, store: *LirStore, proc_id: ProcId, sites: 
         // longer repacks: release it.
         const packing = Packing.of(store, site.pack) orelse frameInvariant("a frame site that is not a packing");
         if (site.dynamic) {
-            const dyn_stmt = store.getCFStmt(site.pack).dyn;
+            const dyn_stmt = store.getCFStmtImmediate(site.pack).dyn;
             var op = store.stmtRow(dyn_stmt.data);
             const capture_dyn = store.localDyn(op.closure.capture) orelse frameInvariant("a closure whose capture record is not dynamic");
             const storage = try store.addLocal(.{
@@ -1412,7 +1412,7 @@ fn rewriteSites(allocator: Allocator, store: *LirStore, proc_id: ProcId, sites: 
                 .next = next,
             };
         } else {
-            const pack = store.getCFStmt(site.pack).assign_packed_erased_fn;
+            const pack = store.getCFStmtImmediate(site.pack).assign_packed_erased_fn;
             var data = store.stmtRow(pack.data);
             data.frame = true;
             data.reuse = .none;
@@ -1537,7 +1537,7 @@ fn verifyFrames(allocator: Allocator, store: *const LirStore, layouts: *const la
             if (!packing.frame) continue;
             if (packing.reuse != null) frameInvariant("a frame packing repacks an allocation");
             if (packing.dynamic) {
-                const op = store.stmtRow(store.getCFStmt(pack).dyn.data).closure;
+                const op = store.stmtRow(store.getCFStmtImmediate(pack).dyn.data).closure;
                 const storage = store.localDyn(op.frame.?) orelse frameInvariant("a frame closure's storage is not a dynamic local");
                 if (storage.storage != .frame_callable) frameInvariant("a frame closure's storage is not frame-callable storage");
                 const capture = store.localDyn(op.capture) orelse frameInvariant("a frame closure's capture record is not dynamic");
@@ -1999,7 +1999,7 @@ const PackFixture = struct {
     }
 
     fn packData(self: *const PackFixture, pack_stmt: CFStmtId) LIR.PackedErasedFnData {
-        return self.f.store.stmtRow(self.f.store.getCFStmt(pack_stmt).assign_packed_erased_fn.data);
+        return self.f.store.stmtRow(self.f.store.getCFStmtImmediate(pack_stmt).assign_packed_erased_fn.data);
     }
 
     /// The statements of `proc`'s body in flow order along `next` edges,
@@ -2076,7 +2076,7 @@ test "a callable that escapes, or is passed to a frame-replacing call, stays on 
                 .target = result,
                 .proc = p.keeps,
                 .args = try p.f.store.addLocalSpan(&.{p.callable}),
-                .extra = try p.f.store.addOptionalStmtRow(LIR.CallExtra, .{ .replaces_frame = true }),
+                .extra = try p.f.store.addOptionalStmtRow(LIR.CallExtra, .{ .frame_call = .forward }),
                 .next = try p.f.ret(result),
             } }),
             .deferred_call => try p.f.erasedCall(p.callable, &.{}, result, true, try p.f.ret(result)),

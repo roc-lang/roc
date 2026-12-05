@@ -3,12 +3,12 @@
 //! This module provides low-level x86_64 instruction encoding for the dev backend.
 //! It generates machine code bytes that can be executed directly on x86_64 processors.
 //!
-//! The Emit function is parameterized by RocTarget to enable full cross-compilation.
-//! Each target variant is specialized at comptime with the correct calling convention.
+//! The Emit function is parameterized by the dev-backend `Abi`, which selects
+//! the calling convention at comptime.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const RocTarget = @import("roc_target").RocTarget;
+const Abi = @import("../isa.zig").Abi;
 const Registers = @import("Registers.zig");
 const RegisterWidth = Registers.RegisterWidth;
 const SystemV = @import("SystemV.zig");
@@ -17,11 +17,10 @@ const WindowsFastcall = @import("WindowsFastcall.zig");
 const Relocation = @import("../Relocation.zig").IndexedRelocation;
 
 /// x86_64 instruction emitter for generating machine code.
-/// Parameterized by target for cross-compilation support.
-pub fn Emit(comptime target: RocTarget) type {
-    // Validate this is an x86_64 target
-    if (target.toCpuArch() != .x86_64) {
-        @compileError("x86_64.Emit requires an x86_64 target");
+/// Parameterized by the calling convention of the code it emits.
+pub fn Emit(comptime machine_abi: Abi) type {
+    if (machine_abi.isa() != .x86_64) {
+        @compileError("x86_64.Emit requires an x86_64 ABI");
     }
 
     return struct {
@@ -31,31 +30,58 @@ pub fn Emit(comptime target: RocTarget) type {
         pub const GeneralReg = Registers.GeneralReg;
         pub const FloatReg = Registers.FloatReg;
 
-        /// The target this Emit was instantiated for
-        pub const roc_target = target;
+        /// The ABI this Emit was instantiated for
+        pub const code_abi = machine_abi;
 
         /// Calling convention constants derived from target
         pub const CC = struct {
-            pub const PARAM_REGS = if (target.isWindows())
+            pub const PARAM_REGS = if (machine_abi.isWindows())
                 WindowsFastcall.GENERAL_PARAM_REGS
             else
                 SystemV.GENERAL_PARAM_REGS;
 
-            pub const FLOAT_PARAM_REGS = if (target.isWindows())
+            pub const FLOAT_PARAM_REGS = if (machine_abi.isWindows())
                 WindowsFastcall.FLOAT_PARAM_REGS
             else
                 SystemV.FLOAT_PARAM_REGS;
 
-            pub const RETURN_REGS = if (target.isWindows())
+            pub const RETURN_REGS = if (machine_abi.isWindows())
                 [_]Registers.GeneralReg{.RAX}
             else
                 [_]Registers.GeneralReg{ .RAX, .RDX };
 
-            pub const SHADOW_SPACE: u8 = if (target.isWindows()) 32 else 0;
+            pub const SHADOW_SPACE: u8 = if (machine_abi.isWindows()) 32 else 0;
             pub const SCRATCH_REG = Registers.GeneralReg.R11;
             pub const BASE_PTR = Registers.GeneralReg.RBP;
             pub const STACK_PTR = Registers.GeneralReg.RSP;
             pub const STACK_ALIGNMENT: u32 = 16;
+
+            /// Roc-internal return registers, in order, for results of
+            /// compiled-proc calls; a result of several words fills them from
+            /// the first.
+            pub const ROC_RET_REGS = [_]Registers.GeneralReg{ .RAX, .RDX, .RCX, .R8, .R9, .R10, .R11, .RDI, .RSI };
+            /// Register that addresses the caller's stack arguments in
+            /// internal procs that receive them. The frame pointer does, since
+            /// incoming arguments sit at a fixed offset above it.
+            pub const CALLER_STACK_ARG_BASE_REG = BASE_PTR;
+            /// Offset of the first incoming stack argument from
+            /// `CALLER_STACK_ARG_BASE_REG`: the saved frame pointer and the
+            /// return address, then the shadow space.
+            pub const INCOMING_STACK_ARG_BASE_OFFSET: i32 = 16 + @as(i32, SHADOW_SPACE);
+            /// Register a frame-replacing call hands to the frame teardown:
+            /// the callee's address. It carries no argument, is not
+            /// callee-saved, and is not used by address materialization.
+            pub const TAIL_CALL_TARGET_REG = Registers.GeneralReg.R11;
+            /// The stack-pointer distance to the callee's frame. x86_64's
+            /// tail calls do not use it; R10 is free for it like R11.
+            pub const TAIL_CALL_DELTA_REG = Registers.GeneralReg.R10;
+            /// Callee-saved register that holds an entrypoint's result pointer.
+            pub const RESULT_PTR_SAVE_REG = Registers.GeneralReg.RBX;
+            /// Callee-saved register that holds the RocOps pointer.
+            pub const ROC_OPS_SAVE_REG = Registers.GeneralReg.R12;
+            /// Register that holds an immediate result while it is stored
+            /// through the hidden return pointer, which `SCRATCH_REG` holds.
+            pub const RET_PTR_COPY_REG = Registers.GeneralReg.RAX;
 
             /// Align a stack size to the platform's required alignment.
             pub fn alignStackSize(size: u32) u32 {
@@ -1364,7 +1390,7 @@ pub fn Emit(comptime target: RocTarget) type {
 }
 
 // Target-specific Emit types for cross-platform testing
-const LinuxEmit = Emit(.x64linux);
+const LinuxEmit = Emit(.x86_64_sysv);
 
 // Tests
 

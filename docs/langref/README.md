@@ -1,5 +1,3 @@
-⚠️ **NOTE:** This reference describes Roc's current development version. Features and behavior may change before 0.1.0. Known limitations are noted in the relevant sections. If you'd like to contribute to this (other than minor corrections of obvious mistakes), **definitely** mention it in the [langref Zulip channel](https://roc.zulipchat.com/#narrow/channel/316715-contributing/topic/language.20reference/with/564909757) before getting started on anything!
-
 # Language Reference
 
 This is Roc's language reference (or _langref_ for short).

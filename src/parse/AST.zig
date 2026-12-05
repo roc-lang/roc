@@ -626,7 +626,7 @@ fn parseReport(ctx: ParseReportContext) Allocator.Error!reporting.Report {
         .file_import_expected_name => reportParseProblem(ctx, "Expected File Import Binding", "I was parsing a file import, and I expected a lowercase binding name.", "The name after `as` is the local value that will contain the imported file contents.", .{ .example = "import \"data.txt\" as data : Str" }),
         .file_import_expected_type => reportParseProblem(ctx, "Expected File Import Type", "I was parsing a file import, and I expected a type annotation.", "File imports must say whether the imported contents are `Str` or `List(U8)`.", .{ .example = "import \"data.bin\" as bytes : List(U8)" }),
         .file_import_invalid_type => reportParseProblem(ctx, "Invalid File Import Type", "I was parsing a file import type, and only `Str` or `List(U8)` is allowed.", "Use `Str` for text files and `List(U8)` for raw bytes.", .{ .example = "import \"data.txt\" as data : Str" }),
-        .nominal_associated_cannot_have_final_expression => reportParseProblem(ctx, "Unexpected Associated Expression", "I was parsing associated items for a nominal type, and I found a plain final expression.", "Associated item blocks can contain associated types and values. Remove the trailing expression or turn it into a named associated value.", .{ .example = "Id := [Id(U64)].{\n    zero = Id(0)\n}" }),
+        .associated_block_cannot_have_expression => reportParseProblem(ctx, "Unexpected Associated Expression", "I was parsing associated items for a nominal type, and I found a plain expression.", "Associated item blocks can contain associated types and values. Remove this expression or turn it into a named associated value.", .{ .example = "Id := [Id(U64)].{\n    zero = Id(0)\n}" }),
         .type_alias_cannot_have_associated => reportParseProblem(ctx, "Type Alias With Associated Items", "I was parsing a type alias, but only nominal types can have associated items.", "Use `:=` to define a nominal type with associated items, or remove the associated item block from this alias.", .{ .example = "Id := [Id(U64)].{\n    zero = Id(0)\n}" }),
         .where_alias_cannot_have_associated => reportParseProblem(ctx, "Where Alias With Associated Items", "I was parsing a where alias, but only nominal types can have associated items.", "A where alias names a set of method constraints, so it has no associated items. Remove the associated item block.", .{ .example = "a.Sortable : where [a.order_relative_to : a -> [Before, Same, After]]" }),
         .where_alias_expected_colon => reportParseProblem(ctx, "Expected Where Alias Colon", "I was parsing a where alias declaration, and I expected `:` after its name.", "A where alias separates its name from its `where` clause with a colon.", .{ .example = "a.Sortable : where [a.order_relative_to : a -> [Before, Same, After]]" }),
@@ -768,7 +768,7 @@ pub const Diagnostic = struct {
         file_import_expected_name,
         file_import_expected_type,
         file_import_invalid_type,
-        nominal_associated_cannot_have_final_expression,
+        associated_block_cannot_have_expression,
         type_alias_cannot_have_associated,
         where_alias_cannot_have_associated,
         where_alias_expected_colon,
@@ -1200,9 +1200,15 @@ pub const Statement = union(enum) {
             .import => |import| {
                 const begin = try ast.beginSexprNodeAt(env, tree, "s-import", import.region);
 
-                // Reconstruct full qualified module name using the new helper
-                const full_module_name = ast.resolveImportTarget(import.target);
-                try tree.pushStringPair("raw", full_module_name);
+                // The target's tokens without the whitespace and comments
+                // the source may hold between them.
+                var full_module_name: std.ArrayList(u8) = .empty;
+                defer full_module_name.deinit(gpa);
+                var target_tok = import.target.start_tok;
+                while (target_tok <= import.target.lastToken()) : (target_tok += 1) {
+                    try full_module_name.appendSlice(gpa, ast.resolve(target_tok));
+                }
+                try tree.pushStringPair("raw", full_module_name.items);
 
                 // alias e.g. `OUT` in `import pf.Stdout as OUT`
                 if (import.alias_tok) |tok| {
@@ -3224,6 +3230,10 @@ pub const Expr = union(enum) {
             },
             .arrow_call => |a| {
                 const begin = try ast.beginSexprNodeAt(env, tree, "e-arrow-call", a.region);
+                // A method-call target receives the piped value as its
+                // receiver's first argument, which is not visible in the
+                // target's own tree.
+                if (a.target_kind == .method_call) try tree.pushStringPair("target", "method-call");
                 const attrs = tree.beginNode();
 
                 // Push left expression

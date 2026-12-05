@@ -243,10 +243,15 @@ fn llvmInvariantFmt(comptime fmt: []const u8, args: anytype) noreturn {
 /// Statement budget for a proc with no loop to be inlined everywhere: a
 /// checked wrapper around one operation.
 const max_wrapper_inline_stmts: usize = 32;
-/// Statement budget for a leaf proc to be inlined everywhere: a helper the
-/// size of a compressor's match extender, whose per-call cost in its callers'
-/// loops exceeds the work it does.
+/// Statement budget for a loop-free, call-free leaf proc to be inlined
+/// everywhere.
 const max_leaf_inline_stmts: usize = 400;
+
+/// The longest literal a string equality compares inline against constants,
+/// which reads every byte of a string of the literal's length. A longer
+/// literal is compared by the general loop, which stops at the first
+/// difference.
+const max_inline_literal_eq_bytes: usize = 64;
 
 /// One crash block a function shares among the checked operations that fail
 /// with one message. A framed block reads each site's source frames from
@@ -409,6 +414,7 @@ pub const MonoLlvmCodeGen = struct {
     cold_depth: u32 = 0,
     static_bytes: std.StringHashMap(LlvmBuilder.Value),
     static_refcounted_backings: collections.DenseMap(u32, LlvmBuilder.Value),
+    output_backings: ?Base.StringLiteral.OutputBackings = null,
     static_data_globals: std.AutoHashMap(u32, LlvmBuilder.Value),
     /// In-process consumers supply a relocated image that outlives execution.
     /// Object emission leaves this null and uses linker-visible data symbols.
@@ -468,6 +474,11 @@ pub const MonoLlvmCodeGen = struct {
     local_slots: []LocalSlot = &.{},
     /// The current procedure's local representations (see `ValuePlan`).
     value_plan: ValuePlan,
+    /// The active procedure's one array of `str_from_parts` operands, sized
+    /// for its largest concatenation, once a concatenation needs it. Each
+    /// concatenation's builtin reads its parts before returning, so every
+    /// concatenation in the procedure reuses the same frame bytes.
+    str_parts_slot: ?LlvmBuilder.Value = null,
     /// By local id, the current definition of each SSA local. Rows are set
     /// from the procedure's own plan and cleared from its SSA inventory.
     local_value_storage: std.ArrayList(LocalValue) = .empty,
@@ -516,11 +527,9 @@ pub const MonoLlvmCodeGen = struct {
     /// Synthetic default-platform apps preserve source proc names and local
     /// debug locations for crash and stack-overflow diagnostics.
     enable_default_platform_diagnostics: bool = false,
-    /// Every function this module defines is optimized for size rather than
-    /// speed (`--opt=size`): it carries LLVM's `optsize` and `minsize`, no
-    /// `inlinehint`, and no shape-based `alwaysinline`, so LLVM's size cost
-    /// model is the one measure of every inlining decision.
-    optimize_for_size: bool = false,
+    /// What LLVM optimizes this module's functions for, which decides the
+    /// inlining attributes they carry (`addInliningAttrs`).
+    optimization: Optimization = .speed,
     /// Translates to DW_AT_producer for the compile unit (in DWARF). Users of
     /// this module for codegen should set the value (with the following format)
     /// so that it carries the compiler version:
@@ -790,6 +799,7 @@ pub const MonoLlvmCodeGen = struct {
         self.clearStaticBytes();
         self.static_bytes.deinit();
         self.static_refcounted_backings.deinit();
+        if (self.output_backings) |*pool| pool.deinit(self.allocator);
         self.static_data_globals.deinit();
         self.static_data_export_rows.deinit();
         self.clearStaticDataSymbols();
@@ -820,6 +830,8 @@ pub const MonoLlvmCodeGen = struct {
         self.cold_depth = 0;
         self.clearStaticBytes();
         self.static_refcounted_backings.clearRetainingCapacity();
+        if (self.output_backings) |*pool| pool.deinit(self.allocator);
+        self.output_backings = null;
         self.static_data_globals.clearRetainingCapacity();
         self.clearStaticDataSymbols();
         self.rc_helpers.clearRetainingCapacity();
@@ -2437,10 +2449,7 @@ pub const MonoLlvmCodeGen = struct {
     /// The WebAssembly form of a frame-replacing call: leave the callee and
     /// its arguments pending for the group's driver and return. The value
     /// returned is never read; the driver writes the callee's result over it.
-    /// Dynamic arguments move into a carry the callee owns, because their
-    /// bytes may live in the frame being replaced or in this procedure's own
-    /// carry, which is released once nothing here reads it.
-    fn emitPendingTailCall(self: *MonoLlvmCodeGen, proc_id: LirProcSpecId, args: LocalSpan) Error!void {
+    fn emitPendingTailCall(self: *MonoLlvmCodeGen, proc_id: LirProcSpecId, args: LocalSpan, plan: lir.LIR.FrameCall) Error!void {
         const builder = self.builder orelse return error.CompilationFailed;
         const wip = self.wip orelse return error.CompilationFailed;
         const proc = self.store.getProcSpec(proc_id);
@@ -2456,7 +2465,7 @@ pub const MonoLlvmCodeGen = struct {
         const carry_offset = self.tailArgOffsets(arg_layouts, offsets);
         const moved = try self.allocator.alloc(LlvmBuilder.Value, arg_locals.len);
         defer self.allocator.free(moved);
-        const carry: ?LlvmBuilder.Value = if (proc.takesTailCarry()) try self.emitTailCarry(proc, arg_locals, moved) else null;
+        const carry = try self.tailCallStorage(plan, proc, arg_locals, moved);
         const param_locals = self.store.getLocalSpan(proc.args);
         for (arg_layouts, offsets, 0..) |arg_layout, offset, i| {
             const dst = try self.offsetPtr(self.tail_args_ptr.?, offset);
@@ -2475,7 +2484,7 @@ pub const MonoLlvmCodeGen = struct {
         if (carry) |storage| try self.storePointer(try self.offsetPtr(self.tail_args_ptr.?, carry_offset), storage);
         if (proc.takesPendingCell()) try self.storePointer(try self.offsetPtr(self.tail_args_ptr.?, carry_offset + self.targetWordSize()), self.pending_cell orelse
             llvmInvariantFmt("frame-replacing call to proc {d} without a pending cell", .{@backingInt(proc_id)}));
-        try self.emitFreeCarry();
+        if (plan != .transfer) try self.emitFreeCarry();
         _ = wip.store(.normal, try self.intValue(.i32, tailMemberNumber(driver, proc_id)), self.tail_pending_ptr.?, LlvmBuilder.Alignment.fromByteUnits(4)) catch return error.OutOfMemory;
         if (self.fast_ret_registers) |registers| {
             const ret_ty = try self.cAbiRegisterCarrierType(builder, registers);
@@ -3025,11 +3034,13 @@ pub const MonoLlvmCodeGen = struct {
             try self.unpackProcArgs(proc);
         }
         for (self.value_plan.inventory.items) |local| {
-            const place = self.value_plan.place(local);
-            if (place != .view) continue;
+            const view = switch (self.value_plan.place(local)) {
+                .view, .part => |view| view,
+                .slot, .parameter => continue,
+            };
             const sa = self.sizeAlignOf(self.localLayout(local));
             self.local_slots[@backingInt(local)] = .{
-                .ptr = try self.offsetPtr(self.slot(place.view.source).ptr, place.view.offset),
+                .ptr = try self.offsetPtr(self.slot(view.source).ptr, view.offset),
                 .layout_idx = self.localLayout(local),
                 .size = sa.size,
                 .alignment = self.llvmAlignment(sa.alignment),
@@ -3093,6 +3104,7 @@ pub const MonoLlvmCodeGen = struct {
     }
 
     fn clearValuePlan(self: *MonoLlvmCodeGen) void {
+        self.str_parts_slot = null;
         for (self.value_plan.ssaLocals()) |local| self.local_values[@backingInt(local)] = .{};
         self.value_plan.clear();
         self.value_journal.clearRetainingCapacity();
@@ -3118,24 +3130,32 @@ pub const MonoLlvmCodeGen = struct {
             return self.proc.tail_group == .none and (sig.tail_args.stored[index] or sig.lowered.args[index] == .indirect);
         }
 
+        /// A whole-value alias of a record, tuple, tag union, string, list, or
+        /// box, or a record or tag payload component of a record or tag union,
+        /// names the bytes of its source. Every emitter of these layouts writes
+        /// a local's slot only at the local's own definition (builtins and
+        /// in-place updates write through the target's address or into heap
+        /// memory), so the planner's single-definition proof covers them all.
         pub fn memoryView(self: PlanOps, assign: @FieldType(lir.LIR.CFStmt, "assign_ref")) ?ValuePlan.View {
             const cg = self.codegen;
             const target_layout = cg.localLayout(assign.target);
             const target = cg.layoutValue(target_layout);
-            if (target.tag != .struct_ and target.tag != .tag_union) return null;
             const source_layout = cg.localLayout(assign.op.source);
             const source = cg.layoutValue(source_layout);
-            if (source.tag != .struct_ and source.tag != .tag_union) return null;
             var field_layout = source_layout;
             var offset: u32 = 0;
             switch (assign.op.kind) {
-                .local, .nominal, .list_reinterpret => {},
+                .local, .nominal, .list_reinterpret => {
+                    if (!wholeValueViewable(target_layout, target) or !wholeValueViewable(source_layout, source)) return null;
+                },
                 .field => {
+                    if (target.tag != .struct_ and target.tag != .tag_union) return null;
                     if (source.tag != .struct_) return null;
                     offset = cg.layouts().getStructFieldOffsetByOriginalIndex(source.getStruct().idx, assign.op.index);
                     field_layout = cg.layouts().getStructFieldLayoutByOriginalIndex(source.getStruct().idx, assign.op.index);
                 },
                 .tag_payload, .tag_payload_struct => {
+                    if (target.tag != .struct_ and target.tag != .tag_union) return null;
                     if (source.tag != .tag_union) return null;
                     field_layout = cg.tagPayloadLayout(source_layout, assign.op.tag_discriminant);
                     const payload = cg.layoutValue(field_layout);
@@ -3151,6 +3171,44 @@ pub const MonoLlvmCodeGen = struct {
             const target_sa = cg.sizeAlignOf(target_layout);
             if (target_sa.size > source_sa.size or target_sa.alignment.toByteUnits() > source_sa.alignment.toByteUnits()) return null;
             return .{ .source = assign.op.source, .offset = offset };
+        }
+
+        fn wholeValueViewable(layout_idx: layout.Idx, value: layout.Layout) bool {
+            if (layout_idx == .str) return true;
+            return switch (value.tag) {
+                .struct_, .tag_union, .list, .list_of_zst, .box, .box_of_zst => true,
+                .scalar, .closure, .erased_callable, .zst, .ptr, .hole, .dynamic => false,
+            };
+        }
+
+        /// Where a record or tag construction stores operand `operand` in its
+        /// target's own slot, when the operand has exactly the stored layout
+        /// and nonzero size: a record field's offset, or a tag payload's 0. A
+        /// box target's bytes live in a fresh heap cell instead.
+        pub fn partOffset(self: PlanOps, target: LocalId, operand: LocalId, construction: ValuePlan.Construction) ?u32 {
+            const cg = self.codegen;
+            if (cg.localDyn(target) != null or cg.localDyn(operand) != null) return null;
+            const target_layout = cg.localLayout(target);
+            const target_value = cg.layoutValue(target_layout);
+            switch (construction) {
+                .field => |index| {
+                    if (target_value.tag != .struct_) return null;
+                    const struct_idx = target_value.getStruct().idx;
+                    const field_layout = cg.layouts().getStructFieldLayoutByOriginalIndex(struct_idx, index);
+                    if (cg.localLayout(operand) != field_layout or cg.layoutDataSize(field_layout) == 0) return null;
+                    return cg.layouts().getStructFieldOffsetByOriginalIndex(struct_idx, index);
+                },
+                .payload => |discriminant| {
+                    if (target_value.tag != .tag_union) return null;
+                    const payload_layout = cg.tagPayloadLayout(target_layout, discriminant);
+                    if (cg.localLayout(operand) != payload_layout or cg.layoutByteSize(payload_layout) == 0) return null;
+                    return 0;
+                },
+            }
+        }
+
+        pub fn slotSize(self: PlanOps, local: LocalId) u32 {
+            return self.codegen.sizeAlignOf(self.codegen.localLayout(local)).size;
         }
 
         /// The prologue reads register pieces and copies packed or erased
@@ -3199,7 +3257,7 @@ pub const MonoLlvmCodeGen = struct {
                     };
                 },
                 .arg => |index| {
-                    if (codegen.store.stmtRowOrDefault(call.extra).replaces_frame) return .value;
+                    if (codegen.store.stmtRowOrDefault(call.extra).frame_call != .ordinary) return .value;
                     if (sig.tail_args.stored[index]) return .value;
                     return switch (sig.lowered.args[index]) {
                         .none, .registers => .value,
@@ -4071,20 +4129,31 @@ pub const MonoLlvmCodeGen = struct {
         callees: std.ArrayList(LirProcSpecId) = .empty,
     };
 
-    /// The inlining attributes of a generated procedure. Diagnostics builds
-    /// keep every procedure out of line so crash frames name it. A speed
-    /// build inlines the procedures `computeInlineEverywhere` selects
-    /// everywhere and hints the rest. A size build adds neither: with every
-    /// function in the module marked `minsize` (`builder.zig` marks the
-    /// whole module before optimization), LLVM's size cost model decides
-    /// each call on the callee's expanded size alone.
+    /// What LLVM optimizes a module's functions for.
+    pub const Optimization = enum {
+        /// LLVM runs no optimization passes. No function carries an inlining
+        /// attribute, so every procedure's code is generated exactly once.
+        none,
+        /// Every function carries LLVM's `optsize` and `minsize`
+        /// (`builder.zig` marks the whole module before optimization), no
+        /// `inlinehint`, and no shape-based `alwaysinline`, so LLVM's size
+        /// cost model decides each call on the callee's expanded size alone.
+        size,
+        /// The procedures `computeInlineEverywhere` selects are inlined
+        /// everywhere and the rest carry `inlinehint`.
+        speed,
+    };
+
+    /// The inlining attributes of a generated procedure, which
+    /// `optimization` decides. Diagnostics builds keep every procedure out
+    /// of line so crash frames name it.
     fn addInliningAttrs(self: *MonoLlvmCodeGen, attrs_wip: *LlvmBuilder.FunctionAttributes.Wip, proc_id: LirProcSpecId) Error!void {
         const builder = self.builder orelse return error.CompilationFailed;
         if (self.enable_default_platform_diagnostics) {
             try attrs_wip.addFnAttr(.@"noinline", builder);
         } else if (self.inlineEverywhere(proc_id)) {
             try attrs_wip.addFnAttr(.alwaysinline, builder);
-        } else if (!self.optimize_for_size) {
+        } else if (self.optimization == .speed) {
             try attrs_wip.addFnAttr(.inlinehint, builder);
         }
     }
@@ -4096,24 +4165,28 @@ pub const MonoLlvmCodeGen = struct {
     /// than its LIR is. Two shapes are inlined everywhere, because their
     /// per-call cost in their callers' loops exceeds the work they do: a
     /// wrapper (no loop, few statements of its own) and a leaf (moderate
-    /// size, no calls). Larger bodies remain ordinary calls, so LLVM can
-    /// simplify them before deciding whether to duplicate them into their
-    /// callers. That is a speed policy; a size build selects nothing and
-    /// leaves every decision to LLVM's size cost model.
+    /// size, no loop, no calls). Larger, looping, or runtime-calling bodies
+    /// remain ordinary calls, so LLVM can simplify them before deciding
+    /// whether to duplicate them into their callers. That is a speed policy:
+    /// a size build selects nothing and leaves every decision to LLVM's size
+    /// cost model, and an unoptimized build selects nothing because it inlines
+    /// nothing.
     ///
     /// A leaf is judged by the body it has once its always-inline callees
     /// are expanded into it, which is the body LLVM emits: it calls nothing
-    /// only when every proc it calls is inlined everywhere and calls nothing
-    /// itself, and its size counts a copy of each such callee at each of its
-    /// call sites. A helper is a leaf whether an earlier stage inlined its
-    /// callees into it or this selection does, and a leaf's every call site
-    /// duplicates at most `max_leaf_inline_stmts` statements of expanded
-    /// body either way. A proc on a cycle of direct calls always keeps a
-    /// call, so it is never a leaf.
+    /// only when it emits no runtime, builtin, RC, erased, dynamic, or
+    /// diagnostic calls and every proc it calls is inlined everywhere and
+    /// calls nothing itself; it is loop-free only when neither it nor any
+    /// always-inline callee contains a loop; and its size counts a copy of
+    /// each such callee at each of its call sites. A helper is a leaf whether
+    /// an earlier stage inlined its callees into it or this selection does,
+    /// and a leaf's every call site duplicates at most `max_leaf_inline_stmts`
+    /// statements of expanded body either way. A proc on a cycle of direct
+    /// calls always keeps a call, so it is never a leaf.
     fn computeInlineEverywhere(self: *MonoLlvmCodeGen, procs: []const LirProcSpec, entrypoints: []const Entrypoint) Error!void {
         self.inline_everywhere.clearRetainingCapacity();
         try self.inline_everywhere.appendNTimes(self.allocator, false, procs.len);
-        if (self.optimize_for_size) return;
+        if (self.optimization != .speed) return;
         const shapes = try self.allocator.alloc(InlineShape, procs.len);
         defer {
             for (shapes) |*shape| shape.callees.deinit(self.allocator);
@@ -4136,6 +4209,8 @@ pub const MonoLlvmCodeGen = struct {
             /// Whether a call remains once every always-inline callee is
             /// expanded.
             calls: bool = false,
+            /// Whether the body or any always-inline callee contains a loop.
+            has_loop: bool = false,
         };
         const expansions = try self.allocator.alloc(Expansion, procs.len);
         defer self.allocator.free(expansions);
@@ -4147,7 +4222,12 @@ pub const MonoLlvmCodeGen = struct {
         for (procs, 0..) |root_proc, root| {
             if (root_proc.body == .none or root_proc.is_static_initializer) continue;
             if (expansions[root].state != .unvisited) continue;
-            expansions[root] = .{ .state = .active, .size = shapes[root].count, .calls = shapes[root].opaque_call };
+            expansions[root] = .{
+                .state = .active,
+                .size = shapes[root].count,
+                .calls = shapes[root].opaque_call,
+                .has_loop = shapes[root].has_loop,
+            };
             try stack.append(self.allocator, .{ .proc = root, .next_callee = 0 });
             while (stack.items.len > 0) {
                 const frame = &stack.items[stack.items.len - 1];
@@ -4162,7 +4242,12 @@ pub const MonoLlvmCodeGen = struct {
                     }
                     switch (expansions[callee].state) {
                         .unvisited => {
-                            expansions[callee] = .{ .state = .active, .size = shapes[callee].count, .calls = shapes[callee].opaque_call };
+                            expansions[callee] = .{
+                                .state = .active,
+                                .size = shapes[callee].count,
+                                .calls = shapes[callee].opaque_call,
+                                .has_loop = shapes[callee].has_loop,
+                            };
                             try stack.append(self.allocator, .{ .proc = callee, .next_callee = 0 });
                             continue;
                         },
@@ -4173,6 +4258,7 @@ pub const MonoLlvmCodeGen = struct {
                             if (self.inline_everywhere.items[callee]) {
                                 expansions[frame.proc].size +|= expansions[callee].size;
                                 expansions[frame.proc].calls = expansions[frame.proc].calls or expansions[callee].calls;
+                                expansions[frame.proc].has_loop = expansions[frame.proc].has_loop or expansions[callee].has_loop;
                             } else {
                                 expansions[frame.proc].calls = true;
                             }
@@ -4190,7 +4276,7 @@ pub const MonoLlvmCodeGen = struct {
                 // it after simplification. Forcing transitive leaves in early
                 // pessimizes that code; retain the original direct-leaf rule.
                 const eligible_leaf = !shape.application_entry or shape.callees.items.len == 0;
-                const leaf = eligible_leaf and expansion.size <= max_leaf_inline_stmts and !expansion.calls;
+                const leaf = eligible_leaf and expansion.size <= max_leaf_inline_stmts and !expansion.calls and !expansion.has_loop;
                 self.inline_everywhere.items[finished] = wrapper or leaf;
             }
         }
@@ -4338,6 +4424,405 @@ pub const MonoLlvmCodeGen = struct {
         }
     }
 
+    /// Whether `emitLowLevel` lowers a `LowLevel` op to a runtime/builtin call.
+    const LowLevelCallKind = enum {
+        inline_only,
+        runtime_call,
+        int128_mul_overflow,
+        dec_or_int128_div_rem,
+        dec_sqrt,
+        list_owned_unique,
+        list_map_can_reuse,
+    };
+
+    fn conversionCallKind(comptime spec: numeric_conversion.Conversion) LowLevelCallKind {
+        return switch (spec.src.class()) {
+            .int => switch (spec.dst.class()) {
+                .int => if (spec.mode == .exact or spec.mode == .wrap) .inline_only else .runtime_call,
+                .float => if (spec.src.bits() == 128) .runtime_call else .inline_only,
+                .dec => .runtime_call,
+            },
+            .float => switch (spec.dst.class()) {
+                .int => .runtime_call,
+                .float => if (spec.mode == .exact or spec.mode == .wrap) .inline_only else .runtime_call,
+                .dec => .runtime_call,
+            },
+            .dec => .runtime_call,
+        };
+    }
+
+    const ExplicitLowLevelCallKind = blk: {
+        @setEvalBranchQuota(1 << 14);
+        var names: []const []const u8 = &.{};
+        for (std.enums.values(lir.LowLevel)) |op| {
+            if (numeric_conversion.getConversionSpec(op) == null) names = names ++ .{@tagName(op)};
+        }
+        break :blk @Struct(.auto, null, names, &@splat(LowLevelCallKind), &@splat(.{}));
+    };
+
+    /// Exact call classification matching `emitLowLevel` for every non-conversion
+    /// `LowLevel` op. Adding a new `LowLevel` op without a row here fails to compile.
+    const explicit_low_level_call_kind: ExplicitLowLevelCallKind = .{
+        // String operations
+        .str_is_eq = .inline_only,
+        .str_is_eq_static_small = .inline_only,
+        .str_static_small_word_eq = .inline_only,
+        .str_static_small_word_caseless_eq = .inline_only,
+        .str_concat = .runtime_call,
+        .str_append = .runtime_call,
+        .str_contains = .inline_only,
+        .str_trim = .runtime_call,
+        .str_trim_start = .runtime_call,
+        .str_trim_end = .runtime_call,
+        .str_caseless_ascii_equals = .inline_only,
+        .str_with_ascii_lowercased = .runtime_call,
+        .str_with_ascii_uppercased = .runtime_call,
+        .str_starts_with = .inline_only,
+        .str_ends_with = .inline_only,
+        .str_repeat = .runtime_call,
+        .str_drop_prefix = .runtime_call,
+        .str_drop_prefix_caseless_ascii = .runtime_call,
+        .str_drop_suffix = .runtime_call,
+        .str_split_first = .runtime_call,
+        .str_split_last = .runtime_call,
+        .str_count_utf8_bytes = .inline_only,
+        .str_get_utf8_byte_unsafe = .runtime_call,
+        .str_substring_unsafe = .runtime_call,
+        .str_with_capacity = .runtime_call,
+        .str_reserve = .runtime_call,
+        .str_release_excess_capacity = .runtime_call,
+        .str_to_utf8 = .runtime_call,
+        .str_from_utf8_lossy = .runtime_call,
+        .str_from_utf8_validated = .runtime_call,
+        .str_from_utf16_le_short = .runtime_call,
+        .str_from_utf16_be_short = .runtime_call,
+        .str_from_utf32_le_short = .runtime_call,
+        .str_from_utf32_be_short = .runtime_call,
+        .str_from_utf8 = .runtime_call,
+        .str_split_on = .runtime_call,
+        .str_join_with = .runtime_call,
+        .str_from_parts = .runtime_call,
+        .str_inspect = .runtime_call,
+
+        // Numeric to_str operations
+        .u8_to_str = .runtime_call,
+        .i8_to_str = .runtime_call,
+        .u16_to_str = .runtime_call,
+        .i16_to_str = .runtime_call,
+        .u32_to_str = .runtime_call,
+        .i32_to_str = .runtime_call,
+        .u64_to_str = .runtime_call,
+        .i64_to_str = .runtime_call,
+        .u128_to_str = .runtime_call,
+        .i128_to_str = .runtime_call,
+        .dec_to_str = .runtime_call,
+        .f32_to_str = .runtime_call,
+        .f64_to_str = .runtime_call,
+
+        // List operations
+        .list_len = .inline_only,
+        .list_capacity = .inline_only,
+        .list_get_unsafe = .inline_only,
+        .list_prefetched = .inline_only,
+        .list_prefetch = .inline_only,
+        .list_append_unsafe = .inline_only,
+        .list_concat = .runtime_call,
+        .list_append_range_within = .runtime_call,
+        .list_copy_range_within = .runtime_call,
+        .list_append_range_within_unsafe = .runtime_call,
+        .list_append_sublist = .runtime_call,
+        .list_append_le_bytes = .runtime_call,
+        .list_append_le_bytes_unsafe = .inline_only,
+        .list_slack_unique = .runtime_call,
+        .list_owned_unique = .list_owned_unique,
+        .list_set_in_place_unsafe = .runtime_call,
+        .list_with_capacity = .runtime_call,
+        .list_drop_at = .runtime_call,
+        .list_sublist = .runtime_call,
+        .list_sublist_borrowed = .runtime_call,
+        .list_set = .runtime_call,
+        .list_replace_unsafe = .runtime_call,
+        .list_swap = .runtime_call,
+        .list_prepend = .runtime_call,
+        .list_reverse = .runtime_call,
+        .list_reserve = .runtime_call,
+        .list_reserve_for_append = .runtime_call,
+        .list_release_excess_capacity = .runtime_call,
+        .list_clear = .runtime_call,
+        .list_map_prepare_reuse = .inline_only,
+        .list_map_can_reuse = .list_map_can_reuse,
+        .list_map_cast_unsafe = .inline_only,
+        .list_map_extract_unsafe = .inline_only,
+        .list_map_write_unsafe = .inline_only,
+        .list_move_out_unsafe = .inline_only,
+        .list_item_size_at_most = .inline_only,
+
+        // Bool operations
+        .bool_not = .inline_only,
+        .bool_likely = .inline_only,
+
+        // Hasher operations
+        .dict_pseudo_seed = .runtime_call,
+        .hasher_finish = .runtime_call,
+        .hasher_write_bool = .runtime_call,
+        .hasher_write_u8 = .runtime_call,
+        .hasher_write_u16 = .runtime_call,
+        .hasher_write_u32 = .runtime_call,
+        .hasher_write_u64 = .runtime_call,
+        .hasher_write_u128 = .runtime_call,
+        .hasher_write_i8 = .runtime_call,
+        .hasher_write_i16 = .runtime_call,
+        .hasher_write_i32 = .runtime_call,
+        .hasher_write_i64 = .runtime_call,
+        .hasher_write_i128 = .runtime_call,
+        .hasher_write_f32 = .runtime_call,
+        .hasher_write_f64 = .runtime_call,
+        .hasher_write_dec = .runtime_call,
+        .hasher_write_bytes = .runtime_call,
+        .hasher_write_str = .runtime_call,
+
+        // Crypto operations
+        .crypto_sha256_hash_bytes = .runtime_call,
+        .crypto_sha256_hasher_empty = .runtime_call,
+        .crypto_sha256_hasher_write = .runtime_call,
+        .crypto_sha256_hasher_finish = .runtime_call,
+        .crypto_blake3_hash_bytes = .runtime_call,
+        .crypto_blake3_hasher_empty = .runtime_call,
+        .crypto_blake3_hasher_write = .runtime_call,
+        .crypto_blake3_hasher_finish = .runtime_call,
+
+        // Numeric comparisons and ordering
+        .num_is_eq = .inline_only,
+        .num_is_gt = .inline_only,
+        .num_is_gte = .inline_only,
+        .num_is_lt = .inline_only,
+        .num_is_lte = .inline_only,
+        .compare = .inline_only,
+
+        // Numeric arithmetic
+        .num_negate = .inline_only,
+        .num_abs = .inline_only,
+        .num_abs_diff = .inline_only,
+        .num_plus = .inline_only,
+        .num_minus = .inline_only,
+        .num_times = .inline_only,
+        .num_int_add_wrap = .inline_only,
+        .num_int_add_crash_on_overflow = .inline_only,
+        .num_int_add_overflows = .inline_only,
+        .num_int_add_proven_cannot_overflow = .inline_only,
+        .num_int_sub_wrap = .inline_only,
+        .num_int_sub_crash_on_overflow = .inline_only,
+        .num_int_sub_overflows = .inline_only,
+        .num_int_sub_proven_cannot_overflow = .inline_only,
+        .num_int_mul_wrap = .inline_only,
+        .num_int_mul_crash_on_overflow = .int128_mul_overflow,
+        .num_int_mul_overflows = .int128_mul_overflow,
+        .num_int_mul_proven_cannot_overflow = .inline_only,
+        .num_float_add = .inline_only,
+        .num_float_sub = .inline_only,
+        .num_float_mul = .inline_only,
+        .dec_mul = .runtime_call,
+        .dec_mul_saturated = .runtime_call,
+        .num_div_by = .dec_or_int128_div_rem,
+        .num_div_by_checked = .dec_or_int128_div_rem,
+        .num_div_trunc_by = .dec_or_int128_div_rem,
+        .num_div_trunc_by_checked = .dec_or_int128_div_rem,
+        .num_rem_by = .dec_or_int128_div_rem,
+        .num_rem_by_checked = .dec_or_int128_div_rem,
+        .num_mod_by = .dec_or_int128_div_rem,
+        .num_mod_by_checked = .dec_or_int128_div_rem,
+        .num_negate_checked = .inline_only,
+        .num_abs_checked = .inline_only,
+        .num_pow = .runtime_call,
+        .num_atan2 = .runtime_call,
+        .num_sqrt = .dec_sqrt,
+        .num_sin = .runtime_call,
+        .num_cos = .runtime_call,
+        .num_tan = .runtime_call,
+        .num_asin = .runtime_call,
+        .num_acos = .runtime_call,
+        .num_atan = .runtime_call,
+        .num_floor = .inline_only,
+        .num_ceiling = .inline_only,
+        .f32_to_bits = .inline_only,
+        .f32_from_bits = .inline_only,
+        .f64_to_bits = .inline_only,
+        .f64_from_bits = .inline_only,
+        .dec_to_attos = .inline_only,
+        .dec_from_attos = .inline_only,
+
+        // Bitwise and byte-read operations
+        .num_shift_left_by = .inline_only,
+        .num_shift_right_by = .inline_only,
+        .num_shift_right_zf_by = .inline_only,
+        .num_bitwise_and = .inline_only,
+        .num_bitwise_or = .inline_only,
+        .num_bitwise_xor = .inline_only,
+        .num_bitwise_not = .inline_only,
+        .num_count_one_bits = .inline_only,
+        .num_count_leading_zero_bits = .inline_only,
+        .num_count_trailing_zero_bits = .inline_only,
+        .num_from_le_bytes_unchecked = .inline_only,
+
+        // SIMD operations
+        .simd_load_16_unchecked = .inline_only,
+        .simd_store_16_unchecked = .runtime_call,
+        .simd_append_16 = .runtime_call,
+        .simd_splat = .inline_only,
+        .simd_get_lane_unchecked = .inline_only,
+        .simd_with_lane_unchecked = .inline_only,
+        .simd_to_u128_bits = .inline_only,
+        .simd_from_u128_bits = .inline_only,
+        .simd_add_wrap = .inline_only,
+        .simd_sub_wrap = .inline_only,
+        .simd_add_sat = .inline_only,
+        .simd_sub_sat = .inline_only,
+        .simd_neg_wrap = .inline_only,
+        .simd_abs_wrap = .inline_only,
+        .simd_min = .inline_only,
+        .simd_max = .inline_only,
+        .simd_abs_diff = .inline_only,
+        .simd_avg_rounded = .inline_only,
+        .simd_mul_wrap = .inline_only,
+        .simd_mul_high = .inline_only,
+        .simd_mul_q15_sat = .inline_only,
+        .simd_mul_wide_lo = .inline_only,
+        .simd_mul_wide_hi = .inline_only,
+        .simd_dot_pairs = .inline_only,
+        .simd_dot_pairs_sat = .inline_only,
+        .simd_sad = .inline_only,
+        .simd_and = .inline_only,
+        .simd_or = .inline_only,
+        .simd_xor = .inline_only,
+        .simd_not = .inline_only,
+        .simd_bit_select = .inline_only,
+        .simd_eq_lanes = .inline_only,
+        .simd_gt_lanes = .inline_only,
+        .simd_gte_lanes = .inline_only,
+        .simd_bitmask = .inline_only,
+        .simd_shl_wrap = .inline_only,
+        .simd_shr_wrap = .inline_only,
+        .simd_shr_zf_wrap = .inline_only,
+        .simd_shr_rounded = .inline_only,
+        .simd_interleave_lo = .inline_only,
+        .simd_interleave_hi = .inline_only,
+        .simd_even_lanes = .inline_only,
+        .simd_odd_lanes = .inline_only,
+        .simd_reverse_lanes = .inline_only,
+        .simd_table_lookup = .inline_only,
+        .simd_concat_shift_bytes = .inline_only,
+        .simd_widen_lo = .inline_only,
+        .simd_widen_hi = .inline_only,
+        .simd_pairwise_add_widen = .inline_only,
+        .simd_narrow_wrap = .inline_only,
+        .simd_narrow_sat = .inline_only,
+        .simd_sum_lanes = .inline_only,
+        .simd_sum_lanes_wrap = .inline_only,
+        .simd_clmul_lo = .inline_only,
+        .simd_clmul_hi = .inline_only,
+
+        // Numeric parsing
+        .u8_from_str = .runtime_call,
+        .i8_from_str = .runtime_call,
+        .u16_from_str = .runtime_call,
+        .i16_from_str = .runtime_call,
+        .u32_from_str = .runtime_call,
+        .i32_from_str = .runtime_call,
+        .u64_from_str = .runtime_call,
+        .i64_from_str = .runtime_call,
+        .u128_from_str = .runtime_call,
+        .i128_from_str = .runtime_call,
+        .dec_from_str = .runtime_call,
+        .f32_from_str = .runtime_call,
+        .f64_from_str = .runtime_call,
+        .u8_from_str_prefix = .runtime_call,
+        .u8_from_utf8_prefix = .runtime_call,
+        .i8_from_str_prefix = .runtime_call,
+        .i8_from_utf8_prefix = .runtime_call,
+        .u16_from_str_prefix = .runtime_call,
+        .u16_from_utf8_prefix = .runtime_call,
+        .i16_from_str_prefix = .runtime_call,
+        .i16_from_utf8_prefix = .runtime_call,
+        .u32_from_str_prefix = .runtime_call,
+        .u32_from_utf8_prefix = .runtime_call,
+        .i32_from_str_prefix = .runtime_call,
+        .i32_from_utf8_prefix = .runtime_call,
+        .u64_from_str_prefix = .runtime_call,
+        .u64_from_utf8_prefix = .runtime_call,
+        .i64_from_str_prefix = .runtime_call,
+        .i64_from_utf8_prefix = .runtime_call,
+        .u128_from_str_prefix = .runtime_call,
+        .u128_from_utf8_prefix = .runtime_call,
+        .i128_from_str_prefix = .runtime_call,
+        .i128_from_utf8_prefix = .runtime_call,
+        .dec_from_str_prefix = .runtime_call,
+        .dec_from_utf8_prefix = .runtime_call,
+        .f32_from_str_prefix = .runtime_call,
+        .f32_from_utf8_prefix = .runtime_call,
+        .f64_from_str_prefix = .runtime_call,
+        .f64_from_utf8_prefix = .runtime_call,
+
+        // Box, pointer, and crash operations
+        .box_box = .runtime_call,
+        .box_unbox = .inline_only,
+        .box_unbox_borrowed = .inline_only,
+        .box_prepare_update = .runtime_call,
+        .erased_capture_load = .inline_only,
+        .erased_capture_load_borrowed = .inline_only,
+        .erased_capture_take = .runtime_call,
+        .ptr_alloca = .inline_only,
+        .box_alloc_zeroed = .runtime_call,
+        .ptr_store = .inline_only,
+        .ptr_load = .inline_only,
+        .ptr_cast = .inline_only,
+        .crash = .inline_only,
+    };
+
+    const low_level_call_kind = blk: {
+        @setEvalBranchQuota(1 << 14);
+        const ops = std.enums.values(lir.LowLevel);
+        var table: [ops.len]LowLevelCallKind = undefined;
+        for (ops) |op| {
+            table[@backingInt(op)] = if (numeric_conversion.getConversionSpec(op)) |spec|
+                conversionCallKind(spec)
+            else
+                @field(explicit_low_level_call_kind, @tagName(op));
+        }
+        break :blk table;
+    };
+
+    fn lowLevelEmitsCall(self: *const MonoLlvmCodeGen, assign: @FieldType(lir.LIR.CFStmt, "assign_low_level")) bool {
+        const extra = self.store.stmtRowOrDefault(assign.extra);
+        if (extra.dyn_elem_desc) return true;
+        return switch (low_level_call_kind[@backingInt(assign.op)]) {
+            .inline_only => false,
+            .runtime_call => true,
+            .int128_mul_overflow => blk: {
+                const args = self.store.getLocalSpan(assign.args);
+                const operand_layout = self.store.getLocal(GuardedList.at(args, 0)).layout_idx;
+                break :blk operand_layout == .i128 or operand_layout == .u128;
+            },
+            .dec_or_int128_div_rem => blk: {
+                const target_layout = self.store.getLocal(assign.target).layout_idx;
+                break :blk target_layout == .dec or target_layout == .i128 or target_layout == .u128;
+            },
+            .dec_sqrt => self.store.getLocal(assign.target).layout_idx == .dec,
+            .list_owned_unique => (extra.unique_args & 1) == 0,
+            .list_map_can_reuse => if (self.layout_store) |layout_store|
+                extra.interchangeable.get(layout_store.targetUsize())
+            else
+                true,
+        };
+    }
+
+    fn assignListEmitsCall(self: *const MonoLlvmCodeGen, list: @FieldType(lir.LIR.CFStmt, "assign_list")) bool {
+        if (list.elems.len == 0) return false;
+        if (self.layout_store) |layout_store| {
+            return layout_store.builtinListAbi(self.store.getLocal(list.target).layout_idx).elem_size != 0;
+        }
+        return true;
+    }
+
     fn inlineShapeOf(self: *MonoLlvmCodeGen, body: CFStmtId, shape: *InlineShape) Error!void {
         try self.beginStmtVisit();
         var work = std.ArrayList(CFStmtId).empty;
@@ -4352,26 +4837,33 @@ pub const MonoLlvmCodeGen = struct {
             switch (stmt) {
                 .join => |join| try joins.append(self.allocator, .{ .id = join.id, .body = join.body }),
                 .assign_call => |call| try shape.callees.append(self.allocator, call.proc),
-                .assign_call_erased, .assign_packed_erased_fn, .dyn => shape.opaque_call = true,
+                .assign_call_erased,
+                .assign_packed_erased_fn,
+                .dyn,
+                .debug,
+                .expect,
+                .expect_err,
+                .incref,
+                .decref,
+                .decref_if_initialized,
+                .free,
+                => shape.opaque_call = true,
+                .assign_low_level => |assign| if (self.lowLevelEmitsCall(assign)) {
+                    shape.opaque_call = true;
+                },
+                .assign_list => |list| if (self.assignListEmitsCall(list)) {
+                    shape.opaque_call = true;
+                },
                 .init_uninitialized,
                 .assign_ref,
                 .assign_literal,
-                .assign_low_level,
-                .assign_list,
                 .assign_struct,
                 .assign_tag,
                 .store_struct,
                 .store_tag,
                 .set_local,
-                .debug,
-                .expect,
-                .expect_err,
                 .runtime_error,
                 .comptime_exhaustiveness_failed,
-                .incref,
-                .decref,
-                .decref_if_initialized,
-                .free,
                 .switch_stmt,
                 .switch_initialized_payload,
                 .str_match,
@@ -4383,7 +4875,11 @@ pub const MonoLlvmCodeGen = struct {
             }
             try lir.BodyClone.appendSuccessors(self.store, &work, stmt_id, self.allocator);
         }
-        if (shape.count > max_wrapper_inline_stmts) return;
+        // Only procedures that could qualify as a wrapper or a call-free leaf
+        // need loop detection; larger or non-wrapper call-emitting bodies are
+        // never inlined everywhere.
+        if (shape.count > max_leaf_inline_stmts) return;
+        if (shape.count > max_wrapper_inline_stmts and shape.opaque_call) return;
         // A loop is a join reached again from inside its own body.
         for (joins.items) |join| {
             try self.beginStmtVisit();
@@ -4608,6 +5104,18 @@ pub const MonoLlvmCodeGen = struct {
             },
             .assign_ref => |assign| {
                 try self.emitAssignRef(assign.target, assign.op);
+                // Release the slot a stamped field take left
+                // (`LIR.RefExtra.releases_recursion_box`).
+                if (self.store.stmtRowOrDefault(assign.extra).releases_recursion_box) {
+                    const ptr_ty = try self.ptrType();
+                    const desc = try self.wordValue(self.localDyn(assign.op.source).?.desc);
+                    const bytes = try self.bytesAddress(assign.op.source);
+                    switch (assign.op.kind) {
+                        .field => _ = try self.callBoxyRuntime("roc_desc_field_release_box", .void, &.{ ptr_ty, ptr_ty, .i32 }, &.{ desc, bytes, try self.intValue(.i32, assign.op.index) }),
+                        .tag_payload_struct => _ = try self.callBoxyRuntime("roc_desc_tag_payload_release_box", .void, &.{ ptr_ty, ptr_ty }, &.{ desc, bytes }),
+                        .local, .discriminant, .tag_payload, .list_reinterpret, .nominal => unreachable, // ARC stamps only field and whole-payload takes
+                    }
+                }
                 try work.append(wa, .{ .node = assign.next });
             },
             .assign_literal => |assign| {
@@ -4617,8 +5125,8 @@ pub const MonoLlvmCodeGen = struct {
             .init_uninitialized => |uninit| {
                 try work.append(wa, .{ .node = uninit.next });
             },
-            .assign_call => |assign| if (self.store.stmtRowOrDefault(assign.extra).replaces_frame) {
-                try self.emitFrameReplacingCall(assign.proc, assign.args);
+            .assign_call => |assign| if (self.store.stmtRowOrDefault(assign.extra).frame_call != .ordinary) {
+                try self.emitFrameReplacingCall(assign.proc, assign.args, self.store.stmtRowOrDefault(assign.extra).frame_call);
             } else {
                 const extra = self.store.stmtRowOrDefault(assign.extra);
                 try self.emitDirectCall(assign.target, assign.proc, assign.args, extra.is_cold);
@@ -4882,9 +5390,11 @@ pub const MonoLlvmCodeGen = struct {
         return self.inline_everywhere.items.len > @backingInt(proc_id) and self.inline_everywhere.items[@backingInt(proc_id)];
     }
 
-    /// The local addresses passed to out-of-line procedures and explicit RC
-    /// helpers. Procedure calls follow the fast ABI; RC calls follow the same
-    /// scratch-versus-local rule as emission. No ownership is inferred here.
+    /// The local addresses passed to out-of-line procedures, explicit RC
+    /// helpers, and low-level operations. Procedure calls follow the fast
+    /// ABI; RC calls follow the same scratch-versus-local rule as emission;
+    /// low-level operations follow `ValuePlan.lowLevelAccess`. No ownership
+    /// is inferred here.
     const AddressedCallLocals = struct {
         codegen: *MonoLlvmCodeGen,
 
@@ -4892,6 +5402,21 @@ pub const MonoLlvmCodeGen = struct {
 
         pub fn storageRoot(self: AddressedCallLocals, local: LocalId) LocalId {
             return self.codegen.value_plan.storageRoot(local);
+        }
+
+        pub fn ownerDefinition(self: AddressedCallLocals, local: LocalId) lir.StackPlan.AliasDefinition {
+            return self.codegen.value_plan.ownerDefinition(local);
+        }
+
+        pub fn isDeferredCapture(self: AddressedCallLocals, local: LocalId) bool {
+            return self.codegen.value_plan.isDeferredCapture(local);
+        }
+
+        fn appendLowLevelOperand(self: AddressedCallLocals, local: LocalId, access: ValuePlan.Access, out: *std.ArrayList(LocalId)) AppendError!void {
+            const codegen = self.codegen;
+            if (access != .address or codegen.isSsaLocal(local) or codegen.localDyn(local) != null) return;
+            if (codegen.layoutByteSize(codegen.localLayout(local)) == 0) return;
+            try out.append(codegen.allocator, local);
         }
 
         pub fn appendAddressed(self: AddressedCallLocals, stmt: lir.LIR.CFStmt, out: *std.ArrayList(LocalId)) AppendError!void {
@@ -4904,10 +5429,20 @@ pub const MonoLlvmCodeGen = struct {
                     return;
                 },
                 .assign_call => {},
-                .init_uninitialized, .assign_ref, .assign_literal, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .dyn, .runtime_error, .comptime_exhaustiveness_failed, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => return,
+                // A builtin reads and writes the operands it takes by address
+                // only during its own statement.
+                .assign_low_level => |assign| {
+                    if (codegen.store.stmtRowOrDefault(assign.extra).dyn_elem_desc) return;
+                    const access = ValuePlan.lowLevelAccess(assign.op);
+                    try self.appendLowLevelOperand(assign.target, access.target(), out);
+                    const args = codegen.store.getLocalSpan(assign.args);
+                    for (0..args.len) |i| try self.appendLowLevelOperand(GuardedList.at(args, i), access.arg(i), out);
+                    return;
+                },
+                .init_uninitialized, .assign_ref, .assign_literal, .assign_call_erased, .assign_packed_erased_fn, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .dyn, .runtime_error, .comptime_exhaustiveness_failed, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => return,
             }
             const call = stmt.assign_call;
-            if (codegen.store.stmtRowOrDefault(call.extra).replaces_frame) return;
+            if (codegen.store.stmtRowOrDefault(call.extra).frame_call != .ordinary) return;
             const proc = codegen.store.getProcSpec(call.proc);
             if (proc.hosted.get() != null) return;
             if (!codegen.enable_default_platform_diagnostics and codegen.inlineEverywhere(call.proc)) return;
@@ -4931,6 +5466,16 @@ pub const MonoLlvmCodeGen = struct {
             }
         }
     };
+
+    /// Whether the storage of `a` and `b` overlaps.
+    fn sharesBytes(self: *MonoLlvmCodeGen, a: LocalId, b: LocalId) bool {
+        const plan = &self.value_plan;
+        if (plan.storageRoot(a) != plan.storageRoot(b)) return false;
+        const a_start = plan.storageOffset(a);
+        const b_start = plan.storageOffset(b);
+        return a_start < b_start + self.sizeAlignOf(self.localLayout(b)).size and
+            b_start < a_start + self.sizeAlignOf(self.localLayout(a)).size;
+    }
 
     fn emitSlotLifetimeMarkers(self: *MonoLlvmCodeGen, stmt_id: CFStmtId) Error!void {
         const markers = self.slot_lifetimes.at(stmt_id);
@@ -5030,10 +5575,10 @@ pub const MonoLlvmCodeGen = struct {
         // A dynamic target receives the callee's result at its own storage.
         const target_storage = if (self.localDyn(target) != null) try self.dynAddress(target) else null;
         if (sig.lowered.ret == .indirect) {
-            // The `sret` pointer is `noalias`: no argument may name its slot.
+            // The `sret` pointer is `noalias`: no argument may name its bytes.
             if (builtin.mode == .debug) {
                 for (0..arg_locals.len) |i| {
-                    if (self.value_plan.storageRoot(GuardedList.at(arg_locals, i)) == self.value_plan.storageRoot(target)) invariant("LLVM codegen invariant violated: call target {d} is also one of its arguments", .{@backingInt(target)});
+                    if (self.sharesBytes(GuardedList.at(arg_locals, i), target)) invariant("LLVM codegen invariant violated: call target {d} is also one of its arguments", .{@backingInt(target)});
                 }
             }
             try param_types.append(self.allocator, ptr_ty);
@@ -5112,8 +5657,8 @@ pub const MonoLlvmCodeGen = struct {
     /// storage, a result returned through a pointer goes straight to this
     /// procedure's own result pointer, and the call is the function's last
     /// instruction before its return.
-    fn emitFrameReplacingCall(self: *MonoLlvmCodeGen, proc_id: LirProcSpecId, args: LocalSpan) Error!void {
-        if (self.usesTailDrivers()) return self.emitPendingTailCall(proc_id, args);
+    fn emitFrameReplacingCall(self: *MonoLlvmCodeGen, proc_id: LirProcSpecId, args: LocalSpan, plan: lir.LIR.FrameCall) Error!void {
+        if (self.usesTailDrivers()) return self.emitPendingTailCall(proc_id, args, plan);
         const builder = self.builder orelse return error.CompilationFailed;
         const wip = self.wip orelse return error.CompilationFailed;
         const proc = self.store.getProcSpec(proc_id);
@@ -5140,18 +5685,13 @@ pub const MonoLlvmCodeGen = struct {
             try param_types.append(self.allocator, ptr_ty);
             try call_args.append(self.allocator, self.ret_ptr_arg orelse return error.CompilationFailed);
         }
-        // Dynamic arguments move into a carry the callee owns, because their
-        // bytes may live in the frame being replaced; then this procedure's
-        // own carry, which they may have lived in, is released.
         const moved = try self.allocator.alloc(LlvmBuilder.Value, arg_locals.len);
         defer self.allocator.free(moved);
-        const carry: ?LlvmBuilder.Value = if (sig.carry_index != null) try self.emitTailCarry(proc, arg_locals, moved) else null;
-        try self.emitFreeCarry();
+        const carry = try self.tailCallStorage(plan, proc, arg_locals, moved);
         const param_locals = self.store.getLocalSpan(proc.args);
         for (sig.lowered.args, sig.arg_layouts, 0..) |placement, arg_layout, i| {
             const arg_local = GuardedList.at(arg_locals, i);
             const dynamic_param = self.localDyn(GuardedList.at(param_locals, i)) != null;
-            if (dynamic_param and carry == null) llvmInvariantFmt("frame-replacing call to proc {d} passes a dynamic argument without a carry", .{@backingInt(proc_id)});
             if (sig.tail_args.stored[i]) {
                 if (dynamic_param) {
                     _ = try self.writeTailArgAddress(self.ownTailScratch(), sig, i, moved[i]);
@@ -5194,6 +5734,7 @@ pub const MonoLlvmCodeGen = struct {
             try call_args.append(self.allocator, self.current_tail_scratch orelse
                 llvmInvariantFmt("frame-replacing call into a tail group from outside it", .{}));
         }
+        if (plan != .transfer) try self.emitFreeCarry();
         const result = wip.call(.musttail, self.fastCallConv(proc), attrs_wip.finish(builder) catch return error.OutOfMemory, fast.typeOf(builder), fast.toValue(builder), call_args.items, "") catch return error.OutOfMemory;
         if (sig.lowered.ret == .registers) {
             _ = wip.ret(result) catch return error.OutOfMemory;
@@ -5243,7 +5784,7 @@ pub const MonoLlvmCodeGen = struct {
             break :blk buf;
         };
         if (deferred) {
-            try self.callBuiltinVoid(.native_callable_defer, &.{ ptr_ty, ptr_ty, ptr_ty, ptr_ty, self.ptrSizedIntType(), .i8 }, &.{ try self.pendingCell(), fn_ptr, closure_ptr, args_buf, try self.intValue(self.ptrSizedIntType(), self.store.getErasedCallArgsPlan(arg_plan).size), try self.intValue(.i8, 0) });
+            try self.callBuiltinVoid(.native_callable_defer, &.{ ptr_ty, ptr_ty, ptr_ty, ptr_ty, self.ptrSizedIntType(), .i8 }, &.{ try self.pendingCell(), fn_ptr, closure_ptr, args_buf, try self.intValue(self.ptrSizedIntType(), self.store.getErasedCallArgsPlan(arg_plan).size), try self.intValue(.i8, @intFromBool(reuse_closure)) });
         } else {
             const ret_ptr = if (self.slot(target).size == 0) try self.nullPtr() else self.slot(target).ptr;
             try self.callBuiltinVoid(.native_callable_call, &.{ ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty }, &.{ fn_ptr, ret_ptr, args_buf, capture_ptr, reuse_ptr });
@@ -5464,8 +6005,10 @@ pub const MonoLlvmCodeGen = struct {
             const field_size = self.layoutDataSize(field_layout);
             if (field_size == 0) continue;
             const offset = self.layouts().getStructFieldOffsetByOriginalIndex(base_layout.getStruct().idx, @intCast(i));
-            const dst = try self.offsetPtr(storage.ptr, offset);
-            try self.storeLocalToMemory(dst, field_local, field_size, self.alignmentForLayout(field_layout));
+            if (!self.definedInPlace(field_local, target, offset)) {
+                const dst = try self.offsetPtr(storage.ptr, offset);
+                try self.storeLocalToMemory(dst, field_local, field_size, self.alignmentForLayout(field_layout));
+            }
             written[written_len] = .{ .start = offset, .end = offset + field_size };
             written_len += 1;
         }
@@ -5482,7 +6025,9 @@ pub const MonoLlvmCodeGen = struct {
             const payload_layout = self.tagPayloadLayout(storage.layout_idx, discriminant);
             const payload_size = self.layoutByteSize(payload_layout);
             if (payload_size > 0) {
-                try self.storeLocalToMemory(storage.ptr, payload_local, payload_size, self.alignmentForLayout(payload_layout));
+                if (!self.definedInPlace(payload_local, target, 0)) {
+                    try self.storeLocalToMemory(storage.ptr, payload_local, payload_size, self.alignmentForLayout(payload_layout));
+                }
                 written[written_len] = .{ .start = 0, .end = payload_size };
                 written_len += 1;
             }
@@ -5500,6 +6045,18 @@ pub const MonoLlvmCodeGen = struct {
         try self.zeroUnwritten(storage, written[0..written_len]);
     }
 
+    /// Whether the value plan defined `operand` in place at `offset` in the
+    /// storage of the construction `target` (`ValuePlan.Place.part`), so its
+    /// bytes are already there. The bytes of its layout's padding are not
+    /// part of its value, and the construction zeroes them like any gap.
+    fn definedInPlace(self: *const MonoLlvmCodeGen, operand: LocalId, target: LocalId, offset: u32) bool {
+        const part = switch (self.value_plan.place(operand)) {
+            .part => |part| part,
+            .slot, .parameter, .view => return false,
+        };
+        return part.source == self.value_plan.storageRoot(target) and part.offset == self.value_plan.storageOffset(target) + offset;
+    }
+
     /// A byte range `[start, end)` of an aggregate a constructor writes.
     const ByteRange = struct { start: u32, end: u32 };
 
@@ -5514,6 +6071,7 @@ pub const MonoLlvmCodeGen = struct {
     /// iteration that nothing reads (design.md "LLVM Value Representation").
     fn zeroUnwritten(self: *MonoLlvmCodeGen, storage: AggregateStorage, written: []ByteRange) Error!void {
         const size = storage.size;
+        const storage_alignment: u32 = @intCast(self.alignmentForLayout(storage.layout_idx).toByteUnits() orelse 1);
         std.mem.sortUnstable(ByteRange, written, {}, struct {
             fn lessThan(_: void, a: ByteRange, b: ByteRange) bool {
                 return a.start < b.start;
@@ -5524,10 +6082,32 @@ pub const MonoLlvmCodeGen = struct {
             if (builtin.mode == .debug and (range.start < cursor or range.end > size)) {
                 invariant("LLVM codegen invariant violated: aggregate write [{d}, {d}) overlaps another or leaves its {d}-byte storage", .{ range.start, range.end, size });
             }
-            if (range.start > cursor) try self.zeroBytes(try self.offsetPtr(storage.ptr, cursor), range.start - cursor);
+            if (range.start > cursor) try self.zeroGap(storage.ptr, cursor, range.start - cursor, storage_alignment);
             cursor = range.end;
         }
-        if (size > cursor) try self.zeroBytes(try self.offsetPtr(storage.ptr, cursor), size - cursor);
+        if (size > cursor) try self.zeroGap(storage.ptr, cursor, size - cursor, storage_alignment);
+    }
+
+    /// Zero `len` bytes at `start` in aggregate storage aligned to
+    /// `storage_alignment`. A gap shorter than that alignment is padding
+    /// (between fields, or after a discriminant), and is zeroed by aligned
+    /// integer stores, at most one per power of two below the alignment. A
+    /// constructed aggregate is often copied whole right after (into a list
+    /// element, a box, or a parent), and LLVM's MemCpyOpt rewrites a
+    /// `memset` followed by a copy of the bytes around it by updating its
+    /// memory SSA, which costs time proportional to the block for every such
+    /// pair. A longer gap is a short variant's unused payload bytes, which a
+    /// `memset` zeroes.
+    fn zeroGap(self: *MonoLlvmCodeGen, base: LlvmBuilder.Value, start: u32, len: u32, storage_alignment: u32) Error!void {
+        if (len >= storage_alignment) return self.zeroBytes(try self.offsetPtr(base, start), len);
+        var at = start;
+        const end = start + len;
+        while (at < end) {
+            var width: u32 = 1;
+            while (width * 2 <= end - at and at % (width * 2) == 0) width *= 2;
+            try self.storeRawInt(base, at, intTypeForBytes(@intCast(width)), 0, width);
+            at += width;
+        }
     }
 
     fn emitStoreStruct(self: *MonoLlvmCodeGen, dest: LocalId, struct_layout: layout.Idx, fields: LocalSpan) Error!void {
@@ -5900,6 +6480,17 @@ pub const MonoLlvmCodeGen = struct {
             .box_prepare_update => try self.emitBoxPrepareUpdate(target, GuardedList.at(arg_locals, 0), unique_args),
             .erased_capture_load => unreachable, // ARC normalizes a consuming capture load into the borrowed load plus explicit RC statements
             .erased_capture_load_borrowed => try self.emitErasedCaptureLoad(target, GuardedList.at(arg_locals, 0)),
+            .erased_capture_take => {
+                const ptr_ty = try self.ptrType();
+                const retain = try self.declareRefcountedRcHelper(.{ .op = .incref, .layout_idx = self.localLayout(target) }, .atomic);
+                const capture = try self.callBuiltin(.erased_capture_take, ptr_ty, &.{ ptr_ty, ptr_ty, ptr_ty, .i8 }, &.{
+                    try self.loadPointer(self.slot(GuardedList.at(arg_locals, 0)).ptr),
+                    try self.loadPointer(self.slot(GuardedList.at(arg_locals, 1)).ptr),
+                    retain.toValue(self.builder.?),
+                    try self.intValue(.i8, 0),
+                });
+                try self.copyBytes(self.slot(target).ptr, capture, self.slot(target).size, self.slot(target).alignment);
+            },
             .ptr_alloca => try self.emitPtrAlloca(target),
             .box_alloc_zeroed => try self.emitBoxAllocZeroed(target),
             .ptr_store => try self.emitPtrStore(GuardedList.at(arg_locals, 0), GuardedList.at(arg_locals, 1)),
@@ -6941,6 +7532,13 @@ pub const MonoLlvmCodeGen = struct {
         return self.target.cpu.arch == .aarch64 or self.target.cpu.arch == .aarch64_be;
     }
 
+    /// Whether this is a wasm32 target that lowers SIMD through simd128.
+    ///
+    /// `wasm32v1` targets WebAssembly 1.0, which has no vector instructions.
+    fn isWasmSimd(self: *const MonoLlvmCodeGen) bool {
+        return self.target.cpu.arch == .wasm32 and std.Target.wasm.featureSetHas(self.target.cpu.features, .simd128);
+    }
+
     fn simdVectorForLayout(self: *MonoLlvmCodeGen, layout_idx: layout.Idx) ?layout.Vector {
         const value_layout = self.layoutValue(layout_idx);
         if (value_layout.tag != .scalar or value_layout.getScalar().tag != .vector) return null;
@@ -7557,6 +8155,12 @@ pub const MonoLlvmCodeGen = struct {
         // TBL is part of NEON, which Armv8.0-A makes mandatory.
         if (self.isAarch64Simd()) {
             try self.storeSimdLocal(target, try self.callIntrinsic("llvm.aarch64.neon.tbl1.v16i8", vector_ty, &.{ vector_ty, vector_ty }, &.{ table, indices }));
+            return;
+        }
+        // simd128's swizzle zeroes a lane whose index is 16 or more, which is
+        // exactly the semantics this op promises.
+        if (self.isWasmSimd()) {
+            try self.storeSimdLocal(target, try self.callIntrinsic("llvm.wasm.swizzle", vector_ty, &.{ vector_ty, vector_ty }, &.{ table, indices }));
             return;
         }
         var result = builder.zeroInitValue(vector_ty) catch return error.OutOfMemory;
@@ -8336,37 +8940,35 @@ pub const MonoLlvmCodeGen = struct {
         const bodies_start = work.items.len;
         try work.append(wa, .{ .str_match_body = .{ .block = final_miss_block, .stmt = str_match_set.on_miss } });
 
+        var segment = std.ArrayList(u32).empty;
+        defer segment.deinit(self.allocator);
+
         var index: usize = 0;
         while (index < arms.len) {
-            const arm = GuardedList.at(arms, index);
-            const prefix = self.store.getStringLiteral(arm.prefix);
-            if (prefix.len == 0) {
-                const next_miss_block = if (index + 1 == arms.len)
-                    final_miss_block
-                else
-                    wip.block(0, "str_match_set_next") catch return error.OutOfMemory;
-                try work.append(wa, .{ .str_match_body = try self.emitStrMatchArmTest(str_match_set.source, source, arm, next_miss_block) });
-                if (index + 1 < arms.len) {
-                    wip.cursor = .{ .block = next_miss_block };
-                }
-                index += 1;
-                continue;
+            var exact_end = index;
+            while (exact_end < arms.len and self.strMatchArmIsExact(GuardedList.at(arms, exact_end))) {
+                exact_end += 1;
             }
-
-            var segment_end = index + 1;
-            while (segment_end < arms.len and self.store.getStringLiteral(GuardedList.at(arms, segment_end).prefix).len > 0) {
-                segment_end += 1;
+            var prefixed_end = index;
+            while (prefixed_end < arms.len and self.store.getStringLiteral(GuardedList.at(arms, prefixed_end).prefix).len > 0) {
+                prefixed_end += 1;
             }
+            // An arm that is neither exact nor prefixed is a segment of its own.
+            const segment_end = @max(exact_end, prefixed_end, index + 1);
 
             const segment_miss_block = if (segment_end == arms.len)
                 final_miss_block
             else
                 wip.block(0, "str_match_set_next") catch return error.OutOfMemory;
 
-            if (self.strMatchSetDistinctFirstByteCount(arms, index, segment_end) > 1) {
+            // Exact arms alone dispatch on the source's length, so only a
+            // segment with other prefixed arms dispatches on its first byte.
+            if (exact_end < segment_end and self.strMatchSetDistinctFirstByteCount(arms, index, segment_end) > 1) {
                 try self.emitStrMatchSetFirstByteDispatch(str_match_set.source, source, arms, index, segment_end, segment_miss_block, wa, work);
             } else {
-                try self.emitStrMatchSetLinearRange(str_match_set.source, source, arms, index, segment_end, segment_miss_block, wa, work);
+                segment.clearRetainingCapacity();
+                for (index..segment_end) |arm_index| try segment.append(self.allocator, @intCast(arm_index));
+                try self.emitStrMatchArmsInOrder(str_match_set.source, source, arms, segment.items, segment_miss_block, wa, work);
             }
 
             if (segment_end < arms.len) {
@@ -8379,6 +8981,11 @@ pub const MonoLlvmCodeGen = struct {
         // emitted.
         const mark = self.valueMark();
         for (work.items[bodies_start..]) |*item| item.str_match_body.mark = mark;
+    }
+
+    /// Whether `arm` matches exactly one string, its prefix.
+    fn strMatchArmIsExact(self: *MonoLlvmCodeGen, arm: anytype) bool {
+        return arm.end == .exact and self.store.getStrMatchSteps(arm.steps).len == 0;
     }
 
     fn strMatchSetDistinctFirstByteCount(self: *MonoLlvmCodeGen, arms: anytype, start: usize, end: usize) usize {
@@ -8397,29 +9004,43 @@ pub const MonoLlvmCodeGen = struct {
         return count;
     }
 
-    fn emitStrMatchSetLinearRange(
+    /// Try the arms `arm_indices` names, in that order, from the cursor;
+    /// `miss_block` is where a source none of them matches continues. Each
+    /// maximal run of exact arms is decided by one dispatch
+    /// (`emitStrMatchExactRun`), and every other arm by its own test.
+    fn emitStrMatchArmsInOrder(
         self: *MonoLlvmCodeGen,
         source_local: LocalId,
         source: StrMatchSource,
         arms: anytype,
-        start: usize,
-        end: usize,
+        arm_indices: []const u32,
         miss_block: LlvmBuilder.Function.Block.Index,
         wa: Allocator,
         work: *std.ArrayList(StmtWork),
     ) Error!void {
         const wip = self.wip orelse return error.CompilationFailed;
 
-        for (start..end) |index| {
-            const arm = GuardedList.at(arms, index);
-            const next_miss_block = if (index + 1 == end)
+        var start: usize = 0;
+        while (start < arm_indices.len) {
+            var exact_end = start;
+            while (exact_end < arm_indices.len and self.strMatchArmIsExact(GuardedList.at(arms, arm_indices[exact_end]))) {
+                exact_end += 1;
+            }
+            const end = @max(exact_end, start + 1);
+            const next_miss_block = if (end == arm_indices.len)
                 miss_block
             else
                 wip.block(0, "str_match_set_next") catch return error.OutOfMemory;
-            try work.append(wa, .{ .str_match_body = try self.emitStrMatchArmTest(source_local, source, arm, next_miss_block) });
-            if (index + 1 < end) {
+            if (exact_end > start) {
+                try self.emitStrMatchExactRun(source, arms, arm_indices[start..end], next_miss_block, wa, work);
+            } else {
+                const arm = GuardedList.at(arms, arm_indices[start]);
+                try work.append(wa, .{ .str_match_body = try self.emitStrMatchArmTest(source_local, source, arm, next_miss_block) });
+            }
+            if (end < arm_indices.len) {
                 wip.cursor = .{ .block = next_miss_block };
             }
+            start = end;
         }
     }
 
@@ -8465,30 +9086,181 @@ pub const MonoLlvmCodeGen = struct {
         }
         switch_inst.finish(wip);
 
+        var bucket = std.ArrayList(u32).empty;
+        defer bucket.deinit(self.allocator);
         for (bucket_bytes.items) |byte| {
             const bucket_block = bucket_blocks[byte] orelse return error.CompilationFailed;
             wip.cursor = .{ .block = bucket_block };
-            var remaining_in_bucket: usize = 0;
+            bucket.clearRetainingCapacity();
             for (start..end) |i| {
                 const arm = GuardedList.at(arms, i);
-                if (self.store.getStringLiteral(arm.prefix)[0] == byte) remaining_in_bucket += 1;
+                if (self.store.getStringLiteral(arm.prefix)[0] == byte) try bucket.append(self.allocator, @intCast(i));
+            }
+            try self.emitStrMatchArmsInOrder(source_local, source, arms, bucket.items, miss_block, wa, work);
+        }
+    }
+
+    /// One arm of an exact run while the run is dispatched. `key` is what
+    /// the current dispatch tells the arms apart by: the literal's length
+    /// first, then its bytes a chunk at a time.
+    const StrMatchExactEntry = struct {
+        key: u64,
+        /// The arm's position in the run, which is its place in arm order.
+        position: u32,
+
+        fn lessThan(_: void, a: StrMatchExactEntry, b: StrMatchExactEntry) bool {
+            if (a.key != b.key) return a.key < b.key;
+            return a.position < b.position;
+        }
+    };
+
+    /// The arms of one exact run that agree on everything dispatched so far:
+    /// `entries[start..end]`, whose literals have one length and the same
+    /// first `covered` bytes, tested from `block`.
+    const StrMatchExactGroup = struct {
+        block: LlvmBuilder.Function.Block.Index,
+        start: u32,
+        end: u32,
+        covered: u32,
+    };
+
+    /// Decide a run of exact arms, each of which matches only its own
+    /// literal, from the cursor; `miss_block` is where a source equal to none
+    /// of the literals continues. The source's length selects the literals
+    /// of that length, and its bytes then select among those a chunk at a
+    /// time, so a source is compared with one literal however many arms the
+    /// run has. Arms with equal literals keep arm order: the first matches.
+    fn emitStrMatchExactRun(
+        self: *MonoLlvmCodeGen,
+        source: StrMatchSource,
+        arms: anytype,
+        arm_indices: []const u32,
+        miss_block: LlvmBuilder.Function.Block.Index,
+        wa: Allocator,
+        work: *std.ArrayList(StmtWork),
+    ) Error!void {
+        const wip = self.wip orelse return error.CompilationFailed;
+
+        const literals = try self.allocator.alloc([]const u8, arm_indices.len);
+        defer self.allocator.free(literals);
+        const match_blocks = try self.allocator.alloc(LlvmBuilder.Function.Block.Index, arm_indices.len);
+        defer self.allocator.free(match_blocks);
+        const entries = try self.allocator.alloc(StrMatchExactEntry, arm_indices.len);
+        defer self.allocator.free(entries);
+        for (arm_indices, literals, match_blocks, entries, 0..) |arm_index, *literal, *match_block, *entry, position| {
+            const arm = GuardedList.at(arms, arm_index);
+            literal.* = self.store.getStringLiteral(arm.prefix);
+            match_block.* = wip.block(0, "str_match_success") catch return error.OutOfMemory;
+            try work.append(wa, .{ .str_match_body = .{ .block = match_block.*, .stmt = arm.on_match } });
+            entry.* = .{ .key = literal.len, .position = @intCast(position) };
+        }
+
+        var groups = std.ArrayList(StrMatchExactGroup).empty;
+        defer groups.deinit(self.allocator);
+        var targets = std.ArrayList(LlvmBuilder.Function.Block.Index).empty;
+        defer targets.deinit(self.allocator);
+
+        try self.emitStrMatchExactDispatch(source.len, entries, 0, 0, literals, match_blocks, miss_block, &groups, &targets);
+
+        while (groups.pop()) |group| {
+            wip.cursor = .{ .block = group.block };
+            const group_entries = entries[group.start..group.end];
+            const literal = literals[group_entries[0].position];
+
+            if (group_entries.len == 1) {
+                const rest_ptr = try self.offsetPtr(source.bytes, group.covered);
+                const mismatch = (try self.emitStrMatchLiteralMismatch(rest_ptr, literal[group.covered..])) orelse
+                    unreachable; // a group is pushed only while bytes of its literals remain undecided
+                _ = wip.brCond(mismatch, miss_block, match_blocks[group_entries[0].position], .none) catch return error.OutOfMemory;
+                continue;
             }
 
-            var emitted_in_bucket: usize = 0;
-            for (start..end) |i| {
-                const arm = GuardedList.at(arms, i);
-                if (self.store.getStringLiteral(arm.prefix)[0] != byte) continue;
-                emitted_in_bucket += 1;
-                const next_miss_block = if (emitted_in_bucket == remaining_in_bucket)
-                    miss_block
-                else
-                    wip.block(0, "str_match_set_next") catch return error.OutOfMemory;
-                try work.append(wa, .{ .str_match_body = try self.emitStrMatchArmTest(source_local, source, arm, next_miss_block) });
-                if (emitted_in_bucket < remaining_in_bucket) {
-                    wip.cursor = .{ .block = next_miss_block };
-                }
+            const chunk = strMatchExactChunk(literal.len, group.covered);
+            for (group_entries) |*entry| {
+                entry.key = @intCast(littleEndianInt(literals[entry.position][chunk.offset..][0..chunk.width]));
             }
+            const chunk_ptr = try self.offsetPtr(source.bytes, chunk.offset);
+            const chunk_value = wip.load(.normal, intTypeForBytes(chunk.width), chunk_ptr, LlvmBuilder.Alignment.fromByteUnits(1), "") catch return error.OutOfMemory;
+            try self.emitStrMatchExactDispatch(chunk_value, group_entries, group.start, chunk.offset + chunk.width, literals, match_blocks, miss_block, &groups, &targets);
         }
+    }
+
+    /// The bytes one dispatch of an exact run reads from a source whose
+    /// length is `len` and whose first `covered` bytes are already decided:
+    /// `width` bytes at `offset`, which is `covered` unless fewer than
+    /// `width` bytes remain, where the chunk ends at the source's end and
+    /// re-reads decided bytes.
+    fn strMatchExactChunk(len: usize, covered: u32) struct { offset: u32, width: u8 } {
+        std.debug.assert(covered < len);
+        const width: u8 = if (len >= 8) 8 else if (len >= 4) 4 else if (len >= 2) 2 else 1;
+        const remaining = len - covered;
+        return .{
+            .offset = if (remaining >= width) covered else @intCast(len - width),
+            .width = width,
+        };
+    }
+
+    /// Branch from the cursor on `value`, which tells `entries` apart once
+    /// their keys are the values it takes for their literals. Entries with
+    /// one key continue together: at the first one's match block when
+    /// `covered` bytes are its whole literal, and otherwise as a group
+    /// pushed onto `groups`. A value that is no entry's key goes to
+    /// `miss_block`. `first` is the index of `entries[0]` in the run's
+    /// entries, and `targets` is scratch.
+    fn emitStrMatchExactDispatch(
+        self: *MonoLlvmCodeGen,
+        value: LlvmBuilder.Value,
+        entries: []StrMatchExactEntry,
+        first: u32,
+        covered: u32,
+        literals: []const []const u8,
+        match_blocks: []const LlvmBuilder.Function.Block.Index,
+        miss_block: LlvmBuilder.Function.Block.Index,
+        groups: *std.ArrayList(StrMatchExactGroup),
+        targets: *std.ArrayList(LlvmBuilder.Function.Block.Index),
+    ) Error!void {
+        const builder, const wip = try self.builderAndWip();
+        const value_ty = value.typeOfWip(wip);
+
+        std.mem.sortUnstable(StrMatchExactEntry, entries, {}, StrMatchExactEntry.lessThan);
+
+        targets.clearRetainingCapacity();
+        var start: usize = 0;
+        while (start < entries.len) {
+            var end = start + 1;
+            while (end < entries.len and entries[end].key == entries[start].key) end += 1;
+            const position = entries[start].position;
+            if (literals[position].len == covered) {
+                try targets.append(self.allocator, match_blocks[position]);
+            } else {
+                const block = wip.block(0, "str_match_set_bytes") catch return error.OutOfMemory;
+                try targets.append(self.allocator, block);
+                try groups.append(self.allocator, .{
+                    .block = block,
+                    .start = first + @as(u32, @intCast(start)),
+                    .end = first + @as(u32, @intCast(end)),
+                    .covered = covered,
+                });
+            }
+            start = end;
+        }
+
+        if (targets.items.len == 1) {
+            const key = builder.intValue(value_ty, entries[0].key) catch return error.OutOfMemory;
+            const matches = wip.icmp(.eq, value, key, "") catch return error.OutOfMemory;
+            _ = wip.brCond(matches, targets.items[0], miss_block, .none) catch return error.OutOfMemory;
+            return;
+        }
+
+        var switch_inst = wip.@"switch"(value, miss_block, @intCast(targets.items.len), .none) catch return error.OutOfMemory;
+        var target_index: usize = 0;
+        start = 0;
+        while (start < entries.len) : (target_index += 1) {
+            const key = entries[start].key;
+            switch_inst.addCase(builder.intConst(value_ty, key) catch return error.OutOfMemory, targets.items[target_index], wip) catch return error.OutOfMemory;
+            while (start < entries.len and entries[start].key == key) start += 1;
+        }
+        switch_inst.finish(wip);
     }
 
     fn emitStrMatchArmTest(
@@ -8645,11 +9417,27 @@ pub const MonoLlvmCodeGen = struct {
         const small_mask = wip.bin(.@"and", raw_len, builder.intValue(usize_ty, small_bit) catch return error.OutOfMemory, "") catch return error.OutOfMemory;
         const is_small = wip.icmp(.ne, small_mask, builder.intValue(usize_ty, 0) catch return error.OutOfMemory, "") catch return error.OutOfMemory;
 
+        return self.rocStrLenFromWord(str_ptr, raw_len, is_small);
+    }
+
+    /// The length of the RocStr at `str_ptr` whose length word is `raw_len`:
+    /// the small length in its last byte when `is_small`, otherwise the word
+    /// with the small-string bit cleared. That bit is already clear whenever
+    /// the heap arm is taken (it is the word's top bit, so the mask is every
+    /// bit below it), so clearing it changes no value; it states in
+    /// the arm itself that the bit is zero. Otherwise LLVM learns that only
+    /// from the select's condition, and before using it InstCombine proves
+    /// the loaded word is not undef by walking the dominator chain to the
+    /// function entry, once per checked arithmetic operation the length
+    /// reaches, which is quadratic in a long function of such operations.
+    fn rocStrLenFromWord(self: *MonoLlvmCodeGen, str_ptr: LlvmBuilder.Value, raw_len: LlvmBuilder.Value, is_small: LlvmBuilder.Value) Error!LlvmBuilder.Value {
+        const builder, const wip = try self.builderAndWip();
+        const usize_ty = self.ptrSizedIntType();
         const small_len_byte = wip.load(.normal, .i8, try self.offsetPtr(str_ptr, self.rocStrFlagByteOffset()), LlvmBuilder.Alignment.fromByteUnits(1), "") catch return error.OutOfMemory;
         const small_len_masked = wip.bin(.@"and", small_len_byte, builder.intValue(.i8, RocStr.small_str_len_mask) catch return error.OutOfMemory, "") catch return error.OutOfMemory;
         const small_len = try self.coerceScalar(small_len_masked, usize_ty, false);
-
-        return wip.select(.normal, is_small, small_len, raw_len, "") catch return error.OutOfMemory;
+        const heap_len = wip.bin(.@"and", raw_len, builder.intValue(usize_ty, self.rocStrSmallBit() - 1) catch return error.OutOfMemory, "") catch return error.OutOfMemory;
+        return wip.select(.normal, is_small, small_len, heap_len, "") catch return error.OutOfMemory;
     }
 
     fn emitStrMatchFailIf(self: *MonoLlvmCodeGen, cond: LlvmBuilder.Value, fail_block: LlvmBuilder.Function.Block.Index) Error!void {
@@ -8681,7 +9469,19 @@ pub const MonoLlvmCodeGen = struct {
         literal: []const u8,
         fail_block: LlvmBuilder.Function.Block.Index,
     ) Error!void {
-        if (literal.len == 0) return;
+        if (try self.emitStrMatchLiteralMismatch(ptr, literal)) |mismatch| {
+            try self.emitStrMatchFailIf(mismatch, fail_block);
+        }
+    }
+
+    /// Whether the `literal.len` bytes at `ptr` differ from `literal`, or
+    /// null for an empty literal, which no bytes differ from.
+    fn emitStrMatchLiteralMismatch(
+        self: *MonoLlvmCodeGen,
+        ptr: LlvmBuilder.Value,
+        literal: []const u8,
+    ) Error!?LlvmBuilder.Value {
+        if (literal.len == 0) return null;
 
         var mismatch: ?LlvmBuilder.Value = null;
         var offset: usize = 0;
@@ -8712,9 +9512,7 @@ pub const MonoLlvmCodeGen = struct {
             }
         }
 
-        if (mismatch) |value| {
-            try self.emitStrMatchFailIf(value, fail_block);
-        }
+        return mismatch;
     }
 
     fn emitStrMatchAccumulateLiteralMismatch(
@@ -9900,10 +10698,12 @@ pub const MonoLlvmCodeGen = struct {
     }
 
     fn staticRefcountedBytes(self: *MonoLlvmCodeGen, backing: Base.StringLiteral.Idx) Error!LlvmBuilder.Value {
-        const key: u32 = @backingInt(backing);
+        if (self.output_backings == null) self.output_backings = try Base.StringLiteral.OutputBackings.init(self.allocator, &self.store.strings, &self.store.string_builder);
+        const literal = self.output_backings.?.resolve(&self.store.strings, backing);
+        const key: u32 = @backingInt(literal.id);
         const builder = self.builder orelse return error.CompilationFailed;
         const word_size: usize = self.targetWordSize();
-        const backing_alignment = @max(word_size, @as(usize, self.store.strings.alignment(backing)));
+        const backing_alignment = @max(word_size, @as(usize, literal.alignment));
         const data_offset = std.mem.alignForward(usize, word_size, backing_alignment);
         // Only the backing global may be cached across proc bodies: the GEP to
         // its data offset is an instruction in whichever WipFunction is being
@@ -10059,6 +10859,14 @@ pub const MonoLlvmCodeGen = struct {
 
     fn emitStrIsEq(self: *MonoLlvmCodeGen, target: LocalId, args: anytype) Error!void {
         const wip = self.wip orelse return error.CompilationFailed;
+        inline for (.{ 1, 0 }) |literal_arg| {
+            if (self.value_plan.strLiteral(GuardedList.at(args, literal_arg))) |literal| {
+                const bytes = self.store.getStringLiteral(literal);
+                if (bytes.len <= max_inline_literal_eq_bytes) {
+                    return self.emitStrIsEqLiteral(target, GuardedList.at(args, 1 - literal_arg), bytes);
+                }
+            }
+        }
         const lhs = try self.emitStrByteSliceForLocal(GuardedList.at(args, 0));
         const rhs = try self.emitStrByteSliceForLocal(GuardedList.at(args, 1));
         const true_block = wip.block(0, "str_eq_true") catch return error.OutOfMemory;
@@ -10076,6 +10884,43 @@ pub const MonoLlvmCodeGen = struct {
 
         wip.cursor = .{ .block = compare_block };
         try self.emitByteSlicesEqualBranch(lhs.bytes, rhs.bytes, lhs.len, true_block, false_block);
+        try self.emitStrBoolJoin(target, true_block, false_block, after_block);
+    }
+
+    /// Whether the string in `local` equals `literal`: its length is the
+    /// literal's and its bytes are the literal's, compared a chunk at a time
+    /// against constants.
+    fn emitStrIsEqLiteral(self: *MonoLlvmCodeGen, target: LocalId, local: LocalId, literal: []const u8) Error!void {
+        const builder, const wip = try self.builderAndWip();
+        const source: StrByteSlice = if (self.deferredStrCapture(local) != null)
+            try self.emitStrByteSliceForLocal(local)
+        else selected: {
+            // Both representations' fields are readable whichever one the
+            // string has, so the bytes and length are selected, not branched to.
+            const str_ptr = self.slot(local).ptr;
+            const raw_len = try self.loadUsize(try self.offsetPtr(str_ptr, self.rocStrLenOffset()));
+            const is_small = try self.emitRocStrLenIsSmall(raw_len);
+            const heap_bytes = try self.loadPointer(str_ptr);
+            break :selected .{
+                .bytes = wip.select(.normal, is_small, str_ptr, heap_bytes, "") catch return error.OutOfMemory,
+                .len = try self.rocStrLenFromWord(str_ptr, raw_len, is_small),
+            };
+        };
+        const true_block = wip.block(0, "str_eq_true") catch return error.OutOfMemory;
+        const false_block = wip.block(0, "str_eq_false") catch return error.OutOfMemory;
+        const after_block = wip.block(0, "str_eq_after") catch return error.OutOfMemory;
+        const literal_len = builder.intValue(self.ptrSizedIntType(), literal.len) catch return error.OutOfMemory;
+        const same_len = wip.icmp(.eq, source.len, literal_len, "") catch return error.OutOfMemory;
+        if (literal.len == 0) {
+            _ = wip.brCond(same_len, true_block, false_block, .none) catch return error.OutOfMemory;
+        } else {
+            const compare_block = wip.block(0, "str_eq_compare") catch return error.OutOfMemory;
+            _ = wip.brCond(same_len, compare_block, false_block, .none) catch return error.OutOfMemory;
+            wip.cursor = .{ .block = compare_block };
+            const mismatch = (try self.emitStrMatchLiteralMismatch(source.bytes, literal)) orelse
+                unreachable; // the literal has at least one byte in this branch
+            _ = wip.brCond(mismatch, false_block, true_block, .none) catch return error.OutOfMemory;
+        }
         try self.emitStrBoolJoin(target, true_block, false_block, after_block);
     }
 
@@ -10273,16 +11118,7 @@ pub const MonoLlvmCodeGen = struct {
 
         const raw_len = try self.loadUsize(try self.offsetPtr(str_ptr, self.rocStrLenOffset()));
         const is_small = try self.emitRocStrLenIsSmall(raw_len);
-        const last_byte = wip.load(
-            .normal,
-            .i8,
-            try self.offsetPtr(str_ptr, self.rocStrFlagByteOffset()),
-            LlvmBuilder.Alignment.fromByteUnits(1),
-            "",
-        ) catch return error.OutOfMemory;
-        const small_len_byte = wip.bin(.@"and", last_byte, builder.intValue(.i8, RocStr.small_str_len_mask) catch return error.OutOfMemory, "") catch return error.OutOfMemory;
-        const small_len = try self.coerceScalar(small_len_byte, usize_ty, false);
-        const runtime_len = wip.select(.normal, is_small, small_len, raw_len, "") catch return error.OutOfMemory;
+        const runtime_len = try self.rocStrLenFromWord(str_ptr, raw_len, is_small);
 
         const heap_ptr = try self.loadPointer(str_ptr);
         const data_ptr = wip.select(.normal, is_small, str_ptr, heap_ptr, "") catch return error.OutOfMemory;
@@ -10365,16 +11201,7 @@ pub const MonoLlvmCodeGen = struct {
 
         const raw_len = try self.loadUsize(try self.offsetPtr(str_ptr, self.rocStrLenOffset()));
         const is_small = try self.emitRocStrLenIsSmall(raw_len);
-        const last_byte = wip.load(
-            .normal,
-            .i8,
-            try self.offsetPtr(str_ptr, self.rocStrFlagByteOffset()),
-            LlvmBuilder.Alignment.fromByteUnits(1),
-            "",
-        ) catch return error.OutOfMemory;
-        const small_len_byte = wip.bin(.@"and", last_byte, builder.intValue(.i8, RocStr.small_str_len_mask) catch return error.OutOfMemory, "") catch return error.OutOfMemory;
-        const small_len = try self.coerceScalar(small_len_byte, usize_ty, false);
-        const runtime_len = wip.select(.normal, is_small, small_len, raw_len, "") catch return error.OutOfMemory;
+        const runtime_len = try self.rocStrLenFromWord(str_ptr, raw_len, is_small);
 
         const heap_ptr = try self.loadPointer(str_ptr);
         const data_ptr = wip.select(.normal, is_small, str_ptr, heap_ptr, "") catch return error.OutOfMemory;
@@ -10725,7 +11552,14 @@ pub const MonoLlvmCodeGen = struct {
         const count: u32 = @intCast(args.len);
         const str_size: u32 = 3 * self.targetWordSize();
         const alignment = LlvmBuilder.Alignment.fromByteUnits(self.targetWordSize());
-        const array = try self.allocEntryBlockSlot(.i8, count * str_size, alignment, "parts");
+        if (builtin.mode == .debug and count > self.value_plan.max_str_parts) {
+            invariant("LLVM codegen invariant violated: a concatenation of {d} parts exceeds the planned {d}", .{ count, self.value_plan.max_str_parts });
+        }
+        const array = self.str_parts_slot orelse blk: {
+            const slot_ptr = try self.allocEntryBlockSlot(.i8, self.value_plan.max_str_parts * str_size, alignment, "parts");
+            self.str_parts_slot = slot_ptr;
+            break :blk slot_ptr;
+        };
         for (0..count) |i| {
             const arg = GuardedList.at(args, i);
             try self.materializeLocalIfDeferred(arg);
@@ -12322,6 +13156,19 @@ pub const MonoLlvmCodeGen = struct {
         _ = try self.callBoxyRuntime("roc_desc_carry_free", .void, &.{try self.ptrType()}, &.{carry});
     }
 
+    /// Both musttail and the pending driver pass exactly the addresses and
+    /// storage owner ARC selected.
+    fn tailCallStorage(self: *MonoLlvmCodeGen, plan: lir.LIR.FrameCall, callee: LirProcSpec, args: anytype, addresses: []LlvmBuilder.Value) Error!?LlvmBuilder.Value {
+        if (plan == .relocate) return try self.emitTailCarry(callee, args, addresses);
+        const params = self.store.getLocalSpan(callee.args);
+        for (0..args.len) |i| {
+            if (self.localDyn(GuardedList.at(params, i)) != null) addresses[i] = try self.dynAddress(GuardedList.at(args, i));
+        }
+        if (plan == .transfer) return self.current_carry.?;
+        std.debug.assert(plan == .forward);
+        return null;
+    }
+
     /// Copy the bytes of every argument a frame-replacing call to `callee`
     /// passes to a dynamic parameter into one fresh carry, each at a 16-byte
     /// aligned offset, and record each copy's address in `moved`. Returns
@@ -12684,7 +13531,7 @@ pub const MonoLlvmCodeGen = struct {
             .list_clear => .clear,
             .list_release_excess_capacity => .release_excess_capacity,
             .list_reverse => .reverse,
-            .str_is_eq, .str_is_eq_static_small, .str_static_small_word_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_len, .list_prefetched, .list_prefetch, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_map_prepare_reuse, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => null,
+            .str_is_eq, .str_is_eq_static_small, .str_static_small_word_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_len, .list_prefetched, .list_prefetch, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_map_prepare_reuse, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => null,
         };
     }
 
@@ -12711,7 +13558,7 @@ pub const MonoLlvmCodeGen = struct {
                 const src = try self.bytesAddress(GuardedList.at(all_args, 0));
                 return self.copyBytes(try self.targetAddress(target), src, list_size, self.targetPointerAlignment());
             },
-            .str_is_eq, .str_is_eq_static_small, .str_static_small_word_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_capacity, .list_get_unsafe, .list_prefetched, .list_append_unsafe, .list_concat, .list_append_range_within, .list_copy_range_within, .list_append_range_within_unsafe, .list_append_sublist, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_slack_unique, .list_owned_unique, .list_set_in_place_unsafe, .list_with_capacity, .list_drop_at, .list_sublist, .list_sublist_borrowed, .list_set, .list_replace_unsafe, .list_swap, .list_prepend, .list_reverse, .list_reserve, .list_reserve_for_append, .list_release_excess_capacity, .list_clear, .list_map_can_reuse, .list_map_cast_unsafe, .list_map_extract_unsafe, .list_move_out_unsafe, .list_map_write_unsafe, .list_item_size_at_most, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => {},
+            .str_is_eq, .str_is_eq_static_small, .str_static_small_word_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_capacity, .list_get_unsafe, .list_prefetched, .list_append_unsafe, .list_concat, .list_append_range_within, .list_copy_range_within, .list_append_range_within_unsafe, .list_append_sublist, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_slack_unique, .list_owned_unique, .list_set_in_place_unsafe, .list_with_capacity, .list_drop_at, .list_sublist, .list_sublist_borrowed, .list_set, .list_replace_unsafe, .list_swap, .list_prepend, .list_reverse, .list_reserve, .list_reserve_for_append, .list_release_excess_capacity, .list_clear, .list_map_can_reuse, .list_map_cast_unsafe, .list_map_extract_unsafe, .list_move_out_unsafe, .list_map_write_unsafe, .list_item_size_at_most, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => {},
         }
         const list_op = boxyListOp(op) orelse llvmInvariantFmt("low-level {s} has no element-descriptor form", .{@tagName(op)});
         if (list_op == .map_can_reuse and !extra.interchangeable.get(self.layouts().targetUsize())) {
@@ -14320,7 +15167,7 @@ pub const MonoLlvmCodeGen = struct {
         } else if (arch == .wasm32) {
             // WebAssembly 1.0 has no vector values, so a target without
             // simd128 passes vectors by lane, as the other backends do.
-            return if (std.Target.wasm.featureSetHas(self.target.cpu.features, .simd128)) .wasm32 else .wasm32v1;
+            return if (self.isWasmSimd()) .wasm32 else .wasm32v1;
         } else if (arch == .wasm64) {
             return .wasm64;
         } else {
@@ -16345,9 +17192,13 @@ test "aggregate constructors write each byte of their slot once" {
     try builder.print(&ir.writer);
     const function = printedFunction(ir.written(), "roc_proc_0.fast") orelse return error.TestUnexpectedResult;
     // Each constructor zeroes only the 7 bytes its fields, payload, and
-    // discriminant leave unwritten, never its whole slot.
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, function, "call void @llvm.memset"));
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, function, "i8 0, i64 7, i1 false)"));
+    // discriminant leave unwritten, never its whole slot. That padding is
+    // shorter than the aggregate's alignment, so aligned 1-, 2-, and 4-byte
+    // stores zero it.
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, function, "call void @llvm.memset"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, function, "store i8 0, ptr"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, function, "store i16 0, ptr"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, function, "store i32 0, ptr"));
 }
 
 test "issue 12819: large join parameter reads share storage" {
@@ -16693,7 +17544,7 @@ test "issue 11451: forced inlining at deep call sites is capped per caller" {
     try std.testing.expect(forced_sites <= max_forced_sites);
 }
 
-test "a looping helper whose only callees are inlined everywhere is a leaf" {
+test "only loop-free, call-free helpers qualify as always-inline leaves" {
     const gpa = std.testing.allocator;
     var store = lir.LirStore.init(gpa);
     defer store.deinit();
@@ -16702,6 +17553,7 @@ test "a looping helper whose only callees are inlined everywhere is a leaf" {
 
     const Fixture = struct {
         store: *lir.LirStore,
+        gpa: Allocator,
         next_join: u32 = 0,
         next_proc: u32 = 0,
 
@@ -16712,72 +17564,166 @@ test "a looping helper whose only callees are inlined everywhere is a leaf" {
             return self.proc(arg, body, &.{});
         }
 
-        fn directLeaf(self: *@This()) Allocator.Error!LirProcSpecId {
-            const arg = try self.store.addLocal(.{ .layout_idx = .i64 });
-            const join: lir.LIR.JoinPointId = @fromBackingInt(self.next_join);
-            self.next_join += 1;
-            const repeat = try self.store.addCFStmt(.{ .jump = .{ .target = join } }, .test_fixture);
-            const enter = try self.store.addCFStmt(.{ .jump = .{ .target = join } }, .test_fixture);
-            const body = try self.store.addCFStmt(.{ .join = .{
-                .id = join,
-                .params = .empty(),
-                .body = repeat,
-                .remainder = enter,
+        /// A wrapper that emits a runtime-calling low-level (`<= max_wrapper_inline_stmts`).
+        fn runtimeWrapper(self: *@This(), op: lir.LowLevel) Allocator.Error!LirProcSpecId {
+            const arg = try self.store.addLocal(.{ .layout_idx = .str });
+            const res = try self.store.addLocal(.{ .layout_idx = .str });
+            const rc_effect = try self.store.addRcEffect(op.rcEffect());
+            const ret_stmt = try self.store.addCFStmt(.{ .ret = .{ .value = res } }, .test_fixture);
+            const ll_stmt = try self.store.addCFStmt(.{ .assign_low_level = .{
+                .target = res,
+                .op = op,
+                .rc_effect = rc_effect,
+                .args = try self.store.addLocalSpan(&.{arg}),
+                .next = ret_stmt,
             } }, .test_fixture);
-            return self.proc(arg, body, &.{});
+            return self.procWithLayout(arg, .str, ll_stmt, &.{res});
         }
 
-        /// A loop calling `callee` on every pass, or calling itself when
-        /// `callee` is null.
-        fn looping(self: *@This(), callee: ?LirProcSpecId) Allocator.Error!LirProcSpecId {
+        /// Straight-line body past `max_wrapper_inline_stmts` so only the leaf
+        /// rule can select it. Optionally calls `callee`, runs an inline
+        /// low-level, runs a runtime-calling low-level, or runs a `decref`.
+        fn straightLineOverWrapperBudget(
+            self: *@This(),
+            callee: ?LirProcSpecId,
+            self_recursive: bool,
+            low_level: ?lir.LowLevel,
+            has_decref: bool,
+        ) Allocator.Error!LirProcSpecId {
+            var locals: std.ArrayList(LocalId) = .empty;
+            defer locals.deinit(self.gpa);
             const arg = try self.store.addLocal(.{ .layout_idx = .i64 });
-            const result = try self.store.addLocal(.{ .layout_idx = .i64 });
+            try locals.append(self.gpa, arg);
+            const id: LirProcSpecId = @fromBackingInt(self.next_proc);
+            var body = try self.store.addCFStmt(.{ .ret = .{ .value = arg } }, .test_fixture);
+            for (0..max_wrapper_inline_stmts + 4) |_| {
+                const scratch = try self.store.addLocal(.{ .layout_idx = .i64 });
+                try locals.append(self.gpa, scratch);
+                body = try self.store.addCFStmt(.{ .assign_literal = .{
+                    .target = scratch,
+                    .value = .{ .i64_literal = .{ .value = 1, .layout_idx = .i64 } },
+                    .next = body,
+                } }, .test_fixture);
+            }
+            if (low_level) |op| {
+                const target = try self.store.addLocal(.{ .layout_idx = .i64 });
+                try locals.append(self.gpa, target);
+                const rc_effect = try self.store.addRcEffect(op.rcEffect());
+                body = try self.store.addCFStmt(.{ .assign_low_level = .{
+                    .target = target,
+                    .op = op,
+                    .rc_effect = rc_effect,
+                    .args = try self.store.addLocalSpan(&.{ arg, arg }),
+                    .next = body,
+                } }, .test_fixture);
+            }
+            if (has_decref) {
+                const str_local = try self.store.addLocal(.{ .layout_idx = .str });
+                try locals.append(self.gpa, str_local);
+                const rc = try self.store.addRcHelperRef(.{ .concrete = .{ .op = .decref, .layout_idx = .str } });
+                body = try self.store.addCFStmt(.{ .decref = .{
+                    .value = str_local,
+                    .rc = rc,
+                    .next = body,
+                } }, .test_fixture);
+            }
+            if (callee != null or self_recursive) {
+                const result = try self.store.addLocal(.{ .layout_idx = .i64 });
+                try locals.append(self.gpa, result);
+                body = try self.store.addCFStmt(.{ .assign_call = .{
+                    .target = result,
+                    .proc = callee orelse id,
+                    .args = try self.store.addLocalSpan(&.{arg}),
+                    .next = body,
+                } }, .test_fixture);
+            }
+            return self.proc(arg, body, locals.items[1..]);
+        }
+
+        /// A looping body with `extra_stmts` straight-line statements before
+        /// the loop, testing both `<= max_wrapper_inline_stmts` and
+        /// `> max_wrapper_inline_stmts` procedures.
+        fn looping(self: *@This(), callee: ?LirProcSpecId, extra_stmts: usize) Allocator.Error!LirProcSpecId {
+            var locals: std.ArrayList(LocalId) = .empty;
+            defer locals.deinit(self.gpa);
+            const arg = try self.store.addLocal(.{ .layout_idx = .i64 });
+            try locals.append(self.gpa, arg);
             const join: lir.LIR.JoinPointId = @fromBackingInt(self.next_join);
             self.next_join += 1;
-            const id: LirProcSpecId = @fromBackingInt(self.next_proc);
             const repeat = try self.store.addCFStmt(.{ .jump = .{ .target = join } }, .test_fixture);
-            const call = try self.store.addCFStmt(.{ .assign_call = .{
-                .target = result,
-                .proc = callee orelse id,
-                .args = try self.store.addLocalSpan(&.{arg}),
-                .next = repeat,
-            } }, .test_fixture);
+            var loop_body = repeat;
+            if (callee) |target_proc| {
+                const result = try self.store.addLocal(.{ .layout_idx = .i64 });
+                try locals.append(self.gpa, result);
+                loop_body = try self.store.addCFStmt(.{ .assign_call = .{
+                    .target = result,
+                    .proc = target_proc,
+                    .args = try self.store.addLocalSpan(&.{arg}),
+                    .next = loop_body,
+                } }, .test_fixture);
+            }
             const enter = try self.store.addCFStmt(.{ .jump = .{ .target = join } }, .test_fixture);
-            const body = try self.store.addCFStmt(.{ .join = .{
+            var body = try self.store.addCFStmt(.{ .join = .{
                 .id = join,
                 .params = .empty(),
-                .body = call,
+                .body = loop_body,
                 .remainder = enter,
             } }, .test_fixture);
-            return self.proc(arg, body, &.{result});
+            for (0..extra_stmts) |_| {
+                const scratch = try self.store.addLocal(.{ .layout_idx = .i64 });
+                try locals.append(self.gpa, scratch);
+                body = try self.store.addCFStmt(.{ .assign_literal = .{
+                    .target = scratch,
+                    .value = .{ .i64_literal = .{ .value = 1, .layout_idx = .i64 } },
+                    .next = body,
+                } }, .test_fixture);
+            }
+            return self.proc(arg, body, locals.items[1..]);
         }
 
         fn proc(self: *@This(), arg: LocalId, body: CFStmtId, extra_locals: []const LocalId) Allocator.Error!LirProcSpecId {
-            var locals: [2]LocalId = undefined;
-            locals[0] = arg;
-            for (extra_locals, 1..) |local, i| locals[i] = local;
+            return self.procWithLayout(arg, .i64, body, extra_locals);
+        }
+
+        fn procWithLayout(self: *@This(), arg: LocalId, ret_layout: layout.Idx, body: CFStmtId, extra_locals: []const LocalId) Allocator.Error!LirProcSpecId {
+            var locals: std.ArrayList(LocalId) = .empty;
+            defer locals.deinit(self.gpa);
+            try locals.append(self.gpa, arg);
+            try locals.appendSlice(self.gpa, extra_locals);
             self.next_proc += 1;
             return self.store.addProcSpec(.{
                 .name = .fromRaw(self.next_proc),
                 .identity = lir.LIR.ProcIdentity.forTest(self.next_proc),
                 .args = try self.store.addLocalSpan(&.{arg}),
-                .frame_locals = try self.store.addLocalSpan(locals[0 .. extra_locals.len + 1]),
+                .frame_locals = try self.store.addLocalSpan(locals.items),
                 .body = .some(body),
-                .ret_layout = .i64,
+                .ret_layout = ret_layout,
             }, .none);
         }
     };
-    var fixture: Fixture = .{ .store = &store };
+    var fixture: Fixture = .{ .store = &store, .gpa = gpa };
     const wrapper = try fixture.identity();
-    // Calls only the wrapper: once it is expanded, a loop that calls nothing.
-    const over_wrapper = try fixture.looping(wrapper);
-    // Calls only that leaf, which expands to a loop calling nothing.
-    const over_leaf = try fixture.looping(over_wrapper);
+    const direct_leaf = try fixture.straightLineOverWrapperBudget(null, false, .num_int_add_wrap, false);
+    // Calls only the pure wrapper: once expanded, still loop-free and call-free.
+    const over_wrapper = try fixture.straightLineOverWrapperBudget(wrapper, false, null, false);
+    // Calls only that leaf: transitively loop-free and call-free within budget.
+    const over_leaf = try fixture.straightLineOverWrapperBudget(over_wrapper, false, null, false);
     // Calls itself, which no expansion removes.
-    const recursive = try fixture.looping(null);
+    const recursive = try fixture.straightLineOverWrapperBudget(null, true, null, false);
     // Calls a proc that stays a call.
-    const over_recursive = try fixture.looping(recursive);
-    const direct_leaf = try fixture.directLeaf();
+    const over_recursive = try fixture.straightLineOverWrapperBudget(recursive, false, null, false);
+
+    // Issue #13415: looping and runtime-calling procedures must not be leaves.
+    const small_loop = try fixture.looping(null, 0);
+    const medium_loop = try fixture.looping(wrapper, max_wrapper_inline_stmts + 10);
+    const calling_str_to_utf8 = try fixture.straightLineOverWrapperBudget(null, false, .str_to_utf8, false);
+    const calling_list_reserve = try fixture.straightLineOverWrapperBudget(null, false, .list_reserve_for_append, false);
+    const calling_str_concat = try fixture.straightLineOverWrapperBudget(null, false, .str_concat, false);
+    const calling_decref = try fixture.straightLineOverWrapperBudget(null, false, null, true);
+    // A small wrapper around a runtime call is still a wrapper, but a larger
+    // caller calling it inherits the runtime call and is NOT a call-free leaf.
+    const runtime_wrapper = try fixture.runtimeWrapper(.str_to_utf8);
+    const over_runtime_wrapper = try fixture.straightLineOverWrapperBudget(runtime_wrapper, false, null, false);
 
     var codegen = MonoLlvmCodeGen.init(gpa, &store);
     defer codegen.deinit();
@@ -16785,10 +17731,20 @@ test "a looping helper whose only callees are inlined everywhere is a leaf" {
     try codegen.computeInlineEverywhere(store.getProcSpecs(), &.{});
 
     try std.testing.expect(codegen.inlineEverywhere(wrapper));
+    try std.testing.expect(codegen.inlineEverywhere(direct_leaf));
     try std.testing.expect(codegen.inlineEverywhere(over_wrapper));
     try std.testing.expect(codegen.inlineEverywhere(over_leaf));
     try std.testing.expect(!codegen.inlineEverywhere(recursive));
     try std.testing.expect(!codegen.inlineEverywhere(over_recursive));
+
+    try std.testing.expect(!codegen.inlineEverywhere(small_loop));
+    try std.testing.expect(!codegen.inlineEverywhere(medium_loop));
+    try std.testing.expect(!codegen.inlineEverywhere(calling_str_to_utf8));
+    try std.testing.expect(!codegen.inlineEverywhere(calling_list_reserve));
+    try std.testing.expect(!codegen.inlineEverywhere(calling_str_concat));
+    try std.testing.expect(!codegen.inlineEverywhere(calling_decref));
+    try std.testing.expect(codegen.inlineEverywhere(runtime_wrapper));
+    try std.testing.expect(!codegen.inlineEverywhere(over_runtime_wrapper));
 
     const entrypoints = [_]MonoLlvmCodeGen.Entrypoint{
         .{ .symbol_name = "arbitrary_export", .proc = over_leaf, .arg_layouts = &.{.i64}, .ret_layout = .i64 },
@@ -16806,6 +17762,15 @@ test "a looping helper whose only callees are inlined everywhere is a leaf" {
     codegen.program_kind = .in_process;
     try codegen.computeInlineEverywhere(store.getProcSpecs(), &entrypoints);
     try std.testing.expect(codegen.inlineEverywhere(over_leaf));
+
+    // Only a speed build selects anything.
+    for ([_]MonoLlvmCodeGen.Optimization{ .none, .size }) |optimization| {
+        codegen.optimization = optimization;
+        try codegen.computeInlineEverywhere(store.getProcSpecs(), &.{});
+        for (0..store.getProcSpecs().len) |proc_index| {
+            try std.testing.expect(!codegen.inlineEverywhere(@fromBackingInt(@intCast(proc_index))));
+        }
+    }
 }
 
 test "wasm C-ABI classification follows the target's SIMD support" {

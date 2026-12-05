@@ -341,6 +341,9 @@ pub const Store = struct {
     /// The digest engine's lists between runs, kept for their capacity. A
     /// borrowed store never computes a digest, so it never touches these.
     digest_storage: DigestEngine.Storage = .{},
+    /// Reusable scratch arena for `commitTransaction`. A borrowed store never
+    /// commits transactions, so it leaves this null.
+    commit_scratch: ?collections.SingleThreadArena = null,
     read_sharing_prepared: bool = false,
     /// The lowest type count a rollback has truncated to since
     /// `takeRollbackFloor` last ran. A rollback frees the ids at and above
@@ -471,6 +474,7 @@ pub const Store = struct {
         result.digest_stats = null;
         result.borrowed_read_only = true;
         result.digest_storage = .{};
+        result.commit_scratch = null;
         result.containment_pending = .empty;
         result.containment_visited = .empty;
         result.containment_visit_epochs = .{};
@@ -482,6 +486,7 @@ pub const Store = struct {
             self.* = undefined;
             return;
         }
+        if (self.commit_scratch) |*arena| arena.deinit();
         self.digest_storage.deinit(self.allocator);
         self.declared_fields.deinit(self.allocator);
         self.tags.deinit(self.allocator);
@@ -1191,18 +1196,18 @@ pub const Store = struct {
         mark_: Mark,
         epoch: u64,
 
-        fn requireOwner(self: Transaction, store: *const Store) void {
+        fn requireOwner(self: *const Transaction, store: *const Store) void {
             if (store.active_transaction != self.epoch) {
                 Common.compilerBug("Monotype transaction operation did not own the speculative suffix");
             }
         }
 
-        pub fn reserve(self: Transaction, store: *Store) std.mem.Allocator.Error!TypeId {
+        pub fn reserve(self: *const Transaction, store: *Store) std.mem.Allocator.Error!TypeId {
             self.requireOwner(store);
             return try store.reserveSlot();
         }
 
-        pub fn fill(self: Transaction, store: *Store, ty: TypeId, content: Content) void {
+        pub fn fill(self: *const Transaction, store: *Store, ty: TypeId, content: Content) void {
             self.requireOwner(store);
             const index = @backingInt(ty);
             if (index < self.mark_.types_len or index >= store.types.len()) {
@@ -1214,7 +1219,7 @@ pub const Store = struct {
         /// Discard the speculative suffix, leaving the store as
         /// `beginTransaction` found it. Idempotent, so it stays correct after
         /// a failed `commitTransaction` (which has already rolled back).
-        pub fn abort(self: Transaction, store: *Store) void {
+        pub fn abort(self: *const Transaction, store: *Store) void {
             const active_epoch = store.active_transaction orelse return;
             if (active_epoch != self.epoch) {
                 Common.compilerBug("stale Monotype transaction tried to abort a later owner");
@@ -1396,9 +1401,16 @@ pub const Store = struct {
             self.active_transaction = null;
         }
 
-        // The seal's own working state lives in one scratch arena.
-        var scratch = collections.SingleThreadArena.init(self.allocator);
-        defer scratch.deinit();
+        // The seal's own working state lives in one reusable scratch arena.
+        var scratch = self.commit_scratch orelse collections.SingleThreadArena.init(self.allocator);
+        self.commit_scratch = null;
+        defer {
+            if (scratch.queryCapacity() <= 256 * 1024 and scratch.reset(.retain_capacity)) {
+                self.commit_scratch = scratch;
+            } else {
+                scratch.deinit();
+            }
+        }
         const temp = scratch.allocator();
         const interned_original = try temp.alloc(TypeId, suffix_len);
         const digests = try temp.alloc(names.TypeDigest, suffix_len);
@@ -2193,48 +2205,48 @@ pub const Store = struct {
         declared_fields: []const DeclaredField,
         frozen: bool,
 
-        pub fn get(self: View, ty: TypeId) Content {
+        pub fn get(self: *const View, ty: TypeId) Content {
             return decodeNode(self.types[@backingInt(ty)], self.named_nodes, self.erased_digests);
         }
 
-        pub fn span(self: View, span_: Span) []const TypeId {
+        pub fn span(self: *const View, span_: Span) []const TypeId {
             return self.spans[span_.start..][0..span_.len];
         }
 
-        pub fn fieldSpan(self: View, span_: Span) []const Field {
+        pub fn fieldSpan(self: *const View, span_: Span) []const Field {
             return self.fields[span_.start..][0..span_.len];
         }
 
-        pub fn tagSpan(self: View, span_: Span) []const Tag {
+        pub fn tagSpan(self: *const View, span_: Span) []const Tag {
             return self.tags[span_.start..][0..span_.len];
         }
 
-        pub fn declaredFieldSpan(self: View, span_: Span) []const DeclaredField {
+        pub fn declaredFieldSpan(self: *const View, span_: Span) []const DeclaredField {
             return self.declared_fields[span_.start..][0..span_.len];
         }
 
         pub fn typeEql(
-            self: View,
+            self: *const View,
             allocator: std.mem.Allocator,
             name_store: *const names.NameStore,
             lhs: TypeId,
             rhs: TypeId,
         ) std.mem.Allocator.Error!bool {
-            return try typeViewEql(self, allocator, name_store, lhs, rhs, .exact, null);
+            return try typeViewEql(self.*, allocator, name_store, lhs, rhs, .exact, null);
         }
 
         pub fn typeMatches(
-            self: View,
+            self: *const View,
             allocator: std.mem.Allocator,
             name_store: *const names.NameStore,
             lhs: TypeId,
             rhs: TypeId,
             mode: TypeMatchMode,
         ) std.mem.Allocator.Error!bool {
-            return try typeViewEql(self, allocator, name_store, lhs, rhs, mode, null);
+            return try typeViewEql(self.*, allocator, name_store, lhs, rhs, mode, null);
         }
 
-        pub fn verify(self: View, name_store: *const names.NameStore) ?VerifyError {
+        pub fn verify(self: *const View, name_store: *const names.NameStore) ?VerifyError {
             if (self.type_digests.len != self.types.len) return .type_digest_count_mismatch;
 
             for (self.spans) |ty| {
@@ -2286,7 +2298,7 @@ pub const Store = struct {
             return null;
         }
 
-        fn typeRefInBounds(self: View, ty: TypeId) bool {
+        fn typeRefInBounds(self: *const View, ty: TypeId) bool {
             return @backingInt(ty) < self.types.len;
         }
 
@@ -2296,7 +2308,7 @@ pub const Store = struct {
             return start <= len and span_len <= len - start;
         }
 
-        fn verifyTypeSpan(self: View, span_: Span) ?VerifyError {
+        fn verifyTypeSpan(self: *const View, span_: Span) ?VerifyError {
             if (!self.spanInBounds(self.spans.len, span_)) return .type_span_out_of_bounds;
             for (self.span(span_)) |ty| {
                 if (!self.typeRefInBounds(ty)) return .type_ref_out_of_bounds;
@@ -2304,7 +2316,7 @@ pub const Store = struct {
             return null;
         }
 
-        fn verifyFieldSpan(self: View, name_store: *const names.NameStore, span_: Span) ?VerifyError {
+        fn verifyFieldSpan(self: *const View, name_store: *const names.NameStore, span_: Span) ?VerifyError {
             if (!self.spanInBounds(self.fields.len, span_)) return .field_span_out_of_bounds;
             const fields_ = self.fieldSpan(span_);
             for (fields_) |field| {
@@ -2323,7 +2335,7 @@ pub const Store = struct {
             return null;
         }
 
-        fn verifyTagSpan(self: View, name_store: *const names.NameStore, span_: Span) ?VerifyError {
+        fn verifyTagSpan(self: *const View, name_store: *const names.NameStore, span_: Span) ?VerifyError {
             if (!self.spanInBounds(self.tags.len, span_)) return .tag_span_out_of_bounds;
             const tags_ = self.tagSpan(span_);
             for (tags_) |tag| {
@@ -2339,7 +2351,7 @@ pub const Store = struct {
             return null;
         }
 
-        fn verifyDeclaredFieldSpan(self: View, span_: Span) ?VerifyError {
+        fn verifyDeclaredFieldSpan(self: *const View, span_: Span) ?VerifyError {
             if (!self.spanInBounds(self.declared_fields.len, span_)) return .declared_field_span_out_of_bounds;
             for (self.declaredFieldSpan(span_)) |field| {
                 switch (field) {
@@ -2978,6 +2990,11 @@ pub const Store = struct {
                 return digest;
             }
         }
+        if (self.tryComputeAcyclicSingleDigest(name_store, digest_ty, mode, stats)) |digest| {
+            try self.setCachedDigest(digest_ty, mode, digest);
+            if (digest_ty != ty) try self.setCachedDigest(ty, mode, digest);
+            return digest;
+        }
         var engine = DigestEngine.init(self, name_store, stats);
         defer engine.deinit();
         const digest = try engine.run(digest_ty, mode);
@@ -2985,6 +3002,81 @@ pub const Store = struct {
         // too, so repeated specialization requests need no alias traversal.
         if (digest_ty != ty) try self.setCachedDigest(ty, mode, digest);
         return digest;
+    }
+
+    /// Zero-allocation fast path for a single uncached node whose children are
+    /// all already cached in the required mode (the common case during
+    /// post-order transaction commit and interning). Returns null if any child
+    /// is uncached or exceeds the stack buffer, letting `DigestEngine` handle
+    /// the general multi-node / cyclic case.
+    fn tryComputeAcyclicSingleDigest(
+        self: *const Store,
+        name_store: *const names.NameStore,
+        ty: TypeId,
+        mode: NamedDigestMode,
+        stats: ?*DigestStats,
+    ) ?names.TypeDigest {
+        const SingleSink = struct {
+            store: *const Store,
+            hasher: TypeDigestHasher = TypeDigestHasher.init(),
+            buf: [512]u8 = undefined,
+            buf_len: usize = 0,
+            child_digests: [16]recursive_digest.Identity = undefined,
+            child_count: usize = 0,
+            bail: bool = false,
+
+            fn appendRaw(sink: *@This(), bytes: []const u8) void {
+                if (sink.bail) return;
+                if (sink.buf_len + bytes.len > sink.buf.len) {
+                    sink.bail = true;
+                    return;
+                }
+                @memcpy(sink.buf[sink.buf_len..][0..bytes.len], bytes);
+                sink.buf_len += bytes.len;
+            }
+
+            fn writeU32(sink: *@This(), value: u32) std.mem.Allocator.Error!void {
+                const little = std.mem.nativeToLittle(u32, value);
+                sink.appendRaw(std.mem.asBytes(&little));
+            }
+
+            fn writeBytes(sink: *@This(), bytes: []const u8) std.mem.Allocator.Error!void {
+                try sink.writeU32(@intCast(bytes.len));
+                sink.appendRaw(bytes);
+            }
+
+            fn child(sink: *@This(), raw_ty: TypeId, child_mode: NamedDigestMode) std.mem.Allocator.Error!void {
+                if (sink.bail) return;
+                const child_ty = sink.store.digestType(raw_ty, child_mode);
+                sink.store.requireConstructed(child_ty);
+                const cached = sink.store.cachedDigest(child_ty, child_mode) orelse {
+                    sink.bail = true;
+                    return;
+                };
+                if (sink.child_count == sink.child_digests.len) {
+                    sink.bail = true;
+                    return;
+                }
+                hashBytes(&sink.hasher, sink.buf[0..sink.buf_len]);
+                sink.buf_len = 0;
+                hashBytes(&sink.hasher, "child");
+                sink.child_digests[sink.child_count] = cached.bytes;
+                sink.child_count += 1;
+            }
+        };
+
+        var sink: SingleSink = .{ .store = self };
+        self.encodeTypeNode(name_store, &sink, ty, mode) catch unreachable; // SingleSink never allocates and never returns OutOfMemory
+        if (sink.bail) return null;
+        hashBytes(&sink.hasher, sink.buf[0..sink.buf_len]);
+        const content = sink.hasher.finalResult();
+        const resolved = self.recursive_digests.resolveAcyclicSingle(content, sink.child_digests[0..sink.child_count]);
+        if (stats) |s| {
+            s.cache_misses += 1;
+            s.nodes_visited += 1;
+            s.cache_hits += sink.child_count;
+        }
+        return .{ .bytes = resolved };
     }
 
     /// The digest byte encoding of one type node in one digest mode.

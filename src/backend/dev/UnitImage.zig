@@ -35,11 +35,12 @@
 //! This file depends on `std` alone, so Roc's build graph can convert the
 //! support objects with it.
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 
 const magic = "RBXU".*;
 /// Format version; bump whenever the encoding or its contents change.
-pub const format_version: u32 = 8;
+pub const format_version: u32 = 9;
 /// Alignment of the code block inside an image, and of every region the
 /// linker places.
 pub const page_size: u32 = 4096;
@@ -114,6 +115,10 @@ pub const SymbolType = enum(u8) { notype = 0, object = 1, func = 2 };
 pub const symbol_exported: u8 = 1;
 /// `Symbol.flags` and `Import.flags` bit: a weak definition or reference.
 pub const symbol_weak: u8 = 2;
+/// `Import.flags` bit: the import names a stored constant's image in the
+/// constant pool (`BuildOptions.pool_names`), which no image defines: a link
+/// places the pool images its reached atoms name (design.md "Constant Pool").
+pub const import_pool: u32 = 4;
 
 /// One symbol the image defines.
 pub const Symbol = extern struct {
@@ -254,8 +259,39 @@ pub const Ref = extern struct {
     reserved: [3]u8 = @splat(0),
 };
 
+/// The prefix of a pool import's name: `roc__i` followed by the image
+/// digest in lowercase hex (`lir.Program.poolImageSymbolName` writes it).
+pub const pool_symbol_prefix = "roc__i";
+
+/// The image digest the pool import named `name` names.
+pub fn poolDigestOfName(name: []const u8) ?[32]u8 {
+    if (name.len != pool_symbol_prefix.len + 64 or !std.mem.startsWith(u8, name, pool_symbol_prefix)) return null;
+    var digest: [32]u8 = undefined;
+    _ = std.fmt.hexToBytes(&digest, name[pool_symbol_prefix.len..]) catch return null;
+    return digest;
+}
+
+/// A stored constant's image as the constant pool reads it from the store
+/// holding it: its block, the offsets of the block's pointer words, each
+/// holding the block offset it points at, and the block's alignment.
+pub const PoolImage = struct {
+    bytes: []const u8,
+    pointers: []const u32,
+    alignment: u32,
+};
+
+/// Finds a stored image by its digest in the stores of a compilation's
+/// checked modules.
+pub const PoolSource = struct {
+    context: *anyopaque,
+    find: *const fn (context: *anyopaque, digest: [32]u8) error{OutOfMemory}!?PoolImage,
+};
+
 /// `edges()` entry bit marking an import index rather than an atom.
 pub const edge_import: u32 = 1 << 31;
+/// `edges()` entry bit marking an atom of the writable data rather than of
+/// the block (`View.dataAtoms`).
+pub const edge_data: u32 = 1 << 30;
 
 /// A code reference the object's assembly resolved in place, with no
 /// relocation: the offsets, in the first object's text section, of the
@@ -308,12 +344,15 @@ const Header = extern struct {
     atom_count: u32,
     /// For each symbol, the atom holding it (absent outside the block).
     symbol_atoms_offset: u32,
-    /// For each atom, the start of its outgoing edges, and one end entry.
+    /// For each atom, the block's then the writable data's, the start of its
+    /// outgoing edges, and one end entry.
     edge_starts_offset: u32,
     edges_offset: u32,
     edge_count: u32,
-    /// What is reached whenever the image is placed: the targets of its
-    /// writable data, encoded like `edges()` entries.
+    /// What is reached whenever the image is placed, encoded like `edges()`
+    /// entries: the writable data atoms that hold no datum of the static
+    /// data (the global offset table, and any data an object kept outside
+    /// its static data), and what the image's unwind tables name.
     roots_offset: u32,
     root_count: u32,
     /// For each atom, the start of its `Ref`s (ascending by offset), and
@@ -321,6 +360,11 @@ const Header = extern struct {
     ref_starts_offset: u32,
     refs_offset: u32,
     ref_count: u32,
+    /// The writable data's atoms: the start offset of each, ascending, the
+    /// first at 0. Each datum of the static data the object placed there
+    /// starts one; an atom runs to the next one's start or the data's end.
+    data_atoms_offset: u32,
+    data_atom_count: u32,
     total_size: u32,
     reserved: u32 = 0,
     /// BLAKE3 of the image's bytes with this field zeroed: what places the
@@ -360,12 +404,13 @@ pub const View = struct {
         try checkRange(bytes.len, header.xdata_offset, header.xdata_size, 1);
         try checkRange(bytes.len, header.atoms_offset, header.atom_count, @sizeOf(u32));
         try checkRange(bytes.len, header.symbol_atoms_offset, header.symbol_count, @sizeOf(u32));
-        try checkRange(bytes.len, header.edge_starts_offset, header.atom_count + 1, @sizeOf(u32));
+        try checkRange(bytes.len, header.data_atoms_offset, header.data_atom_count, @sizeOf(u32));
+        try checkRange(bytes.len, header.edge_starts_offset, header.atom_count + header.data_atom_count + 1, @sizeOf(u32));
         try checkRange(bytes.len, header.edges_offset, header.edge_count, @sizeOf(u32));
         try checkRange(bytes.len, header.roots_offset, header.root_count, @sizeOf(u32));
         try checkRange(bytes.len, header.ref_starts_offset, header.atom_count + 1, @sizeOf(u32));
         try checkRange(bytes.len, header.refs_offset, header.ref_count, @sizeOf(Ref));
-        if (header.atom_count == 0) return error.InvalidImage;
+        if (header.atom_count == 0 or header.data_atom_count == 0) return error.InvalidImage;
         if (header.text_size > header.block_size or header.import_site_count > header.site_count) return error.InvalidImage;
         if (header.strings_size == 0 or bytes[header.strings_offset + header.strings_size - 1] != 0) return error.InvalidImage;
         if (header.block_offset % page_size != 0 or header.symbols_offset % 8 != 0 or header.exports_offset % 8 != 0 or
@@ -459,11 +504,55 @@ pub const View = struct {
     pub fn symbolAtoms(self: View) []const OptionalAtom {
         return table(OptionalAtom, self.bytes, self.header.symbol_atoms_offset, self.header.symbol_count);
     }
-    /// The outgoing edges of atom `index`: atom indices, and import indices
-    /// marked with `edge_import`.
+    /// The outgoing edges of atom `index`, a block atom below `atoms().len`
+    /// and the writable data's atom `index - atoms().len` from there: block
+    /// atom indices, data atom indices marked with `edge_data`, and import
+    /// indices marked with `edge_import`.
     pub fn atomEdges(self: View, index: u32) []const u32 {
-        const starts = table(u32, self.bytes, self.header.edge_starts_offset, self.header.atom_count + 1);
+        const starts = table(u32, self.bytes, self.header.edge_starts_offset, self.header.atom_count + self.header.data_atom_count + 1);
         return table(u32, self.bytes, self.header.edges_offset, self.header.edge_count)[starts[index]..starts[index + 1]];
+    }
+    /// The start offsets of the writable data's atoms, ascending, the first
+    /// at 0.
+    pub fn dataAtoms(self: View) []const u32 {
+        return table(u32, self.bytes, self.header.data_atoms_offset, self.header.data_atom_count);
+    }
+    /// How many atoms the image has, its block's and its writable data's:
+    /// the indices `atomEdges` takes.
+    pub fn atomCount(self: View) u32 {
+        return self.header.atom_count + self.header.data_atom_count;
+    }
+    /// The atom index (as `atomEdges` takes it) of the writable data's atom
+    /// holding data offset `offset`.
+    pub fn dataAtomOf(self: View, offset: u64) u32 {
+        return self.header.atom_count + (Atoms{ .starts = self.dataAtoms() }).of(offset);
+    }
+    /// The atom (as `atomEdges` takes it) holding `site`'s field, for a field
+    /// in the block or the writable data; null for a field the link places
+    /// whenever it places the image.
+    pub fn siteAtom(self: View, site: Site) ?u32 {
+        return switch (@as(Region, @fromBackingInt(site.region))) {
+            .block => site.atom.get(),
+            .data => self.dataAtomOf(site.offset),
+            .bss, .debug_line, .debug_info, .debug_abbrev, .pdata, .xdata => null,
+        };
+    }
+    /// The atom (as `atomEdges` takes it) holding symbol `index`, for a
+    /// symbol in the block or the writable data.
+    pub fn symbolAtom(self: View, index: u32) ?u32 {
+        const symbol = self.symbols()[index];
+        return switch (@as(Region, @fromBackingInt(symbol.region))) {
+            .block => self.symbolAtoms()[index].get(),
+            .data => self.dataAtomOf(symbol.value),
+            .bss, .debug_line, .debug_info, .debug_abbrev, .pdata, .xdata => null,
+        };
+    }
+    /// The edge entry `entry` (of `atomEdges` or `roots`) decoded: an atom
+    /// index as `atomEdges` takes it, or an import index.
+    pub fn decodeEdge(self: View, entry: u32) union(enum) { atom: u32, import: u32 } {
+        if (entry & edge_import != 0) return .{ .import = entry & ~edge_import };
+        if (entry & edge_data != 0) return .{ .atom = self.header.atom_count + (entry & ~edge_data) };
+        return .{ .atom = entry };
     }
     /// What is reached whenever the image is placed, encoded like
     /// `atomEdges` entries.
@@ -549,11 +638,14 @@ pub const BuildOptions = struct {
     atoms: union(enum) {
         /// One atom: the image is placed whole.
         whole,
-        /// One atom per symbol in the text and per datum in the read-only
-        /// data, with every reference between them a relocation or a
-        /// patched code reference.
+        /// One atom per symbol in the text and per datum in the static data,
+        /// with every reference between them a relocation or a patched code
+        /// reference.
         symbols: SymbolAtoms,
     },
+    /// The names of the stored constants' images the object references and
+    /// does not define, sorted: each becomes an import marked `import_pool`.
+    pool_names: []const []const u8 = &.{},
 };
 
 /// The atoms of a block built from one object: the text's symbols start
@@ -675,10 +767,9 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
     if (block_size > limit or data_size > limit or bss_size > limit or debug_sizes[0] > limit or debug_sizes[1] > limit or debug_sizes[2] > limit) return error.ImageTooLarge;
     if (unwind_sizes[0] > limit or unwind_sizes[1] > limit) return error.ImageTooLarge;
 
-    const block_bytes = try arena.alloc(u8, @intCast(block_size));
-    @memset(block_bytes, 0);
-    const data_bytes = try arena.alloc(u8, @intCast(data_size));
-    @memset(data_bytes, 0);
+    // The block and the writable data are written once, straight from the
+    // objects' sections into the image as it is encoded, and the block's
+    // in-place references are patched there (`Sites.block_patches`).
     var debug_bytes: [3][]u8 = undefined;
     for (&debug_bytes, debug_sizes) |*slot, size| {
         slot.* = try arena.alloc(u8, @intCast(size));
@@ -694,8 +785,7 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
             const place = place_or_null orelse continue;
             if (section.class == .bss) continue;
             const destination: []u8 = switch (place.region) {
-                .block => block_bytes,
-                .data => data_bytes,
+                .block, .data => continue,
                 .bss => unreachable, // only zero-fill sections are placed there, and they have no bytes
                 .debug_line => debug_bytes[0],
                 .debug_info => debug_bytes[1],
@@ -703,7 +793,7 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
                 .pdata => unwind_bytes[0],
                 .xdata => unwind_bytes[1],
             };
-            @memcpy(destination[@intCast(place.offset)..][0..section.bytes.len], section.bytes);
+            section.writeContents(destination[@intCast(place.offset)..]);
         }
     }
 
@@ -796,12 +886,52 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
             atom_starts.shrinkRetainingCapacity(kept);
         },
     }
+    // Data atoms: one per datum of the static data when the object placed
+    // its static data in the writable data (an ELF object's pointer-bearing
+    // `.data.rel.ro`, Mach-O's `__DATA,__const`), each reached only through
+    // an edge; and roots for the rest of the writable data, which holds no
+    // datum (the global offset table, and data an object keeps outside its
+    // static data), so it is reached whenever the image is placed.
+    var data_atom_starts: std.ArrayList(u32) = .empty;
+    try data_atom_starts.append(arena, 0);
+    var datum_starts: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    switch (options.atoms) {
+        .whole => {},
+        .symbols => |symbol_atoms| if (symbol_atoms.data_starts.len != 0) {
+            const data_index = parsed[0].static_data_section orelse return error.InvalidObject;
+            const data_place = places[0][data_index] orelse return error.InvalidObject;
+            if (data_place.region == .data) {
+                for (symbol_atoms.data_starts) |start| {
+                    if (start > parsed[0].sections[data_index].size) return error.InvalidObject;
+                    const offset = std.math.cast(u32, data_place.offset + start) orelse return error.ImageTooLarge;
+                    try data_atom_starts.append(arena, offset);
+                    try datum_starts.put(arena, offset, {});
+                }
+                // What follows the static data starts an atom of its own.
+                try data_atom_starts.append(arena, std.math.cast(u32, data_place.offset + parsed[0].sections[data_index].size) orelse return error.ImageTooLarge);
+            }
+        },
+    }
+    if (got_slots.count() != 0) try data_atom_starts.append(arena, @intCast(got_offset));
+    std.mem.sort(u32, data_atom_starts.items, {}, std.sort.asc(u32));
+    {
+        var kept: usize = 1;
+        for (data_atom_starts.items[1..]) |start| {
+            if (start == data_atom_starts.items[kept - 1] or start >= data_size) continue;
+            data_atom_starts.items[kept] = start;
+            kept += 1;
+        }
+        data_atom_starts.shrinkRetainingCapacity(kept);
+    }
     var sites = Sites{
         .arena = arena,
         .options = options,
         .atom_list = .{ .starts = atom_starts.items },
-        .block_bytes = block_bytes,
+        .data_atom_list = .{ .starts = data_atom_starts.items },
     };
+    for (data_atom_starts.items, 0..) |start, index| {
+        if (!datum_starts.contains(start)) try sites.root_atoms.append(arena, edge_data | @as(u32, @intCast(index)));
+    }
     switch (options.atoms) {
         .whole => {},
         .symbols => |symbol_atoms| {
@@ -889,7 +1019,8 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
             .name = try strings.add(import_names[original]),
             .first_site = first,
             .site_count = count,
-            .flags = if (import_index.values()[original].weak) symbol_weak else 0,
+            .flags = (if (import_index.values()[original].weak) symbol_weak else 0) |
+                (if (findSortedName(options.pool_names, import_names[original])) import_pool else 0),
         };
         first += count;
     }
@@ -912,9 +1043,10 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
     }
     std.mem.sort(EdgePair, sites.edge_pairs.items, {}, EdgePair.lessThan);
     var edge_targets: std.ArrayList(u32) = .empty;
-    const edge_starts = try arena.alloc(u32, atom_list.starts.len + 1);
+    const all_atom_count = atom_list.starts.len + sites.data_atom_list.starts.len;
+    const edge_starts = try arena.alloc(u32, all_atom_count + 1);
     var pair_at: usize = 0;
-    for (0..atom_list.starts.len) |atom| {
+    for (0..all_atom_count) |atom| {
         edge_starts[atom] = @intCast(edge_targets.items.len);
         var previous: ?u32 = null;
         while (pair_at < sites.edge_pairs.items.len and sites.edge_pairs.items[pair_at].from == atom) : (pair_at += 1) {
@@ -925,7 +1057,7 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
             previous = to;
         }
     }
-    edge_starts[atom_list.starts.len] = @intCast(edge_targets.items.len);
+    edge_starts[all_atom_count] = @intCast(edge_targets.items.len);
     const root_atoms = &sites.root_atoms;
     // References by atom, each atom's by offset.
     const ref_entries = &sites.ref_entries;
@@ -964,8 +1096,8 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
     // The header begins the image.
     const header_offset = layout.reserve(@sizeOf(Header), 8);
     std.debug.assert(header_offset == 0);
-    const block_offset = layout.reserve(block_bytes.len, page_size);
-    const data_offset = layout.reserve(data_bytes.len, 16);
+    const block_offset = layout.reserve(@intCast(block_size), page_size);
+    const data_offset = layout.reserve(@intCast(data_size), 16);
     const symbols_offset = layout.reserve(symbol_records.items.len * @sizeOf(Symbol), 8);
     const exports_offset = layout.reserve(exported.items.len * @sizeOf(u32), 8);
     const imports_offset = layout.reserve(import_records.len * @sizeOf(Import), 8);
@@ -983,6 +1115,7 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
     const roots_offset = layout.reserve(root_atoms.items.len * @sizeOf(u32), 8);
     const ref_starts_offset = layout.reserve(ref_starts.len * @sizeOf(u32), 8);
     const refs_offset = layout.reserve(refs.len * @sizeOf(Ref), 8);
+    const data_atoms_offset = layout.reserve(sites.data_atom_list.starts.len * @sizeOf(u32), 8);
     const total = std.mem.alignForward(u64, layout.end, 16);
     if (total > limit) return error.ImageTooLarge;
 
@@ -992,11 +1125,11 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
         .magic = magic,
         .version = format_version,
         .block_offset = block_offset,
-        .block_size = @intCast(block_bytes.len),
+        .block_size = @intCast(block_size),
         .block_align = @intCast(block_align),
         .text_size = @intCast(text_size),
         .data_offset = data_offset,
-        .data_size = @intCast(data_bytes.len),
+        .data_size = @intCast(data_size),
         .data_align = @intCast(data_align),
         .bss_size = @intCast(bss_size),
         .bss_align = @intCast(bss_align),
@@ -1032,12 +1165,33 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
         .ref_starts_offset = ref_starts_offset,
         .refs_offset = refs_offset,
         .ref_count = @intCast(refs.len),
+        .data_atoms_offset = data_atoms_offset,
+        .data_atom_count = @intCast(sites.data_atom_list.starts.len),
         .total_size = @intCast(total),
         .digest = @splat(0),
     };
     @memcpy(out[0..@sizeOf(Header)], std.mem.asBytes(&header));
-    @memcpy(out[block_offset..][0..block_bytes.len], block_bytes);
-    @memcpy(out[data_offset..][0..data_bytes.len], data_bytes);
+    const block_bytes = out[block_offset..][0..@intCast(block_size)];
+    const data_bytes = out[data_offset..][0..@intCast(data_size)];
+    for (parsed, places) |object, object_places| {
+        for (object.sections, object_places) |section, place_or_null| {
+            const place = place_or_null orelse continue;
+            if (section.class == .bss) continue;
+            const destination = switch (place.region) {
+                .block => block_bytes,
+                .data => data_bytes,
+                .bss, .debug_line, .debug_info, .debug_abbrev, .pdata, .xdata => continue,
+            };
+            section.writeContents(destination[@intCast(place.offset)..]);
+        }
+    }
+    for (sites.block_patches.items) |patch| {
+        const field = block_bytes[@intCast(patch.offset)..][0..@intCast(kindWidth(patch.kind))];
+        if (!applySite(field, patch.kind, patch.total, patch.offset)) {
+            allocator.free(out);
+            return error.RelocationOutOfRange;
+        }
+    }
     @memcpy(out[symbols_offset..][0 .. symbol_records.items.len * @sizeOf(Symbol)], std.mem.sliceAsBytes(symbol_records.items));
     @memcpy(out[exports_offset..][0 .. exported.items.len * @sizeOf(u32)], std.mem.sliceAsBytes(exported.items));
     @memcpy(out[imports_offset..][0 .. import_records.len * @sizeOf(Import)], std.mem.sliceAsBytes(import_records));
@@ -1055,6 +1209,7 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
     @memcpy(out[roots_offset..][0 .. root_atoms.items.len * @sizeOf(u32)], std.mem.sliceAsBytes(root_atoms.items));
     @memcpy(out[ref_starts_offset..][0 .. ref_starts.len * @sizeOf(u32)], std.mem.sliceAsBytes(ref_starts));
     @memcpy(out[refs_offset..][0 .. refs.len * @sizeOf(Ref)], std.mem.sliceAsBytes(refs));
+    @memcpy(out[data_atoms_offset..][0 .. sites.data_atom_list.starts.len * @sizeOf(u32)], std.mem.sliceAsBytes(sites.data_atom_list.starts));
     var content_digest: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(out, &content_digest, .{});
     @memcpy(out[@offsetOf(Header, "digest")..][0..32], &content_digest);
@@ -1295,13 +1450,19 @@ const Resolutions = struct {
 
 const PendingImport = struct { weak: bool };
 const PendingSite = struct { import: u32, site: Site };
+/// A field at block offset `offset` that resolves in place to `total`.
+const BlockPatch = struct { offset: u64, kind: SiteKind, total: i64 };
 
 /// The sites, edges and resolved references `build` collects.
 const Sites = struct {
     arena: Allocator,
     options: BuildOptions,
     atom_list: Atoms,
-    block_bytes: []u8,
+    /// The writable data's atom starts (`View.dataAtoms`).
+    data_atom_list: Atoms,
+    /// The fields resolved in place in the block, patched once the block is
+    /// written into the image.
+    block_patches: std.ArrayList(BlockPatch) = .empty,
     import_index: std.StringArrayHashMapUnmanaged(PendingImport) = .empty,
     import_sites: std.ArrayList(PendingSite) = .empty,
     local_sites: std.ArrayList(Site) = .empty,
@@ -1324,28 +1485,44 @@ const Sites = struct {
         return self.atom_list.of(std.math.cast(u64, point) orelse return error.InvalidObject);
     }
 
-    /// What the field's atom reaches. A field in writable data is always
-    /// placed, so what it reaches is a root. A reference through a section
-    /// symbol names no symbol whose atom it reaches, so atoms by symbol
-    /// admit none from the block. `point` is the block offset the field
-    /// reaches when its target is in the block (`targetPoint`).
+    /// The atom (as `View.atomEdges` takes it) holding a field at
+    /// `site_offset` of `region`, for a field in the block or the writable
+    /// data.
+    fn fieldAtom(self: *const Sites, region: Region, site_offset: u64) ?u32 {
+        return switch (region) {
+            .block => self.atom_list.of(site_offset),
+            .data => @as(u32, @intCast(self.atom_list.starts.len)) + self.data_atom_list.of(site_offset),
+            .bss, .debug_line, .debug_info, .debug_abbrev, .pdata, .xdata => null,
+        };
+    }
+
+    /// What the field's atom reaches: a field in the block or the writable
+    /// data reaches its target from its own atom; one elsewhere that is
+    /// placed (an unwind table's) reaches an import as a root. A reference
+    /// through a section symbol names no symbol whose atom it reaches, so
+    /// atoms by symbol admit none from the block. `point` is the offset in
+    /// its target's region the field reaches when its target is in the
+    /// block or the writable data (`targetPoint`).
     fn noteEdge(self: *Sites, site_place: Place, site_offset: u64, target: ?Definition, symbol: ObjectSymbol, point: i64, import: *?u32) BuildError!void {
-        const site_atom: ?u32 = if (site_place.region == .block) self.atom_list.of(site_offset) else null;
+        const from = self.fieldAtom(site_place.region, site_offset);
         if (target) |local| {
-            if (local.region == .block and self.options.atoms != .whole) {
-                if (symbol.kind == .section and site_place.region == .block) return error.UnsupportedRelocation;
-                const to = try self.atomAt(point);
-                switch (site_place.region) {
-                    .block => try self.edge_pairs.append(self.arena, .{ .from = site_atom.?, .to = to }),
-                    .data => try self.root_atoms.append(self.arena, to),
-                    // An unwind entry names its function without reaching
-                    // it: a link keeps the entries of the atoms it places.
-                    .bss, .debug_line, .debug_info, .debug_abbrev, .pdata, .xdata => {},
-                }
-            }
+            const site_from = from orelse return;
+            const to: u32 = switch (local.region) {
+                .block => to: {
+                    if (self.options.atoms == .whole) return;
+                    if (symbol.kind == .section and site_place.region == .block) return error.UnsupportedRelocation;
+                    break :to try self.atomAt(point);
+                },
+                .data => edge_data | self.data_atom_list.of(std.math.cast(u64, point) orelse return error.InvalidObject),
+                // Zero-fill is placed with its image; an unwind entry names
+                // its function without reaching it, and a link keeps the
+                // entries of the atoms it places.
+                .bss, .debug_line, .debug_info, .debug_abbrev, .pdata, .xdata => return,
+            };
+            try self.edge_pairs.append(self.arena, .{ .from = site_from, .to = to });
         } else if (site_place.region.isAllocated()) {
             const to = edge_import | try self.importIndex(symbol.name, import);
-            if (site_place.region == .block) try self.edge_pairs.append(self.arena, .{ .from = site_atom.?, .to = to }) else try self.root_atoms.append(self.arena, to);
+            if (from) |site_from| try self.edge_pairs.append(self.arena, .{ .from = site_from, .to = to }) else try self.root_atoms.append(self.arena, to);
         }
     }
 
@@ -1378,8 +1555,7 @@ const Sites = struct {
             if (relative and site_place.region == .block and local.region == .block) {
                 // The block is placed page aligned, so page and low-bit
                 // arithmetic over block offsets holds wherever it lands.
-                const field = self.block_bytes[@intCast(site_offset)..][0..@intCast(kindWidth(kind))];
-                if (!applySite(field, kind, total, site_offset)) return error.RelocationOutOfRange;
+                try self.block_patches.append(self.arena, .{ .offset = site_offset, .kind = kind, .total = total });
                 try self.noteRef(site_atom.?, site_offset, RefKind.ofSite(kind), target_atom.?, total);
                 return;
             }
@@ -1413,6 +1589,21 @@ const Sites = struct {
 /// The offset a field of `kind` against `local` plus `addend` reaches in
 /// its target's region: the target plus the addend, less the -4 an x86_64
 /// `pc32` field carries for its own width.
+/// Whether the sorted `names` holds `wanted`.
+fn findSortedName(names: []const []const u8, wanted: []const u8) bool {
+    var low: usize = 0;
+    var high: usize = names.len;
+    while (low < high) {
+        const mid = low + (high - low) / 2;
+        switch (std.mem.order(u8, names[mid], wanted)) {
+            .lt => low = mid + 1,
+            .gt => high = mid,
+            .eq => return true,
+        }
+    }
+    return false;
+}
+
 fn targetPoint(local: ?Definition, kind: SiteKind, addend: i64, x86_64: bool) i64 {
     const definition = local orelse return 0;
     return @as(i64, @intCast(definition.offset)) + addend + @as(i64, if (x86_64 and kind == .pc32) 4 else 0);
@@ -1483,10 +1674,62 @@ pub const SectionClass = enum {
 /// An input object's section, classified.
 pub const Section = struct {
     class: SectionClass,
-    /// The section's contents; empty for zero-fill.
+    /// The section's contents; empty for zero-fill, and for a section whose
+    /// contents are `pieced`.
     bytes: []const u8,
+    /// The contents of a section a writer holds in pieces (its static
+    /// data), instead of `bytes`.
+    pieced: ?PiecedBytes = null,
     size: u64,
     addralign: u64,
+
+    /// Write the section's contents to the start of `destination`.
+    pub fn writeContents(self: Section, destination: []u8) void {
+        if (self.pieced) |pieced| return pieced.writeTo(destination[0..@intCast(pieced.len)]);
+        @memcpy(destination[0..self.bytes.len], self.bytes);
+    }
+};
+
+/// One stretch of a section's contents, `offset` bytes into it.
+pub const SectionPiece = struct {
+    offset: u64,
+    bytes: []const u8,
+};
+
+/// A section's contents as pieces at increasing, non-overlapping offsets,
+/// zero wherever no piece lies. A writer holds its static data this way:
+/// each datum is a piece borrowed from where the datum lives, so writing
+/// the section copies each datum once, straight to where it is written.
+pub const PiecedBytes = struct {
+    len: u64 = 0,
+    pieces: []const SectionPiece = &.{},
+
+    /// The contents of one contiguous run of bytes, held by `piece`.
+    pub fn whole(piece: *const [1]SectionPiece) PiecedBytes {
+        std.debug.assert(piece[0].offset == 0);
+        return .{ .len = piece[0].bytes.len, .pieces = piece };
+    }
+
+    /// Write the contents to `destination`, which is exactly as long.
+    pub fn writeTo(self: PiecedBytes, destination: []u8) void {
+        std.debug.assert(destination.len == self.len);
+        var at: usize = 0;
+        for (self.pieces) |piece| {
+            const start: usize = @intCast(piece.offset);
+            if (builtin.mode == .debug) std.debug.assert(start >= at and start + piece.bytes.len <= destination.len);
+            @memset(destination[at..start], 0);
+            @memcpy(destination[start..][0..piece.bytes.len], piece.bytes);
+            at = start + piece.bytes.len;
+        }
+        @memset(destination[at..], 0);
+    }
+
+    /// Append the contents to `out`, which has room for them.
+    pub fn appendAssumeCapacity(self: PiecedBytes, out: *std.ArrayList(u8)) void {
+        const start = out.items.len;
+        out.items.len += @intCast(self.len);
+        self.writeTo(out.items[start..]);
+    }
 };
 
 /// How an input object's symbol binds across objects.
@@ -3414,7 +3657,10 @@ test "issue 13221: a local Mach-O SIGNED_1 retains the atom at the effective add
     defer allocator.free(image);
     const view = try View.init(image);
     try std.testing.expectEqualSlices(u32, &.{ 0, 8 }, view.atoms());
-    try std.testing.expectEqualSlices(u32, &.{1}, view.roots());
+    // The writable data holds no datum of the static data, so its one atom
+    // is a root, and it reaches the second text atom.
+    try std.testing.expectEqualSlices(u32, &.{edge_data | 0}, view.roots());
+    try std.testing.expectEqualSlices(u32, &.{1}, view.atomEdges(view.dataAtomOf(0)));
     const site = view.localSites()[0];
     try std.testing.expectEqual(@as(u32, 1), site.target);
     try std.testing.expectEqual(@as(i64, 8 - 5), site.addend);
@@ -3557,7 +3803,10 @@ test "atoms by symbol record every reference between them" {
     try std.testing.expectEqualSlices(u32, &.{ 3, edge_import | 0 }, view.atomEdges(1));
     try std.testing.expectEqualSlices(u32, &.{0}, view.atomEdges(2));
     try std.testing.expectEqualSlices(u32, &.{}, view.atomEdges(3));
-    try std.testing.expectEqualSlices(u32, &.{2}, view.roots());
+    // The writable data holds no datum of the static data (it is in the
+    // block), so its one atom is a root, which reaches third's atom.
+    try std.testing.expectEqualSlices(u32, &.{edge_data | 0}, view.roots());
+    try std.testing.expectEqualSlices(u32, &.{2}, view.atomEdges(view.dataAtomOf(0)));
     try std.testing.expectEqual(@as(?u32, 1), view.importSites(view.imports()[0])[0].atom.get());
     try std.testing.expectEqual(@as(?u32, null), view.localSites()[0].atom.get());
     // The data word refers into third's atom.
@@ -3828,4 +4077,22 @@ test "function table entries sort by address" {
     try std.testing.expectEqual(@as(u32, 7), std.mem.readInt(u32, entries[4..8], .little));
     try std.testing.expectEqual(@as(u32, 0x2000), std.mem.readInt(u32, entries[12..16], .little));
     try std.testing.expectEqual(@as(u32, 0x3000), std.mem.readInt(u32, entries[24..28], .little));
+}
+
+test "pieced section contents write each piece in place and zero between them" {
+    const pieces = [_]SectionPiece{
+        .{ .offset = 2, .bytes = "ab" },
+        .{ .offset = 4, .bytes = "cde" },
+        .{ .offset = 9, .bytes = "f" },
+    };
+    const pieced: PiecedBytes = .{ .len = 12, .pieces = &pieces };
+    var written: [12]u8 = @splat(0xaa);
+    pieced.writeTo(&written);
+    try std.testing.expectEqualSlices(u8, "\x00\x00abcde\x00\x00f\x00\x00", &written);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+    try out.ensureTotalCapacityPrecise(std.testing.allocator, 13);
+    out.appendAssumeCapacity('>');
+    pieced.appendAssumeCapacity(&out);
+    try std.testing.expectEqualSlices(u8, ">\x00\x00abcde\x00\x00f\x00\x00", out.items);
 }

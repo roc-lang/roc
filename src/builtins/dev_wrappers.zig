@@ -1396,6 +1396,11 @@ pub fn roc_builtins_erased_callable_repack(reuse: ?[*]u8, callable_fn_ptr: erase
     );
 }
 
+/// Acquire the worker's record while leaving the nullable reuse unit alive.
+pub fn roc_builtins_erased_capture_take(capture: [*]u8, owner: ?[*]u8, retain: RcIncFn, hot_reload: u8) callconv(.c) [*]u8 {
+    return erased_callable.takeCapture(capture, owner, retain, hot_reload != 0, in_process_host.ops());
+}
+
 /// Free a boxed erased callable payload pointer, running the payload's
 /// `on_drop` callback unconditionally first.
 pub fn roc_builtins_erased_callable_free(payload_ptr: ?[*]u8) callconv(.c) void {
@@ -1781,7 +1786,7 @@ fn decBinaryWrapper(comptime op: anytype) fn (*u64, *u64, u64, u64, u64, u64) ca
         fn wrapper(out_low: *u64, out_high: *u64, a_low: u64, a_high: u64, b_low: u64, b_high: u64) callconv(.c) void {
             const a: i128 = @bitCast(i128h.from_u64_pair(a_low, a_high));
             const b: i128 = @bitCast(i128h.from_u64_pair(b_low, b_high));
-            const raw = op(dec.RocDec{ .num = a }, dec.RocDec{ .num = b }, in_process_host.ops());
+            const raw = @call(.always_inline, op, .{ dec.RocDec{ .num = a }, dec.RocDec{ .num = b }, in_process_host.ops() });
             const result: u128 = @bitCast(if (@TypeOf(raw) == dec.RocDec) raw.num else raw);
             out_low.* = @truncate(result);
             out_high.* = i128h.hi64(result);
