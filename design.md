@@ -34982,6 +34982,60 @@ bytes are patched after emission keeps a fixed-form encoder: `call`, `jmp` and
 `jcc` with rel32, the RIP-relative `lea`, and the seven-byte `REX.W C7`
 immediate load whose field a relocatable expect site's relocation names.
 
+### arm32 Limits
+
+arm32 has no SIMD code yet, and its branches reach only 32 MiB. A program
+that needs either is refused at compile time, by data earlier steps
+produced, before any of its branches is patched.
+
+A procedure HOLDS A VECTOR when a local in its `frame_locals` is a vector
+or holds one in place: in a struct field, a tag union payload or a closure
+capture (`backend/dev/vector_procs.zig`). A vector behind a pointer, in a
+box or a list, does not count, because only a local loaded from it reads
+its lanes. Every SIMD operation has a vector operand or result, so a
+procedure with one holds a vector. On arm32 the object compiler finds
+these procedures before code generation and hands them to the driver
+(`LirCodeGen.vector_procs`), and each one's excerpt carries the mark
+`holds_vector`, which unit pieces encode and which survives extracting
+an excerpt again from an image it was placed in. A unit
+keeps such a procedure rather than dropping it: the Builtin unit holds the
+SIMD types' procedures and Str's UTF-16 and UTF-32 decoders, which call
+them, and a library unit keeps every procedure.
+
+What a program reaches decides. Both ways of building a program's object
+keep only the excerpts its roots reach (`CodeExcerpt.retainReachable`):
+composition of unit pieces (`composeObject`) and the whole-program
+compile (`compileToObjectFile`). When an arm32 program keeps an excerpt
+marked `holds_vector`, either returns `error.UnsupportedSimd`, so a
+program that uses a vector, directly or through a builtin such as
+`Str.from_utf16`, is refused and every other program builds. Capturing
+every procedure of a whole-program compile, or composing pieces with no
+roots, refuses no vector, as a library unit's pieces refuse none.
+
+The driver patches every branch and call inside an arm32 program itself;
+`b` and `bl` reach -32 MiB to +32 MiB - 4 from their own address + 8.
+Both lay the kept excerpts end to end (`CodeExcerpt.assembleArranged`)
+with no padding on arm32, so the kept excerpts' sizes add up to their
+code size. When that is more than `arm32.code_limit` (32 MiB - 4, the
+size whose farthest backward branch still reaches), either returns
+`error.CodeTooLarge` before any call between them is patched, whatever
+it keeps. In composition the entrypoint wrappers are excerpts like any
+other, so that sum counts them. The whole-program compile adds its
+wrappers after the kept excerpts instead, and each wrapper's call to its
+procedure is encoded at once, so a wrapper whose call would not reach
+returns `error.CodeTooLarge` before the call is written
+(`LirCodeGen.EntrypointError`), and so does code that, wrappers
+included, is more than the limit. Calls to the host and to linked
+builtins go through the linker, which can add range thunks, so they set
+no limit.
+
+A unit's own compile patches calls too, before any program keeps it: its
+procedures are placed in one buffer, then the calls between them are
+patched (`NativeProcCompiler.run`). So the unit's compile checks that
+buffer first and returns `error.CodeTooLarge` when it is over the limit,
+even if a program would keep less of the unit. It then adds the unit's
+entrypoint wrappers and checks them as the whole-program compile does.
+
 ## Dev Backend Register Lifetimes
 
 `LirCodeGen` is the sole authority for LIR local locations. Every assigned

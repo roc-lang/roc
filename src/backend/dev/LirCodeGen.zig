@@ -795,6 +795,13 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// than as the program-wide id itself.
         relocatable_expect_sites: bool = false,
 
+        /// arm32 only: one bit per procedure of the program, set when it
+        /// holds a SIMD vector (`vector_procs.find`). arm32 has no SIMD code
+        /// yet, so each such procedure's excerpt is marked, and a program
+        /// that reaches it is refused with `error.UnsupportedSimd`.
+        /// Borrowed from the object compiler.
+        vector_procs: ?*const std.DynamicBitSetUnmanaged = null,
+
         /// Native execution's hosted symbol addresses; see `HostedSymbolResolver`.
         hosted_symbol_resolver: ?HostedSymbolResolver = null,
         /// Compiler-internal hooks enabled only for native compile-time
@@ -1576,7 +1583,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             "allocator",                "cpu_level",              "store",                        "layout_store",
             "static_strings",           "native_static_data",     "stack_plan_indexes",           "owns_stack_plan_indexes",
             "stmt_histogram",           "generation_mode",        "erased_capture_prefix",        "enable_default_platform_runtime",
-            "relocatable_expect_sites", "hosted_symbol_resolver", "borrowed_static_data_symbols",
+            "relocatable_expect_sites", "hosted_symbol_resolver", "borrowed_static_data_symbols", "vector_procs",
         };
 
         /// The fields `resetFragmentLane` returns to their initial state.
@@ -1855,15 +1862,20 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// The bytes of locals the arm32 procedure being compiled has
         /// allocated so far.
         fn arm32FrameLocals(self: *const Self) u32 {
-            comptime std.debug.assert(isa == .arm32);
-            return @intCast(arm32_initial_stack_offset - self.codegen.stack_offset);
+            switch (isa) {
+                .arm32 => return @intCast(arm32_initial_stack_offset - self.codegen.stack_offset),
+                .aarch64, .x86_64 => @compileError("arm32FrameLocals is arm32's frame size"),
+            }
         }
 
         /// Emit the arm32 prologue for `locals` bytes of locals and the
         /// callee-saved registers used so far, probing each page when
         /// `stack_probe_required`. Returns the frame's size below fp.
         fn emitArm32Prologue(self: *Self, locals: u32, stack_probe_required: bool) Allocator.Error!u32 {
-            comptime std.debug.assert(isa == .arm32);
+            switch (isa) {
+                .arm32 => {},
+                .aarch64, .x86_64 => @compileError("emitArm32Prologue emits arm32's prologue"),
+            }
             var frame_builder = CodeGen.DeferredFrameBuilder.init();
             frame_builder.setMarks(&self.frame_marks, self.allocator);
             frame_builder.setCalleeSavedMask(self.codegen.callee_saved_used);
@@ -4652,9 +4664,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     try self.callBuiltin(&builder, .box_prepare_update);
                     return try self.scalarRetReg();
                 },
-                .simd_load_16_unchecked => return self.generateSimdLoad(ll, args),
-                .simd_store_16_unchecked => return self.generateSimdStore(ll, args),
-                .simd_append_16 => return self.generateSimdAppend(ll, args),
+                .simd_load_16_unchecked => return self.generateSimd(generateSimdLoad, .{ ll, args }),
+                .simd_store_16_unchecked => return self.generateSimd(generateSimdStore, .{ ll, args }),
+                .simd_append_16 => return self.generateSimd(generateSimdAppend, .{ ll, args }),
                 .simd_add_wrap,
                 .simd_sub_wrap,
                 .simd_add_sat,
@@ -4675,46 +4687,46 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .simd_gte_lanes,
                 .simd_interleave_lo,
                 .simd_interleave_hi,
-                => return self.generateBasicSimdVector(ll, args),
-                .simd_splat => return self.generateSimdSplat(ll, args),
-                .simd_get_lane_unchecked => return self.generateSimdGetLane(args),
-                .simd_with_lane_unchecked => return self.generateSimdWithLane(ll, args),
-                .simd_to_u128_bits => return self.generateSimdToBits(args),
-                .simd_from_u128_bits => return self.generateSimdFromBits(ll, args),
+                => return self.generateSimd(generateBasicSimdVector, .{ ll, args }),
+                .simd_splat => return self.generateSimd(generateSimdSplat, .{ ll, args }),
+                .simd_get_lane_unchecked => return self.generateSimd(generateSimdGetLane, .{args}),
+                .simd_with_lane_unchecked => return self.generateSimd(generateSimdWithLane, .{ ll, args }),
+                .simd_to_u128_bits => return self.generateSimd(generateSimdToBits, .{args}),
+                .simd_from_u128_bits => return self.generateSimd(generateSimdFromBits, .{ ll, args }),
                 .simd_mul_wrap,
                 .simd_mul_high,
                 .simd_mul_q15_sat,
                 .simd_mul_wide_lo,
                 .simd_mul_wide_hi,
-                => return self.generateSimdMultiply(ll, args),
+                => return self.generateSimd(generateSimdMultiply, .{ ll, args }),
                 .simd_dot_pairs,
                 .simd_dot_pairs_sat,
                 .simd_sad,
-                => return self.generateSimdDot(ll, args),
-                .simd_bitmask => return self.generateSimdBitmask(args),
+                => return self.generateSimd(generateSimdDot, .{ ll, args }),
+                .simd_bitmask => return self.generateSimd(generateSimdBitmask, .{args}),
                 .simd_shl_wrap,
                 .simd_shr_wrap,
                 .simd_shr_zf_wrap,
-                => return self.generateSimdShift(ll, args),
-                .simd_shr_rounded => return self.generateSimdRoundedShift(args),
+                => return self.generateSimd(generateSimdShift, .{ ll, args }),
+                .simd_shr_rounded => return self.generateSimd(generateSimdRoundedShift, .{args}),
                 .simd_even_lanes,
                 .simd_odd_lanes,
                 .simd_reverse_lanes,
-                => return self.generateSimdRearrange(ll, args),
-                .simd_table_lookup => return self.generateSimdTableLookup(ll, args),
-                .simd_concat_shift_bytes => return self.generateSimdConcatShift(ll, args),
+                => return self.generateSimd(generateSimdRearrange, .{ ll, args }),
+                .simd_table_lookup => return self.generateSimd(generateSimdTableLookup, .{ ll, args }),
+                .simd_concat_shift_bytes => return self.generateSimd(generateSimdConcatShift, .{ ll, args }),
                 .simd_widen_lo,
                 .simd_widen_hi,
                 .simd_pairwise_add_widen,
                 .simd_narrow_wrap,
                 .simd_narrow_sat,
-                => return self.generateSimdWidthChange(ll, args),
+                => return self.generateSimd(generateSimdWidthChange, .{ ll, args }),
                 .simd_sum_lanes,
                 .simd_sum_lanes_wrap,
-                => return self.generateSimdSum(args),
+                => return self.generateSimd(generateSimdSum, .{args}),
                 .simd_clmul_lo,
                 .simd_clmul_hi,
-                => return self.generateSimdClmul(ll, args),
+                => return self.generateSimd(generateSimdClmul, .{ ll, args }),
                 .erased_capture_load => unreachable, // ARC normalizes a consuming capture load into the borrowed load plus explicit RC statements
                 .erased_capture_load_borrowed, .erased_capture_take => {
                     const elem_layout_idx = ll.ret_layout;
@@ -7382,6 +7394,16 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         fn simdListOffset(self: *Self, local: LocalId) Allocator.Error!i32 {
             const loc = try self.emitValueLocal(local);
             return listStructOffset(loc);
+        }
+
+        /// Generate a SIMD low-level operation with `generate`, a method of
+        /// `Self` taking `rest` after `self`. arm32 has no SIMD code yet, so
+        /// `generate` is not even compiled for arm32.
+        inline fn generateSimd(self: *Self, comptime generate: anytype, rest: anytype) Allocator.Error!ValueLocation {
+            switch (isa) {
+                .arm32 => unreachable, // no target has the arm32 ABI yet, so no arm32 code generator compiles a procedure
+                .aarch64, .x86_64 => return @call(.auto, generate, .{self} ++ rest),
+            }
         }
 
         fn generateSimdLoad(self: *Self, ll: anytype, args: anytype) Allocator.Error!ValueLocation {
@@ -16785,7 +16807,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// frame offset `staging`. The callee's block ends where this
         /// procedure's does, `delta` bytes from where this procedure's begins.
         fn emitArm32TailExit(self: *Self, proc: CompiledProc, own_pop: i32, callee_pop: i32, staging: i32, delta: i32) Allocator.Error!void {
-            comptime std.debug.assert(isa == .arm32);
+            switch (isa) {
+                .arm32 => {},
+                .aarch64, .x86_64 => @compileError("emitArm32TailExit leaves an arm32 frame"),
+            }
             // Restore the callee-saved registers through the shared
             // sequence emitted after the body, which returns here.
             // Only r12 and LR are free from here on: r0-r3 hold
@@ -22474,6 +22499,19 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             return result;
         }
 
+        /// Whether a procedure holds a SIMD vector (`vector_procs`), so that a
+        /// program keeping it is refused. Always false off arm32, which has
+        /// SIMD code.
+        pub fn procHoldsVector(self: *const Self, proc_id: lir.LIR.LirProcSpecId) bool {
+            switch (isa) {
+                .arm32 => {
+                    const procs = self.vector_procs orelse unreachable; // the object compiler sets it for every arm32 program
+                    return procs.isSet(@backingInt(proc_id));
+                },
+                .aarch64, .x86_64 => return false,
+            }
+        }
+
         /// Returns object-file symbol metadata for a compiled LIR procedure.
         ///
         /// This is used by native object emission to let readonly static data
@@ -26171,6 +26209,15 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             }
         }
 
+        /// What generating an entrypoint wrapper can fail with. A wrapper
+        /// calls a procedure already placed before it, and on arm32 that
+        /// call reaches only 32 MiB, so it returns `error.CodeTooLarge`
+        /// when the call would not reach.
+        pub const EntrypointError = switch (isa) {
+            .arm32 => Allocator.Error || error{CodeTooLarge},
+            .aarch64, .x86_64 => Allocator.Error,
+        };
+
         /// Generate an ABI-compliant entrypoint wrapper for calling a compiled Roc proc.
         ///
         /// The wrapper:
@@ -26186,7 +26233,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             entry_proc: lir.LIR.LirProcSpecId,
             arg_layouts: []const layout.Idx,
             ret_layout: layout.Idx,
-        ) Allocator.Error!ExportedSymbol {
+        ) EntrypointError!ExportedSymbol {
             // A wrapper is an independent function. Register reservations from
             // its enclosing emitter cannot cross this procedure boundary.
             const saved_free_general = self.codegen.free_general;
@@ -26285,6 +26332,14 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     self.shiftPendingPatches(body_start, body_end, placed_prologue_size);
                     self.shiftPendingMessageAddrs(body_start, body_end, placed_prologue_size);
                     self.shiftPendingRcRefs(body_start, body_end, placed_prologue_size);
+                    // The prologue moved the body forward, so a call back to
+                    // a procedure placed before the wrapper now spans more.
+                    // Check it still reaches before it is encoded again.
+                    for (self.internal_call_patches.items) |patch| {
+                        if (patch.call_offset < body_start or patch.call_offset >= body_end) continue;
+                        if (patch.target_offset >= body_start) continue;
+                        if (!CodeGen.branchReaches(patch.call_offset + placed_prologue_size, patch.target_offset)) return error.CodeTooLarge;
+                    }
                     self.repatchInternalCalls(body_start, body_end, placed_prologue_size, body_start);
                     self.repatchInternalAddrPatches(body_start, body_end, placed_prologue_size, body_start);
 
@@ -26592,7 +26647,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             compiled: CompiledProc,
             arg_infos: []const ArgInfo,
             ret_layout: layout.Idx,
-        ) Allocator.Error!ValueLocation {
+        ) EntrypointError!ValueLocation {
             const needs_ret_ptr = self.needsInternalReturnByPointer(ret_layout);
             const ret_buffer_offset = if (needs_ret_ptr) blk: {
                 const runtime_ret_layout = self.runtimeRepresentationLayoutIdx(ret_layout);
@@ -26609,7 +26664,14 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .pass_by_ptr = pbp_plan.slice,
                 .callee_owns_block = true,
             });
-            try self.emitCallToOffset(.{ .proc = compiled.id }, compiled.code_start.get().?);
+            const code_start = compiled.code_start.get().?;
+            switch (isa) {
+                // The procedure is already placed, so the call is encoded at
+                // once and must reach it.
+                .arm32 => if (!CodeGen.branchReaches(self.codegen.currentOffset(), code_start)) return error.CodeTooLarge,
+                .aarch64, .x86_64 => {},
+            }
+            try self.emitCallToOffset(.{ .proc = compiled.id }, code_start);
 
             if (placed_call.stack_spill_size > 0) {
                 try self.emitAddStackPtr(placed_call.stack_spill_size);
@@ -26661,7 +26723,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             ret_layout: layout.Idx,
             sret_reg: GeneralReg,
             incoming_stack_copies: *std.ArrayList(EntryStackCopy),
-        ) Allocator.Error!void {
+        ) EntrypointError!void {
             const compiled = try self.compiledProcForId(entry_proc);
             if (compiled.code_start == .none) {
                 base.invariant(
@@ -27089,7 +27151,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             ret_layout: layout.Idx,
             ret_ptr_reg: GeneralReg,
             args_ptr_reg: GeneralReg,
-        ) Allocator.Error!void {
+        ) EntrypointError!void {
             const compiled = try self.compiledProcForId(entry_proc);
             if (compiled.code_start == .none) {
                 base.invariant(
@@ -27307,24 +27369,26 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         }
 
         /// Where a procedure placed from an excerpt set came from in the
-        /// source: its location and its source name, empty when it has none.
+        /// source: its location and its source name, empty when it has none,
+        /// and whether its excerpt was marked `holds_vector`.
         pub const AssembledProcSource = struct {
             loc: base.SourceLoc,
             name: []const u8,
+            holds_vector: bool,
         };
 
-        /// Remember the source location and name a procedure placed from an
-        /// excerpt set carries; the first placement of an identity wins, as
-        /// for its code. The name is copied.
-        pub fn registerAssembledProcSource(self: *Self, identity: lir.ProcIdentity, loc: base.SourceLoc, name: []const u8) Allocator.Error!void {
+        /// Remember the source location, name and vector mark a procedure
+        /// placed from an excerpt set carries; the first placement of an
+        /// identity wins, as for its code. The name is copied.
+        pub fn registerAssembledProcSource(self: *Self, identity: lir.ProcIdentity, loc: base.SourceLoc, name: []const u8, holds_vector: bool) Allocator.Error!void {
             const gop = try self.assembled_proc_sources.getOrPut(self.allocator, identity);
             if (gop.found_existing) return;
-            gop.value_ptr.* = .{ .loc = loc, .name = "" };
+            gop.value_ptr.* = .{ .loc = loc, .name = "", .holds_vector = holds_vector };
             gop.value_ptr.name = try self.allocator.dupe(u8, name);
         }
 
-        /// The source location and name a procedure placed from an excerpt
-        /// set carries, when one was placed.
+        /// The source location, name and vector mark a procedure placed from
+        /// an excerpt set carries, when one was placed.
         pub fn assembledProcSource(self: *const Self, identity: lir.ProcIdentity) ?AssembledProcSource {
             return self.assembled_proc_sources.get(identity);
         }
@@ -28908,10 +28972,12 @@ test "the arm32 code generator can be built, with 4-byte-word layouts" {
     _ = &CG.emitArm32TailExit;
     _ = &CG.callArgBlock;
     _ = &CG.placeArg;
+    _ = &CG.generateLowLevel;
+    _ = &CG.procHoldsVector;
 }
 
 const Arm32CodeGen = LirCodeGen(.arm32_aapcs_vfp);
-const Arm32TestError = Allocator.Error || error{ TestExpectedEqual, TestUnexpectedResult };
+const Arm32TestError = Arm32CodeGen.EntrypointError || error{ TestExpectedEqual, TestUnexpectedResult };
 
 /// Expect the code `run` emits through the arm32 driver to be exactly the
 /// instructions `build` emits.
@@ -33642,6 +33708,73 @@ fn generateArm32TestEntry(cg: *Arm32CodeGen, store: *LirStore, args: []const lay
     try std.testing.expectEqual(caller_saved, cg.codegen.free_general);
     try std.testing.expectEqual(callee_saved, cg.codegen.callee_saved_available);
     return cg.codegen.getCode();
+}
+
+/// An arm32 driver whose one procedure is already placed at offset 0,
+/// followed by `fill` bytes, as a program's procedures are when its
+/// entrypoint wrappers are added after them.
+fn arm32WrapperAfter(cg: *Arm32CodeGen, store: *LirStore, fill: usize) Allocator.Error!lir.LIR.LirProcSpecId {
+    cg.generation_mode = .object_file;
+    const proc = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = lir.LIR.ProcIdentity.forTest(3),
+        .args = LocalSpan.empty(),
+        .ret_layout = .u32,
+    }, .none);
+    try cg.proc_registry.put(@backingInt(proc), .{
+        .id = proc,
+        .code_start = .some(0),
+        .code_end = 4,
+        .name = store.getProcSpec(proc).name,
+        .args = store.getProcSpec(proc).args,
+    });
+    try cg.codegen.emit.buf.appendNTimes(cg.allocator, 0, fill);
+    return proc;
+}
+
+test "an arm32 entrypoint wrapper whose call would not reach its procedure returns CodeTooLarge" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layout_store = try layout.Store.init(allocator, .u32);
+    defer layout_store.deinit();
+
+    // Where the wrapper's BL sits in its body, before the prologue moves
+    // the body forward.
+    const bl_in_body = bl: {
+        var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
+        defer cg.deinit();
+        const proc = try arm32WrapperAfter(&cg, &store, 0);
+        const wrapper = try cg.generateEntrypointWrapper("near", proc, &.{}, .u32);
+        const code = cg.codegen.getCode()[wrapper.offset..][0..wrapper.size];
+        var at: usize = 0;
+        while (code[at + 3] != 0xEB) at += 4;
+        break :bl at - wrapper.prologue_size;
+    };
+    const farthest = (32 << 20) - 8; // the farthest BL that still reaches offset 0
+
+    // The call is encoded where it reaches, then the prologue moves it
+    // out of reach.
+    {
+        var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
+        defer cg.deinit();
+        const proc = try arm32WrapperAfter(&cg, &store, farthest - bl_in_body);
+        try std.testing.expectError(error.CodeTooLarge, cg.generateEntrypointWrapper("moved", proc, &.{}, .u32));
+    }
+    // The call would be out of reach where it is encoded.
+    {
+        var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
+        defer cg.deinit();
+        const proc = try arm32WrapperAfter(&cg, &store, farthest + 4);
+        try std.testing.expectError(error.CodeTooLarge, cg.generateEntrypointWrapper("far", proc, &.{}, .u32));
+    }
+    // Moved forward by the prologue, the call still reaches.
+    {
+        var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
+        defer cg.deinit();
+        const proc = try arm32WrapperAfter(&cg, &store, (32 << 20) - 1024);
+        _ = try cg.generateEntrypointWrapper("reaches", proc, &.{}, .u32);
+    }
 }
 
 test "arm32 entry points save arguments from registers, the stack or both" {

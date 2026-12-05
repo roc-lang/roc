@@ -14,6 +14,7 @@ const layout = @import("layout");
 const roc_target = @import("roc_target");
 const Emitter = @import("LirCodeGen.zig");
 const Excerpt = @import("CodeExcerpt.zig");
+const arm32 = @import("arm32/mod.zig");
 const StackPlan = lir.StackPlan;
 const tasks = base.post_check_task_executor;
 const Allocator = std.mem.Allocator;
@@ -230,6 +231,7 @@ fn Shared(comptime CG: type) type {
             cg.generation_mode = source.generation_mode;
             cg.enable_default_platform_runtime = source.enable_default_platform_runtime;
             cg.relocatable_expect_sites = source.relocatable_expect_sites;
+            cg.vector_procs = source.vector_procs;
             cg.borrowStaticDataSymbolsFrom(source);
             if (self.timing) |timing| cg.stmt_histogram = &timing.lanes[worker.id].histogram;
             slot.cg = cg;
@@ -424,11 +426,20 @@ fn account(metrics: *Metrics, fragment: *const Excerpt.Fragment, reused: bool, h
     }
 }
 
+/// What `run` can fail with. On arm32 also `error.CodeTooLarge`: the
+/// placed code is larger than its calls reach (`arm32.code_limit`).
+pub fn RunError(comptime CG: type) type {
+    return switch (CG.code_abi.isa()) {
+        .arm32 => Allocator.Error || error{CodeTooLarge},
+        .aarch64, .x86_64 => Allocator.Error,
+    };
+}
+
 /// Compile and append demanded procedures and their explicit helper closure.
 /// On failure all accepted tasks drain; the partially appended destination must
 /// be discarded. Returned fragments own their data independently of destination,
 /// except payload bytes `options.export_payload` borrows.
-pub fn run(comptime CG: type, allocator: Allocator, destination: *CG, demand: []const ProcId, options: Options) Allocator.Error!Retained {
+pub fn run(comptime CG: type, allocator: Allocator, destination: *CG, demand: []const ProcId, options: Options) RunError(CG)!Retained {
     const timing = options.timing;
     if (timing) |active| {
         active.lanes = try allocator.alloc(Timing.Lane, if (options.executor) |executor| @max(executor.lane_count, 1) else 1);
@@ -549,6 +560,12 @@ pub fn run(comptime CG: type, allocator: Allocator, destination: *CG, demand: []
             }
         }
         try runBatch(CG, allocator, &shared, jobs.items, &committer, options.executor, &sequential_lane);
+    }
+    // The next step patches every call between the procedures just placed,
+    // and arm32's calls reach only `code_limit` bytes.
+    switch (comptime CG.code_abi.isa()) {
+        .arm32 => if (destination.codegen.currentOffset() > arm32.code_limit) return error.CodeTooLarge,
+        .aarch64, .x86_64 => {},
     }
     if (timing) |active| step_started = active.now();
     destination.resolveAssembledSymbolicRefs() catch |err| return invariant(err);

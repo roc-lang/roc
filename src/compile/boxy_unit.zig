@@ -874,6 +874,11 @@ fn build(unit: Unit, module_name: []const u8) BuildError!Built {
         unit.target,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        // Only arm32 reports it (design.md "arm32 Limits").
+        error.CodeTooLarge => {
+            std.log.err("Module {s} has more code than arm32's branches reach: at most {d} bytes.", .{ module_name, backend.dev.arm32_code_limit });
+            return error.NativeCompilationFailed;
+        },
         else => {
             std.log.err("Native compilation of module {s} failed: {}", .{ module_name, err });
             return error.NativeCompilationFailed;

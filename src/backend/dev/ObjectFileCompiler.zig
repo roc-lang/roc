@@ -41,6 +41,7 @@ const StaticStringData = @import("StaticStringData.zig");
 const UnitPieces = @import("UnitPieces.zig");
 const UnitImage = @import("UnitImage.zig");
 const Composition = @import("Composition.zig");
+const vector_procs_mod = @import("vector_procs.zig");
 const TargetUsize = @import("base").target.TargetUsize;
 
 /// Information about an entrypoint to compile
@@ -136,7 +137,61 @@ pub const CompilationError = error{
     CodeGenerationFailed,
     ObjectGenerationFailed,
     UnsupportedTarget,
+    /// The program reaches a procedure that holds a SIMD vector, on a
+    /// target with no SIMD code yet (arm32, `CodeExcerpt.Excerpt.holds_vector`).
+    UnsupportedSimd,
+    /// The program's code, or one unit's, is larger than the target's
+    /// branches reach (`arm32_code_limit`).
+    CodeTooLarge,
 };
+
+/// The most code bytes an arm32 program, or one unit of it, may hold.
+pub const arm32_code_limit = @import("arm32/mod.zig").code_limit;
+
+/// Refuse an arm32 program that reaches a procedure holding a SIMD vector.
+/// `excerpts` are the code the program's roots reach, composed or compiled
+/// whole.
+fn checkArm32Vectors(excerpts: []const CodeExcerpt.Excerpt) CompilationError!void {
+    for (excerpts) |excerpt| {
+        if (excerpt.holds_vector) return CompilationError.UnsupportedSimd;
+    }
+}
+
+/// Refuse arm32 code, before any of its branches is patched, that is
+/// larger than its branches reach. `excerpts` are the code kept, which
+/// assembly lays end to end with no padding between them on arm32.
+fn checkArm32Size(excerpts: []const CodeExcerpt.Excerpt) CompilationError!void {
+    var code_size: usize = 0;
+    for (excerpts) |excerpt| code_size += excerpt.code.len;
+    if (code_size > arm32_code_limit) return CompilationError.CodeTooLarge;
+}
+
+/// Refuse arm32 code that, with its entrypoint wrappers added after the
+/// code already checked, is larger than its branches reach. `code_size` is
+/// the code generator's offset after the last wrapper. Each wrapper's own
+/// call is checked as it is encoded (`LirCodeGen.EntrypointError`).
+fn checkArm32Wrapped(comptime CodeGen: type, code_size: usize) CompilationError!void {
+    switch (comptime CodeGen.code_abi.isa()) {
+        .arm32 => if (code_size > arm32_code_limit) return CompilationError.CodeTooLarge,
+        .aarch64, .x86_64 => {},
+    }
+}
+
+/// The procedures of `proc_specs` that hold a vector (`vector_procs.find`),
+/// which every arm32 code generator of the program marks in its excerpts.
+/// Empty off arm32, whose code generators never read it.
+fn findVectorProcs(
+    comptime CodeGen: type,
+    allocator: Allocator,
+    lir_store: *const LirStore,
+    layout_store: *const layout.Store,
+    proc_specs: []const LirProcSpec,
+) CompilationError!std.DynamicBitSetUnmanaged {
+    return switch (comptime CodeGen.code_abi.isa()) {
+        .arm32 => vector_procs_mod.find(allocator, lir_store, layout_store, proc_specs) catch return CompilationError.OutOfMemory,
+        .aarch64, .x86_64 => .{},
+    };
+}
 
 /// Object file compiler that generates object files from LIR.
 /// Supports compilation to any RocTarget via runtime-to-comptime dispatch.
@@ -568,6 +623,9 @@ fn compileWithCodeGen(
     codegen.generation_mode = .object_file;
     codegen.setStaticDataSymbols(static_data_exports) catch return CompilationError.OutOfMemory;
     codegen.enable_default_platform_runtime = enable_default_platform_runtime;
+    var vector_procs = try findVectorProcs(CodeGen, allocator, lir_store, layout_store, proc_specs);
+    defer vector_procs.deinit(allocator);
+    codegen.vector_procs = &vector_procs;
 
     const static_rc_helpers = static_data_export.collectRequiredRcHelpers(allocator, static_data_exports) catch {
         return CompilationError.OutOfMemory;
@@ -588,7 +646,7 @@ fn compileWithCodeGen(
     }
     var native_metrics: NativeProcCompiler.Metrics = .{};
     var native_timing = ObjectFileCompiler.Timing.nativeTiming(timing);
-    var retained = NativeProcCompiler.run(CodeGen, allocator, &codegen, demand.items, .{
+    var retained = try NativeProcCompiler.run(CodeGen, allocator, &codegen, demand.items, .{
         .target = target,
         .executor = executor,
         .reuse_same_program = reuse_same_program,
@@ -596,7 +654,7 @@ fn compileWithCodeGen(
         .timing = if (native_timing) |*native| native else null,
         .static_helpers = static_rc_helpers,
         .constant_exports = static_data_exports,
-    }) catch return CompilationError.OutOfMemory;
+    });
     ObjectFileCompiler.Timing.addNative(timing, native_timing);
     // Excerpt data remains borrowed by the destination until object encoding
     // and optional excerpt capture have finished.
@@ -697,6 +755,17 @@ fn compileWithCodeGen(
     }
     var canonical = CodeExcerpt.arrange(allocator, if (reachable) |*retained_set| retained_set else &staged, host_visible.items) catch return CompilationError.OutOfMemory;
     defer canonical.deinit();
+    switch (comptime CodeGen.code_abi.isa()) {
+        .arm32 => {
+            // Only a program is refused for a vector: capturing every
+            // procedure keeps each one, as a library unit's pieces do. The
+            // size limit holds either way, since `final` patches the calls
+            // between whatever it keeps.
+            if (reachable != null) try checkArm32Vectors(canonical.set.excerpts);
+            try checkArm32Size(canonical.set.excerpts);
+        },
+        .aarch64, .x86_64 => {},
+    }
 
     var final = CodeGen.initWithCapturePrefix(
         allocator,
@@ -709,6 +778,7 @@ fn compileWithCodeGen(
     defer final.deinit();
     final.generation_mode = .object_file;
     final.enable_default_platform_runtime = enable_default_platform_runtime;
+    final.vector_procs = &vector_procs;
 
     var procs_by_identity = std.AutoHashMap(lir.ProcIdentity, lir.LIR.LirProcSpecId).init(allocator);
     defer procs_by_identity.deinit();
@@ -884,12 +954,12 @@ fn compileWithCodeGen(
     // Generate entrypoint wrappers
     const entrypoint_instructions_started_ns = if (timing) |timings| timings.start() else 0;
     for (entrypoints) |entrypoint| {
-        const export_info = final.generateEntrypointWrapper(
+        const export_info = try final.generateEntrypointWrapper(
             entrypoint.symbol_name,
             entrypoint.proc,
             entrypoint.arg_layouts,
             entrypoint.ret_layout,
-        ) catch return CompilationError.OutOfMemory;
+        );
 
         appendDefinition(allocator, &final.codegen.symbols, &symbols, .{
             .name = entrypoint.symbol_name,
@@ -910,6 +980,7 @@ fn compileWithCodeGen(
             return CompilationError.OutOfMemory;
         };
     }
+    try checkArm32Wrapped(CodeGen, final.codegen.currentOffset());
     if (timing) |timings| timings.finish(entrypoint_instructions_started_ns, .entrypoint_instructions);
 
     // Get generated code and relocations
@@ -930,6 +1001,7 @@ fn compileWithCodeGen(
         fresh.generation_mode = .object_file;
         fresh.setStaticDataSymbols(static_data_exports) catch return CompilationError.OutOfMemory;
         fresh.enable_default_platform_runtime = enable_default_platform_runtime;
+        fresh.vector_procs = &vector_procs;
         CodeExcerpt.verifyRoundTrip(CodeGen, allocator, &final, &fresh, proc_specs, layout_store, static_strings.exports) catch |err| switch (err) {
             error.OutOfMemory => return CompilationError.OutOfMemory,
             error.NestedCodeRegion,
@@ -1471,6 +1543,9 @@ fn compilePiecesWithCodeGen(
     codegen.setStaticDataSymbols(static_data_exports) catch return CompilationError.OutOfMemory;
     codegen.enable_default_platform_runtime = enable_default_platform_runtime;
     codegen.relocatable_expect_sites = relocatable_expect_sites;
+    var vector_procs = try findVectorProcs(CodeGen, allocator, lir_store, layout_store, proc_specs);
+    defer vector_procs.deinit(allocator);
+    codegen.vector_procs = &vector_procs;
     const static_rc_helpers = static_data_export.collectRequiredRcHelpers(allocator, static_data_exports) catch return CompilationError.OutOfMemory;
     defer allocator.free(static_rc_helpers);
     if (timing) |timings| timings.finish(backend_setup_started_ns, .backend_setup);
@@ -1483,7 +1558,7 @@ fn compilePiecesWithCodeGen(
     }
     var native_metrics: NativeProcCompiler.Metrics = .{};
     var native_timing = ObjectFileCompiler.Timing.nativeTiming(timing);
-    var retained = NativeProcCompiler.run(CodeGen, allocator, &codegen, demand.items, .{
+    var retained = try NativeProcCompiler.run(CodeGen, allocator, &codegen, demand.items, .{
         .target = target,
         .executor = executor,
         .metrics_out = &native_metrics,
@@ -1491,7 +1566,7 @@ fn compilePiecesWithCodeGen(
         .static_helpers = static_rc_helpers,
         .constant_exports = static_data_exports,
         .export_payload = borrowed,
-    }) catch return CompilationError.OutOfMemory;
+    });
     ObjectFileCompiler.Timing.addNative(timing, native_timing);
     defer retained.deinit();
     if (timing) |timings| timings.snapshot_value.native_emission.add(native_metrics);
@@ -1501,9 +1576,10 @@ fn compilePiecesWithCodeGen(
     const entrypoint_instructions_started_ns = if (timing) |timings| timings.start() else 0;
     if (internal_entrypoints) codegen.generation_mode = .shim_execution;
     for (entrypoints) |entrypoint| {
-        _ = codegen.generateEntrypointWrapper(entrypoint.symbol_name, entrypoint.proc, entrypoint.arg_layouts, entrypoint.ret_layout) catch return CompilationError.OutOfMemory;
+        _ = try codegen.generateEntrypointWrapper(entrypoint.symbol_name, entrypoint.proc, entrypoint.arg_layouts, entrypoint.ret_layout);
     }
     codegen.generation_mode = .object_file;
+    try checkArm32Wrapped(CodeGen, codegen.codegen.currentOffset());
     if (timing) |timings| timings.finish(entrypoint_instructions_started_ns, .entrypoint_instructions);
     const extraction_started_ns = if (timing) |timings| timings.start() else 0;
     var detail_started = ObjectFileCompiler.Timing.startDetail(timing);
@@ -1657,6 +1733,17 @@ fn composeWithCodeGen(
         .entrypoints = true,
     }, .{ .seeds = options.seeds, .executor = executor }) catch return CompilationError.OutOfMemory;
     defer canonical.deinit();
+    switch (comptime CodeGen.code_abi.isa()) {
+        .arm32 => {
+            // Composing every procedure keeps each one, as a library unit's
+            // pieces do, so only a program with roots is refused for a
+            // vector. Entrypoint wrappers are excerpts here, so the size
+            // counts them.
+            if (options.roots != null) try checkArm32Vectors(canonical.set.excerpts);
+            try checkArm32Size(canonical.set.excerpts);
+        },
+        .aarch64, .x86_64 => {},
+    }
     // The source-file table of the kept code, named from the units that
     // index it.
     const files = allocator.alloc(@import("base").SourceFileEntry, canonical.set.source_files.len) catch return CompilationError.OutOfMemory;
@@ -2294,4 +2381,36 @@ test "every procedure and refcount helper in a unit image has call frame informa
         }.lessThan);
         for (starts.items[0 .. starts.items.len - 1], starts.items[1..]) |a, b| try std.testing.expect(a[1] <= b[0]);
     }
+}
+
+test "an arm32 program that reaches a procedure holding a vector, or has too much code, is refused" {
+    const code = try std.testing.allocator.alloc(u8, arm32_code_limit + 4);
+    defer std.testing.allocator.free(code);
+    const plain: CodeExcerpt.Excerpt = .{ .kind = .message_pool_run, .code = &.{}, .entry = 0, .frame = null, .refs = &.{}, .relocations = &.{}, .data = &.{} };
+    var first = plain;
+    var second = plain;
+
+    // At the limit, split over two excerpts: every branch reaches.
+    first.code = code[0 .. arm32_code_limit - 8];
+    second.code = code[0..8];
+    try checkArm32Size(&.{ first, second });
+    try checkArm32Vectors(&.{ first, second });
+    // One word more.
+    second.code = code[0..12];
+    try std.testing.expectError(CompilationError.CodeTooLarge, checkArm32Size(&.{ first, second }));
+
+    // A procedure holding a vector, however small the program.
+    first.code = code[0..4];
+    second.code = code[0..4];
+    second.kind = .{ .proc = lir.ProcIdentity.forTest(3) };
+    second.holds_vector = true;
+    try std.testing.expectError(CompilationError.UnsupportedSimd, checkArm32Vectors(&.{ first, second }));
+    try checkArm32Size(&.{ first, second });
+
+    // Code after the checked excerpts, such as entrypoint wrappers, counts
+    // toward the same limit.
+    const Arm32 = LirCodeGenMod.LirCodeGen(.arm32_aapcs_vfp);
+    try checkArm32Wrapped(Arm32, arm32_code_limit);
+    try std.testing.expectError(CompilationError.CodeTooLarge, checkArm32Wrapped(Arm32, arm32_code_limit + 4));
+    try checkArm32Wrapped(LirCodeGenMod.LirCodeGen(.x86_64_sysv), arm32_code_limit + 4);
 }

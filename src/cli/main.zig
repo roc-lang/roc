@@ -11355,7 +11355,7 @@ fn composeBoxyProgramObject(
         .seeds = seeds,
     }) catch |err| {
         reporter.fail();
-        std.log.err("Composing the program's object failed: {}", .{err});
+        logProgramObjectFailure("Composing the program's object", err);
         return error.NativeCompilationFailed;
     };
     defer composed.deinit();
@@ -13000,7 +13000,7 @@ fn rocBuildNative(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResu
             target,
         ) catch |err| {
             reporter.fail();
-            std.log.err("Native compilation failed: {}", .{err});
+            logProgramObjectFailure("Native compilation", err);
             return error.NativeCompilationFailed;
         };
         defer root_pieces.deinit();
@@ -13074,7 +13074,7 @@ fn rocBuildNative(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResu
         target,
     ) catch |err| {
         reporter.fail();
-        std.log.err("Native compilation failed: {}", .{err});
+        logProgramObjectFailure("Native compilation", err);
         return error.NativeCompilationFailed;
     };
     defer written.deinit();
@@ -13097,6 +13097,18 @@ fn rocBuildNative(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResu
     try linkNativeBuild(ctx, &reporter, args, target, link_type, final_output_path, platform_dir, resolved_targets_config, build_scratch_dir, &link_objects, obj_path, &.{}, link_facts);
 
     return finishBuildCommand(ctx, args, &build_env, &reporter, final_output_path, diag, timer_start_ns);
+}
+
+/// Log why the dev backend could not build a program's object or its root
+/// module's pieces: `step` failed, or the program is one arm32 refuses
+/// (design.md "arm32 Limits").
+fn logProgramObjectFailure(comptime step: []const u8, err: backend.dev.CompilationError) void {
+    switch (err) {
+        // Only arm32 reports these two.
+        error.UnsupportedSimd => std.log.err("This program uses SIMD vectors, directly or through a builtin such as Str.from_utf16, and the arm32 dev backend has no SIMD code yet.", .{}),
+        error.CodeTooLarge => std.log.err("This program, or one module of it, has more code than arm32's branches reach: at most {d} bytes.", .{backend.dev.arm32_code_limit}),
+        else => std.log.err(step ++ " failed: {}", .{err}),
+    }
 }
 
 /// Link a native build's Roc object with the platform's inputs. The phase
