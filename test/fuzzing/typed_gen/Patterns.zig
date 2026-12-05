@@ -1,0 +1,146 @@
+//! Pattern writers and destructuring helpers for records, tuples, nominal
+//! records, single-tag wrappers, and tag unions.
+
+const std = @import("std");
+const Symbols = @import("Symbols.zig");
+const Types = @import("Types.zig");
+
+pub const Symbol = Symbols.Symbol;
+pub const SymbolGen = Symbols.SymbolGen;
+pub const TypeId = Types.TypeId;
+pub const NominalId = Types.NominalId;
+pub const TypeTable = Types.TypeTable;
+pub const ExprContext = Types.ExprContext;
+pub const Substitution = Types.Substitution;
+pub const TagVariant = Types.TagVariant;
+
+/// Write a bound value/parameter symbol, appending `!` when its type is an
+/// effectful function (as Roc requires for effectful function identifiers).
+pub fn writeBindingSymbol(
+    types: *const TypeTable,
+    output: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    sym: Symbol,
+    typ: TypeId,
+) std.mem.Allocator.Error!void {
+    try Symbols.writeSymbolTo(output, allocator, sym);
+    if (types.isEffectfulFunc(typ)) {
+        try output.appendSlice(allocator, "!");
+    }
+}
+
+/// Write an irrefutable destructuring pattern for `typ` (requires
+/// `types.isDestructurable(typ)`) and return `ctx` extended with every bound
+/// component.
+pub fn writeDestructurePattern(
+    types: *TypeTable,
+    output: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    sym_gen: *SymbolGen,
+    typ: TypeId,
+    ctx: ExprContext,
+) std.mem.Allocator.Error!ExprContext {
+    switch (types.get(typ)) {
+        .empty_record => {
+            try output.appendSlice(allocator, "{}");
+            return ctx;
+        },
+        .tuple => |range| {
+            var next_ctx = ctx;
+            try output.appendSlice(allocator, "(");
+            for (0..range.len) |i| {
+                if (i > 0) try output.appendSlice(allocator, ", ");
+                const elem_typ = types.types.items[range.start + i];
+                const sym = sym_gen.fresh(.value);
+                try writeBindingSymbol(types, output, allocator, sym, elem_typ);
+                next_ctx = next_ctx.extend(sym, elem_typ);
+            }
+            try output.appendSlice(allocator, ")");
+            return next_ctx;
+        },
+        .record => |range| {
+            var next_ctx = ctx;
+            try output.appendSlice(allocator, "{ ");
+            for (0..range.len) |i| {
+                if (i > 0) try output.appendSlice(allocator, ", ");
+                const field = types.fields.items[range.start + i];
+                std.debug.assert(!field.optional);
+                const sym = sym_gen.fresh(.value);
+                try Symbols.writeSymbolTo(output, allocator, field.name);
+                try output.appendSlice(allocator, ": ");
+                try writeBindingSymbol(types, output, allocator, sym, field.typ);
+                next_ctx = next_ctx.extend(sym, field.typ);
+            }
+            try output.appendSlice(allocator, " }");
+            return next_ctx;
+        },
+        .nominal => |n| {
+            const def = types.nominalDef(n.def);
+            const subst = Substitution.fromArgs(types.typesOf(n.type_args));
+            switch (def.kind) {
+                .record => |fr| {
+                    var next_ctx = ctx;
+                    try types.writeNominalNameTo(output, allocator, n.def);
+                    try output.appendSlice(allocator, ".{ ");
+                    for (0..fr.len) |i| {
+                        if (i > 0) try output.appendSlice(allocator, ", ");
+                        const field = types.fields.items[fr.start + i];
+                        try Symbols.writeSymbolTo(output, allocator, field.name);
+                        try output.appendSlice(allocator, ": ");
+                        if (field.optional) {
+                            try output.appendSlice(allocator, "_");
+                        } else {
+                            const ftyp = try types.substitute(field.typ, subst);
+                            const sym = sym_gen.fresh(.value);
+                            try writeBindingSymbol(types, output, allocator, sym, ftyp);
+                            next_ctx = next_ctx.extend(sym, ftyp);
+                        }
+                    }
+                    try output.appendSlice(allocator, " }");
+                    return next_ctx;
+                },
+                .tag_union => |tr| {
+                    std.debug.assert(tr.len == 1);
+                    const variant = types.tags.items[tr.start];
+                    return writeTagPattern(types, output, allocator, sym_gen, n.def, variant, subst, ctx);
+                },
+            }
+        },
+        else => unreachable,
+    }
+}
+
+/// Write a tag pattern `Tag` / `Tag(v0, v1)` (prefixed with `QualName.` when
+/// `qual_def` is non-null) and return `ctx` extended with each bound payload.
+pub fn writeTagPattern(
+    types: *TypeTable,
+    output: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    sym_gen: *SymbolGen,
+    qual_def: ?NominalId,
+    variant: TagVariant,
+    subst: Substitution,
+    ctx: ExprContext,
+) std.mem.Allocator.Error!ExprContext {
+    if (qual_def) |def_id| {
+        try types.writeNominalNameTo(output, allocator, def_id);
+        try output.appendSlice(allocator, ".");
+    }
+    try Symbols.writeSymbolTo(output, allocator, variant.name);
+
+    var next_ctx = ctx;
+    const plen = variant.payloads.len;
+    if (plen > 0) {
+        try output.appendSlice(allocator, "(");
+        for (0..plen) |i| {
+            if (i > 0) try output.appendSlice(allocator, ", ");
+            const raw_ptyp = types.types.items[variant.payloads.start + i];
+            const ptyp = try types.substitute(raw_ptyp, subst);
+            const sym = sym_gen.fresh(.value);
+            try writeBindingSymbol(types, output, allocator, sym, ptyp);
+            next_ctx = next_ctx.extend(sym, ptyp);
+        }
+        try output.appendSlice(allocator, ")");
+    }
+    return next_ctx;
+}

@@ -299,7 +299,8 @@ fn mutateModule(
     mod_idx: usize,
     source: *std.ArrayList(u8),
 ) []const u8 {
-    const root_syms = module_generator.moduleRootSymbols(mod_idx);
+    const root_sym = module_generator.moduleRootSymbol(mod_idx);
+    const root_type = module_generator.moduleRootType(mod_idx);
     switch (reader.intRangeAtMost(u8, 0, 2)) {
         0 => {
             // Comment mutation using a generated symbol name.
@@ -320,24 +321,24 @@ fn mutateModule(
         },
         2 => {
             // Append a valid top-level constant using only generated symbols,
-            // calling one of this module's pure methods when available so CTFE
-            // and the checked-module cache are exercised.
+            // calling one of this module's pure monomorphic methods when
+            // available so CTFE and the checked-module cache are exercised.
             const val_sym = module_generator.freshSymbol(.value);
             if (findSimplePureMethod(module_generator, reader, mod_idx)) |method| {
                 source.append(gpa, '\n') catch @panic("OOM mutating module value");
                 TypedCodeGenerator.writeSymbolTo(source, gpa, val_sym) catch @panic("OOM mutating module value");
                 source.appendSlice(gpa, " : ") catch @panic("OOM mutating module value");
-                TypedCodeGenerator.writeTypeTo(root_syms, source, gpa, method.result_type) catch @panic("OOM mutating module value");
+                module_generator.writeTypeTo(source, gpa, method.result_type) catch @panic("OOM mutating module value");
                 source.append(gpa, '\n') catch @panic("OOM mutating module value");
                 TypedCodeGenerator.writeSymbolTo(source, gpa, val_sym) catch @panic("OOM mutating module value");
                 source.appendSlice(gpa, " = ") catch @panic("OOM mutating module value");
-                TypedCodeGenerator.writeSymbolTo(source, gpa, root_syms.typ) catch @panic("OOM mutating module value");
+                TypedCodeGenerator.writeSymbolTo(source, gpa, root_sym) catch @panic("OOM mutating module value");
                 source.append(gpa, '.') catch @panic("OOM mutating module value");
                 TypedCodeGenerator.writeSymbolTo(source, gpa, method.symbol) catch @panic("OOM mutating module value");
                 source.append(gpa, '(') catch @panic("OOM mutating module value");
                 for (0..method.arity) |arg_idx| {
                     if (arg_idx > 0) source.appendSlice(gpa, ", ") catch @panic("OOM mutating module value");
-                    writeSimpleLiteral(gpa, reader, source, root_syms, method.param_types[arg_idx]);
+                    module_generator.writePureExprForType(source, gpa, reader, method.param_types[arg_idx], 0) catch @panic("OOM mutating module value");
                 }
                 source.appendSlice(gpa, ")\n") catch @panic("OOM mutating module value");
                 return "top_level_call";
@@ -346,14 +347,12 @@ fn mutateModule(
                 source.append(gpa, '\n') catch @panic("OOM mutating module value");
                 TypedCodeGenerator.writeSymbolTo(source, gpa, val_sym) catch @panic("OOM mutating module value");
                 source.appendSlice(gpa, " : ") catch @panic("OOM mutating module value");
-                TypedCodeGenerator.writeSymbolTo(source, gpa, root_syms.typ) catch @panic("OOM mutating module value");
+                module_generator.writeTypeTo(source, gpa, root_type) catch @panic("OOM mutating module value");
                 source.append(gpa, '\n') catch @panic("OOM mutating module value");
                 TypedCodeGenerator.writeSymbolTo(source, gpa, val_sym) catch @panic("OOM mutating module value");
                 source.appendSlice(gpa, " = ") catch @panic("OOM mutating module value");
-                TypedCodeGenerator.writeSymbolTo(source, gpa, root_syms.typ) catch @panic("OOM mutating module value");
-                source.append(gpa, '.') catch @panic("OOM mutating module value");
-                TypedCodeGenerator.writeSymbolTo(source, gpa, root_syms.tag1) catch @panic("OOM mutating module value");
-                source.print(gpa, "({d})\n", .{reader.intRangeAtMost(u8, 0, 100)}) catch @panic("OOM mutating module value");
+                module_generator.writePureExprForType(source, gpa, reader, root_type, 0) catch @panic("OOM mutating module value");
+                source.append(gpa, '\n') catch @panic("OOM mutating module value");
                 return "top_level_const";
             }
         },
@@ -361,24 +360,21 @@ fn mutateModule(
     }
 }
 
-fn isSimpleLiteralType(typ: TypedCodeGenerator.Type) bool {
-    return switch (typ) {
-        .bool, .u64, .str, .root => true,
-        else => false,
-    };
-}
-
 fn findSimplePureMethod(
     module_generator: *const TypedCodeGenerator,
     reader: *FuzzReader,
     mod_idx: usize,
 ) ?TypedCodeGenerator.Method {
+    const types = module_generator.getTypeTableConst();
     var count: usize = 0;
     for (module_generator.allMethods()) |method| {
-        if (method.module != mod_idx or method.effectful) continue;
+        if (method.module != mod_idx or method.effectful or method.generic_var_count != 0) continue;
+        if (!types.isAccessibleFrom(method.result_type, @intCast(mod_idx), 0)) continue;
         var ok = true;
         for (0..method.arity) |i| {
-            if (!isSimpleLiteralType(method.param_types[i])) {
+            if (!types.isAccessibleFrom(method.param_types[i], @intCast(mod_idx), 0) or
+                !types.isInhabited(method.param_types[i], .{}))
+            {
                 ok = false;
                 break;
             }
@@ -389,10 +385,13 @@ fn findSimplePureMethod(
 
     var pick = reader.intRangeLessThan(usize, 0, count);
     for (module_generator.allMethods()) |method| {
-        if (method.module != mod_idx or method.effectful) continue;
+        if (method.module != mod_idx or method.effectful or method.generic_var_count != 0) continue;
+        if (!types.isAccessibleFrom(method.result_type, @intCast(mod_idx), 0)) continue;
         var ok = true;
         for (0..method.arity) |i| {
-            if (!isSimpleLiteralType(method.param_types[i])) {
+            if (!types.isAccessibleFrom(method.param_types[i], @intCast(mod_idx), 0) or
+                !types.isInhabited(method.param_types[i], .{}))
+            {
                 ok = false;
                 break;
             }
@@ -402,33 +401,6 @@ fn findSimplePureMethod(
         pick -= 1;
     }
     unreachable;
-}
-
-fn writeSimpleLiteral(
-    gpa: std.mem.Allocator,
-    reader: *FuzzReader,
-    output: *std.ArrayList(u8),
-    root_syms: TypedCodeGenerator.RootSymbols,
-    typ: TypedCodeGenerator.Type,
-) void {
-    switch (typ) {
-        .bool => output.appendSlice(gpa, if (reader.boolean()) "True" else "False") catch @panic("OOM"),
-        .u64 => output.print(gpa, "{d}", .{reader.intRangeAtMost(u8, 0, 100)}) catch @panic("OOM"),
-        .str => {
-            output.append(gpa, '"') catch @panic("OOM");
-            const len = reader.intRangeAtMost(u8, 0, 6);
-            for (0..len) |_| {
-                output.append(gpa, reader.intRangeAtMost(u8, 'a', 'z')) catch @panic("OOM");
-            }
-            output.append(gpa, '"') catch @panic("OOM");
-        },
-        .root => {
-            TypedCodeGenerator.writeSymbolTo(output, gpa, root_syms.typ) catch @panic("OOM");
-            output.append(gpa, '.') catch @panic("OOM");
-            TypedCodeGenerator.writeSymbolTo(output, gpa, root_syms.tag0) catch @panic("OOM");
-        },
-        else => unreachable,
-    }
 }
 
 fn verifyWarmEqualsCold(
