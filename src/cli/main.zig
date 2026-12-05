@@ -782,8 +782,8 @@ const EmbeddedTargetObjects = struct {
     /// The embedded objects for `requested`, compiled for its CPU contract
     /// (`dev_object_targets` in build.zig). A generic Linux target links its
     /// glibc twin's objects and a freestanding ELF target its musl twin's,
-    /// each of the same CPU level. The arm32 targets have no dev backend and
-    /// carry the native objects.
+    /// each of the same CPU level. The arm32 targets have no default platform:
+    /// it has process-entry code for x86_64 and aarch64 only.
     fn forTarget(requested: RocTarget) EmbeddedTargetObjects {
         return switch (requested) {
             inline .x64musl,
@@ -814,14 +814,13 @@ const EmbeddedTargetObjects = struct {
             inline .x64openbsd,
             .x64v1openbsd,
             => |target| hostOnlyCross(target, .runtime_libc_stub_and_compiler_rt),
-            inline .wasm32, .wasm32v1 => |target| hostOnlyCross(target, .none),
+            inline .wasm32, .wasm32v1, .arm32musl, .arm32linux => |target| hostOnlyCross(target, .none),
             .x64linux => hostOnlyCross(.x64glibc, .runtime_and_compiler_rt),
             .x64v1linux => hostOnlyCross(.x64v1glibc, .runtime_and_compiler_rt),
             .arm64linux => hostOnlyCross(.arm64glibc, .runtime_and_compiler_rt),
             .arm64v1linux => hostOnlyCross(.arm64v1glibc, .runtime_and_compiler_rt),
             .x64elf => hostOnlyElfAlias(.x64musl, .runtime_and_compiler_rt),
             .x64v1elf => hostOnlyElfAlias(.x64v1musl, .runtime_and_compiler_rt),
-            .arm32linux, .arm32musl => native,
         };
     }
 

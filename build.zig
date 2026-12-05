@@ -61,18 +61,50 @@ fn buildChecksRun(b: *std.Build, command: []const u8) *Step.Run {
 const CrossTarget = struct {
     name: []const u8,
     query: std.Target.Query,
+    /// The test platforms that list this target, or null for every platform
+    /// in `all_test_platform_dirs`.
+    platforms: ?[]const []const u8 = null,
+    /// The C runtime files this target's platforms link, copied from what the
+    /// pinned Zig links for the target (`zigLibcRuntime`) rather than
+    /// committed.
+    zig_runtime: []const []const u8 = &.{},
+
+    fn listedBy(self: CrossTarget, platform_dir: []const u8) bool {
+        const platforms = self.platforms orelse return true;
+        for (platforms) |listed| {
+            if (std.mem.eql(u8, listed, platform_dir)) return true;
+        }
+        return false;
+    }
 };
+
+/// The test platforms with arm32 entries.
+const arm32_test_platforms: []const []const u8 = &.{ "int", "fx" };
 
 /// Musl-only cross-compile targets (static linking)
 const musl_cross_targets = [_]CrossTarget{
     .{ .name = "x64musl", .query = .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .musl } },
     .{ .name = "arm64musl", .query = .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .musl } },
+    .{
+        .name = "arm32musl",
+        .query = .{ .cpu_arch = .arm, .os_tag = .linux, .abi = .musleabihf },
+        .platforms = arm32_test_platforms,
+        .zig_runtime = &.{ "libc.a", "libzigc.a" },
+    },
 };
 
 /// Glibc cross-compile targets (dynamic linking)
 const glibc_cross_targets = [_]CrossTarget{
     .{ .name = "x64glibc", .query = .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu } },
     .{ .name = "arm64glibc", .query = .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu } },
+    // Named for its RocTarget, as the platforms' target directories are.
+    // Only `int` lists it: no lane runs `fx` against glibc.
+    .{
+        .name = "arm32linux",
+        .query = .{ .cpu_arch = .arm, .os_tag = .linux, .abi = .gnueabihf },
+        .platforms = &.{"int"},
+        .zig_runtime = &.{"Scrt1.o"},
+    },
 };
 
 /// Windows cross-compile targets
@@ -153,6 +185,37 @@ fn bareArchiveMemberNames(b: *std.Build, os: std.Target.Os.Tag, archive: std.Bui
     run.addArg(@tagName(os));
     run.addFileArg(archive);
     return run.addOutputFileArg(basename);
+}
+
+var zig_libc_runtime_tool: ?*Step.Compile = null;
+
+/// The tool that copies the C runtime files the pinned Zig links for a target
+/// (see src/build/zig_libc_runtime.zig).
+fn zigLibcRuntimeTool(b: *std.Build) *Step.Compile {
+    if (zig_libc_runtime_tool) |tool| return tool;
+    const tool = b.addExecutable(.{
+        .name = "zig_libc_runtime",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/build/zig_libc_runtime.zig"),
+            .target = hostToolTarget(b, .debug),
+            .optimize = .debug,
+        }),
+    });
+    configureBackend(tool, b.graph.host);
+    zig_libc_runtime_tool = tool;
+    return tool;
+}
+
+/// A directory holding `cross_target.zig_runtime`, the C runtime files the
+/// pinned Zig links for the target. The step reruns when the Zig executable
+/// or the requested files change.
+fn zigLibcRuntime(b: *std.Build, cross_target: CrossTarget) std.Build.LazyPath {
+    const run = b.addRunArtifact(zigLibcRuntimeTool(b));
+    run.addArg(b.graph.zig_exe);
+    run.addArg(cross_target.query.zigTriple(b.allocator) catch @panic("OOM"));
+    const dir = run.addOutputDirectoryArg(b.fmt("zig_libc_runtime_{s}", .{cross_target.name}));
+    run.addArgs(cross_target.zig_runtime);
+    return dir;
 }
 
 /// One startup archive per architecture, shared by every platform it is copied to.
@@ -286,7 +349,8 @@ const dev_object_targets = [_]roc_target.RocTarget{
     .x64mingw,   .x64v1mingw,   .arm64win,   .arm64v1win,
     .arm64mingw, .arm64v1mingw, .x64freebsd, .x64v1freebsd,
     .x64openbsd, .x64v1openbsd, .x64netbsd,  .x64v1netbsd,
-    .x64mac,     .x64v1mac,     .arm64mac,
+    .x64mac,     .x64v1mac,     .arm64mac,   .arm32musl,
+    .arm32linux,
 };
 
 comptime {
@@ -1472,8 +1536,11 @@ fn muslStaticPieStartup(b: *std.Build, target: ResolvedTarget) std.Build.LazyPat
 /// Zig toolchain ships, one per target. The fx test platform links it on
 /// musl targets for a DWARF unwinder that, like the ones real hosts link,
 /// finds the executable's call frame information through `PT_GNU_EH_FRAME`
-/// and accepts the call frame information of code loaded at run time.
-fn llvmLibunwind(b: *std.Build, target: ResolvedTarget) std.Build.LazyPath {
+/// and accepts the call frame information of code loaded at run time. Null on
+/// 32-bit Arm, where libunwind reads the Arm EHABI's tables instead, which no
+/// Roc code has.
+fn llvmLibunwind(b: *std.Build, target: ResolvedTarget) ?std.Build.LazyPath {
+    if (target.result.cpu.arch.isArm()) return null;
     const S = struct {
         var built: std.StringHashMapUnmanaged(std.Build.LazyPath) = .empty;
     };
@@ -1639,13 +1706,12 @@ fn buildAndCopyTestPlatformHostLib(
         if (baseline_target_name) |name| {
             test_fixtures.copy(copy_step, startup, b.pathJoin(&.{ "test", platform_dir, "platform/targets", name, "rcrt1.o" }));
         }
-        if (std.mem.eql(u8, platform_dir, "fx")) {
-            const unwinder = llvmLibunwind(b, target);
+        if (std.mem.eql(u8, platform_dir, "fx")) if (llvmLibunwind(b, target)) |unwinder| {
             test_fixtures.copy(copy_step, unwinder, b.pathJoin(&.{ "test", platform_dir, "platform/targets", target_name, "libunwind.a" }));
             if (baseline_target_name) |name| {
                 test_fixtures.copy(copy_step, unwinder, b.pathJoin(&.{ "test", platform_dir, "platform/targets", name, "libunwind.a" }));
             }
-        }
+        };
     }
     if (testPlatformHasIsolatedHost(platform_dir)) {
         const isolated_filename = if (target.result.os.tag == .windows) "isolated_host.lib" else "isolated_libhost.a";
@@ -1885,10 +1951,19 @@ fn setupTestPlatforms(
             continue;
         }
         const cross_resolved_target = b.resolveTargetQuery(cross_target.query);
+        const zig_runtime = if (cross_target.zig_runtime.len != 0) zigLibcRuntime(b, cross_target) else null;
 
         for (all_test_platform_dirs, 0..) |platform_dir, platform_index| {
             if (platform_filter) |filter| {
                 if (!std.mem.eql(u8, platform_dir, filter)) continue;
+            }
+            if (!cross_target.listedBy(platform_dir)) continue;
+            if (zig_runtime) |dir| {
+                const copy_runtime = b.addWriteFiles();
+                for (cross_target.zig_runtime) |file_name| {
+                    test_fixtures.copy(copy_runtime, dir.path(b, file_name), b.pathJoin(&.{ "test", platform_dir, "platform/targets", cross_target.name, file_name }));
+                }
+                prepared_hosts_step.dependOn(&copy_runtime.step);
             }
             const copy_step = buildAndCopyTestPlatformHostLib(
                 b,
@@ -2033,7 +2108,7 @@ fn setupTestPlatforms(
         if (host_only and (cross_target.query.os_tag != target.result.os.tag or cross_target.query.cpu_arch != target.result.cpu.arch)) {
             continue;
         }
-        if (generateGlibcStub(b, b.resolveTargetQuery(cross_target.query), cross_target.name)) |stubs| {
+        if (generateGlibcStub(b, b.resolveTargetQuery(cross_target.query), cross_target)) |stubs| {
             prepared_hosts_step.dependOn(&stubs.step);
         }
     }
@@ -5607,11 +5682,13 @@ pub fn build(b: *std.Build) void {
                     muslStaticPieStartup(b, fx_host_target),
                     b.pathJoin(&.{ "test/fx/platform/targets", target_dir, "rcrt1.o" }),
                 );
-                test_fixtures.copy(
-                    copy_test_fx_host,
-                    llvmLibunwind(b, fx_host_target),
-                    b.pathJoin(&.{ "test/fx/platform/targets", target_dir, "libunwind.a" }),
-                );
+                if (llvmLibunwind(b, fx_host_target)) |unwinder| {
+                    test_fixtures.copy(
+                        copy_test_fx_host,
+                        unwinder,
+                        b.pathJoin(&.{ "test/fx/platform/targets", target_dir, "libunwind.a" }),
+                    );
+                }
             }
         }
 
@@ -7591,6 +7668,10 @@ fn addMainExe(
         const cross_is_wasm = cross_target.query.cpu_arch == .wasm32;
         const cross_is_macos = cross_target.query.os_tag == .macos;
         const cross_bundle_compiler_rt = !cross_is_wasm and !cross_is_macos;
+        // The default platform has process-entry code for x86_64 and
+        // aarch64 only (`LinuxArch` in src/default_platform/linux_runtime.zig),
+        // so arm32 targets embed none (`EmbeddedTargetObjects.forTarget`).
+        const cross_has_default_platform = !cross_is_wasm and cross_target.query.cpu_arch != .arm;
 
         // Build builtins object file for this target.
         // Non-extern (RocOps-ABI) object is not linked into executables; only
@@ -7707,7 +7788,7 @@ fn addMainExe(
             );
         }
 
-        if (!cross_is_wasm) {
+        if (cross_has_default_platform) {
             const default_platform_os = cross_target.query.os_tag orelse .freestanding;
             const default_platform_root_source = if (default_platform_os == .linux)
                 b.path("src/default_platform/linux_runtime.zig")
@@ -8778,7 +8859,8 @@ fn compilerVersionForMode(b: *std.Build, mode: std.builtin.OptimizeMode, compile
 /// symbol coverage with proper versioning (e.g., symbol@@GLIBC_2.17). The abilists
 /// contains thousands of glibc symbols across different versions and architectures
 /// that could provide more complete stub coverage for complex applications.
-fn generateGlibcStub(b: *std.Build, target: ResolvedTarget, target_name: []const u8) ?*Step.WriteFile {
+fn generateGlibcStub(b: *std.Build, target: ResolvedTarget, cross_target: CrossTarget) ?*Step.WriteFile {
+    const target_name = cross_target.name;
 
     // Generate assembly stub with comprehensive symbols using the new build module
     var assembly_buf = std.ArrayList(u8).empty;
@@ -8806,6 +8888,7 @@ fn generateGlibcStub(b: *std.Build, target: ResolvedTarget, target_name: []const
         // Platforms that need glibc stubs
         const glibc_platforms = [_][]const u8{ "int", "str" };
         for (glibc_platforms) |platform| {
+            if (!cross_target.listedBy(platform)) continue;
             test_fixtures.copy(copy_stubs, libc_so_6, b.pathJoin(&.{ "test", platform, "platform/targets", target_name, "libc.so.6" }));
             test_fixtures.copy(copy_stubs, libc_so, b.pathJoin(&.{ "test", platform, "platform/targets", target_name, "libc.so" }));
         }
@@ -8828,6 +8911,7 @@ fn generateGlibcStub(b: *std.Build, target: ResolvedTarget, target_name: []const
     // Platforms that need glibc stubs (have glibc targets defined in their .roc files)
     const glibc_platforms = [_][]const u8{ "int", "str" };
     for (glibc_platforms) |platform| {
+        if (!cross_target.listedBy(platform)) continue;
         test_fixtures.copy(copy_stubs, libc_stub.getEmittedBin(), b.pathJoin(&.{ "test", platform, "platform/targets", target_name, "libc.so.6" }));
         test_fixtures.copy(copy_stubs, libc_stub.getEmittedBin(), b.pathJoin(&.{ "test", platform, "platform/targets", target_name, "libc.so" }));
         test_fixtures.copy(copy_stubs, asm_file, b.pathJoin(&.{ "test", platform, "platform/targets", target_name, "libc_stub.s" }));
