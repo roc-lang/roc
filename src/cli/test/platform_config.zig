@@ -51,6 +51,8 @@ pub const all_cross_targets = [_][]const u8{
     "arm64v1musl",
     "x64glibc",
     "arm64glibc",
+    "arm32musl",
+    "arm32linux",
 };
 
 /// Standard targets for platforms with glibc support
@@ -63,6 +65,12 @@ const targets_with_glibc = [_]TargetInfo{
     .{ .name = "arm64glibc", .requires_linux = true },
 };
 
+/// `int` alone of the glibc platforms lists the arm32 targets.
+const targets_int = targets_with_glibc ++ [_]TargetInfo{
+    .{ .name = "arm32musl", .requires_linux = false },
+    .{ .name = "arm32linux", .requires_linux = true },
+};
+
 /// Targets for fx platforms (musl + Windows)
 const targets_fx = [_]TargetInfo{
     .{ .name = "x64musl", .requires_linux = false },
@@ -71,6 +79,11 @@ const targets_fx = [_]TargetInfo{
     .{ .name = "arm64v1musl", .requires_linux = false },
     .{ .name = "x64win", .requires_linux = false },
     .{ .name = "arm64win", .requires_linux = false },
+};
+
+/// `fx` alone of the platforms sharing `targets_fx` lists arm32.
+const targets_fx_with_arm32 = targets_fx ++ [_]TargetInfo{
+    .{ .name = "arm32musl", .requires_linux = false },
 };
 
 /// Fx-open platform test apps - test effectful apps with open union errors and List(Str) args
@@ -193,7 +206,7 @@ pub const platforms = [_]PlatformConfig{
     .{
         .name = "int",
         .base_dir = "test/int",
-        .targets = &targets_with_glibc,
+        .targets = &targets_int,
         .test_apps = .{ .single = "app.roc" },
         .supports_native_exec = true,
         .supports_io_specs = false,
@@ -215,7 +228,7 @@ pub const platforms = [_]PlatformConfig{
     .{
         .name = "fx",
         .base_dir = "test/fx",
-        .targets = &targets_fx,
+        .targets = &targets_fx_with_arm32,
         .test_apps = .{ .spec_list = &fx_test_specs.io_spec_tests },
         .supports_native_exec = true,
         .supports_io_specs = true,

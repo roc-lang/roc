@@ -1422,7 +1422,9 @@ noinline fn unwindToRocMainCaller(buf: []u8) []const u8 {
 }
 
 const unwinder = struct {
-    const available = builtin.os.tag == .linux or builtin.os.tag == .macos;
+    // On 32-bit Arm the process's unwinder reads the Arm EHABI's tables, which
+    // no Roc code has, so the platform links none there.
+    const available = (builtin.os.tag == .linux and !builtin.cpu.arch.isArm()) or builtin.os.tag == .macos;
 
     const _URC_NO_REASON: c_int = 0;
     const _URC_NORMAL_STOP: c_int = 4;
