@@ -409,20 +409,26 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             try self.emit.vabsF32(dst.sLow(), src.sLow());
         }
 
-        // Control flow. A32 branches and calls reach ±32 MiB from PC+8. The
-        // check that tells the user when arm32 code needs more comes with
-        // the arm32 driver path, before any code is patched; behind it,
+        // Control flow. A32 branches and calls reach ±32 MiB from PC+8.
+        // Code larger than `code_limit` (mod.zig) is refused before the
+        // calls between its procedures are patched; behind that check,
         // `branchOffset` treats an out-of-reach distance as a compiler bug.
 
         /// The byte offset from the branch at `loc` to `target_loc`.
         fn branchOffset(loc: usize, target_loc: usize) i32 {
+            if (!branchReaches(loc, target_loc)) {
+                invariant("arm32 invariant violated: branch at 0x{x} to 0x{x} is out of A32 reach", .{ loc, target_loc });
+            }
+            return @intCast(@as(i64, @intCast(target_loc)) - @as(i64, @intCast(loc)));
+        }
+
+        /// Whether a B or BL at `loc` reaches `target_loc`: both hold a
+        /// signed 24-bit word displacement from their own address + 8.
+        pub fn branchReaches(loc: usize, target_loc: usize) bool {
             const offset = @as(i64, @intCast(target_loc)) - @as(i64, @intCast(loc));
             // The same word displacement `Emit.encodeBranch` encodes.
             const disp = (offset - 8) >> 2;
-            if (disp < -(1 << 23) or disp >= (1 << 23)) {
-                invariant("arm32 invariant violated: branch at 0x{x} to 0x{x} is out of A32 reach", .{ loc, target_loc });
-            }
-            return @intCast(offset);
+            return disp >= -(1 << 23) and disp < (1 << 23);
         }
 
         fn readInst(self: *Self, at: usize) u32 {
