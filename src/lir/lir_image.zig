@@ -789,7 +789,9 @@ pub fn copyArrayRef(
 pub fn sliceFromRef(comptime T: type, base_ptr: [*]align(1) u8, image_size: usize, ref: ArrayRef) ImageError![]T {
     if (ref.len == 0) return &.{};
     const len = try checkSliceRef(T, image_size, ref);
-    const ptr: [*]T = @ptrCast(@alignCast(base_ptr + try checkedOffset(ref)));
+    const raw = base_ptr + try checkedOffset(ref);
+    if (!std.mem.isAligned(@intFromPtr(raw), @alignOf(T))) return error.InvalidLirImage;
+    const ptr: [*]T = @ptrCast(@alignCast(raw));
     return ptr[0..len];
 }
 
@@ -1423,4 +1425,8 @@ test "LIR image preserves the specialized runtime contract and rejects incompati
     header.store.runtime_contract = @backingInt(LIR.RuntimeContract.specialized);
     header.static_data_value_count = std.math.maxInt(u32);
     try std.testing.expectError(error.InvalidLirImage, viewMappedImageWithAllocator(header, buffer.ptr, buffer.len, .u64, allocator));
+    var align_buf: [64]u8 align(16) = @splat(0);
+    try std.testing.expectError(error.InvalidLirImage, sliceFromRef(u64, &align_buf, align_buf.len, .{ .offset = 1, .len = 1 }));
+    const aligned = try sliceFromRef(u64, &align_buf, align_buf.len, .{ .offset = 8, .len = 1 });
+    try std.testing.expectEqual(@as(usize, 1), aligned.len);
 }
