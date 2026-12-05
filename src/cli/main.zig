@@ -2766,6 +2766,12 @@ const RunShimHost = struct {
             .object_files = object_files.items,
             .platform_files_pre = empty_files,
             .platform_files_post = empty_files,
+            // The shim references hosted functions weakly, and a weak
+            // reference alone never extracts an archive member, so a hosted
+            // function in a host archive member nothing else pulls in would
+            // resolve to null. Root every hosted symbol the program calls, as
+            // the compiled-output link does.
+            .force_undefined_symbols = referenced_hosted_symbols,
             .extra_args = &.{},
             .can_exit_early = false,
             .disable_output = false,

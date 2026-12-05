@@ -417,6 +417,8 @@ const TestHostOptions = struct {
     /// Extra source files compiled as their own objects and added to the host
     /// archive as separate members, for platforms that test multi-member hosts.
     extra_sources: []const []const u8 = &.{},
+    /// C source files compiled as their own objects in the host archive.
+    c_sources: []const []const u8 = &.{},
 };
 
 /// The dylib host keeps its hosted functions in a second archive member that
@@ -431,6 +433,15 @@ fn testPlatformExtraHostSources(platform_dir: []const u8) []const []const u8 {
 /// host archive rooted at its `host_isolated.zig`.
 fn testPlatformHasIsolatedHost(platform_dir: []const u8) bool {
     return std.mem.eql(u8, platform_dir, "fx-open");
+}
+
+/// The fx host takes one argument Zig passes off the C ABI on arm32 through C
+/// (test/fx/platform/host_greeting.c says why).
+const fx_host_c_sources: []const []const u8 = &.{"test/fx/platform/host_greeting.c"};
+
+fn testPlatformCSources(platform_dir: []const u8) []const []const u8 {
+    if (std.mem.eql(u8, platform_dir, "fx")) return fx_host_c_sources;
+    return &.{};
 }
 
 fn testPlatformUsesStackHandler(platform_dir: []const u8) bool {
@@ -1455,6 +1466,7 @@ fn createTestPlatformHostLib(
         // link inputs. Zig's LLVM backend emits that ELF visibility metadata.
         lib.use_llvm = true;
     }
+    for (options.c_sources) |source| lib.root_module.addCSourceFile(.{ .file = b.path(source) });
     for (options.extra_sources) |source| {
         const obj = b.addObject(.{
             .name = b.fmt("{s}_{s}", .{ name, std.fs.path.stem(source) }),
@@ -1645,6 +1657,7 @@ fn buildAndCopyTestPlatformHostLib(
     const options = TestHostOptions{
         .uses_stack_handler = testPlatformUsesStackHandler(platform_dir),
         .extra_sources = testPlatformExtraHostSources(platform_dir),
+        .c_sources = testPlatformCSources(platform_dir),
     };
     // The dylib/archive tests assert that unused hosted symbols and their
     // canary data are removed by the final link. Zig Debug emits host objects
@@ -5648,7 +5661,7 @@ pub fn build(b: *std.Build) void {
             roc_modules,
             strip,
             omit_frame_pointer,
-            .{ .uses_stack_handler = true },
+            .{ .uses_stack_handler = true, .c_sources = fx_host_c_sources },
         );
 
         // Copy the fx test platform host library to the source directory
