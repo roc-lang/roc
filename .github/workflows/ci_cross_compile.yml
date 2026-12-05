@@ -10,6 +10,8 @@ jobs:
   # Cross-compile all fx platform tests from all host platforms
   roc-cross-compile:
     runs-on: ${{ matrix.host }}
+    # The arm32 lane is optional: its failures do not fail the workflow.
+    continue-on-error: ${{ matrix.target == 'arm32musl' }}
     strategy:
       fail-fast: false
       matrix:
@@ -22,7 +24,11 @@ jobs:
         target: [
             x64musl, # Linux x86_64 musl (static linking)
             arm64musl, # Linux ARM64 musl (static linking)
+            arm32musl, # Linux ARM32 musl (static linking), dev backend only
           ]
+    # The arm32 lane builds with the dev backend (`--opt=dev`); the other
+    # lanes use roc build's default. The flags are inlined as expressions so
+    # every host shell (bash and PowerShell) sees the same arguments.
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
@@ -66,7 +72,7 @@ jobs:
       - name: Run fx platform cross-compilation tests
         run: |
           echo "Cross-compiling fx tests from ${{ matrix.host }} to ${{ matrix.target }}"
-          zig build run-test-cli -- --suite platforms --filter test/fx/ --cross-target=${{ matrix.target }}
+          zig build run-test-cli -- --suite platforms --filter test/fx/ --cross-target=${{ matrix.target }} ${{ matrix.target == 'arm32musl' && '--cross-opt=dev' || '' }}
 
       # `roc build` below reads the int platform's hosts from the checkout.
       - name: Publish int platform hosts into the checkout
@@ -79,14 +85,33 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           echo "Cross-compiling int platform from ${{ matrix.host }} to ${{ matrix.target }}"
-          ./zig-out/bin/roc build --target=${{ matrix.target }} --output=int_app_${{ matrix.target }}_${{ matrix.host }} test/int/app.roc
+          ./zig-out/bin/roc build --target=${{ matrix.target }} ${{ matrix.target == 'arm32musl' && '--opt=dev' || '' }} --output=int_app_${{ matrix.target }}_${{ matrix.host }} test/int/app.roc
+
+      # arm32linux executables need the target's dynamic loader
+      # (/lib/ld-linux-armhf.so.3) to run, so this lane only builds them.
+      - name: Cross-compile int platform test app for arm32linux (glibc)
+        if: matrix.target == 'arm32musl' && runner.os == 'Linux'
+        run: zig build run-test-cli -- --suite platforms --filter test/int/ --cross-target=arm32linux --cross-opt=dev
+
+      - name: Install qemu (arm32)
+        if: matrix.target == 'arm32musl' && runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user-static
+          qemu-arm-static -cpu help | grep -E '^ *cortex-a9$'
+
+      # Small Roc programs compiled for arm32musl, linked with a C host and
+      # run under qemu on the CPU floor (ci/arm32_linked_tests.zig).
+      - name: Run the arm32 linked tests
+        if: matrix.target == 'arm32musl' && runner.os == 'Linux'
+        run: zig build run-check-arm32-linked
 
       - name: Cross-compile int platform test app (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           echo "Cross-compiling int platform from ${{ matrix.host }} to ${{ matrix.target }}"
-          zig-out\bin\roc.exe build --target=${{ matrix.target }} --output=int_app_${{ matrix.target }}_${{ matrix.host }} test/int/app.roc
+          zig-out\bin\roc.exe build --target=${{ matrix.target }} ${{ matrix.target == 'arm32musl' && '--opt=dev' || '' }} --output=int_app_${{ matrix.target }}_${{ matrix.host }} test/int/app.roc
 
       - name: Upload cross-compiled int app executables
         uses: actions/upload-artifact@v7.0.1 # ratchet:actions/upload-artifact@v7.0.1
@@ -100,6 +125,7 @@ jobs:
   test-int-on-target:
     needs: [roc-cross-compile]
     runs-on: ${{ matrix.target_os }}
+    continue-on-error: ${{ matrix.target == 'arm32musl' }}
     strategy:
       fail-fast: false
       matrix:
@@ -112,12 +138,35 @@ jobs:
           - target: arm64musl
             target_os: ubuntu-24.04-arm
             arch: arm64
+          # Test arm32musl executables under qemu on the arm32 CPU floor:
+          # cortex-a9 is ARMv7-A with VFPv3-D32 and NEON and no integer
+          # divide, so an instruction above the floor raises SIGILL. Each
+          # app must also print what the x64musl app built on the Linux host
+          # prints, apart from heap addresses, which differ between runs.
+          - target: arm32musl
+            target_os: ubuntu-24.04
+            arch: arm32
+            run_prefix: qemu-arm-static -cpu cortex-a9
+            reference_app: int_app_x64musl_ubuntu-24.04
     steps:
+      - name: Install qemu (arm32)
+        if: matrix.target == 'arm32musl'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user-static
+          qemu-arm-static -cpu help | grep -E '^ *cortex-a9$'
+
       - name: Download all cross-compiled artifacts
         uses: actions/download-artifact@v8.0.1
         with:
           pattern: cross-compiled-*-${{ matrix.target }}
           merge-multiple: true
+
+      - name: Download the reference app
+        if: matrix.reference_app
+        uses: actions/download-artifact@v8.0.1
+        with:
+          name: cross-compiled-ubuntu-24.04-x64musl
 
       - name: List downloaded files
         run: |
@@ -131,16 +180,28 @@ jobs:
 
           echo "Testing ${{ matrix.target }} executables on ${{ matrix.target_os }} (${{ matrix.arch }})"
 
+          reference_app="${{ matrix.reference_app }}"
+          if [ -n "$reference_app" ]; then
+            chmod +x "$reference_app"
+            ./"$reference_app" | sed -E 's/0x[0-9a-f]+/0xADDRESS/g' > expected_stdout.txt
+          fi
+
           # Test int apps from all host platforms
           for int_app in int_app_${{ matrix.target }}_*; do
             if [ -f "$int_app" ]; then
               echo ""
               echo "Testing $int_app:"
               chmod +x "$int_app"
-              if ./"$int_app"; then
-                echo "✅ $int_app: SUCCESS"
-                success_count=$((success_count + 1))
+              if ${{ matrix.run_prefix }} ./"$int_app" > actual_stdout.txt; then
+                cat actual_stdout.txt
+                if [ -n "$reference_app" ] && ! diff -u expected_stdout.txt <(sed -E 's/0x[0-9a-f]+/0xADDRESS/g' actual_stdout.txt); then
+                  echo "❌ $int_app: stdout differs from $reference_app"
+                else
+                  echo "✅ $int_app: SUCCESS"
+                  success_count=$((success_count + 1))
+                fi
               else
+                cat actual_stdout.txt
                 echo "❌ $int_app: FAILED"
               fi
               total_count=$((total_count + 1))
