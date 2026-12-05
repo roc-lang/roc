@@ -5269,9 +5269,19 @@ fn hoistLoopInvariants(allocator: Allocator, func: *MachIR.Func) Allocator.Error
         const hdr: MachIR.BlockId = @fromBackingInt(@as(u32, @intCast(h_idx)));
 
         @memset(in_this_loop, false);
+        var loop_has_call = false;
+        var loop_has_mem_write = false;
         for (sched.block_order) |bid| {
             if (sched.isInLoop(bid, hdr)) {
                 in_this_loop[bid.index()] = true;
+                for (func.blocks.items[bid.index()].insts.items) |inst| {
+                    if (inst.operands().is_call) loop_has_call = true;
+                    if (inst.writesMemory()) loop_has_mem_write = true;
+                }
+                if (func.blocks.items[bid.index()].term == .tail_call) {
+                    loop_has_call = true;
+                    loop_has_mem_write = true;
+                }
             }
         }
 
@@ -5308,20 +5318,10 @@ fn hoistLoopInvariants(allocator: Allocator, func: *MachIR.Func) Allocator.Error
         if (slot_count > 0) {
             @memset(reaches_loop, false);
             bfs_queue.clearRetainingCapacity();
-            var loop_has_call = false;
-            var loop_has_mem_write = false;
             for (sched.block_order) |bid| {
                 if (in_this_loop[bid.index()]) {
                     reaches_loop[bid.index()] = true;
                     try bfs_queue.append(allocator, @intCast(bid.index()));
-                    for (func.blocks.items[bid.index()].insts.items) |inst| {
-                        if (inst.operands().is_call) loop_has_call = true;
-                        if (inst.writesMemory()) loop_has_mem_write = true;
-                    }
-                    if (func.blocks.items[bid.index()].term == .tail_call) {
-                        loop_has_call = true;
-                        loop_has_mem_write = true;
-                    }
                 }
             }
             if (!loop_has_call and !loop_has_mem_write) {
@@ -5501,7 +5501,10 @@ fn hoistLoopInvariants(allocator: Allocator, func: *MachIR.Func) Allocator.Error
                     var is_uniform_hoist = false;
                     if (can_hoist and ops.def_count == 1) {
                         const d = ops.defs[0];
-                        if (d.index() < vreg_count and def_counts[d.index()] > 1 and
+                        if (loop_has_call and func.vregClass(d) == .vec128) {
+                            // Never hoist caller-saved `.vec128` defs across calls in an enclosing loop.
+                            can_hoist = false;
+                        } else if (d.index() < vreg_count and def_counts[d.index()] > 1 and
                             ((inst == .const_i64 and uniform_def[d.index()] == .const_i64) or
                                 (inst == .stack_addr and uniform_def[d.index()] == .stack_addr)))
                         {
@@ -10347,31 +10350,68 @@ fn unrollSimpleCountedLoops(allocator: Allocator, func: *MachIR.Func) Allocator.
                 (b_insts[3] == .uadd_trap_imm and b_insts[3].uadd_trap_imm.dst == ui.iv and b_insts[3].uadd_trap_imm.lhs == ui.iv and b_insts[3].uadd_trap_imm.imm == 1);
             if (!step_ok) break :blk_sbc null;
 
-            // Ensure neither `ld.dst` nor `cm.dst` is read outside `bid` (so skipping scalar
-            // temps when the trip count is an exact multiple of 64 cannot leave stale values).
-            var temp_escapes = false;
-            for (func.blocks.items, 0..) |*ob, obi| {
-                if (obi == bi) continue;
-                for (ob.insts.items) |oi| {
-                    for (oi.operands().useSlice()) |u| {
-                        if (u == ld.dst or u == cm.dst) {
-                            temp_escapes = true;
-                            break;
+            // Verify neither `ld.dst` nor `cm.dst` is live-in to `ui.exit_blk` (BFS from
+            // `ui.exit_blk`, stopping along any path that redefines `vr` before using it).
+            // Checking exact reachability from `ui.exit_blk` avoids false positives from
+            // cloned cold bounds-check fallback loops that reuse the same VReg IDs.
+            const vregLiveInAt = struct {
+                fn check(
+                    alloc: Allocator,
+                    f: *const MachIR.Func,
+                    start: MachIR.BlockId,
+                    vr: MachIR.VReg,
+                ) Allocator.Error!bool {
+                    const nb = f.blocks.items.len;
+                    const vis = try alloc.alloc(bool, nb);
+                    defer alloc.free(vis);
+                    @memset(vis, false);
+                    var queue: std.ArrayList(MachIR.BlockId) = .empty;
+                    defer queue.deinit(alloc);
+                    vis[start.index()] = true;
+                    try queue.append(alloc, start);
+                    var qi: usize = 0;
+                    while (qi < queue.items.len) : (qi += 1) {
+                        const cur = queue.items[qi];
+                        const cblk = &f.blocks.items[cur.index()];
+                        var killed = false;
+                        for (cblk.insts.items) |ci| {
+                            const cops = ci.operands();
+                            for (cops.useSlice()) |u| {
+                                if (u == vr) return true;
+                            }
+                            var tb_buf: [2]MachIR.BlockId = undefined;
+                            for (ci.trapBlocks(&tb_buf)) |tb| {
+                                if (!vis[tb.index()]) {
+                                    vis[tb.index()] = true;
+                                    try queue.append(alloc, tb);
+                                }
+                            }
+                            for (cops.defSlice()) |d| {
+                                if (d == vr) {
+                                    killed = true;
+                                    break;
+                                }
+                            }
+                            if (killed) break;
+                        }
+                        if (killed) continue;
+                        const ct_uses = cblk.term.uses();
+                        for (0..cblk.term.useCount()) |k| {
+                            if (ct_uses[k] == vr) return true;
+                        }
+                        var sbuf: [2]MachIR.BlockId = undefined;
+                        for (f.termSuccs(cblk.term, &sbuf)) |s| {
+                            if (!vis[s.index()]) {
+                                vis[s.index()] = true;
+                                try queue.append(alloc, s);
+                            }
                         }
                     }
-                    if (temp_escapes) break;
+                    return false;
                 }
-                if (temp_escapes) break;
-                const ot_uses = ob.term.uses();
-                for (0..ob.term.useCount()) |k| {
-                    if (ot_uses[k] == ld.dst or ot_uses[k] == cm.dst) {
-                        temp_escapes = true;
-                        break;
-                    }
-                }
-                if (temp_escapes) break;
-            }
-            if (temp_escapes) break :blk_sbc null;
+            }.check;
+            if (try vregLiveInAt(allocator, func, ui.exit_blk, ld.dst)) break :blk_sbc null;
+            if (cm.dst != ld.dst and try vregLiveInAt(allocator, func, ui.exit_blk, cm.dst)) break :blk_sbc null;
 
             break :blk_sbc .{
                 .base = ld.base,
