@@ -1,0 +1,316 @@
+//! Run small Roc programs that the arm32 dev backend compiled, under qemu.
+//!
+//! Each case is a Roc expression or module. The tool checks it and lowers it
+//! for a 4-byte word with the eval helpers, inspect-wrapped so its main
+//! procedure returns a `Str`, compiles that to an arm32 object through
+//! `ObjectFileCompiler` for `arm32musl`, links the object with a C host and
+//! the arm32 builtins object through `zig cc -target arm-linux-musleabihf`,
+//! runs the executable under `qemu-arm-static`, and compares what it prints
+//! with the case's expected text.
+//!
+//! The cases cover what a 4-byte word changes: list and string fields,
+//! lengths and copies, small and big strings, three-word arguments and
+//! results, heap pointers, integer arithmetic, compares and conversions at
+//! each width, 64-bit and 128-bit values, switches on wide conditions, and
+//! tail calls.
+//!
+//!     zig build run-check-arm32-linked
+//!
+//! Usage: arm32-linked-tests <zig executable> <arm32 builtins object> <work directory> [filter]
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const eval = @import("eval");
+const backend = @import("backend");
+
+const usage = "usage: arm32-linked-tests <zig executable> <arm32 builtins object> <work directory> [filter]";
+
+const Case = struct {
+    name: []const u8,
+    kind: eval.Inspected.SourceKind = .expr,
+    source: []const u8,
+    /// What `Str.inspect` of the result prints.
+    expected: []const u8,
+};
+
+const cases = [_]Case{
+    // Integers at each width: arithmetic wraps at the width, and compares
+    // and conversions read only its bytes.
+    .{ .name = "an integer literal", .source = "42.I64", .expected = "42" },
+    .{ .name = "U8 arithmetic wraps", .source = "(250.U8).plus_wrap(10)", .expected = "4" },
+    .{ .name = "I8 arithmetic wraps", .source = "(127.I8).plus_wrap(1)", .expected = "-128" },
+    .{ .name = "U16 and I16 arithmetic", .source = "((65535.U16).plus_wrap(2), (-32768.I16).minus_wrap(1))", .expected = "(1, 32767)" },
+    .{ .name = "I32 compares by sign", .source = "(-1.I32 < 1.I32, 4_000_000_000.U32 > 1.U32)", .expected = "(True, True)" },
+    // 64-bit values take two words.
+    .{ .name = "U64 arithmetic carries between words", .source = "4_294_967_295.U64 + 1", .expected = "4294967296" },
+    .{ .name = "U64 multiply and divide", .source = "(123_456_789.U64 * 1_000_000_007, 10_000_000_000.U64 // 3, 10_000_000_000.U64 % 7)", .expected = "(123456789864197523, 3333333333, 4)" },
+    .{ .name = "I64 negative values", .source = "(-5_000_000_000.I64 * 3, -7.I64 // 2)", .expected = "(-15000000000, -3)" },
+    .{ .name = "U64 compares the high words", .source = "(4_294_967_296.U64 > 4_294_967_295.U64, 8_589_934_592.U64 == 8_589_934_592.U64)", .expected = "(True, True)" },
+    .{ .name = "64-bit conversions", .source = "((5_000_000_001.U64).to_u32_wrap(), (-1.I32).to_i64(), (4_000_000_000.U32).to_u64())", .expected = "(705032705, -1, 4000000000)" },
+    // 128-bit values and Dec take four words.
+    .{ .name = "U128 arithmetic", .source = "18_446_744_073_709_551_615.U128 * 3 + 1", .expected = "55340232221128654846" },
+    .{ .name = "I128 negative values", .source = "-170_141_183_460_469_231_731_687_303_715_884_105_727.I128 + 5", .expected = "-170141183460469231731687303715884105722" },
+    .{ .name = "Dec arithmetic", .source = "1.5.Dec * 4 - 0.25", .expected = "5.75" },
+    .{ .name = "F64 and F32 arithmetic", .source = "(1.5.F64 * 2.5, 0.5.F32 + 0.25)", .expected = "(3.75, 0.75)" },
+    // A switch on a condition wider than the word compares both words.
+    .{
+        .name = "a switch on a U64 compares both words",
+        .kind = .module,
+        .source =
+        \\pick : U64 -> Str
+        \\pick = |n| match n {
+        \\    5_000_000_000 => "big"
+        \\    705_032_704 => "low word only"
+        \\    _ => "other"
+        \\}
+        \\main = (pick(5_000_000_000), pick(705_032_704), pick(5))
+        ,
+        .expected = "(\"big\", \"low word only\", \"other\")",
+    },
+    // Strings: small ones fit three words, bigger ones live on the heap.
+    .{ .name = "a small string", .source = "\"hi\"", .expected = "\"hi\"" },
+    .{ .name = "the longest small string", .source = "\"elevenchars\"", .expected = "\"elevenchars\"" },
+    .{ .name = "a heap string", .source = "\"a string longer than three words\"", .expected = "\"a string longer than three words\"" },
+    .{ .name = "Str.concat splits its arguments over registers and the stack", .source = "Str.concat(\"Hello, \", Str.repeat(\"world\", 3))", .expected = "\"Hello, worldworldworld\"" },
+    .{ .name = "a string's byte count", .source = "Str.count_utf8_bytes(\"naïve café\")", .expected = "12" },
+    // Lists: three words, with the length and capacity a word each.
+    .{ .name = "a list length", .source = "List.len([1, 2, 3])", .expected = "3" },
+    .{ .name = "a list grows on the heap", .source = "List.append(List.append([1.U8, 2], 3), 4)", .expected = "[1, 2, 3, 4]" },
+    .{ .name = "a list of U64s", .source = "List.map([1.U64, 4_294_967_296, 3], |x| x * 2)", .expected = "[2, 8589934592, 6]" },
+    .{ .name = "a list of strings", .source = "List.map([\"x\", Str.repeat(\"y\", 20)], |s| Str.concat(s, \"!\"))", .expected = "[\"x!\", \"yyyyyyyyyyyyyyyyyyyy!\"]" },
+    .{ .name = "List.get", .source = "(List.get([10.U32, 20, 30], 1), List.get([10.U32], 5))", .expected = "(Ok(20), Err(OutOfBounds))" },
+    // Records, tags, boxes and closures.
+    .{ .name = "a record of mixed widths", .source = "{ a: 1.U8, b: 5_000_000_000.U64, c: \"s\" }", .expected = "{ a: 1, b: 5000000000, c: \"s\" }" },
+    .{ .name = "a box", .source = "Box.unbox(Box.box(5_000_000_000.U64))", .expected = "5000000000" },
+    .{
+        .name = "a closure capturing a string and a U64",
+        .source =
+        \\{
+        \\    label = Str.repeat("ab", 10)
+        \\    big = 5_000_000_000.U64
+        \\    f = |n| (Str.count_utf8_bytes(label) + n, big + n)
+        \\    f(2)
+        \\}
+        ,
+        .expected = "(22, 5000000002)",
+    },
+    // Tail calls replace the caller's frame, so deep recursion runs in
+    // constant stack.
+    .{
+        .name = "tail calls run in constant stack",
+        .kind = .module,
+        .source =
+        \\count_down : U64, U64 -> U64
+        \\count_down = |n, acc| if n == 0 acc else count_down(n - 1, acc + n)
+        \\is_even : U64 -> Bool
+        \\is_even = |n| if n == 0 True else is_odd(n - 1)
+        \\is_odd : U64 -> Bool
+        \\is_odd = |n| if n == 0 False else is_even(n - 1)
+        \\main = (count_down(1_000_000, 0), is_even(100_001))
+        ,
+        .expected = "(500000500000, False)",
+    },
+};
+
+/// The C host: the allocator and failure functions the builtins call, and a
+/// `main` that calls the case and prints the `Str` it returns.
+const host_c =
+    \\#include <stddef.h>
+    \\#include <stdint.h>
+    \\#include <stdio.h>
+    \\#include <stdlib.h>
+    \\
+    \\typedef struct {
+    \\    uint8_t *bytes;
+    \\    size_t capacity_or_alloc_ptr;
+    \\    size_t length;
+    \\} RocStr;
+    \\
+    \\extern RocStr roc_linked_case(void);
+    \\
+    \\static uintptr_t align_forward(uintptr_t value, size_t alignment) {
+    \\    return (value + alignment - 1u) & ~(uintptr_t)(alignment - 1u);
+    \\}
+    \\
+    \\void *roc_alloc(size_t length, size_t alignment) {
+    \\    uint8_t *raw = malloc(length + alignment - 1u + sizeof(void *));
+    \\    if (raw == NULL) {
+    \\        fputs("allocation failed\n", stderr);
+    \\        exit(3);
+    \\    }
+    \\    uintptr_t aligned = align_forward((uintptr_t)(raw + sizeof(void *)), alignment);
+    \\    ((void **)aligned)[-1] = raw;
+    \\    return (void *)aligned;
+    \\}
+    \\
+    \\void roc_dealloc(void *ptr, size_t alignment) {
+    \\    (void)alignment;
+    \\    if (ptr != NULL) free(((void **)ptr)[-1]);
+    \\}
+    \\
+    \\void *roc_realloc(void *ptr, size_t new_length, size_t alignment) {
+    \\    void *new_ptr = roc_alloc(new_length, alignment);
+    \\    if (ptr != NULL) {
+    \\        uint8_t *from = ptr;
+    \\        uint8_t *to = new_ptr;
+    \\        for (size_t i = 0; i < new_length; i++) to[i] = from[i];
+    \\        roc_dealloc(ptr, alignment);
+    \\    }
+    \\    return new_ptr;
+    \\}
+    \\
+    \\void roc_dbg(const uint8_t *bytes, size_t len) {
+    \\    fprintf(stderr, "dbg: %.*s\n", (int)len, (const char *)bytes);
+    \\}
+    \\
+    \\void roc_expect_failed(const uint8_t *bytes, size_t len) {
+    \\    fprintf(stderr, "expect failed: %.*s\n", (int)len, (const char *)bytes);
+    \\}
+    \\
+    \\void roc_crashed(const uint8_t *bytes, size_t len) {
+    \\    fprintf(stderr, "crashed: %.*s\n", (int)len, (const char *)bytes);
+    \\    exit(2);
+    \\}
+    \\
+    \\int main(void) {
+    \\    RocStr result = roc_linked_case();
+    \\    const uint8_t *bytes = result.bytes;
+    \\    size_t len = result.length;
+    \\    /* A small string keeps its bytes in the struct, and its length in
+    \\       the last byte under the flag in the top bit. */
+    \\    if ((intptr_t)result.length < 0) {
+    \\        bytes = (const uint8_t *)&result;
+    \\        len = bytes[sizeof(RocStr) - 1] & 0x7f;
+    \\    }
+    \\    fwrite(bytes, 1, len, stdout);
+    \\    return 0;
+    \\}
+    \\
+;
+
+/// A failure the tool reports to the person running it, with the message
+/// already written to the output.
+const Failure = error{Reported};
+
+const Report = struct {
+    writer: *Io.Writer,
+
+    fn fail(self: Report, comptime fmt: []const u8, args: anytype) Failure {
+        self.writer.print(fmt ++ "\n", args) catch {};
+        return error.Reported;
+    }
+};
+
+pub fn main(init: std.process.Init) !void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = init.io;
+    var buffer: [4096]u8 = undefined;
+    var output = Io.File.stderr().writer(io, &buffer);
+    const writer = &output.interface;
+    const report: Report = .{ .writer = writer };
+
+    run(gpa, io, init, report) catch |err| switch (err) {
+        error.Reported => {
+            try writer.flush();
+            std.process.exit(1);
+        },
+        else => return err,
+    };
+    try writer.flush();
+}
+
+const Paths = struct {
+    zig_exe: []const u8,
+    builtins_obj: []const u8,
+    work_dir: []const u8,
+    host_c: []const u8,
+};
+
+fn run(gpa: Allocator, io: Io, init: std.process.Init, report: Report) !void {
+    var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, gpa);
+    defer args.deinit();
+    _ = args.next();
+    const zig_exe = args.next() orelse return report.fail(usage, .{});
+    const builtins_obj = args.next() orelse return report.fail(usage, .{});
+    const work_dir = args.next() orelse return report.fail(usage, .{});
+    const filter = args.next();
+    if (args.next()) |extra| return report.fail("unexpected argument `{s}`\n" ++ usage, .{extra});
+
+    try requireQemu(gpa, io, report);
+
+    const cwd = Io.Dir.cwd();
+    try cwd.createDirPath(io, work_dir);
+    const host_path = try std.fs.path.join(gpa, &.{ work_dir, "host.c" });
+    try cwd.writeFile(io, .{ .sub_path = host_path, .data = host_c });
+    const paths: Paths = .{ .zig_exe = zig_exe, .builtins_obj = builtins_obj, .work_dir = work_dir, .host_c = host_path };
+
+    var ran: usize = 0;
+    var failed: usize = 0;
+    for (cases, 0..) |case, index| {
+        if (filter) |wanted| if (std.mem.find(u8, case.name, wanted) == null) continue;
+        ran += 1;
+        runCase(gpa, io, paths, case, index, report) catch |err| switch (err) {
+            error.Reported => failed += 1,
+            else => return err,
+        };
+    }
+    if (failed != 0) return report.fail("arm32 linked tests: {d} of {d} failed", .{ failed, ran });
+    try report.writer.print("arm32 linked tests: {d} passed\n", .{ran});
+}
+
+/// The executables run under `qemu-arm-static`, so the check needs it.
+fn requireQemu(gpa: Allocator, io: Io, report: Report) !void {
+    const result = std.process.run(gpa, io, .{ .argv = &.{ "qemu-arm-static", "--version" } }) catch |err| switch (err) {
+        error.FileNotFound => return report.fail("arm32 linked tests need qemu-arm-static on PATH (the qemu-user-static package)", .{}),
+        else => return err,
+    };
+    if (result.term != .exited or result.term.exited != 0) return report.fail("qemu-arm-static --version failed:\n{s}", .{result.stderr});
+}
+
+fn runCase(gpa: Allocator, io: Io, paths: Paths, case: Case, index: usize, report: Report) !void {
+    const object = compileCase(gpa, io, case) catch |err| return report.fail("FAIL {s}: compiling failed: {s}", .{ case.name, @errorName(err) });
+
+    const cwd = Io.Dir.cwd();
+    const obj_path = try std.fmt.allocPrint(gpa, "{s}/case{d}.o", .{ paths.work_dir, index });
+    const exe_path = try std.fmt.allocPrint(gpa, "{s}/case{d}", .{ paths.work_dir, index });
+    try cwd.writeFile(io, .{ .sub_path = obj_path, .data = object });
+
+    const link = try std.process.run(gpa, io, .{
+        .argv = &.{ paths.zig_exe, "cc", "-target", "arm-linux-musleabihf", "-static", paths.host_c, obj_path, paths.builtins_obj, "-o", exe_path },
+    });
+    if (link.term != .exited or link.term.exited != 0) return report.fail("FAIL {s}: linking failed:\n{s}", .{ case.name, link.stderr });
+
+    const result = try std.process.run(gpa, io, .{ .argv = &.{ "qemu-arm-static", exe_path } });
+    if (result.term != .exited or result.term.exited != 0) {
+        return report.fail("FAIL {s}: the program ended with {any}:\n{s}", .{ case.name, result.term, result.stderr });
+    }
+    if (!std.mem.eql(u8, result.stdout, case.expected)) {
+        return report.fail("FAIL {s}:\n  expected: {s}\n  printed:  {s}", .{ case.name, case.expected, result.stdout });
+    }
+}
+
+/// The case as an arm32 object whose global `roc_linked_case` returns the
+/// inspected result through the C ABI.
+fn compileCase(gpa: Allocator, io: Io, case: Case) ![]const u8 {
+    var program = try eval.Inspected.compileInspectedProgramForTarget(gpa, io, case.kind, case.source, &.{}, .u32);
+    defer program.deinit(gpa);
+    const view = &program.lowered.view;
+    const main_proc = program.lowered.mainProc();
+    const spec = view.store.getProcSpec(main_proc);
+    std.debug.assert(view.store.getLocalSpan(spec.args).len == 0);
+
+    var compiler = backend.ObjectFileCompiler.init(gpa);
+    var result = try compiler.compileToObjectFile(
+        &view.store,
+        &view.layouts,
+        &.{.{ .symbol_name = "roc_linked_case", .proc = main_proc, .arg_layouts = &.{}, .ret_layout = spec.ret_layout }},
+        view.static_data,
+        view.store.getProcSpecs(),
+        .arm32musl,
+    );
+    defer result.deinit();
+    return try gpa.dupe(u8, result.object_bytes);
+}

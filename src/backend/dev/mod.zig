@@ -106,6 +106,17 @@ pub const CompilationError = if (builtin.os.tag == .freestanding) void else @imp
 pub const arm32_code_limit = if (builtin.os.tag == .freestanding) void else @import("ObjectFileCompiler.zig").arm32_code_limit;
 pub const writeFileWindowsAvSafe = @import("ObjectFileCompiler.zig").writeFileWindowsAvSafe;
 
+/// The bytes a native dev program's erased callables reserve before their
+/// captures for a hot-reload session, in `target`'s memory, whose pointers
+/// may be narrower than the compiler's.
+pub fn hotReloadCapturePrefix(target: @import("roc_target").RocTarget) u32 {
+    return @import("boxy_runtime").desc.hotReloadCapturePrefixSize(switch (target.ptrBitWidth()) {
+        32 => .u32,
+        64 => .u64,
+        else => unreachable, // every Roc target has 32-bit or 64-bit pointers
+    });
+}
+
 test "backend module imports" {
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(@import("CallingConvention.zig"));
