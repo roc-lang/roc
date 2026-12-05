@@ -65,7 +65,7 @@ Raw-byte targets (`tokenize`, `parse`, `canonicalize`, `cache-decode`) read
 their input directly (`cache-decode` uses its first byte to select a persistence
 decoder and passes the rest to it), so a reproducer keeps its meaning. Generator
 targets (`format`, `check-syntax`, `typecheck`, `build`, `build-errors`,
-`build-incremental`) turn input bytes into a program through
+`build-incremental`, `eval`) turn input bytes into a program through
 the generator's sequence of decisions: when that order changes, the same bytes
 generate a different program and an old reproducer no longer tests its bug.
 Their corpora therefore hold only fixed byte patterns that smoke-test the
@@ -120,6 +120,15 @@ reachable:
   test outcomes, base58/unbundle streams, `LirImage`, `UnitImage`, `UnitPieces`,
   `RunImage`, and cache artifact framing), requiring clean error/null rejection
   without crashes, panics, or leaks on arbitrary bytes.
+- `fuzz-eval` generates well-typed multi-module Roc programs and a pure root
+  expression gated on a runtime `dbg` seed barrier (preventing compile-time
+  constant folding), lowers them across every `(strategy, opt)` combination
+  (`.lss` and `.boxy` × `--opt=dev` and `--opt=speed`), executes each lowered
+  variant on every available in-process backend (LIR interpreter, native dev
+  backend, and 32-bit wasm via bytebox), verifies the runtime seed `dbg` event
+  fired in every execution, and asserts identical outcomes, inspect outputs or
+  crash messages, `dbg` transcripts, and `expect_failed` transcripts with zero
+  memory leaks.
 - `fuzz-typecheck` and `fuzz-check-syntax` read the strategy from their first
   input byte, and
   `fuzz-canonicalize` from its last byte, which is not part of the source. A
