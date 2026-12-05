@@ -7731,38 +7731,111 @@ pub const Builder = struct {
                             try self.func.appendInst(block, .{ .store_mem = .{ .base = buf_ptr, .offset_bytes = 24, .value = zero_v, .kind = .u64 } });
                             try self.func.appendInst(block, .{ .store_mem = .{ .base = buf_ptr, .offset_bytes = 32, .value = zero_v, .kind = .u64 } });
                             try self.func.appendInst(block, .{ .store_mem = .{ .base = buf_ptr, .offset_bytes = 40, .value = zero_v, .kind = .u64 } });
-                            const mul_magic = try self.emitConstI64(block, @bitCast(@as(u64, 0xCCCCCCCCCCCCCCCD)));
+                            const mul_magic_100 = try self.emitConstI64(block, @bitCast(@as(u64, 0x28F5C28F5C28F5C3)));
+                            const c103 = try self.emitConstI64(block, 103);
                             const pos_vr = self.func.newVReg();
                             const cur_vr = self.func.newVReg();
                             try self.func.appendInst(block, .{ .const_i64 = .{ .dst = pos_vr, .value = 24 } });
                             try self.func.appendInst(block, .{ .mov = .{ .dst = cur_vr, .src = mag_vr } });
 
-                            const loop_blk = try self.func.newBlock(false);
+                            const loop_100 = try self.func.newBlock(false);
+                            const tail_lt100 = try self.func.newBlock(false);
+                            const two_digits = try self.func.newBlock(false);
+                            const one_digit = try self.func.newBlock(false);
                             const done_blk = try self.func.newBlock(false);
-                            self.func.setTerm(block, .{ .jump = loop_blk });
+                            self.func.setTerm(block, .{ .branch_cmp_imm = .{
+                                .cond = .ge_u,
+                                .lhs = cur_vr,
+                                .imm = 100,
+                                .if_true = loop_100,
+                                .if_false = tail_lt100,
+                            } });
 
+                            // Emit 2 decimal digits per iteration:
+                            //   q = umulh(cur >> 2, 0x28F5C28F5C28F5C3) >> 2  (exact floor(cur / 100) for all u64)
+                            //   rem = cur - q * 100                           (0..99)
+                            //   d_hi = (rem * 103) >> 10; d_lo = rem - d_hi * 10
+                            const shr2 = self.func.newVReg();
                             const hi_vr = self.func.newVReg();
                             const q_vr = self.func.newVReg();
                             const q5_vr = self.func.newVReg();
-                            const q10_vr = self.func.newVReg();
+                            const q25_vr = self.func.newVReg();
+                            const q100_vr = self.func.newVReg();
                             const rem_vr = self.func.newVReg();
-                            const ch_vr = self.func.newVReg();
+                            const rem103 = self.func.newVReg();
+                            const d_hi = self.func.newVReg();
+                            const d_hi5 = self.func.newVReg();
+                            const d_hi10 = self.func.newVReg();
+                            const d_lo = self.func.newVReg();
+                            const ch_hi = self.func.newVReg();
+                            const ch_lo = self.func.newVReg();
+                            const pair_vr = self.func.newVReg();
                             const pos_next = self.func.newVReg();
-                            try self.func.appendInst(loop_blk, .{ .umulh = .{ .dst = hi_vr, .lhs = cur_vr, .rhs = mul_magic } });
-                            try self.func.appendInst(loop_blk, .{ .lsr_imm = .{ .dst = q_vr, .lhs = hi_vr, .shift = 3 } });
-                            try self.func.appendInst(loop_blk, .{ .add_shl_imm = .{ .dst = q5_vr, .lhs = q_vr, .rhs = q_vr, .shift = 2 } });
-                            try self.func.appendInst(loop_blk, .{ .shl_imm = .{ .dst = q10_vr, .lhs = q5_vr, .shift = 1 } });
-                            try self.func.appendInst(loop_blk, .{ .sub_wrap = .{ .dst = rem_vr, .lhs = cur_vr, .rhs = q10_vr } });
-                            try self.func.appendInst(loop_blk, .{ .add_imm = .{ .dst = ch_vr, .lhs = rem_vr, .imm = '0' } });
-                            try self.func.appendInst(loop_blk, .{ .sub_imm = .{ .dst = pos_next, .lhs = pos_vr, .imm = 1 } });
-                            try self.func.appendInst(loop_blk, .{ .store_mem_idx = .{ .base = buf_ptr, .index = pos_next, .scale = 0, .value = ch_vr, .kind = .u8 } });
-                            try self.func.appendInst(loop_blk, .{ .mov = .{ .dst = pos_vr, .src = pos_next } });
-                            try self.func.appendInst(loop_blk, .{ .mov = .{ .dst = cur_vr, .src = q_vr } });
-                            self.func.setTerm(loop_blk, .{ .branch_nz = .{
-                                .cond = q_vr,
-                                .if_nonzero = loop_blk,
-                                .if_zero = done_blk,
+                            try self.func.appendInst(loop_100, .{ .lsr_imm = .{ .dst = shr2, .lhs = cur_vr, .shift = 2 } });
+                            try self.func.appendInst(loop_100, .{ .umulh = .{ .dst = hi_vr, .lhs = shr2, .rhs = mul_magic_100 } });
+                            try self.func.appendInst(loop_100, .{ .lsr_imm = .{ .dst = q_vr, .lhs = hi_vr, .shift = 2 } });
+                            try self.func.appendInst(loop_100, .{ .add_shl_imm = .{ .dst = q5_vr, .lhs = q_vr, .rhs = q_vr, .shift = 2 } });
+                            try self.func.appendInst(loop_100, .{ .add_shl_imm = .{ .dst = q25_vr, .lhs = q5_vr, .rhs = q5_vr, .shift = 2 } });
+                            try self.func.appendInst(loop_100, .{ .shl_imm = .{ .dst = q100_vr, .lhs = q25_vr, .shift = 2 } });
+                            try self.func.appendInst(loop_100, .{ .sub_wrap = .{ .dst = rem_vr, .lhs = cur_vr, .rhs = q100_vr } });
+                            try self.func.appendInst(loop_100, .{ .mul_wrap = .{ .dst = rem103, .lhs = rem_vr, .rhs = c103 } });
+                            try self.func.appendInst(loop_100, .{ .lsr_imm = .{ .dst = d_hi, .lhs = rem103, .shift = 10 } });
+                            try self.func.appendInst(loop_100, .{ .add_shl_imm = .{ .dst = d_hi5, .lhs = d_hi, .rhs = d_hi, .shift = 2 } });
+                            try self.func.appendInst(loop_100, .{ .shl_imm = .{ .dst = d_hi10, .lhs = d_hi5, .shift = 1 } });
+                            try self.func.appendInst(loop_100, .{ .sub_wrap = .{ .dst = d_lo, .lhs = rem_vr, .rhs = d_hi10 } });
+                            try self.func.appendInst(loop_100, .{ .add_imm = .{ .dst = ch_hi, .lhs = d_hi, .imm = '0' } });
+                            try self.func.appendInst(loop_100, .{ .add_imm = .{ .dst = ch_lo, .lhs = d_lo, .imm = '0' } });
+                            try self.func.appendInst(loop_100, .{ .add_shl_imm = .{ .dst = pair_vr, .lhs = ch_hi, .rhs = ch_lo, .shift = 8 } });
+                            try self.func.appendInst(loop_100, .{ .sub_imm = .{ .dst = pos_next, .lhs = pos_vr, .imm = 2 } });
+                            try self.func.appendInst(loop_100, .{ .store_mem_idx = .{ .base = buf_ptr, .index = pos_next, .scale = 0, .value = pair_vr, .kind = .u16 } });
+                            try self.func.appendInst(loop_100, .{ .mov = .{ .dst = pos_vr, .src = pos_next } });
+                            try self.func.appendInst(loop_100, .{ .mov = .{ .dst = cur_vr, .src = q_vr } });
+                            self.func.setTerm(loop_100, .{ .branch_cmp_imm = .{
+                                .cond = .ge_u,
+                                .lhs = q_vr,
+                                .imm = 100,
+                                .if_true = loop_100,
+                                .if_false = tail_lt100,
                             } });
+
+                            // Final 1 or 2 digits (`cur_vr` is guaranteed in `0..99`).
+                            self.func.setTerm(tail_lt100, .{ .branch_cmp_imm = .{
+                                .cond = .ge_u,
+                                .lhs = cur_vr,
+                                .imm = 10,
+                                .if_true = two_digits,
+                                .if_false = one_digit,
+                            } });
+
+                            const t103 = self.func.newVReg();
+                            const td_hi = self.func.newVReg();
+                            const td_hi5 = self.func.newVReg();
+                            const td_hi10 = self.func.newVReg();
+                            const td_lo = self.func.newVReg();
+                            const tch_hi = self.func.newVReg();
+                            const tch_lo = self.func.newVReg();
+                            const tpair = self.func.newVReg();
+                            const tpos = self.func.newVReg();
+                            try self.func.appendInst(two_digits, .{ .mul_wrap = .{ .dst = t103, .lhs = cur_vr, .rhs = c103 } });
+                            try self.func.appendInst(two_digits, .{ .lsr_imm = .{ .dst = td_hi, .lhs = t103, .shift = 10 } });
+                            try self.func.appendInst(two_digits, .{ .add_shl_imm = .{ .dst = td_hi5, .lhs = td_hi, .rhs = td_hi, .shift = 2 } });
+                            try self.func.appendInst(two_digits, .{ .shl_imm = .{ .dst = td_hi10, .lhs = td_hi5, .shift = 1 } });
+                            try self.func.appendInst(two_digits, .{ .sub_wrap = .{ .dst = td_lo, .lhs = cur_vr, .rhs = td_hi10 } });
+                            try self.func.appendInst(two_digits, .{ .add_imm = .{ .dst = tch_hi, .lhs = td_hi, .imm = '0' } });
+                            try self.func.appendInst(two_digits, .{ .add_imm = .{ .dst = tch_lo, .lhs = td_lo, .imm = '0' } });
+                            try self.func.appendInst(two_digits, .{ .add_shl_imm = .{ .dst = tpair, .lhs = tch_hi, .rhs = tch_lo, .shift = 8 } });
+                            try self.func.appendInst(two_digits, .{ .sub_imm = .{ .dst = tpos, .lhs = pos_vr, .imm = 2 } });
+                            try self.func.appendInst(two_digits, .{ .store_mem_idx = .{ .base = buf_ptr, .index = tpos, .scale = 0, .value = tpair, .kind = .u16 } });
+                            try self.func.appendInst(two_digits, .{ .mov = .{ .dst = pos_vr, .src = tpos } });
+                            self.func.setTerm(two_digits, .{ .jump = done_blk });
+
+                            const och = self.func.newVReg();
+                            const opos = self.func.newVReg();
+                            try self.func.appendInst(one_digit, .{ .add_imm = .{ .dst = och, .lhs = cur_vr, .imm = '0' } });
+                            try self.func.appendInst(one_digit, .{ .sub_imm = .{ .dst = opos, .lhs = pos_vr, .imm = 1 } });
+                            try self.func.appendInst(one_digit, .{ .store_mem_idx = .{ .base = buf_ptr, .index = opos, .scale = 0, .value = och, .kind = .u8 } });
+                            try self.func.appendInst(one_digit, .{ .mov = .{ .dst = pos_vr, .src = opos } });
+                            self.func.setTerm(one_digit, .{ .jump = done_blk });
 
                             const final_pos: MachIR.VReg = if (signed) blk_sign: {
                                 const minus_pos = self.func.newVReg();

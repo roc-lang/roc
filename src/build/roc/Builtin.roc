@@ -25186,11 +25186,6 @@ sort_quadsort_len = 132
 flux_out : U64
 flux_out = 96
 
-# Partitions whose quarters exceed this many items always quadsort, to stay
-# within cache.
-quad_cache : U64
-quad_cache = 262144
-
 sort_impl : List(item), (item, item -> [Before, Same, After]) -> List(item)
 sort_impl = |list, compare_items| {
 	len = List.len(list)
@@ -26582,12 +26577,12 @@ flux_sort = |items, swap, compare_items| {
 	}
 
 	# A quarter that is at least a quarter ordered is quadsorted; the rest are
-	# partitioned. Quarters too large for the cache are always quadsorted.
+	# partitioned (swap already has full `len` capacity).
 	streak_threshold = len // 512
-	ordered_a = $streaks_a > streak_threshold or quad1 > quad_cache
-	ordered_b = $streaks_b > streak_threshold or quad1 > quad_cache
-	ordered_c = $streaks_c > streak_threshold or quad1 > quad_cache
-	ordered_d = $streaks_d > streak_threshold or quad1 > quad_cache
+	ordered_a = $streaks_a > streak_threshold
+	ordered_b = $streaks_b > streak_threshold
+	ordered_c = $streaks_c > streak_threshold
+	ordered_d = $streaks_d > streak_threshold
 
 	if !ordered_a and !ordered_b and !ordered_c and !ordered_d {
 		return flux_partition($items, $swap, 0, len, False, compare_items)

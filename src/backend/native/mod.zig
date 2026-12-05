@@ -2144,8 +2144,19 @@ test "Phase 10: num_to_str, 128b/Dec math, hasher/crypto builtins, abs_diff, and
             const cases = [_]struct { v: i64, s: []const u8 }{
                 .{ .v = 0, .s = "0" },
                 .{ .v = 1, .s = "1" },
+                .{ .v = 9, .s = "9" },
+                .{ .v = 10, .s = "10" },
                 .{ .v = 42, .s = "42" },
+                .{ .v = 99, .s = "99" },
+                .{ .v = 100, .s = "100" },
+                .{ .v = 101, .s = "101" },
+                .{ .v = 999, .s = "999" },
+                .{ .v = 1000, .s = "1000" },
                 .{ .v = -1, .s = "-1" },
+                .{ .v = -9, .s = "-9" },
+                .{ .v = -10, .s = "-10" },
+                .{ .v = -99, .s = "-99" },
+                .{ .v = -100, .s = "-100" },
                 .{ .v = -123456, .s = "-123456" },
                 .{ .v = std.math.maxInt(i64), .s = "9223372036854775807" },
                 .{ .v = std.math.minInt(i64), .s = "-9223372036854775808" },
@@ -2155,6 +2166,61 @@ test "Phase 10: num_to_str, 128b/Dec math, hasher/crypto builtins, abs_diff, and
                 f(&got, tc.v);
                 const exp = RocStr.fromSliceSmall(tc.s);
                 try std.testing.expectEqualSlices(u8, std.mem.asBytes(&exp), std.mem.asBytes(&got));
+            }
+        }
+        // Also verify `u64_to_str` including `maxInt(u64)` ("18446744073709551615").
+        {
+            const un_l = try store.addLocal(.{ .layout_idx = .u64 });
+            const ustr_l = try store.addLocal(.{ .layout_idx = .str });
+            const us_ret = try store.addCFStmt(.{ .ret = .{ .value = ustr_l } }, .test_fixture);
+            const us_fmt = try store.addCFStmt(.{ .assign_low_level = .{
+                .target = ustr_l,
+                .op = .u64_to_str,
+                .rc_effect = .none,
+                .args = try store.addLocalSpan(&.{un_l}),
+                .next = us_ret,
+            } }, .test_fixture);
+            const proc_ufmt = try store.addProcSpec(.{
+                .name = store.freshSyntheticSymbol(),
+                .identity = lir.LIR.ProcIdentity.forTest(144),
+                .args = try store.addLocalSpan(&.{un_l}),
+                .body = .some(us_fmt),
+                .ret_layout = .str,
+            }, .none);
+            for ([_]MachIR.NativeIsa{ .aarch64, .x86_64 }) |isa| {
+                var uc = try EmitPipeline.compileLirProcWithOptions(allocator, isa, &store, &layouts, proc_ufmt, .roc_internal, .{
+                    .max_in_reg_ret_bytes = if (isa == .aarch64) 24 else 16,
+                });
+                defer uc.deinit();
+                try std.testing.expectEqual(@as(usize, 0), uc.builtin_call_patches.len);
+            }
+            if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag == .macos) {
+                const builtins_mod = @import("builtins");
+                var uc_compiled = try EmitPipeline.compileLirProcWithOptions(allocator, .aarch64, &store, &layouts, proc_ufmt, .roc_internal, .{
+                    .max_in_reg_ret_bytes = 16,
+                });
+                defer uc_compiled.deinit();
+                var uc_exec = try dev.ExecutableMemory.init(uc_compiled.code);
+                defer uc_exec.deinit();
+                const RocStr = builtins_mod.str.RocStr;
+                const UFnPtr = *const fn (*RocStr, u64) callconv(.c) void;
+                const uf: UFnPtr = @ptrCast(@alignCast(uc_exec.entryPtr()));
+                const ucases = [_]struct { v: u64, s: []const u8 }{
+                    .{ .v = 0, .s = "0" },
+                    .{ .v = 9, .s = "9" },
+                    .{ .v = 10, .s = "10" },
+                    .{ .v = 99, .s = "99" },
+                    .{ .v = 100, .s = "100" },
+                    .{ .v = 999999, .s = "999999" },
+                    .{ .v = 1000000, .s = "1000000" },
+                    .{ .v = std.math.maxInt(u64), .s = "18446744073709551615" },
+                };
+                for (ucases) |tc| {
+                    var got: RocStr = undefined;
+                    uf(&got, tc.v);
+                    const exp = RocStr.fromSliceSmall(tc.s);
+                    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&exp), std.mem.asBytes(&got));
+                }
             }
         }
 
