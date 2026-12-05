@@ -57053,6 +57053,11 @@ const BodyContext = struct {
             .specialization_interface, .interface_summary_input => return .{ .checked = substitution },
         }
         if (!moduleBytesEqual(substitution.view.key.bytes, self.view.key.bytes)) return .{ .checked = substitution };
+        // Closed checked types mention no variable of this body, so a fresh
+        // context of this module instantiates them exactly.
+        for (substitution.tys) |ty| {
+            if (!try self.checkedTypeIsClosed(ty)) break;
+        } else return .{ .checked = substitution };
         const recorded = try self.builder.evidence_arena.allocator().create(RecordedTargetSubstitution);
         recorded.* = .{ .live = .{
             .graph = self.graph,
