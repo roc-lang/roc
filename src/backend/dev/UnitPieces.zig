@@ -310,10 +310,15 @@ pub fn decode(allocator: Allocator, bytes: []const u8) ReadError!Pieces {
         const source_name = try sa.dupe(u8, try reader.str());
         const lines = try sa.alloc(CodeExcerpt.LineEntry, try reader.boundedCount(24));
         for (lines) |*line| {
+            const offset = try reader.word();
+            const line_loc = try readLoc(&reader, source_files.len);
+            const start = try reader.word();
+            const end = try reader.word();
+            if (start > end) return error.MalformedPieces;
             line.* = .{
-                .offset = try reader.word(),
-                .loc = try readLoc(&reader, source_files.len),
-                .region = base.Region.from_raw_offsets(try reader.word(), try reader.word()),
+                .offset = offset,
+                .loc = line_loc,
+                .region = base.Region.from_raw_offsets(start, end),
             };
         }
         const failure_sites = try sa.alloc(CodeExcerpt.FailureSite, try reader.boundedCount(5));
@@ -685,4 +690,44 @@ test "pieces decode rejects huge section counts before allocating" {
     std.mem.writeInt(u32, malformed[8..12], 0, .little); // erased_capture_prefix
     std.mem.writeInt(u32, malformed[12..16], std.math.maxInt(u32), .little); // bogus source_files count
     try std.testing.expectError(error.MalformedPieces, decode(allocator, &malformed));
+}
+
+test "pieces decode rejects inverted line region offsets" {
+    const allocator = std.testing.allocator;
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(allocator);
+    try bytes.appendSlice(allocator, magic);
+    var word_buf: [4]u8 = undefined;
+    const appendWord = struct {
+        fn call(alloc: std.mem.Allocator, list: *std.ArrayList(u8), buf: *[4]u8, v: u32) !void {
+            std.mem.writeInt(u32, buf, v, .little);
+            try list.appendSlice(alloc, buf);
+        }
+    }.call;
+    try appendWord(allocator, &bytes, &word_buf, format_version);
+    try appendWord(allocator, &bytes, &word_buf, 0); // erased_capture_prefix
+    try appendWord(allocator, &bytes, &word_buf, 0); // source_files len
+    try appendWord(allocator, &bytes, &word_buf, 0); // data graph nodes len
+    try appendWord(allocator, &bytes, &word_buf, 1); // excerpt_count
+    try bytes.append(allocator, 0); // kind = procedure
+    try bytes.appendSlice(allocator, &@as([32]u8, @splat(0))); // proc identity
+    try appendWord(allocator, &bytes, &word_buf, 0); // code len
+    try appendWord(allocator, &bytes, &word_buf, 0); // entry
+    try appendWord(allocator, &bytes, &word_buf, 0); // frame
+    try appendWord(allocator, &bytes, &word_buf, 0); // refs len
+    try appendWord(allocator, &bytes, &word_buf, 0); // symbolic_refs len
+    // excerpt loc (file=none, line=0, col=0)
+    try appendWord(allocator, &bytes, &word_buf, std.math.maxInt(u32));
+    try appendWord(allocator, &bytes, &word_buf, 0);
+    try appendWord(allocator, &bytes, &word_buf, 0);
+    try appendWord(allocator, &bytes, &word_buf, 0); // source_name len
+    try appendWord(allocator, &bytes, &word_buf, 1); // lines len
+    try appendWord(allocator, &bytes, &word_buf, 0); // line offset
+    // line loc (file=none, line=0, col=0)
+    try appendWord(allocator, &bytes, &word_buf, std.math.maxInt(u32));
+    try appendWord(allocator, &bytes, &word_buf, 0);
+    try appendWord(allocator, &bytes, &word_buf, 0);
+    try appendWord(allocator, &bytes, &word_buf, 20); // region start > end!
+    try appendWord(allocator, &bytes, &word_buf, 10); // region end
+    try std.testing.expectError(error.MalformedPieces, decode(allocator, bytes.items));
 }
