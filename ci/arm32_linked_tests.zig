@@ -1,30 +1,35 @@
 //! Run small Roc programs that the arm32 dev backend compiled, under qemu.
 //!
 //! Each case is a Roc expression or module. The tool checks it and lowers it
-//! for a 4-byte word with the eval helpers, inspect-wrapped so its main
-//! procedure returns a `Str`, compiles that to an arm32 object through
-//! `ObjectFileCompiler` for `arm32musl`, links the object with a C host and
-//! the arm32 builtins object through `zig cc -target arm-linux-musleabihf`,
-//! runs the executable under `qemu-arm-static`, and compares what it prints
-//! with the case's expected text.
+//! for a 4-byte word with the eval helpers, once with each specialization
+//! strategy (lambda-set specialization, and Boxy, which `roc build --opt=dev`
+//! uses), inspect-wrapped so its main procedure returns a `Str`. It compiles
+//! that to an arm32 object through `ObjectFileCompiler` for `arm32musl`,
+//! links the object with a C host, the arm32 builtins object and the arm32
+//! Boxy runtime object (the `roc_desc_*` entry points a Boxy program calls)
+//! through `zig cc -target arm-linux-musleabihf`, runs the executable under
+//! `qemu-arm-static -cpu cortex-a9`, on the arm32 CPU floor, and compares
+//! what it prints with the case's expected text.
 //!
 //! The cases cover what a 4-byte word changes: list and string fields,
 //! lengths and copies, small and big strings, three-word arguments and
 //! results, heap pointers, integer arithmetic, compares and conversions at
 //! each width, 64-bit and 128-bit values, switches on wide conditions, and
-//! tail calls.
+//! tail calls, and closures that capture values, which Boxy may build in the
+//! frame of the procedure that packs them.
 //!
 //!     zig build run-check-arm32-linked
 //!
-//! Usage: arm32-linked-tests <zig executable> <arm32 builtins object> <work directory> [filter]
+//! Usage: arm32-linked-tests <zig executable> <arm32 builtins object> <arm32 Boxy runtime object> <work directory> [filter]
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const eval = @import("eval");
 const backend = @import("backend");
+const base = @import("base");
 
-const usage = "usage: arm32-linked-tests <zig executable> <arm32 builtins object> <work directory> [filter]";
+const usage = "usage: arm32-linked-tests <zig executable> <arm32 builtins object> <arm32 Boxy runtime object> <work directory> [filter]";
 
 const Case = struct {
     name: []const u8,
@@ -82,6 +87,11 @@ const cases = [_]Case{
     .{ .name = "List.get", .source = "(List.get([10.U32, 20, 30], 1), List.get([10.U32], 5))", .expected = "(Ok(20), Err(OutOfBounds))" },
     // Records, tags, boxes and closures.
     .{ .name = "a record of mixed widths", .source = "{ a: 1.U8, b: 5_000_000_000.U64, c: \"s\" }", .expected = "{ a: 1, b: 5000000000, c: \"s\" }" },
+    // A closure that captures a value: Boxy builds a callable that never
+    // outlives its call in the frame of the procedure that packs it, and
+    // marks its refcount word with the 4-byte frame marker.
+    .{ .name = "a closure captures a U64", .source = "{ n = 5_000_000_000.U64\n List.map([1.U64, 2], |x| x + n) }", .expected = "[5000000001, 5000000002]" },
+    .{ .name = "a closure captures a string", .source = "{ suffix = Str.repeat(\"!\", 13)\n List.map([\"a\", \"b\"], |s| Str.concat(s, suffix)) }", .expected = "[\"a!!!!!!!!!!!!!\", \"b!!!!!!!!!!!!!\"]" },
     .{ .name = "a box", .source = "Box.unbox(Box.box(5_000_000_000.U64))", .expected = "5000000000" },
     .{
         .name = "a closure capturing a string and a U64",
@@ -225,6 +235,7 @@ pub fn main(init: std.process.Init) !void {
 const Paths = struct {
     zig_exe: []const u8,
     builtins_obj: []const u8,
+    boxy_runtime_obj: []const u8,
     work_dir: []const u8,
     host_c: []const u8,
 };
@@ -235,6 +246,7 @@ fn run(gpa: Allocator, io: Io, init: std.process.Init, report: Report) !void {
     _ = args.next();
     const zig_exe = args.next() orelse return report.fail(usage, .{});
     const builtins_obj = args.next() orelse return report.fail(usage, .{});
+    const boxy_runtime_obj = args.next() orelse return report.fail(usage, .{});
     const work_dir = args.next() orelse return report.fail(usage, .{});
     const filter = args.next();
     if (args.next()) |extra| return report.fail("unexpected argument `{s}`\n" ++ usage, .{extra});
@@ -245,17 +257,19 @@ fn run(gpa: Allocator, io: Io, init: std.process.Init, report: Report) !void {
     try cwd.createDirPath(io, work_dir);
     const host_path = try std.fs.path.join(gpa, &.{ work_dir, "host.c" });
     try cwd.writeFile(io, .{ .sub_path = host_path, .data = host_c });
-    const paths: Paths = .{ .zig_exe = zig_exe, .builtins_obj = builtins_obj, .work_dir = work_dir, .host_c = host_path };
+    const paths: Paths = .{ .zig_exe = zig_exe, .builtins_obj = builtins_obj, .boxy_runtime_obj = boxy_runtime_obj, .work_dir = work_dir, .host_c = host_path };
 
     var ran: usize = 0;
     var failed: usize = 0;
     for (cases, 0..) |case, index| {
         if (filter) |wanted| if (std.mem.find(u8, case.name, wanted) == null) continue;
-        ran += 1;
-        runCase(gpa, io, paths, case, index, report) catch |err| switch (err) {
-            error.Reported => failed += 1,
-            else => return err,
-        };
+        for ([_]base.SpecializationStrategy{ .lss, .boxy }) |strategy| {
+            ran += 1;
+            runCase(gpa, io, paths, case, index, strategy, report) catch |err| switch (err) {
+                error.Reported => failed += 1,
+                else => return err,
+            };
+        }
     }
     if (failed != 0) return report.fail("arm32 linked tests: {d} of {d} failed", .{ failed, ran });
     try report.writer.print("arm32 linked tests: {d} passed\n", .{ran});
@@ -270,32 +284,35 @@ fn requireQemu(gpa: Allocator, io: Io, report: Report) !void {
     if (result.term != .exited or result.term.exited != 0) return report.fail("qemu-arm-static --version failed:\n{s}", .{result.stderr});
 }
 
-fn runCase(gpa: Allocator, io: Io, paths: Paths, case: Case, index: usize, report: Report) !void {
-    const object = compileCase(gpa, io, case) catch |err| return report.fail("FAIL {s}: compiling failed: {s}", .{ case.name, @errorName(err) });
+fn runCase(gpa: Allocator, io: Io, paths: Paths, case: Case, index: usize, strategy: base.SpecializationStrategy, report: Report) !void {
+    const label = try std.fmt.allocPrint(gpa, "{s} [{t}]", .{ case.name, strategy });
+    const object = compileCase(gpa, io, case, strategy) catch |err| return report.fail("FAIL {s}: compiling failed: {s}", .{ label, @errorName(err) });
 
     const cwd = Io.Dir.cwd();
-    const obj_path = try std.fmt.allocPrint(gpa, "{s}/case{d}.o", .{ paths.work_dir, index });
-    const exe_path = try std.fmt.allocPrint(gpa, "{s}/case{d}", .{ paths.work_dir, index });
+    const obj_path = try std.fmt.allocPrint(gpa, "{s}/case{d}-{t}.o", .{ paths.work_dir, index, strategy });
+    const exe_path = try std.fmt.allocPrint(gpa, "{s}/case{d}-{t}", .{ paths.work_dir, index, strategy });
     try cwd.writeFile(io, .{ .sub_path = obj_path, .data = object });
 
     const link = try std.process.run(gpa, io, .{
-        .argv = &.{ paths.zig_exe, "cc", "-target", "arm-linux-musleabihf", "-static", paths.host_c, obj_path, paths.builtins_obj, "-o", exe_path },
+        .argv = &.{ paths.zig_exe, "cc", "-target", "arm-linux-musleabihf", "-static", paths.host_c, obj_path, paths.builtins_obj, paths.boxy_runtime_obj, "-o", exe_path },
     });
-    if (link.term != .exited or link.term.exited != 0) return report.fail("FAIL {s}: linking failed:\n{s}", .{ case.name, link.stderr });
+    if (link.term != .exited or link.term.exited != 0) return report.fail("FAIL {s}: linking failed:\n{s}", .{ label, link.stderr });
 
-    const result = try std.process.run(gpa, io, .{ .argv = &.{ "qemu-arm-static", exe_path } });
+    // cortex-a9 sits on the arm32 CPU floor (`CpuLevel`): an instruction
+    // above it, such as an integer divide or VFPv4, raises SIGILL.
+    const result = try std.process.run(gpa, io, .{ .argv = &.{ "qemu-arm-static", "-cpu", "cortex-a9", exe_path } });
     if (result.term != .exited or result.term.exited != 0) {
-        return report.fail("FAIL {s}: the program ended with {any}:\n{s}", .{ case.name, result.term, result.stderr });
+        return report.fail("FAIL {s}: the program ended with {any}:\n{s}", .{ label, result.term, result.stderr });
     }
     if (!std.mem.eql(u8, result.stdout, case.expected)) {
-        return report.fail("FAIL {s}:\n  expected: {s}\n  printed:  {s}", .{ case.name, case.expected, result.stdout });
+        return report.fail("FAIL {s}:\n  expected: {s}\n  printed:  {s}", .{ label, case.expected, result.stdout });
     }
 }
 
 /// The case as an arm32 object whose global `roc_linked_case` returns the
 /// inspected result through the C ABI.
-fn compileCase(gpa: Allocator, io: Io, case: Case) ![]const u8 {
-    var program = try eval.Inspected.compileInspectedProgramForTarget(gpa, io, case.kind, case.source, &.{}, .u32);
+fn compileCase(gpa: Allocator, io: Io, case: Case, strategy: base.SpecializationStrategy) ![]const u8 {
+    var program = try eval.Inspected.compileInspectedProgramForTargetWithBuiltin(gpa, io, case.kind, case.source, &.{}, .u32, null, null, strategy);
     defer program.deinit(gpa);
     const view = &program.lowered.view;
     const main_proc = program.lowered.mainProc();
