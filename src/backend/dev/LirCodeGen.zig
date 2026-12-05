@@ -19687,10 +19687,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 if (!proc_arena.takes_caller_arena and proc_arena.mark_count > 0) {
                     const arena_struct_slot = self.codegen.allocStackSlot(32);
                     try self.zeroStackArea(arena_struct_slot, 32);
-                    const ptr_slot = self.codegen.allocStackSlot(8);
+                    const ptr_slot = self.codegen.allocStackSlot(target_ptr_size);
                     const tmp = try self.allocTempGeneral();
                     try self.emitLeaStack(tmp, arena_struct_slot);
-                    try self.emitStore(.w64, frame_ptr, ptr_slot, tmp);
+                    try self.emitStore(widths.word_width, frame_ptr, ptr_slot, tmp);
                     self.codegen.freeGeneral(tmp);
                     self.arena_ptr_slot = ptr_slot;
                 }
@@ -28022,7 +28022,7 @@ test "Stage 2B.1b: float SIMD splat, with_lane, and get_lane spill under Windows
     }, .none);
 
     // Cross-compile with Windows x64 Dev backend (6 volatile XMM regs) for both `.default` and `.v1`.
-    const WinLirCodeGen = LirCodeGenMod.LirCodeGen(.x86_64_windows);
+    const WinLirCodeGen = LirCodeGen(.x86_64_windows);
     for ([_]roc_target_mod.CpuLevel{ .default, .v1 }) |cpu_level| {
         var win_cg = try WinLirCodeGen.init(allocator, &store, &test_state.layout_store, .{}, cpu_level);
         defer win_cg.deinit();

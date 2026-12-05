@@ -4730,6 +4730,7 @@ pub const MonoLlvmCodeGen = struct {
         // SIMD operations
         .simd_load_16_unchecked = .inline_only,
         .simd_store_16_unchecked = .runtime_call,
+        .simd_store_16_in_place_unchecked = .inline_only,
         .simd_append_16 = .runtime_call,
         .simd_splat = .inline_only,
         .simd_get_lane_unchecked = .inline_only,
@@ -4783,6 +4784,13 @@ pub const MonoLlvmCodeGen = struct {
         .simd_sum_lanes_wrap = .inline_only,
         .simd_clmul_lo = .inline_only,
         .simd_clmul_hi = .inline_only,
+        .simd_fadd = .inline_only,
+        .simd_fsub = .inline_only,
+        .simd_fmul = .inline_only,
+        .simd_fdiv = .inline_only,
+        .simd_fneg = .inline_only,
+        .simd_fabs = .inline_only,
+        .simd_fsqrt = .inline_only,
 
         // Numeric parsing
         .u8_from_str = .runtime_call,

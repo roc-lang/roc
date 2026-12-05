@@ -715,9 +715,7 @@ fn evalProc(
     return error.StepLimitExceeded;
 }
 
-// ---------------------------------------------------------------------------
 // Loop description, LIR builder, and plan forger
-// ---------------------------------------------------------------------------
 //
 // Every loop in this file's fuzzer and hand-built negative tests is described
 // by a `LoopSpec` and lowered by `buildLoop`. Building the same spec twice
@@ -1493,9 +1491,7 @@ fn forgePlan(allocator: Allocator, b: *const BuiltLoop, can_rewrite_now: bool) A
     return .{ .candidates = candidates };
 }
 
-// ---------------------------------------------------------------------------
 // Program execution helpers
-// ---------------------------------------------------------------------------
 
 /// Concrete inputs for one execution of a built loop procedure.
 const ProgramData = struct {
@@ -1584,9 +1580,7 @@ fn expectRefcountsBalanced(b: *const BuiltLoop, out: *const RunOutcome, xs_rc: u
     }
 }
 
-// ---------------------------------------------------------------------------
 // Random spec generation: a legal stream and an adversarial stream
-// ---------------------------------------------------------------------------
 
 /// One deliberately illegal or borderline feature injected into a generated loop.
 const Variant = enum {
@@ -1849,9 +1843,7 @@ fn randomSpec(rng: std.Random, friendly: bool, variant: ?Variant) LoopSpec {
     return spec;
 }
 
-// ---------------------------------------------------------------------------
 // Differential fuzzer
-// ---------------------------------------------------------------------------
 
 /// Regression switch for a miscompile fixed after commit 3e63e7763f; keep it
 /// `false`.
@@ -2588,9 +2580,7 @@ test "adversarial P1 (re-review): outer-loop backedge kill is rejected while cle
     }
 }
 
-// ---------------------------------------------------------------------------
 // Hand-built negative tests: one illegal loop per legality rule
-// ---------------------------------------------------------------------------
 //
 // The random fuzzer above only finds an over-accepting planner when its
 // adversarial stream happens to hit the right shape. These tests pin each
