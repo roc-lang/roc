@@ -63,6 +63,24 @@ pub const NominalDef = struct {
     is_root: bool,
     type_param_count: u8,
     kind: NominalKind,
+    is_recursive: bool = false,
+    has_is_eq: bool = false,
+    has_to_hash: bool = false,
+    has_encoder: bool = false,
+    has_parser: bool = false,
+    has_to_inspect: bool = false,
+};
+
+pub const RecordType = struct {
+    fields: FieldRange,
+    open: bool = false,
+    rest_var: ?u8 = null,
+};
+
+pub const TagUnionType = struct {
+    tags: TagRange,
+    open: bool = false,
+    rest_var: ?u8 = null,
 };
 
 pub const TypeTerm = union(enum) {
@@ -92,11 +110,11 @@ pub const TypeTerm = union(enum) {
     set: TypeId,
 
     // Structural composites
-    record: FieldRange,
+    record: RecordType,
     tuple: TypeRange,
-    tag_union: struct { tags: TagRange, open: bool },
+    tag_union: TagUnionType,
 
-    // Module-local nominal types (optionally generic)
+    // Module-local nominal types (optionally generic or recursive)
     nominal: struct { def: NominalId, type_args: TypeRange },
 
     // Function types
@@ -261,6 +279,10 @@ pub const TypeTable = struct {
         return self.nominal_defs.items[@backingInt(id)];
     }
 
+    pub fn nominalDefMut(self: *TypeTable, id: NominalId) *NominalDef {
+        return &self.nominal_defs.items[@backingInt(id)];
+    }
+
     pub fn fieldsOf(self: *const TypeTable, range: FieldRange) []const RecordField {
         return self.fields.items[range.start .. range.start + range.len];
     }
@@ -336,7 +358,15 @@ pub const TypeTable = struct {
     }
 
     pub fn makeRecord(self: *TypeTable, raw_fields: []const RecordField) std.mem.Allocator.Error!TypeId {
-        if (raw_fields.len == 0) return self.empty_record_id;
+        return self.makeRecordWithOpen(raw_fields, false, null);
+    }
+
+    pub fn makeOpenRecord(self: *TypeTable, raw_fields: []const RecordField, rest_var: ?u8) std.mem.Allocator.Error!TypeId {
+        return self.makeRecordWithOpen(raw_fields, true, rest_var);
+    }
+
+    pub fn makeRecordWithOpen(self: *TypeTable, raw_fields: []const RecordField, open: bool, rest_var: ?u8) std.mem.Allocator.Error!TypeId {
+        if (raw_fields.len == 0 and !open) return self.empty_record_id;
         std.debug.assert(raw_fields.len <= max_record_fields);
         var sorted: [max_record_fields]RecordField = undefined;
         @memcpy(sorted[0..raw_fields.len], raw_fields);
@@ -344,15 +374,19 @@ pub const TypeTable = struct {
         sortFields(slice);
 
         for (self.terms.items, 0..) |term, i| {
-            if (term == .record) {
-                if (fieldsEql(self.fieldsOf(term.record), slice)) return @fromBackingInt(@intCast(i));
+            if (term == .record and term.record.open == open and term.record.rest_var == rest_var) {
+                if (fieldsEql(self.fieldsOf(term.record.fields), slice)) return @fromBackingInt(@intCast(i));
             }
         }
         const range = try self.appendFields(slice);
-        return self.appendTerm(.{ .record = range });
+        return self.appendTerm(.{ .record = .{ .fields = range, .open = open, .rest_var = rest_var } });
     }
 
     pub fn makeTagUnion(self: *TypeTable, raw_tags: []const TagVariant, open: bool) std.mem.Allocator.Error!TypeId {
+        return self.makeTagUnionWithRest(raw_tags, open, null);
+    }
+
+    pub fn makeTagUnionWithRest(self: *TypeTable, raw_tags: []const TagVariant, open: bool, rest_var: ?u8) std.mem.Allocator.Error!TypeId {
         std.debug.assert(raw_tags.len > 0 and raw_tags.len <= max_tag_variants);
         var sorted: [max_tag_variants]TagVariant = undefined;
         @memcpy(sorted[0..raw_tags.len], raw_tags);
@@ -360,12 +394,12 @@ pub const TypeTable = struct {
         sortTags(slice);
 
         for (self.terms.items, 0..) |term, i| {
-            if (term == .tag_union and term.tag_union.open == open) {
+            if (term == .tag_union and term.tag_union.open == open and term.tag_union.rest_var == rest_var) {
                 if (self.tagsEql(self.tagsOf(term.tag_union.tags), slice)) return @fromBackingInt(@intCast(i));
             }
         }
         const range = try self.appendTags(slice);
-        return self.appendTerm(.{ .tag_union = .{ .tags = range, .open = open } });
+        return self.appendTerm(.{ .tag_union = .{ .tags = range, .open = open, .rest_var = rest_var } });
     }
 
     pub fn makeNominal(self: *TypeTable, def: NominalId, type_args: []const TypeId) std.mem.Allocator.Error!TypeId {
@@ -416,8 +450,8 @@ pub const TypeTable = struct {
                 for (self.typesOf(r)) |t| if (self.containsEffectfulFunc(t)) return true;
                 return false;
             },
-            .record => |r| {
-                for (self.fieldsOf(r)) |f| if (self.containsEffectfulFunc(f.typ)) return true;
+            .record => |rec| {
+                for (self.fieldsOf(rec.fields)) |f| if (self.containsEffectfulFunc(f.typ)) return true;
                 return false;
             },
             .tag_union => |tu| {
@@ -457,13 +491,13 @@ pub const TypeTable = struct {
                 for (self.typesOf(r)) |t| mask |= self.collectTypeVars(t);
                 break :blk mask;
             },
-            .record => |r| blk: {
-                var mask: u8 = 0;
-                for (self.fieldsOf(r)) |f| mask |= self.collectTypeVars(f.typ);
+            .record => |rec| blk: {
+                var mask: u8 = if (rec.rest_var) |rv| (@as(u8, 1) << @intCast(rv)) else 0;
+                for (self.fieldsOf(rec.fields)) |f| mask |= self.collectTypeVars(f.typ);
                 break :blk mask;
             },
             .tag_union => |tu| blk: {
-                var mask: u8 = 0;
+                var mask: u8 = if (tu.rest_var) |rv| (@as(u8, 1) << @intCast(rv)) else 0;
                 for (self.tagsOf(tu.tags)) |tag| {
                     for (self.typesOf(tag.payloads)) |p| mask |= self.collectTypeVars(p);
                 }
@@ -482,14 +516,51 @@ pub const TypeTable = struct {
         };
     }
 
+    /// Whether `id` contains an open record or open tag union row anywhere inside.
+    pub fn containsOpenRow(self: *const TypeTable, id: TypeId) bool {
+        return switch (self.get(id)) {
+            .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .empty_record, .type_var => false,
+            .list => |t| self.containsOpenRow(t),
+            .box_type => |t| self.containsOpenRow(t),
+            .set => |t| self.containsOpenRow(t),
+            .try_type => |tr| self.containsOpenRow(tr.ok) or self.containsOpenRow(tr.err),
+            .dict => |d| self.containsOpenRow(d.key) or self.containsOpenRow(d.value),
+            .tuple => |r| {
+                for (self.typesOf(r)) |t| if (self.containsOpenRow(t)) return true;
+                return false;
+            },
+            .record => |rec| {
+                if (rec.open) return true;
+                for (self.fieldsOf(rec.fields)) |f| if (self.containsOpenRow(f.typ)) return true;
+                return false;
+            },
+            .tag_union => |tu| {
+                if (tu.open) return true;
+                for (self.tagsOf(tu.tags)) |tag| {
+                    for (self.typesOf(tag.payloads)) |p| if (self.containsOpenRow(p)) return true;
+                }
+                return false;
+            },
+            .nominal => |n| {
+                for (self.typesOf(n.type_args)) |a| if (self.containsOpenRow(a)) return true;
+                return false;
+            },
+            .func => |f| {
+                for (self.typesOf(f.params)) |p| if (self.containsOpenRow(p)) return true;
+                return self.containsOpenRow(f.result);
+            },
+        };
+    }
+
     /// Whether a value of `id` can be destructured unconditionally in a pattern
     /// (parameter pattern, let destructure, single-arm match).
     pub fn isDestructurable(self: *const TypeTable, id: TypeId) bool {
         return switch (self.get(id)) {
             .empty_record => true,
             .tuple => true,
-            .record => |r| blk: {
-                const flds = self.fieldsOf(r);
+            .record => |rec| blk: {
+                if (rec.open) break :blk false;
+                const flds = self.fieldsOf(rec.fields);
                 if (flds.len == 0) break :blk false;
                 for (flds) |f| {
                     if (f.optional) break :blk false;
@@ -504,20 +575,206 @@ pub const TypeTable = struct {
         };
     }
 
+    /// Whether `id` supports `==` and `!=` without extra `where` clauses.
+    pub fn isEq(self: *const TypeTable, id: TypeId) bool {
+        return self.isEqInner(id, 12);
+    }
+
+    fn isEqInner(self: *const TypeTable, id: TypeId, depth: u8) bool {
+        if (depth == 0) return false;
+        return switch (self.get(id)) {
+            .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .dec, .empty_record => true,
+            .f32, .f64, .box_type, .func, .type_var => false,
+            .list => |elem| self.isEqInner(elem, depth - 1),
+            .try_type => |tr| self.isEqInner(tr.ok, depth - 1) and self.isEqInner(tr.err, depth - 1),
+            .dict => |d| self.isHashableEqInner(d.key, depth - 1) and self.isEqInner(d.value, depth - 1),
+            .set => |elem| self.isHashableEqInner(elem, depth - 1),
+            .tuple => |r| blk: {
+                for (self.typesOf(r)) |t| if (!self.isEqInner(t, depth - 1)) break :blk false;
+                break :blk true;
+            },
+            .record => |rec| blk: {
+                if (rec.open) break :blk false;
+                for (self.fieldsOf(rec.fields)) |f| {
+                    if (f.optional) break :blk false;
+                    if (!self.isEqInner(f.typ, depth - 1)) break :blk false;
+                }
+                break :blk true;
+            },
+            .tag_union => |tu| blk: {
+                if (tu.open) break :blk false;
+                for (self.tagsOf(tu.tags)) |tag| {
+                    for (self.typesOf(tag.payloads)) |p| {
+                        if (!self.isEqInner(p, depth - 1)) break :blk false;
+                    }
+                }
+                break :blk true;
+            },
+            .nominal => |n| blk: {
+                const def = self.nominalDef(n.def);
+                if (!def.has_is_eq) break :blk false;
+                for (self.typesOf(n.type_args)) |a| {
+                    if (!self.isEqInner(a, depth - 1)) break :blk false;
+                }
+                break :blk true;
+            },
+        };
+    }
+
     /// Whether `id` satisfies `is_eq` and `to_hash` (required by `Dict` keys
     /// and `Set` elements).
     pub fn isHashableEq(self: *const TypeTable, id: TypeId) bool {
+        return self.isHashableEqInner(id, 12);
+    }
+
+    fn isHashableEqInner(self: *const TypeTable, id: TypeId, depth: u8) bool {
+        if (depth == 0) return false;
         return switch (self.get(id)) {
-            .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .dec => true,
-            .list => |elem| self.isHashableEq(elem),
-            .try_type => |tr| self.isHashableEq(tr.ok) and self.isHashableEq(tr.err),
+            .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .dec, .empty_record => true,
+            .f32, .f64, .box_type, .func, .type_var => false,
+            .list => |elem| self.isHashableEqInner(elem, depth - 1),
+            .try_type => |tr| self.isHashableEqInner(tr.ok, depth - 1) and self.isHashableEqInner(tr.err, depth - 1),
+            .dict => |d| self.isHashableEqInner(d.key, depth - 1) and self.isHashableEqInner(d.value, depth - 1),
+            .set => |elem| self.isHashableEqInner(elem, depth - 1),
+            .tuple => |r| blk: {
+                for (self.typesOf(r)) |t| if (!self.isHashableEqInner(t, depth - 1)) break :blk false;
+                break :blk true;
+            },
+            .record => |rec| blk: {
+                if (rec.open) break :blk false;
+                for (self.fieldsOf(rec.fields)) |f| {
+                    if (f.optional) break :blk false;
+                    if (!self.isHashableEqInner(f.typ, depth - 1)) break :blk false;
+                }
+                break :blk true;
+            },
+            .tag_union => |tu| blk: {
+                if (tu.open) break :blk false;
+                for (self.tagsOf(tu.tags)) |tag| {
+                    for (self.typesOf(tag.payloads)) |p| {
+                        if (!self.isHashableEqInner(p, depth - 1)) break :blk false;
+                    }
+                }
+                break :blk true;
+            },
+            .nominal => |n| blk: {
+                const def = self.nominalDef(n.def);
+                if (!def.has_is_eq or !def.has_to_hash) break :blk false;
+                for (self.typesOf(n.type_args)) |a| {
+                    if (!self.isHashableEqInner(a, depth - 1)) break :blk false;
+                }
+                break :blk true;
+            },
+        };
+    }
+
+    /// Whether `id` has a public `to_str : T -> Str` method.
+    pub fn hasToStr(self: *const TypeTable, id: TypeId) bool {
+        return switch (self.get(id)) {
+            .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec => true,
             else => false,
         };
     }
 
-    /// Whether `id` supports `==` without extra `where` clauses.
-    pub fn isEq(self: *const TypeTable, id: TypeId) bool {
-        return self.isHashableEq(id);
+    /// Whether `id` has a public `to_inspect : T -> Str` method (usable with
+    /// `where [a.to_inspect : a -> Str]`).
+    pub fn hasToInspect(self: *const TypeTable, id: TypeId) bool {
+        return switch (self.get(id)) {
+            .dict, .set => true,
+            .nominal => |n| self.nominalDef(n.def).has_to_inspect,
+            else => false,
+        };
+    }
+
+    /// Whether `id` can serve as a string-rendered `Dict` key for `Json`.
+    pub fn isJsonDictKey(self: *const TypeTable, id: TypeId) bool {
+        return switch (self.get(id)) {
+            .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .dec => true,
+            .tag_union => |tu| blk: {
+                if (tu.open) break :blk false;
+                for (self.tagsOf(tu.tags)) |tag| {
+                    if (tag.payloads.len > 0) break :blk false;
+                }
+                break :blk true;
+            },
+            else => false,
+        };
+    }
+
+    /// Whether `id` supports `Json.to_str` (`Encodable([])`, i.e. infallible).
+    pub fn isJsonEncodable(self: *const TypeTable, id: TypeId) bool {
+        return self.isJsonCodecInner(id, true, 12);
+    }
+
+    /// Whether `id` supports `Json.parse` (`Parseable([InvalidJson(Str)])`).
+    pub fn isJsonParseable(self: *const TypeTable, id: TypeId) bool {
+        return self.isJsonCodecInner(id, false, 12);
+    }
+
+    fn isJsonCodecInner(self: *const TypeTable, id: TypeId, is_encode: bool, depth: u8) bool {
+        if (depth == 0) return false;
+        return switch (self.get(id)) {
+            .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .dec, .empty_record => true,
+            .f32, .f64, .func, .type_var => false,
+            .list => |e| self.isJsonCodecInner(e, is_encode, depth - 1),
+            .box_type => |e| self.isJsonCodecInner(e, is_encode, depth - 1),
+            .set => |e| self.isHashableEq(e) and self.isJsonCodecInner(e, is_encode, depth - 1),
+            .try_type => |tr| self.isJsonCodecInner(tr.ok, is_encode, depth - 1) and self.isJsonCodecInner(tr.err, is_encode, depth - 1),
+            .dict => |d| self.isJsonDictKey(d.key) and self.isHashableEq(d.key) and self.isJsonCodecInner(d.value, is_encode, depth - 1),
+            .tuple => |r| blk: {
+                for (self.typesOf(r)) |t| if (!self.isJsonCodecInner(t, is_encode, depth - 1)) break :blk false;
+                break :blk true;
+            },
+            .record => |rec| blk: {
+                if (rec.open) break :blk false;
+                for (self.fieldsOf(rec.fields)) |f| {
+                    if (f.optional) break :blk false;
+                    if (!self.isJsonCodecInner(f.typ, is_encode, depth - 1)) break :blk false;
+                }
+                break :blk true;
+            },
+            .tag_union => |tu| blk: {
+                if (tu.open) break :blk false;
+                for (self.tagsOf(tu.tags)) |tag| {
+                    for (self.typesOf(tag.payloads)) |p| {
+                        if (!self.isJsonCodecInner(p, is_encode, depth - 1)) break :blk false;
+                    }
+                }
+                break :blk true;
+            },
+            .nominal => |n| blk: {
+                const def = self.nominalDef(n.def);
+                const has_flag = if (is_encode) def.has_encoder else def.has_parser;
+                if (!has_flag) break :blk false;
+                for (self.typesOf(n.type_args)) |a| {
+                    if (!self.isJsonCodecInner(a, is_encode, depth - 1)) break :blk false;
+                }
+                break :blk true;
+            },
+        };
+    }
+
+    /// Check whether a nominal body component type supports derived `is_eq` /
+    /// `to_hash` / `encoder_for` / `parser_for` (treating `type_var` as allowed).
+    pub fn componentSupportsDerivedEq(self: *const TypeTable, id: TypeId) bool {
+        return switch (self.get(id)) {
+            .type_var => true,
+            else => self.isEq(id),
+        };
+    }
+
+    pub fn componentSupportsDerivedHash(self: *const TypeTable, id: TypeId) bool {
+        return switch (self.get(id)) {
+            .type_var => true,
+            else => self.isHashableEq(id),
+        };
+    }
+
+    pub fn componentSupportsDerivedJson(self: *const TypeTable, id: TypeId) bool {
+        return switch (self.get(id)) {
+            .type_var => true,
+            else => self.isJsonEncodable(id) and self.isJsonParseable(id),
+        };
     }
 
     /// Whether every nominal type referenced inside `id` belongs to `module`
@@ -534,8 +791,8 @@ pub const TypeTable = struct {
                 for (self.typesOf(r)) |t| if (!self.isAccessibleFrom(t, module, imports_mask)) return false;
                 return true;
             },
-            .record => |r| {
-                for (self.fieldsOf(r)) |f| if (!self.isAccessibleFrom(f.typ, module, imports_mask)) return false;
+            .record => |rec| {
+                for (self.fieldsOf(rec.fields)) |f| if (!self.isAccessibleFrom(f.typ, module, imports_mask)) return false;
                 return true;
             },
             .tag_union => |tu| {
@@ -588,8 +845,8 @@ pub const TypeTable = struct {
                 }
                 break :blk true;
             },
-            .record => |r| blk: {
-                for (self.fieldsOf(r)) |f| {
+            .record => |rec| blk: {
+                for (self.fieldsOf(rec.fields)) |f| {
                     if (f.optional) continue;
                     if (!self.isInhabitedInner(f.typ, subst, ctx, depth - 1)) break :blk false;
                 }
@@ -695,8 +952,9 @@ pub const TypeTable = struct {
                 break :blk true;
             },
             .record => |pr| blk: {
-                const pf = self.fieldsOf(pr);
-                const tf = self.fieldsOf(tterm.record);
+                if (pr.open != tterm.record.open or pr.rest_var != tterm.record.rest_var) break :blk false;
+                const pf = self.fieldsOf(pr.fields);
+                const tf = self.fieldsOf(tterm.record.fields);
                 if (pf.len != tf.len) break :blk false;
                 for (pf, tf) |a, b| {
                     if (a.name.id != b.name.id or a.name.kind != b.name.kind or a.optional != b.optional) break :blk false;
@@ -705,7 +963,7 @@ pub const TypeTable = struct {
                 break :blk true;
             },
             .tag_union => |ptu| blk: {
-                if (ptu.open != tterm.tag_union.open) break :blk false;
+                if (ptu.open != tterm.tag_union.open or ptu.rest_var != tterm.tag_union.rest_var) break :blk false;
                 const pt = self.tagsOf(ptu.tags);
                 const tt = self.tagsOf(tterm.tag_union.tags);
                 if (pt.len != tt.len) break :blk false;
@@ -764,14 +1022,15 @@ pub const TypeTable = struct {
                 }
                 break :blk self.makeTuple(buf[0..len]);
             },
-            .record => |r| blk: {
+            .record => |rec| blk: {
                 var buf: [max_record_fields]RecordField = undefined;
-                const len = r.len;
+                const len = rec.fields.len;
                 for (0..len) |i| {
-                    const f = self.fields.items[r.start + i];
+                    const f = self.fields.items[rec.fields.start + i];
                     buf[i] = .{ .name = f.name, .typ = try self.substitute(f.typ, subst), .optional = f.optional };
                 }
-                break :blk self.makeRecord(buf[0..len]);
+                const next_rest: ?u8 = if (rec.rest_var) |rv| (if (subst.bindings[rv] != null) null else rv) else null;
+                break :blk self.makeRecordWithOpen(buf[0..len], rec.open, next_rest);
             },
             .tag_union => |tu| blk: {
                 var tbuf: [max_tag_variants]TagVariant = undefined;
@@ -787,7 +1046,8 @@ pub const TypeTable = struct {
                     const prange = try self.appendTypes(pbuf[0..plen]);
                     tbuf[i] = .{ .name = tag.name, .payloads = prange };
                 }
-                break :blk self.makeTagUnion(tbuf[0..len], tu.open);
+                const next_rest: ?u8 = if (tu.rest_var) |rv| (if (subst.bindings[rv] != null) null else rv) else null;
+                break :blk self.makeTagUnionWithRest(tbuf[0..len], tu.open, next_rest);
             },
             .nominal => |n| blk: {
                 var abuf: [max_type_vars]TypeId = undefined;
@@ -882,9 +1142,9 @@ pub const TypeTable = struct {
                 try self.writeTypeInner(output, allocator, d.value, true);
                 try output.appendSlice(allocator, ")");
             },
-            .record => |range| {
-                const flds = self.fieldsOf(range);
-                if (flds.len == 0) {
+            .record => |rec| {
+                const flds = self.fieldsOf(rec.fields);
+                if (flds.len == 0 and !rec.open) {
                     try output.appendSlice(allocator, "{}");
                     return;
                 }
@@ -894,6 +1154,13 @@ pub const TypeTable = struct {
                     try Symbols.writeSymbolTo(output, allocator, field.name);
                     try output.appendSlice(allocator, if (field.optional) " ?: " else " : ");
                     try self.writeTypeInner(output, allocator, field.typ, true);
+                }
+                if (rec.open) {
+                    if (flds.len > 0) try output.appendSlice(allocator, ", ");
+                    try output.appendSlice(allocator, "..");
+                    if (rec.rest_var) |rv| {
+                        try writeTypeVarTo(output, allocator, rv);
+                    }
                 }
                 try output.appendSlice(allocator, " }");
             },
@@ -922,7 +1189,12 @@ pub const TypeTable = struct {
                         try output.appendSlice(allocator, ")");
                     }
                 }
-                if (tu.open) try output.appendSlice(allocator, ", ..");
+                if (tu.open) {
+                    try output.appendSlice(allocator, ", ..");
+                    if (tu.rest_var) |rv| {
+                        try writeTypeVarTo(output, allocator, rv);
+                    }
+                }
                 try output.appendSlice(allocator, "]");
             },
             .nominal => |n| {

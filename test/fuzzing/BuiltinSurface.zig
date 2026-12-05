@@ -156,7 +156,11 @@ fn parseFunctions() Parsed {
                 pending_owner = null;
                 continue;
             }
-            continue;
+            if (indent <= owner.indent and associatedOwnerStart(trimmed) != null) {
+                pending_owner = null;
+            } else {
+                continue;
+            }
         }
 
         if (std.mem.eql(u8, trimmed, "}")) continue;

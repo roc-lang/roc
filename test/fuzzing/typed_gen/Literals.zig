@@ -78,7 +78,8 @@ pub fn writeZeroFuel(
             }
             try output.appendSlice(allocator, ")");
         },
-        .record => |range| {
+        .record => |rec| {
+            const range = rec.fields;
             try output.appendSlice(allocator, "{ ");
             for (0..range.len) |i| {
                 if (i > 0) try output.appendSlice(allocator, ", ");
@@ -145,25 +146,28 @@ pub fn writeZeroFuel(
                     try output.appendSlice(allocator, " }");
                 },
                 .tag_union => |tr| {
-                    var best_idx: ?usize = null;
-                    var best_arity: u16 = std.math.maxInt(u16);
-                    for (0..tr.len) |i| {
-                        const tag = types.tags.items[tr.start + i];
-                        var inhabited = true;
-                        for (0..tag.payloads.len) |pi| {
-                            const raw_ptyp = types.types.items[tag.payloads.start + pi];
-                            const ptyp = try types.substitute(raw_ptyp, subst);
-                            if (!types.isInhabited(ptyp, ctx)) {
-                                inhabited = false;
-                                break;
+                    const chosen_idx: usize = if (def.is_recursive) 0 else blk: {
+                        var best_idx: ?usize = null;
+                        var best_arity: u16 = std.math.maxInt(u16);
+                        for (0..tr.len) |i| {
+                            const tag = types.tags.items[tr.start + i];
+                            var inhabited = true;
+                            for (0..tag.payloads.len) |pi| {
+                                const raw_ptyp = types.types.items[tag.payloads.start + pi];
+                                const ptyp = try types.substitute(raw_ptyp, subst);
+                                if (!types.isInhabited(ptyp, ctx)) {
+                                    inhabited = false;
+                                    break;
+                                }
+                            }
+                            if (inhabited and tag.payloads.len < best_arity) {
+                                best_idx = i;
+                                best_arity = tag.payloads.len;
                             }
                         }
-                        if (inhabited and tag.payloads.len < best_arity) {
-                            best_idx = i;
-                            best_arity = tag.payloads.len;
-                        }
-                    }
-                    const tag = types.tags.items[tr.start + best_idx.?];
+                        break :blk best_idx.?;
+                    };
+                    const tag = types.tags.items[tr.start + chosen_idx];
                     try types.writeNominalNameTo(output, allocator, n.def);
                     try output.appendSlice(allocator, ".");
                     try Symbols.writeSymbolTo(output, allocator, tag.name);
@@ -200,7 +204,9 @@ pub fn writeZeroFuel(
     }
 }
 
-/// Emit a reader-driven primitive literal for any primitive `TypeTerm`.
+/// Emit a reader-driven primitive literal for any primitive `TypeTerm`,
+/// covering boundary values across all numeric widths and small-string/heap
+/// lengths + UTF-8 multibyte characters for strings.
 pub fn writePrimitiveLiteral(
     types: *const TypeTable,
     output: *std.ArrayList(u8),
@@ -210,27 +216,102 @@ pub fn writePrimitiveLiteral(
 ) std.mem.Allocator.Error!void {
     switch (types.get(typ)) {
         .bool => try output.appendSlice(allocator, if (reader.boolean()) "True" else "False"),
-        .str => {
-            try output.appendSlice(allocator, "\"");
-            try writeStringChars(output, allocator, reader, reader.intRangeAtMost(u8, 0, 6));
-            try output.appendSlice(allocator, "\"");
+        .str => try writeVariedStringLiteral(output, allocator, reader),
+        .u8 => try writeBoundaryOrSmall(output, allocator, reader, &.{ "0.U8", "1.U8", "255.U8", "127.U8" }, "U8", false),
+        .i8 => try writeBoundaryOrSmall(output, allocator, reader, &.{ "0.I8", "1.I8", "-1.I8", "-128.I8", "127.I8" }, "I8", true),
+        .u16 => try writeBoundaryOrSmall(output, allocator, reader, &.{ "0.U16", "1.U16", "65535.U16", "256.U16" }, "U16", false),
+        .i16 => try writeBoundaryOrSmall(output, allocator, reader, &.{ "0.I16", "1.I16", "-1.I16", "-32768.I16", "32767.I16" }, "I16", true),
+        .u32 => try writeBoundaryOrSmall(output, allocator, reader, &.{ "0.U32", "1.U32", "4294967295.U32", "65536.U32" }, "U32", false),
+        .i32 => try writeBoundaryOrSmall(output, allocator, reader, &.{ "0.I32", "1.I32", "-1.I32", "-2147483648.I32", "2147483647.I32" }, "I32", true),
+        .u64 => try writeBoundaryOrSmall(output, allocator, reader, &.{ "0.U64", "1.U64", "18446744073709551615.U64", "4294967296.U64" }, "U64", false),
+        .i64 => try writeBoundaryOrSmall(output, allocator, reader, &.{ "0.I64", "1.I64", "-1.I64", "-9223372036854775808.I64", "9223372036854775807.I64" }, "I64", true),
+        .u128 => try writeBoundaryOrSmall(output, allocator, reader, &.{ "0.U128", "1.U128", "340282366920938463463374607431768211455.U128", "18446744073709551616.U128" }, "U128", false),
+        .i128 => try writeBoundaryOrSmall(output, allocator, reader, &.{ "0.I128", "1.I128", "-1.I128", "-170141183460469231731687303715884105728.I128", "170141183460469231731687303715884105727.I128" }, "I128", true),
+        .f32 => {
+            const vals = [_][]const u8{ "0.0.F32", "1.0.F32", "-1.0.F32", "0.5.F32", "123.25.F32", "-42.5.F32" };
+            try output.appendSlice(allocator, vals[reader.intRangeLessThan(usize, 0, vals.len)]);
         },
-        .u8 => try output.print(allocator, "{d}.U8", .{reader.intRangeAtMost(u8, 0, 50)}),
-        .i8 => try output.print(allocator, "{d}.I8", .{reader.intRangeAtMost(i8, -25, 25)}),
-        .u16 => try output.print(allocator, "{d}.U16", .{reader.intRangeAtMost(u8, 0, 100)}),
-        .i16 => try output.print(allocator, "{d}.I16", .{reader.intRangeAtMost(i8, -50, 50)}),
-        .u32 => try output.print(allocator, "{d}.U32", .{reader.intRangeAtMost(u8, 0, 100)}),
-        .i32 => try output.print(allocator, "{d}.I32", .{reader.intRangeAtMost(i8, -50, 50)}),
-        .u64 => try output.print(allocator, "{d}.U64", .{reader.intRangeAtMost(u8, 0, 100)}),
-        .i64 => try output.print(allocator, "{d}.I64", .{reader.intRangeAtMost(i8, -50, 50)}),
-        .u128 => try output.print(allocator, "{d}.U128", .{reader.intRangeAtMost(u8, 0, 100)}),
-        .i128 => try output.print(allocator, "{d}.I128", .{reader.intRangeAtMost(i8, -50, 50)}),
-        .f32 => try output.print(allocator, "{d}.5.F32", .{reader.intRangeAtMost(u8, 0, 20)}),
-        .f64 => try output.print(allocator, "{d}.5.F64", .{reader.intRangeAtMost(u8, 0, 20)}),
-        .dec => try output.print(allocator, "{d}.25.Dec", .{reader.intRangeAtMost(u8, 0, 20)}),
+        .f64 => {
+            const vals = [_][]const u8{ "0.0.F64", "1.0.F64", "-1.0.F64", "0.5.F64", "12345.625.F64", "-987.25.F64" };
+            try output.appendSlice(allocator, vals[reader.intRangeLessThan(usize, 0, vals.len)]);
+        },
+        .dec => {
+            const vals = [_][]const u8{ "0.0.Dec", "1.0.Dec", "-1.0.Dec", "0.25.Dec", "0.000000000000000001.Dec", "123456.789.Dec", "-99999.125.Dec" };
+            try output.appendSlice(allocator, vals[reader.intRangeLessThan(usize, 0, vals.len)]);
+        },
         .empty_record => try output.appendSlice(allocator, "{}"),
         else => unreachable,
     }
+}
+
+fn writeBoundaryOrSmall(
+    output: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    reader: *FuzzReader,
+    boundaries: []const []const u8,
+    suffix: []const u8,
+    signed: bool,
+) std.mem.Allocator.Error!void {
+    if (reader.intRangeAtMost(u8, 0, 2) == 0) {
+        try output.appendSlice(allocator, boundaries[reader.intRangeLessThan(usize, 0, boundaries.len)]);
+        return;
+    }
+    if (signed) {
+        try output.print(allocator, "{d}.{s}", .{ reader.intRangeAtMost(i8, -32, 32), suffix });
+    } else {
+        try output.print(allocator, "{d}.{s}", .{ reader.intRangeAtMost(u8, 0, 64), suffix });
+    }
+}
+
+/// Emit a string literal whose byte length spans the 24-byte small-string
+/// boundary (0, 1, 8, 22, 23, 24, 25, 32, and occasionally 128..256 bytes)
+/// and occasionally includes valid UTF-8 multibyte sequences.
+pub fn writeVariedStringLiteral(
+    output: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    reader: *FuzzReader,
+) std.mem.Allocator.Error!void {
+    const target_len: usize = switch (reader.intRangeAtMost(u8, 0, 15)) {
+        0 => 0,
+        1 => 1,
+        2, 3 => 8,
+        4, 5 => 22,
+        6, 7 => 23,
+        8, 9 => 24,
+        10, 11 => 25,
+        12, 13 => 32,
+        14 => 128 + reader.intRangeAtMost(usize, 0, 64),
+        15 => 256 + reader.intRangeAtMost(usize, 0, 128),
+        else => unreachable,
+    };
+    const include_utf8 = target_len >= 4 and reader.intRangeAtMost(u8, 0, 3) == 0;
+    try output.appendSlice(allocator, "\"");
+    if (include_utf8) {
+        const multibyte = [_][]const u8{ "\xc3\xa9", "\xc3\xb1", "\xe2\x82\xac", "\xe4\xb8\xad", "\xf0\x9f\x9a\x80" };
+        var written: usize = 0;
+        const first = multibyte[reader.intRangeLessThan(usize, 0, multibyte.len)];
+        if (written + first.len <= target_len) {
+            try output.appendSlice(allocator, first);
+            written += first.len;
+        }
+        while (written < target_len) {
+            const rem = target_len - written;
+            if (rem >= 4 and reader.intRangeAtMost(u8, 0, 4) == 0) {
+                const seq = multibyte[reader.intRangeLessThan(usize, 0, multibyte.len)];
+                if (seq.len <= rem) {
+                    try output.appendSlice(allocator, seq);
+                    written += seq.len;
+                    continue;
+                }
+            }
+            const ch = reader.intRangeAtMost(u8, 'a', 'z');
+            try output.append(allocator, ch);
+            written += 1;
+        }
+    } else {
+        try writeStringChars(output, allocator, reader, target_len);
+    }
+    try output.appendSlice(allocator, "\"");
 }
 
 pub fn writeStringChars(
@@ -239,8 +320,18 @@ pub fn writeStringChars(
     reader: *FuzzReader,
     len: usize,
 ) std.mem.Allocator.Error!void {
-    for (0..len) |_| {
-        const ch = reader.intRangeAtMost(u8, 'a', 'z');
-        try output.append(allocator, ch);
+    if (len <= 32) {
+        for (0..len) |_| {
+            const ch = reader.intRangeAtMost(u8, 'a', 'z');
+            try output.append(allocator, ch);
+        }
+        return;
+    }
+    // For long strings (128..384 bytes), draw a small repeating pattern so we
+    // don't exhaust the declaration's FuzzReader window!
+    var pat: [8]u8 = undefined;
+    for (&pat) |*b| b.* = reader.intRangeAtMost(u8, 'a', 'z');
+    for (0..len) |i| {
+        try output.append(allocator, pat[i % pat.len]);
     }
 }

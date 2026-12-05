@@ -58,7 +58,8 @@ pub fn writeDestructurePattern(
             try output.appendSlice(allocator, ")");
             return next_ctx;
         },
-        .record => |range| {
+        .record => |rec| {
+            const range = rec.fields;
             var next_ctx = ctx;
             try output.appendSlice(allocator, "{ ");
             for (0..range.len) |i| {
@@ -112,6 +113,8 @@ pub fn writeDestructurePattern(
 
 /// Write a tag pattern `Tag` / `Tag(v0, v1)` (prefixed with `QualName.` when
 /// `qual_def` is non-null) and return `ctx` extended with each bound payload.
+/// When `nest_destructurable` is true, a destructurable payload (e.g. a tuple
+/// or closed required record) is nested as `Tag((a, b))` or `Tag({ r0: a })`.
 pub fn writeTagPattern(
     types: *TypeTable,
     output: *std.ArrayList(u8),
@@ -121,6 +124,20 @@ pub fn writeTagPattern(
     variant: TagVariant,
     subst: Substitution,
     ctx: ExprContext,
+) std.mem.Allocator.Error!ExprContext {
+    return writeTagPatternEx(types, output, allocator, sym_gen, qual_def, variant, subst, ctx, false);
+}
+
+pub fn writeTagPatternEx(
+    types: *TypeTable,
+    output: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    sym_gen: *SymbolGen,
+    qual_def: ?NominalId,
+    variant: TagVariant,
+    subst: Substitution,
+    ctx: ExprContext,
+    nest_destructurable: bool,
 ) std.mem.Allocator.Error!ExprContext {
     if (qual_def) |def_id| {
         try types.writeNominalNameTo(output, allocator, def_id);
@@ -136,11 +153,50 @@ pub fn writeTagPattern(
             if (i > 0) try output.appendSlice(allocator, ", ");
             const raw_ptyp = types.types.items[variant.payloads.start + i];
             const ptyp = try types.substitute(raw_ptyp, subst);
-            const sym = sym_gen.fresh(.value);
-            try writeBindingSymbol(types, output, allocator, sym, ptyp);
-            next_ctx = next_ctx.extend(sym, ptyp);
+            if (nest_destructurable and canNestPattern(types, ptyp)) {
+                next_ctx = try writeDestructurePattern(types, output, allocator, sym_gen, ptyp, next_ctx);
+            } else {
+                const sym = sym_gen.fresh(.value);
+                try writeBindingSymbol(types, output, allocator, sym, ptyp);
+                next_ctx = next_ctx.extend(sym, ptyp);
+            }
         }
         try output.appendSlice(allocator, ")");
     }
     return next_ctx;
+}
+
+/// Write a wildcarded tag pattern (`Tag` or `Tag(_, _)`) suitable for
+/// alternative patterns (`Tag0 | Tag1(_) => ...`) without binding variables.
+pub fn writeWildcardTagPattern(
+    types: *const TypeTable,
+    output: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    qual_def: ?NominalId,
+    variant: TagVariant,
+) std.mem.Allocator.Error!void {
+    if (qual_def) |def_id| {
+        try types.writeNominalNameTo(output, allocator, def_id);
+        try output.appendSlice(allocator, ".");
+    }
+    try Symbols.writeSymbolTo(output, allocator, variant.name);
+    if (variant.payloads.len > 0) {
+        try output.appendSlice(allocator, "(");
+        for (0..variant.payloads.len) |i| {
+            if (i > 0) try output.appendSlice(allocator, ", ");
+            try output.appendSlice(allocator, "_");
+        }
+        try output.appendSlice(allocator, ")");
+    }
+}
+
+/// Whether `ptyp` can safely be nested as a destructuring pattern inside an
+/// enclosing pattern (tuple or closed required record without type vars).
+pub fn canNestPattern(types: *const TypeTable, ptyp: TypeId) bool {
+    if (types.containsTypeVar(ptyp)) return false;
+    return switch (types.get(ptyp)) {
+        .tuple, .empty_record => true,
+        .record => types.isDestructurable(ptyp),
+        else => false,
+    };
 }
