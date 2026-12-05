@@ -347,11 +347,14 @@ pub fn optimize(allocator: Allocator, func: *MachIR.Func) Allocator.Error!void {
     try coalesceDeadTempMoves(allocator, func);
     try eliminateRedundantMergeLoads(allocator, func);
     try sinkLoadsIntoUniqueSucc(allocator, func);
+    try tailDuplicateJumpTableHeaders(allocator, func);
     try propagateLocalCopies(allocator, func);
+    try coalesceDeadTempMoves(allocator, func);
     fuseCompareBranches(func, &.{});
     threadConstBranchJumps(func);
     threadJumps(func);
     try eliminateDeadPureInsts(allocator, func);
+    try pruneUnreachableBlocks(allocator, func);
     try colorLocalStackSlots(allocator, func);
 }
 
@@ -8102,6 +8105,351 @@ fn duplicateTinyLoopLatches(allocator: Allocator, func: *MachIR.Func) Allocator.
         for (jump_preds.items) |pbid| {
             try func.blocks.items[pbid.index()].insts.appendSlice(func.allocator, lblk.insts.items);
             func.blocks.items[pbid.index()].term = cloned_term;
+        }
+    }
+}
+
+const JtHeaderInfo = struct {
+    hdr: MachIR.BlockId,
+    hot_blk: ?MachIR.BlockId,
+    cold_blk: ?MachIR.BlockId,
+    dispatch_blk: MachIR.BlockId,
+};
+
+fn isClonableJtHeaderInst(
+    inst: MachIR.Inst,
+    hdr: MachIR.BlockId,
+    hot_blk: ?MachIR.BlockId,
+    dispatch_blk: ?MachIR.BlockId,
+) bool {
+    if (inst.operands().is_call or inst.writesMemory()) return false;
+    var tb_buf: [2]MachIR.BlockId = undefined;
+    for (inst.trapBlocks(&tb_buf)) |tb| {
+        if (tb == hdr) return false;
+        if (hot_blk) |hb| {
+            if (tb == hb) return false;
+        }
+        if (dispatch_blk) |db| {
+            if (tb == db) return false;
+        }
+    }
+    return true;
+}
+
+fn replaceTwoWayBranchTarget(term: MachIR.Terminator, old_target: MachIR.BlockId, new_target: MachIR.BlockId) MachIR.Terminator {
+    return switch (term) {
+        .branch_nz => |b| .{ .branch_nz = .{
+            .cond = b.cond,
+            .if_nonzero = if (b.if_nonzero == old_target) new_target else b.if_nonzero,
+            .if_zero = if (b.if_zero == old_target) new_target else b.if_zero,
+        } },
+        .branch_cmp => |b| .{ .branch_cmp = .{
+            .cond = b.cond,
+            .lhs = b.lhs,
+            .rhs = b.rhs,
+            .if_true = if (b.if_true == old_target) new_target else b.if_true,
+            .if_false = if (b.if_false == old_target) new_target else b.if_false,
+        } },
+        .branch_cmp_imm => |b| .{ .branch_cmp_imm = .{
+            .cond = b.cond,
+            .lhs = b.lhs,
+            .imm = b.imm,
+            .if_true = if (b.if_true == old_target) new_target else b.if_true,
+            .if_false = if (b.if_false == old_target) new_target else b.if_false,
+        } },
+        .branch_bit => |b| .{ .branch_bit = .{
+            .lhs = b.lhs,
+            .bit = b.bit,
+            .if_set = if (b.if_set == old_target) new_target else b.if_set,
+            .if_clear = if (b.if_clear == old_target) new_target else b.if_clear,
+        } },
+        .jump, .branch_fcmp, .jump_table, .ret, .tail_call, .trap => unreachable, // only called for 2-way integer branch headers
+    };
+}
+
+fn classifyJumpTableHeader(
+    func: *const MachIR.Func,
+    sched: *const Schedule.Layout,
+    is_trap_target: []const bool,
+    hbid: MachIR.BlockId,
+) ?JtHeaderInfo {
+    const hi = hbid.index();
+    if (sched.loop_header[hi] != hbid or is_trap_target[hi]) return null;
+    const hblk = &func.blocks.items[hi];
+    if (hblk.is_cold) return null;
+
+    // Shape 1: direct 1-block loop header ending in `.jump_table`.
+    if (hblk.term == .jump_table) {
+        const jt = hblk.term.jump_table;
+        if (jt.targets_len < 4 or jt.targets_len > 32) return null;
+        if (hblk.insts.items.len > 8) return null;
+        for (hblk.insts.items) |inst| {
+            if (!isClonableJtHeaderInst(inst, hbid, null, hbid)) return null;
+        }
+        return .{
+            .hdr = hbid,
+            .hot_blk = null,
+            .cold_blk = null,
+            .dispatch_blk = hbid,
+        };
+    }
+
+    // Shape 2: guarded-fetch header `H -> (cold_blk | hot_blk [-> D])` ending in `.jump_table`.
+    const is_two_way_int = switch (hblk.term) {
+        .branch_nz, .branch_cmp, .branch_cmp_imm, .branch_bit => true,
+        .jump, .branch_fcmp, .jump_table, .ret, .tail_call, .trap => false,
+    };
+    if (!is_two_way_int or hblk.insts.items.len > 4) return null;
+
+    var succ_buf: [2]MachIR.BlockId = undefined;
+    const succs = func.termSuccs(hblk.term, &succ_buf);
+    if (succs.len != 2 or succs[0] == succs[1]) return null;
+    const s0_side = func.blocks.items[succs[0].index()].is_cold or !sched.isInLoop(succs[0], hbid);
+    const s1_side = func.blocks.items[succs[1].index()].is_cold or !sched.isInLoop(succs[1], hbid);
+    if (s0_side == s1_side) return null;
+
+    const cold_blk = if (s0_side) succs[0] else succs[1];
+    const hot_blk = if (s0_side) succs[1] else succs[0];
+    if (cold_blk == hbid or hot_blk == hbid) return null;
+    if (is_trap_target[hot_blk.index()] or func.blocks.items[hot_blk.index()].is_cold or !sched.isInLoop(hot_blk, hbid)) return null;
+
+    const hot_b = &func.blocks.items[hot_blk.index()];
+    if (hot_b.term == .jump_table) {
+        const jt = hot_b.term.jump_table;
+        if (jt.targets_len < 4 or jt.targets_len > 32) return null;
+        if (hot_b.insts.items.len > 8) return null;
+        for (hblk.insts.items) |inst| {
+            if (!isClonableJtHeaderInst(inst, hbid, hot_blk, hot_blk)) return null;
+        }
+        for (hot_b.insts.items) |inst| {
+            if (!isClonableJtHeaderInst(inst, hbid, hot_blk, hot_blk)) return null;
+        }
+        return .{
+            .hdr = hbid,
+            .hot_blk = hot_blk,
+            .cold_blk = cold_blk,
+            .dispatch_blk = hot_blk,
+        };
+    }
+
+    if (hot_b.term == .jump) {
+        const dbid = hot_b.term.jump;
+        if (dbid == hbid or dbid == hot_blk or dbid == cold_blk) return null;
+        const dblk = &func.blocks.items[dbid.index()];
+        if (dblk.is_cold or is_trap_target[dbid.index()] or !sched.isInLoop(dbid, hbid)) return null;
+        if (dblk.term != .jump_table) return null;
+        const jt = dblk.term.jump_table;
+        if (jt.targets_len < 4 or jt.targets_len > 32) return null;
+        if (hot_b.insts.items.len + dblk.insts.items.len > 8) return null;
+        for (hblk.insts.items) |inst| {
+            if (!isClonableJtHeaderInst(inst, hbid, hot_blk, dbid)) return null;
+        }
+        for (hot_b.insts.items) |inst| {
+            if (!isClonableJtHeaderInst(inst, hbid, hot_blk, dbid)) return null;
+        }
+        for (dblk.insts.items) |inst| {
+            if (!isClonableJtHeaderInst(inst, hbid, hot_blk, dbid)) return null;
+        }
+        return .{
+            .hdr = hbid,
+            .hot_blk = hot_blk,
+            .cold_blk = cold_blk,
+            .dispatch_blk = dbid,
+        };
+    }
+
+    return null;
+}
+
+/// Tail-duplicate small `.jump_table` dispatch loop headers (and tiny unconditional
+/// `.jump(hdr)` latches feeding them) into each hot in-loop `.jump` predecessor.
+/// Converts centralized switch-dispatch loops (e.g. bytecode interpreters) into
+/// threaded indirect-branch dispatch so each arm gets its own indirect branch site
+/// for hardware BTB/ITTAGE prediction and eliminates two backedge branches per step.
+fn tailDuplicateJumpTableHeaders(allocator: Allocator, func: *MachIR.Func) Allocator.Error!void {
+    if (func.blocks.items.len < 3) return;
+    var has_jt = false;
+    for (func.blocks.items) |blk| {
+        if (blk.term == .jump_table) {
+            has_jt = true;
+            break;
+        }
+    }
+    if (!has_jt) return;
+
+    var sched = try Schedule.orderBlocks(allocator, func);
+    defer sched.deinit(allocator);
+
+    const b_count = func.blocks.items.len;
+    const is_trap_target = try allocator.alloc(bool, b_count);
+    defer allocator.free(is_trap_target);
+    @memset(is_trap_target, false);
+    for (sched.block_order) |bid| {
+        for (func.blocks.items[bid.index()].insts.items) |inst| {
+            var tb_buf: [2]MachIR.BlockId = undefined;
+            for (inst.trapBlocks(&tb_buf)) |tb| is_trap_target[tb.index()] = true;
+        }
+    }
+
+    // Step 1: Fold tiny pure `.jump(H)` latches feeding a qualifying `.jump_table` header `H`
+    // into every hot in-loop `.jump(L)` predecessor so each arm ends directly in `.jump(H)`.
+    var latch_preds: std.ArrayList(MachIR.BlockId) = .empty;
+    defer latch_preds.deinit(allocator);
+    var folded_any = false;
+    for (sched.block_order) |lbid| {
+        const li = lbid.index();
+        if (lbid == .entry or is_trap_target[li] or sched.loop_depth[li] == 0) continue;
+        const lblk = &func.blocks.items[li];
+        if (lblk.is_cold or lblk.insts.items.len > 3 or lblk.term != .jump) continue;
+        const hbid = lblk.term.jump;
+        if (hbid == lbid) continue;
+        const info = classifyJumpTableHeader(func, &sched, is_trap_target, hbid) orelse continue;
+        if (!sched.isInLoop(lbid, info.hdr)) continue;
+        if (lbid == info.hdr or lbid == info.dispatch_blk) continue;
+        if (info.hot_blk) |hb| {
+            if (lbid == hb) continue;
+        }
+        if (info.cold_blk) |cb| {
+            if (lbid == cb) continue;
+        }
+
+        var all_tiny = true;
+        for (lblk.insts.items) |inst| {
+            const ok = inst == .mov or inst == .fmov or inst == .const_i64 or
+                inst == .add_imm or inst == .sub_imm or
+                inst == .add_wrap or inst == .sub_wrap;
+            if (!ok) {
+                all_tiny = false;
+                break;
+            }
+        }
+        if (!all_tiny) continue;
+
+        latch_preds.clearRetainingCapacity();
+        for (sched.block_order) |pbid| {
+            if (pbid == lbid or pbid == info.hdr or pbid == info.dispatch_blk) continue;
+            if (info.hot_blk) |hb| {
+                if (pbid == hb) continue;
+            }
+            if (info.cold_blk) |cb| {
+                if (pbid == cb) continue;
+            }
+            if (!sched.isInLoop(pbid, info.hdr)) continue;
+            const pblk = &func.blocks.items[pbid.index()];
+            if (pblk.is_cold or pblk.term != .jump or pblk.term.jump != lbid) continue;
+            try latch_preds.append(allocator, pbid);
+        }
+        if (latch_preds.items.len == 0 or latch_preds.items.len > 32) continue;
+
+        var latch_insts: [3]MachIR.Inst = undefined;
+        const latch_len = lblk.insts.items.len;
+        @memcpy(latch_insts[0..latch_len], lblk.insts.items);
+
+        for (latch_preds.items) |pbid| {
+            const pblk = &func.blocks.items[pbid.index()];
+            try pblk.insts.appendSlice(func.allocator, latch_insts[0..latch_len]);
+            pblk.term = .{ .jump = hbid };
+            folded_any = true;
+        }
+    }
+
+    // Recompute layout & trap targets if Step 1 rewired latches so dead latches drop out of `block_order`.
+    if (folded_any) {
+        sched.deinit(allocator);
+        sched = try Schedule.orderBlocks(allocator, func);
+        @memset(is_trap_target, false);
+        for (sched.block_order) |bid| {
+            for (func.blocks.items[bid.index()].insts.items) |inst| {
+                var tb_buf: [2]MachIR.BlockId = undefined;
+                for (inst.trapBlocks(&tb_buf)) |tb| is_trap_target[tb.index()] = true;
+            }
+        }
+    }
+
+    // Step 2: Tail-duplicate each qualifying `.jump_table` header into every hot in-loop `.jump(H)` pred.
+    const orig_b_count = func.blocks.items.len;
+    const modified = try allocator.alloc(bool, orig_b_count);
+    defer allocator.free(modified);
+    @memset(modified, false);
+
+    var hot_preds: std.ArrayList(MachIR.BlockId) = .empty;
+    defer hot_preds.deinit(allocator);
+
+    for (sched.block_order) |hbid| {
+        if (hbid.index() >= orig_b_count or modified[hbid.index()]) continue;
+        const info = classifyJumpTableHeader(func, &sched, is_trap_target, hbid) orelse continue;
+        if (modified[info.hdr.index()] or modified[info.dispatch_blk.index()]) continue;
+        if (info.hot_blk) |hb| {
+            if (modified[hb.index()]) continue;
+        }
+
+        hot_preds.clearRetainingCapacity();
+        for (sched.block_order) |pbid| {
+            if (pbid.index() >= orig_b_count or modified[pbid.index()]) continue;
+            if (pbid == info.hdr or pbid == info.dispatch_blk) continue;
+            if (info.hot_blk) |hb| {
+                if (pbid == hb) continue;
+            }
+            if (info.cold_blk) |cb| {
+                if (pbid == cb) continue;
+            }
+            if (!sched.isInLoop(pbid, info.hdr)) continue;
+            const pblk = &func.blocks.items[pbid.index()];
+            if (pblk.is_cold or pblk.term != .jump or pblk.term.jump != info.hdr) continue;
+            try hot_preds.append(allocator, pbid);
+        }
+        if (hot_preds.items.len < 2 or hot_preds.items.len > 32) continue;
+
+        // Snapshot all header/dispatch instructions and jump-table targets before mutating `func`.
+        var h_insts_buf: [8]MachIR.Inst = undefined;
+        const h_insts_len = func.blocks.items[info.hdr.index()].insts.items.len;
+        @memcpy(h_insts_buf[0..h_insts_len], func.blocks.items[info.hdr.index()].insts.items);
+        const h_term = func.blocks.items[info.hdr.index()].term;
+
+        var fetch_insts_buf: [8]MachIR.Inst = undefined;
+        var fetch_insts_len: usize = 0;
+        if (info.hot_blk) |hb| {
+            const hb_items = func.blocks.items[hb.index()].insts.items;
+            @memcpy(fetch_insts_buf[0..hb_items.len], hb_items);
+            fetch_insts_len = hb_items.len;
+            if (info.dispatch_blk != hb) {
+                const db_items = func.blocks.items[info.dispatch_blk.index()].insts.items;
+                @memcpy(fetch_insts_buf[fetch_insts_len .. fetch_insts_len + db_items.len], db_items);
+                fetch_insts_len += db_items.len;
+            }
+        }
+
+        const jt = func.blocks.items[info.dispatch_blk.index()].term.jump_table;
+        var jt_targets_buf: [32]MachIR.BlockId = undefined;
+        const jt_len: usize = jt.targets_len;
+        @memcpy(jt_targets_buf[0..jt_len], func.jumpTableTargets(jt.targets_start, jt.targets_len));
+
+        modified[info.hdr.index()] = true;
+        modified[info.dispatch_blk.index()] = true;
+        if (info.hot_blk) |hb| modified[hb.index()] = true;
+
+        for (hot_preds.items) |pbid| {
+            modified[pbid.index()] = true;
+            const new_jt_start = try func.addJumpTable(jt_targets_buf[0..jt_len], jt.default_block);
+            const new_jt_term: MachIR.Terminator = .{ .jump_table = .{
+                .lhs = jt.lhs,
+                .min_val = jt.min_val,
+                .targets_start = new_jt_start,
+                .targets_len = jt.targets_len,
+                .default_block = jt.default_block,
+            } };
+
+            if (info.hot_blk) |hb| {
+                const p_fetch = try func.newBlock(false);
+                try func.blocks.items[p_fetch.index()].insts.appendSlice(func.allocator, fetch_insts_buf[0..fetch_insts_len]);
+                func.blocks.items[p_fetch.index()].term = new_jt_term;
+
+                try func.blocks.items[pbid.index()].insts.appendSlice(func.allocator, h_insts_buf[0..h_insts_len]);
+                func.blocks.items[pbid.index()].term = replaceTwoWayBranchTarget(h_term, hb, p_fetch);
+            } else {
+                try func.blocks.items[pbid.index()].insts.appendSlice(func.allocator, h_insts_buf[0..h_insts_len]);
+                func.blocks.items[pbid.index()].term = new_jt_term;
+            }
         }
     }
 }

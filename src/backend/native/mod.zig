@@ -7666,6 +7666,338 @@ test "24-byte RocList header SROA: jump_table loop promotion with writeback on e
     }
 }
 
+test "threaded jump_table header tail-duplication: guarded-fetch diamond and direct header" {
+    const allocator = std.testing.allocator;
+
+    // Model `bytecode_vm`: guarded-fetch diamond `hdr -> (cold_oob | fetch -> dispatch(.jump_table))`
+    // with 4 opcode arms (`0: +3`, `1: *2`, `2: +7`, `3: conditional skip`) funneling through a
+    // shared 1-inst latch `pc = mov(next_pc); jump(hdr)`.
+    var func = MachIR.Func.init(allocator, .c_abi);
+    defer func.deinit();
+
+    const p_ops = func.newVReg();
+    const p_len = func.newVReg();
+    const p_init = func.newVReg();
+    try func.params.appendSlice(allocator, &.{ p_ops, p_len, p_init });
+
+    const entry = try func.newBlock(false);
+    const hdr = try func.newBlock(false);
+    const cold_oob = try func.newBlock(true);
+    const fetch_blk = try func.newBlock(false);
+    const dispatch_blk = try func.newBlock(false);
+    const op0 = try func.newBlock(false);
+    const op1 = try func.newBlock(false);
+    const op2 = try func.newBlock(false);
+    const op3 = try func.newBlock(false);
+    const op3_taken = try func.newBlock(false);
+    const latch = try func.newBlock(false);
+    const exit_blk = try func.newBlock(false);
+
+    const pc = func.newVReg();
+    const acc = func.newVReg();
+    const next_pc = func.newVReg();
+    const op_v = func.newVReg();
+
+    try func.appendInst(entry, .{ .const_i64 = .{ .dst = pc, .value = 0 } });
+    try func.appendInst(entry, .{ .mov = .{ .dst = acc, .src = p_init } });
+    func.setTerm(entry, .{ .jump = hdr });
+
+    // Guarded-fetch header: if pc >= p_len -> cold_oob (op = 99 = halt), else fetch_blk.
+    func.setTerm(hdr, .{ .branch_cmp = .{
+        .cond = .ge_u,
+        .lhs = pc,
+        .rhs = p_len,
+        .if_true = cold_oob,
+        .if_false = fetch_blk,
+    } });
+    try func.appendInst(cold_oob, .{ .const_i64 = .{ .dst = op_v, .value = 99 } });
+    func.setTerm(cold_oob, .{ .jump = dispatch_blk });
+
+    try func.appendInst(fetch_blk, .{ .load_mem_idx = .{ .dst = op_v, .base = p_ops, .index = pc, .scale = 3, .kind = .u64 } });
+    func.setTerm(fetch_blk, .{ .jump = dispatch_blk });
+
+    try func.appendInst(dispatch_blk, .{ .add_imm = .{ .dst = next_pc, .lhs = pc, .imm = 1 } });
+    const jt_targets = [_]MachIR.BlockId{ op0, op1, op2, op3 };
+    const jt_start = try func.addJumpTable(&jt_targets, exit_blk);
+    func.setTerm(dispatch_blk, .{ .jump_table = .{
+        .lhs = op_v,
+        .min_val = 0,
+        .targets_start = jt_start,
+        .targets_len = jt_targets.len,
+        .default_block = exit_blk,
+    } });
+
+    // op0: acc += 3
+    const a0 = func.newVReg();
+    try func.appendInst(op0, .{ .add_imm = .{ .dst = a0, .lhs = acc, .imm = 3 } });
+    try func.appendInst(op0, .{ .mov = .{ .dst = acc, .src = a0 } });
+    func.setTerm(op0, .{ .jump = latch });
+
+    // op1: acc *= 2
+    const a1 = func.newVReg();
+    try func.appendInst(op1, .{ .add_wrap = .{ .dst = a1, .lhs = acc, .rhs = acc } });
+    try func.appendInst(op1, .{ .mov = .{ .dst = acc, .src = a1 } });
+    func.setTerm(op1, .{ .jump = latch });
+
+    // op2: acc += 7
+    const a2 = func.newVReg();
+    try func.appendInst(op2, .{ .add_imm = .{ .dst = a2, .lhs = acc, .imm = 7 } });
+    try func.appendInst(op2, .{ .mov = .{ .dst = acc, .src = a2 } });
+    func.setTerm(op2, .{ .jump = latch });
+
+    // op3: if (acc & 1) != 0 -> skip 1 instruction (next_pc += 1), else fall through to latch
+    const bit0 = func.newVReg();
+    try func.appendInst(op3, .{ .bit_and_imm = .{ .dst = bit0, .lhs = acc, .imm = 1 } });
+    func.setTerm(op3, .{ .branch_nz = .{ .cond = bit0, .if_nonzero = op3_taken, .if_zero = latch } });
+    const skip_pc = func.newVReg();
+    try func.appendInst(op3_taken, .{ .add_imm = .{ .dst = skip_pc, .lhs = next_pc, .imm = 1 } });
+    try func.appendInst(op3_taken, .{ .mov = .{ .dst = next_pc, .src = skip_pc } });
+    func.setTerm(op3_taken, .{ .jump = latch });
+
+    // Shared latch: pc = mov(next_pc); jump(hdr)
+    try func.appendInst(latch, .{ .mov = .{ .dst = pc, .src = next_pc } });
+    func.setTerm(latch, .{ .jump = hdr });
+
+    // Exit returns acc + pc (proving `cold_oob -> dispatch_blk` still sees updated `pc`!).
+    const out_sum = func.newVReg();
+    try func.appendInst(exit_blk, .{ .add_wrap = .{ .dst = out_sum, .lhs = acc, .rhs = pc } });
+    func.setTerm(exit_blk, .{ .ret = .{ .values = .{ out_sum, .none, .none }, .count = 1 } });
+
+    try MachOpt.optimize(allocator, &func);
+
+    // Count reachable `.jump_table` terminators: original `dispatch_blk` + cloned per hot arm (`op0`, `op1`, `op2`, `op3_taken`, `latch`).
+    var sched = try Schedule.orderBlocks(allocator, &func);
+    defer sched.deinit(allocator);
+    var jt_count: usize = 0;
+    for (sched.block_order) |bid| {
+        if (func.blocks.items[bid.index()].term == .jump_table) jt_count += 1;
+    }
+    try std.testing.expect(jt_count >= 5);
+
+    for ([_]MachIR.NativeIsa{ .aarch64, .aarch64_windows, .x86_64, .x86_64_windows }) |isa| {
+        var plan = try RegAlloc.allocate(allocator, isa, &func, sched.block_order);
+        defer plan.deinit();
+        try RegAllocCertify.certify(isa, &func, &plan);
+        var compiled = try EmitPipeline.compileMachFuncWithOptions(allocator, isa, &func, .{ .run_mach_opt = false });
+        defer compiled.deinit();
+        try std.testing.expect(compiled.code.len > 0);
+    }
+
+    if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag != .freestanding) {
+        var compiled = try EmitPipeline.compileMachFuncWithOptions(allocator, .aarch64, &func, .{ .run_mach_opt = false });
+        defer compiled.deinit();
+        var exec_mem = try dev.ExecutableMemory.init(compiled.code);
+        defer exec_mem.deinit();
+        const FnPtr = *const fn ([*]const u64, u64, u64) callconv(.c) u64;
+        const vmFn: FnPtr = @ptrCast(@alignCast(exec_mem.entryPtr()));
+
+        // Trace init=2:
+        // pc=0 op0(+3)=5 -> pc=1 op3(odd -> skip pc=2!) -> pc=3 op1(*2)=10 -> pc=4 op3(even -> no skip) -> pc=5 op2(+7)=17 -> pc=6 OOB(cold_oob -> op=99 -> halt)
+        // Return acc(17) + pc(6) = 23!
+        const prog1 = [_]u64{ 0, 3, 2, 1, 3, 2 };
+        try std.testing.expectEqual(@as(u64, 23), vmFn(&prog1, prog1.len, 2));
+
+        // Explicit halt opcode (4) before end of array:
+        // init=10: pc=0 op1(*2)=20 -> pc=1 op2(+7)=27 -> pc=2 op4(halt); return 27 + 2 = 29
+        const prog2 = [_]u64{ 1, 2, 4, 0 };
+        try std.testing.expectEqual(@as(u64, 29), vmFn(&prog2, prog2.len, 10));
+
+        // Empty program (immediate cold_oob at entry): acc=42, pc=0 -> 42
+        const prog_empty = [_]u64{0};
+        try std.testing.expectEqual(@as(u64, 42), vmFn(&prog_empty, 0, 42));
+    }
+
+    // Shape 1: direct 1-block `.jump_table` loop header (no guarded diamond),
+    // including a self-targeting jump-table slot (op 3 jumps directly back to `h1`).
+    {
+        var f1 = MachIR.Func.init(allocator, .c_abi);
+        defer f1.deinit();
+
+        const p_ops1 = f1.newVReg();
+        const p_init1 = f1.newVReg();
+        try f1.params.appendSlice(allocator, &.{ p_ops1, p_init1 });
+
+        const ent1 = try f1.newBlock(false);
+        const h1 = try f1.newBlock(false);
+        const arm0 = try f1.newBlock(false);
+        const arm1 = try f1.newBlock(false);
+        const arm2 = try f1.newBlock(false);
+        const ex1 = try f1.newBlock(false);
+
+        const pc1 = f1.newVReg();
+        const acc1 = f1.newVReg();
+        const op1_v = f1.newVReg();
+        const npc1 = f1.newVReg();
+
+        try f1.appendInst(ent1, .{ .const_i64 = .{ .dst = pc1, .value = 0 } });
+        try f1.appendInst(ent1, .{ .mov = .{ .dst = acc1, .src = p_init1 } });
+        f1.setTerm(ent1, .{ .jump = h1 });
+
+        try f1.appendInst(h1, .{ .load_mem_idx = .{ .dst = op1_v, .base = p_ops1, .index = pc1, .scale = 3, .kind = .u64 } });
+        try f1.appendInst(h1, .{ .add_imm = .{ .dst = npc1, .lhs = pc1, .imm = 1 } });
+        try f1.appendInst(h1, .{ .mov = .{ .dst = pc1, .src = npc1 } });
+        const t1 = [_]MachIR.BlockId{ arm0, arm1, arm2, h1 };
+        const s1 = try f1.addJumpTable(&t1, ex1);
+        f1.setTerm(h1, .{ .jump_table = .{
+            .lhs = op1_v,
+            .min_val = 0,
+            .targets_start = s1,
+            .targets_len = t1.len,
+            .default_block = ex1,
+        } });
+
+        // arm0: acc += 5, arm1: acc *= 2, arm2: acc += 11 (op 3 jumps directly back to h1)
+        const t_a0 = f1.newVReg();
+        try f1.appendInst(arm0, .{ .add_imm = .{ .dst = t_a0, .lhs = acc1, .imm = 5 } });
+        try f1.appendInst(arm0, .{ .mov = .{ .dst = acc1, .src = t_a0 } });
+        f1.setTerm(arm0, .{ .jump = h1 });
+
+        const t_a1 = f1.newVReg();
+        try f1.appendInst(arm1, .{ .add_wrap = .{ .dst = t_a1, .lhs = acc1, .rhs = acc1 } });
+        try f1.appendInst(arm1, .{ .mov = .{ .dst = acc1, .src = t_a1 } });
+        f1.setTerm(arm1, .{ .jump = h1 });
+
+        const t_a2 = f1.newVReg();
+        try f1.appendInst(arm2, .{ .add_imm = .{ .dst = t_a2, .lhs = acc1, .imm = 11 } });
+        try f1.appendInst(arm2, .{ .mov = .{ .dst = acc1, .src = t_a2 } });
+        f1.setTerm(arm2, .{ .jump = h1 });
+
+        f1.setTerm(ex1, .{ .ret = .{ .values = .{ acc1, .none, .none }, .count = 1 } });
+
+        try MachOpt.optimize(allocator, &f1);
+
+        var sched1 = try Schedule.orderBlocks(allocator, &f1);
+        defer sched1.deinit(allocator);
+        var jt_count1: usize = 0;
+        for (sched1.block_order) |bid| {
+            if (f1.blocks.items[bid.index()].term == .jump_table) jt_count1 += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 4), jt_count1);
+
+        for ([_]MachIR.NativeIsa{ .aarch64, .aarch64_windows, .x86_64, .x86_64_windows }) |isa| {
+            var plan1 = try RegAlloc.allocate(allocator, isa, &f1, sched1.block_order);
+            defer plan1.deinit();
+            try RegAllocCertify.certify(isa, &f1, &plan1);
+            var c1 = try EmitPipeline.compileMachFuncWithOptions(allocator, isa, &f1, .{ .run_mach_opt = false });
+            defer c1.deinit();
+            try std.testing.expect(c1.code.len > 0);
+        }
+
+        if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag != .freestanding) {
+            var c1 = try EmitPipeline.compileMachFuncWithOptions(allocator, .aarch64, &f1, .{ .run_mach_opt = false });
+            defer c1.deinit();
+            var em1 = try dev.ExecutableMemory.init(c1.code);
+            defer em1.deinit();
+            const Fn1 = *const fn ([*]const u64, u64) callconv(.c) u64;
+            const run1: Fn1 = @ptrCast(@alignCast(em1.entryPtr()));
+            // init=3: +5=8, *2=16, op3(direct noop->h1), +11=27, halt(4) -> 27
+            const p1 = [_]u64{ 0, 1, 3, 2, 4 };
+            try std.testing.expectEqual(@as(u64, 27), run1(&p1, 3));
+        }
+    }
+
+    // Shape 2a: 2-block guarded-fetch header where `hot_blk` itself ends in `.jump_table`.
+    {
+        var f2 = MachIR.Func.init(allocator, .c_abi);
+        defer f2.deinit();
+
+        const p_ops2 = f2.newVReg();
+        const p_len2 = f2.newVReg();
+        try f2.params.appendSlice(allocator, &.{ p_ops2, p_len2 });
+
+        const ent2 = try f2.newBlock(false);
+        const h2 = try f2.newBlock(false);
+        const oob2 = try f2.newBlock(true);
+        const hot2 = try f2.newBlock(false);
+        const b0 = try f2.newBlock(false);
+        const b1 = try f2.newBlock(false);
+        const b2 = try f2.newBlock(false);
+        const b3 = try f2.newBlock(false);
+        const ex2 = try f2.newBlock(false);
+
+        const pc2 = f2.newVReg();
+        const acc2 = f2.newVReg();
+        const op2_v = f2.newVReg();
+        const npc2 = f2.newVReg();
+
+        try f2.appendInst(ent2, .{ .const_i64 = .{ .dst = pc2, .value = 0 } });
+        try f2.appendInst(ent2, .{ .const_i64 = .{ .dst = acc2, .value = 1 } });
+        f2.setTerm(ent2, .{ .jump = h2 });
+
+        // Non-empty header (`npc2 = pc2 + 1`) prevents loop rotation so `h2` remains a
+        // 2-block guarded-fetch header (`h2 -> (oob2 | hot2(.jump_table))`).
+        try f2.appendInst(h2, .{ .add_imm = .{ .dst = npc2, .lhs = pc2, .imm = 1 } });
+        f2.setTerm(h2, .{ .branch_cmp = .{
+            .cond = .ge_u,
+            .lhs = pc2,
+            .rhs = p_len2,
+            .if_true = oob2,
+            .if_false = hot2,
+        } });
+        const oob_acc = f2.newVReg();
+        try f2.appendInst(oob2, .{ .add_imm = .{ .dst = oob_acc, .lhs = acc2, .imm = 100 } });
+        try f2.appendInst(oob2, .{ .mov = .{ .dst = acc2, .src = oob_acc } });
+        f2.setTerm(oob2, .{ .jump = ex2 });
+
+        try f2.appendInst(hot2, .{ .load_mem_idx = .{ .dst = op2_v, .base = p_ops2, .index = pc2, .scale = 3, .kind = .u64 } });
+        try f2.appendInst(hot2, .{ .mov = .{ .dst = pc2, .src = npc2 } });
+        const t2 = [_]MachIR.BlockId{ b0, b1, b2, b3 };
+        const s2 = try f2.addJumpTable(&t2, ex2);
+        f2.setTerm(hot2, .{ .jump_table = .{
+            .lhs = op2_v,
+            .min_val = 0,
+            .targets_start = s2,
+            .targets_len = t2.len,
+            .default_block = ex2,
+        } });
+
+        for ([_]struct { blk: MachIR.BlockId, delta: u12 }{
+            .{ .blk = b0, .delta = 2 },
+            .{ .blk = b1, .delta = 4 },
+            .{ .blk = b2, .delta = 8 },
+            .{ .blk = b3, .delta = 16 },
+        }) |arm| {
+            const tmp = f2.newVReg();
+            try f2.appendInst(arm.blk, .{ .add_imm = .{ .dst = tmp, .lhs = acc2, .imm = arm.delta } });
+            try f2.appendInst(arm.blk, .{ .mov = .{ .dst = acc2, .src = tmp } });
+            f2.setTerm(arm.blk, .{ .jump = h2 });
+        }
+
+        f2.setTerm(ex2, .{ .ret = .{ .values = .{ acc2, .none, .none }, .count = 1 } });
+
+        try MachOpt.optimize(allocator, &f2);
+
+        var sched2 = try Schedule.orderBlocks(allocator, &f2);
+        defer sched2.deinit(allocator);
+        var jt_count2: usize = 0;
+        for (sched2.block_order) |bid| {
+            if (f2.blocks.items[bid.index()].term == .jump_table) jt_count2 += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 5), jt_count2);
+
+        for ([_]MachIR.NativeIsa{ .aarch64, .aarch64_windows, .x86_64, .x86_64_windows }) |isa| {
+            var plan2 = try RegAlloc.allocate(allocator, isa, &f2, sched2.block_order);
+            defer plan2.deinit();
+            try RegAllocCertify.certify(isa, &f2, &plan2);
+            var c2 = try EmitPipeline.compileMachFuncWithOptions(allocator, isa, &f2, .{ .run_mach_opt = false });
+            defer c2.deinit();
+            try std.testing.expect(c2.code.len > 0);
+        }
+
+        if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag != .freestanding) {
+            var c2 = try EmitPipeline.compileMachFuncWithOptions(allocator, .aarch64, &f2, .{ .run_mach_opt = false });
+            defer c2.deinit();
+            var em2 = try dev.ExecutableMemory.init(c2.code);
+            defer em2.deinit();
+            const Fn2 = *const fn ([*]const u64, u64) callconv(.c) u64;
+            const run2: Fn2 = @ptrCast(@alignCast(em2.entryPtr()));
+            // init=1: +2 +4 +8 +16 = 31, then cold OOB adds 100 -> 131
+            const p2 = [_]u64{ 0, 1, 2, 3 };
+            try std.testing.expectEqual(@as(u64, 131), run2(&p2, p2.len));
+        }
+    }
+}
+
 test "native backend tests" {
     _ = @import("fuzz_test.zig");
     std.testing.refAllDecls(MachIR);
