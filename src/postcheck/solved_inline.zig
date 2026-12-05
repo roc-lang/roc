@@ -26,6 +26,10 @@ pub const Mode = enum {
     procedures,
     /// Inline wrappers, and bodies the whole program calls exactly once.
     wrappers,
+    /// Inline wrappers, single-use bodies, and small loop-free capture-free
+    /// multi-call leaf/helper bodies (used by `--opt=native` where there is no
+    /// downstream LLVM inliner).
+    wrappers_and_small,
     /// Inline wrappers, and bodies whose module's source calls them at
     /// exactly one site (`FnTemplate.single_source_call`). Both depend only on
     /// source, never on which other procedures a program contains, so every
@@ -137,6 +141,7 @@ pub fn analyze(
         .none => try InlineAnalyzer.run(allocator, procedure_usage, solved, .type_only_operands),
         .procedures => try InlineAnalyzer.run(allocator, procedure_usage, solved, .provided_low_level),
         .wrappers => try InlineAnalyzer.run(allocator, procedure_usage, solved, .program),
+        .wrappers_and_small => try InlineAnalyzer.run(allocator, procedure_usage, solved, .program_and_small),
         .wrappers_and_source_single_use => try InlineAnalyzer.run(allocator, procedure_usage, solved, .source),
     };
 }
@@ -150,6 +155,9 @@ const Decision = union(enum) {
 const Candidate = struct {
     body: Lifted.ExprId,
     kind: InlineKind,
+    /// True when admitted by `smallBodyCandidate` (rather than `wrapperCandidate`
+    /// or `singleUseCandidate`), so post-SCC DAG expansion budgeting applies.
+    from_small_body: bool = false,
 };
 
 fn specIndex(id: SpecFnId) usize {
@@ -160,7 +168,7 @@ fn specIndex(id: SpecFnId) usize {
 /// program's calls or by their module's source, or only wrappers of
 /// compiler-provided low-level templates, or only those whose operation has
 /// type-only operands. The last two need no use information.
-const CandidateRule = enum { program, source, provided_low_level, type_only_operands };
+const CandidateRule = enum { program, program_and_small, source, provided_low_level, type_only_operands };
 
 const MaterializationState = enum {
     unknown,
@@ -255,7 +263,7 @@ const InlineAnalyzer = struct {
         const low_level_rule_admits: ?bool = switch (self.rule) {
             .provided_low_level => (template orelse return null).provided_low_level != .none,
             .type_only_operands => (template orelse return null).provided_low_level == .operation_with_type_only_operands,
-            .program, .source => null,
+            .program, .program_and_small, .source => null,
         };
         if (low_level_rule_admits) |admits| {
             if (!admits) return null;
@@ -267,8 +275,144 @@ const InlineAnalyzer = struct {
             if (self.sourceSingleUseCandidate(fn_id)) |body| return .{ .body = body, .kind = .source_single_use };
             return null;
         }
-        if (self.singleUseCandidate(fn_id)) |body| return .{ .body = body, .kind = .single_use };
+        if (self.rule == .program_and_small) {
+            if (try self.smallBodyCandidate(fn_id)) |body| return .{ .body = body, .kind = .wrapper, .from_small_body = true };
+        }
+        if (try self.singleUseCandidate(fn_id)) |body| return .{ .body = body, .kind = .single_use };
         return null;
+    }
+
+    /// Small, return-free body eligible for inlining at direct call sites under
+    /// `Mode.wrappers_and_small` (`--opt=native`).
+    /// Admits loop-free helpers up to 72 AST nodes (or up to 80 AST nodes and
+    /// 12 calls when capture-free with `value_refs == 0` and at most 6 external
+    /// call sites, else up to 6 calls, including small captured comparator
+    /// closures up to 4 captures and closed control flow) and small closed
+    /// single-loop capture-free helpers up to 72 AST nodes, 6 calls, and at
+    /// most 16 external call sites; `scanCandidateBody` proves closedness,
+    /// `rejectCandidateCycles` prevents recursive expansion, and
+    /// `rejectExpandedSmallCandidates` bounds bottom-up transitive expansion
+    /// over the resulting acyclic candidate graph.
+    const max_loop_external_calls: u32 = 16;
+    const max_tiny_leaf_loop_external_calls: u32 = 64;
+    const max_tiny_leaf_loop_nodes: u32 = 44;
+    const max_expanded_small_nodes_loop_free: u32 = 160;
+    const max_expanded_small_nodes_with_loop: u32 = 96;
+
+    fn smallBodyCandidate(self: *const InlineAnalyzer, fn_id: SpecFnId) std.mem.Allocator.Error!?Lifted.ExprId {
+        const fn_use = self.use(fn_id);
+        if (fn_use.is_root or (fn_use.external_calls == 0 and fn_use.value_refs == 0)) return null;
+        const source_fn_id = self.source(fn_id);
+        const capture_count = self.solvedCaptureCount(source_fn_id);
+        if (capture_count > 4) return null;
+        const source_fn = self.solved.lifted.getFn(source_fn_id);
+        const body = switch (source_fn.body) {
+            .roc => |body_expr| body_expr,
+            .hosted => return null,
+        };
+
+        var walk: std.ArrayList(Lifted.ExprChild) = .empty;
+        defer walk.deinit(self.allocator);
+        var children: std.ArrayList(Lifted.ExprChild) = .empty;
+        defer children.deinit(self.allocator);
+        try walk.append(self.allocator, .{ .expr = body });
+
+        var node_count: u32 = 0;
+        var direct_calls: u32 = 0;
+        var loop_count: u32 = 0;
+        const low_fanout = fn_use.external_calls <= 6 and fn_use.value_refs == 0 and capture_count == 0;
+        const leaf_low_fanout = fn_use.external_calls <= 4 and fn_use.value_refs == 0 and capture_count == 0;
+        const max_nodes_loop_free: u32 = if (leaf_low_fanout) 160 else if (low_fanout) 80 else 72;
+        const max_nodes_with_loop: u32 = 72;
+        const max_direct_calls_loop_free: u32 = if (leaf_low_fanout) 24 else if (low_fanout) 12 else 6;
+        const max_direct_calls_with_loop: u32 = 6;
+
+        while (walk.pop()) |item| {
+            node_count += 1;
+            const limit: u32 = if (loop_count > 0) max_nodes_with_loop else max_nodes_loop_free;
+            if (node_count > limit) return null;
+            children.clearRetainingCapacity();
+            switch (item) {
+                .stmt => |stmt_id| switch (self.solved.lifted.getStmt(stmt_id)) {
+                    .return_, .dbg, .expect => return null,
+                    .let_, .expr, .uninitialized, .crash, .checked_error => try Lifted.appendStmtChildren(self.allocator, &self.solved.lifted, stmt_id, &children),
+                },
+                .expr => |expr_id| switch (self.solved.lifted.getExpr(expr_id).data) {
+                    .return_,
+                    .lambda,
+                    .fn_def,
+                    .dbg,
+                    .expect,
+                    .expect_err,
+                    => return null,
+                    .loop_ => {
+                        loop_count += 1;
+                        const loop_call_cap: u32 = if (direct_calls == 0) max_tiny_leaf_loop_external_calls else max_loop_external_calls;
+                        if (capture_count != 0 or loop_count > 1 or node_count > max_nodes_with_loop or direct_calls > max_direct_calls_with_loop or fn_use.external_calls > loop_call_cap) return null;
+                        try Lifted.appendChildren(self.allocator, &self.solved.lifted, expr_id, &children);
+                    },
+                    .call_proc => {
+                        direct_calls += 1;
+                        const call_limit: u32 = if (loop_count > 0) max_direct_calls_with_loop else max_direct_calls_loop_free;
+                        if (direct_calls > call_limit or (loop_count > 0 and fn_use.external_calls > max_loop_external_calls)) return null;
+                        try Lifted.appendChildren(self.allocator, &self.solved.lifted, expr_id, &children);
+                    },
+                    .call_value => {
+                        direct_calls += 1;
+                        const call_limit: u32 = if (loop_count > 0) max_direct_calls_with_loop else max_direct_calls_loop_free;
+                        if (direct_calls > call_limit or (loop_count > 0 and fn_use.external_calls > max_loop_external_calls)) return null;
+                        try Lifted.appendChildren(self.allocator, &self.solved.lifted, expr_id, &children);
+                    },
+                    .break_,
+                    .continue_,
+                    .join_point,
+                    .jump,
+                    .try_sequence,
+                    .try_record_sequence,
+                    .uninitialized,
+                    .uninitialized_payload,
+                    .crash,
+                    .checked_error,
+                    .comptime_exhaustiveness_failed,
+                    .@"unreachable",
+                    .local,
+                    .unit,
+                    .int_lit,
+                    .frac_f32_lit,
+                    .frac_f64_lit,
+                    .dec_lit,
+                    .str_lit,
+                    .bytes_lit,
+                    .def_ref,
+                    .fn_ref,
+                    .list,
+                    .tuple,
+                    .record,
+                    .record_update,
+                    .tag,
+                    .typed_boundary,
+                    .row_widen,
+                    .static_data_candidate,
+                    .comptime_value,
+                    .nominal,
+                    .literal_rejected,
+                    .let_,
+                    .low_level,
+                    .field_access,
+                    .tuple_access,
+                    .structural_eq,
+                    .structural_hash,
+                    .match_,
+                    .if_,
+                    .block,
+                    .if_initialized_payload,
+                    => try Lifted.appendChildren(self.allocator, &self.solved.lifted, expr_id, &children),
+                },
+            }
+            for (children.items) |child| try walk.append(self.allocator, child);
+        }
+        if (loop_count > 0 and fn_use.external_calls > max_loop_external_calls and (direct_calls != 0 or node_count > max_tiny_leaf_loop_nodes)) return null;
+        return body;
     }
 
     /// A body its module's source calls at one site. Every call to it in any
@@ -284,7 +428,7 @@ const InlineAnalyzer = struct {
         };
     }
 
-    fn singleUseCandidate(self: *const InlineAnalyzer, fn_id: SpecFnId) ?Lifted.ExprId {
+    fn singleUseCandidate(self: *const InlineAnalyzer, fn_id: SpecFnId) std.mem.Allocator.Error!?Lifted.ExprId {
         const fn_use = self.use(fn_id);
         if (fn_use.external_calls != 1 or fn_use.value_refs != 0 or fn_use.is_root) return null;
 
@@ -305,6 +449,28 @@ const InlineAnalyzer = struct {
             .roc => |body_expr| body_expr,
             .hosted => return null,
         };
+        // Under `--opt=native` (`Rule.program_and_small`), cap single-use inlining so
+        // large multi-loop dispatch engines stay separate procs (compiling in parallel
+        // with dedicated register allocation and compact stack frames).
+        if (self.rule == .program_and_small) {
+            const max_single_use_nodes: u32 = 512;
+            var walk: std.ArrayList(Lifted.ExprChild) = .empty;
+            defer walk.deinit(self.allocator);
+            var children: std.ArrayList(Lifted.ExprChild) = .empty;
+            defer children.deinit(self.allocator);
+            try walk.append(self.allocator, .{ .expr = body });
+            var node_count: u32 = 0;
+            while (walk.pop()) |item| {
+                node_count += 1;
+                if (node_count > max_single_use_nodes) return null;
+                children.clearRetainingCapacity();
+                switch (item) {
+                    .stmt => |stmt_id| try Lifted.appendStmtChildren(self.allocator, &self.solved.lifted, stmt_id, &children),
+                    .expr => |expr_id| try Lifted.appendChildren(self.allocator, &self.solved.lifted, expr_id, &children),
+                }
+                for (children.items) |child| try walk.append(self.allocator, child);
+            }
+        }
         return body;
     }
 
@@ -337,6 +503,8 @@ const InlineAnalyzer = struct {
     const CandidateNode = struct {
         fn_id: SpecFnId,
         candidate: Candidate,
+        own_nodes: u32,
+        own_loops: u32,
         callees_start: u32,
         callees_end: u32,
     };
@@ -382,7 +550,8 @@ const InlineAnalyzer = struct {
                 continue;
             };
             const callees_start: u32 = @intCast(graph.callees.items.len);
-            switch (try self.scanCandidateBody(candidate.body, self.solved.instances.specFnEnv(fn_id), &graph.callees)) {
+            const scan = try self.scanCandidateBody(candidate.body, self.solved.instances.specFnEnv(fn_id), &graph.callees);
+            switch (scan.shape) {
                 .closed => {},
                 .open => {
                     graph.callees.shrinkRetainingCapacity(callees_start);
@@ -394,6 +563,8 @@ const InlineAnalyzer = struct {
             try graph.nodes.append(self.allocator, .{
                 .fn_id = fn_id,
                 .candidate = candidate,
+                .own_nodes = scan.nodes,
+                .own_loops = scan.loops,
                 .callees_start = callees_start,
                 .callees_end = @intCast(graph.callees.items.len),
             });
@@ -403,6 +574,9 @@ const InlineAnalyzer = struct {
         // Rejecting a cycle's wrappers can leave a cycle of single-use
         // bodies alone, which every member of then leaves.
         try self.rejectCandidateCycles(&graph, .accepted);
+        if (self.rule == .program_and_small) {
+            try self.rejectExpandedSmallCandidates(&graph);
+        }
     }
 
     const BodyShape = enum {
@@ -412,29 +586,39 @@ const InlineAnalyzer = struct {
         open,
     };
 
+    const BodyScan = struct {
+        shape: BodyShape,
+        nodes: u32,
+        loops: u32,
+    };
+
     const WalkItem = struct { child: Lifted.ExprChild, loop_depth: usize };
 
     /// Prove that every break and continue in `body`, read under instance
     /// `env`, is owned by a loop inside it, appending each procedure it calls
-    /// directly to `callees`.
-    fn scanCandidateBody(self: *InlineAnalyzer, body: Lifted.ExprId, env: Instances.Env, callees: *std.ArrayList(SpecFnId)) std.mem.Allocator.Error!BodyShape {
+    /// directly to `callees`, and returning exact AST node and loop counts.
+    fn scanCandidateBody(self: *InlineAnalyzer, body: Lifted.ExprId, env: Instances.Env, callees: *std.ArrayList(SpecFnId)) std.mem.Allocator.Error!BodyScan {
         var walk: std.ArrayList(WalkItem) = .empty;
         defer walk.deinit(self.allocator);
         var children: std.ArrayList(Lifted.ExprChild) = .empty;
         defer children.deinit(self.allocator);
         try walk.append(self.allocator, .{ .child = .{ .expr = body }, .loop_depth = 0 });
+        var node_count: u32 = 0;
+        var loop_count: u32 = 0;
         while (walk.pop()) |item| {
+            node_count +|= 1;
             const depth = item.loop_depth;
             children.clearRetainingCapacity();
             switch (item.child) {
                 .stmt => |stmt_id| switch (self.solved.lifted.getStmt(stmt_id)) {
-                    .return_ => return .open,
+                    .return_ => return .{ .shape = .open, .nodes = node_count, .loops = loop_count },
                     .let_, .expr, .expect, .dbg, .uninitialized, .crash, .checked_error => try Lifted.appendStmtChildren(self.allocator, &self.solved.lifted, stmt_id, &children),
                 },
                 .expr => |expr_id| switch (self.solved.lifted.getExpr(expr_id).data) {
-                    .return_ => return .open,
-                    .break_, .continue_ => if (depth == 0) return .open else try Lifted.appendChildren(self.allocator, &self.solved.lifted, expr_id, &children),
+                    .return_ => return .{ .shape = .open, .nodes = node_count, .loops = loop_count },
+                    .break_, .continue_ => if (depth == 0) return .{ .shape = .open, .nodes = node_count, .loops = loop_count } else try Lifted.appendChildren(self.allocator, &self.solved.lifted, expr_id, &children),
                     .loop_ => |loop| {
+                        loop_count +|= 1;
                         const initial_values = self.solved.lifted.exprSpan(loop.initial_values);
                         for (0..initial_values.len) |index| try children.append(self.allocator, .{ .expr = GuardedList.at(initial_values, index) });
                         try walk.append(self.allocator, .{ .child = .{ .expr = loop.body }, .loop_depth = depth + 1 });
@@ -451,6 +635,33 @@ const InlineAnalyzer = struct {
                         if (Lifted.localDirectCallee(call)) |callee| {
                             const callee_env = Instances.referenceEnv(self.solved, expr_id, callee, env);
                             try callees.append(self.allocator, self.solved.instances.specFn(callee, callee_env));
+                        }
+                        try Lifted.appendChildren(self.allocator, &self.solved.lifted, expr_id, &children);
+                    },
+                    .call_value => |call| {
+                        // Track every lambda-set member reachable through a value call so
+                        // `rejectCandidateCycles` prevents recursive closure inlining.
+                        const callee_ref = Instances.resolve(self.solved, .{
+                            .ty = self.solved.expr_tys.items[@backingInt(call.callee)],
+                            .env = env,
+                        });
+                        const callee_content = Instances.content(self.solved, callee_ref);
+                        const callable_ref: ?Instances.Ref = if (callee_content == .func)
+                            Instances.resolve(self.solved, .{ .ty = callee_content.func.callable, .env = callee_ref.env })
+                        else if (callee_content == .lambda_set)
+                            callee_ref
+                        else
+                            null;
+                        if (callable_ref) |cref| {
+                            const callable_content = Instances.content(self.solved, cref);
+                            if (callable_content == .lambda_set) {
+                                var resolved: std.ArrayList(Instances.ResolvedMember) = .empty;
+                                defer resolved.deinit(self.allocator);
+                                try Instances.canonicalMembers(self.allocator, self.solved, callable_content.lambda_set, cref.env, &resolved);
+                                for (resolved.items) |member| {
+                                    try callees.append(self.allocator, self.solved.instances.specFn(member.source, member.env));
+                                }
+                            }
                         }
                         try Lifted.appendChildren(self.allocator, &self.solved.lifted, expr_id, &children);
                     },
@@ -480,7 +691,6 @@ const InlineAnalyzer = struct {
                     .expect_err,
                     .literal_rejected,
                     .let_,
-                    .call_value,
                     .low_level,
                     .field_access,
                     .tuple_access,
@@ -499,7 +709,77 @@ const InlineAnalyzer = struct {
             }
             for (children.items) |child| try walk.append(self.allocator, .{ .child = child, .loop_depth = depth });
         }
-        return .closed;
+        return .{ .shape = .closed, .nodes = node_count, .loops = loop_count };
+    }
+
+    /// Reject `smallBodyCandidate` functions whose bottom-up transitive inlining
+    /// over the acyclic accepted `CandidateGraph` exceeds exact expanded node or
+    /// loop budgets (e.g., a loop-free wrapper calling a 1-loop helper 3 times
+    /// expands to 3 loops and ~200 nodes per call site). Order-independent
+    /// postorder DFS on an explicit stack.
+    fn rejectExpandedSmallCandidates(self: *InlineAnalyzer, graph: *const CandidateGraph) std.mem.Allocator.Error!void {
+        const node_count = graph.nodes.items.len;
+        if (node_count == 0) return;
+        const expanded_nodes = try self.allocator.alloc(u32, node_count);
+        defer self.allocator.free(expanded_nodes);
+        const expanded_loops = try self.allocator.alloc(u32, node_count);
+        defer self.allocator.free(expanded_loops);
+        const settled = try self.allocator.alloc(bool, node_count);
+        defer self.allocator.free(settled);
+        @memset(expanded_nodes, 0);
+        @memset(expanded_loops, 0);
+        @memset(settled, false);
+
+        const Frame = struct { node: u32, next_callee: u32 };
+        var frames: std.ArrayList(Frame) = .empty;
+        defer frames.deinit(self.allocator);
+
+        for (0..node_count) |root_index| {
+            const root: u32 = @intCast(root_index);
+            if (settled[root] or !self.acceptedNode(graph, root)) continue;
+            try frames.append(self.allocator, .{ .node = root, .next_callee = 0 });
+            while (frames.items.len != 0) {
+                const frame = &frames.items[frames.items.len - 1];
+                const node = frame.node;
+                const callees = graph.calleeNodes(node);
+                if (frame.next_callee < callees.len) {
+                    const callee_fn = callees[frame.next_callee];
+                    frame.next_callee += 1;
+                    const callee: u32 = @backingInt(graph.node_of.get(@backingInt(callee_fn)) orelse continue);
+                    if (settled[callee] or !self.acceptedNode(graph, callee)) continue;
+                    try frames.append(self.allocator, .{ .node = callee, .next_callee = 0 });
+                    continue;
+                }
+                _ = frames.pop();
+                if (settled[node]) continue;
+                const cnode = graph.nodes.items[node];
+                var tot_nodes: u32 = cnode.own_nodes;
+                var tot_loops: u32 = cnode.own_loops;
+                for (callees) |callee_fn| {
+                    const callee: u32 = @backingInt(graph.node_of.get(@backingInt(callee_fn)) orelse continue);
+                    if (!self.acceptedNode(graph, callee)) continue;
+                    tot_nodes +|= expanded_nodes[callee];
+                    tot_loops +|= expanded_loops[callee];
+                }
+                if (cnode.candidate.from_small_body) {
+                    const fn_use = self.use(cnode.fn_id);
+                    const multi_materialized = fn_use.external_calls > 1 or fn_use.value_refs > 0;
+                    if (multi_materialized) {
+                        const is_tiny_leaf_loop = tot_loops == 1 and callees.len == 0 and tot_nodes <= max_tiny_leaf_loop_nodes;
+                        const loop_ext_cap: u32 = if (is_tiny_leaf_loop) max_tiny_leaf_loop_external_calls else max_loop_external_calls;
+                        const over_budget = tot_loops > 1 or
+                            (tot_loops == 1 and (tot_nodes > max_expanded_small_nodes_with_loop or fn_use.external_calls > loop_ext_cap)) or
+                            (tot_loops == 0 and tot_nodes > max_expanded_small_nodes_loop_free);
+                        if (over_budget) {
+                            self.decisions[@backingInt(cnode.fn_id)] = .never;
+                        }
+                    }
+                }
+                expanded_nodes[node] = tot_nodes;
+                expanded_loops[node] = tot_loops;
+                settled[node] = true;
+            }
+        }
     }
 
     /// Which nodes of the candidate graph one cycle pass considers.

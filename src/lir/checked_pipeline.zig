@@ -2257,7 +2257,18 @@ fn runProcedurePass(
     phase: ProcPasses.Phase,
     timing: ?*ProcPasses.Timing,
 ) Allocator.Error!void {
-    try runProcedureSegment(allocator, result, target, &.{phase}, timing, null);
+    try runProcedureSegmentFiltered(allocator, result, target, &.{phase}, timing, null, null);
+}
+
+fn runProcedurePassFiltered(
+    allocator: Allocator,
+    result: *LirProgram.Result,
+    target: TargetConfig,
+    phase: ProcPasses.Phase,
+    timing: ?*ProcPasses.Timing,
+    only_procs: []const LIR.LirProcSpecId,
+) Allocator.Error!void {
+    try runProcedureSegmentFiltered(allocator, result, target, &.{phase}, timing, null, only_procs);
 }
 
 fn runProcedureSegment(
@@ -2268,8 +2279,20 @@ fn runProcedureSegment(
     timing: ?*ProcPasses.Timing,
     guarded_reads: ?*const std.DynamicBitSetUnmanaged,
 ) Allocator.Error!void {
+    try runProcedureSegmentFiltered(allocator, result, target, phases, timing, guarded_reads, null);
+}
+
+fn runProcedureSegmentFiltered(
+    allocator: Allocator,
+    result: *LirProgram.Result,
+    target: TargetConfig,
+    phases: []const ProcPasses.Phase,
+    timing: ?*ProcPasses.Timing,
+    guarded_reads: ?*const std.DynamicBitSetUnmanaged,
+    only_procs: ?[]const LIR.LirProcSpecId,
+) Allocator.Error!void {
     if (phases.len == 0) return;
-    try ProcPasses.runSegmentTimed(
+    try ProcPasses.runSegmentTimedFiltered(
         allocator,
         &result.store,
         &result.layouts,
@@ -2279,6 +2302,7 @@ fn runProcedureSegment(
         timing,
         if (target.work_metrics) |metrics| &metrics.range_prove else null,
         guarded_reads,
+        only_procs,
     );
 }
 
@@ -2376,6 +2400,35 @@ fn finishLoweredOutput(
         PassDump.program(&lowered.lir_result, "after_loop_append");
     }
     if (target.prove_ranges) {
+        if (target.inline_mode == .wrappers_and_small) {
+            const PureGvnLicm = @import("pure_gvn_licm.zig");
+            // Fold constant integer expressions (e.g. `(32 - 15).to_u8_wrap() -> 17`)
+            // in place without allocating new CFStmts so body chunks stay valid.
+            _ = try PureGvnLicm.foldConstantsInPlace(&lowered.lir_result.store, allocator);
+            // Under `--opt=native`, inline small leaf helpers BEFORE the single parallel
+            // `RangeProve` pass (recording body chunks & merging shapes per modified caller),
+            // then run parallel tag-fusion/scalarize/prune ONLY on those modified callers so
+            // `RangeProve` and `computeProcSummaries` each run exactly once in parallel!
+            var inlined_callers = std.ArrayList(LIR.LirProcSpecId).empty;
+            defer inlined_callers.deinit(allocator);
+            const inlined_count = try PureGvnLicm.inlineLeafProcs(&lowered.lir_result.store, allocator, &inlined_callers);
+            if (inlined_count > 0) {
+                if (target.fuse_tag_cases) {
+                    try runProcedurePassFiltered(allocator, &lowered.lir_result, pass_target, .tag_fusion, pass_timing, inlined_callers.items);
+                }
+                var guarded_reads = try @import("comptime_value_guards.zig").guardedSlots(allocator, &lowered.lir_result, if (frozen.*) |*data| data else null);
+                defer if (guarded_reads) |*set| set.deinit(allocator);
+                try runProcedureSegmentFiltered(
+                    allocator,
+                    &lowered.lir_result,
+                    pass_target,
+                    &.{ .scalarize, .prune_join_params },
+                    pass_timing,
+                    if (guarded_reads) |*set| set else null,
+                    inlined_callers.items,
+                );
+            }
+        }
         try runProcedurePass(allocator, &lowered.lir_result, pass_target, .range, pass_timing);
         PassDump.program(&lowered.lir_result, "after_range");
     }
@@ -2383,7 +2436,11 @@ fn finishLoweredOutput(
         try runProcedurePass(allocator, &lowered.lir_result, pass_target, .box_reuse, pass_timing);
         PassDump.program(&lowered.lir_result, "after_box_reuse");
     }
-    // No procedure-local rewrite runs after this, and the steps below append
+    if (target.prove_ranges and target.inline_mode == .wrappers_and_small) {
+        const PureGvnLicm = @import("pure_gvn_licm.zig");
+        try PureGvnLicm.runAllProcsParallel(&lowered.lir_result.store, &lowered.lir_result.layouts, allocator, target.post_check_executor);
+    }
+    // No pre-ARC procedure-local rewrite runs after this, and the steps below append
     // and replace rows without recording body chunks.
     lowered.lir_result.store.releaseBodyChunks();
     var return_slot_scope = PassStepScope.begin(target.timing, .return_slot);
@@ -2540,6 +2597,17 @@ fn finishLoweredOutput(
     var immortal_scope = PassStepScope.begin(target.timing, .immortal_locals);
     _ = try ImmortalLocals.elide(allocator, &lowered.lir_result.store, if (target.immortal_string_literals) .static_data_and_strings else .static_data);
     immortal_scope.end();
+
+    // Unified post-ARC scalar optimization pipeline: folds ARC-proven
+    // `list_owned_unique(unique=0x1)` -> `1`, specializes remaining non-unique
+    // non-RC scalar `list_set` sites (Z3 #121), scalarizes pure struct joins,
+    // normalizes tiny tail joins, hoists `list_get_unsafe` field extracts, and
+    // cleans up dead pure scalars in one per-procedure pass. Never touches any
+    // RC statement or refcounted local.
+    if (target.prove_ranges and target.prove_uniqueness and target.inline_mode == .wrappers_and_small) {
+        const PureGvnLicm = @import("pure_gvn_licm.zig");
+        _ = try PureGvnLicm.runPostArcScalarPipelineParallel(&lowered.lir_result.store, &lowered.lir_result.layouts, allocator, target.post_check_executor);
+    }
 
     var guards_scope = PassStepScope.begin(target.timing, .comptime_value_guards);
     try @import("comptime_value_guards.zig").insert(allocator, &lowered.lir_result, if (frozen.*) |*data| data else null);

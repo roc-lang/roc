@@ -403,6 +403,22 @@ pub fn cloneForProcRewrite(self: *const Self, allocator: Allocator, proc_id: Lir
     return result;
 }
 
+/// Create a worker body shard with a private mutable `LirProcSpec` for `proc_id`
+/// and no coordinator-chunk prefix mutations (for post-ARC parallel passes that
+/// clone `proc_id`'s body into the shard's own append-only suffix and commit via
+/// `appendBodyShard`).
+pub fn cloneForDetachedProcRewrite(self: *const Self, allocator: Allocator, proc_id: LirProcSpecId) Allocator.Error!Self {
+    std.debug.assert(self.body_coordinator == null);
+    var result = try self.cloneForBodyShard(allocator);
+    errdefer result.deinit();
+    result.proc_rewrite = .{
+        .proc_id = proc_id,
+        .proc = self.getProcSpec(proc_id),
+        .chunks = &.{},
+    };
+    return result;
+}
+
 /// The body chunks of the procedure this worker rewrites: the coordinator
 /// rows it may write. The coordinator can validate disjoint ownership before
 /// publishing a phase.

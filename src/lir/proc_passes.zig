@@ -180,6 +180,8 @@ const TaskContext = struct {
     /// Static data reads the compile-time value guards will guard; see
     /// `runSegmentTimed`.
     guarded_reads: ?*const std.DynamicBitSetUnmanaged = null,
+    /// Whole-program read-only interprocedural list-length summaries for `.range`.
+    range_summaries: ?*const RangeProve.ProcSummaryTable = null,
     shard: ?LirStore = null,
     failed: bool = false,
     completed: bool = false,
@@ -270,7 +272,7 @@ const TaskContext = struct {
                 var joins = BodyClone.JoinParamIndex.init(scratch_allocator);
                 defer joins.deinit();
                 joins.next_join_point = next_join.*;
-                self.range_work = try RangeProve.runProcWithScratch(shard, self.layouts, self.proc, try laneScratch(RangeProve.LaneScratch, lane), analysis.?, &joins);
+                self.range_work = try RangeProve.runProcWithScratchAndSummaries(shard, self.layouts, self.proc, try laneScratch(RangeProve.LaneScratch, lane), analysis.?, &joins, self.range_summaries);
                 next_join.* = joins.next_join_point;
             },
             .box_reuse => try BoxReuse.runProcWithScratch(shard, self.layouts, self.proc, scratch_allocator, analysis.?),
@@ -283,18 +285,22 @@ const TaskContext = struct {
 const min_chunk_locals = 64;
 
 /// The procedure tasks of one segment as the items of an ordered run.
+/// `order` dispatches longest procedures first (LPT) to minimize tail worker
+/// idle time, while commits still proceed in original `contexts` order for
+/// bit-for-bit determinism.
 const SegmentBatch = struct {
     pub const Error = Allocator.Error;
 
     contexts: []TaskContext,
+    order: []const usize,
     source: *const LirStore,
 
     pub fn weight(self: *const SegmentBatch, index: usize) u64 {
-        return 1 + @as(u64, self.source.getProcSpecImmediate(self.contexts[index].proc).frame_locals.len);
+        return 1 + @as(u64, self.source.getProcSpecImmediate(self.contexts[self.order[index]].proc).frame_locals.len);
     }
 
     pub fn runItem(self: *SegmentBatch, index: usize, worker: TaskExecutor.Worker) Error!void {
-        try self.contexts[index].executeOnLane(worker);
+        try self.contexts[self.order[index]].executeOnLane(worker);
     }
 
     pub fn commitItem(_: *SegmentBatch, _: usize) Error!void {}
@@ -355,6 +361,23 @@ pub fn runSegmentTimed(
     range_work: ?*RangeProve.WorkStats,
     guarded_reads: ?*const std.DynamicBitSetUnmanaged,
 ) Allocator.Error!void {
+    return runSegmentTimedFiltered(allocator, store, layouts, phases, executor, metrics, timing, range_work, guarded_reads, null);
+}
+
+/// `runSegmentTimed`, restricted to `only_procs` when non-null (used for
+/// targeted post-inlining cleanup before the single parallel `RangeProve` pass).
+pub fn runSegmentTimedFiltered(
+    allocator: Allocator,
+    store: *LirStore,
+    layouts: *layout.Store,
+    phases: []const Phase,
+    executor: ?TaskExecutor.Executor,
+    metrics: ?*ParallelMetrics,
+    timing: ?*Timing,
+    range_work: ?*RangeProve.WorkStats,
+    guarded_reads: ?*const std.DynamicBitSetUnmanaged,
+    only_procs: ?[]const LIR.LirProcSpecId,
+) Allocator.Error!void {
     std.debug.assert(phases.len != 0);
     if (phases.len > 1) for (phases) |phase| std.debug.assert(fusible(phase));
     const leader = @backingInt(phases[0]);
@@ -362,18 +385,29 @@ pub fn runSegmentTimed(
     defer if (timing) |active| {
         active.wall_ns[leader] +|= active.since(segment_started);
     };
+    var range_summaries: RangeProve.ProcSummaryTable = .{};
+    defer range_summaries.deinit(allocator);
+    var has_range_summaries = false;
     for (phases) |phase| switch (phase) {
         .trmc => try Trmc.prepareLayouts(store, layouts),
         .box_reuse => try BoxReuse.prepareLayouts(store, layouts),
-        .branch_expectation, .tag_fusion, .prune_join_params, .scalarize, .loop_append, .range => {},
+        .range => {
+            range_summaries = try RangeProve.computeProcSummaries(store, layouts, allocator);
+            has_range_summaries = true;
+        },
+        .branch_expectation, .tag_fusion, .prune_join_params, .scalarize, .loop_append => {},
     };
     var contexts = std.ArrayList(TaskContext).empty;
     defer {
         for (contexts.items) |*context| if (context.shard) |*shard| shard.deinit();
         contexts.deinit(allocator);
     }
-    for (0..store.procSpecCount()) |index| {
-        const proc: LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
+    const candidate_count = if (only_procs) |list| list.len else store.procSpecCount();
+    for (0..candidate_count) |index| {
+        const proc: LIR.LirProcSpecId = if (only_procs) |list|
+            list[index]
+        else
+            @fromBackingInt(@intCast(@as(u32, @intCast(index))));
         // A static initializer is straight-line construction LIR that the
         // static data materializer evaluates and no backend emits: it has no
         // branch, call, join, or loop for a phase to rewrite, and ARC places
@@ -398,6 +432,7 @@ pub fn runSegmentTimed(
             .verify_only = !admitted,
             .timing = timing,
             .guarded_reads = guarded_reads,
+            .range_summaries = if (has_range_summaries) &range_summaries else null,
         });
     }
     if (timing) |active| active.prepare_ns[leader] +|= active.since(segment_started);
@@ -427,7 +462,23 @@ pub fn runSegmentTimed(
     };
     const rewrite_started: i96 = if (timing) |active| active.now() else 0;
     if (parallel) {
-        var batch: SegmentBatch = .{ .contexts = contexts.items, .source = store };
+        const order = try allocator.alloc(usize, contexts.items.len);
+        defer allocator.free(order);
+        for (order, 0..) |*slot, i| slot.* = i;
+        const LptSort = struct {
+            contexts: []const TaskContext,
+            source: *const LirStore,
+
+            fn lessThan(ctx: @This(), a: usize, b: usize) bool {
+                const wa = ctx.source.getProcSpecImmediate(ctx.contexts[a].proc).frame_locals.len;
+                const wb = ctx.source.getProcSpecImmediate(ctx.contexts[b].proc).frame_locals.len;
+                if (wa != wb) return wa > wb;
+                return a < b;
+            }
+        };
+        std.mem.sort(usize, order, LptSort{ .contexts = contexts.items, .source = store }, LptSort.lessThan);
+
+        var batch: SegmentBatch = .{ .contexts = contexts.items, .order = order, .source = store };
         var ordered: ?TaskExecutor.OrderedTiming = if (timing) |active| .{ .std_io = active.std_io } else null;
         var sequential_lane = TaskExecutor.LaneState.init(allocator);
         defer sequential_lane.deinit();

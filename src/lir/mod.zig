@@ -61,6 +61,8 @@ pub const Trmc = @import("trmc.zig");
 pub const TailCallBuilder = core.TailCallBuilder;
 /// Compact textual LIR dumps for golden tests and debug flags.
 pub const DebugPrint = @import("debug_print.zig");
+/// Pure-Alias GVN and algebraic simplification over Roc's 3-region uniqueness model.
+pub const PureGvnLicm = @import("pure_gvn_licm.zig");
 /// Checked integer arithmetic metadata shared by LIR producers and consumers.
 pub const CheckedArithmetic = core.CheckedArithmetic;
 /// Exact predicate/result peephole shared by direct backends.
@@ -201,6 +203,7 @@ test "lir tests" {
     std.testing.refAllDecls(ArcDismantle);
     std.testing.refAllDecls(LirImage);
     std.testing.refAllDecls(FrameCallables);
+    std.testing.refAllDecls(PureGvnLicm);
 }
 
 /// Canonical packed product data and committed-layout copy plans.
