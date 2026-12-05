@@ -23131,11 +23131,15 @@ fn finishDef(self: *Self, state: *DefActivity, def_does_fx: bool, env: *Env) std
     if (self.rejected_value_annotations.contains(def.pattern)) {
         try self.markErroneousValueExpr(def.expr);
     }
+    // An effectful top-level value's right-hand side is retired as a runtime
+    // error, and (when unannotated, or destructuring) its binders become
+    // erroneous below. Never poison `expr_var`'s solved class: it may be
+    // shared with another binding or an imported/builtin nominal type
+    // (design.md "Every Rejection Is Explicit Recovery").
     if (def_does_fx) {
         _ = try self.problems.appendProblem(.{ .effectful_top_level = .{
             .region = self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(def.expr)),
         } });
-        try self.markErroneous(expr_var);
         try self.markErroneousValueExpr(def.expr);
     }
     // An unannotated value that always crashes has no value: the crash

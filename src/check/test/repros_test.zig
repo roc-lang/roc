@@ -2318,3 +2318,21 @@ test "check - repro - a top-level type variable first written in a dropped annot
         try env.assertDefTypeOptions("m", case.expected, .{ .allow_type_errors = false, .allow_can_errors = true });
     }
 }
+
+test "check - repro - rejecting an effectful top-level value leaves shared concrete types intact" {
+    var env = try TestEnv.init("T100",
+        \\T100 := [A].{
+        \\    f! : { r0 : U64 } => Bool
+        \\    f! = |{ r0: _ }| False
+        \\}
+        \\
+        \\xs : List(Bool)
+        \\xs = []
+        \\
+        \\bad = T100.f!({ r0: 0.U64 })
+    );
+    defer env.deinit();
+
+    try env.assertTypeErrorTitles(&.{"Effectful Top Level Value"});
+    try env.assertDefTypeOptions("xs", "List(Bool)", .{ .allow_type_errors = true });
+}
