@@ -24502,6 +24502,18 @@ them when it selected the target. The record is consumed, not identity: those
 variables are determined by the selected targets, and the specialization is
 keyed by its completed substitution.
 
+The recorded substitution is written in the checked types of the body that
+selected the target, so it may mention that body's own variables: its scheme
+variables and its local inferred types. Read on its own, it means nothing
+outside that body. When evidence carries such a substitution out of the
+body, Monotype instantiates it in the body's own context while the body
+lowers, where its scope binds those variables. The resulting cells seal with
+the body's graph and relocate into the coordinator's store when the body
+commits, the same way the body's own requests do. The body that consumes the
+evidence imports those sealed types. A substitution whose checked types are
+all closed mentions no variable of the recording body, so it travels as
+checked types and instantiates in a fresh context of its module.
+
 An evidence-dependent dispatch whose checked plan authorizes nested-contract
 reuse consumes the already-materialized contract directly. Its targets and
 terminal verdicts were selected at the checked edge; composite requirements
