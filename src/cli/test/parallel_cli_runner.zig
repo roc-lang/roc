@@ -15,6 +15,7 @@
 //!   --llvm-only          Run only the size and speed LLVM backend jobs
 //!   --specialize=<yes|no> Override the runtime lowering strategy for platform jobs
 //!   --cross-target <name> Build platform cases for this target without running them
+//!   --cross-opt <opt>    Build the cross target's cases at dev, size or speed (default: speed)
 //!   --glue-roc <path>    Roc binary to use for glue generation (default: <roc_binary>)
 //!   --glue-opt <opt>     Glue execution mode: default, dev, size, or speed
 //!   --verbose            Print PASS results and timing details
@@ -153,6 +154,26 @@ const OptMode = enum(u8) {
             .dev => "dev",
             .size => "size",
             .speed => "speed",
+        };
+    }
+};
+
+/// A cross-compiled case's target, and the optimization level it builds
+/// at: the one `--cross-opt` names, or speed.
+const CrossBuild = struct {
+    target: []const u8,
+    opt: OptMode = .speed,
+    /// Whether `--cross-opt` named the level, so the case name shows it.
+    opt_named: bool = false,
+
+    /// The `--opt` argument for `roc build`. It is always passed, so the
+    /// build and the case's expectations agree on the level.
+    fn optArg(self: CrossBuild) []const u8 {
+        return switch (self.opt) {
+            .interpreter => unreachable, // parseRunnerArgs refuses --cross-opt=interpreter
+            .dev => "--opt=dev",
+            .size => "--opt=size",
+            .speed => "--opt=speed",
         };
     }
 };
@@ -528,8 +549,8 @@ const PlatformCase = struct {
         native_run,
         /// Build natively, run with --test <spec>; check exit code 0
         io_spec: []const u8,
-        /// Build for the named cross-compilation target without running.
-        cross_compile: []const u8,
+        /// Build for a cross-compilation target without running.
+        cross_compile: CrossBuild,
     };
 };
 
@@ -1230,7 +1251,7 @@ fn hostOnlySkipFor(spec: CliCase, host_only: bool) ?[]const u8 {
     const reason = "requires cross-compilation targets (skipped in -Dhost-only build)";
     return switch (spec.body) {
         .platform => |platform| switch (platform.test_kind) {
-            .cross_compile => |cross_target_name| if (RocTarget.fromString(cross_target_name)) |target|
+            .cross_compile => |cross| if (RocTarget.fromString(cross.target)) |target|
                 (if (target.matchesHostOsAndArch()) null else reason)
             else
                 null,
@@ -1314,16 +1335,16 @@ fn buildCases(
     backends: BackendSelection,
     suites: SuiteSelection,
     glue_options: GlueRunnerOptions,
-    cross_target: ?[]const u8,
+    cross: ?CrossBuild,
 ) CliRunnerError![]const CliCase {
     var cases: std.ArrayListUnmanaged(CliCase) = .empty;
 
     if (suites.includes(.platforms)) {
         for (&platform_config.platforms) |platform| {
-            if (cross_target) |target| {
-                const target_info = platform_config.findTarget(platform, target) orelse continue;
+            if (cross) |cross_build| {
+                const target_info = platform_config.findTarget(platform, cross_build.target) orelse continue;
                 if (target_info.requires_linux and builtin.os.tag != .linux) continue;
-                try appendCrossCompilePlatformSpecs(allocator, &cases, platform, target, filters);
+                try appendCrossCompilePlatformSpecs(allocator, &cases, platform, cross_build, filters);
             } else {
                 for (&(base_test_opts ++ llvm_test_opts)) |opt| {
                     if (!backends.admits(opt)) continue;
@@ -1583,13 +1604,13 @@ fn appendCrossCompilePlatformSpecs(
     allocator: Allocator,
     cases: *std.ArrayListUnmanaged(CliCase),
     platform: platform_config.PlatformConfig,
-    target: []const u8,
+    cross: CrossBuild,
     filters: []const []const u8,
 ) CliRunnerError!void {
     switch (platform.test_apps) {
         .single => |app_name| {
             const roc_file = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ platform.base_dir, app_name });
-            try appendCrossCompileCase(allocator, cases, platform.name, target, roc_file, &.{}, filters);
+            try appendCrossCompileCase(allocator, cases, platform.name, cross, roc_file, &.{}, filters);
         },
         .spec_list => |specs| {
             for (specs) |spec| {
@@ -1597,7 +1618,7 @@ fn appendCrossCompilePlatformSpecs(
                     allocator,
                     cases,
                     platform.name,
-                    target,
+                    cross,
                     spec.roc_file,
                     spec.expected_build_stderr_contains,
                     filters,
@@ -1606,7 +1627,7 @@ fn appendCrossCompilePlatformSpecs(
         },
         .simple_list => |specs| {
             for (specs) |spec| {
-                try appendCrossCompileCase(allocator, cases, platform.name, target, spec.roc_file, &.{}, filters);
+                try appendCrossCompileCase(allocator, cases, platform.name, cross, spec.roc_file, &.{}, filters);
             }
         },
     }
@@ -1616,12 +1637,15 @@ fn appendCrossCompileCase(
     allocator: Allocator,
     cases: *std.ArrayListUnmanaged(CliCase),
     platform: []const u8,
-    target: []const u8,
+    cross: CrossBuild,
     roc_file: []const u8,
     expected_build_stderr_contains: []const []const u8,
     filters: []const []const u8,
 ) CliRunnerError!void {
-    const name = try std.fmt.allocPrint(allocator, "{s} [cross {s}]", .{ roc_file, target });
+    const name = if (cross.opt_named)
+        try std.fmt.allocPrint(allocator, "{s} [cross {s} {s}]", .{ roc_file, cross.target, cross.opt.cliName() })
+    else
+        try std.fmt.allocPrint(allocator, "{s} [cross {s}]", .{ roc_file, cross.target });
     const case = CliCase{
         .id = cases.items.len,
         .suite = .platforms,
@@ -1630,7 +1654,7 @@ fn appendCrossCompileCase(
             .roc_file = roc_file,
             .platform = platform,
             .expected_build_stderr_contains = expected_build_stderr_contains,
-            .test_kind = .{ .cross_compile = target },
+            .test_kind = .{ .cross_compile = cross },
         } },
     };
     if (matchesFilters(case, filters)) {
@@ -7698,7 +7722,7 @@ fn runPlatformCase(io: std.Io, allocator: Allocator, spec: CliCase, timeout_ms: 
         return .{ .status = .infra_error, .phase = .setup, .duration_ns = timer.read(), .message = "failed to set isolated temp dir" };
 
     const result = switch (platform.test_kind) {
-        .cross_compile => |target| runCrossCompileTest(io, allocator, target, platform, roc_file, output_name, &env_map, dirs.work_dir, &timer, timeout_ms),
+        .cross_compile => |cross| runCrossCompileTest(io, allocator, cross, platform, roc_file, output_name, &env_map, dirs.work_dir, &timer, timeout_ms),
         .native_run, .io_spec => blk: {
             const backend = spec.backend orelse
                 break :blk TestResult{ .status = .infra_error, .phase = .setup, .duration_ns = timer.read(), .message = "platform case missing backend" };
@@ -7880,7 +7904,7 @@ fn runCompiledTest(
 fn runCrossCompileTest(
     io: std.Io,
     allocator: Allocator,
-    target: []const u8,
+    cross: CrossBuild,
     platform: PlatformCase,
     roc_file: []const u8,
     output_name: []const u8,
@@ -7889,13 +7913,13 @@ fn runCrossCompileTest(
     timer: *harness.Timer,
     timeout_ms: u64,
 ) TestResult {
-    const target_arg = std.fmt.allocPrint(allocator, "--target={s}", .{target}) catch
+    const target_arg = std.fmt.allocPrint(allocator, "--target={s}", .{cross.target}) catch
         return .{ .status = .infra_error, .phase = .setup, .duration_ns = timer.read(), .message = "failed to allocate target arg" };
     defer allocator.free(target_arg);
     const output_arg = std.fmt.allocPrint(allocator, "--output={s}", .{output_name}) catch
         return .{ .status = .infra_error, .phase = .setup, .duration_ns = timer.read(), .message = "failed to allocate output arg" };
     defer allocator.free(output_arg);
-    const build_argv = &[_][]const u8{ roc_binary_path, "build", target_arg, output_arg, roc_file };
+    const build_argv = &[_][]const u8{ roc_binary_path, "build", target_arg, cross.optArg(), output_arg, roc_file };
 
     var build_timer = harness.Timer.start() catch
         return .{ .status = .infra_error, .phase = .build, .duration_ns = timer.read(), .message = "no clock" };
@@ -7911,7 +7935,7 @@ fn runCrossCompileTest(
         return .{ .status = .infra_error, .phase = .build, .duration_ns = timer.read(), .build_ns = build_timer.read(), .message = msg };
     };
     const build_ns = build_timer.read();
-    const expected_stderr = platform.expected_build_stderr_contains;
+    const expected_stderr = expectedBuildStderrForBackend(cross.opt, platform.expected_build_stderr_contains);
     if (processTimedOut(build_result.stderr) or hasMemoryErrors(build_result.stderr) != null or
         !buildSucceededOrExpectedDiagnostics(build_result, expected_stderr))
     {
@@ -26222,6 +26246,7 @@ fn printUsage() void {
         \\  --llvm-only          Run only the size and speed LLVM backend jobs
         \\  --specialize=<yes|no> Override the runtime lowering strategy for platform jobs
         \\  --cross-target <name> Build platform cases for this target without running them
+        \\  --cross-opt <opt>    Build the cross target's cases at dev, size or speed (default: speed)
         \\  --glue-roc <path>    Roc binary to use for glue generation (default: <roc_binary>)
         \\  --glue-opt <opt>     Glue execution mode: default, dev, size, or speed
         \\  --scratch-root=<dir> Absolute directory for every file the cases write (required)
@@ -26237,6 +26262,7 @@ const ParsedRunnerArgs = struct {
     glue_roc: ?[]const u8 = null,
     specialization_arg: ?[]const u8 = null,
     cross_target: ?[]const u8 = null,
+    cross_opt: ?OptMode = null,
     llvm_only: bool = false,
 
     fn backends(self: ParsedRunnerArgs) BackendSelection {
@@ -26261,6 +26287,16 @@ fn parseGlueExecutionMode(value: []const u8) ?GlueExecutionMode {
     return null;
 }
 
+/// The optimization level `--cross-opt` names. The interpreter is not one:
+/// it runs on the machine that builds, so it cannot build for another.
+fn parseCrossOpt(value: []const u8) ?OptMode {
+    const opt = std.meta.stringToEnum(OptMode, value) orelse return null;
+    return switch (opt) {
+        .interpreter => null,
+        .dev, .size, .speed => opt,
+    };
+}
+
 fn isKnownCrossTarget(value: []const u8) bool {
     for (platform_config.platforms) |platform| {
         if (platform_config.findTarget(platform, value) != null) return true;
@@ -26280,6 +26316,7 @@ fn parseRunnerArgs(allocator: Allocator, process_args: std.process.Args) CliRunn
     var glue_roc: ?[]const u8 = null;
     var specialization_arg: ?[]const u8 = null;
     var cross_target: ?[]const u8 = null;
+    var cross_opt: ?OptMode = null;
     var llvm_only = false;
     var saw_suite = false;
     var i: usize = 1;
@@ -26337,6 +26374,21 @@ fn parseRunnerArgs(allocator: Allocator, process_args: std.process.Args) CliRunn
                 return error.InvalidArgs;
             }
             cross_target = value;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--cross-opt") or std.mem.startsWith(u8, arg, "--cross-opt=")) {
+            const value = if (std.mem.startsWith(u8, arg, "--cross-opt=")) arg["--cross-opt=".len..] else value: {
+                i += 1;
+                if (i >= raw_args.len) {
+                    std.debug.print("missing value for --cross-opt\n", .{});
+                    return error.InvalidArgs;
+                }
+                break :value raw_args[i];
+            };
+            cross_opt = parseCrossOpt(value) orelse {
+                std.debug.print("--cross-opt takes dev, size or speed, not {s}\n", .{value});
+                return error.InvalidArgs;
+            };
             continue;
         }
         if (std.mem.startsWith(u8, arg, "--scratch-root=")) {
@@ -26405,6 +26457,10 @@ fn parseRunnerArgs(allocator: Allocator, process_args: std.process.Args) CliRunn
         std.debug.print("--cross-target can only be used with the platforms suite\n", .{});
         return error.InvalidArgs;
     }
+    if (cross_opt != null and cross_target == null) {
+        std.debug.print("--cross-opt needs --cross-target\n", .{});
+        return error.InvalidArgs;
+    }
     if (cross_target != null and llvm_only) {
         std.debug.print("--cross-target and --llvm-only cannot be combined\n", .{});
         return error.InvalidArgs;
@@ -26423,6 +26479,7 @@ fn parseRunnerArgs(allocator: Allocator, process_args: std.process.Args) CliRunn
         .glue_roc = glue_roc,
         .specialization_arg = specialization_arg,
         .cross_target = cross_target,
+        .cross_opt = cross_opt,
         .llvm_only = llvm_only,
     };
 }
@@ -26513,7 +26570,7 @@ test "cross target builds one build-only case per matching platform spec" {
         .base,
         suites,
         .{},
-        "x64musl",
+        .{ .target = "x64musl" },
     );
 
     const fx = platform_config.findPlatform("fx").?;
@@ -26524,8 +26581,34 @@ test "cross target builds one build-only case per matching platform spec" {
         try std.testing.expectEqual(@as(?OptMode, null), case.backend);
         try std.testing.expect(std.mem.startsWith(u8, case.body.platform.roc_file, "test/fx/"));
         if (std.meta.activeTag(case.body.platform.test_kind) != .cross_compile) return error.TestUnexpectedResult;
-        try std.testing.expectEqualStrings("x64musl", case.body.platform.test_kind.cross_compile);
+        try std.testing.expectEqualStrings("x64musl", case.body.platform.test_kind.cross_compile.target);
+        try std.testing.expectEqualStrings("--opt=speed", case.body.platform.test_kind.cross_compile.optArg());
     }
+}
+
+test "a cross target's cases build at the optimization level --cross-opt names" {
+    var arena = collections.SingleThreadArena.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var suites = SuiteSelection{};
+    suites.add(.platforms);
+    const cases = try buildCases(
+        std.testing.io,
+        arena.allocator(),
+        &.{"test/int/"},
+        .base,
+        suites,
+        .{},
+        .{ .target = "arm32musl", .opt = .dev, .opt_named = true },
+    );
+    try std.testing.expectEqual(@as(usize, 1), cases.len);
+    try std.testing.expectEqualStrings("test/int/app.roc [cross arm32musl dev]", cases[0].name);
+    try std.testing.expectEqualStrings("--opt=dev", cases[0].body.platform.test_kind.cross_compile.optArg());
+
+    try std.testing.expectEqual(OptMode.dev, parseCrossOpt("dev").?);
+    try std.testing.expectEqual(OptMode.speed, parseCrossOpt("speed").?);
+    try std.testing.expectEqual(@as(?OptMode, null), parseCrossOpt("interpreter"));
+    try std.testing.expectEqual(@as(?OptMode, null), parseCrossOpt("fast"));
 }
 
 /// Entry point for the parallel CLI test runner.
@@ -26568,7 +26651,7 @@ pub fn main(init: std.process.Init) CliRunnerError!void {
     glue_execution_mode = parsed.glue_options.execution_mode;
     platform_specialization_arg = parsed.specialization_arg;
 
-    const tests = try buildCases(init.io, spec_arena.allocator(), args.filters, parsed.backends(), parsed.suites, parsed.glue_options, parsed.cross_target);
+    const tests = try buildCases(init.io, spec_arena.allocator(), args.filters, parsed.backends(), parsed.suites, parsed.glue_options, if (parsed.cross_target) |target| .{ .target = target, .opt = parsed.cross_opt orelse .speed, .opt_named = parsed.cross_opt != null } else null);
     if (tests.len == 0) return;
     const timeout_ms = effectiveTimeoutMs(args, parsed.suites);
 
@@ -26586,7 +26669,11 @@ pub fn main(init: std.process.Init) CliRunnerError!void {
     std.debug.print("=== CLI Test Runner ===\n", .{});
     std.debug.print("{d} tests, {d} workers, {d}s timeout", .{ tests.len, max_children, timeout_ms / 1000 });
     if (parsed.cross_target) |target| {
-        std.debug.print(", cross target: {s}\n\n", .{target});
+        if (parsed.cross_opt) |opt| {
+            std.debug.print(", cross target: {s} at --opt={s}\n\n", .{ target, opt.cliName() });
+        } else {
+            std.debug.print(", cross target: {s}\n\n", .{target});
+        }
     } else {
         switch (parsed.backends()) {
             .base => std.debug.print(", backends: interpreter, dev\n\n", .{}),
