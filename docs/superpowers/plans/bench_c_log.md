@@ -750,3 +750,59 @@ Raw wall ms, min / median / max (secondary; raw ratios include process start and
 - Raw wall geomean (secondary): Roc/C-idio = 0.88x | Roc/C-tuned = 1.72x
 - No-op process medians across workloads: C 1.49-1.84 ms, Roc 1.62-2.09 ms
 - Agreement (default and perturbed input, against `c_idiomatic`): 14 exact, 2 within 1e-06 relative tolerance, 0 DIFF. The perturbed input changed the C output on 14 of 16 workloads.
+
+## opt-6-nbody-slp (2026-12-05 03:26:37 ET) (harness rev 2)
+- Method: net ms = median(wall) - median(no-op process of the same toolchain, timed in the same rounds); 15 interleaved rounds per workload, order rotated each round; `±` is (MAD of wall + MAD of no-op) / net. A ratio is too short (†) when its C net time is under 5 ms. Not comparable with entries from harness rev 1 (raw wall ratios, smaller problem sizes).
+- Host: Darwin arm64, 18 CPUs, load average at start 2.01 2.07 2.17
+- C compiler: `Apple clang version 21.0.0 (clang-2100.3.34.2)` (`c_idiomatic`: `-O3`, `c_tuned`: `-O3 -march=native -flto`; target-cpu `apple-m1` by default and `apple-m1` with `-march=native` (the same CPU, so `-march=native` changes nothing here))
+- Roc compiler: `/Users/jack/code/roc/.claude/worktrees/beat-c-campaign/zig-out/bin/roc` (modified 2026-12-05 03:26:18 ET, reports `Roc compiler version release-fast-0da5dafb`; opts: `native, speed`, primary `native`; host: libc `malloc`/`free`)
+- Compiler check: binary commit `0da5dafb` matches HEAD and `src/` is clean.
+- Environment of every timed child (complete): `LC_ALL=C PATH=/usr/bin:/bin`. Allocator-relevant variables set in it: none (system default allocator settings). Allocator-relevant variables present in the harness's own environment and withheld from children: none.
+
+Net of process start (primary):
+
+| Workload | Category | C-idio net ms | C-tuned net ms | Roc(native) net ms | net Roc/C-idio | net Roc/C-tuned | Measurable | Agree |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `collatz_400k` | int/branch | 33.64 ±0% | 33.72 ±0% | **33.72 ±0%** | **1.00x** | **1.00x** | yes | exact |
+| `list_sum_200m` | list/loop | 12.74 ±1% | 12.82 ±1% | **17.57 ±1%** | **1.38x** | **1.37x** | yes | exact |
+| `aoc_parse_960k` | str/parse | 53.94 ±0% | 8.41 ±2% | **43.78 ±2%** | **0.81x** | **5.21x** | yes | exact |
+| `dict_800k` | hash/dict | 33.44 ±1% | 11.78 ±1% | **28.55 ±1%** | **0.85x** | **2.42x** | yes | exact |
+| `json_to_str_2m` | str/build | 175.42 ±1% | 12.09 ±2% | **67.57 ±0%** | **0.39x** | **5.59x** | yes | exact |
+| `sort_2m` | sort/cmp | 126.57 ±1% | 9.85 ±1% | **42.76 ±0%** | **0.34x** | **4.34x** | yes | exact |
+| `nbody_f64` | fp/physics | 16.32 ±0% | 15.40 ±0% | **24.08 ±1%** | **1.48x** | **1.56x** | yes | tol 3.1e-13 (roc_native, roc_speed) |
+| `matmul_f64` | fp/linalg | 38.06 ±0% | 14.64 ±1% | **49.79 ±0%** | **1.31x** | **3.40x** | yes | tol 6.2e-15 (roc_native, roc_speed) |
+| `dec_finance` | dec/i128 | 16.64 ±1% | 14.81 ±1% | **7.91 ±1%** | **0.48x** | **0.53x** | yes | exact |
+| `binary_trees` | adt/arc | 30.33 ±3% | 9.15 ±1% | **17.48 ±1%** | **0.58x** | **1.91x** | yes | exact |
+| `bytecode_vm` | vm/switch | 30.65 ±1% | 15.07 ±1% | **34.96 ±3%** | **1.14x** | **2.32x** | yes | exact |
+| `sha256_4mb` | crypto/u32 | 8.46 ±1% | 8.49 ±1% | **9.87 ±1%** | **1.17x** | **1.16x** | yes | exact |
+| `json_parse_100k` | parse/fsm | 12.14 ±1% | 13.31 ±1% | **10.64 ±1%** | **0.88x** | **0.80x** | yes | exact |
+| `closure_pipe` | hof/closure | 13.88 ±1% | 12.34 ±1% | **16.98 ±1%** | **1.22x** | **1.38x** | yes | exact |
+| `sieve_2m` | arr/strided | 13.75 ±2% | 13.05 ±3% | **13.32 ±1%** | **0.97x** | **1.02x** | yes | exact |
+| `dijkstra_512` | graph/heap | 10.80 ±1% | 9.96 ±2% | **15.18 ±1%** | **1.41x** | **1.52x** | yes | exact |
+
+Raw wall ms, min / median / max (secondary; raw ratios include process start and are compressed toward 1.0; builds ran 8 at a time, so build ms is indicative only):
+
+| Workload | no-op C | no-op Roc | C-idio | C-tuned | Roc(native) | Roc(speed) | raw Roc/C-idio | raw Roc/C-tuned | Build ms (idio/tuned/native) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `collatz_400k` | 1.01 / 1.09 / 28.51 | 1.12 / 1.20 / 33.75 | 34.61 / 34.73 / 36.77 | 34.64 / 34.81 / 35.20 | 34.82 / 34.92 / 37.09 | 44.10 / 44.32 / 44.87 | 1.01x | 1.00x | 50/95/38 |
+| `list_sum_200m` | 0.99 / 1.06 / 1.14 | 1.08 / 1.12 / 1.31 | 13.72 / 13.80 / 14.15 | 13.74 / 13.88 / 14.47 | 18.50 / 18.69 / 19.32 | 45.43 / 46.23 / 46.63 | 1.35x | 1.35x | 60/91/40 |
+| `aoc_parse_960k` | 0.97 / 1.08 / 1.20 | 1.10 / 1.17 / 1.28 | 54.26 / 55.02 / 56.49 | 9.28 / 9.49 / 10.37 | 43.22 / 44.95 / 47.25 | 55.51 / 56.98 / 58.52 | 0.82x | 4.74x | 70/71/53 |
+| `dict_800k` | 1.06 / 1.29 / 1.40 | 1.44 / 1.50 / 1.59 | 34.31 / 34.74 / 35.91 | 12.33 / 13.08 / 13.54 | 29.79 / 30.05 / 31.29 | 36.87 / 37.47 / 38.18 | 0.87x | 2.30x | 55/59/84 |
+| `json_to_str_2m` | 1.02 / 1.12 / 1.29 | 1.13 / 1.22 / 1.52 | 172.74 / 176.54 / 180.33 | 12.65 / 13.21 / 13.85 | 68.37 / 68.80 / 69.99 | 89.59 / 95.62 / 102.02 | 0.39x | 5.21x | 65/76/72 |
+| `sort_2m` | 1.05 / 1.24 / 1.40 | 1.27 / 1.35 / 1.45 | 125.76 / 127.81 / 132.40 | 10.88 / 11.09 / 11.50 | 43.79 / 44.11 / 44.49 | 37.79 / 37.94 / 38.10 | 0.35x | 3.98x | 54/86/179 |
+| `nbody_f64` | 0.97 / 1.01 / 1.14 | 1.04 / 1.09 / 1.17 | 17.16 / 17.34 / 17.62 | 16.30 / 16.42 / 17.39 | 25.01 / 25.18 / 26.33 | 30.42 / 30.46 / 30.58 | 1.45x | 1.53x | 96/117/119 |
+| `matmul_f64` | 0.95 / 1.02 / 1.19 | 1.03 / 1.08 / 1.17 | 38.95 / 39.07 / 39.52 | 15.49 / 15.66 / 15.84 | 50.65 / 50.88 / 51.26 | 76.68 / 76.82 / 77.14 | 1.30x | 3.25x | 66/69/52 |
+| `dec_finance` | 0.96 / 1.03 / 1.10 | 1.06 / 1.11 / 1.34 | 17.51 / 17.67 / 18.55 | 15.75 / 15.84 / 16.71 | 8.63 / 9.02 / 9.24 | 15.34 / 15.40 / 15.45 | 0.51x | 0.57x | 86/89/38 |
+| `binary_trees` | 0.97 / 1.02 / 1.06 | 1.04 / 1.08 / 1.28 | 30.30 / 31.34 / 33.91 | 10.03 / 10.17 / 10.27 | 18.27 / 18.57 / 18.73 | 18.69 / 19.22 / 20.71 | 0.59x | 1.83x | 60/60/41 |
+| `bytecode_vm` | 0.97 / 1.05 / 1.20 | 1.06 / 1.15 / 1.23 | 31.07 / 31.70 / 33.62 | 15.98 / 16.12 / 16.43 | 32.61 / 36.11 / 38.06 | 95.07 / 95.61 / 100.43 | 1.14x | 2.24x | 56/58/67 |
+| `sha256_4mb` | 0.95 / 1.01 / 1.15 | 1.03 / 1.06 / 1.22 | 9.42 / 9.48 / 10.86 | 9.46 / 9.50 / 9.88 | 10.86 / 10.94 / 11.19 | 11.42 / 11.51 / 11.54 | 1.15x | 1.15x | 58/59/69 |
+| `json_parse_100k` | 1.00 / 1.02 / 1.17 | 1.04 / 1.08 / 1.17 | 12.90 / 13.15 / 13.64 | 13.90 / 14.33 / 14.62 | 11.19 / 11.72 / 12.20 | 13.21 / 13.42 / 13.64 | 0.89x | 0.82x | 61/65/54 |
+| `closure_pipe` | 0.99 / 1.32 / 1.41 | 1.14 / 1.18 / 1.43 | 15.13 / 15.20 / 15.55 | 13.32 / 13.66 / 13.84 | 17.90 / 18.16 / 18.34 | 20.70 / 21.12 / 21.29 | 1.19x | 1.33x | 61/60/48 |
+| `sieve_2m` | 0.92 / 1.03 / 1.10 | 0.99 / 1.08 / 1.19 | 14.54 / 14.78 / 15.19 | 13.53 / 14.08 / 14.77 | 14.13 / 14.40 / 14.86 | 23.57 / 23.86 / 23.88 | 0.97x | 1.02x | 99/65/42 |
+| `dijkstra_512` | 0.98 / 1.09 / 1.18 | 1.10 / 1.15 / 1.28 | 11.47 / 11.89 / 12.27 | 10.86 / 11.05 / 11.83 | 15.91 / 16.34 / 16.78 | 16.38 / 16.62 / 16.79 | 1.37x | 1.48x | 66/72/77 |
+
+- **Net geomean, all workloads:** Roc/C-idio = **0.88x** (n=16) | Roc/C-tuned = **1.78x** (n=16)
+- **Net geomean, measurable only (C net >= 5 ms):** Roc/C-idio = **0.88x** (n=16 of 16) | Roc/C-tuned = **1.78x** (n=16 of 16)
+- Raw wall geomean (secondary): Roc/C-idio = 0.88x | Roc/C-tuned = 1.73x
+- No-op process medians across workloads: C 1.01-1.32 ms, Roc 1.06-1.50 ms
+- Agreement (default and perturbed input, against `c_idiomatic`): 14 exact, 2 within 1e-06 relative tolerance, 0 DIFF. The perturbed input changed the C output on 14 of 16 workloads.
