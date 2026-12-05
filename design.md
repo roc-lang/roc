@@ -25233,12 +25233,11 @@ exactly the items the in-place loop writes. The transform's result type cannot
 be what it compares: the reference the reuse test holds is an instance of its
 own that is never called, so it lacks the callables that reach the returned
 items from elsewhere, and an item laid out without their captures can be
-smaller than the one written. `list_map_can_reuse` keeps the transform as an
-operand, which relates the transform's parameter to the input's items. The
-binding is a value no runtime operation reads: `.lss` lowering emits nothing
-for it, while `.boxy`, which lowers every statement and compares the
-transform's result type (every closure there has one layout), builds and drops
-the empty list on each call.
+smaller than the one written. Neither operation takes the transform: its
+parameter meets the input's items where the in-place loop calls it on an
+extracted item. The binding is a value no runtime operation reads: `.lss`
+lowering emits nothing for it, while `.boxy`, which lowers every statement,
+builds and drops the empty list on each call.
 
 Every lifted function's type is registered before any body is solved.
 Definitions are output in `FnId` order because consumers reach functions only
@@ -26109,8 +26108,7 @@ The property is declared, never inferred. `LowLevel.procedureKeyedByLayout` is
 the explicit allow list of operations whose lowering is layout-only; a new
 operation is not on it until someone adds it after checking its lowering. An
 operation stays off the list when its lowering reads anything but operand and
-result layouts: `list_map_can_reuse` takes a transform for its solved function
-type and reads its type-only output list,
+result layouts: `list_map_can_reuse` reads its type-only output list's type,
 `dict_pseudo_seed` reads the program's seed mode, and operations over fixed
 types gain nothing from the key and are not listed. A template carries its
 operation explicitly: the Builtin low-level transform records the operation

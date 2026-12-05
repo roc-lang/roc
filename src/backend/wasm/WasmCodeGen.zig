@@ -12111,7 +12111,7 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
                 try self.emitI32Const(0);
                 return;
             }
-            // list_map_can_reuse(list, transform) -> U8: the list uniquely owns
+            // list_map_can_reuse(list) -> U8: the list uniquely owns
             // its allocation and is not a seamless slice. Wasm is
             // single-threaded, so a plain refcount load suffices.
             const list_local = try self.emitProcLocalToNewLocal(GuardedList.at(args, 0), .i32);
