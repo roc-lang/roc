@@ -169,25 +169,23 @@ pub fn Emit(comptime machine_abi: Abi) type {
     if (machine_abi.isa() != .arm32) {
         @compileError("arm32.Emit requires an arm32 ABI");
     }
-    // The CPU floor: NEON holds vector locals, and without `hwdiv` word
-    // division calls `__aeabi_*` helpers. Roc names no CPU floor of its own
-    // for arm32 (`RocTarget.cpuContract`), so each arm32 target gets Zig's arm
-    // baseline; if a Zig upgrade moves that baseline, the code generated here
-    // must move with it. `.ARM.attributes` in `object/elf.zig` states this
-    // floor; change both together.
+    // The CPU floor (`RocTarget.cpuContract`, `CpuLevel`): NEON holds
+    // vector locals, and without integer divide word division calls the
+    // `__aeabi_*` helpers. `.ARM.attributes` in `object/elf.zig` states
+    // this floor; change both together.
     comptime {
+        @setEvalBranchQuota(100_000);
         for (@typeInfo(RocTarget).@"enum".field_names) |name| {
             const target = @field(RocTarget, name);
-            const arch = target.toCpuArch();
-            if (arch != .arm) continue;
-            const os: std.Target.Os = .{ .tag = target.toOsTag(), .version_range = .{ .none = {} } };
-            const baseline = std.Target.Cpu.baseline(arch, os);
-            if (target.requiredRuntimeCpuFeatures().count() != 0)
-                @compileError("arm32.Emit assumes Zig's arm baseline, but " ++ target.toName() ++ " names CPU features of its own");
-            if (!baseline.has(.arm, .neon))
-                @compileError("arm32.Emit lowers SIMD to NEON, but Zig's arm baseline for " ++ target.toName() ++ " lacks NEON");
-            if (baseline.hasAny(.arm, &.{ .hwdiv, .hwdiv_arm }))
-                @compileError("arm32.Emit divides through __aeabi helpers, but Zig's arm baseline for " ++ target.toName() ++ " has hwdiv");
+            if (target.toCpuArch() != .arm) continue;
+            const features = target.codegenCpuFeatures() orelse
+                @compileError("arm32.Emit needs the CPU floor RocTarget.cpuContract names, but it names none for " ++ name);
+            if (!std.Target.arm.featureSetHas(features, .neon))
+                @compileError("arm32.Emit lowers SIMD to NEON, but the CPU floor of " ++ name ++ " lacks NEON");
+            if (!std.Target.arm.featureSetHas(features, .d32))
+                @compileError("arm32.Emit uses d16-d31, but the CPU floor of " ++ name ++ " lacks VFPv3-D32");
+            if (std.Target.arm.featureSetHasAny(features, .{ .hwdiv, .hwdiv_arm }))
+                @compileError("arm32.Emit divides through __aeabi helpers, but the CPU floor of " ++ name ++ " has integer divide");
         }
     }
 
