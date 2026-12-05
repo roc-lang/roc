@@ -6927,6 +6927,7 @@ pub const Interpreter = struct {
             .box_box => try self.evalBoxBox(args[0], ll.ret_layout, ll.alloc_storage, ll.arena, ll.stack_box_ptr),
             .box_unbox, .box_unbox_borrowed => try self.evalBoxUnbox(args[0], ll.ret_layout),
             .box_prepare_update => try self.evalBoxPrepareUpdate(args[0], ll.ret_layout, ll.unique_args),
+            .box_prepare_overwrite => try self.evalBoxPrepareOverwrite(args[0], ll.ret_layout, ll.unique_args),
             .erased_capture_load, .erased_capture_load_borrowed => try self.evalErasedCaptureLoad(args[0], ll.ret_layout),
             .erased_capture_take => blk: {
                 const value = try self.evalErasedCaptureLoad(args[0], ll.ret_layout);
@@ -8473,6 +8474,66 @@ pub const Interpreter = struct {
                     boxed,
                     ret_layout,
                     1,
+                );
+
+                const result = try self.alloc(ret_layout);
+                self.writeBoxedDataPointer(result, fresh);
+                return result;
+            },
+            .scalar,
+            .list,
+            .list_of_zst,
+            .struct_,
+            .closure,
+            .erased_callable,
+            .zst,
+            .hole,
+            .tag_union,
+            .ptr,
+            .dynamic,
+            => return error.RuntimeError,
+        }
+    }
+
+    fn evalBoxPrepareOverwrite(self: *LirInterpreter, boxed: Value, ret_layout: layout_mod.Idx, unique_args: u64) Error!Value {
+        const ret_layout_val = self.layout_store.getLayout(ret_layout);
+        switch (ret_layout_val.tag) {
+            .box_of_zst => return try self.layoutRuntime().allocBoxOfZstValue(self.valueHooks(), ret_layout),
+            .box => {
+                const box_info = self.layoutRuntime().boxAllocInfo(self.valueHooks(), ret_layout_val);
+                const data_ptr = self.readBoxedDataPointer(boxed) orelse {
+                    const result = try self.alloc(ret_layout);
+                    self.writeBoxedDataPointer(result, null);
+                    return result;
+                };
+
+                if (box_info.elem_size == 0 or (unique_args & 1) != 0 or builtins.utils.isUnique(data_ptr, &self.roc_ops)) {
+                    if (box_info.elem_size != 0 and box_info.contains_rc) {
+                        self.performBuiltinInternalRc(
+                            "interpreter.box_prepare_overwrite.payload_decref",
+                            .decref,
+                            .{ .ptr = data_ptr },
+                            box_info.elem_layout,
+                            1,
+                        );
+                    }
+                    const result = try self.alloc(ret_layout);
+                    self.writeBoxedDataPointer(result, data_ptr);
+                    return result;
+                }
+
+                self.performBuiltinInternalRc(
+                    "interpreter.box_prepare_overwrite.input_decref",
+                    .decref,
+                    boxed,
+                    ret_layout,
+                    1,
+                );
+
+                const fresh = try self.allocRocDataWithRc(
+                    box_info.elem_size,
+                    box_info.elem_alignment,
+                    box_info.contains_rc,
                 );
 
                 const result = try self.alloc(ret_layout);

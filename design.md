@@ -31066,10 +31066,36 @@ proc-wide operand counts to prove that the consumed input box and returned box
 have no consumers outside the rewrite. Control-flow regions or additional box
 consumers are rejected rather than classified from source shape or names.
 Payload layouts that themselves own collection or aggregate RC units use the
-consuming-unbox path instead of `reuse_box`: keeping the outer allocation live
-would keep those nested units logically stored during a uniqueness-checked
-mutation. Flat payloads and existing scalar box-reuse cases retain the direct
-allocation-reuse rewrite.
+consuming-unbox path instead of `box_prepare_update` in the straight-line
+wrapper rewrite: keeping the outer allocation live across an arbitrary call or
+uniqueness-checked mutation would keep those nested units logically stored
+during a uniqueness-checked mutation. Flat payloads and existing scalar
+box-reuse cases retain the direct `box_prepare_update` rewrite.
+
+In addition to that straight-line wrapper rewrite, `src/lir/box_reuse.zig`
+performs three structural pre-ARC Perceus `Box` reuse rewrites:
+
+- **Identity fold**: `box_box(box_unbox(b))` (through local aliases) with
+  identical committed box layout and an unmutated `b` folds directly to
+  `assign_ref .local b`, eliding a dead `box_unbox` when it has no other reads.
+- **TRMC hole reuse**: inside a `tail_transform == .trmc` procedure, a single-use
+  `box_unbox(b)` whose straight-line path allocates a same-layout TRMC hole via
+  `box_alloc_zeroed()` + `ptr_cast` and passes the hole pointer to a loop join
+  parameter that is stored on every non-crash path is rewritten to
+  `box_prepare_update(b)` + `ptr_cast` + `ptr_load`. Because `box_prepare_update`
+  copies the payload when shared or reuses the cell in place when unique, the
+  subsequent `ptr_store` safely overwrites the cell on the next iteration.
+- **General dead-box overwrite (`box_prepare_overwrite`)**: a single-use
+  `box_unbox(b)` followed along a straight-line path, across `switch_stmt` arms,
+  or across single-predecessor enclosing joins by a same-layout `box_box(v)` is
+  rewritten to `res = box_prepare_overwrite(b); p = ptr_cast(res); ptr_store(p, v)`.
+  Unlike `box_prepare_update`, `box_prepare_overwrite` consumes `b` and returns
+  uninitialized writable storage for `v`: when unique it decrefs the old payload
+  and reuses `b`'s allocation; when shared it decrefs `b` and allocates a fresh
+  cell without cloning the old payload. When `b`'s payload contains refcounted
+  values, the search stops at any call or any low-level op that observes
+  refcounts or performs runtime uniqueness checks so ARC's consuming-unbox path
+  continues to preserve child uniqueness for in-place `List`/`Str` mutations.
 
 `reuse_erased_callable` is the erased-callable counterpart. Erased callables are
 not ordinary `Box(T)` payloads; their allocation stores a callable entry, an

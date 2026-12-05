@@ -655,6 +655,11 @@ pub const LowLevel = enum(u16) {
     /// runtime check succeeds; otherwise copies the payload into a fresh box,
     /// retains nested payload children, and releases the consumed input.
     box_prepare_update,
+    /// Box(T) -> Box(T): consume a box and return a unique uninitialized box
+    /// of the same layout for complete overwrite. Reuses the allocation when
+    /// unique (dropping existing refcounted payload children first); otherwise
+    /// releases the consumed input and allocates fresh storage.
+    box_prepare_overwrite,
     /// (capture pointer, owner) -> captures: read an erased frame's capture
     /// record from the capture pointer. The owner is the frame's reuse
     /// argument, the erased-callable allocation holding the capture bytes
@@ -1362,6 +1367,7 @@ pub const LowLevel = enum(u16) {
         .box_unbox_borrowed = byType(.retainsResultBorrowingArgs(arg_0)).elements(&.{.layout}),
 
         .box_prepare_update = byType(.runtimeUniqueness(arg_0)).mutatesMemory(),
+        .box_prepare_overwrite = byType(.runtimeUniqueness(arg_0)).mutatesMemory(),
 
         .erased_capture_load = byType(.{ .may_retain_or_release = true, .consume_args = arg_1, .result_shares_args = arg_1 }),
         .erased_capture_load_borrowed = byType(.retainsResultBorrowingArgs(arg_1)),

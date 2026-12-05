@@ -7566,7 +7566,7 @@ pub const Builder = struct {
                             }
                             current = s.next;
                             continue;
-                        } else if (s.op == .box_prepare_update) {
+                        } else if (s.op == .box_prepare_update or s.op == .box_prepare_overwrite) {
                             const target_layout = self.runtimeLayout(self.store.getLocal(s.target).layout_idx);
                             const lv = self.layouts.getLayout(target_layout);
                             if (lv.tag == .box_of_zst or (lv.tag == .box and self.layoutByteSize(lv.getIdx()) == 0)) {
@@ -7579,10 +7579,14 @@ pub const Builder = struct {
                             const sz_vr = try self.emitConstI64(block, @intCast(box_abi.elem_size));
                             const al_vr = try self.emitConstI64(block, @intCast(box_abi.elem_alignment));
                             const rc_vr = try self.emitConstI64(block, if (box_abi.contains_refcounted) 1 else 0);
-                            const inc_vr = try self.emitRcCallbackAddr(block, .incref, box_abi.elem_layout_idx, box_abi.contains_refcounted);
                             const dec_vr = try self.emitRcCallbackAddr(block, .decref, box_abi.elem_layout_idx, box_abi.contains_refcounted);
                             const um_vr = try self.emitConstI64(block, updateModeImm(extra.unique_args));
-                            try self.emitCallBuiltin(block, .box_prepare_update, &.{ a0, sz_vr, al_vr, rc_vr, inc_vr, dec_vr, um_vr }, &.{dst});
+                            if (s.op == .box_prepare_update) {
+                                const inc_vr = try self.emitRcCallbackAddr(block, .incref, box_abi.elem_layout_idx, box_abi.contains_refcounted);
+                                try self.emitCallBuiltin(block, .box_prepare_update, &.{ a0, sz_vr, al_vr, rc_vr, inc_vr, dec_vr, um_vr }, &.{dst});
+                            } else {
+                                try self.emitCallBuiltin(block, .box_prepare_overwrite, &.{ a0, sz_vr, al_vr, rc_vr, dec_vr, um_vr }, &.{dst});
+                            }
                             current = s.next;
                             continue;
                         } else if (s.op == .list_release_excess_capacity or s.op == .list_reverse) {

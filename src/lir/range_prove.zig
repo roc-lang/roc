@@ -12573,6 +12573,7 @@ const Pass = struct {
             .box_unbox,
             .box_unbox_borrowed,
             .box_prepare_update,
+            .box_prepare_overwrite,
             .erased_capture_load,
             .erased_capture_load_borrowed,
             .erased_capture_take,

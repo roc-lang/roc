@@ -751,7 +751,7 @@ pub fn Bridge(comptime CG: type) type {
                                 try stack.append(self.allocator, s.next);
                                 continue;
                             }
-                            if (s.op == .box_prepare_update and ScalarKind.isPtrOrBox(self.layout_store, a0_l) and ScalarKind.isPtrOrBox(self.layout_store, t_l)) {
+                            if ((s.op == .box_prepare_update or s.op == .box_prepare_overwrite) and ScalarKind.isPtrOrBox(self.layout_store, a0_l) and ScalarKind.isPtrOrBox(self.layout_store, t_l)) {
                                 const lv = self.layout_store.getLayout(t_l);
                                 if (lv.tag == .box_of_zst or lv.tag == .box) {
                                     try stack.append(self.allocator, s.next);

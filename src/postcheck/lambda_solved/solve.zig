@@ -3517,6 +3517,7 @@ const Solver = struct {
             .list_sublist_borrowed,
             .box_unbox_borrowed,
             .box_prepare_update,
+            .box_prepare_overwrite,
             .box_alloc_zeroed,
             .erased_capture_load,
             .erased_capture_load_borrowed,

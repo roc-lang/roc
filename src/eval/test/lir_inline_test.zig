@@ -1503,6 +1503,7 @@ const ProcShape = struct {
     box_box_count: usize = 0,
     box_unbox_count: usize = 0,
     box_prepare_update_count: usize = 0,
+    box_prepare_overwrite_count: usize = 0,
     ptr_cast_count: usize = 0,
     ptr_load_count: usize = 0,
     ptr_store_count: usize = 0,
@@ -5695,6 +5696,7 @@ fn collectLirResultProcShape(
                 if (stmt.op == .box_box) shape.box_box_count += 1;
                 if (stmt.op == .box_unbox or stmt.op == .box_unbox_borrowed) shape.box_unbox_count += 1;
                 if (stmt.op == .box_prepare_update) shape.box_prepare_update_count += 1;
+                if (stmt.op == .box_prepare_overwrite) shape.box_prepare_overwrite_count += 1;
                 if (stmt.op == .ptr_cast) shape.ptr_cast_count += 1;
                 if (stmt.op == .ptr_load) shape.ptr_load_count += 1;
                 if (stmt.op == .ptr_store) shape.ptr_store_count += 1;
@@ -7561,11 +7563,12 @@ test "destination baseline: boxed record update reboxes a list and string payloa
 
     try std.testing.expectEqual(@as(usize, 1), shape.box_unbox_count);
     try std.testing.expectEqual(@as(usize, 1), shape.box_box_count);
+    try std.testing.expectEqual(@as(usize, 0), shape.box_prepare_overwrite_count);
     try std.testing.expect(shape.struct_assign_count >= 2);
     try std.testing.expect(shape.tag_assign_count >= 2);
 }
 
-test "destination phase 3: direct boxed update wrapper keeps aggregate ownership explicit" {
+test "destination phase 3: direct boxed update wrapper reuses box via overwrite when no uniqueness-checked op intervenes" {
     const allocator = std.testing.allocator;
     var lowered_source = try lowerModule(allocator,
         \\Model : {
@@ -7590,17 +7593,18 @@ test "destination phase 3: direct boxed update wrapper keeps aggregate ownership
     const root_shape = try collectProcShape(allocator, &lowered_source.lowered, try rootProc(&lowered_source.lowered));
 
     try std.testing.expectEqual(@as(usize, 1), try reachableProcShapeFieldTotal(allocator, &lowered_source.lowered, "box_unbox_count"));
-    try std.testing.expectEqual(@as(usize, 1), try reachableProcShapeFieldTotal(allocator, &lowered_source.lowered, "box_box_count"));
+    try std.testing.expectEqual(@as(usize, 0), try reachableProcShapeFieldTotal(allocator, &lowered_source.lowered, "box_box_count"));
     try std.testing.expectEqual(@as(usize, 0), try reachableProcShapeFieldTotal(allocator, &lowered_source.lowered, "box_prepare_update_count"));
-    try std.testing.expectEqual(@as(usize, 0), try reachableProcShapeFieldTotal(allocator, &lowered_source.lowered, "ptr_cast_count"));
+    try std.testing.expectEqual(@as(usize, 1), try reachableProcShapeFieldTotal(allocator, &lowered_source.lowered, "box_prepare_overwrite_count"));
+    try std.testing.expectEqual(@as(usize, 1), try reachableProcShapeFieldTotal(allocator, &lowered_source.lowered, "ptr_cast_count"));
     try std.testing.expectEqual(@as(usize, 0), try reachableProcShapeFieldTotal(allocator, &lowered_source.lowered, "ptr_load_count"));
-    try std.testing.expectEqual(@as(usize, 0), try reachableProcShapeFieldTotal(allocator, &lowered_source.lowered, "ptr_store_count"));
+    try std.testing.expectEqual(@as(usize, 1), try reachableProcShapeFieldTotal(allocator, &lowered_source.lowered, "ptr_store_count"));
     try std.testing.expectEqual(@as(usize, 0), try reachableProcShapeFieldTotal(allocator, &lowered_source.lowered, "store_struct_count"));
-    try std.testing.expectEqual(@as(usize, 0), root_shape.ptr_store_count);
+    try std.testing.expectEqual(@as(usize, 1), root_shape.ptr_store_count);
     try std.testing.expectEqual(@as(usize, 0), try reachableReturnSlotProcCount(allocator, &lowered_source.lowered));
 }
 
-test "destination phase 3: effectful boxed update wrapper keeps aggregate ownership explicit" {
+test "destination phase 3: effectful boxed update wrapper reuses box via overwrite when no uniqueness-checked op intervenes" {
     const allocator = std.testing.allocator;
     var lowered_source = try lowerModule(allocator,
         \\Model : {
@@ -7620,8 +7624,9 @@ test "destination phase 3: effectful boxed update wrapper keeps aggregate owners
     defer lowered_source.deinit(allocator);
 
     try std.testing.expectEqual(@as(usize, 1), try reachableProcShapeFieldTotal(allocator, &lowered_source.lowered, "box_unbox_count"));
-    try std.testing.expectEqual(@as(usize, 1), try reachableProcShapeFieldTotal(allocator, &lowered_source.lowered, "box_box_count"));
+    try std.testing.expectEqual(@as(usize, 0), try reachableProcShapeFieldTotal(allocator, &lowered_source.lowered, "box_box_count"));
     try std.testing.expectEqual(@as(usize, 0), try reachableProcShapeFieldTotal(allocator, &lowered_source.lowered, "box_prepare_update_count"));
+    try std.testing.expectEqual(@as(usize, 1), try reachableProcShapeFieldTotal(allocator, &lowered_source.lowered, "box_prepare_overwrite_count"));
 }
 
 test "destination baseline: boxed lambda is packed then boxed" {

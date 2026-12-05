@@ -2381,7 +2381,7 @@ pub fn noteStmtShapes(self: *Self, stmt: CFStmt) void {
             .i64_literal, .i128_literal, .f64_literal, .f32_literal, .dec_literal, .proc_ref => {},
         },
         .assign_low_level => |assign| {
-            if (assign.op == .box_box) self.shapes.box_box = true;
+            if (assign.op == .box_box or assign.op == .box_alloc_zeroed) self.shapes.box_box = true;
             if (CheckedArithmetic.isFamily(assign.op)) self.shapes.checked_arithmetic = true;
             if (assign.op == .num_div_by_checked or assign.op == .num_div_trunc_by_checked or assign.op == .num_rem_by_checked or assign.op == .num_mod_by_checked) self.shapes.checked_division = true;
             if (assign.op == .simd_concat_shift_bytes) self.shapes.simd_concat_shift = true;

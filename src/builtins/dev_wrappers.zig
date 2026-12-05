@@ -1383,6 +1383,33 @@ pub fn roc_builtins_box_prepare_update(payload_ptr: ?[*]u8, payload_size: usize,
     return fresh;
 }
 
+/// Prepare a consumed boxed payload for complete overwrite: reuse its
+/// allocation in place when unique (dropping any existing refcounted payload
+/// children first), or release the shared box and allocate fresh uninitialized
+/// storage of the same layout.
+pub fn roc_builtins_box_prepare_overwrite(payload_ptr: ?[*]u8, payload_size: usize, payload_alignment: u32, payload_has_refcounted_children: bool, payload_decref: ?RcDropFn, update_mode: utils.UpdateMode) callconv(.c) ?[*]u8 {
+    const roc_ops = in_process_host.ops();
+    if (payload_size == 0 or payload_ptr == null) {
+        return payload_ptr;
+    }
+
+    if (update_mode == .InPlace or utils.isUnique(payload_ptr, roc_ops)) {
+        if (payload_has_refcounted_children) {
+            const decref = payload_decref orelse utils.builtinInvariant(roc_ops, "box overwrite of a payload with refcounted children received no payload decref callback");
+            decref(payload_ptr);
+        }
+        return payload_ptr;
+    }
+
+    roc_builtins_box_decref_with(payload_ptr, payload_alignment, payload_decref);
+    return allocateWithRefcountC(
+        payload_size,
+        payload_alignment,
+        payload_has_refcounted_children,
+        roc_ops,
+    );
+}
+
 /// Decref a boxed payload, running payload teardown when this releases the
 /// box's last reference.
 pub fn roc_builtins_box_decref_with(payload_ptr: ?[*]u8, payload_alignment: u32, payload_decref: ?RcDropFn) callconv(.c) void {
