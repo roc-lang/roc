@@ -28,7 +28,7 @@ term	guides	?	langref/operators/#-unwrap-if-ok-early-return-if-err	Operators ›
 term	guides	?	langref/operators/#-with-a-handler	Operators › ? with a Handler
 term	guides	|>	langref/operators/#-pipe	Operators › |> (pipe)
 term	guides	-	langref/operators/#--negate	Operators › - (negation)
-term	guides	!	langref/operators/#-not	Operators › ! (not)
+term	guides	!	langref/operators/#-boolnot	Operators › ! (not)
 term	guides	[]	langref/operators/#…-subscript-operator	Operators › Subscript Operator (not yet implemented)
 term	guides	[…]	langref/operators/#…-subscript-operator	Operators › Subscript Operator (not yet implemented)
 term	guides	[...]	langref/operators/#…-subscript-operator	Operators › Subscript Operator (not yet implemented)
