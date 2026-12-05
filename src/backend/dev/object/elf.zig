@@ -1187,10 +1187,11 @@ const ArmTag = struct {
 };
 
 /// The attributes every arm32 object states, as tag and value pairs. They
-/// name the CPU floor, which is Zig's arm baseline (see the floor check
-/// in `arm32/Emit.zig`), and the hard-float calling convention, so a linker
-/// rejects a soft-float partner. Each value is what `zig cc` writes for that
-/// baseline. Every value fits in one ULEB128 byte.
+/// name the CPU floor `RocTarget.cpuContract` gives arm32, which is also
+/// Zig's arm baseline (see the floor check in `arm32/Emit.zig`), and the
+/// hard-float calling convention, so a linker rejects a soft-float partner.
+/// Each value is what `zig cc` writes for that baseline. Every value fits in
+/// one ULEB128 byte.
 const arm_attribute_values = [_][2]u8{
     .{ ArmTag.CPU_arch, 10 }, // ARMv7
     .{ ArmTag.CPU_arch_profile, 'A' }, // application

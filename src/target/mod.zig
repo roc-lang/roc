@@ -290,6 +290,11 @@ pub const CpuLevel = enum {
     ///   Armv8 Cryptographic Extension). Armv8.0 already provides the rest
     ///   via NEON.
     /// - wasm32: the `simd128` proposal.
+    /// - arm32: ARMv7-A with VFPv3-D32 and NEON, and no integer divide, the
+    ///   same floor as `v1` would be: arm32 has one level, so its targets
+    ///   have no `v1` twin. Runs on Cortex-A7/A8/A9/A15 with NEON, so on
+    ///   Raspberry Pi 2 and on every later Pi running a 32-bit system; not
+    ///   on ARMv6 (Raspberry Pi 1 and Zero) or ARMv7 parts without NEON.
     default,
 };
 
@@ -638,9 +643,10 @@ pub const RocTarget = enum {
 
     /// The `v1` twin of this target, or null when it has none.
     ///
-    /// A target has no twin when Roc names no CPU floor for it: `arm32*` and
-    /// `arm64mac` already generate code for every CPU that can run them, so
-    /// there is nothing below them to drop to. A `v1` target is its own twin.
+    /// A target has no twin when its code already runs on every CPU Roc
+    /// supports for it: `arm32*` names a single level (see `CpuLevel`), and
+    /// `arm64mac` generates code for every CPU that can run macOS, so there is
+    /// nothing below them to drop to. A `v1` target is its own twin.
     ///
     /// Every target is listed rather than using `else`, so adding a target
     /// fails to compile until its baseline spelling is declared here.
@@ -837,7 +843,12 @@ pub const RocTarget = enum {
                 }
             else
                 .{},
-            .arm, .other => .{},
+            // One level: ARMv7-A, whose features follow below.
+            .arm => .{
+                .codegen_model = .{ .explicit = &std.Target.arm.cpu.generic },
+                .architecture_baseline_features = .empty,
+            },
+            .other => .{},
         };
 
         if (contract.architecture_baseline_features) |initial| {
@@ -863,7 +874,13 @@ pub const RocTarget = enum {
                 // application profile Roc targets at Armv8.0-A.
                 .aarch64, .aarch64_be => baseline.addFeature(@backingInt(std.Target.aarch64.Feature.neon)),
                 .wasm32 => {},
-                .arm, .other => unreachable, // cpuContract gives arm and other architectures no baseline features
+                // ARMv7-A with VFPv3-D32 and NEON. Integer divide
+                // (`hwdiv_arm`) stays out: Cortex-A8 and A9 lack it, so the
+                // backends divide through the `__aeabi_*` helpers.
+                .arm => inline for ([_]std.Target.arm.Feature{ .v7a, .vfp3, .neon }) |feature| {
+                    baseline.addFeature(@backingInt(feature));
+                },
+                .other => unreachable, // cpuContract gives other architectures no baseline features
             }
             baseline.populateDependencies(arch.allFeaturesList());
             contract.architecture_baseline_features = baseline;
@@ -909,6 +926,13 @@ pub const RocTarget = enum {
         }
 
         return contract;
+    }
+
+    /// Every instruction feature code generation for this target may use, or
+    /// null when Roc's CPU contract names no floor for it and the CPU is the
+    /// one Zig picks for the architecture and OS.
+    pub fn codegenCpuFeatures(self: RocTarget) ?std.Target.Cpu.Feature.Set {
+        return self.cpuContract().constrainedCodegenFeatures(self.toCpuArch());
     }
 
     /// Instruction features above the architecture baseline that codegen may
@@ -1168,23 +1192,27 @@ test "default targets round-trip through defaultCpuTarget" {
 }
 
 test "every target Roc raises the CPU floor for has a v1 twin" {
-    // The rule the target list follows: wherever Roc names a CPU model or adds
-    // CPU features of its own, it has chosen a floor above what the target
-    // would otherwise get, and owes users a way to ask for the floor back.
+    // The rule the target list follows: wherever Roc's CPU contract allows
+    // features above what Zig would otherwise give the target, it has chosen
+    // a floor above that, and owes users a way to ask for the floor back.
     //
-    // Targets that name neither are excluded on purpose. `arm64mac` is the
-    // case that makes the distinction matter: it inherits Zig's model for
-    // aarch64-macOS, which is above Armv8.0 but is also exactly the hardware
-    // macOS runs on, so there is nothing below it to be locked out of.
+    // Targets whose contract allows nothing above Zig's choice are excluded
+    // on purpose. `arm64mac` names no contract at all: it inherits Zig's
+    // model for aarch64-macOS, which is above Armv8.0 but is also exactly
+    // the hardware macOS runs on, so there is nothing below it to be locked
+    // out of. `arm32*` names one floor, which is Zig's own arm baseline.
     for (std.enums.values(RocTarget)) |target| {
         if (target.cpuLevel() != .default) continue;
 
         const query = target.llvmTargetQuery();
-        const names_model = switch (query.cpu_model) {
-            .explicit => true,
-            .baseline, .determined_by_arch_os, .native => false,
-        };
-        if (!names_model and query.cpu_features_add.isEmpty()) continue;
+        const raises_floor = if (target.codegenCpuFeatures()) |features| raises: {
+            const arch = target.toCpuArch();
+            const os = target.toOsTag().defaultVersionRange(arch, query.abi.?);
+            var zig_choice = std.Target.Cpu.baseline(arch, os).features;
+            zig_choice.populateDependencies(arch.allFeaturesList());
+            break :raises !zig_choice.isSuperSetOf(features);
+        } else !query.cpu_features_add.isEmpty();
+        if (!raises_floor) continue;
 
         var has_twin = false;
         for (std.enums.values(RocTarget)) |candidate| {
@@ -1295,14 +1323,34 @@ test "the roster names every default-level target once, under its family" {
     }
 }
 
-test "arm32 and macOS arm64 have no v1 twin because Roc names no floor for them" {
-    for ([_]RocTarget{ .arm32linux, .arm32musl, .arm64mac }) |target| {
-        const query = target.llvmTargetQuery();
-        try std.testing.expectEqual(
-            std.Target.Query.CpuModel.determined_by_arch_os,
-            query.cpu_model,
-        );
-        try std.testing.expect(query.cpu_features_add.isEmpty());
+test "macOS arm64 has no v1 twin because Roc names no floor for it" {
+    const query = RocTarget.arm64mac.llvmTargetQuery();
+    try std.testing.expectEqual(
+        std.Target.Query.CpuModel.determined_by_arch_os,
+        query.cpu_model,
+    );
+    try std.testing.expect(query.cpu_features_add.isEmpty());
+    try std.testing.expectEqual(@as(?RocTarget, null), RocTarget.arm64mac.baselineCpuTarget());
+}
+
+test "arm32 names one floor, ARMv7-A with VFPv3-D32 and NEON and no integer divide, so it has no v1 twin" {
+    for ([_]RocTarget{ .arm32linux, .arm32musl }) |target| {
+        try std.testing.expectEqual(@as(?RocTarget, null), target.baselineCpuTarget());
+        try std.testing.expectEqual(CpuLevel.default, target.cpuLevel());
+        try std.testing.expectEqual(&std.Target.arm.cpu.generic, target.llvmTargetQuery().cpu_model.explicit);
+        // Nothing above the floor for a host to confirm at run time.
+        try std.testing.expect(target.requiredRuntimeCpuFeatures().isEmpty());
+
+        const features = target.codegenCpuFeatures().?;
+        inline for (.{ .v7a, .vfp3, .d32, .neon }) |feature| {
+            try std.testing.expect(std.Target.arm.featureSetHas(features, feature));
+        }
+        // Cortex-A8 and A9 have neither integer divide nor VFPv4, and qemu's
+        // cortex-a9 raises SIGILL for both.
+        inline for (.{ .hwdiv, .hwdiv_arm, .vfp4, .fp16, .v7ve, .v8a }) |feature| {
+            try std.testing.expect(!std.Target.arm.featureSetHas(features, feature));
+        }
+        try std.testing.expect(target.llvmTargetFeatures().eql(features));
     }
 }
 
