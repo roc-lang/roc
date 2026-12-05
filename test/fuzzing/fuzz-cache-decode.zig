@@ -124,7 +124,7 @@ pub fn zig_fuzz_test_inner(buf: [*]u8, len: isize, debug: bool) void {
     }
 }
 
-fn copyAligned16(gpa: std.mem.Allocator, payload: []const u8) ![]align(16) u8 {
+fn copyAligned16(gpa: std.mem.Allocator, payload: []const u8) std.mem.Allocator.Error![]align(16) u8 {
     const aligned = try gpa.alignedAlloc(u8, .@"16", payload.len);
     @memcpy(aligned, payload);
     return aligned;

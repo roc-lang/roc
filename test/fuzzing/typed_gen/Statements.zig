@@ -17,7 +17,6 @@ const std = @import("std");
 const FuzzReader = @import("../FuzzReader.zig");
 const Symbols = @import("Symbols.zig");
 const Types = @import("Types.zig");
-const Literals = @import("Literals.zig");
 const Patterns = @import("Patterns.zig");
 
 pub const Symbol = Symbols.Symbol;
