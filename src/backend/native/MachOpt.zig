@@ -8293,6 +8293,8 @@ fn tailDuplicateJumpTableHeaders(allocator: Allocator, func: *MachIR.Func) Alloc
 
     // Step 1: Fold tiny pure `.jump(H)` latches feeding a qualifying `.jump_table` header `H`
     // into every hot in-loop `.jump(L)` predecessor so each arm ends directly in `.jump(H)`.
+    // Loop-carried join-param copies (`mov`/`fmov`/`const_i64`) coalesce away in RegAlloc, so
+    // allow up to 16 total instructions when at most 3 are non-copy arithmetic ops.
     var latch_preds: std.ArrayList(MachIR.BlockId) = .empty;
     defer latch_preds.deinit(allocator);
     var folded_any = false;
@@ -8300,7 +8302,7 @@ fn tailDuplicateJumpTableHeaders(allocator: Allocator, func: *MachIR.Func) Alloc
         const li = lbid.index();
         if (lbid == .entry or is_trap_target[li] or sched.loop_depth[li] == 0) continue;
         const lblk = &func.blocks.items[li];
-        if (lblk.is_cold or lblk.insts.items.len > 3 or lblk.term != .jump) continue;
+        if (lblk.is_cold or lblk.insts.items.len > 16 or lblk.term != .jump) continue;
         const hbid = lblk.term.jump;
         if (hbid == lbid) continue;
         const info = classifyJumpTableHeader(func, &sched, is_trap_target, hbid) orelse continue;
@@ -8314,14 +8316,22 @@ fn tailDuplicateJumpTableHeaders(allocator: Allocator, func: *MachIR.Func) Alloc
         }
 
         var all_tiny = true;
+        var arith_count: usize = 0;
         for (lblk.insts.items) |inst| {
-            const ok = inst == .mov or inst == .fmov or inst == .const_i64 or
-                inst == .add_imm or inst == .sub_imm or
+            const is_copy = inst == .mov or inst == .fmov or inst == .const_i64;
+            const is_arith = inst == .add_imm or inst == .sub_imm or
                 inst == .add_wrap or inst == .sub_wrap;
-            if (!ok) {
-                all_tiny = false;
-                break;
+            if (is_copy) continue;
+            if (is_arith) {
+                arith_count += 1;
+                if (arith_count > 3) {
+                    all_tiny = false;
+                    break;
+                }
+                continue;
             }
+            all_tiny = false;
+            break;
         }
         if (!all_tiny) continue;
 
@@ -8341,7 +8351,7 @@ fn tailDuplicateJumpTableHeaders(allocator: Allocator, func: *MachIR.Func) Alloc
         }
         if (latch_preds.items.len == 0 or latch_preds.items.len > 32) continue;
 
-        var latch_insts: [3]MachIR.Inst = undefined;
+        var latch_insts: [16]MachIR.Inst = undefined;
         const latch_len = lblk.insts.items.len;
         @memcpy(latch_insts[0..latch_len], lblk.insts.items);
 
