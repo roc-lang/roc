@@ -82,8 +82,8 @@ pub fn imageOs(os: std.Target.Os.Tag) bool {
     return os == .linux or os == .macos or os == .windows or os == .freebsd or os == .openbsd or os == .netbsd;
 }
 pub const Composition = @import("Composition.zig");
-/// Which procedures hold a SIMD vector, for which arm32 refuses a program
-/// that reaches one.
+/// Which procedures hold a SIMD vector, which arm32 compiles to traps and
+/// refuses a program for reaching.
 pub const vector_procs = @import("vector_procs.zig");
 pub const Entrypoint = if (builtin.os.tag == .freestanding) void else @import("ObjectFileCompiler.zig").Entrypoint;
 pub const StaticDataExport = @import("StaticDataExport.zig").StaticDataExport;

@@ -317,6 +317,9 @@ test "arm32 encoding: b .-8" {
 test "arm32 encoding: b ." {
     try expectEncoding(E.b, .{0}, &.{0xeafffffe});
 }
+test "arm32 encoding: .word 0x89abcdef" {
+    try expectEncoding(E.literal32, .{0x89abcdef}, &.{0x89abcdef});
+}
 test "arm32 encoding: bne .+0x100" {
     try expectEncoding(E.bcond, .{ .ne, 0x100 }, &.{0x1a00003e});
 }

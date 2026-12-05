@@ -1,6 +1,6 @@
 //! Which procedures hold a SIMD vector value. arm32 has no SIMD code yet,
-//! so it refuses a program that reaches one of these procedures
-//! (`error.UnsupportedSimd`, design.md "arm32 Limits").
+//! so it compiles each of these procedures to a trap and refuses a program
+//! that reaches one (`error.UnsupportedSimd`, design.md "arm32 Limits").
 //!
 //! A procedure holds a vector when one of its locals is a vector or holds
 //! one in place: a field of a struct, a payload of a tag union, or a
