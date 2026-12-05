@@ -101,6 +101,17 @@ pub fn generate(self: *Self, target: roc_target.RocTarget) std.mem.Allocator.Err
     try self.writePlatform();
 }
 
+/// Generate a sibling app file sharing the current platform and generated
+/// modules, with a fresh filename, platform alias, and body expression.
+pub fn generateSiblingApp(self: *Self) std.mem.Allocator.Error!void {
+    self.app_output.clearRetainingCapacity();
+    self.symbols.app_file = self.module.freshSymbol(.app_file);
+    self.symbols.platform_alias = self.module.freshSymbol(.package);
+    if (self.app_file_name) |name| self.allocator.free(name);
+    self.app_file_name = try std.fmt.allocPrint(self.allocator, "{c}{d}.roc", .{ TypedCodeGenerator.symbolPrefix(self.symbols.app_file.kind), self.symbols.app_file.id });
+    try self.writeApp();
+}
+
 fn setFileNames(self: *Self) std.mem.Allocator.Error!void {
     if (self.app_file_name) |name| self.allocator.free(name);
     if (self.platform_file_name) |name| self.allocator.free(name);

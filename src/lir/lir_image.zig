@@ -1420,4 +1420,7 @@ test "LIR image preserves the specialized runtime contract and rejects incompati
     header.format_version = FORMAT_VERSION;
     header.store.runtime_contract = 2;
     try std.testing.expectError(error.InvalidLirImage, viewMappedImageWithAllocator(header, buffer.ptr, buffer.len, .u64, allocator));
+    header.store.runtime_contract = @backingInt(LIR.RuntimeContract.specialized);
+    header.static_data_value_count = std.math.maxInt(u32);
+    try std.testing.expectError(error.InvalidLirImage, viewMappedImageWithAllocator(header, buffer.ptr, buffer.len, .u64, allocator));
 }

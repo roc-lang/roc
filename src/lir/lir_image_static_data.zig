@@ -87,6 +87,8 @@ pub fn Schema(comptime Image: type) type {
 
         pub fn view(allocator: std.mem.Allocator, base: [*]align(1) u8, size: usize, rows_ref: ArrayRef, value_count: u32, proc_count: usize, layout_count: usize, pointer_bytes: usize) Image.ViewError![]Program.StaticDataExport {
             const rows = try Image.sliceFromRef(Export, base, size, rows_ref);
+            // Every value_id in 0..value_count must be uniquely populated by a row below.
+            if (value_count > rows.len) return error.InvalidLirImage;
             const exports = try allocator.alloc(Program.StaticDataExport, rows.len);
             var initialized: usize = 0;
             errdefer {

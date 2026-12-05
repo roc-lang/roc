@@ -244,9 +244,20 @@ pub fn getRootSymbols(self: *const Self) RootSymbols {
     return self.module_symbols[self.mainModule()];
 }
 
+/// A generated module's root symbols.
+pub fn moduleRootSymbols(self: *const Self, index: usize) RootSymbols {
+    std.debug.assert(index < self.module_count);
+    return self.module_symbols[index];
+}
+
 /// The main module's methods.
 pub fn getMethods(self: *const Self) []const Method {
     return self.methods[self.main_methods_start..self.method_count];
+}
+
+/// Every generated method across all modules.
+pub fn allMethods(self: *const Self) []const Method {
+    return self.methods[0..self.method_count];
 }
 
 pub fn freshSymbol(self: *Self, kind: SymbolKind) Symbol {

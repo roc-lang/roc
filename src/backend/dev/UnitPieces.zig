@@ -230,7 +230,7 @@ pub fn decode(allocator: Allocator, bytes: []const u8) ReadError!Pieces {
     if (!std.mem.eql(u8, header, magic)) return error.MalformedPieces;
     if (try reader.word() != format_version) return error.UnsupportedPiecesVersion;
     const erased_capture_prefix = try reader.word();
-    const source_files = try a.alloc(SourceFile, try reader.word());
+    const source_files = try a.alloc(SourceFile, try reader.boundedCount(40));
     for (source_files) |*file| {
         file.* = .{
             .name = try a.dupe(u8, try reader.str()),
@@ -248,7 +248,7 @@ pub fn decode(allocator: Allocator, bytes: []const u8) ReadError!Pieces {
     const table = try readData(a, &reader, .viewed);
     var graph = try CodeExcerpt.PreparedData.init(allocator, &.{}, &.{}, .copy, table);
     errdefer graph.deinit();
-    const excerpt_count = try reader.word();
+    const excerpt_count = try reader.boundedCount(50);
     const excerpts = try sa.alloc(CodeExcerpt.Excerpt, excerpt_count);
     for (excerpts) |*excerpt| {
         const kind: CodeExcerpt.Kind = switch (try reader.byte()) {
@@ -273,7 +273,7 @@ pub fn decode(allocator: Allocator, bytes: []const u8) ReadError!Pieces {
             else => return error.MalformedPieces,
         };
         const code = try sa.dupe(u8, try reader.str());
-        const refs = try sa.alloc(CodeExcerpt.Reference, try reader.word());
+        const refs = try sa.alloc(CodeExcerpt.Reference, try reader.boundedCount(17));
         for (refs) |*ref| {
             ref.* = .{
                 .site = try reader.word(),
@@ -284,7 +284,7 @@ pub fn decode(allocator: Allocator, bytes: []const u8) ReadError!Pieces {
             };
             if (ref.target >= excerpt_count) return error.MalformedPieces;
         }
-        const symbolic_refs = try sa.alloc(CodeExcerpt.SymbolicReference, try reader.word());
+        const symbolic_refs = try sa.alloc(CodeExcerpt.SymbolicReference, try reader.boundedCount(15));
         for (symbolic_refs) |*ref| {
             const site = try reader.word();
             const form = try readForm(&reader);
@@ -308,7 +308,7 @@ pub fn decode(allocator: Allocator, bytes: []const u8) ReadError!Pieces {
         }
         const loc = try readLoc(&reader, source_files.len);
         const source_name = try sa.dupe(u8, try reader.str());
-        const lines = try sa.alloc(CodeExcerpt.LineEntry, try reader.word());
+        const lines = try sa.alloc(CodeExcerpt.LineEntry, try reader.boundedCount(24));
         for (lines) |*line| {
             line.* = .{
                 .offset = try reader.word(),
@@ -316,11 +316,11 @@ pub fn decode(allocator: Allocator, bytes: []const u8) ReadError!Pieces {
                 .region = base.Region.from_raw_offsets(try reader.word(), try reader.word()),
             };
         }
-        const failure_sites = try sa.alloc(CodeExcerpt.FailureSite, try reader.word());
+        const failure_sites = try sa.alloc(CodeExcerpt.FailureSite, try reader.boundedCount(5));
         for (failure_sites) |*site| {
             site.* = .{ .offset = try reader.word(), .meaning = try readFailureMeaning(&reader) };
         }
-        const relocations = try sa.alloc(CodeExcerpt.NamedRelocation, try reader.word());
+        const relocations = try sa.alloc(CodeExcerpt.NamedRelocation, try reader.boundedCount(11));
         for (relocations) |*relocation| {
             const offset = try reader.word();
             const kind_tag = try reader.byte();
@@ -338,7 +338,7 @@ pub fn decode(allocator: Allocator, bytes: []const u8) ReadError!Pieces {
                 },
             };
         }
-        const roots = try sa.alloc(u32, try reader.word());
+        const roots = try sa.alloc(u32, try reader.boundedCount(4));
         for (roots) |*index| {
             index.* = try reader.word();
             if (index.* >= table.len) return error.MalformedPieces;
@@ -360,7 +360,7 @@ pub fn decode(allocator: Allocator, bytes: []const u8) ReadError!Pieces {
         };
     }
     const exported_data = try readData(a, &reader, .owned);
-    const helper_aliases = try a.alloc(HelperAlias, try reader.word());
+    const helper_aliases = try a.alloc(HelperAlias, try reader.boundedCount(8));
     for (helper_aliases) |*alias| {
         alias.* = .{ .helper = try a.dupe(u8, try reader.str()), .alias = try a.dupe(u8, try reader.str()) };
     }
@@ -505,7 +505,7 @@ const DataText = enum {
 };
 
 fn readData(a: Allocator, reader: *Reader, text: DataText) ReadError![]CodeExcerpt.DataItem {
-    const data = try a.alloc(CodeExcerpt.DataItem, try reader.word());
+    const data = try a.alloc(CodeExcerpt.DataItem, try reader.boundedCount(22));
     for (data) |*item| {
         const name = try readText(a, reader, text);
         const item_bytes = try readText(a, reader, text);
@@ -513,7 +513,7 @@ fn readData(a: Allocator, reader: *Reader, text: DataText) ReadError![]CodeExcer
         const symbol_offset = try reader.word();
         const program_local_name = try reader.flag();
         const pool_image = try reader.flag();
-        const relocations = try a.alloc(CodeExcerpt.DataRelocation, try reader.word());
+        const relocations = try a.alloc(CodeExcerpt.DataRelocation, try reader.boundedCount(18));
         for (relocations) |*relocation| {
             const offset = try reader.word();
             const addend: i64 = @bitCast(try reader.wide());
@@ -597,6 +597,11 @@ const Reader = struct {
     fn word(self: *Reader) ReadError!u32 {
         return std.mem.readInt(u32, (try self.raw(4))[0..4], .little);
     }
+    fn boundedCount(self: *Reader, min_item_bytes: usize) ReadError!usize {
+        const count = try self.word();
+        if (count > (self.bytes.len - self.at) / min_item_bytes) return error.MalformedPieces;
+        return count;
+    }
     fn wide(self: *Reader) ReadError!u64 {
         return std.mem.readInt(u64, (try self.raw(8))[0..8], .little);
     }
@@ -670,4 +675,14 @@ test "pieces round-trip through their encoding" {
     try std.testing.expectEqualStrings("constant", carried[0].bytes);
     try std.testing.expectEqualStrings("roc__helper_static", decoded.helper_aliases[0].alias);
     try std.testing.expectError(error.MalformedPieces, decode(allocator, bytes[0 .. bytes.len - 1]));
+}
+
+test "pieces decode rejects huge section counts before allocating" {
+    const allocator = std.testing.allocator;
+    var malformed: [16]u8 = undefined;
+    @memcpy(malformed[0..4], magic);
+    std.mem.writeInt(u32, malformed[4..8], format_version, .little);
+    std.mem.writeInt(u32, malformed[8..12], 0, .little); // erased_capture_prefix
+    std.mem.writeInt(u32, malformed[12..16], std.math.maxInt(u32), .little); // bogus source_files count
+    try std.testing.expectError(error.MalformedPieces, decode(allocator, &malformed));
 }
