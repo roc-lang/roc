@@ -962,12 +962,40 @@ pub fn floatToStrFromBits(val_bits: u64, is_f32: bool, roc_ops: *RocOps) RocStr 
 }
 
 // Str.splitOn
-/// TODO: Document strSplitOn.
+/// Split `string` on every occurrence of `delimiter`, returning a `RocList` of `RocStr`s.
 pub fn strSplitOn(
     string: RocStr,
     delimiter: RocStr,
     roc_ops: *RocOps,
 ) callconv(.c) RocList {
+    const delim = delimiter.asSlice();
+    if (delim.len == 1) {
+        const d = delim[0];
+        const slice = string.asSlice();
+        var split_pos: [64]usize = undefined;
+        var delim_count: usize = 0;
+        var pos: usize = 0;
+        while (pos < slice.len) : (pos += 1) {
+            if (slice[pos] == d) {
+                if (delim_count < split_pos.len) {
+                    split_pos[delim_count] = pos;
+                }
+                delim_count += 1;
+            }
+        }
+        const segment_count = delim_count + 1;
+        const list = RocList.list_allocate(@alignOf(RocStr), segment_count, @sizeOf(RocStr), true, roc_ops);
+        if (list.bytes) |bytes| {
+            const strings: [*]RocStr = utils.alignedPtrCast([*]RocStr, bytes, @src());
+            if (delim_count <= split_pos.len) {
+                fillSplitSegmentsFromOffsets(strings, string, slice, split_pos[0..delim_count], roc_ops);
+            } else {
+                strSplitOnHelpSingleByte(strings, string, slice, d, roc_ops);
+            }
+        }
+        return list;
+    }
+
     const segment_count = countSegments(string, delimiter);
     const list = RocList.list_allocate(@alignOf(RocStr), segment_count, @sizeOf(RocStr), true, roc_ops);
 
@@ -979,29 +1007,122 @@ pub fn strSplitOn(
     return list;
 }
 
-/// TODO
+inline fn makeSplitPiece(
+    string: RocStr,
+    slice_ptr: [*]const u8,
+    is_small: bool,
+    big_ptr: ?[*]u8,
+    big_alloc_ptr: usize,
+    reuse_first: bool,
+    start: usize,
+    piece_len: usize,
+) RocStr {
+    if (is_small) {
+        return smallStringFromPtr(slice_ptr + start, piece_len);
+    }
+    if (big_ptr) |source_ptr| {
+        if (start == 0 and reuse_first) {
+            var output = string;
+            output.setLen(piece_len);
+            return output;
+        }
+        return RocStr{
+            .bytes = source_ptr + start,
+            .capacity_or_alloc_ptr = big_alloc_ptr,
+            .length = piece_len,
+        };
+    }
+    return RocStr.empty();
+}
+
+fn fillSplitSegmentsFromOffsets(
+    array: [*]RocStr,
+    string: RocStr,
+    slice: []const u8,
+    split_offsets: []const usize,
+    roc_ops: *RocOps,
+) void {
+    const is_small = string.isSmallStr();
+    const big_ptr: ?[*]u8 = if (!is_small) string.bytes else null;
+    const big_alloc_ptr: usize = if (big_ptr) |source_ptr|
+        (if (string.isSeamlessSlice()) string.capacity_or_alloc_ptr else RocStr.encodeSliceAllocationPtr(source_ptr))
+    else
+        0;
+    const reuse_first = !is_small and big_ptr != null and string.canReuseAllocation(.Immutable);
+
+    var start: usize = 0;
+    for (split_offsets, 0..) |delim_pos, idx| {
+        array[idx] = makeSplitPiece(string, slice.ptr, is_small, big_ptr, big_alloc_ptr, reuse_first, start, delim_pos - start);
+        start = delim_pos + 1;
+    }
+    array[split_offsets.len] = makeSplitPiece(string, slice.ptr, is_small, big_ptr, big_alloc_ptr, reuse_first, start, slice.len - start);
+
+    if (!is_small) {
+        string.incref(split_offsets.len + 1, roc_ops);
+    }
+}
+
+fn strSplitOnHelpSingleByte(
+    array: [*]RocStr,
+    string: RocStr,
+    slice: []const u8,
+    d: u8,
+    roc_ops: *RocOps,
+) void {
+    const is_small = string.isSmallStr();
+    const big_ptr: ?[*]u8 = if (!is_small) string.bytes else null;
+    const big_alloc_ptr: usize = if (big_ptr) |source_ptr|
+        (if (string.isSeamlessSlice()) string.capacity_or_alloc_ptr else RocStr.encodeSliceAllocationPtr(source_ptr))
+    else
+        0;
+    const reuse_first = !is_small and big_ptr != null and string.canReuseAllocation(.Immutable);
+
+    var i: usize = 0;
+    var start: usize = 0;
+    var pos: usize = 0;
+    while (pos < slice.len) : (pos += 1) {
+        if (slice[pos] == d) {
+            array[i] = makeSplitPiece(string, slice.ptr, is_small, big_ptr, big_alloc_ptr, reuse_first, start, pos - start);
+            i += 1;
+            start = pos + 1;
+        }
+    }
+    array[i] = makeSplitPiece(string, slice.ptr, is_small, big_ptr, big_alloc_ptr, reuse_first, start, slice.len - start);
+    i += 1;
+
+    if (!is_small) {
+        string.incref(i, roc_ops);
+    }
+}
+
+/// Populate `array` with the split segments of `string` separated by `delimiter`.
 pub fn strSplitOnHelp(
     array: [*]RocStr,
     string: RocStr,
     delimiter: RocStr,
     roc_ops: *RocOps,
 ) void {
-    if (delimiter.len() == 0) {
+    const delim = delimiter.asSlice();
+    if (delim.len == 0) {
         string.incref(1, roc_ops);
         array[0] = string;
         return;
     }
 
-    var it = std.mem.splitSequence(u8, string.asSlice(), delimiter.asSlice());
+    const slice = string.asSlice();
+    if (delim.len == 1) {
+        strSplitOnHelpSingleByte(array, string, slice, delim[0], roc_ops);
+        return;
+    }
+
+    var it = std.mem.splitSequence(u8, slice, delim);
 
     var i: usize = 0;
-    var offset: usize = 0;
 
     while (it.next()) |zig_slice| : (i += 1) {
-        const slice_offset = @intFromPtr(zig_slice.ptr) - @intFromPtr(string.asSlice().ptr);
+        const slice_offset = @intFromPtr(zig_slice.ptr) - @intFromPtr(slice.ptr);
         const roc_slice = substringUnsafe(string, slice_offset, zig_slice.len, roc_ops);
         array[i] = roc_slice;
-        offset = slice_offset + zig_slice.len + delimiter.len();
     }
 
     // Correct refcount for all of the splits made.
@@ -1012,13 +1133,23 @@ pub fn strSplitOnHelp(
 // It is used to count how many segments the input `_str`
 // needs to be broken into, so that we can allocate a array
 // of that size. It always returns at least 1.
-/// TODO: Document countSegments.
+/// Count the number of segments produced by splitting `string` on `delimiter`.
 pub fn countSegments(string: RocStr, delimiter: RocStr) callconv(.c) usize {
-    if (delimiter.isEmpty()) {
+    const delim = delimiter.asSlice();
+    if (delim.len == 0) {
         return 1;
     }
+    const slice = string.asSlice();
+    if (delim.len == 1) {
+        const d = delim[0];
+        var count: usize = 1;
+        for (slice) |b| {
+            count += @intFromBool(b == d);
+        }
+        return count;
+    }
 
-    var it = std.mem.splitSequence(u8, string.asSlice(), delimiter.asSlice());
+    var it = std.mem.splitSequence(u8, slice, delim);
     var count: usize = 0;
 
     while (it.next()) |_| : (count += 1) {}
@@ -1104,7 +1235,32 @@ fn smallStringFromPtr(bytes: [*]const u8, length: usize) RocStr {
 
     var result = RocStr.empty();
     result.setLen(length);
-    @memcpy(result.asU8ptrMut()[0..length], bytes[0..length]);
+    const dst = result.asU8ptrMut();
+    var off: usize = 0;
+    if (comptime SMALL_STRING_SIZE > 16) {
+        if (length >= 16) {
+            @as(*align(1) u64, @ptrCast(dst)).* = @as(*align(1) const u64, @ptrCast(bytes)).*;
+            @as(*align(1) u64, @ptrCast(dst + 8)).* = @as(*align(1) const u64, @ptrCast(bytes + 8)).*;
+            off = 16;
+        } else if (length >= 8) {
+            @as(*align(1) u64, @ptrCast(dst)).* = @as(*align(1) const u64, @ptrCast(bytes)).*;
+            off = 8;
+        }
+    } else if (length >= 8) {
+        @as(*align(1) u64, @ptrCast(dst)).* = @as(*align(1) const u64, @ptrCast(bytes)).*;
+        off = 8;
+    }
+    if (length - off >= 4) {
+        @as(*align(1) u32, @ptrCast(dst + off)).* = @as(*align(1) const u32, @ptrCast(bytes + off)).*;
+        off += 4;
+    }
+    if (length - off >= 2) {
+        @as(*align(1) u16, @ptrCast(dst + off)).* = @as(*align(1) const u16, @ptrCast(bytes + off)).*;
+        off += 2;
+    }
+    if (off < length) {
+        dst[off] = bytes[off];
+    }
     return result;
 }
 
@@ -1216,7 +1372,10 @@ pub fn splitLast(source: RocStr, delimiter: RocStr, roc_ops: *RocOps) SplitLastR
         };
     }
 
-    const index = std.mem.findLast(u8, source_bytes, delimiter_bytes) orelse {
+    const index = (if (delimiter_bytes.len == 1)
+        std.mem.findScalarLast(u8, source_bytes, delimiter_bytes[0])
+    else
+        std.mem.findLast(u8, source_bytes, delimiter_bytes)) orelse {
         return .{
             .before = RocStr.empty(),
             .found = false,
@@ -6041,4 +6200,139 @@ test "Str.reserve hands back only a string nobody else holds" {
     const kept = reserve(unique, 50, .Immutable, ops);
     defer kept.decref(ops);
     try std.testing.expect(kept.bytes == unique.bytes);
+}
+
+test "smallStringFromPtr copies every length 0..SMALL_STRING_SIZE-1 exactly" {
+    const alphabet = "0123456789abcdefghijklmno";
+    for (0..SMALL_STRING_SIZE) |len| {
+        const s = smallStringFromPtr(alphabet.ptr, len);
+        try std.testing.expect(s.isSmallStr());
+        try std.testing.expectEqual(len, s.len());
+        try std.testing.expectEqualStrings(alphabet[0..len], s.asSlice());
+    }
+}
+
+test "strSplitOn 1-byte delimiter: small, unique big, seamless slice, and >64 segments" {
+    var test_env = TestEnv.init(std.testing.allocator);
+    defer test_env.deinit();
+    const ops = test_env.getOps();
+    const space = RocStr.fromSliceSmall(" ");
+    const nl = RocStr.fromSliceSmall("\n");
+
+    const freeSplitList = struct {
+        fn run(list: RocList, roc_ops: *RocOps) void {
+            if (list.bytes) |b| {
+                const strs: [*]RocStr = @ptrCast(@alignCast(b));
+                for (0..list.len()) |k| {
+                    strs[k].decref(roc_ops);
+                }
+            }
+            const noopDec = struct {
+                fn dec(_: ?*anyopaque, _: ?[*]u8) callconv(.c) void {}
+            }.dec;
+            list.decref(@alignOf(RocStr), @sizeOf(RocStr), true, null, noopDec, roc_ops);
+        }
+    }.run;
+
+    // 1. Small string cases: tokens, empty, delimiter-only, leading/trailing delimiters.
+    {
+        const s = RocStr.fromSliceSmall("7 6 4 2 1");
+        const parts = strSplitOn(s, space, ops);
+        defer freeSplitList(parts, ops);
+        try std.testing.expectEqual(@as(usize, 5), parts.len());
+        const strs: [*]const RocStr = @ptrCast(@alignCast(parts.bytes.?));
+        try std.testing.expectEqualStrings("7", strs[0].asSlice());
+        try std.testing.expectEqualStrings("6", strs[1].asSlice());
+        try std.testing.expectEqualStrings("4", strs[2].asSlice());
+        try std.testing.expectEqualStrings("2", strs[3].asSlice());
+        try std.testing.expectEqualStrings("1", strs[4].asSlice());
+    }
+    {
+        const s = RocStr.fromSliceSmall("");
+        const parts = strSplitOn(s, space, ops);
+        defer freeSplitList(parts, ops);
+        try std.testing.expectEqual(@as(usize, 1), parts.len());
+        const strs: [*]const RocStr = @ptrCast(@alignCast(parts.bytes.?));
+        try std.testing.expectEqualStrings("", strs[0].asSlice());
+    }
+    {
+        const parts = strSplitOn(space, space, ops);
+        defer freeSplitList(parts, ops);
+        try std.testing.expectEqual(@as(usize, 2), parts.len());
+        const strs: [*]const RocStr = @ptrCast(@alignCast(parts.bytes.?));
+        try std.testing.expectEqualStrings("", strs[0].asSlice());
+        try std.testing.expectEqualStrings("", strs[1].asSlice());
+    }
+    {
+        const s = RocStr.fromSliceSmall("  a ");
+        const parts = strSplitOn(s, space, ops);
+        defer freeSplitList(parts, ops);
+        try std.testing.expectEqual(@as(usize, 4), parts.len());
+        const strs: [*]const RocStr = @ptrCast(@alignCast(parts.bytes.?));
+        try std.testing.expectEqualStrings("", strs[0].asSlice());
+        try std.testing.expectEqualStrings("", strs[1].asSlice());
+        try std.testing.expectEqualStrings("a", strs[2].asSlice());
+        try std.testing.expectEqualStrings("", strs[3].asSlice());
+    }
+
+    // 2. Unique big string with leading delimiter + nested split of seamless slices (aoc_parse_960k shape).
+    {
+        const text = " first_line_is_here\n10 20 30 40 50\nalpha beta gamma";
+        const big = RocStr.init(text, text.len, ops);
+        defer big.decref(ops);
+        const lines = strSplitOn(big, nl, ops);
+        defer freeSplitList(lines, ops);
+        try std.testing.expectEqual(@as(usize, 3), lines.len());
+        const lstrs: [*]const RocStr = @ptrCast(@alignCast(lines.bytes.?));
+        try std.testing.expectEqualStrings(" first_line_is_here", lstrs[0].asSlice());
+        try std.testing.expectEqualStrings("10 20 30 40 50", lstrs[1].asSlice());
+        try std.testing.expectEqualStrings("alpha beta gamma", lstrs[2].asSlice());
+
+        // Split seamless slice `lstrs[1]` on " ".
+        const nums = strSplitOn(lstrs[1], space, ops);
+        defer freeSplitList(nums, ops);
+        try std.testing.expectEqual(@as(usize, 5), nums.len());
+        const nstrs: [*]const RocStr = @ptrCast(@alignCast(nums.bytes.?));
+        try std.testing.expectEqualStrings("10", nstrs[0].asSlice());
+        try std.testing.expectEqualStrings("50", nstrs[4].asSlice());
+
+        // Split unique big string starting with delimiter (`start == 0, piece_len == 0` reuse path).
+        const lead_text = " abcdefghijklmnopqrstuvwxyz_0123456789";
+        const lead = RocStr.init(lead_text, lead_text.len, ops);
+        defer lead.decref(ops);
+        const lead_parts = strSplitOn(lead, space, ops);
+        defer freeSplitList(lead_parts, ops);
+        try std.testing.expectEqual(@as(usize, 2), lead_parts.len());
+        const lp: [*]const RocStr = @ptrCast(@alignCast(lead_parts.bytes.?));
+        try std.testing.expectEqualStrings("", lp[0].asSlice());
+        try std.testing.expectEqualStrings("abcdefghijklmnopqrstuvwxyz_0123456789", lp[1].asSlice());
+    }
+
+    // 3. Exact 64/65 delimiter boundary (65 vs 66 segments) plus 80 segments.
+    for ([_]usize{ 65, 66, 80 }) |seg_n| {
+        var buf: [240]u8 = undefined;
+        var len: usize = 0;
+        for (0..seg_n) |k| {
+            if (k > 0) {
+                buf[len] = ',';
+                len += 1;
+            }
+            buf[len] = @intCast('0' + (k % 10));
+            len += 1;
+        }
+        const comma = RocStr.fromSliceSmall(",");
+        const big = RocStr.init(&buf, len, ops);
+        defer big.decref(ops);
+        try std.testing.expectEqual(seg_n, countSegments(big, comma));
+        const parts = strSplitOn(big, comma, ops);
+        defer freeSplitList(parts, ops);
+        try std.testing.expectEqual(seg_n, parts.len());
+        const pstrs: [*]const RocStr = @ptrCast(@alignCast(parts.bytes.?));
+        for (0..seg_n) |k| {
+            try std.testing.expectEqual(@as(usize, 1), pstrs[k].len());
+            try std.testing.expectEqual(@as(u8, @intCast('0' + (k % 10))), pstrs[k].asSlice()[0]);
+        }
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), test_env.getAllocationCount());
 }
