@@ -1,220 +1,138 @@
 //! Typed Roc type-module generator for fuzzers.
 //!
-//! Userspace Roc identifiers emitted by this generator must come from `fresh`.
-//! Builtin type, tag, and function names are the only hardcoded Roc names here.
+//! Public facade orchestrating `typed_gen/` modules:
+//! - `typed_gen/Symbols.zig`: fresh userspace symbol generation (never hardcoded)
+//! - `typed_gen/Types.zig`: composable `TypeTerm` table, unification & formatting
+//! - `typed_gen/Builtins.zig`: comptime-parsed `Builtin.roc` call inventory
+//! - `typed_gen/Literals.zig`: fuel-free introduction forms for every `TypeTerm`
+//! - `typed_gen/Patterns.zig`: destructuring & tag pattern writers
+//! - `typed_gen/Errors.zig`: deliberate type-error injection hooks
 //!
-//! A generated program is up to `max_modules` type modules. Each module may
-//! import earlier modules and call their methods whose signatures mention no
-//! module's own nominal types. The last module is the main module.
+//! Each module header/type section and each declaration draws from its own
+//! `FuzzReader` window and deterministic `SymbolGen` ID range, so a byte
+//! mutation inside one declaration's body leaves subsequent declarations
+//! byte-for-byte unchanged.
 
 const std = @import("std");
 const FuzzReader = @import("FuzzReader.zig");
 
+pub const Symbols = @import("typed_gen/Symbols.zig");
+pub const Types = @import("typed_gen/Types.zig");
+pub const Builtins = @import("typed_gen/Builtins.zig");
+pub const Literals = @import("typed_gen/Literals.zig");
+pub const Patterns = @import("typed_gen/Patterns.zig");
+pub const Errors = @import("typed_gen/Errors.zig");
+
+pub const SymbolKind = Symbols.SymbolKind;
+pub const Symbol = Symbols.Symbol;
+pub const SymbolGen = Symbols.SymbolGen;
+pub const symbolPrefix = Symbols.symbolPrefix;
+pub const writeSymbolTo = Symbols.writeSymbolTo;
+
+pub const TypeId = Types.TypeId;
+pub const NominalId = Types.NominalId;
+pub const TypeTable = Types.TypeTable;
+pub const TypeTerm = Types.TypeTerm;
+pub const ExprContext = Types.ExprContext;
+pub const Substitution = Types.Substitution;
+pub const RecordField = Types.RecordField;
+pub const TagVariant = Types.TagVariant;
+
+pub const TypeError = Errors.TypeError;
+pub const TypeErrorSite = Errors.TypeErrorSite;
+
 const Self = @This();
 
-pub const max_modules = 3;
-const max_methods = 512;
-pub const max_method_arity = 2;
-const max_local_bindings = 4;
-const max_context_values = 64;
-const max_type_errors = 3;
-const max_top_level_values = 3;
-/// How many leaf expressions may be nested inside one another through method
-/// call arguments. A literal's components are leaves too, but literals nest
-/// only as deep as their types do.
-const max_leaf_nesting = 4;
+pub const max_modules: usize = 3;
+pub const max_methods: usize = 128;
+pub const max_method_arity: usize = 3;
+const max_local_bindings: u8 = 3;
+const max_top_level_values: u8 = 2;
+const max_pool_types: usize = 32;
+const max_nested_nominals: usize = 4;
+const max_shared_fields: usize = 6;
+const max_shared_tags: usize = 6;
 
-/// A construct deliberately written so that checking rejects it.
-pub const TypeError = union(enum) {
-    /// An expression or pattern written at `written` where `expected` is required.
-    wrong_type: struct { expected: Type, written: Type },
-    /// A `.?` access of a field whose kind is required.
-    optional_access_of_required_field,
-    /// A plain `.` access of a field whose kind is optional.
-    required_access_of_optional_field,
-    /// An `x: _` unset of a field whose kind is required.
-    unset_of_required_field,
-    /// A top-level value whose right-hand side calls an effectful method.
-    effectful_top_level_value,
-    /// A module that imports itself.
-    self_import,
-    /// A module that imports a later module, which imports it back.
-    import_cycle,
-};
+// Fixed per-section FuzzReader window sizes for input locality.
+const type_section_window_bytes: usize = 24;
+const top_value_window_bytes: usize = 16;
+const method_sig_window_bytes: usize = 6;
+const method_body_window_bytes: usize = 20;
 
-/// One construct deliberately written so that checking rejects it.
-pub const TypeErrorSite = struct {
-    module: u8,
-    output_offset: usize,
-    err: TypeError,
-};
-
-allocator: std.mem.Allocator,
-reader: *FuzzReader,
-outputs: [max_modules]std.ArrayList(u8),
-file_names: [max_modules]?[]u8,
-module_symbols: [max_modules]RootSymbols,
-module_count: u8,
-/// The module being generated.
-current_module: u8,
-/// The modules the current module imports, as a bit set.
-current_imports: u8,
-/// Imports each module must write because an earlier module imports it in
-/// a deliberate cycle, as a bit set per module.
-cycle_imports: [max_modules]u8,
-/// The current module's root symbols.
-symbols: RootSymbols,
-/// The current module's top-level values visible to its methods and to its
-/// later top-level values.
-module_values: ExprContext,
-next_id: u32,
-/// Every generated method, grouped by module in generation order.
-methods: [max_methods]Method,
-method_count: usize,
-/// Where the main module's methods start in `methods`.
-main_methods_start: usize,
-/// How many leaf expressions enclose the one being written.
-leaf_nesting: u8,
-/// How many constructs may still be written so that checking rejects them.
-/// Zero (the default) generates only well-typed programs, and the budget
-/// check consumes no input.
-type_error_budget: u8,
-/// How many constructs were written so that checking rejects them.
-type_errors_written: u8,
-/// Where each deliberately rejected construct starts in the output.
-type_error_sites: [max_type_errors]TypeErrorSite,
-
-pub const SymbolKind = enum {
-    app_file,
-    platform_file,
-    package,
-    type,
-    tag,
-    field,
-    value,
-    function,
-};
-
-pub const Symbol = struct {
-    kind: SymbolKind,
-    id: u32,
-};
-
-pub const RootSymbols = struct {
-    typ: Symbol,
-    tag0: Symbol,
-    tag1: Symbol,
-    tag2: Symbol,
-    tag3: Symbol,
-    field0: Symbol,
-    field1: Symbol,
-    field2: Symbol,
-    /// The optional field of `nominal_record` and `optional_record`.
-    field3: Symbol,
-    /// The nominal record type nested in the module's type.
-    nominal_record: Symbol,
-    /// The single-tag nominal tag union type nested in the module's type.
-    wrapper: Symbol,
-    wrapper_tag: Symbol,
-};
-
-pub const Type = enum {
-    root,
-    bool,
-    str,
-    u64,
-    record,
-    list_u64,
-    try_u64_str,
-    tuple_bool_u64,
-    /// `{ field0 : Bool, field1 : U64, field3 ?: U64 }`, nested in the module's type.
-    nominal_record,
-    /// `[wrapper_tag(U64, Str)]`, nested in the module's type.
-    wrapper,
-    /// The structural record `{ field0 : Bool, field3 ?: U64 }`.
-    optional_record,
-
-    /// Whether the type is one of a module's own nominal types, which other
-    /// modules cannot name.
-    fn isModuleLocal(self: Type) bool {
-        return switch (self) {
-            .root, .nominal_record, .wrapper => true,
-            .bool, .str, .u64, .record, .list_u64, .try_u64_str, .tuple_bool_u64, .optional_record => false,
-        };
-    }
-
-    /// Whether a pattern can destructure every value of the type.
-    fn isDestructurable(self: Type) bool {
-        return switch (self) {
-            .record, .tuple_bool_u64, .nominal_record, .wrapper => true,
-            .root, .bool, .str, .u64, .list_u64, .try_u64_str, .optional_record => false,
-        };
-    }
-};
+// Deterministic ID layout so symbol allocation inside one declaration never
+// shifts symbol IDs of any subsequent declaration or module.
+const module_id_stride: u32 = 100_000;
+const pre_val_id_offset: u32 = 1_000;
+const post_val_id_offset: u32 = 5_000;
+const top_val_id_stride: u32 = 1_000;
+const method_id_offset: u32 = 10_000;
+const method_id_stride: u32 = 2_000;
+const wrapper_id_base: u32 = 500_000;
 
 pub const Method = struct {
     symbol: Symbol,
     module: u8,
     effectful: bool,
-    param_types: [max_method_arity]Type,
+    generic_var_count: u8,
+    param_types: [max_method_arity]TypeId,
     arity: u8,
-    result_type: Type,
+    result_type: TypeId,
 };
 
-const ExprContext = struct {
-    args: [max_context_values]Symbol,
-    arg_types: [max_context_values]Type,
-    arity: u8,
-    /// Whether the expression may call effectful methods.
-    effectful: bool,
+const ModuleInfo = struct {
+    root_symbol: Symbol = undefined,
+    root_nominal: NominalId = @fromBackingInt(@intCast(0)),
+    root_type: TypeId = @fromBackingInt(@intCast(0)),
+    nested_nominals: [max_nested_nominals]NominalId = undefined,
+    nested_count: usize = 0,
+    pool: [max_pool_types]TypeId = undefined,
+    pool_len: usize = 0,
 };
 
-const all_types = [_]Type{
-    .root,
-    .bool,
-    .str,
-    .u64,
-    .record,
-    .list_u64,
-    .try_u64_str,
-    .tuple_bool_u64,
-    .nominal_record,
-    .wrapper,
-    .optional_record,
-};
-
-const destructurable_types = [_]Type{
-    .record,
-    .tuple_bool_u64,
-    .nominal_record,
-    .wrapper,
-};
+allocator: std.mem.Allocator,
+reader: *FuzzReader,
+types: TypeTable,
+outputs: [max_modules]std.ArrayList(u8),
+file_names: [max_modules]?[]u8,
+modules: [max_modules]ModuleInfo,
+module_count: u8,
+current_module: u8,
+current_imports: u8,
+cycle_imports: [max_modules]u8,
+module_values: ExprContext,
+shared_fields: [max_shared_fields]Symbol,
+shared_tags: [max_shared_tags]Symbol,
+wrapper_syms: SymbolGen,
+methods: [max_methods]Method,
+method_count: usize,
+main_methods_start: usize,
+errors: Errors.ErrorTracker,
 
 pub fn init(allocator: std.mem.Allocator, reader: *FuzzReader) Self {
     return .{
         .allocator = allocator,
         .reader = reader,
+        .types = TypeTable.init(allocator),
         .outputs = @splat(.empty),
         .file_names = @splat(null),
-        .module_symbols = undefined,
+        .modules = @splat(.{}),
         .module_count = 0,
         .current_module = 0,
         .current_imports = 0,
         .cycle_imports = @splat(0),
-        .symbols = undefined,
-        .module_values = emptyContext(),
-        .next_id = 0,
+        .module_values = ExprContext.empty(),
+        .shared_fields = undefined,
+        .shared_tags = undefined,
+        .wrapper_syms = SymbolGen.initAt(wrapper_id_base),
         .methods = undefined,
         .method_count = 0,
         .main_methods_start = 0,
-        .leaf_nesting = 0,
-        .type_error_budget = 0,
-        .type_errors_written = 0,
-        .type_error_sites = undefined,
+        .errors = .{},
     };
 }
 
 pub fn deinit(self: *Self) void {
+    self.types.deinit();
     for (&self.outputs) |*output| output.deinit(self.allocator);
     for (self.file_names) |file_name| {
         if (file_name) |name| self.allocator.free(name);
@@ -239,108 +157,83 @@ pub fn moduleFileName(self: *const Self, index: usize) []const u8 {
     return self.file_names[index] orelse @panic("typed fuzz module file name requested before generation");
 }
 
-/// The main module's root symbols.
-pub fn getRootSymbols(self: *const Self) RootSymbols {
-    return self.module_symbols[self.mainModule()];
+pub fn getRootSymbol(self: *const Self) Symbol {
+    return self.modules[self.mainModule()].root_symbol;
 }
 
-/// The main module's methods.
+pub fn getMainRootType(self: *const Self) TypeId {
+    return self.modules[self.mainModule()].root_type;
+}
+
+pub fn getMainPool(self: *const Self) []const TypeId {
+    const info = &self.modules[self.mainModule()];
+    return info.pool[0..info.pool_len];
+}
+
 pub fn getMethods(self: *const Self) []const Method {
     return self.methods[self.main_methods_start..self.method_count];
 }
 
+pub fn getTypeTable(self: *Self) *TypeTable {
+    return &self.types;
+}
+
+pub fn getTypeTableConst(self: *const Self) *const TypeTable {
+    return &self.types;
+}
+
 pub fn freshSymbol(self: *Self, kind: SymbolKind) Symbol {
-    return self.fresh(kind);
+    return self.wrapper_syms.fresh(kind);
 }
 
-pub fn writeSymbolTo(output: *std.ArrayList(u8), allocator: std.mem.Allocator, symbol: Symbol) std.mem.Allocator.Error!void {
-    try output.print(allocator, "{c}{d}", .{ symbolPrefix(symbol.kind), symbol.id });
+pub fn writeTypeTo(self: *const Self, output: *std.ArrayList(u8), allocator: std.mem.Allocator, typ: TypeId) std.mem.Allocator.Error!void {
+    try self.types.writeTypeTo(output, allocator, typ);
 }
 
-/// Write `typ` as the module whose root symbols are `symbols` names it.
-pub fn writeTypeTo(symbols: RootSymbols, output: *std.ArrayList(u8), allocator: std.mem.Allocator, typ: Type) std.mem.Allocator.Error!void {
-    switch (typ) {
-        .root => try writeSymbolTo(output, allocator, symbols.typ),
-        .bool => try output.appendSlice(allocator, "Bool"),
-        .str => try output.appendSlice(allocator, "Str"),
-        .u64 => try output.appendSlice(allocator, "U64"),
-        .record => {
-            try output.appendSlice(allocator, "{ ");
-            try writeSymbolTo(output, allocator, symbols.field0);
-            try output.appendSlice(allocator, " : Bool, ");
-            try writeSymbolTo(output, allocator, symbols.field1);
-            try output.appendSlice(allocator, " : U64, ");
-            try writeSymbolTo(output, allocator, symbols.field2);
-            try output.appendSlice(allocator, " : Str }");
-        },
-        .list_u64 => try output.appendSlice(allocator, "List(U64)"),
-        .try_u64_str => try output.appendSlice(allocator, "Try(U64, Str)"),
-        .tuple_bool_u64 => try output.appendSlice(allocator, "(Bool, U64)"),
-        .nominal_record => {
-            try writeSymbolTo(output, allocator, symbols.typ);
-            try output.appendSlice(allocator, ".");
-            try writeSymbolTo(output, allocator, symbols.nominal_record);
-        },
-        .wrapper => {
-            try writeSymbolTo(output, allocator, symbols.typ);
-            try output.appendSlice(allocator, ".");
-            try writeSymbolTo(output, allocator, symbols.wrapper);
-        },
-        .optional_record => {
-            try output.appendSlice(allocator, "{ ");
-            try writeSymbolTo(output, allocator, symbols.field0);
-            try output.appendSlice(allocator, " : Bool, ");
-            try writeSymbolTo(output, allocator, symbols.field3);
-            try output.appendSlice(allocator, " ?: U64 }");
-        },
-    }
-}
-
-/// Allow up to `budget` constructs of the next generated program to be
-/// written so that checking rejects them: at a type other than the one their
-/// position requires, or as the rejected variant of a construct (a `.?` of a
-/// required field, an unset of a required field, an effectful top-level
-/// value, a self-import, an import cycle). Every construct the generator
-/// composes then also reaches checking and lowering rejected.
 pub fn allowTypeErrors(self: *Self, budget: u8) void {
-    self.type_error_budget = @min(budget, max_type_errors);
+    self.errors.allow(budget);
 }
 
-/// The deliberately rejected constructs of the last generated program.
 pub fn typeErrorSites(self: *const Self) []const TypeErrorSite {
-    return self.type_error_sites[0..self.type_errors_written];
+    return self.errors.sitesSlice();
+}
+
+/// Generate a pure concrete expression of `typ` into `output` (for use by
+/// `BuildWrapperGenerator` and future runtime oracles).
+pub fn writePureExprForType(
+    self: *Self,
+    output: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    reader: *FuzzReader,
+    typ: TypeId,
+    fuel: u8,
+) std.mem.Allocator.Error!void {
+    try self.writeExternalExpr(output, allocator, reader, &self.wrapper_syms, typ, fuel);
 }
 
 pub fn generateModules(self: *Self) std.mem.Allocator.Error!void {
-    self.next_id = 0;
+    try self.types.reset();
     self.method_count = 0;
-    self.type_errors_written = 0;
+    self.main_methods_start = 0;
+    self.errors.resetWritten();
+    self.wrapper_syms = SymbolGen.initAt(wrapper_id_base);
 
-    const field0 = self.fresh(.field);
-    const field1 = self.fresh(.field);
-    const field2 = self.fresh(.field);
-    const field3 = self.fresh(.field);
+    // Deterministic shared structural field & tag pools (never shift with module bodies).
+    var shared_gen = SymbolGen.initAt(0);
+    for (&self.shared_fields) |*f| f.* = shared_gen.fresh(.field);
+    for (&self.shared_tags) |*t| t.* = shared_gen.fresh(.tag);
 
-    self.module_count = self.reader.intRangeAtMost(u8, 1, max_modules);
+    // Weighted module count: 0,1 -> 1; 2 -> 2; 3 -> 3 (so 0x00 yields 1 module).
+    const mod_byte = self.reader.readByte() & 3;
+    self.module_count = if (mod_byte <= 1) 1 else mod_byte;
+
+    // Assign deterministic module root type symbols & filenames up front.
     for (0..self.module_count) |index| {
-        const typ = self.fresh(.type);
-        self.module_symbols[index] = .{
-            .typ = typ,
-            .tag0 = self.fresh(.tag),
-            .tag1 = self.fresh(.tag),
-            .tag2 = self.fresh(.tag),
-            .tag3 = self.fresh(.tag),
-            .field0 = field0,
-            .field1 = field1,
-            .field2 = field2,
-            .field3 = field3,
-            .nominal_record = self.fresh(.type),
-            .wrapper = self.fresh(.type),
-            .wrapper_tag = self.fresh(.tag),
-        };
+        const root_sym: Symbol = .{ .kind = .type, .id = 100 + @as(u32, @intCast(index)) };
+        self.modules[index] = .{ .root_symbol = root_sym };
         self.outputs[index].clearRetainingCapacity();
         self.cycle_imports[index] = 0;
-        try self.setFileName(index, typ);
+        try self.setFileName(index, root_sym);
     }
 
     for (0..self.module_count) |index| {
@@ -348,52 +241,78 @@ pub fn generateModules(self: *Self) std.mem.Allocator.Error!void {
     }
 }
 
-fn generateModule(self: *Self, index: u8) std.mem.Allocator.Error!void {
-    const is_main = index + 1 == self.module_count;
-    self.current_module = index;
-    self.symbols = self.module_symbols[index];
-    self.module_values = emptyContext();
-    if (is_main) self.main_methods_start = self.method_count;
-
-    try self.writeImports();
-    try self.generateTopLevelValues();
-    try self.writeRootTypeHeader();
-    try self.writeNestedTypes();
-    try self.generateSeedMethods();
-
-    const method_count = if (is_main) self.reader.intRangeAtMost(u8, 48, 128) else self.reader.intRangeAtMost(u8, 8, 32);
-    for (0..method_count) |_| {
-        const arity = self.chooseMethodArity();
-        var param_types: [max_method_arity]Type = undefined;
-        for (0..arity) |param_index| {
-            param_types[param_index] = self.chooseType();
-        }
-        const result_type = self.chooseType();
-        const depth = self.reader.intRangeAtMost(u8, 2, 5);
-        const effectful = self.reader.intRangeAtMost(u8, 0, 7) == 7;
-        try self.generateMethod(param_types, arity, result_type, depth, effectful);
-    }
-
-    try self.write("}\n");
-    try self.generateTopLevelValues();
-}
-
 fn setFileName(self: *Self, index: usize, symbol: Symbol) std.mem.Allocator.Error!void {
     if (self.file_names[index]) |name| self.allocator.free(name);
     self.file_names[index] = try std.fmt.allocPrint(self.allocator, "{c}{d}.roc", .{ symbolPrefix(symbol.kind), symbol.id });
 }
 
-/// Import earlier modules, whose methods the current module may then call:
-/// some of them, or all of them for the main module, so the program reaches
-/// every module. Also import every later module that imports this one in a
-/// deliberate cycle. While the type-error budget lasts, a module occasionally
-/// imports itself, or imports a later module that will import it back.
-fn writeImports(self: *Self) std.mem.Allocator.Error!void {
+fn generateModule(self: *Self, index: u8) std.mem.Allocator.Error!void {
+    const is_main = index + 1 == self.module_count;
+    self.current_module = index;
+    self.module_values = ExprContext.empty();
+    if (is_main) self.main_methods_start = self.method_count;
+
+    const module_base: u32 = (@as(u32, index) + 1) * module_id_stride;
+
+    // Compact declaration counts (starts at 1; byte 0 yields 1 method, 0 top-level values).
+    const count_byte = self.reader.readByte();
+    const method_count: usize = if (is_main) blk: {
+        if ((count_byte & 7) == 7) {
+            break :blk 9 + @as(usize, (count_byte >> 3) % 16); // occasional 9..24
+        }
+        break :blk 1 + @as(usize, (count_byte >> 3) % 8); // typical 1..8
+    } else blk: {
+        if ((count_byte & 7) == 7) {
+            break :blk 5 + @as(usize, (count_byte >> 3) % 4); // occasional 5..8
+        }
+        break :blk 1 + @as(usize, (count_byte >> 3) % 4); // typical 1..4
+    };
+
+    const val_byte = self.reader.readByte();
+    const pre_val_count: usize = @min(@as(usize, val_byte & 3), max_top_level_values);
+    const post_val_count: usize = @min(@as(usize, (val_byte >> 2) & 3), max_top_level_values);
+
+    // 1. Type section & imports (isolated window + deterministic symbol generator).
+    var type_win = self.reader.subWindow(type_section_window_bytes);
+    var type_syms = SymbolGen.initAt(module_base);
+    try self.writeImports(&type_win);
+    try self.buildModuleTypes(&type_win, &type_syms, index);
+
+    // 2. Pre-root top-level values (isolated windows + deterministic symbol ranges).
+    for (0..pre_val_count) |i| {
+        var val_win = self.reader.subWindow(top_value_window_bytes);
+        var val_syms = SymbolGen.initAt(module_base + pre_val_id_offset + @as(u32, @intCast(i)) * top_val_id_stride);
+        try self.generateTopLevelValue(&val_win, &val_syms);
+    }
+
+    // 3. Root type header and nested nominal definitions.
+    try self.writeRootTypeHeader(index);
+    try self.writeNestedNominals(index);
+
+    // 4. Methods (each declaration has its own signature window, body window, and symbol range).
+    for (0..method_count) |k| {
+        var sig_win = self.reader.subWindow(method_sig_window_bytes);
+        var body_win = self.reader.subWindow(method_body_window_bytes);
+        var meth_syms = SymbolGen.initAt(module_base + method_id_offset + @as(u32, @intCast(k)) * method_id_stride);
+        try self.generateMethod(&sig_win, &body_win, &meth_syms);
+    }
+
+    try self.write("}\n");
+
+    // 5. Post-root top-level values.
+    for (0..post_val_count) |i| {
+        var val_win = self.reader.subWindow(top_value_window_bytes);
+        var val_syms = SymbolGen.initAt(module_base + post_val_id_offset + @as(u32, @intCast(i)) * top_val_id_stride);
+        try self.generateTopLevelValue(&val_win, &val_syms);
+    }
+}
+
+fn writeImports(self: *Self, reader: *FuzzReader) std.mem.Allocator.Error!void {
     const index = self.current_module;
     const is_main = index + 1 == self.module_count;
     var imports = self.cycle_imports[index];
     for (0..index) |earlier| {
-        if (is_main or self.reader.boolean()) imports |= moduleBit(earlier);
+        if (is_main or reader.boolean()) imports |= moduleBit(earlier);
     }
     self.current_imports = imports;
 
@@ -403,13 +322,13 @@ fn writeImports(self: *Self) std.mem.Allocator.Error!void {
         try self.writeImport(earlier);
         wrote_import = true;
     }
-    if (self.type_error_budget != 0 and self.reader.intRangeAtMost(u8, 0, 7) == 0) {
+    if (self.errors.shouldInject(reader, 8)) {
         self.recordTypeError(.self_import);
         try self.writeImport(index);
         wrote_import = true;
     }
-    if (self.type_error_budget != 0 and index + 1 < self.module_count and self.reader.intRangeAtMost(u8, 0, 7) == 0) {
-        const later = self.reader.intRangeLessThan(u8, index + 1, self.module_count);
+    if (index + 1 < self.module_count and self.errors.shouldInject(reader, 8)) {
+        const later = reader.intRangeLessThan(u8, index + 1, self.module_count);
         self.recordTypeError(.import_cycle);
         try self.writeImport(later);
         self.cycle_imports[later] |= moduleBit(index);
@@ -420,7 +339,7 @@ fn writeImports(self: *Self) std.mem.Allocator.Error!void {
 
 fn writeImport(self: *Self, module: usize) std.mem.Allocator.Error!void {
     try self.write("import ");
-    try self.writeSymbol(self.module_symbols[module].typ);
+    try self.writeSymbol(self.modules[module].root_symbol);
     try self.write("\n");
 }
 
@@ -428,1400 +347,1707 @@ fn moduleBit(module: usize) u8 {
     return @as(u8, 1) << @intCast(module);
 }
 
-fn writeRootTypeHeader(self: *Self) std.mem.Allocator.Error!void {
-    try self.writeSymbol(self.symbols.typ);
-    try self.write(" := [");
-    try self.writeSymbol(self.symbols.tag0);
-    try self.write(", ");
-    try self.writeSymbol(self.symbols.tag1);
-    try self.write("(U64), ");
-    try self.writeSymbol(self.symbols.tag2);
-    try self.write("(Str), ");
-    try self.writeSymbol(self.symbols.tag3);
-    try self.write("(");
-    try self.writeType(.record);
-    try self.write(")].{\n");
+/// Populate the module's root nominal, nested nominals (including generic
+/// nominals), and frozen `module_pool` of composable `TypeTerm`s.
+fn buildModuleTypes(self: *Self, reader: *FuzzReader, syms: *SymbolGen, module: u8) std.mem.Allocator.Error!void {
+    const info = &self.modules[module];
+    info.nested_count = 0;
+    info.pool_len = 0;
+
+    // Seed pool with core primitives.
+    self.addPoolType(module, self.types.bool_id);
+    self.addPoolType(module, self.types.str_id);
+    self.addPoolType(module, self.types.u64_id);
+    self.addPoolType(module, self.types.empty_record_id);
+
+    // Optionally add 1-2 extra numeric primitives so all numeric TypeTerms stay reachable.
+    const extra_prims = [_]TypeId{
+        self.types.u8_id,
+        self.types.i8_id,
+        self.types.u16_id,
+        self.types.i16_id,
+        self.types.u32_id,
+        self.types.i32_id,
+        self.types.i64_id,
+        self.types.u128_id,
+        self.types.i128_id,
+        self.types.f32_id,
+        self.types.f64_id,
+        self.types.dec_id,
+    };
+    if (reader.boolean()) {
+        self.addPoolType(module, extra_prims[reader.intRangeLessThan(usize, 0, extra_prims.len)]);
+    }
+
+    // Build a structural required record and a structural optional record so
+    // record/optional-field constructs and error modes always have targets.
+    const base_record = try self.types.makeRecord(&.{
+        .{ .name = self.shared_fields[0], .typ = self.types.bool_id, .optional = false },
+        .{ .name = self.shared_fields[1], .typ = self.types.u64_id, .optional = false },
+        .{ .name = self.shared_fields[2], .typ = self.types.str_id, .optional = false },
+    });
+    const opt_record = try self.types.makeRecord(&.{
+        .{ .name = self.shared_fields[0], .typ = self.types.bool_id, .optional = false },
+        .{ .name = self.shared_fields[3], .typ = self.types.u64_id, .optional = true },
+    });
+    self.addPoolType(module, base_record);
+    self.addPoolType(module, opt_record);
+
+    // Build root nominal tag union: 2..4 tags, first always 0-payload for guaranteed zero-fuel base.
+    const root_tag_count = reader.intRangeAtMost(usize, 2, 4);
+    var root_tags: [4]TagVariant = undefined;
+    for (0..root_tag_count) |ti| {
+        const tsym = syms.fresh(.tag);
+        if (ti == 0) {
+            root_tags[ti] = .{ .name = tsym, .payloads = .{} };
+        } else {
+            const pcount = reader.intRangeAtMost(usize, 1, 2);
+            var ptypes: [2]TypeId = undefined;
+            for (0..pcount) |pi| {
+                ptypes[pi] = self.pickPoolType(module, reader);
+            }
+            root_tags[ti] = .{ .name = tsym, .payloads = try self.types.appendTypes(ptypes[0..pcount]) };
+        }
+    }
+    const root_tags_range = try self.types.appendTags(root_tags[0..root_tag_count]);
+    const root_nom = try self.types.addNominalDef(.{
+        .module = module,
+        .owner_root = info.root_symbol,
+        .name = info.root_symbol,
+        .is_root = true,
+        .type_param_count = 0,
+        .kind = .{ .tag_union = root_tags_range },
+    });
+    const root_type = try self.types.makeNominal(root_nom, &.{});
+    info.root_nominal = root_nom;
+    info.root_type = root_type;
+    self.addPoolType(module, root_type);
+
+    // Nested nominal 0: nominal record with required + optional field (optionally generic!).
+    const nom_rec_generic = reader.boolean();
+    const nom_rec_sym = syms.fresh(.type);
+    const nom_rec_f0_typ = if (nom_rec_generic) try self.types.makeTypeVar(0) else self.types.bool_id;
+    const nom_rec_f1_typ = self.pickPoolType(module, reader);
+    const nom_rec_fields = try self.types.appendFields(&.{
+        .{ .name = self.shared_fields[0], .typ = nom_rec_f0_typ, .optional = false },
+        .{ .name = self.shared_fields[1], .typ = nom_rec_f1_typ, .optional = false },
+        .{ .name = self.shared_fields[3], .typ = self.types.u64_id, .optional = true },
+    });
+    const nom_rec_id = try self.types.addNominalDef(.{
+        .module = module,
+        .owner_root = info.root_symbol,
+        .name = nom_rec_sym,
+        .is_root = false,
+        .type_param_count = if (nom_rec_generic) 1 else 0,
+        .kind = .{ .record = nom_rec_fields },
+    });
+    info.nested_nominals[info.nested_count] = nom_rec_id;
+    info.nested_count += 1;
+    if (nom_rec_generic) {
+        const arg0 = self.pickPoolType(module, reader);
+        self.addPoolType(module, try self.types.makeNominal(nom_rec_id, &.{arg0}));
+    } else {
+        self.addPoolType(module, try self.types.makeNominal(nom_rec_id, &.{}));
+    }
+
+    // Nested nominal 1: single-tag nominal wrapper (optionally generic!).
+    const wrap_generic = reader.boolean();
+    const wrap_sym = syms.fresh(.type);
+    const wrap_tag_sym = syms.fresh(.tag);
+    const wrap_p0 = if (wrap_generic) try self.types.makeTypeVar(0) else self.pickPoolType(module, reader);
+    const wrap_p1 = self.pickPoolType(module, reader);
+    const wrap_payloads = try self.types.appendTypes(&.{ wrap_p0, wrap_p1 });
+    const wrap_tags = try self.types.appendTags(&.{.{ .name = wrap_tag_sym, .payloads = wrap_payloads }});
+    const wrap_id = try self.types.addNominalDef(.{
+        .module = module,
+        .owner_root = info.root_symbol,
+        .name = wrap_sym,
+        .is_root = false,
+        .type_param_count = if (wrap_generic) 1 else 0,
+        .kind = .{ .tag_union = wrap_tags },
+    });
+    info.nested_nominals[info.nested_count] = wrap_id;
+    info.nested_count += 1;
+    if (wrap_generic) {
+        const arg0 = self.pickPoolType(module, reader);
+        self.addPoolType(module, try self.types.makeNominal(wrap_id, &.{arg0}));
+    } else {
+        self.addPoolType(module, try self.types.makeNominal(wrap_id, &.{}));
+    }
+
+    // Optionally add a 3rd nested multi-tag nominal (generic or concrete).
+    if (reader.boolean() and info.nested_count < max_nested_nominals) {
+        const extra_generic = reader.boolean();
+        const extra_sym = syms.fresh(.type);
+        const t0 = syms.fresh(.tag);
+        const t1 = syms.fresh(.tag);
+        const p0 = if (extra_generic) try self.types.makeTypeVar(0) else self.pickPoolType(module, reader);
+        const t1_payloads = try self.types.appendTypes(&.{p0});
+        const extra_tags = try self.types.appendTags(&.{
+            .{ .name = t0, .payloads = .{} },
+            .{ .name = t1, .payloads = t1_payloads },
+        });
+        const extra_id = try self.types.addNominalDef(.{
+            .module = module,
+            .owner_root = info.root_symbol,
+            .name = extra_sym,
+            .is_root = false,
+            .type_param_count = if (extra_generic) 1 else 0,
+            .kind = .{ .tag_union = extra_tags },
+        });
+        info.nested_nominals[info.nested_count] = extra_id;
+        info.nested_count += 1;
+        if (extra_generic) {
+            const arg0 = self.pickPoolType(module, reader);
+            self.addPoolType(module, try self.types.makeNominal(extra_id, &.{arg0}));
+        } else {
+            self.addPoolType(module, try self.types.makeNominal(extra_id, &.{}));
+        }
+    }
+
+    // Compose arbitrary nested compound TypeTerms into the frozen module pool.
+    // Because each new compound draws its children from the already-populated
+    // pool, arbitrarily nested types (`List(List(U64))`, `Try(Record, List(Str))`,
+    // `Dict(Str, Tuple)`, `(A -> B)`, etc.) emerge naturally!
+    const compound_count = reader.intRangeAtMost(usize, 5, 12);
+    for (0..compound_count) |_| {
+        if (info.pool_len >= max_pool_types) break;
+        const t = try self.composePoolType(module, reader);
+        self.addPoolType(module, t);
+    }
 }
 
-fn writeNestedTypes(self: *Self) std.mem.Allocator.Error!void {
-    try self.writeIndent(1);
-    try self.writeSymbol(self.symbols.nominal_record);
-    try self.write(" := { ");
-    try self.writeSymbol(self.symbols.field0);
-    try self.write(" : Bool, ");
-    try self.writeSymbol(self.symbols.field1);
-    try self.write(" : U64, ");
-    try self.writeSymbol(self.symbols.field3);
-    try self.write(" ?: U64 }\n");
-    try self.writeIndent(1);
-    try self.writeSymbol(self.symbols.wrapper);
-    try self.write(" := [");
-    try self.writeSymbol(self.symbols.wrapper_tag);
-    try self.write("(U64, Str)]\n");
+fn composePoolType(self: *Self, module: u8, reader: *FuzzReader) std.mem.Allocator.Error!TypeId {
+    return switch (reader.intRangeAtMost(u8, 0, 9)) {
+        0 => self.types.makeList(self.pickNonEffectfulPoolType(module, reader)),
+        1 => self.types.makeTry(
+            self.pickNonEffectfulPoolType(module, reader),
+            self.pickNonEffectfulPoolType(module, reader),
+        ),
+        2 => self.types.makeBox(self.pickNonEffectfulPoolType(module, reader)),
+        3 => self.types.makeDict(
+            self.pickHashablePoolType(module, reader),
+            self.pickNonEffectfulPoolType(module, reader),
+        ),
+        4 => self.types.makeSet(self.pickHashablePoolType(module, reader)),
+        5 => blk: {
+            const arity = reader.intRangeAtMost(usize, 2, 3);
+            var elems: [3]TypeId = undefined;
+            for (0..arity) |i| elems[i] = self.pickNonEffectfulPoolType(module, reader);
+            break :blk self.types.makeTuple(elems[0..arity]);
+        },
+        6 => blk: {
+            const fcount = reader.intRangeAtMost(usize, 2, 3);
+            var flds: [3]RecordField = undefined;
+            const start = reader.intRangeLessThan(usize, 0, max_shared_fields - fcount + 1);
+            for (0..fcount) |i| {
+                const is_opt = (i == fcount - 1) and reader.boolean();
+                flds[i] = .{
+                    .name = self.shared_fields[start + i],
+                    .typ = self.pickNonEffectfulPoolType(module, reader),
+                    .optional = is_opt,
+                };
+            }
+            break :blk self.types.makeRecord(flds[0..fcount]);
+        },
+        7 => blk: {
+            // Closed structural tag union
+            const tcount = reader.intRangeAtMost(usize, 2, 3);
+            var tags: [3]TagVariant = undefined;
+            const start = reader.intRangeLessThan(usize, 0, max_shared_tags - tcount + 1);
+            for (0..tcount) |i| {
+                if (i == 0 or reader.boolean()) {
+                    tags[i] = .{ .name = self.shared_tags[start + i], .payloads = .{} };
+                } else {
+                    const p = self.pickNonEffectfulPoolType(module, reader);
+                    tags[i] = .{ .name = self.shared_tags[start + i], .payloads = try self.types.appendTypes(&.{p}) };
+                }
+            }
+            break :blk self.types.makeTagUnion(tags[0..tcount], false);
+        },
+        8 => blk: {
+            // Pure function type: A -> B or A, B -> C
+            const arity = reader.intRangeAtMost(usize, 1, 2);
+            var params: [2]TypeId = undefined;
+            for (0..arity) |i| params[i] = self.pickNonEffectfulPoolType(module, reader);
+            const res = self.pickNonEffectfulPoolType(module, reader);
+            break :blk self.types.makeFunc(params[0..arity], res, false);
+        },
+        9 => blk: {
+            // Effectful function type: A => B
+            const p0 = self.pickNonEffectfulPoolType(module, reader);
+            const res = self.pickNonEffectfulPoolType(module, reader);
+            break :blk self.types.makeFunc(&.{p0}, res, true);
+        },
+        else => unreachable,
+    };
 }
 
-/// Top-level values outside the module's type. Those before the type are
+fn addPoolType(self: *Self, module: u8, typ: TypeId) void {
+    const info = &self.modules[module];
+    for (info.pool[0..info.pool_len]) |existing| {
+        if (existing == typ) return;
+    }
+    if (info.pool_len < max_pool_types) {
+        info.pool[info.pool_len] = typ;
+        info.pool_len += 1;
+    }
+}
+
+fn pickPoolType(self: *const Self, module: u8, reader: *FuzzReader) TypeId {
+    const info = &self.modules[module];
+    return info.pool[reader.intRangeLessThan(usize, 0, info.pool_len)];
+}
+
+fn pickNonEffectfulPoolType(self: *const Self, module: u8, reader: *FuzzReader) TypeId {
+    const info = &self.modules[module];
+    var buf: [max_pool_types]TypeId = undefined;
+    var count: usize = 0;
+    for (info.pool[0..info.pool_len]) |t| {
+        if (!self.types.containsEffectfulFunc(t)) {
+            buf[count] = t;
+            count += 1;
+        }
+    }
+    return buf[reader.intRangeLessThan(usize, 0, count)];
+}
+
+fn pickHashablePoolType(self: *const Self, module: u8, reader: *FuzzReader) TypeId {
+    const info = &self.modules[module];
+    var buf: [max_pool_types]TypeId = undefined;
+    var count: usize = 0;
+    for (info.pool[0..info.pool_len]) |t| {
+        if (self.types.isHashableEq(t)) {
+            buf[count] = t;
+            count += 1;
+        }
+    }
+    return buf[reader.intRangeLessThan(usize, 0, count)];
+}
+
+fn writeRootTypeHeader(self: *Self, module: u8) std.mem.Allocator.Error!void {
+    const info = &self.modules[module];
+    const def = self.types.nominalDef(info.root_nominal);
+    try self.writeSymbol(def.name);
+    try self.write(" := ");
+    try self.types.writeNominalBodyTo(self.currentOutput(), self.allocator, def);
+    try self.write(".{\n");
+}
+
+fn writeNestedNominals(self: *Self, module: u8) std.mem.Allocator.Error!void {
+    const info = &self.modules[module];
+    for (info.nested_nominals[0..info.nested_count]) |nom_id| {
+        const def = self.types.nominalDef(nom_id);
+        try self.writeIndent(1);
+        try self.writeSymbol(def.name);
+        if (def.type_param_count > 0) {
+            try self.write("(");
+            for (0..def.type_param_count) |pi| {
+                if (pi > 0) try self.write(", ");
+                try TypeTable.writeTypeVarTo(self.currentOutput(), self.allocator, @intCast(pi));
+            }
+            try self.write(")");
+        }
+        try self.write(" := ");
+        try self.types.writeNominalBodyTo(self.currentOutput(), self.allocator, def);
+        try self.write("\n");
+    }
+}
+
+/// Top-level value outside the module's type. Those before the type are
 /// visible to its methods; those after it can call every method.
-fn generateTopLevelValues(self: *Self) std.mem.Allocator.Error!void {
-    const count = self.reader.intRangeAtMost(u8, 0, max_top_level_values);
-    for (0..count) |_| try self.generateTopLevelValue();
-}
-
-/// One top-level value: an annotated name, or a destructure of a typed
-/// source. While the type-error budget lasts, its right-hand side
-/// occasionally calls an effectful method.
-fn generateTopLevelValue(self: *Self) std.mem.Allocator.Error!void {
+fn generateTopLevelValue(self: *Self, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!void {
     const visible_methods = self.method_count;
-    if (self.type_error_budget != 0 and self.reader.intRangeAtMost(u8, 0, 7) == 0) {
-        if (self.chooseEffectfulMethod(visible_methods)) |method| {
-            const context = self.module_values;
+    if (self.errors.shouldInject(reader, 4)) {
+        if (self.chooseEffectfulMethod(visible_methods, reader)) |method| {
+            const concrete_res = try self.instantiateForDirectCall(method, reader);
             self.recordTypeError(.effectful_top_level_value);
-            try self.writeTopLevelPattern(method.result_type);
+            try self.writeTopLevelPattern(concrete_res.result_type, reader, syms);
             try self.write(" = ");
-            try self.writeAssociatedCall(method, context, 1, visible_methods);
+            try self.writeAssociatedCallWithTypes(method, concrete_res.param_types[0..method.arity], self.module_values, 1, visible_methods, reader, syms);
             try self.write("\n");
             return;
         }
     }
 
-    const typ = self.chooseType();
-    if (!typ.isDestructurable() or self.reader.boolean()) {
-        try self.writeAnnotatedTopLevelValue(typ, visible_methods);
+    const typ = self.pickNonEffectfulPoolType(self.current_module, reader);
+    if (!self.types.isDestructurable(typ) or reader.boolean()) {
+        try self.writeAnnotatedTopLevelValue(typ, visible_methods, reader, syms);
         return;
     }
 
-    const source_type = self.chooseWrittenType(typ);
-    if (!contextHasSymbol(source_type, self.module_values) and !self.hasMethod(source_type, false, visible_methods)) {
-        try self.writeAnnotatedTopLevelValue(source_type, visible_methods);
+    const source_type = self.chooseWrittenType(typ, self.module_values, reader);
+    const has_var = self.module_values.hasType(source_type);
+    const has_meth = self.hasCallableMethod(source_type, false, visible_methods);
+    if (!has_var and !has_meth) {
+        try self.writeAnnotatedTopLevelValue(source_type, visible_methods, reader, syms);
     }
-    const context = self.module_values;
-    self.module_values = try self.writeDestructurePattern(typ, context);
+    const ctx = self.module_values;
+    self.module_values = try Patterns.writeDestructurePattern(&self.types, self.currentOutput(), self.allocator, syms, typ, ctx);
     try self.write(" = ");
-    try self.writeTypedSource(source_type, context, visible_methods);
+    try self.writeTypedSource(source_type, ctx, visible_methods, reader, syms);
     try self.write("\n");
 }
 
-fn writeAnnotatedTopLevelValue(self: *Self, typ: Type, visible_methods: usize) std.mem.Allocator.Error!void {
-    const value = self.fresh(.value);
-    try self.writeSymbol(value);
+fn writeAnnotatedTopLevelValue(self: *Self, typ: TypeId, visible_methods: usize, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!void {
+    const value = syms.fresh(.value);
+    try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, value, typ);
     try self.write(" : ");
     try self.writeType(typ);
     try self.write("\n");
-    try self.writeSymbol(value);
+    try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, value, typ);
     try self.write(" = ");
-    try self.writeExpr(typ, self.module_values, self.reader.intRangeAtMost(u8, 0, 3), visible_methods);
+    const fuel = reader.intRangeAtMost(u8, 0, 2);
+    try self.genExpr(typ, self.module_values, fuel, visible_methods, reader, syms);
     try self.write("\n");
-    self.module_values = extendContext(self.module_values, value, typ);
+    self.module_values = self.module_values.extend(value, typ);
 }
 
-/// The pattern of a top-level value of type `typ` that has no annotation: a
-/// plain name, or a destructure.
-fn writeTopLevelPattern(self: *Self, typ: Type) std.mem.Allocator.Error!void {
-    if (typ.isDestructurable() and self.reader.boolean()) {
-        self.module_values = try self.writeDestructurePattern(typ, self.module_values);
+fn writeTopLevelPattern(self: *Self, typ: TypeId, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!void {
+    if (self.types.isDestructurable(typ) and reader.boolean()) {
+        self.module_values = try Patterns.writeDestructurePattern(&self.types, self.currentOutput(), self.allocator, syms, typ, self.module_values);
         return;
     }
-    const value = self.fresh(.value);
-    try self.writeSymbol(value);
-    self.module_values = extendContext(self.module_values, value, typ);
+    const value = syms.fresh(.value);
+    try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, value, typ);
+    self.module_values = self.module_values.extend(value, typ);
 }
 
-/// A value of type `typ` whose type its own annotation fixes: a name in
-/// `context`, or a call of a pure method. One of the two must exist.
-fn writeTypedSource(self: *Self, typ: Type, context: ExprContext, visible_methods: usize) std.mem.Allocator.Error!void {
-    if (self.contextSymbol(typ, context)) |value| {
-        if (self.reader.boolean() or !self.hasMethod(typ, false, visible_methods)) {
-            try self.writeSymbol(value);
+fn writeTypedSource(self: *Self, typ: TypeId, ctx: ExprContext, visible_methods: usize, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!void {
+    if (ctx.chooseSymbol(typ, reader)) |value| {
+        if (reader.boolean() or !self.hasCallableMethod(typ, false, visible_methods)) {
+            try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, value, typ);
             return;
         }
     }
-    const method = self.chooseMethod(typ, false, visible_methods).?;
-    try self.writeAssociatedCall(method, pureContext(context), 1, visible_methods);
+    if (try self.writeAssociatedMethodCall(typ, ctx.pure(), 1, visible_methods, reader, syms)) return;
+    // Fallback when method lookup didn't fire (only reachable via type-error mode):
+    try self.writeTypedBlockExpr(typ, ctx.pure(), 0, visible_methods, reader, syms);
 }
 
-fn generateSeedMethods(self: *Self) std.mem.Allocator.Error!void {
-    for (all_types) |result_type| {
-        try self.generateUnaryMethod(.root, result_type, 0);
-    }
-    for (all_types) |param_type| {
-        try self.generateUnaryMethod(param_type, param_type, 1);
-    }
-}
-
-fn generateUnaryMethod(self: *Self, param_type: Type, result_type: Type, depth: u8) std.mem.Allocator.Error!void {
-    var param_types: [max_method_arity]Type = undefined;
-    param_types[0] = param_type;
-    try self.generateMethod(param_types, 1, result_type, depth, false);
-}
-
-fn generateMethod(self: *Self, param_types: [max_method_arity]Type, arity: u8, result_type: Type, depth: u8, effectful: bool) std.mem.Allocator.Error!void {
+/// Generate one method inside the current module's associated block.
+/// Uses `sig_win` exclusively for the signature and `body_win` exclusively for
+/// the body so mutating the body never alters the signature or subsequent
+/// declarations.
+fn generateMethod(self: *Self, sig_win: *FuzzReader, body_win: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!void {
     if (self.method_count >= self.methods.len) return;
 
+    const method_sym = syms.fresh(.function);
+    const effectful = sig_win.intRangeAtMost(u8, 0, 5) == 5;
+    const is_generic = sig_win.intRangeAtMost(u8, 0, 3) == 3;
+
+    var param_types: [max_method_arity]TypeId = undefined;
+    var arity: u8 = undefined;
+    var result_type: TypeId = undefined;
+    var generic_var_count: u8 = 0;
+
+    if (is_generic) {
+        generic_var_count = sig_win.intRangeAtMost(u8, 1, 2);
+        arity = sig_win.intRangeAtMost(u8, generic_var_count, max_method_arity);
+        const tv0 = try self.types.makeTypeVar(0);
+        const tv1 = if (generic_var_count >= 2) try self.types.makeTypeVar(1) else tv0;
+
+        // Place type variables in parameters so they are guaranteed inhabited
+        // inside the method body.
+        param_types[0] = switch (sig_win.intRangeAtMost(u8, 0, 2)) {
+            0 => tv0,
+            1 => try self.types.makeList(tv0),
+            2 => try self.types.makeTuple(&.{ tv0, self.pickNonEffectfulPoolType(self.current_module, sig_win) }),
+            else => unreachable,
+        };
+        if (arity >= 2) {
+            if (generic_var_count >= 2) {
+                param_types[1] = if (sig_win.boolean()) tv1 else try self.types.makeFunc(&.{tv0}, tv1, false);
+            } else {
+                param_types[1] = self.pickPoolType(self.current_module, sig_win);
+            }
+        }
+        if (arity >= 3) {
+            param_types[2] = self.pickNonEffectfulPoolType(self.current_module, sig_win);
+        }
+
+        // Build candidate generic result type and verify inhabitation under `param_ctx`.
+        var check_ctx = self.module_values.withEffectful(effectful);
+        for (0..arity) |i| {
+            check_ctx = check_ctx.extend(.{ .kind = .value, .id = @intCast(i) }, param_types[i]);
+        }
+
+        const candidate = switch (sig_win.intRangeAtMost(u8, 0, 5)) {
+            0 => tv0,
+            1 => try self.types.makeList(tv0),
+            2 => try self.types.makeBox(tv0),
+            3 => try self.types.makeTuple(&.{ tv0, tv1 }),
+            4 => try self.types.makeTry(tv0, self.types.str_id),
+            5 => self.pickNonEffectfulPoolType(self.current_module, sig_win),
+            else => unreachable,
+        };
+        result_type = if (self.types.isInhabited(candidate, check_ctx))
+            candidate
+        else
+            param_types[0];
+    } else {
+        arity = sig_win.intRangeAtMost(u8, 1, max_method_arity);
+        for (0..arity) |i| {
+            const p = self.pickPoolType(self.current_module, sig_win);
+            param_types[i] = if (!effectful and self.types.containsEffectfulFunc(p))
+                self.pickNonEffectfulPoolType(self.current_module, sig_win)
+            else
+                p;
+        }
+        const res = self.pickPoolType(self.current_module, sig_win);
+        result_type = if (!effectful and self.types.containsEffectfulFunc(res))
+            self.pickNonEffectfulPoolType(self.current_module, sig_win)
+        else
+            res;
+    }
+
     const method: Method = .{
-        .symbol = self.fresh(.function),
+        .symbol = method_sym,
         .module = self.current_module,
         .effectful = effectful,
+        .generic_var_count = generic_var_count,
         .param_types = param_types,
         .arity = arity,
         .result_type = result_type,
     };
     const visible_methods = self.method_count;
 
+    // Emit method type annotation.
     try self.writeIndent(1);
     try self.writeMethodSymbol(method);
     try self.write(" : ");
-    for (0..arity) |index| {
-        if (index > 0) try self.write(", ");
-        try self.writeType(param_types[index]);
+    for (0..arity) |i| {
+        if (i > 0) try self.write(", ");
+        try self.types.writeTypeInner(self.currentOutput(), self.allocator, param_types[i], true);
     }
     try self.write(if (effectful) " => " else " -> ");
-    try self.writeType(result_type);
+    try self.types.writeTypeInner(self.currentOutput(), self.allocator, result_type, true);
     try self.write("\n");
+
+    // Emit method definition.
     try self.writeIndent(1);
     try self.writeMethodSymbol(method);
     try self.write(" = |");
-    var context = self.module_values;
-    context.effectful = effectful;
-    for (0..arity) |index| {
-        if (index > 0) try self.write(", ");
-        context = try self.writeParamPattern(param_types[index], context);
+    var ctx = self.module_values.withEffectful(effectful);
+    for (0..arity) |i| {
+        if (i > 0) try self.write(", ");
+        ctx = try self.writeParamPattern(param_types[i], ctx, body_win, syms);
     }
     try self.write("| ");
-    try self.writeMethodBody(result_type, context, depth, visible_methods);
+    const fuel = body_win.intRangeAtMost(u8, 1, 3);
+    try self.writeMethodBody(result_type, ctx, fuel, visible_methods, body_win, syms);
     try self.write("\n");
 
     self.methods[self.method_count] = method;
     self.method_count += 1;
 }
 
-fn writeExpr(self: *Self, expected: Type, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    const typ = self.chooseWrittenType(expected);
-    if (depth == 0) {
-        try self.writeLeafExpr(typ, context, visible_methods);
-        return;
-    }
-
-    switch (typ) {
-        .root => try self.writeRootExpr(context, depth, visible_methods),
-        .bool => try self.writeBoolExpr(context, depth, visible_methods),
-        .str => try self.writeStrExpr(context, depth, visible_methods),
-        .u64 => try self.writeU64Expr(context, depth, visible_methods),
-        .record => try self.writeRecordExpr(context, depth, visible_methods),
-        .list_u64 => try self.writeListU64Expr(context, depth, visible_methods),
-        .try_u64_str => try self.writeTryExpr(context, depth, visible_methods),
-        .tuple_bool_u64 => try self.writeTupleExpr(context, depth, visible_methods),
-        .nominal_record => try self.writeNominalRecordExpr(context, depth, visible_methods),
-        .wrapper => try self.writeWrapperExpr(context, depth, visible_methods),
-        .optional_record => try self.writeOptionalRecordExpr(context, depth, visible_methods),
-    }
-}
-
-/// A name, a method call whose arguments are leaves, or a literal. Method
-/// calls stop past `max_leaf_nesting` nested leaves, so a leaf is finite.
-fn writeLeafExpr(self: *Self, typ: Type, context: ExprContext, visible_methods: usize) std.mem.Allocator.Error!void {
-    self.leaf_nesting += 1;
-    defer self.leaf_nesting -= 1;
-    if (self.contextSymbol(typ, context)) |arg| {
-        if (self.reader.boolean()) {
-            try self.writeSymbol(arg);
-            return;
+fn writeParamPattern(self: *Self, param_type: TypeId, ctx: ExprContext, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!ExprContext {
+    if (!self.types.containsTypeVar(param_type) and self.errors.shouldInject(reader, 16)) {
+        if (self.chooseOtherDestructurableType(param_type, reader)) |written| {
+            self.recordTypeError(.{ .wrong_type = .{ .expected = param_type, .written = written } });
+            return Patterns.writeDestructurePattern(&self.types, self.currentOutput(), self.allocator, syms, written, ctx);
         }
     }
-    if (self.leaf_nesting <= max_leaf_nesting and self.reader.boolean() and try self.writeMethodCall(typ, context, 0, visible_methods)) return;
-    try self.writeLiteral(typ);
-}
-
-/// Write the pattern for one parameter of type `param_type` and return
-/// `context` extended with the names it binds. A parameter of a record,
-/// tuple, nominal record, or single-tag nominal union may be destructured
-/// into its components; while the type-error budget lasts, a parameter is
-/// occasionally destructured as a different one of those types.
-fn writeParamPattern(self: *Self, param_type: Type, context: ExprContext) std.mem.Allocator.Error!ExprContext {
-    if (self.type_error_budget != 0 and self.reader.intRangeAtMost(u8, 0, 15) == 0) {
-        const written = self.chooseOtherDestructurableType(param_type);
-        self.recordTypeError(.{ .wrong_type = .{ .expected = param_type, .written = written } });
-        return try self.writeDestructurePattern(written, context);
+    // Avoid destructuring generic type_var params (they aren't destructurable)
+    // and avoid destructuring if it would drop a needed type_var from scope.
+    if (self.types.isDestructurable(param_type) and !self.types.containsTypeVar(param_type) and reader.boolean()) {
+        return Patterns.writeDestructurePattern(&self.types, self.currentOutput(), self.allocator, syms, param_type, ctx);
     }
-    if (param_type.isDestructurable() and self.reader.boolean()) {
-        return try self.writeDestructurePattern(param_type, context);
-    }
-    const arg = self.fresh(.value);
-    try self.writeSymbol(arg);
-    return extendContext(context, arg, param_type);
+    const arg = syms.fresh(.value);
+    try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, arg, param_type);
+    return ctx.extend(arg, param_type);
 }
 
-fn chooseOtherDestructurableType(self: *Self, typ: Type) Type {
-    const index = std.mem.findScalar(Type, &destructurable_types, typ) orelse
-        return destructurable_types[self.reader.intRangeLessThan(usize, 0, destructurable_types.len)];
-    const offset = self.reader.intRangeAtMost(usize, 1, destructurable_types.len - 1);
-    return destructurable_types[(index + offset) % destructurable_types.len];
-}
-
-fn writeDestructurePattern(self: *Self, typ: Type, context: ExprContext) std.mem.Allocator.Error!ExprContext {
-    switch (typ) {
-        .record => {
-            const bool_part = self.fresh(.value);
-            const u64_part = self.fresh(.value);
-            const str_part = self.fresh(.value);
-            try self.write("{ ");
-            try self.writeSymbol(self.symbols.field0);
-            try self.write(": ");
-            try self.writeSymbol(bool_part);
-            try self.write(", ");
-            try self.writeSymbol(self.symbols.field1);
-            try self.write(": ");
-            try self.writeSymbol(u64_part);
-            try self.write(", ");
-            try self.writeSymbol(self.symbols.field2);
-            try self.write(": ");
-            try self.writeSymbol(str_part);
-            try self.write(" }");
-            return extendContext(extendContext(extendContext(context, bool_part, .bool), u64_part, .u64), str_part, .str);
-        },
-        .tuple_bool_u64 => {
-            const bool_part = self.fresh(.value);
-            const u64_part = self.fresh(.value);
-            try self.write("(");
-            try self.writeSymbol(bool_part);
-            try self.write(", ");
-            try self.writeSymbol(u64_part);
-            try self.write(")");
-            return extendContext(extendContext(context, bool_part, .bool), u64_part, .u64);
-        },
-        .nominal_record => {
-            const bool_part = self.fresh(.value);
-            const u64_part = self.fresh(.value);
-            try self.writeType(.nominal_record);
-            try self.write(".{ ");
-            try self.writeSymbol(self.symbols.field0);
-            try self.write(": ");
-            try self.writeSymbol(bool_part);
-            try self.write(", ");
-            try self.writeSymbol(self.symbols.field1);
-            try self.write(": ");
-            try self.writeSymbol(u64_part);
-            try self.write(", ");
-            try self.writeSymbol(self.symbols.field3);
-            try self.write(": _ }");
-            return extendContext(extendContext(context, bool_part, .bool), u64_part, .u64);
-        },
-        .wrapper => {
-            const u64_part = self.fresh(.value);
-            const str_part = self.fresh(.value);
-            try self.writeWrapperTag();
-            try self.write("(");
-            try self.writeSymbol(u64_part);
-            try self.write(", ");
-            try self.writeSymbol(str_part);
-            try self.write(")");
-            return extendContext(extendContext(context, u64_part, .u64), str_part, .str);
-        },
-        .root, .bool, .str, .u64, .list_u64, .try_u64_str, .optional_record => unreachable,
-    }
-}
-
-fn writeMethodBody(self: *Self, result_type: Type, params: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    var context = params;
-    const local_count = if (depth == 0) 0 else self.reader.intRangeAtMost(u8, 0, max_local_bindings);
-
+fn writeMethodBody(self: *Self, result_type: TypeId, params: ExprContext, fuel: u8, visible_methods: usize, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!void {
+    var ctx = params;
+    const local_count = if (fuel == 0) 0 else reader.intRangeAtMost(u8, 0, max_local_bindings);
     if (local_count == 0) {
-        try self.writeExpr(result_type, context, depth, visible_methods);
+        try self.genExpr(result_type, ctx, fuel, visible_methods, reader, syms);
         return;
     }
 
     try self.write("{\n");
     for (0..local_count) |_| {
-        const local = self.fresh(.value);
-        const local_type = self.chooseType();
-        const local_depth = self.reader.intRangeAtMost(u8, 0, depth - 1);
+        const local = syms.fresh(.value);
+        const local_type = if (ctx.effectful)
+            self.pickPoolType(self.current_module, reader)
+        else
+            self.pickNonEffectfulPoolType(self.current_module, reader);
+        const local_fuel = reader.intRangeAtMost(u8, 0, fuel - 1);
 
         try self.writeIndent(2);
-        try self.writeSymbol(local);
+        try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, local, local_type);
         try self.write(" : ");
         try self.writeType(local_type);
         try self.write("\n");
         try self.writeIndent(2);
-        try self.writeSymbol(local);
+        try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, local, local_type);
         try self.write(" = ");
-        try self.writeExpr(local_type, context, local_depth, visible_methods);
+        try self.genExpr(local_type, ctx, local_fuel, visible_methods, reader, syms);
         try self.write("\n");
 
-        context = extendContext(context, local, local_type);
+        ctx = ctx.extend(local, local_type);
     }
 
     try self.writeIndent(2);
-    try self.writeExpr(result_type, context, depth, visible_methods);
+    try self.genExpr(result_type, ctx, fuel, visible_methods, reader, syms);
     try self.write("\n");
     try self.writeIndent(1);
     try self.write("}");
 }
 
-fn contextSymbol(self: *Self, typ: Type, context: ExprContext) ?Symbol {
-    var count: usize = 0;
-    for (0..context.arity) |index| {
-        if (context.arg_types[index] == typ) count += 1;
-    }
-    if (count == 0) return null;
-
-    var selected = self.reader.intRangeLessThan(usize, 0, count);
-    for (0..context.arity) |index| {
-        if (context.arg_types[index] != typ) continue;
-        if (selected == 0) return context.args[index];
-        selected -= 1;
-    }
-    unreachable;
-}
-
-fn contextHasSymbol(typ: Type, context: ExprContext) bool {
-    for (0..context.arity) |index| {
-        if (context.arg_types[index] == typ) return true;
-    }
-    return false;
-}
-
-fn extendContext(context: ExprContext, arg: Symbol, typ: Type) ExprContext {
-    std.debug.assert(context.arity < max_context_values);
-    var extended = context;
-    extended.args[extended.arity] = arg;
-    extended.arg_types[extended.arity] = typ;
-    extended.arity += 1;
-    return extended;
-}
-
-fn emptyContext() ExprContext {
-    return .{ .args = undefined, .arg_types = undefined, .arity = 0, .effectful = false };
-}
-
-/// `context` inside a lambda the generator writes, which is pure even in an
-/// effectful method.
-fn pureContext(context: ExprContext) ExprContext {
-    var pure = context;
-    pure.effectful = false;
-    return pure;
-}
-
-fn chooseMethodArity(self: *Self) u8 {
-    return self.reader.intRangeAtMost(u8, 1, max_method_arity);
-}
-
-fn writeContextSymbolOrElse(self: *Self, typ: Type, context: ExprContext, fallback: *const fn (*Self, ExprContext, u8, usize) std.mem.Allocator.Error!void, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    if (self.contextSymbol(typ, context)) |arg| {
-        try self.writeSymbol(arg);
+/// Core expression generator: given an expected `TypeId`, lexical `ctx`, and
+/// `fuel`, chooses among:
+/// 1. A matching variable in scope (`ctx`);
+/// 2. An introduction form determined by the head of `TypeTerm`;
+/// 3. An elimination form whose result matches `typ` (method call with
+///    unification/instantiation, function-value call, data-driven builtin call,
+///    field/tuple access, `if`, `match`, optional field `.? ?? default`).
+fn genExpr(self: *Self, expected: TypeId, ctx: ExprContext, fuel: u8, visible_methods: usize, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!void {
+    const typ = self.chooseWrittenType(expected, ctx, reader);
+    if (fuel == 0) {
+        if (ctx.chooseSymbol(typ, reader)) |sym| {
+            if (reader.boolean()) {
+                try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, sym, typ);
+                return;
+            }
+        }
+        try Literals.writeZeroFuel(&self.types, self.currentOutput(), self.allocator, syms, typ, ctx);
         return;
     }
-    try fallback(self, context, depth, visible_methods);
-}
 
-fn writeRootExpr(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    switch (self.reader.intRangeAtMost(u8, 0, 6)) {
-        0 => try self.writeContextSymbolOrElse(.root, context, writeRootLiteral, depth - 1, visible_methods),
-        1 => if (!try self.writeMethodCall(.root, context, depth - 1, visible_methods)) try self.writeRootLiteral(context, depth - 1, visible_methods),
-        2 => try self.writeIfExpr(.root, context, depth - 1, visible_methods),
-        3 => try self.writeRootLiteral(context, depth - 1, visible_methods),
-        4 => try self.writeRootMatchExpr(.root, context, depth - 1, visible_methods),
-        5 => try self.writeRecordMatchExpr(.root, context, depth - 1, visible_methods),
-        6 => try self.writeWrapperMatchExpr(.root, context, depth - 1, visible_methods),
-        else => unreachable,
-    }
-}
-
-fn writeBoolExpr(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    switch (self.reader.intRangeAtMost(u8, 0, 11)) {
-        0 => if (self.contextSymbol(.bool, context)) |arg| try self.writeSymbol(arg) else try self.writeBoolLiteral(),
-        1 => if (!try self.writeMethodCall(.bool, context, depth - 1, visible_methods)) try self.writeBoolLiteral(),
-        2 => try self.writeIfExpr(.bool, context, depth - 1, visible_methods),
+    // Category choice:
+    // 0: variable in scope
+    // 1..2: introduction form for head of TypeTerm
+    // 3..6: elimination form (method call, builtin call, fn-val call, field/tuple, if, match, block)
+    switch (reader.intRangeAtMost(u8, 0, 6)) {
+        0 => {
+            if (ctx.chooseSymbol(typ, reader)) |sym| {
+                try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, sym, typ);
+                return;
+            }
+            try self.writeIntroForm(typ, ctx, fuel - 1, visible_methods, reader, syms);
+        },
+        1, 2 => try self.writeIntroForm(typ, ctx, fuel - 1, visible_methods, reader, syms),
         3 => {
-            try self.write("Bool.not(");
-            try self.writeExpr(.bool, context, depth - 1, visible_methods);
-            try self.write(")");
+            // Method call (associated or receiver) or function-value call in scope.
+            if (reader.boolean() and try self.writeFuncVarCall(typ, ctx, fuel - 1, visible_methods, reader, syms)) return;
+            if (try self.writeMethodCall(typ, ctx, fuel - 1, visible_methods, reader, syms)) return;
+            try self.writeIntroForm(typ, ctx, fuel - 1, visible_methods, reader, syms);
         },
         4 => {
-            try self.write("Str.is_empty(");
-            try self.writeExpr(.str, context, depth - 1, visible_methods);
-            try self.write(")");
+            // Data-driven builtin call from `Builtins.zig` (or `List.get` match).
+            if (try self.writeBuiltinCall(typ, ctx, fuel - 1, visible_methods, reader, syms)) return;
+            try self.writeIntroForm(typ, ctx, fuel - 1, visible_methods, reader, syms);
         },
         5 => {
-            try self.write("List.is_empty(");
-            try self.writeExpr(.list_u64, context, depth - 1, visible_methods);
-            try self.write(")");
+            // Field access (required `.f` or optional `.?f ?? d`), tuple projection, or `if`.
+            switch (reader.intRangeAtMost(u8, 0, 2)) {
+                0 => if (try self.writeFieldAccessExpr(typ, ctx, fuel - 1, visible_methods, reader, syms)) return,
+                1 => if (try self.writeTupleProjectionExpr(typ, ctx, fuel - 1, visible_methods, reader, syms)) return,
+                2 => {
+                    try self.writeIfExpr(typ, ctx, fuel - 1, visible_methods, reader, syms);
+                    return;
+                },
+                else => unreachable,
+            }
+            try self.writeIfExpr(typ, ctx, fuel - 1, visible_methods, reader, syms);
         },
         6 => {
-            try self.writeParenthesizedExpr(.u64, context, depth - 1, visible_methods);
-            try self.write(" == ");
-            try self.writeParenthesizedExpr(.u64, context, depth - 1, visible_methods);
+            // `match` elimination (nominal, structural tag union, Try, List, record, tuple, or List.get).
+            if (try self.writeMatchElimExpr(typ, ctx, fuel - 1, visible_methods, reader, syms)) return;
+            try self.writeIntroForm(typ, ctx, fuel - 1, visible_methods, reader, syms);
         },
-        7 => try self.writeRootMatchExpr(.bool, context, depth - 1, visible_methods),
-        8 => try self.writeTupleFirstExpr(context, depth - 1, visible_methods),
-        9 => try self.writeRecordMatchExpr(.bool, context, depth - 1, visible_methods),
-        10 => try self.writeField0Expr(context, depth - 1, visible_methods),
-        11 => try self.writeWrapperMatchExpr(.bool, context, depth - 1, visible_methods),
         else => unreachable,
     }
 }
 
-fn writeStrExpr(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    switch (self.reader.intRangeAtMost(u8, 0, 10)) {
-        0 => if (self.contextSymbol(.str, context)) |arg| try self.writeSymbol(arg) else try self.writeStringLiteral(),
-        1 => if (!try self.writeMethodCall(.str, context, depth - 1, visible_methods)) try self.writeStringLiteral(),
-        2 => try self.writeIfExpr(.str, context, depth - 1, visible_methods),
-        3 => {
-            try self.write("Str.concat(");
-            try self.writeExpr(.str, context, depth - 1, visible_methods);
-            try self.write(", ");
-            try self.writeExpr(.str, context, depth - 1, visible_methods);
+/// Whether `typ`'s head constructor can be built componentwise in `ctx`
+/// (as opposed to `typ` only being inhabited as a whole via a variable in `ctx`).
+fn canConstructIntro(self: *const Self, typ: TypeId, ctx: ExprContext) bool {
+    return switch (self.types.get(typ)) {
+        .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .empty_record, .list, .dict, .set => true,
+        .type_var => false,
+        .box_type => |e| self.types.isInhabited(e, ctx),
+        .try_type => |tr| self.types.isInhabited(tr.ok, ctx) or self.types.isInhabited(tr.err, ctx),
+        .tuple => |r| blk: {
+            for (self.types.typesOf(r)) |e| {
+                if (!self.types.isInhabited(e, ctx)) break :blk false;
+            }
+            break :blk true;
+        },
+        .record => |r| blk: {
+            for (self.types.fieldsOf(r)) |f| {
+                if (!f.optional and !self.types.isInhabited(f.typ, ctx)) break :blk false;
+            }
+            break :blk true;
+        },
+        .tag_union => |tu| blk: {
+            for (self.types.tagsOf(tu.tags)) |tag| {
+                var ok = true;
+                for (self.types.typesOf(tag.payloads)) |p| {
+                    if (!self.types.isInhabited(p, ctx)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) break :blk true;
+            }
+            break :blk false;
+        },
+        .nominal => false,
+        .func => |f| blk: {
+            var body_ctx = ctx.withEffectful(f.effectful);
+            for (self.types.typesOf(f.params)) |p| {
+                body_ctx = body_ctx.extend(.{ .kind = .value, .id = 0 }, p);
+            }
+            break :blk self.types.isInhabited(f.result, body_ctx);
+        },
+    };
+}
+
+/// Type-term-directed introduction form for `typ`.
+fn writeIntroForm(self: *Self, typ: TypeId, ctx: ExprContext, fuel: u8, visible_methods: usize, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!void {
+    if (self.types.containsTypeVar(typ) and !self.canConstructIntro(typ, ctx)) {
+        const sym = ctx.chooseSymbol(typ, reader) orelse ctx.firstOfType(typ).?;
+        try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, sym, typ);
+        return;
+    }
+    switch (self.types.get(typ)) {
+        .bool => {
+            if (fuel > 0 and reader.intRangeAtMost(u8, 0, 2) == 0) {
+                const eq_typ = self.pickHashablePoolType(self.current_module, reader);
+                try self.writeParenthesizedExpr(eq_typ, ctx, fuel - 1, visible_methods, reader, syms);
+                try self.write(" == ");
+                try self.writeParenthesizedExpr(eq_typ, ctx, fuel - 1, visible_methods, reader, syms);
+                return;
+            }
+            try Literals.writePrimitiveLiteral(&self.types, self.currentOutput(), self.allocator, reader, typ);
+        },
+        .str => {
+            if (ctx.chooseSymbol(self.types.str_id, reader)) |str_sym| {
+                if (reader.intRangeAtMost(u8, 0, 2) == 0) {
+                    try self.write("\"");
+                    try Literals.writeStringChars(self.currentOutput(), self.allocator, reader, reader.intRangeAtMost(u8, 0, 3));
+                    try self.write("${");
+                    try self.writeSymbol(str_sym);
+                    try self.write("}");
+                    try Literals.writeStringChars(self.currentOutput(), self.allocator, reader, reader.intRangeAtMost(u8, 0, 3));
+                    try self.write("\"");
+                    return;
+                }
+            }
+            try Literals.writePrimitiveLiteral(&self.types, self.currentOutput(), self.allocator, reader, typ);
+        },
+        .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .empty_record => {
+            try Literals.writePrimitiveLiteral(&self.types, self.currentOutput(), self.allocator, reader, typ);
+        },
+        .list => |elem| {
+            const count = if (self.types.isInhabited(elem, ctx)) reader.intRangeAtMost(usize, 0, 3) else 0;
+            try self.write("[");
+            for (0..count) |i| {
+                if (i > 0) try self.write(", ");
+                try self.genExpr(elem, ctx, fuel, visible_methods, reader, syms);
+            }
+            try self.write("]");
+        },
+        .box_type => |elem| {
+            try self.write("Box.box(");
+            try self.genExpr(elem, ctx, fuel, visible_methods, reader, syms);
             try self.write(")");
         },
-        4 => {
-            try self.writeParenthesizedExpr(.str, context, depth - 1, visible_methods);
-            try self.write(".trim()");
+        .try_type => |tr| {
+            const ok_ok = self.types.isInhabited(tr.ok, ctx);
+            const err_ok = self.types.isInhabited(tr.err, ctx);
+            const emit_ok = if (ok_ok and err_ok) reader.boolean() else ok_ok;
+            if (emit_ok) {
+                try self.write("Ok(");
+                try self.genExpr(tr.ok, ctx, fuel, visible_methods, reader, syms);
+                try self.write(")");
+            } else {
+                try self.write("Err(");
+                try self.genExpr(tr.err, ctx, fuel, visible_methods, reader, syms);
+                try self.write(")");
+            }
         },
-        5 => try self.writeStringLiteral(),
-        6 => try self.writeRootMatchExpr(.str, context, depth - 1, visible_methods),
-        7 => try self.writeTryErrOrExpr(context, depth - 1, visible_methods),
-        8 => try self.writeRecordMatchExpr(.str, context, depth - 1, visible_methods),
-        9 => if (self.canWriteStringInterpolationPart(context, visible_methods)) try self.writeStringInterpolationExpr(context, visible_methods) else try self.writeStringLiteral(),
-        10 => try self.writeWrapperMatchExpr(.str, context, depth - 1, visible_methods),
-        else => unreachable,
-    }
-}
-
-fn writeU64Expr(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    switch (self.reader.intRangeAtMost(u8, 0, 14)) {
-        0 => if (self.contextSymbol(.u64, context)) |arg| try self.writeSymbol(arg) else try self.writeU64Literal(),
-        1 => if (!try self.writeMethodCall(.u64, context, depth - 1, visible_methods)) try self.writeU64Literal(),
-        2 => try self.writeIfExpr(.u64, context, depth - 1, visible_methods),
-        3 => {
-            try self.write("Str.count_utf8_bytes(");
-            try self.writeExpr(.str, context, depth - 1, visible_methods);
+        .dict => |d| {
+            if (self.types.isHashableEq(d.key) and self.types.isInhabited(d.key, ctx) and self.types.isInhabited(d.value, ctx) and reader.boolean()) {
+                try self.write("Dict.single(");
+                try self.genExpr(d.key, ctx, fuel, visible_methods, reader, syms);
+                try self.write(", ");
+                try self.genExpr(d.value, ctx, fuel, visible_methods, reader, syms);
+                try self.write(")");
+            } else {
+                try self.write("Dict.empty()");
+            }
+        },
+        .set => |elem| {
+            if (self.types.isHashableEq(elem) and self.types.isInhabited(elem, ctx) and reader.boolean()) {
+                try self.write("Set.single(");
+                try self.genExpr(elem, ctx, fuel, visible_methods, reader, syms);
+                try self.write(")");
+            } else {
+                try self.write("Set.empty()");
+            }
+        },
+        .tuple => |range| {
+            try self.write("(");
+            for (0..range.len) |i| {
+                if (i > 0) try self.write(", ");
+                const elem = self.types.types.items[range.start + i];
+                try self.genExpr(elem, ctx, fuel, visible_methods, reader, syms);
+            }
             try self.write(")");
         },
-        4 => {
-            try self.write("List.len(");
-            try self.writeExpr(.list_u64, context, depth - 1, visible_methods);
-            try self.write(")");
+        .record => |range| {
+            // Occasionally emit a record update `{ ..(base), f: v }`.
+            if (fuel > 0 and reader.intRangeAtMost(u8, 0, 3) == 0) {
+                try self.writeRecordUpdateExpr(typ, range, .{}, ctx, fuel - 1, visible_methods, reader, syms);
+                return;
+            }
+            try self.write("{ ");
+            for (0..range.len) |i| {
+                if (i > 0) try self.write(", ");
+                const field = self.types.fields.items[range.start + i];
+                try self.writeSymbol(field.name);
+                try self.write(": ");
+                if (field.optional) {
+                    try self.writeOptionalFieldValue(field.typ, ctx, fuel, visible_methods, reader, syms);
+                } else {
+                    try self.writeRequiredFieldValue(field.typ, ctx, fuel, visible_methods, reader, syms);
+                }
+            }
+            try self.write(" }");
         },
-        5 => {
-            try self.writeParenthesizedExpr(.u64, context, depth - 1, visible_methods);
-            try self.write(" + ");
-            try self.writeParenthesizedExpr(.u64, context, depth - 1, visible_methods);
+        .tag_union => |tu| {
+            var inhabited_indices: [Types.max_tag_variants]usize = undefined;
+            var count: usize = 0;
+            for (0..tu.tags.len) |i| {
+                const tag = self.types.tags.items[tu.tags.start + i];
+                var ok = true;
+                for (0..tag.payloads.len) |pi| {
+                    const ptyp = self.types.types.items[tag.payloads.start + pi];
+                    if (!self.types.isInhabited(ptyp, ctx)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    inhabited_indices[count] = i;
+                    count += 1;
+                }
+            }
+            const chosen_idx = inhabited_indices[reader.intRangeLessThan(usize, 0, count)];
+            const tag = self.types.tags.items[tu.tags.start + chosen_idx];
+            try self.writeSymbol(tag.name);
+            if (tag.payloads.len > 0) {
+                try self.write("(");
+                for (0..tag.payloads.len) |pi| {
+                    if (pi > 0) try self.write(", ");
+                    const ptyp = self.types.types.items[tag.payloads.start + pi];
+                    try self.genExpr(ptyp, ctx, fuel, visible_methods, reader, syms);
+                }
+                try self.write(")");
+            }
         },
-        6 => {
-            try self.writeParenthesizedExpr(.record, context, depth - 1, visible_methods);
-            try self.write(".");
-            try self.writeSymbol(self.symbols.field1);
+        .nominal => |n| {
+            const def = self.types.nominalDef(n.def);
+            const subst = Substitution.fromArgs(self.types.typesOf(n.type_args));
+            switch (def.kind) {
+                .record => |fr| {
+                    if (fuel > 0 and reader.intRangeAtMost(u8, 0, 3) == 0) {
+                        try self.writeRecordUpdateExpr(typ, fr, subst, ctx, fuel - 1, visible_methods, reader, syms);
+                        return;
+                    }
+                    try self.types.writeNominalNameTo(self.currentOutput(), self.allocator, n.def);
+                    try self.write(".{ ");
+                    var wrote: usize = 0;
+                    for (0..fr.len) |i| {
+                        const field = self.types.fields.items[fr.start + i];
+                        const ftyp = try self.types.substitute(field.typ, subst);
+                        if (field.optional) {
+                            // Nominal records may omit, unset (`_`), or supply optional fields.
+                            if (!reader.boolean()) continue;
+                            if (wrote > 0) try self.write(", ");
+                            try self.writeSymbol(field.name);
+                            try self.write(": ");
+                            try self.writeOptionalFieldValue(ftyp, ctx, fuel, visible_methods, reader, syms);
+                            wrote += 1;
+                        } else {
+                            if (wrote > 0) try self.write(", ");
+                            try self.writeSymbol(field.name);
+                            try self.write(": ");
+                            try self.writeRequiredFieldValue(ftyp, ctx, fuel, visible_methods, reader, syms);
+                            wrote += 1;
+                        }
+                    }
+                    try self.write(" }");
+                },
+                .tag_union => |tr| {
+                    var inhabited_indices: [Types.max_tag_variants]usize = undefined;
+                    var count: usize = 0;
+                    for (0..tr.len) |i| {
+                        const tag = self.types.tags.items[tr.start + i];
+                        var ok = true;
+                        for (0..tag.payloads.len) |pi| {
+                            const raw_ptyp = self.types.types.items[tag.payloads.start + pi];
+                            const ptyp = try self.types.substitute(raw_ptyp, subst);
+                            if (!self.types.isInhabited(ptyp, ctx)) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (ok) {
+                            inhabited_indices[count] = i;
+                            count += 1;
+                        }
+                    }
+                    const chosen_idx = inhabited_indices[reader.intRangeLessThan(usize, 0, count)];
+                    const tag = self.types.tags.items[tr.start + chosen_idx];
+                    try self.types.writeNominalNameTo(self.currentOutput(), self.allocator, n.def);
+                    try self.write(".");
+                    try self.writeSymbol(tag.name);
+                    if (tag.payloads.len > 0) {
+                        try self.write("(");
+                        for (0..tag.payloads.len) |pi| {
+                            if (pi > 0) try self.write(", ");
+                            const raw_ptyp = self.types.types.items[tag.payloads.start + pi];
+                            const ptyp = try self.types.substitute(raw_ptyp, subst);
+                            try self.genExpr(ptyp, ctx, fuel, visible_methods, reader, syms);
+                        }
+                        try self.write(")");
+                    }
+                },
+            }
         },
-        7 => try self.writeRootMatchExpr(.u64, context, depth - 1, visible_methods),
-        8 => try self.writeListGetExpr(context, depth - 1, visible_methods),
-        9 => try self.writeTryOkOrExpr(context, depth - 1, visible_methods),
-        10 => try self.writeTupleSecondExpr(context, depth - 1, visible_methods),
-        11 => try self.writeRecordMatchExpr(.u64, context, depth - 1, visible_methods),
-        12 => {
-            try self.writeParenthesizedExpr(.nominal_record, context, depth - 1, visible_methods);
-            try self.write(".");
-            try self.writeSymbol(self.symbols.field1);
+        .func => |f| {
+            var body_ctx = ctx.withEffectful(f.effectful);
+            try self.write("|");
+            for (0..f.params.len) |i| {
+                if (i > 0) try self.write(", ");
+                const ptyp = self.types.types.items[f.params.start + i];
+                const sym = syms.fresh(.value);
+                try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, sym, ptyp);
+                body_ctx = body_ctx.extend(sym, ptyp);
+            }
+            try self.write("| ");
+            try self.genExpr(f.result, body_ctx, fuel, visible_methods, reader, syms);
         },
-        13 => try self.writeOptionalFieldExpr(context, depth - 1, visible_methods),
-        14 => try self.writeWrapperMatchExpr(.u64, context, depth - 1, visible_methods),
-        else => unreachable,
+        .type_var => {
+            const sym = ctx.chooseSymbol(typ, reader) orelse ctx.firstOfType(typ).?;
+            try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, sym, typ);
+        },
     }
 }
 
-fn writeRecordExpr(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    switch (self.reader.intRangeAtMost(u8, 0, 7)) {
-        0 => try self.writeContextSymbolOrElse(.record, context, writeRecordLiteral, depth - 1, visible_methods),
-        1 => if (!try self.writeMethodCall(.record, context, depth - 1, visible_methods)) try self.writeRecordLiteral(context, depth - 1, visible_methods),
-        2 => try self.writeIfExpr(.record, context, depth - 1, visible_methods),
-        3 => try self.writeRecordLiteral(context, depth - 1, visible_methods),
-        4 => try self.writeRecordUpdateExpr(context, depth - 1, visible_methods),
-        5 => try self.writeRootMatchExpr(.record, context, depth - 1, visible_methods),
-        6 => try self.writeRecordMatchExpr(.record, context, depth - 1, visible_methods),
-        7 => try self.writeWrapperMatchExpr(.record, context, depth - 1, visible_methods),
-        else => unreachable,
-    }
-}
-
-fn writeListU64Expr(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    switch (self.reader.intRangeAtMost(u8, 0, 10)) {
-        0 => try self.writeContextSymbolOrElse(.list_u64, context, writeListLiteral, depth - 1, visible_methods),
-        1 => if (!try self.writeMethodCall(.list_u64, context, depth - 1, visible_methods)) try self.writeListLiteral(context, depth - 1, visible_methods),
-        2 => try self.writeIfExpr(.list_u64, context, depth - 1, visible_methods),
-        3 => try self.writeListLiteral(context, depth - 1, visible_methods),
-        4 => try self.writeListMapExpr(context, depth - 1, visible_methods),
-        5 => try self.writeListMatchExpr(context, depth - 1, visible_methods),
-        6 => try self.writeListConcatExpr(context, depth - 1, visible_methods),
-        7 => try self.writeListAppendExpr(context, depth - 1, visible_methods),
-        8 => try self.writeListFilterExpr(context, depth - 1, visible_methods),
-        9 => try self.writeRecordMatchExpr(.list_u64, context, depth - 1, visible_methods),
-        10 => try self.writeWrapperMatchExpr(.list_u64, context, depth - 1, visible_methods),
-        else => unreachable,
-    }
-}
-
-fn writeTryExpr(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    switch (self.reader.intRangeAtMost(u8, 0, 9)) {
-        0 => try self.writeContextSymbolOrElse(.try_u64_str, context, writeTryLiteral, depth - 1, visible_methods),
-        1 => if (!try self.writeMethodCall(.try_u64_str, context, depth - 1, visible_methods)) try self.writeTryLiteral(context, depth - 1, visible_methods),
-        2 => try self.writeIfExpr(.try_u64_str, context, depth - 1, visible_methods),
-        3 => try self.writeTryLiteral(context, depth - 1, visible_methods),
-        4 => try self.writeTryMatchExpr(context, depth - 1, visible_methods),
-        5 => try self.writeRootMatchExpr(.try_u64_str, context, depth - 1, visible_methods),
-        6 => try self.writeTryMapOkExpr(context, depth - 1, visible_methods),
-        7 => try self.writeTryMapErrExpr(context, depth - 1, visible_methods),
-        8 => try self.writeRecordMatchExpr(.try_u64_str, context, depth - 1, visible_methods),
-        9 => try self.writeWrapperMatchExpr(.try_u64_str, context, depth - 1, visible_methods),
-        else => unreachable,
-    }
-}
-
-fn writeTupleExpr(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    switch (self.reader.intRangeAtMost(u8, 0, 8)) {
-        0 => try self.writeContextSymbolOrElse(.tuple_bool_u64, context, writeTupleLiteral, depth - 1, visible_methods),
-        1 => if (!try self.writeMethodCall(.tuple_bool_u64, context, depth - 1, visible_methods)) try self.writeTupleLiteral(context, depth - 1, visible_methods),
-        2 => try self.writeIfExpr(.tuple_bool_u64, context, depth - 1, visible_methods),
-        3 => try self.writeTupleLiteral(context, depth - 1, visible_methods),
-        4 => try self.writeRootMatchExpr(.tuple_bool_u64, context, depth - 1, visible_methods),
-        5 => try self.writeTupleProjectionExpr(context, depth - 1, visible_methods),
-        6 => try self.writeTupleMatchExpr(context, depth - 1, visible_methods),
-        7 => try self.writeRecordMatchExpr(.tuple_bool_u64, context, depth - 1, visible_methods),
-        8 => try self.writeWrapperMatchExpr(.tuple_bool_u64, context, depth - 1, visible_methods),
-        else => unreachable,
-    }
-}
-
-fn writeNominalRecordExpr(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    switch (self.reader.intRangeAtMost(u8, 0, 7)) {
-        0 => try self.writeContextSymbolOrElse(.nominal_record, context, writeNominalRecordLiteral, depth - 1, visible_methods),
-        1 => if (!try self.writeMethodCall(.nominal_record, context, depth - 1, visible_methods)) try self.writeNominalRecordLiteral(context, depth - 1, visible_methods),
-        2 => try self.writeIfExpr(.nominal_record, context, depth - 1, visible_methods),
-        3 => try self.writeNominalRecordLiteral(context, depth - 1, visible_methods),
-        4 => try self.writeOptionalFieldUpdateExpr(.nominal_record, context, depth - 1, visible_methods),
-        5 => try self.writeRootMatchExpr(.nominal_record, context, depth - 1, visible_methods),
-        6 => try self.writeRecordMatchExpr(.nominal_record, context, depth - 1, visible_methods),
-        7 => try self.writeWrapperMatchExpr(.nominal_record, context, depth - 1, visible_methods),
-        else => unreachable,
-    }
-}
-
-fn writeWrapperExpr(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    switch (self.reader.intRangeAtMost(u8, 0, 6)) {
-        0 => try self.writeContextSymbolOrElse(.wrapper, context, writeWrapperLiteral, depth - 1, visible_methods),
-        1 => if (!try self.writeMethodCall(.wrapper, context, depth - 1, visible_methods)) try self.writeWrapperLiteral(context, depth - 1, visible_methods),
-        2 => try self.writeIfExpr(.wrapper, context, depth - 1, visible_methods),
-        3 => try self.writeWrapperLiteral(context, depth - 1, visible_methods),
-        4 => try self.writeRootMatchExpr(.wrapper, context, depth - 1, visible_methods),
-        5 => try self.writeRecordMatchExpr(.wrapper, context, depth - 1, visible_methods),
-        6 => try self.writeWrapperMatchExpr(.wrapper, context, depth - 1, visible_methods),
-        else => unreachable,
-    }
-}
-
-fn writeOptionalRecordExpr(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    switch (self.reader.intRangeAtMost(u8, 0, 7)) {
-        0 => try self.writeContextSymbolOrElse(.optional_record, context, writeOptionalRecordLiteral, depth - 1, visible_methods),
-        1 => if (!try self.writeMethodCall(.optional_record, context, depth - 1, visible_methods)) try self.writeOptionalRecordLiteral(context, depth - 1, visible_methods),
-        2 => try self.writeIfExpr(.optional_record, context, depth - 1, visible_methods),
-        3 => try self.writeOptionalRecordLiteral(context, depth - 1, visible_methods),
-        4 => try self.writeOptionalFieldUpdateExpr(.optional_record, context, depth - 1, visible_methods),
-        5 => try self.writeRootMatchExpr(.optional_record, context, depth - 1, visible_methods),
-        6 => try self.writeRecordMatchExpr(.optional_record, context, depth - 1, visible_methods),
-        7 => try self.writeWrapperMatchExpr(.optional_record, context, depth - 1, visible_methods),
-        else => unreachable,
-    }
-}
-
-fn writeMethodCall(self: *Self, result_type: Type, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!bool {
-    if (self.reader.boolean() and try self.writeReceiverMethodCall(result_type, context, depth, visible_methods)) return true;
-    return self.writeAssociatedMethodCall(result_type, context, depth, visible_methods);
-}
-
-fn writeAssociatedMethodCall(self: *Self, result_type: Type, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!bool {
-    const method = self.chooseMethod(result_type, context.effectful, visible_methods) orelse return false;
-    try self.writeAssociatedCall(method, context, depth, visible_methods);
-    return true;
-}
-
-fn writeAssociatedCall(self: *Self, method: Method, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    try self.writeSymbol(self.module_symbols[method.module].typ);
-    try self.write(".");
-    try self.writeMethodSymbol(method);
-    try self.write("(");
-    for (0..method.arity) |index| {
-        if (index > 0) try self.write(", ");
-        try self.writeExpr(method.param_types[index], context, depth, visible_methods);
-    }
-    try self.write(")");
-}
-
-fn writeReceiverMethodCall(self: *Self, result_type: Type, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!bool {
-    const method = self.chooseMethodMatching(.{ .result_type = result_type, .effectful = context.effectful, .root_receiver = true }, visible_methods) orelse return false;
-
-    if (!try self.writeRootReceiver(context, depth, visible_methods)) return false;
-    try self.write(".");
-    try self.writeMethodSymbol(method);
-    try self.write("(");
-    for (1..method.arity) |index| {
-        if (index > 1) try self.write(", ");
-        try self.writeExpr(method.param_types[index], context, depth, visible_methods);
-    }
-    try self.write(")");
-    return true;
-}
-
-fn writeRootReceiver(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!bool {
-    if (self.contextSymbol(.root, context)) |arg| {
-        if (self.reader.boolean()) {
-            try self.writeSymbol(arg);
-            return true;
-        }
-    }
-    if (try self.writeAssociatedMethodCall(.root, context, depth, visible_methods)) return true;
-    if (self.contextSymbol(.root, context)) |arg| {
-        try self.writeSymbol(arg);
-        return true;
-    }
-    return false;
-}
-
-/// Which of the methods generated so far an expression may call.
-const MethodQuery = struct {
-    /// Only methods returning this type, when set.
-    result_type: ?Type = null,
-    /// Whether effectful methods may be called.
-    effectful: bool,
-    /// Only effectful methods.
-    only_effectful: bool = false,
-    /// Only methods whose first parameter is the current module's type.
-    root_receiver: bool = false,
-    /// Only methods whose one parameter is the current module's type.
-    root_unary: bool = false,
-};
-
-fn methodMatches(self: *const Self, method: Method, query: MethodQuery) bool {
-    if (method.effectful and !query.effectful) return false;
-    if (query.only_effectful and !method.effectful) return false;
-    if (query.result_type) |result_type| {
-        if (method.result_type != result_type) return false;
-    }
-    if (query.root_receiver and method.param_types[0] != .root) return false;
-    if (query.root_unary and (method.arity != 1 or method.param_types[0] != .root)) return false;
-    if (method.module == self.current_module) return true;
-    // Another module's method is callable through an import, as long as its
-    // signature mentions none of that module's own types.
-    if (self.current_imports & moduleBit(method.module) == 0) return false;
-    if (method.result_type.isModuleLocal()) return false;
-    for (method.param_types[0..method.arity]) |param_type| {
-        if (param_type.isModuleLocal()) return false;
-    }
-    return true;
-}
-
-fn countMethodsMatching(self: *const Self, query: MethodQuery, visible_methods: usize) usize {
-    var count: usize = 0;
-    for (self.methods[0..visible_methods]) |method| {
-        if (self.methodMatches(method, query)) count += 1;
-    }
-    return count;
-}
-
-fn chooseMethodMatching(self: *Self, query: MethodQuery, visible_methods: usize) ?Method {
-    const count = self.countMethodsMatching(query, visible_methods);
-    if (count == 0) return null;
-
-    var index = self.reader.intRangeLessThan(usize, 0, count);
-    for (self.methods[0..visible_methods]) |method| {
-        if (!self.methodMatches(method, query)) continue;
-        if (index == 0) return method;
-        index -= 1;
-    }
-    unreachable;
-}
-
-fn chooseMethod(self: *Self, result_type: Type, effectful: bool, visible_methods: usize) ?Method {
-    return self.chooseMethodMatching(.{ .result_type = result_type, .effectful = effectful }, visible_methods);
-}
-
-fn hasMethod(self: *const Self, result_type: Type, effectful: bool, visible_methods: usize) bool {
-    return self.countMethodsMatching(.{ .result_type = result_type, .effectful = effectful }, visible_methods) != 0;
-}
-
-fn chooseEffectfulMethod(self: *Self, visible_methods: usize) ?Method {
-    return self.chooseMethodMatching(.{ .effectful = true, .only_effectful = true }, visible_methods);
-}
-
-fn writeIfExpr(self: *Self, result_type: Type, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    try self.write("if ");
-    try self.writeParenthesizedExpr(.bool, context, depth, visible_methods);
-    try self.write(" ");
-    try self.writeParenthesizedExpr(result_type, context, depth, visible_methods);
-    try self.write(" else ");
-    try self.writeParenthesizedExpr(result_type, context, depth, visible_methods);
-}
-
-fn writeParenthesizedExpr(self: *Self, typ: Type, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    try self.write("(");
-    try self.writeExpr(typ, context, depth, visible_methods);
-    try self.write(")");
-}
-
-fn writeRootMatchExpr(self: *Self, result_type: Type, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    const u64_payload = self.fresh(.value);
-    const str_payload = self.fresh(.value);
-    const record_payload = self.fresh(.value);
-
-    try self.write("match ");
-    try self.writeTypedRootScrutinee(context, depth, visible_methods);
-    try self.write(" {\n");
-    try self.writeIndent(2);
-    try self.writeSymbol(self.symbols.tag0);
-    try self.write(" => ");
-    try self.writeExpr(result_type, context, depth, visible_methods);
-    try self.write("\n");
-    try self.writeIndent(2);
-    try self.writeSymbol(self.symbols.tag1);
-    try self.write("(");
-    try self.writeSymbol(u64_payload);
-    try self.write(") => ");
-    try self.writeExpr(result_type, extendContext(context, u64_payload, .u64), depth, visible_methods);
-    try self.write("\n");
-    try self.writeIndent(2);
-    try self.writeSymbol(self.symbols.tag2);
-    try self.write("(");
-    try self.writeSymbol(str_payload);
-    try self.write(") => ");
-    try self.writeExpr(result_type, extendContext(context, str_payload, .str), depth, visible_methods);
-    try self.write("\n");
-    try self.writeIndent(2);
-    try self.writeSymbol(self.symbols.tag3);
-    try self.write("(");
-    try self.writeSymbol(record_payload);
-    try self.write(") => ");
-    try self.writeExpr(result_type, extendContext(context, record_payload, .record), depth, visible_methods);
-    try self.write("\n");
-    try self.writeIndent(1);
-    try self.write("}");
-}
-
-fn writeTypedRootScrutinee(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    if (self.contextSymbol(.root, context)) |arg| {
-        if (self.reader.boolean()) {
-            try self.writeSymbol(arg);
-            return;
-        }
-    }
-    if (try self.writeMethodCall(.root, context, depth, visible_methods)) return;
-    // A bare tag here would be a structural tag union, since nothing around
-    // a scrutinee says which type it has; the module's type qualifies it.
-    try self.writeSymbol(self.symbols.typ);
-    try self.write(".");
-    try self.writeRootLiteral(context, depth, visible_methods);
-}
-
-fn writeListMapExpr(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    const item = self.fresh(.value);
-
-    try self.writeParenthesizedExpr(.list_u64, context, depth, visible_methods);
-    try self.write(".map(|");
-    try self.writeSymbol(item);
-    try self.write("| ");
-    try self.writeExpr(.u64, extendContext(pureContext(context), item, .u64), depth, visible_methods);
-    try self.write(")");
-}
-
-fn writeListConcatExpr(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    try self.write("List.concat(");
-    try self.writeExpr(.list_u64, context, depth, visible_methods);
-    try self.write(", ");
-    try self.writeExpr(.list_u64, context, depth, visible_methods);
-    try self.write(")");
-}
-
-fn writeListAppendExpr(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    try self.write("List.append(");
-    try self.writeExpr(.list_u64, context, depth, visible_methods);
-    try self.write(", ");
-    try self.writeExpr(.u64, context, depth, visible_methods);
-    try self.write(")");
-}
-
-fn writeListFilterExpr(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    const item = self.fresh(.value);
-
-    try self.write(if (self.reader.boolean()) "List.keep_if(" else "List.drop_if(");
-    try self.writeExpr(.list_u64, context, depth, visible_methods);
-    try self.write(", |");
-    try self.writeSymbol(item);
-    try self.write("| ");
-    try self.writeExpr(.bool, extendContext(pureContext(context), item, .u64), depth, visible_methods);
-    try self.write(")");
-}
-
-fn writeListMatchExpr(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    const head = self.fresh(.value);
-    const tail = self.fresh(.value);
-    const non_empty_context = extendContext(extendContext(context, head, .u64), tail, .list_u64);
-
-    try self.write("match ");
-    try self.writeExpr(.list_u64, context, depth, visible_methods);
-    try self.write(" {\n");
-    try self.writeIndent(2);
-    try self.write("[");
-    try self.writeSymbol(head);
-    try self.write(", .. as ");
-    try self.writeSymbol(tail);
-    try self.write("] => ");
-    try self.writeSymbol(tail);
-    try self.write(".append(");
-    try self.writeExpr(.u64, non_empty_context, depth, visible_methods);
-    try self.write(")\n");
-    try self.writeIndent(2);
-    try self.write("[] => []\n");
-    try self.writeIndent(1);
-    try self.write("}");
-}
-
-fn writeListGetExpr(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    const ok_payload = self.fresh(.value);
-
-    try self.write("match List.get(");
-    try self.writeExpr(.list_u64, context, depth, visible_methods);
-    try self.write(", ");
-    try self.writeU64Literal();
-    try self.write(") {\n");
-    try self.writeIndent(2);
-    try self.write("Ok(");
-    try self.writeSymbol(ok_payload);
-    try self.write(") => ");
-    try self.writeExpr(.u64, extendContext(context, ok_payload, .u64), depth, visible_methods);
-    try self.write("\n");
-    try self.writeIndent(2);
-    try self.write("Err(_) => ");
-    try self.writeExpr(.u64, context, depth, visible_methods);
-    try self.write("\n");
-    try self.writeIndent(1);
-    try self.write("}");
-}
-
-fn writeRecordUpdateExpr(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
+fn writeRecordUpdateExpr(
+    self: *Self,
+    rec_type: TypeId,
+    fields_range: Types.FieldRange,
+    subst: Substitution,
+    ctx: ExprContext,
+    fuel: u8,
+    visible_methods: usize,
+    reader: *FuzzReader,
+    syms: *SymbolGen,
+) std.mem.Allocator.Error!void {
     try self.write("{ ..(");
-    try self.writeExpr(.record, context, depth, visible_methods);
+    try self.genExpr(rec_type, ctx, fuel, visible_methods, reader, syms);
     try self.write(")");
+    const update_idx = reader.intRangeLessThan(usize, 0, fields_range.len);
+    const field = self.types.fields.items[fields_range.start + update_idx];
+    const ftyp = try self.types.substitute(field.typ, subst);
     try self.write(", ");
-    try self.writeSymbol(self.symbols.field0);
+    try self.writeSymbol(field.name);
     try self.write(": ");
-    try self.writeRequiredFieldValue(.bool, context, depth, visible_methods);
-    try self.write(", ");
-    try self.writeSymbol(self.symbols.field1);
-    try self.write(": ");
-    try self.writeRequiredFieldValue(.u64, context, depth, visible_methods);
+    if (field.optional) {
+        try self.writeOptionalFieldValue(ftyp, ctx, fuel, visible_methods, reader, syms);
+    } else {
+        try self.writeRequiredFieldValue(ftyp, ctx, fuel, visible_methods, reader, syms);
+    }
     try self.write(" }");
 }
 
-/// An update of a nominal record or an optional record that sets or unsets
-/// the optional field, and sometimes also sets the `Bool` field.
-fn writeOptionalFieldUpdateExpr(self: *Self, typ: Type, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    try self.write("{ ..(");
-    try self.writeExpr(typ, context, depth, visible_methods);
-    try self.write(")");
-    if (self.reader.boolean()) {
-        try self.write(", ");
-        try self.writeSymbol(self.symbols.field0);
-        try self.write(": ");
-        try self.writeRequiredFieldValue(.bool, context, depth, visible_methods);
-    }
-    try self.write(", ");
-    try self.writeSymbol(self.symbols.field3);
-    try self.write(": ");
-    try self.writeOptionalFieldValue(context, depth, visible_methods);
-    try self.write(" }");
-}
-
-/// The value of a required field in a record literal or update. While the
-/// type-error budget lasts, the field is occasionally unset instead.
-fn writeRequiredFieldValue(self: *Self, typ: Type, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    if (self.type_error_budget != 0 and self.reader.intRangeAtMost(u8, 0, 15) == 0) {
+fn writeRequiredFieldValue(self: *Self, typ: TypeId, ctx: ExprContext, fuel: u8, visible_methods: usize, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!void {
+    if (self.errors.shouldInject(reader, 16)) {
         self.recordTypeError(.unset_of_required_field);
         try self.write("_");
         return;
     }
-    try self.writeExpr(typ, context, depth, visible_methods);
+    try self.genExpr(typ, ctx, fuel, visible_methods, reader, syms);
 }
 
-/// The value of the optional `U64` field in a record literal or update:
-/// a value, or `_` to unset it.
-fn writeOptionalFieldValue(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    if (self.reader.boolean()) {
+fn writeOptionalFieldValue(self: *Self, typ: TypeId, ctx: ExprContext, fuel: u8, visible_methods: usize, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!void {
+    if (!self.types.isInhabited(typ, ctx) or reader.boolean()) {
         try self.write("_");
         return;
     }
-    try self.writeExpr(.u64, context, depth, visible_methods);
+    try self.genExpr(typ, ctx, fuel, visible_methods, reader, syms);
 }
 
-/// A read of the `Bool` field that the record, the nominal record, and the
-/// optional record all have.
-fn writeField0Expr(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    const sources = [_]Type{ .record, .nominal_record, .optional_record };
-    try self.writeParenthesizedExpr(sources[self.reader.intRangeLessThan(usize, 0, sources.len)], context, depth, visible_methods);
-    try self.write(".");
-    try self.writeSymbol(self.symbols.field0);
-}
-
-/// A `.?` access of the optional field of a nominal record or an optional
-/// record, with `??` supplying a value when the field is missing. While the
-/// type-error budget lasts, the access occasionally uses `.?` on a required
-/// field, or a plain `.` on the optional field.
-fn writeOptionalFieldExpr(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    const optional_sources = [_]Type{ .nominal_record, .optional_record };
-    if (self.type_error_budget != 0 and self.reader.intRangeAtMost(u8, 0, 7) == 0) {
-        if (self.reader.boolean()) {
-            self.recordTypeError(.optional_access_of_required_field);
-            const required_sources = [_]Type{ .record, .nominal_record };
-            try self.write("(");
-            try self.writeParenthesizedExpr(required_sources[self.reader.intRangeLessThan(usize, 0, required_sources.len)], context, depth, visible_methods);
-            try self.write(".?");
-            try self.writeSymbol(self.symbols.field1);
-            try self.write(" ?? ");
-            try self.writeParenthesizedExpr(.u64, context, depth, visible_methods);
-            try self.write(")");
-        } else {
-            self.recordTypeError(.required_access_of_optional_field);
-            try self.writeParenthesizedExpr(optional_sources[self.reader.intRangeLessThan(usize, 0, optional_sources.len)], context, depth, visible_methods);
-            try self.write(".");
-            try self.writeSymbol(self.symbols.field3);
+/// Eliminate a function-typed variable in `ctx` whose result type equals `result_type`.
+fn writeFuncVarCall(self: *Self, result_type: TypeId, ctx: ExprContext, fuel: u8, visible_methods: usize, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!bool {
+    var indices: [Types.max_context_values]usize = undefined;
+    var count: usize = 0;
+    for (0..ctx.arity) |i| {
+        const term = self.types.get(ctx.arg_types[i]);
+        if (term != .func) continue;
+        if (term.func.effectful and !ctx.effectful) continue;
+        if (term.func.result != result_type) continue;
+        var all_inhabited = true;
+        for (self.types.typesOf(term.func.params)) |p| {
+            if (!self.types.isInhabited(p, ctx)) {
+                all_inhabited = false;
+                break;
+            }
         }
-        return;
+        if (!all_inhabited) continue;
+        indices[count] = i;
+        count += 1;
     }
+    if (count == 0) return false;
+
+    const chosen = indices[reader.intRangeLessThan(usize, 0, count)];
+    const fn_sym = ctx.args[chosen];
+    const fn_typ = ctx.arg_types[chosen];
+    const f = self.types.get(fn_typ).func;
+
+    try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, fn_sym, fn_typ);
     try self.write("(");
-    try self.writeParenthesizedExpr(optional_sources[self.reader.intRangeLessThan(usize, 0, optional_sources.len)], context, depth, visible_methods);
-    try self.write(".?");
-    try self.writeSymbol(self.symbols.field3);
-    try self.write(" ?? ");
-    try self.writeParenthesizedExpr(.u64, context, depth, visible_methods);
-    try self.write(")");
-}
-
-fn writeWrapperMatchExpr(self: *Self, result_type: Type, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    const u64_payload = self.fresh(.value);
-    const str_payload = self.fresh(.value);
-    const branch_context = extendContext(extendContext(context, u64_payload, .u64), str_payload, .str);
-
-    try self.write("match ");
-    try self.writeExpr(.wrapper, context, depth, visible_methods);
-    try self.write(" {\n");
-    try self.writeIndent(2);
-    try self.writeWrapperTag();
-    try self.write("(");
-    try self.writeSymbol(u64_payload);
-    try self.write(", ");
-    try self.writeSymbol(str_payload);
-    try self.write(") => ");
-    try self.writeExpr(result_type, branch_context, depth, visible_methods);
-    try self.write("\n");
-    try self.writeIndent(1);
-    try self.write("}");
-}
-
-fn writeRecordMatchExpr(self: *Self, result_type: Type, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    const bool_payload = self.fresh(.value);
-    const u64_payload = self.fresh(.value);
-    const str_payload = self.fresh(.value);
-    const branch_context = extendContext(extendContext(extendContext(context, bool_payload, .bool), u64_payload, .u64), str_payload, .str);
-
-    try self.write("match ");
-    try self.writeExpr(.record, context, depth, visible_methods);
-    try self.write(" {\n");
-    try self.writeIndent(2);
-    try self.write("{ ");
-    try self.writeSymbol(self.symbols.field0);
-    try self.write(": ");
-    try self.writeSymbol(bool_payload);
-    try self.write(", ");
-    try self.writeSymbol(self.symbols.field1);
-    try self.write(": ");
-    try self.writeSymbol(u64_payload);
-    try self.write(", ");
-    try self.writeSymbol(self.symbols.field2);
-    try self.write(": ");
-    try self.writeSymbol(str_payload);
-    try self.write(" } => ");
-    try self.writeExpr(result_type, branch_context, depth, visible_methods);
-    try self.write("\n");
-    try self.writeIndent(1);
-    try self.write("}");
-}
-
-fn writeTryMatchExpr(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    const ok_payload = self.fresh(.value);
-    const err_payload = self.fresh(.value);
-
-    try self.write("match ");
-    const constructed = try self.writeTypedTryScrutinee(context, depth, visible_methods);
-    // A tag the scrutinee expression never constructs has an empty payload
-    // type (design.md "Free Payload Variables Close Per Use"), so its binder
-    // is not a U64 or Str value the branch can use.
-    const ok_context = if (constructed.ok) extendContext(context, ok_payload, .u64) else context;
-    const err_context = if (constructed.err) extendContext(context, err_payload, .str) else context;
-    try self.write(" {\n");
-    try self.writeIndent(2);
-    try self.write("Ok(");
-    try self.writeSymbol(ok_payload);
-    try self.write(") => Ok(");
-    try self.writeExpr(.u64, ok_context, depth, visible_methods);
-    try self.write(")\n");
-    try self.writeIndent(2);
-    try self.write("Err(");
-    try self.writeSymbol(err_payload);
-    try self.write(") => Err(");
-    try self.writeExpr(.str, err_context, depth, visible_methods);
-    try self.write(")\n");
-    try self.writeIndent(1);
-    try self.write("}");
-}
-
-fn writeTryMapOkExpr(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    const ok_payload = self.fresh(.value);
-
-    try self.write("Try.map_ok(");
-    try self.writeExpr(.try_u64_str, context, depth, visible_methods);
-    try self.write(", |");
-    try self.writeSymbol(ok_payload);
-    try self.write("| ");
-    try self.writeExpr(.u64, extendContext(pureContext(context), ok_payload, .u64), depth, visible_methods);
-    try self.write(")");
-}
-
-fn writeTryMapErrExpr(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    const err_payload = self.fresh(.value);
-
-    try self.write("Try.map_err(");
-    try self.writeExpr(.try_u64_str, context, depth, visible_methods);
-    try self.write(", |");
-    try self.writeSymbol(err_payload);
-    try self.write("| ");
-    try self.writeExpr(.str, extendContext(pureContext(context), err_payload, .str), depth, visible_methods);
-    try self.write(")");
-}
-
-fn writeTryOkOrExpr(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    try self.write("Try.ok_or(");
-    try self.writeExpr(.try_u64_str, context, depth, visible_methods);
-    try self.write(", ");
-    try self.writeExpr(.u64, context, depth, visible_methods);
-    try self.write(")");
-}
-
-fn writeTryErrOrExpr(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    try self.write("Try.err_or(");
-    try self.writeExpr(.try_u64_str, context, depth, visible_methods);
-    try self.write(", ");
-    try self.writeExpr(.str, context, depth, visible_methods);
-    try self.write(")");
-}
-
-fn writeStringInterpolationExpr(self: *Self, context: ExprContext, visible_methods: usize) std.mem.Allocator.Error!void {
-    try self.write("\"");
-    try self.writeStringLiteralChars(self.reader.intRangeAtMost(u8, 0, 4));
-    const part_count = self.reader.intRangeAtMost(u8, 1, 3);
-    for (0..part_count) |_| {
-        try self.write("${(");
-        try self.writeStringInterpolationPartExpr(context, visible_methods);
-        try self.write(")}");
-        try self.writeStringLiteralChars(self.reader.intRangeAtMost(u8, 0, 4));
+    for (0..f.params.len) |i| {
+        if (i > 0) try self.write(", ");
+        const ptyp = self.types.types.items[f.params.start + i];
+        try self.genExpr(ptyp, ctx, fuel, visible_methods, reader, syms);
     }
-    try self.write("\"");
+    try self.write(")");
+    return true;
 }
 
-fn writeStringInterpolationPartExpr(self: *Self, context: ExprContext, visible_methods: usize) std.mem.Allocator.Error!void {
-    if (self.contextSymbol(.str, context)) |arg| {
-        if (self.reader.boolean()) {
-            try self.writeSymbol(arg);
+/// Call a visible method (same module or imported earlier module) whose result
+/// unifies with `result_type`. Supports both associated (`Mod.f(...)`) and
+/// receiver (`recv.f(...)`) syntax as well as generic instantiation.
+fn writeMethodCall(self: *Self, result_type: TypeId, ctx: ExprContext, fuel: u8, visible_methods: usize, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!bool {
+    if (reader.boolean() and try self.writeReceiverMethodCall(result_type, ctx, fuel, visible_methods, reader, syms)) return true;
+    return self.writeAssociatedMethodCall(result_type, ctx, fuel, visible_methods, reader, syms);
+}
+
+const InstantiatedMethod = struct {
+    method: Method,
+    param_types: [max_method_arity]TypeId,
+    result_type: TypeId,
+};
+
+fn matchAndInstantiateMethod(
+    self: *Self,
+    method: Method,
+    expected_result: TypeId,
+    ctx: ExprContext,
+    reader: *FuzzReader,
+) std.mem.Allocator.Error!?InstantiatedMethod {
+    if (method.effectful and !ctx.effectful) return null;
+    if (!self.methodAccessible(method)) return null;
+
+    var subst: Substitution = .{};
+    if (!self.types.matchPattern(method.result_type, expected_result, &subst)) return null;
+
+    // Instantiate any remaining unbound generic variables on the callee.
+    for (0..method.generic_var_count) |v| {
+        if (subst.bindings[v] == null) {
+            subst.bindings[v] = self.pickNonEffectfulPoolType(self.current_module, reader);
+        }
+    }
+
+    var inst: InstantiatedMethod = .{
+        .method = method,
+        .param_types = undefined,
+        .result_type = expected_result,
+    };
+    for (0..method.arity) |i| {
+        const pt = try self.types.substitute(method.param_types[i], subst);
+        if (!self.types.isInhabited(pt, ctx)) return null;
+        if (!self.types.isAccessibleFrom(pt, self.current_module, self.current_imports)) return null;
+        inst.param_types[i] = pt;
+    }
+    return inst;
+}
+
+fn instantiateForDirectCall(self: *Self, method: Method, reader: *FuzzReader) std.mem.Allocator.Error!InstantiatedMethod {
+    var subst: Substitution = .{};
+    for (0..method.generic_var_count) |v| {
+        subst.bindings[v] = self.pickNonEffectfulPoolType(self.current_module, reader);
+    }
+    var inst: InstantiatedMethod = .{
+        .method = method,
+        .param_types = undefined,
+        .result_type = try self.types.substitute(method.result_type, subst),
+    };
+    for (0..method.arity) |i| {
+        inst.param_types[i] = try self.types.substitute(method.param_types[i], subst);
+    }
+    return inst;
+}
+
+fn methodAccessible(self: *const Self, method: Method) bool {
+    if (method.module != self.current_module) {
+        if ((self.current_imports & moduleBit(method.module)) == 0) return false;
+    }
+    if (!self.types.isAccessibleFrom(method.result_type, self.current_module, self.current_imports)) return false;
+    for (method.param_types[0..method.arity]) |p| {
+        if (!self.types.isAccessibleFrom(p, self.current_module, self.current_imports)) return false;
+    }
+    return true;
+}
+
+fn hasCallableMethod(self: *const Self, result_type: TypeId, allow_effectful: bool, visible_methods: usize) bool {
+    for (self.methods[0..visible_methods]) |method| {
+        if (method.effectful and !allow_effectful) continue;
+        if (!self.methodAccessible(method)) continue;
+        var subst: Substitution = .{};
+        if (self.types.matchPattern(method.result_type, result_type, &subst)) return true;
+    }
+    return false;
+}
+
+fn chooseEffectfulMethod(self: *const Self, visible_methods: usize, reader: *FuzzReader) ?Method {
+    var indices: [max_methods]usize = undefined;
+    var count: usize = 0;
+    for (self.methods[0..visible_methods], 0..) |method, idx| {
+        if (!method.effectful) continue;
+        if (!self.methodAccessible(method)) continue;
+        indices[count] = idx;
+        count += 1;
+    }
+    if (count == 0) return null;
+    return self.methods[indices[reader.intRangeLessThan(usize, 0, count)]];
+}
+
+fn writeAssociatedMethodCall(self: *Self, result_type: TypeId, ctx: ExprContext, fuel: u8, visible_methods: usize, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!bool {
+    var candidates: [max_methods]usize = undefined;
+    var count: usize = 0;
+    for (self.methods[0..visible_methods], 0..) |method, idx| {
+        if (method.effectful and !ctx.effectful) continue;
+        if (!self.methodAccessible(method)) continue;
+        var subst: Substitution = .{};
+        if (self.types.matchPattern(method.result_type, result_type, &subst)) {
+            candidates[count] = idx;
+            count += 1;
+        }
+    }
+    if (count == 0) return false;
+
+    const chosen = self.methods[candidates[reader.intRangeLessThan(usize, 0, count)]];
+    const inst = (try self.matchAndInstantiateMethod(chosen, result_type, ctx, reader)) orelse return false;
+    try self.writeAssociatedCallWithTypes(inst.method, inst.param_types[0..inst.method.arity], ctx, fuel, visible_methods, reader, syms);
+    return true;
+}
+
+fn writeAssociatedCallWithTypes(
+    self: *Self,
+    method: Method,
+    param_types: []const TypeId,
+    ctx: ExprContext,
+    fuel: u8,
+    visible_methods: usize,
+    reader: *FuzzReader,
+    syms: *SymbolGen,
+) std.mem.Allocator.Error!void {
+    const res_vars = self.types.collectTypeVars(method.result_type);
+    try self.writeSymbol(self.modules[method.module].root_symbol);
+    try self.write(".");
+    try self.writeMethodSymbol(method);
+    try self.write("(");
+    for (param_types, 0..) |ptyp, i| {
+        if (i > 0) try self.write(", ");
+        const pvars = self.types.collectTypeVars(method.param_types[i]);
+        const needs_typed = ((pvars & ~res_vars) != 0) and !self.types.containsTypeVar(ptyp);
+        if (needs_typed) {
+            try self.writeTypedExpr(ptyp, ctx, fuel, visible_methods, reader, syms);
+        } else {
+            try self.genExpr(ptyp, ctx, fuel, visible_methods, reader, syms);
+        }
+    }
+    try self.write(")");
+}
+
+fn writeReceiverMethodCall(self: *Self, result_type: TypeId, ctx: ExprContext, fuel: u8, visible_methods: usize, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!bool {
+    const root_type = self.modules[self.current_module].root_type;
+    var candidates: [max_methods]usize = undefined;
+    var count: usize = 0;
+    for (self.methods[0..visible_methods], 0..) |method, idx| {
+        if (method.module != self.current_module) continue;
+        if (method.effectful and !ctx.effectful) continue;
+        if (method.arity == 0 or method.param_types[0] != root_type) continue;
+        var subst: Substitution = .{};
+        if (self.types.matchPattern(method.result_type, result_type, &subst)) {
+            candidates[count] = idx;
+            count += 1;
+        }
+    }
+    if (count == 0) return false;
+
+    const chosen = self.methods[candidates[reader.intRangeLessThan(usize, 0, count)]];
+    const inst = (try self.matchAndInstantiateMethod(chosen, result_type, ctx, reader)) orelse return false;
+
+    try self.writeTypedExpr(root_type, ctx, fuel, visible_methods, reader, syms);
+    try self.write(".");
+    try self.writeMethodSymbol(inst.method);
+    try self.write("(");
+    for (1..inst.method.arity) |i| {
+        if (i > 1) try self.write(", ");
+        try self.genExpr(inst.param_types[i], ctx, fuel, visible_methods, reader, syms);
+    }
+    try self.write(")");
+    return true;
+}
+
+/// Emit a data-driven builtin call selected from `Builtins.inventory`.
+fn writeBuiltinCall(self: *Self, result_type: TypeId, ctx: ExprContext, fuel: u8, visible_methods: usize, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!bool {
+    const pool = self.modules[self.current_module].pool[0..self.modules[self.current_module].pool_len];
+    const matched = (try Builtins.selectMatching(&self.types, result_type, ctx, pool, reader)) orelse return false;
+
+    try self.write(matched.owner);
+    try self.write(".");
+    try self.write(matched.name);
+    try self.write("(");
+    for (0..matched.param_len) |i| {
+        if (i > 0) try self.write(", ");
+        const ptyp = matched.param_types[i];
+        if (matched.param_needs_typed_expr[i] and !self.types.containsTypeVar(ptyp)) {
+            try self.writeTypedExpr(ptyp, ctx, fuel, visible_methods, reader, syms);
+        } else {
+            try self.genExpr(ptyp, ctx, fuel, visible_methods, reader, syms);
+        }
+    }
+    try self.write(")");
+    return true;
+}
+
+fn writeIfExpr(self: *Self, result_type: TypeId, ctx: ExprContext, fuel: u8, visible_methods: usize, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!void {
+    try self.write("if ");
+    try self.writeParenthesizedExpr(self.types.bool_id, ctx, fuel, visible_methods, reader, syms);
+    try self.write(" ");
+    try self.writeParenthesizedExpr(result_type, ctx, fuel, visible_methods, reader, syms);
+    try self.write(" else ");
+    try self.writeParenthesizedExpr(result_type, ctx, fuel, visible_methods, reader, syms);
+}
+
+fn writeParenthesizedExpr(self: *Self, typ: TypeId, ctx: ExprContext, fuel: u8, visible_methods: usize, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!void {
+    try self.write("(");
+    try self.genExpr(typ, ctx, fuel, visible_methods, reader, syms);
+    try self.write(")");
+}
+
+/// Emit an expression whose type is explicitly fixed even in an unconstrained
+/// position (such as a `match` scrutinee, receiver, or polymorphic builtin arg).
+fn writeTypedExpr(self: *Self, typ: TypeId, ctx: ExprContext, fuel: u8, visible_methods: usize, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!void {
+    if (ctx.chooseSymbol(typ, reader)) |sym| {
+        if (reader.boolean()) {
+            try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, sym, typ);
             return;
         }
     }
-
-    if (self.chooseMethodMatching(rootUnaryQuery(context), visible_methods)) |method| {
-        try self.writeSymbol(self.symbols.typ);
-        try self.write(".");
-        try self.writeMethodSymbol(method);
-        try self.write("(");
-        try self.writeSymbol(self.symbols.tag0);
-        try self.write(")");
+    if (fuel > 0 and reader.boolean()) {
+        if (try self.writeAssociatedMethodCall(typ, ctx, fuel - 1, visible_methods, reader, syms)) return;
+    }
+    if (self.types.containsTypeVar(typ)) {
+        if (ctx.firstOfType(typ)) |sym| {
+            try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, sym, typ);
+            return;
+        }
+        try self.genExpr(typ, ctx, fuel, visible_methods, reader, syms);
         return;
     }
-
-    if (self.contextSymbol(.str, context)) |arg| {
-        try self.writeSymbol(arg);
-        return;
-    }
-
-    unreachable;
+    try self.writeTypedBlockExpr(typ, ctx, fuel, visible_methods, reader, syms);
 }
 
-fn canWriteStringInterpolationPart(self: *Self, context: ExprContext, visible_methods: usize) bool {
-    return contextHasSymbol(.str, context) or self.countMethodsMatching(rootUnaryQuery(context), visible_methods) != 0;
-}
-
-fn rootUnaryQuery(context: ExprContext) MethodQuery {
-    return .{ .result_type = .str, .effectful = context.effectful, .root_unary = true };
-}
-
-fn writeTupleFirstExpr(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    try self.writeParenthesizedExpr(.tuple_bool_u64, context, depth, visible_methods);
-    try self.write(".0");
-}
-
-fn writeTupleSecondExpr(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    try self.writeParenthesizedExpr(.tuple_bool_u64, context, depth, visible_methods);
-    try self.write(".1");
-}
-
-fn writeTupleProjectionExpr(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    try self.write("(");
-    try self.writeTupleFirstExpr(context, depth, visible_methods);
-    try self.write(", ");
-    try self.writeTupleSecondExpr(context, depth, visible_methods);
-    try self.write(")");
-}
-
-fn writeTupleMatchExpr(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    const bool_payload = self.fresh(.value);
-    const u64_payload = self.fresh(.value);
-    const branch_context = extendContext(extendContext(context, bool_payload, .bool), u64_payload, .u64);
-
-    try self.write("match ");
-    try self.writeExpr(.tuple_bool_u64, context, depth, visible_methods);
-    try self.write(" {\n");
+fn writeTypedBlockExpr(self: *Self, typ: TypeId, ctx: ExprContext, fuel: u8, visible_methods: usize, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!void {
+    const tmp = syms.fresh(.value);
+    try self.write("{\n");
     try self.writeIndent(2);
-    try self.write("(");
-    try self.writeSymbol(bool_payload);
-    try self.write(", ");
-    try self.writeSymbol(u64_payload);
-    try self.write(") => ");
-    try self.writeTupleLiteral(branch_context, depth, visible_methods);
+    try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, tmp, typ);
+    try self.write(" : ");
+    try self.writeType(typ);
+    try self.write("\n");
+    try self.writeIndent(2);
+    try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, tmp, typ);
+    try self.write(" = ");
+    try self.genExpr(typ, ctx, fuel, visible_methods, reader, syms);
+    try self.write("\n");
+    try self.writeIndent(2);
+    try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, tmp, typ);
     try self.write("\n");
     try self.writeIndent(1);
     try self.write("}");
 }
 
-/// Which `Try` tags a scrutinee expression can hold a value of.
-const TryTags = struct { ok: bool, err: bool };
+/// Eliminate a record or nominal record field whose type matches `result_type`
+/// (required `.field` or optional `.?field ?? default`), including error-mode
+/// hooks for `.optional_access_of_required_field` and
+/// `.required_access_of_optional_field`.
+fn writeFieldAccessExpr(self: *Self, result_type: TypeId, ctx: ExprContext, fuel: u8, visible_methods: usize, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!bool {
+    const Candidate = struct { rec_type: TypeId, field: Symbol, optional: bool };
+    var candidates: [64]Candidate = undefined;
+    var count: usize = 0;
 
-/// A `Try(U64, Str)` value has both tags, but a bare `Ok(..)` or `Err(..)`
-/// scrutinee constructs only one, and nothing around a scrutinee gives the
-/// other tag's payload a type.
-fn writeTypedTryScrutinee(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!TryTags {
-    if (self.contextSymbol(.try_u64_str, context)) |arg| {
-        if (self.reader.boolean()) {
-            try self.writeSymbol(arg);
-            return .{ .ok = true, .err = true };
+    const pool = self.modules[self.current_module].pool[0..self.modules[self.current_module].pool_len];
+    for (pool) |rec_type| {
+        switch (self.types.get(rec_type)) {
+            .record => |fr| {
+                for (self.types.fieldsOf(fr)) |f| {
+                    if (f.typ == result_type and count < candidates.len) {
+                        candidates[count] = .{ .rec_type = rec_type, .field = f.name, .optional = f.optional };
+                        count += 1;
+                    }
+                }
+            },
+            .nominal => |n| {
+                const def = self.types.nominalDef(n.def);
+                if (def.kind != .record) continue;
+                const subst = Substitution.fromArgs(self.types.typesOf(n.type_args));
+                const fr = def.kind.record;
+                for (0..fr.len) |i| {
+                    const f = self.types.fields.items[fr.start + i];
+                    const ftyp = try self.types.substitute(f.typ, subst);
+                    if (ftyp == result_type and count < candidates.len) {
+                        candidates[count] = .{ .rec_type = rec_type, .field = f.name, .optional = f.optional };
+                        count += 1;
+                    }
+                }
+            },
+            else => {},
         }
     }
-    if (try self.writeMethodCall(.try_u64_str, context, depth, visible_methods)) return .{ .ok = true, .err = true };
-    const is_ok = self.reader.boolean();
-    try self.writeTryLiteralTag(is_ok, context, depth, visible_methods);
-    return .{ .ok = is_ok, .err = !is_ok };
-}
+    if (count == 0) return false;
 
-fn writeLiteral(self: *Self, typ: Type) std.mem.Allocator.Error!void {
-    switch (typ) {
-        .root => try self.writeRootLiteral(emptyContext(), 0, self.method_count),
-        .bool => try self.writeBoolLiteral(),
-        .str => try self.writeStringLiteral(),
-        .u64 => try self.writeU64Literal(),
-        .record => try self.writeRecordLiteral(emptyContext(), 0, self.method_count),
-        .list_u64 => try self.writeListLiteral(emptyContext(), 0, self.method_count),
-        .try_u64_str => try self.writeTryLiteral(emptyContext(), 0, self.method_count),
-        .tuple_bool_u64 => try self.writeTupleLiteral(emptyContext(), 0, self.method_count),
-        .nominal_record => try self.writeNominalRecordLiteral(emptyContext(), 0, self.method_count),
-        .wrapper => try self.writeWrapperLiteral(emptyContext(), 0, self.method_count),
-        .optional_record => try self.writeOptionalRecordLiteral(emptyContext(), 0, self.method_count),
-    }
-}
-
-fn writeRootLiteral(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    switch (self.reader.intRangeAtMost(u8, 0, 3)) {
-        0 => try self.writeSymbol(self.symbols.tag0),
-        1 => {
-            try self.writeSymbol(self.symbols.tag1);
-            try self.write("(");
-            try self.writeExpr(.u64, context, depth, visible_methods);
-            try self.write(")");
-        },
-        2 => {
-            try self.writeSymbol(self.symbols.tag2);
-            try self.write("(");
-            try self.writeExpr(.str, context, depth, visible_methods);
-            try self.write(")");
-        },
-        3 => {
-            try self.writeSymbol(self.symbols.tag3);
-            try self.write("(");
-            try self.writeExpr(.record, context, depth, visible_methods);
-            try self.write(")");
-        },
-        else => unreachable,
-    }
-}
-
-fn writeRecordLiteral(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    try self.write("{ ");
-    try self.writeSymbol(self.symbols.field0);
-    try self.write(": ");
-    try self.writeRequiredFieldValue(.bool, context, depth, visible_methods);
-    try self.write(", ");
-    try self.writeSymbol(self.symbols.field1);
-    try self.write(": ");
-    try self.writeRequiredFieldValue(.u64, context, depth, visible_methods);
-    try self.write(", ");
-    try self.writeSymbol(self.symbols.field2);
-    try self.write(": ");
-    try self.writeRequiredFieldValue(.str, context, depth, visible_methods);
-    try self.write(" }");
-}
-
-/// A nominal record literal, which supplies, omits, or unsets its optional
-/// field.
-fn writeNominalRecordLiteral(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    try self.writeType(.nominal_record);
-    try self.write(".{ ");
-    try self.writeSymbol(self.symbols.field0);
-    try self.write(": ");
-    try self.writeRequiredFieldValue(.bool, context, depth, visible_methods);
-    try self.write(", ");
-    try self.writeSymbol(self.symbols.field1);
-    try self.write(": ");
-    try self.writeRequiredFieldValue(.u64, context, depth, visible_methods);
-    if (self.reader.boolean()) {
-        try self.write(", ");
-        try self.writeSymbol(self.symbols.field3);
-        try self.write(": ");
-        try self.writeOptionalFieldValue(context, depth, visible_methods);
-    }
-    try self.write(" }");
-}
-
-/// An optional record literal, which supplies or unsets its optional field.
-/// It never omits it: a structural literal only has the fields it names, and
-/// its position does not always fix its type.
-fn writeOptionalRecordLiteral(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    try self.write("{ ");
-    try self.writeSymbol(self.symbols.field0);
-    try self.write(": ");
-    try self.writeRequiredFieldValue(.bool, context, depth, visible_methods);
-    try self.write(", ");
-    try self.writeSymbol(self.symbols.field3);
-    try self.write(": ");
-    try self.writeOptionalFieldValue(context, depth, visible_methods);
-    try self.write(" }");
-}
-
-fn writeWrapperLiteral(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    try self.writeWrapperTag();
-    try self.write("(");
-    try self.writeExpr(.u64, context, depth, visible_methods);
-    try self.write(", ");
-    try self.writeExpr(.str, context, depth, visible_methods);
-    try self.write(")");
-}
-
-fn writeWrapperTag(self: *Self) std.mem.Allocator.Error!void {
-    try self.writeType(.wrapper);
-    try self.write(".");
-    try self.writeSymbol(self.symbols.wrapper_tag);
-}
-
-fn writeListLiteral(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    const count = self.reader.intRangeAtMost(u8, 0, 4);
-    try self.write("[");
-    for (0..count) |index| {
-        if (index > 0) try self.write(", ");
-        try self.writeExpr(.u64, context, depth, visible_methods);
-    }
-    try self.write("]");
-}
-
-fn writeTryLiteral(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    try self.writeTryLiteralTag(self.reader.boolean(), context, depth, visible_methods);
-}
-
-fn writeTryLiteralTag(self: *Self, is_ok: bool, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    if (is_ok) {
-        try self.write("Ok(");
-        try self.writeExpr(.u64, context, depth, visible_methods);
+    const chosen = candidates[reader.intRangeLessThan(usize, 0, count)];
+    if (chosen.optional) {
+        if (self.errors.shouldInject(reader, 4)) {
+            self.recordTypeError(.required_access_of_optional_field);
+            try self.writeParenthesizedExpr(chosen.rec_type, ctx, fuel, visible_methods, reader, syms);
+            try self.write(".");
+            try self.writeSymbol(chosen.field);
+            return true;
+        }
+        try self.write("(");
+        try self.writeParenthesizedExpr(chosen.rec_type, ctx, fuel, visible_methods, reader, syms);
+        try self.write(".?");
+        try self.writeSymbol(chosen.field);
+        try self.write(" ?? ");
+        try self.writeParenthesizedExpr(result_type, ctx, fuel, visible_methods, reader, syms);
         try self.write(")");
     } else {
-        try self.write("Err(");
-        try self.writeExpr(.str, context, depth, visible_methods);
-        try self.write(")");
+        if (self.errors.shouldInject(reader, 4)) {
+            self.recordTypeError(.optional_access_of_required_field);
+            try self.write("(");
+            try self.writeParenthesizedExpr(chosen.rec_type, ctx, fuel, visible_methods, reader, syms);
+            try self.write(".?");
+            try self.writeSymbol(chosen.field);
+            try self.write(" ?? ");
+            try self.writeParenthesizedExpr(result_type, ctx, fuel, visible_methods, reader, syms);
+            try self.write(")");
+            return true;
+        }
+        try self.writeParenthesizedExpr(chosen.rec_type, ctx, fuel, visible_methods, reader, syms);
+        try self.write(".");
+        try self.writeSymbol(chosen.field);
+    }
+    return true;
+}
+
+/// Eliminate a tuple type from the pool or `ctx` whose element at `index` has type `result_type`.
+fn writeTupleProjectionExpr(self: *Self, result_type: TypeId, ctx: ExprContext, fuel: u8, visible_methods: usize, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!bool {
+    const Candidate = struct { tup_type: TypeId, index: usize };
+    var candidates: [32]Candidate = undefined;
+    var count: usize = 0;
+
+    // Include tuples in `ctx` (also handles generic tuples like `(a0, U64)`!).
+    for (0..ctx.arity) |ci| {
+        const t = ctx.arg_types[ci];
+        if (self.types.get(t) != .tuple) continue;
+        for (self.types.typesOf(self.types.get(t).tuple), 0..) |elem, idx| {
+            if (elem == result_type and count < candidates.len) {
+                candidates[count] = .{ .tup_type = t, .index = idx };
+                count += 1;
+            }
+        }
+    }
+    const pool = self.modules[self.current_module].pool[0..self.modules[self.current_module].pool_len];
+    for (pool) |t| {
+        if (self.types.get(t) != .tuple) continue;
+        for (self.types.typesOf(self.types.get(t).tuple), 0..) |elem, idx| {
+            if (elem == result_type and count < candidates.len) {
+                candidates[count] = .{ .tup_type = t, .index = idx };
+                count += 1;
+            }
+        }
+    }
+    if (count == 0) return false;
+
+    const chosen = candidates[reader.intRangeLessThan(usize, 0, count)];
+    try self.writeParenthesizedExpr(chosen.tup_type, ctx, fuel, visible_methods, reader, syms);
+    try self.currentOutput().print(self.allocator, ".{d}", .{chosen.index});
+    return true;
+}
+
+/// Emit a `match` elimination expression over a scrutinee drawn from `ctx` or
+/// the module pool: nominal tag union, structural tag union, `Try`, `List`,
+/// destructurable record/tuple/nominal, or `List.get`.
+fn writeMatchElimExpr(self: *Self, result_type: TypeId, ctx: ExprContext, fuel: u8, visible_methods: usize, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!bool {
+    var scrutinees: [max_pool_types]TypeId = undefined;
+    var count: usize = 0;
+    const pool = self.modules[self.current_module].pool[0..self.modules[self.current_module].pool_len];
+    for (pool) |t| {
+        if (self.types.containsEffectfulFunc(t)) continue;
+        const ok = switch (self.types.get(t)) {
+            .nominal, .tag_union, .try_type, .list, .tuple => true,
+            .record => self.types.isDestructurable(t),
+            else => false,
+        };
+        if (ok and count < scrutinees.len) {
+            scrutinees[count] = t;
+            count += 1;
+        }
+    }
+    if (count == 0) return false;
+
+    const scrut_type = scrutinees[reader.intRangeLessThan(usize, 0, count)];
+    switch (self.types.get(scrut_type)) {
+        .nominal => |n| {
+            const def = self.types.nominalDef(n.def);
+            const subst = Substitution.fromArgs(self.types.typesOf(n.type_args));
+            switch (def.kind) {
+                .tag_union => |tr| {
+                    try self.write("match ");
+                    try self.writeTypedExpr(scrut_type, ctx, fuel, visible_methods, reader, syms);
+                    try self.write(" {\n");
+                    for (0..tr.len) |i| {
+                        const variant = self.types.tags.items[tr.start + i];
+                        try self.writeIndent(2);
+                        const arm_ctx = try Patterns.writeTagPattern(&self.types, self.currentOutput(), self.allocator, syms, n.def, variant, subst, ctx);
+                        try self.write(" => ");
+                        try self.genExpr(result_type, arm_ctx, fuel, visible_methods, reader, syms);
+                        try self.write("\n");
+                    }
+                    try self.writeIndent(1);
+                    try self.write("}");
+                    return true;
+                },
+                .record => {
+                    try self.write("match ");
+                    try self.writeTypedExpr(scrut_type, ctx, fuel, visible_methods, reader, syms);
+                    try self.write(" {\n");
+                    try self.writeIndent(2);
+                    const arm_ctx = try Patterns.writeDestructurePattern(&self.types, self.currentOutput(), self.allocator, syms, scrut_type, ctx);
+                    try self.write(" => ");
+                    try self.genExpr(result_type, arm_ctx, fuel, visible_methods, reader, syms);
+                    try self.write("\n");
+                    try self.writeIndent(1);
+                    try self.write("}");
+                    return true;
+                },
+            }
+        },
+        .tag_union => |tu| {
+            try self.write("match ");
+            try self.writeTypedExpr(scrut_type, ctx, fuel, visible_methods, reader, syms);
+            try self.write(" {\n");
+            for (0..tu.tags.len) |i| {
+                const variant = self.types.tags.items[tu.tags.start + i];
+                try self.writeIndent(2);
+                const arm_ctx = try Patterns.writeTagPattern(&self.types, self.currentOutput(), self.allocator, syms, null, variant, .{}, ctx);
+                try self.write(" => ");
+                try self.genExpr(result_type, arm_ctx, fuel, visible_methods, reader, syms);
+                try self.write("\n");
+            }
+            try self.writeIndent(1);
+            try self.write("}");
+            return true;
+        },
+        .try_type => |tr| {
+            const ok_sym = syms.fresh(.value);
+            const err_sym = syms.fresh(.value);
+            try self.write("match ");
+            try self.writeTypedExpr(scrut_type, ctx, fuel, visible_methods, reader, syms);
+            try self.write(" {\n");
+            try self.writeIndent(2);
+            try self.write("Ok(");
+            try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, ok_sym, tr.ok);
+            try self.write(") => ");
+            try self.genExpr(result_type, ctx.extend(ok_sym, tr.ok), fuel, visible_methods, reader, syms);
+            try self.write("\n");
+            try self.writeIndent(2);
+            try self.write("Err(");
+            try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, err_sym, tr.err);
+            try self.write(") => ");
+            try self.genExpr(result_type, ctx.extend(err_sym, tr.err), fuel, visible_methods, reader, syms);
+            try self.write("\n");
+            try self.writeIndent(1);
+            try self.write("}");
+            return true;
+        },
+        .list => |elem| {
+            if (reader.boolean()) {
+                // `match List.get(list, idx) { Ok(v) => ..., Err(_) => ... }`
+                const ok_sym = syms.fresh(.value);
+                try self.write("match List.get(");
+                try self.writeTypedExpr(scrut_type, ctx, fuel, visible_methods, reader, syms);
+                try self.write(", ");
+                try Literals.writePrimitiveLiteral(&self.types, self.currentOutput(), self.allocator, reader, self.types.u64_id);
+                try self.write(") {\n");
+                try self.writeIndent(2);
+                try self.write("Ok(");
+                try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, ok_sym, elem);
+                try self.write(") => ");
+                try self.genExpr(result_type, ctx.extend(ok_sym, elem), fuel, visible_methods, reader, syms);
+                try self.write("\n");
+                try self.writeIndent(2);
+                try self.write("Err(_) => ");
+                try self.genExpr(result_type, ctx, fuel, visible_methods, reader, syms);
+                try self.write("\n");
+                try self.writeIndent(1);
+                try self.write("}");
+                return true;
+            }
+            const head_sym = syms.fresh(.value);
+            const tail_sym = syms.fresh(.value);
+            try self.write("match ");
+            try self.writeTypedExpr(scrut_type, ctx, fuel, visible_methods, reader, syms);
+            try self.write(" {\n");
+            try self.writeIndent(2);
+            try self.write("[");
+            try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, head_sym, elem);
+            try self.write(", .. as ");
+            try self.writeSymbol(tail_sym);
+            try self.write("] => ");
+            const non_empty_ctx = ctx.extend(head_sym, elem).extend(tail_sym, scrut_type);
+            try self.genExpr(result_type, non_empty_ctx, fuel, visible_methods, reader, syms);
+            try self.write("\n");
+            try self.writeIndent(2);
+            try self.write("[] => ");
+            try self.genExpr(result_type, ctx, fuel, visible_methods, reader, syms);
+            try self.write("\n");
+            try self.writeIndent(1);
+            try self.write("}");
+            return true;
+        },
+        .tuple, .record => {
+            try self.write("match ");
+            try self.writeTypedExpr(scrut_type, ctx, fuel, visible_methods, reader, syms);
+            try self.write(" {\n");
+            try self.writeIndent(2);
+            const arm_ctx = try Patterns.writeDestructurePattern(&self.types, self.currentOutput(), self.allocator, syms, scrut_type, ctx);
+            try self.write(" => ");
+            try self.genExpr(result_type, arm_ctx, fuel, visible_methods, reader, syms);
+            try self.write("\n");
+            try self.writeIndent(1);
+            try self.write("}");
+            return true;
+        },
+        else => return false,
     }
 }
 
-fn writeTupleLiteral(self: *Self, context: ExprContext, depth: u8, visible_methods: usize) std.mem.Allocator.Error!void {
-    try self.write("(");
-    try self.writeExpr(.bool, context, depth, visible_methods);
-    try self.write(", ");
-    try self.writeExpr(.u64, context, depth, visible_methods);
-    try self.write(")");
+/// Write a pure concrete expression into an external output buffer (used by
+/// `BuildWrapperGenerator` for generating call arguments and inspectable roots).
+fn writeExternalExpr(
+    self: *Self,
+    output: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    reader: *FuzzReader,
+    syms: *SymbolGen,
+    typ: TypeId,
+    fuel: u8,
+) std.mem.Allocator.Error!void {
+    const empty_ctx = ExprContext.empty();
+    if (fuel == 0) {
+        try Literals.writeZeroFuel(&self.types, output, allocator, syms, typ, empty_ctx);
+        return;
+    }
+
+    switch (self.types.get(typ)) {
+        .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .empty_record => {
+            try Literals.writePrimitiveLiteral(&self.types, output, allocator, reader, typ);
+        },
+        .list => |elem| {
+            const count = reader.intRangeAtMost(usize, 0, 2);
+            try output.appendSlice(allocator, "[");
+            for (0..count) |i| {
+                if (i > 0) try output.appendSlice(allocator, ", ");
+                try self.writeExternalExpr(output, allocator, reader, syms, elem, fuel - 1);
+            }
+            try output.appendSlice(allocator, "]");
+        },
+        .box_type => |elem| {
+            try output.appendSlice(allocator, "Box.box(");
+            try self.writeExternalExpr(output, allocator, reader, syms, elem, fuel - 1);
+            try output.appendSlice(allocator, ")");
+        },
+        .try_type => |tr| {
+            if (reader.boolean()) {
+                try output.appendSlice(allocator, "Ok(");
+                try self.writeExternalExpr(output, allocator, reader, syms, tr.ok, fuel - 1);
+                try output.appendSlice(allocator, ")");
+            } else {
+                try output.appendSlice(allocator, "Err(");
+                try self.writeExternalExpr(output, allocator, reader, syms, tr.err, fuel - 1);
+                try output.appendSlice(allocator, ")");
+            }
+        },
+        .dict => |d| {
+            if (self.types.isHashableEq(d.key) and reader.boolean()) {
+                try output.appendSlice(allocator, "Dict.single(");
+                try self.writeExternalExpr(output, allocator, reader, syms, d.key, fuel - 1);
+                try output.appendSlice(allocator, ", ");
+                try self.writeExternalExpr(output, allocator, reader, syms, d.value, fuel - 1);
+                try output.appendSlice(allocator, ")");
+            } else {
+                try output.appendSlice(allocator, "Dict.empty()");
+            }
+        },
+        .set => |elem| {
+            if (self.types.isHashableEq(elem) and reader.boolean()) {
+                try output.appendSlice(allocator, "Set.single(");
+                try self.writeExternalExpr(output, allocator, reader, syms, elem, fuel - 1);
+                try output.appendSlice(allocator, ")");
+            } else {
+                try output.appendSlice(allocator, "Set.empty()");
+            }
+        },
+        .tuple => |range| {
+            try output.appendSlice(allocator, "(");
+            for (0..range.len) |i| {
+                if (i > 0) try output.appendSlice(allocator, ", ");
+                const elem = self.types.types.items[range.start + i];
+                try self.writeExternalExpr(output, allocator, reader, syms, elem, fuel - 1);
+            }
+            try output.appendSlice(allocator, ")");
+        },
+        .record => |range| {
+            try output.appendSlice(allocator, "{ ");
+            for (0..range.len) |i| {
+                if (i > 0) try output.appendSlice(allocator, ", ");
+                const f = self.types.fields.items[range.start + i];
+                try writeSymbolTo(output, allocator, f.name);
+                try output.appendSlice(allocator, ": ");
+                if (f.optional and reader.boolean()) {
+                    try output.appendSlice(allocator, "_");
+                } else {
+                    try self.writeExternalExpr(output, allocator, reader, syms, f.typ, fuel - 1);
+                }
+            }
+            try output.appendSlice(allocator, " }");
+        },
+        .tag_union => |tu| {
+            const idx = reader.intRangeLessThan(usize, 0, tu.tags.len);
+            const tag = self.types.tags.items[tu.tags.start + idx];
+            try writeSymbolTo(output, allocator, tag.name);
+            if (tag.payloads.len > 0) {
+                try output.appendSlice(allocator, "(");
+                for (0..tag.payloads.len) |pi| {
+                    if (pi > 0) try output.appendSlice(allocator, ", ");
+                    const ptyp = self.types.types.items[tag.payloads.start + pi];
+                    try self.writeExternalExpr(output, allocator, reader, syms, ptyp, fuel - 1);
+                }
+                try output.appendSlice(allocator, ")");
+            }
+        },
+        .nominal => |n| {
+            const def = self.types.nominalDef(n.def);
+            const subst = Substitution.fromArgs(self.types.typesOf(n.type_args));
+            switch (def.kind) {
+                .record => |fr| {
+                    try self.types.writeNominalNameTo(output, allocator, n.def);
+                    try output.appendSlice(allocator, ".{ ");
+                    var wrote: usize = 0;
+                    for (0..fr.len) |i| {
+                        const f = self.types.fields.items[fr.start + i];
+                        if (f.optional and !reader.boolean()) continue;
+                        if (wrote > 0) try output.appendSlice(allocator, ", ");
+                        try writeSymbolTo(output, allocator, f.name);
+                        try output.appendSlice(allocator, ": ");
+                        if (f.optional and reader.boolean()) {
+                            try output.appendSlice(allocator, "_");
+                        } else {
+                            const ftyp = try self.types.substitute(f.typ, subst);
+                            try self.writeExternalExpr(output, allocator, reader, syms, ftyp, fuel - 1);
+                        }
+                        wrote += 1;
+                    }
+                    try output.appendSlice(allocator, " }");
+                },
+                .tag_union => |tr| {
+                    const idx = reader.intRangeLessThan(usize, 0, tr.len);
+                    const tag = self.types.tags.items[tr.start + idx];
+                    try self.types.writeNominalNameTo(output, allocator, n.def);
+                    try output.appendSlice(allocator, ".");
+                    try writeSymbolTo(output, allocator, tag.name);
+                    if (tag.payloads.len > 0) {
+                        try output.appendSlice(allocator, "(");
+                        for (0..tag.payloads.len) |pi| {
+                            if (pi > 0) try output.appendSlice(allocator, ", ");
+                            const raw_ptyp = self.types.types.items[tag.payloads.start + pi];
+                            const ptyp = try self.types.substitute(raw_ptyp, subst);
+                            try self.writeExternalExpr(output, allocator, reader, syms, ptyp, fuel - 1);
+                        }
+                        try output.appendSlice(allocator, ")");
+                    }
+                },
+            }
+        },
+        .func => |f| {
+            try output.appendSlice(allocator, "|");
+            for (0..f.params.len) |i| {
+                if (i > 0) try output.appendSlice(allocator, ", ");
+                const ptyp = self.types.types.items[f.params.start + i];
+                const sym = syms.fresh(.value);
+                try Patterns.writeBindingSymbol(&self.types, output, allocator, sym, ptyp);
+            }
+            try output.appendSlice(allocator, "| ");
+            try self.writeExternalExpr(output, allocator, reader, syms, f.result, fuel - 1);
+        },
+        .type_var => unreachable,
+    }
 }
 
-fn writeType(self: *Self, typ: Type) std.mem.Allocator.Error!void {
-    try writeTypeTo(self.symbols, self.currentOutput(), self.allocator, typ);
-}
-
-/// The type an expression required at `expected` is actually written at:
-/// `expected` itself, or, while the type-error budget lasts, occasionally a
-/// different type.
-fn chooseWrittenType(self: *Self, expected: Type) Type {
-    if (self.type_error_budget == 0) return expected;
-    if (self.reader.intRangeAtMost(u8, 0, 15) != 0) return expected;
-    const offset = self.reader.intRangeAtMost(usize, 1, all_types.len - 1);
-    const expected_index = std.mem.findScalar(Type, &all_types, expected).?;
-    const written = all_types[(expected_index + offset) % all_types.len];
+fn chooseWrittenType(self: *Self, expected: TypeId, ctx: ExprContext, reader: *FuzzReader) TypeId {
+    if (!self.errors.shouldInject(reader, 24)) return expected;
+    const pool = self.modules[self.current_module].pool[0..self.modules[self.current_module].pool_len];
+    var others: [max_pool_types]TypeId = undefined;
+    var count: usize = 0;
+    for (pool) |t| {
+        if (t == expected) continue;
+        if (!ctx.effectful and self.types.containsEffectfulFunc(t)) continue;
+        if (!self.types.isInhabited(t, ctx)) continue;
+        others[count] = t;
+        count += 1;
+    }
+    if (count == 0) return expected;
+    const written = others[reader.intRangeLessThan(usize, 0, count)];
     self.recordTypeError(.{ .wrong_type = .{ .expected = expected, .written = written } });
     return written;
 }
 
-fn recordTypeError(self: *Self, err: TypeError) void {
-    std.debug.assert(self.type_error_budget != 0);
-    self.type_error_sites[self.type_errors_written] = .{
-        .module = self.current_module,
-        .output_offset = self.currentOutput().items.len,
-        .err = err,
-    };
-    self.type_error_budget -= 1;
-    self.type_errors_written += 1;
-}
-
-fn chooseType(self: *Self) Type {
-    return all_types[self.reader.intRangeLessThan(usize, 0, all_types.len)];
-}
-
-fn writeBoolLiteral(self: *Self) std.mem.Allocator.Error!void {
-    try self.write(if (self.reader.boolean()) "True" else "False");
-}
-
-fn writeU64Literal(self: *Self) std.mem.Allocator.Error!void {
-    const value = self.reader.intRangeAtMost(u8, 0, 100);
-    try self.currentOutput().print(self.allocator, "{d}", .{value});
-}
-
-fn writeStringLiteral(self: *Self) std.mem.Allocator.Error!void {
-    try self.write("\"");
-    const len = self.reader.intRangeAtMost(u8, 0, 8);
-    try self.writeStringLiteralChars(len);
-    try self.write("\"");
-}
-
-fn writeStringLiteralChars(self: *Self, len: usize) std.mem.Allocator.Error!void {
-    for (0..len) |_| {
-        const char = self.reader.intRangeAtMost(u8, 'a', 'z');
-        try self.currentOutput().append(self.allocator, char);
+fn chooseOtherDestructurableType(self: *const Self, expected: TypeId, reader: *FuzzReader) ?TypeId {
+    const pool = self.modules[self.current_module].pool[0..self.modules[self.current_module].pool_len];
+    var others: [max_pool_types]TypeId = undefined;
+    var count: usize = 0;
+    for (pool) |t| {
+        if (t == expected) continue;
+        if (!self.types.isDestructurable(t)) continue;
+        others[count] = t;
+        count += 1;
     }
+    if (count == 0) return null;
+    return others[reader.intRangeLessThan(usize, 0, count)];
 }
 
-fn fresh(self: *Self, kind: SymbolKind) Symbol {
-    const symbol: Symbol = .{ .kind = kind, .id = self.next_id };
-    self.next_id += 1;
-    return symbol;
+fn recordTypeError(self: *Self, err: TypeError) void {
+    self.errors.record(self.current_module, self.currentOutput().items.len, err);
+}
+
+fn writeType(self: *Self, typ: TypeId) std.mem.Allocator.Error!void {
+    try self.types.writeTypeTo(self.currentOutput(), self.allocator, typ);
 }
 
 fn writeSymbol(self: *Self, symbol: Symbol) std.mem.Allocator.Error!void {
@@ -1833,19 +2059,6 @@ fn writeMethodSymbol(self: *Self, method: Method) std.mem.Allocator.Error!void {
     if (method.effectful) try self.write("!");
 }
 
-pub fn symbolPrefix(kind: SymbolKind) u8 {
-    return switch (kind) {
-        .app_file => 'B',
-        .platform_file => 'P',
-        .package => 'p',
-        .type => 'T',
-        .tag => 'A',
-        .field => 'r',
-        .value => 'v',
-        .function => 'f',
-    };
-}
-
 fn writeIndent(self: *Self, count: usize) std.mem.Allocator.Error!void {
     for (0..count) |_| try self.write("    ");
 }
@@ -1854,7 +2067,6 @@ fn write(self: *Self, text: []const u8) std.mem.Allocator.Error!void {
     try self.currentOutput().appendSlice(self.allocator, text);
 }
 
-/// The current module's output.
 fn currentOutput(self: *Self) *std.ArrayList(u8) {
     return &self.outputs[self.current_module];
 }

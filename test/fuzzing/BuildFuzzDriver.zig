@@ -79,7 +79,15 @@ pub fn run(buf: [*]u8, len: isize, debug: bool, mode: Mode) void {
     if (debug) {
         for (type_error_sites) |site| {
             switch (site.err) {
-                .wrong_type => |wrong| std.debug.print("Wrote a {s} construct where {s} is required", .{ @tagName(wrong.written), @tagName(wrong.expected) }),
+                .wrong_type => |wrong| {
+                    var written_buf: std.ArrayList(u8) = .empty;
+                    defer written_buf.deinit(gpa);
+                    var expected_buf: std.ArrayList(u8) = .empty;
+                    defer expected_buf.deinit(gpa);
+                    module_generator.writeTypeTo(&written_buf, gpa, wrong.written) catch {};
+                    module_generator.writeTypeTo(&expected_buf, gpa, wrong.expected) catch {};
+                    std.debug.print("Wrote a {s} construct where {s} is required", .{ written_buf.items, expected_buf.items });
+                },
                 .optional_access_of_required_field,
                 .required_access_of_optional_field,
                 .unset_of_required_field,
