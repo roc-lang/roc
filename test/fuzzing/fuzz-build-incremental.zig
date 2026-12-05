@@ -368,7 +368,7 @@ fn findSimplePureMethod(
     const types = module_generator.getTypeTableConst();
     var count: usize = 0;
     for (module_generator.allMethods()) |method| {
-        if (method.module != mod_idx or method.effectful or method.generic_var_count != 0) continue;
+        if (method.module != mod_idx or method.effectful or method.generic_var_count != 0 or method.is_recursive or method.has_open_row or method.where_kind != .none) continue;
         if (!types.isAccessibleFrom(method.result_type, @intCast(mod_idx), 0)) continue;
         var ok = true;
         for (0..method.arity) |i| {
@@ -385,7 +385,7 @@ fn findSimplePureMethod(
 
     var pick = reader.intRangeLessThan(usize, 0, count);
     for (module_generator.allMethods()) |method| {
-        if (method.module != mod_idx or method.effectful or method.generic_var_count != 0) continue;
+        if (method.module != mod_idx or method.effectful or method.generic_var_count != 0 or method.is_recursive or method.has_open_row or method.where_kind != .none) continue;
         if (!types.isAccessibleFrom(method.result_type, @intCast(mod_idx), 0)) continue;
         var ok = true;
         for (0..method.arity) |i| {

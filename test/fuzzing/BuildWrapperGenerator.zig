@@ -159,66 +159,102 @@ fn writeApp(self: *Self) std.mem.Allocator.Error!void {
     const call_count = @min(methods.len, max_called_methods);
     for (0..call_count) |idx| {
         const method = methods[idx];
-        var subst: Substitution = .{};
-        for (0..method.generic_var_count) |v| {
-            subst.bindings[v] = pickConcreteType(types, pool, self.reader);
+        // Instantiate generic methods at TWO distinct concrete types so both
+        // `.lss` monomorphization and `.boxy` dictionary passing are exercised!
+        const inst_count: usize = if (method.generic_var_count > 0) 2 else 1;
+        var first_var0: ?TypeId = null;
+
+        for (0..inst_count) |inst_idx| {
+            var subst: Substitution = .{};
+            for (0..method.generic_var_count) |v| {
+                const wk: TypedCodeGenerator.WhereKind = if (v == 0) method.where_kind else .none;
+                const avoid: ?TypeId = if (v == 0 and inst_idx == 1) first_var0 else null;
+                const chosen = try pickConcreteTypeForWhere(types, pool, wk, avoid, self.reader);
+                subst.bindings[v] = chosen;
+                if (v == 0 and inst_idx == 0) first_var0 = chosen;
+            }
+            acc = try self.emitMethodCallAndScore(root_sym, method, subst, acc);
         }
-
-        const concrete_res = try types.substitute(method.result_type, subst);
-        var arg_syms: [TypedCodeGenerator.max_method_arity]Symbol = undefined;
-        var arg_types: [TypedCodeGenerator.max_method_arity]TypeId = undefined;
-
-        for (0..method.arity) |pi| {
-            const ptyp = try types.substitute(method.param_types[pi], subst);
-            arg_types[pi] = ptyp;
-            const arg_sym = self.module.freshSymbol(.value);
-            arg_syms[pi] = arg_sym;
-
-            try self.writeAppText("    ");
-            try Patterns.writeBindingSymbol(types, &self.app_output, self.allocator, arg_sym, ptyp);
-            try self.writeAppText(" : ");
-            try types.writeTypeTo(&self.app_output, self.allocator, ptyp);
-            try self.writeAppText("\n    ");
-            try Patterns.writeBindingSymbol(types, &self.app_output, self.allocator, arg_sym, ptyp);
-            try self.writeAppText(" = ");
-            try self.module.writePureExprForType(&self.app_output, self.allocator, self.reader, ptyp, 1);
-            try self.writeAppText("\n");
-        }
-
-        const res_sym = self.module.freshSymbol(.value);
-        try self.writeAppText("    ");
-        try Patterns.writeBindingSymbol(types, &self.app_output, self.allocator, res_sym, concrete_res);
-        try self.writeAppText(" : ");
-        try types.writeTypeTo(&self.app_output, self.allocator, concrete_res);
-        try self.writeAppText("\n    ");
-        try Patterns.writeBindingSymbol(types, &self.app_output, self.allocator, res_sym, concrete_res);
-        try self.writeAppText(" = ");
-        try self.writeAppSymbol(root_sym);
-        try self.writeAppText(".");
-        try self.writeAppSymbol(method.symbol);
-        if (method.effectful) try self.writeAppText("!");
-        try self.writeAppText("(");
-        for (0..method.arity) |pi| {
-            if (pi > 0) try self.writeAppText(", ");
-            try Patterns.writeBindingSymbol(types, &self.app_output, self.allocator, arg_syms[pi], arg_types[pi]);
-        }
-        try self.writeAppText(")\n");
-
-        const part = try self.emitScoreBinding(res_sym, concrete_res, 0);
-        const next_acc = self.module.freshSymbol(.value);
-        try self.writeAppText("    ");
-        try self.writeAppSymbol(next_acc);
-        try self.writeAppText(" = U64.plus_wrap(");
-        try self.writeAppSymbol(acc);
-        try self.writeAppText(", ");
-        try self.writeAppSymbol(part);
-        try self.writeAppText(")\n");
-        acc = next_acc;
     }
 
     try self.writeAppText("    U64.to_i32_wrap(");
     try self.writeAppSymbol(acc);
     try self.writeAppText(")\n}\n");
+}
+
+fn emitMethodCallAndScore(
+    self: *Self,
+    root_sym: Symbol,
+    method: Method,
+    subst: Substitution,
+    acc: Symbol,
+) std.mem.Allocator.Error!Symbol {
+    const types = self.module.getTypeTable();
+    const concrete_res = try types.substitute(method.result_type, subst);
+    var arg_syms: [TypedCodeGenerator.max_method_arity]Symbol = undefined;
+    var arg_types: [TypedCodeGenerator.max_method_arity]TypeId = undefined;
+
+    for (0..method.arity) |pi| {
+        const ptyp = try types.substitute(method.param_types[pi], subst);
+        arg_types[pi] = ptyp;
+        const arg_sym = self.module.freshSymbol(.value);
+        arg_syms[pi] = arg_sym;
+
+        if (method.is_recursive and pi == 0) {
+            try self.writeAppText("    ");
+            try self.writeAppSymbol(arg_sym);
+            try self.writeAppText(" : U64\n    ");
+            try self.writeAppSymbol(arg_sym);
+            try self.app_output.print(self.allocator, " = {d}.U64\n", .{self.reader.intRangeAtMost(u8, 0, 3)});
+            continue;
+        }
+
+        if (!types.containsOpenRow(ptyp)) {
+            try self.writeAppText("    ");
+            try Patterns.writeBindingSymbol(types, &self.app_output, self.allocator, arg_sym, ptyp);
+            try self.writeAppText(" : ");
+            try types.writeTypeTo(&self.app_output, self.allocator, ptyp);
+            try self.writeAppText("\n");
+        }
+        try self.writeAppText("    ");
+        try Patterns.writeBindingSymbol(types, &self.app_output, self.allocator, arg_sym, ptyp);
+        try self.writeAppText(" = ");
+        try self.module.writePureExprForType(&self.app_output, self.allocator, self.reader, ptyp, 1);
+        try self.writeAppText("\n");
+    }
+
+    const res_sym = self.module.freshSymbol(.value);
+    if (!types.containsOpenRow(concrete_res)) {
+        try self.writeAppText("    ");
+        try Patterns.writeBindingSymbol(types, &self.app_output, self.allocator, res_sym, concrete_res);
+        try self.writeAppText(" : ");
+        try types.writeTypeTo(&self.app_output, self.allocator, concrete_res);
+        try self.writeAppText("\n");
+    }
+    try self.writeAppText("    ");
+    try Patterns.writeBindingSymbol(types, &self.app_output, self.allocator, res_sym, concrete_res);
+    try self.writeAppText(" = ");
+    try self.writeAppSymbol(root_sym);
+    try self.writeAppText(".");
+    try self.writeAppSymbol(method.symbol);
+    if (method.effectful) try self.writeAppText("!");
+    try self.writeAppText("(");
+    for (0..method.arity) |pi| {
+        if (pi > 0) try self.writeAppText(", ");
+        try Patterns.writeBindingSymbol(types, &self.app_output, self.allocator, arg_syms[pi], arg_types[pi]);
+    }
+    try self.writeAppText(")\n");
+
+    const part = try self.emitScoreBinding(res_sym, concrete_res, 0);
+    const next_acc = self.module.freshSymbol(.value);
+    try self.writeAppText("    ");
+    try self.writeAppSymbol(next_acc);
+    try self.writeAppText(" = U64.plus_wrap(");
+    try self.writeAppSymbol(acc);
+    try self.writeAppText(", ");
+    try self.writeAppSymbol(part);
+    try self.writeAppText(")\n");
+    return next_acc;
 }
 
 /// Bind a `U64` score computed from `sym : typ` so the value is actually
@@ -333,9 +369,9 @@ fn emitScoreBinding(self: *Self, sym: Symbol, typ: TypeId, depth: u8) std.mem.Al
             try self.writeAppText(".0\n");
             return self.emitScoreBinding(projected, elem0, depth + 1);
         },
-        .record => |range| {
+        .record => |rec| {
             var chosen_field: ?TypedCodeGenerator.RecordField = null;
-            for (types.fieldsOf(range)) |f| {
+            for (types.fieldsOf(rec.fields)) |f| {
                 if (!f.optional) {
                     chosen_field = f;
                     break;
@@ -375,6 +411,9 @@ fn emitScoreBinding(self: *Self, sym: Symbol, typ: TypeId, depth: u8) std.mem.Al
                     try self.writeAppText(")");
                 }
                 try self.app_output.print(self.allocator, " => {d}.U64\n", .{i});
+            }
+            if (tu.open) {
+                try self.writeAppText("        _ => 99.U64\n");
             }
             try self.writeAppText("    }\n");
         },
@@ -463,17 +502,44 @@ fn emitNumScore(self: *Self, out: Symbol, sym: Symbol, zero_lit: []const u8) std
     try self.writeAppText(") 0.U64 else 1.U64\n");
 }
 
-fn pickConcreteType(types: *const TypeTable, pool: []const TypeId, reader: *FuzzReader) TypeId {
-    var buf: [32]TypeId = undefined;
+fn pickConcreteTypeForWhere(
+    types: *TypeTable,
+    pool: []const TypeId,
+    where_kind: TypedCodeGenerator.WhereKind,
+    avoid: ?TypeId,
+    reader: *FuzzReader,
+) std.mem.Allocator.Error!TypeId {
+    var buf: [48]TypeId = undefined;
     var count: usize = 0;
     for (pool) |t| {
         if (count >= buf.len) break;
-        if (types.containsTypeVar(t) or types.containsEffectfulFunc(t)) continue;
+        if (avoid != null and t == avoid.?) continue;
+        if (types.containsTypeVar(t) or types.containsEffectfulFunc(t) or types.containsOpenRow(t)) continue;
+        const ok = switch (where_kind) {
+            .none => true,
+            .is_eq => types.isEq(t),
+            .hash_eq => types.isHashableEq(t),
+            .to_str => types.hasToStr(t),
+            .to_inspect => types.hasToInspect(t),
+        };
+        if (!ok) continue;
         buf[count] = t;
         count += 1;
     }
-    if (count == 0) return types.u64_id;
-    return buf[reader.intRangeLessThan(usize, 0, count)];
+    if (count > 0) {
+        return buf[reader.intRangeLessThan(usize, 0, count)];
+    }
+    // Guaranteed distinct fallbacks for every `where` constraint so multi-type
+    // instantiation always produces two distinct concrete types!
+    return switch (where_kind) {
+        .to_inspect => blk: {
+            const d_t = try types.makeDict(types.str_id, types.u64_id);
+            const s_t = try types.makeSet(types.u64_id);
+            break :blk if (avoid != null and avoid.? == d_t) s_t else d_t;
+        },
+        .to_str => if (avoid != null and avoid.? == types.u64_id) types.str_id else types.u64_id,
+        .none, .is_eq, .hash_eq => if (avoid != null and avoid.? == types.u64_id) types.str_id else types.u64_id,
+    };
 }
 
 fn writePlatform(self: *Self) std.mem.Allocator.Error!void {

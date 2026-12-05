@@ -37,6 +37,18 @@ fn entry(comptime owner: []const u8, comptime name: []const u8, comptime hash_eq
     };
 }
 
+pub const has_json_to_str = BuiltinSurface.has("Json", "to_str");
+pub const has_json_parse = BuiltinSurface.has("Json", "parse");
+pub const has_dict_get = BuiltinSurface.has("Dict", "get");
+pub const has_str_inspect = BuiltinSurface.has("Str", "inspect");
+
+comptime {
+    BuiltinSurface.require("Str", "inspect");
+    BuiltinSurface.require("Dict", "get");
+    BuiltinSurface.require("Json", "to_str");
+    BuiltinSurface.require("Json", "parse");
+}
+
 /// Inventory of safe, non-diverging, comptime-verified builtin functions.
 /// Functions that can allocate unboundedly from a `U64` (like `List.repeat`
 /// or `Str.repeat`) or crash on overflow/div-by-zero are intentionally omitted.
@@ -55,8 +67,102 @@ pub const inventory = [_]BuiltinEntry{
     entry("Str", "starts_with", 0, 0),
     entry("Str", "ends_with", 0, 0),
     entry("Str", "count_utf8_bytes", 0, 0),
+    entry("Str", "inspect", 0, 0),
 
-    // U64 (total/wrapping operations safe for compile-time evaluation)
+    // U8
+    entry("U8", "plus_wrap", 0, 0),
+    entry("U8", "minus_wrap", 0, 0),
+    entry("U8", "times_wrap", 0, 0),
+    entry("U8", "plus_saturated", 0, 0),
+    entry("U8", "minus_saturated", 0, 0),
+    entry("U8", "max", 0, 0),
+    entry("U8", "min", 0, 0),
+    entry("U8", "is_zero", 0, 0),
+    entry("U8", "is_eq", 0, 0),
+    entry("U8", "is_gt", 0, 0),
+    entry("U8", "is_lt", 0, 0),
+    entry("U8", "to_str", 0, 0),
+    entry("U8", "to_u64", 0, 0),
+    entry("U8", "to_i64", 0, 0),
+    entry("U8", "to_dec", 0, 0),
+
+    // I8
+    entry("I8", "plus_wrap", 0, 0),
+    entry("I8", "minus_wrap", 0, 0),
+    entry("I8", "times_wrap", 0, 0),
+    entry("I8", "plus_saturated", 0, 0),
+    entry("I8", "minus_saturated", 0, 0),
+    entry("I8", "max", 0, 0),
+    entry("I8", "min", 0, 0),
+    entry("I8", "is_zero", 0, 0),
+    entry("I8", "is_eq", 0, 0),
+    entry("I8", "is_gt", 0, 0),
+    entry("I8", "is_lt", 0, 0),
+    entry("I8", "to_str", 0, 0),
+    entry("I8", "to_i64", 0, 0),
+    entry("I8", "to_dec", 0, 0),
+
+    // U16
+    entry("U16", "plus_wrap", 0, 0),
+    entry("U16", "minus_wrap", 0, 0),
+    entry("U16", "times_wrap", 0, 0),
+    entry("U16", "plus_saturated", 0, 0),
+    entry("U16", "minus_saturated", 0, 0),
+    entry("U16", "max", 0, 0),
+    entry("U16", "min", 0, 0),
+    entry("U16", "is_zero", 0, 0),
+    entry("U16", "is_eq", 0, 0),
+    entry("U16", "is_gt", 0, 0),
+    entry("U16", "is_lt", 0, 0),
+    entry("U16", "to_str", 0, 0),
+    entry("U16", "to_u64", 0, 0),
+
+    // I16
+    entry("I16", "plus_wrap", 0, 0),
+    entry("I16", "minus_wrap", 0, 0),
+    entry("I16", "times_wrap", 0, 0),
+    entry("I16", "plus_saturated", 0, 0),
+    entry("I16", "minus_saturated", 0, 0),
+    entry("I16", "max", 0, 0),
+    entry("I16", "min", 0, 0),
+    entry("I16", "is_zero", 0, 0),
+    entry("I16", "is_eq", 0, 0),
+    entry("I16", "is_gt", 0, 0),
+    entry("I16", "is_lt", 0, 0),
+    entry("I16", "to_str", 0, 0),
+    entry("I16", "to_i64", 0, 0),
+
+    // U32
+    entry("U32", "plus_wrap", 0, 0),
+    entry("U32", "minus_wrap", 0, 0),
+    entry("U32", "times_wrap", 0, 0),
+    entry("U32", "plus_saturated", 0, 0),
+    entry("U32", "minus_saturated", 0, 0),
+    entry("U32", "max", 0, 0),
+    entry("U32", "min", 0, 0),
+    entry("U32", "is_zero", 0, 0),
+    entry("U32", "is_eq", 0, 0),
+    entry("U32", "is_gt", 0, 0),
+    entry("U32", "is_lt", 0, 0),
+    entry("U32", "to_str", 0, 0),
+    entry("U32", "to_u64", 0, 0),
+
+    // I32
+    entry("I32", "plus_wrap", 0, 0),
+    entry("I32", "minus_wrap", 0, 0),
+    entry("I32", "times_wrap", 0, 0),
+    entry("I32", "plus_saturated", 0, 0),
+    entry("I32", "minus_saturated", 0, 0),
+    entry("I32", "max", 0, 0),
+    entry("I32", "min", 0, 0),
+    entry("I32", "is_zero", 0, 0),
+    entry("I32", "is_eq", 0, 0),
+    entry("I32", "is_gt", 0, 0),
+    entry("I32", "is_lt", 0, 0),
+    entry("I32", "to_str", 0, 0),
+    entry("I32", "to_i64", 0, 0),
+
+    // U64
     entry("U64", "plus_wrap", 0, 0),
     entry("U64", "minus_wrap", 0, 0),
     entry("U64", "times_wrap", 0, 0),
@@ -73,6 +179,90 @@ pub const inventory = [_]BuiltinEntry{
     entry("U64", "is_lt", 0, 0),
     entry("U64", "is_lte", 0, 0),
     entry("U64", "to_str", 0, 0),
+    entry("U64", "to_u8_wrap", 0, 0),
+    entry("U64", "to_u16_wrap", 0, 0),
+    entry("U64", "to_u32_wrap", 0, 0),
+    entry("U64", "to_i32_wrap", 0, 0),
+    entry("U64", "to_i64_wrap", 0, 0),
+
+    // I64
+    entry("I64", "plus_wrap", 0, 0),
+    entry("I64", "minus_wrap", 0, 0),
+    entry("I64", "times_wrap", 0, 0),
+    entry("I64", "plus_saturated", 0, 0),
+    entry("I64", "minus_saturated", 0, 0),
+    entry("I64", "max", 0, 0),
+    entry("I64", "min", 0, 0),
+    entry("I64", "is_zero", 0, 0),
+    entry("I64", "is_eq", 0, 0),
+    entry("I64", "is_gt", 0, 0),
+    entry("I64", "is_lt", 0, 0),
+    entry("I64", "to_str", 0, 0),
+    entry("I64", "to_i32_wrap", 0, 0),
+    entry("I64", "to_u64_wrap", 0, 0),
+
+    // U128
+    entry("U128", "plus_wrap", 0, 0),
+    entry("U128", "minus_wrap", 0, 0),
+    entry("U128", "times_wrap", 0, 0),
+    entry("U128", "plus_saturated", 0, 0),
+    entry("U128", "minus_saturated", 0, 0),
+    entry("U128", "max", 0, 0),
+    entry("U128", "min", 0, 0),
+    entry("U128", "is_zero", 0, 0),
+    entry("U128", "is_eq", 0, 0),
+    entry("U128", "is_gt", 0, 0),
+    entry("U128", "is_lt", 0, 0),
+    entry("U128", "to_str", 0, 0),
+
+    // I128
+    entry("I128", "plus_wrap", 0, 0),
+    entry("I128", "minus_wrap", 0, 0),
+    entry("I128", "times_wrap", 0, 0),
+    entry("I128", "plus_saturated", 0, 0),
+    entry("I128", "minus_saturated", 0, 0),
+    entry("I128", "max", 0, 0),
+    entry("I128", "min", 0, 0),
+    entry("I128", "is_zero", 0, 0),
+    entry("I128", "is_eq", 0, 0),
+    entry("I128", "is_gt", 0, 0),
+    entry("I128", "is_lt", 0, 0),
+    entry("I128", "to_str", 0, 0),
+
+    // Dec
+    entry("Dec", "is_zero", 0, 0),
+    entry("Dec", "is_eq", 0, 0),
+    entry("Dec", "is_gt", 0, 0),
+    entry("Dec", "is_gte", 0, 0),
+    entry("Dec", "is_lt", 0, 0),
+    entry("Dec", "is_lte", 0, 0),
+    entry("Dec", "to_str", 0, 0),
+    entry("Dec", "to_f64", 0, 0),
+
+    // F32
+    entry("F32", "is_zero", 0, 0),
+    entry("F32", "is_negative", 0, 0),
+    entry("F32", "is_positive", 0, 0),
+    entry("F32", "is_gt", 0, 0),
+    entry("F32", "is_gte", 0, 0),
+    entry("F32", "is_lt", 0, 0),
+    entry("F32", "is_lte", 0, 0),
+    entry("F32", "negate", 0, 0),
+    entry("F32", "abs", 0, 0),
+    entry("F32", "to_str", 0, 0),
+    entry("F32", "to_f64", 0, 0),
+
+    // F64
+    entry("F64", "is_zero", 0, 0),
+    entry("F64", "is_negative", 0, 0),
+    entry("F64", "is_positive", 0, 0),
+    entry("F64", "is_gt", 0, 0),
+    entry("F64", "is_gte", 0, 0),
+    entry("F64", "is_lt", 0, 0),
+    entry("F64", "is_lte", 0, 0),
+    entry("F64", "negate", 0, 0),
+    entry("F64", "abs", 0, 0),
+    entry("F64", "to_str", 0, 0),
 
     // Box
     entry("Box", "box", 0, 0),
@@ -261,6 +451,7 @@ fn pickConcreteVarType(
         if (count >= candidates.len) break;
         if (types.containsTypeVar(typ)) continue;
         if (types.containsEffectfulFunc(typ)) continue;
+        if (types.containsOpenRow(typ)) continue;
         if (needs_hash_eq and !types.isHashableEq(typ)) continue;
         if (needs_eq and !types.isEq(typ)) continue;
         candidates[count] = typ;

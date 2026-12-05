@@ -210,6 +210,7 @@ pub fn zig_fuzz_test_inner(buf: [*]u8, len: isize, debug: bool) void {
 
     var generator = TypedCodeGenerator.init(gpa, &reader);
     defer generator.deinit();
+    generator.setEvalSafeMode(true);
     generator.generateModules() catch |err| switch (err) {
         error.OutOfMemory => @panic("OOM during eval fuzz module generation"),
     };
@@ -810,7 +811,8 @@ fn emitPureMethodCall(
 
     var subst: Substitution = .{};
     for (0..method.generic_var_count) |v| {
-        subst.bindings[v] = pickConcreteType(types, pool, reader);
+        const wk: TypedCodeGenerator.WhereKind = if (v == 0) method.where_kind else .none;
+        subst.bindings[v] = pickConcreteTypeForWhere(generator, types, pool, wk, reader);
     }
 
     const concrete_res = try types.substitute(method.result_type, subst);
@@ -827,16 +829,33 @@ fn emitPureMethodCall(
     for (0..method.arity) |pi| {
         const arg_sym = generator.freshSymbol(.value);
         arg_syms[pi] = arg_sym;
+        if (method.is_recursive and pi == 0) {
+            // Bounded runtime-gated recursion fuel so every recursive call
+            // terminates quickly while still depending on `seed_sym`.
+            const fuel_a = reader.intRangeAtMost(u8, 0, 3);
+            const fuel_b = reader.intRangeAtMost(u8, 0, 3);
+            try out.appendSlice(gpa, "    ");
+            try TypedCodeGenerator.writeSymbolTo(out, gpa, arg_sym);
+            try out.appendSlice(gpa, " : U64\n    ");
+            try TypedCodeGenerator.writeSymbolTo(out, gpa, arg_sym);
+            try out.appendSlice(gpa, " = if (");
+            try TypedCodeGenerator.writeSymbolTo(out, gpa, seed_sym);
+            try out.print(gpa, " == {d}.U64) {d}.U64 else {d}.U64\n", .{ seed_val, fuel_a, fuel_b });
+            continue;
+        }
         // Always gate the first argument on the runtime seed so the call
         // cannot be folded at compile time.
         if (pi == 0 or reader.boolean()) {
             try emitRuntimeGatedBinding(gpa, out, generator, reader, types, arg_sym, arg_types[pi], seed_sym, seed_val, 1);
         } else {
+            if (!types.containsOpenRow(arg_types[pi])) {
+                try out.appendSlice(gpa, "    ");
+                try Patterns.writeBindingSymbol(types, out, gpa, arg_sym, arg_types[pi]);
+                try out.appendSlice(gpa, " : ");
+                try types.writeTypeTo(out, gpa, arg_types[pi]);
+                try out.appendSlice(gpa, "\n");
+            }
             try out.appendSlice(gpa, "    ");
-            try Patterns.writeBindingSymbol(types, out, gpa, arg_sym, arg_types[pi]);
-            try out.appendSlice(gpa, " : ");
-            try types.writeTypeTo(out, gpa, arg_types[pi]);
-            try out.appendSlice(gpa, "\n    ");
             try Patterns.writeBindingSymbol(types, out, gpa, arg_sym, arg_types[pi]);
             try out.appendSlice(gpa, " = ");
             try generator.writePureExprForType(out, gpa, reader, arg_types[pi], 1);
@@ -846,11 +865,14 @@ fn emitPureMethodCall(
 
     const res_sym = generator.freshSymbol(.value);
     const owner_mod = generator.moduleRootSymbol(method.module);
+    if (!types.containsOpenRow(concrete_res)) {
+        try out.appendSlice(gpa, "    ");
+        try Patterns.writeBindingSymbol(types, out, gpa, res_sym, concrete_res);
+        try out.appendSlice(gpa, " : ");
+        try types.writeTypeTo(out, gpa, concrete_res);
+        try out.appendSlice(gpa, "\n");
+    }
     try out.appendSlice(gpa, "    ");
-    try Patterns.writeBindingSymbol(types, out, gpa, res_sym, concrete_res);
-    try out.appendSlice(gpa, " : ");
-    try types.writeTypeTo(out, gpa, concrete_res);
-    try out.appendSlice(gpa, "\n    ");
     try Patterns.writeBindingSymbol(types, out, gpa, res_sym, concrete_res);
     try out.appendSlice(gpa, " = ");
     try TypedCodeGenerator.writeSymbolTo(out, gpa, owner_mod);
@@ -881,11 +903,14 @@ fn emitRuntimeGatedBinding(
     seed_val: u64,
     fuel: u8,
 ) std.mem.Allocator.Error!void {
+    if (!types.containsOpenRow(typ)) {
+        try out.appendSlice(gpa, "    ");
+        try Patterns.writeBindingSymbol(types, out, gpa, sym, typ);
+        try out.appendSlice(gpa, " : ");
+        try types.writeTypeTo(out, gpa, typ);
+        try out.appendSlice(gpa, "\n");
+    }
     try out.appendSlice(gpa, "    ");
-    try Patterns.writeBindingSymbol(types, out, gpa, sym, typ);
-    try out.appendSlice(gpa, " : ");
-    try types.writeTypeTo(out, gpa, typ);
-    try out.appendSlice(gpa, "\n    ");
     try Patterns.writeBindingSymbol(types, out, gpa, sym, typ);
     try out.appendSlice(gpa, " = ");
 
@@ -978,11 +1003,14 @@ fn emitValueObservation(
                 }
                 if (all_pure_params) {
                     const called_sym = generator.freshSymbol(.value);
+                    if (!types.containsOpenRow(f.result)) {
+                        try out.appendSlice(gpa, "    ");
+                        try Patterns.writeBindingSymbol(types, out, gpa, called_sym, f.result);
+                        try out.appendSlice(gpa, " : ");
+                        try types.writeTypeTo(out, gpa, f.result);
+                        try out.appendSlice(gpa, "\n");
+                    }
                     try out.appendSlice(gpa, "    ");
-                    try Patterns.writeBindingSymbol(types, out, gpa, called_sym, f.result);
-                    try out.appendSlice(gpa, " : ");
-                    try types.writeTypeTo(out, gpa, f.result);
-                    try out.appendSlice(gpa, "\n    ");
                     try Patterns.writeBindingSymbol(types, out, gpa, called_sym, f.result);
                     try out.appendSlice(gpa, " = ");
                     try TypedCodeGenerator.writeSymbolTo(out, gpa, sym);
@@ -1015,7 +1043,27 @@ fn pickConcreteType(types: *const TypeTable, pool: []const TypeId, reader: *Fuzz
     var count: usize = 0;
     for (pool) |t| {
         if (count >= buf.len) break;
-        if (types.containsTypeVar(t) or types.containsEffectfulFunc(t)) continue;
+        if (types.containsTypeVar(t) or types.containsEffectfulFunc(t) or types.containsOpenRow(t)) continue;
+        buf[count] = t;
+        count += 1;
+    }
+    if (count == 0) return types.u64_id;
+    return buf[reader.intRangeLessThan(usize, 0, count)];
+}
+
+fn pickConcreteTypeForWhere(
+    generator: *const TypedCodeGenerator,
+    types: *const TypeTable,
+    pool: []const TypeId,
+    where_kind: TypedCodeGenerator.WhereKind,
+    reader: *FuzzReader,
+) TypeId {
+    var buf: [32]TypeId = undefined;
+    var count: usize = 0;
+    for (pool) |t| {
+        if (count >= buf.len) break;
+        if (types.containsTypeVar(t) or types.containsEffectfulFunc(t) or types.containsOpenRow(t)) continue;
+        if (!generator.satisfiesWhere(t, where_kind)) continue;
         buf[count] = t;
         count += 1;
     }

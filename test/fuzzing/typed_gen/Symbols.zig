@@ -15,6 +15,7 @@ pub const SymbolKind = enum {
     tag,
     field,
     value,
+    mutable_var,
     function,
     type_var,
 };
@@ -33,12 +34,17 @@ pub fn symbolPrefix(kind: SymbolKind) u8 {
         .tag => 'A',
         .field => 'r',
         .value => 'v',
+        .mutable_var => 'v',
         .function => 'f',
         .type_var => 'a',
     };
 }
 
 pub fn writeSymbolTo(output: *std.ArrayList(u8), allocator: std.mem.Allocator, symbol: Symbol) std.mem.Allocator.Error!void {
+    if (symbol.kind == .mutable_var) {
+        try output.print(allocator, "$v{d}", .{symbol.id});
+        return;
+    }
     try output.print(allocator, "{c}{d}", .{ symbolPrefix(symbol.kind), symbol.id });
 }
 
