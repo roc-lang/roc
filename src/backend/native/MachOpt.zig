@@ -5418,7 +5418,7 @@ fn hoistLoopInvariants(allocator: Allocator, func: *MachIR.Func) Allocator.Error
                         }
                         if (!loop_has_call) {
                             // Mark slot unsafe if any stack-derived pointer is stored as a value to memory
-                            // (before or inside `L`) OR used by ANY instruction inside `L`.
+                            // or passed to a call reaching `L` (which may store it to memory) OR used inside `L`.
                             const stored_val: ?MachIR.VReg = if (inst == .store_mem)
                                 inst.store_mem.value
                             else if (inst == .store_mem_idx)
@@ -5437,8 +5437,9 @@ fn hoistLoopInvariants(allocator: Allocator, func: *MachIR.Func) Allocator.Error
                                     if (sid >= 0) slot_unsafe[@intCast(sid)] = true else @memset(slot_unsafe, true);
                                 }
                             }
-                            if (b_in) {
-                                for (inst.operands().useSlice()) |u| {
+                            const inst_ops = inst.operands();
+                            if (b_in or inst_ops.is_call) {
+                                for (inst_ops.useSlice()) |u| {
                                     if (u.index() < vreg_count and vr_slot[u.index()] != -1) {
                                         const sid = vr_slot[u.index()];
                                         if (sid >= 0) slot_unsafe[@intCast(sid)] = true else @memset(slot_unsafe, true);
@@ -12236,6 +12237,9 @@ fn promoteLoopLocalStackSlots(allocator: Allocator, func: *MachIR.Func) Allocato
                         vr_slot[di] = next;
                         ch = true;
                     }
+                } else if (inst == .load_mem or inst == .load_mem_idx or inst == .load64 or inst == .load_stack or inst == .vload128) {
+                    // Loading from memory yields the stored data, not the address of a stack slot
+                    // (any stack-slot pointer stored into memory is tracked via `slot_addr_stored`).
                 } else {
                     const ops = inst.operands();
                     if (ops.def_count == 0) continue;
@@ -12272,6 +12276,15 @@ fn promoteLoopLocalStackSlots(allocator: Allocator, func: *MachIR.Func) Allocato
                     any_unknown_addr_stored = true;
                 }
             }
+            const ops = inst.operands();
+            if (ops.is_call) {
+                for (ops.useSlice()) |u| {
+                    if (u.index() < vc and vr_slot[u.index()] != -1) {
+                        const sid = vr_slot[u.index()];
+                        if (sid >= 0) slot_addr_stored[@intCast(sid)] = true else any_unknown_addr_stored = true;
+                    }
+                }
+            }
             const stored_val: ?MachIR.VReg = if (inst == .store_mem)
                 inst.store_mem.value
             else if (inst == .store_mem_idx)
@@ -12280,6 +12293,8 @@ fn promoteLoopLocalStackSlots(allocator: Allocator, func: *MachIR.Func) Allocato
                 inst.store64.value
             else if (inst == .store_stack)
                 inst.store_stack.value
+            else if (inst == .vstore128)
+                inst.vstore128.value
             else
                 null;
             if (stored_val) |sv| {
@@ -12367,6 +12382,18 @@ fn promoteLoopLocalStackSlots(allocator: Allocator, func: *MachIR.Func) Allocato
                 }
             }
         }
+        // Also scan any preheader/writeback blocks appended by earlier loop promotions in this pass.
+        for (orig_n..func.blocks.items.len) |pi| {
+            var sbuf: [2]MachIR.BlockId = undefined;
+            for (func.termSuccs(func.blocks.items[pi].term, &sbuf)) |s| {
+                if (s == hdr_bid) {
+                    if (ext_count < ext_preds.len) {
+                        ext_preds[ext_count] = @intCast(pi);
+                        ext_count += 1;
+                    } else overflow_preds = true;
+                }
+            }
+        }
         if (latch_count == 0 or ext_count == 0 or overflow_preds) continue;
 
         @memset(in_loop, false);
@@ -12387,7 +12414,7 @@ fn promoteLoopLocalStackSlots(allocator: Allocator, func: *MachIR.Func) Allocato
         }
         if (bad_loop or loop_count == 0 or !in_loop[hdr_i]) continue;
 
-        // Check calls / jump_table / tail_call inside `L` and find which slots have memory aliases in `L`.
+        // Check calls / tail_call inside `L` and find which slots have memory aliases in `L`.
         // Z3 #301: Allow calls inside non-header cold/slow blocks when a call-free path from `hdr_bid`
         // reaches a back-edge latch (spill-around-cold-call for `List.append`/`List.set` slow paths!).
         @memset(slot_aliased, false);
@@ -12401,7 +12428,7 @@ fn promoteLoopLocalStackSlots(allocator: Allocator, func: *MachIR.Func) Allocato
         for (loop_blocks[0..loop_count]) |lbi| {
             const b = &func.blocks.items[lbi];
             blk_has_call[lbi] = false;
-            if (b.term == .jump_table or b.term == .tail_call) {
+            if (b.term == .tail_call) {
                 bad_loop = true;
                 break;
             }
@@ -12845,6 +12872,18 @@ fn hoistLoopDivZeroChecks(allocator: Allocator, func: *MachIR.Func) Allocator.Er
                             ext_count += 1;
                         } else overflow_preds = true;
                     }
+                }
+            }
+        }
+        // Also scan any preheader/writeback blocks appended by earlier loop promotions in this pass.
+        for (orig_n..func.blocks.items.len) |pi| {
+            var sbuf: [2]MachIR.BlockId = undefined;
+            for (func.termSuccs(func.blocks.items[pi].term, &sbuf)) |s| {
+                if (s == hdr_bid) {
+                    if (ext_count < ext_preds.len) {
+                        ext_preds[ext_count] = @intCast(pi);
+                        ext_count += 1;
+                    } else overflow_preds = true;
                 }
             }
         }

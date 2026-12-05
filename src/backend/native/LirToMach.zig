@@ -108,6 +108,7 @@ pub const Builder = struct {
     hot_reload_code_ref_vr: ?MachIR.VReg = null,
     arena_ptr_vr: ?MachIR.VReg = null,
     arena_mark_slots: []u32 = &.{},
+    call_24b_scratch_slot: ?u32 = null,
     local_to_vreg: collections.DenseMapUnmanaged(LIR.LocalId, MachIR.VReg) = .{},
     local_to_vreg_hi: collections.DenseMapUnmanaged(LIR.LocalId, MachIR.VReg) = .{},
     local_to_stack_slot: collections.DenseMapUnmanaged(LIR.LocalId, u32) = .{},
@@ -3643,7 +3644,20 @@ pub const Builder = struct {
                 return block;
             }
         }
-        const val_ptr = if (self.isAggregateLayout(val_layout))
+        const val_ptr = if (self.isListOrStrLayout(val_layout)) blk_24b: {
+            // Stage 24-byte `RocList`/`RocStr` headers through a reusable scratch slot so the
+            // local's own stack slot never escapes to `call_rc_helper` (still mechanically
+            // emitting the exact explicit LIR RC helper call).
+            const orig_ptr = try self.getOrCreateVReg(value_local);
+            const raw_w = try self.load24BWords(block, orig_ptr);
+            const scratch_off = try self.getOrAlloc24BScratchSlot();
+            try self.func.appendInst(block, .{ .store_stack = .{ .slot_offset = scratch_off, .value = raw_w[0], .kind = .u64 } });
+            try self.func.appendInst(block, .{ .store_stack = .{ .slot_offset = scratch_off + 8, .value = raw_w[1], .kind = .u64 } });
+            try self.func.appendInst(block, .{ .store_stack = .{ .slot_offset = scratch_off + 16, .value = raw_w[2], .kind = .u64 } });
+            const scratch_ptr = self.func.newVReg();
+            try self.func.appendInst(block, .{ .stack_addr = .{ .dst = scratch_ptr, .slot_offset = scratch_off } });
+            break :blk_24b scratch_ptr;
+        } else if (self.isAggregateLayout(val_layout))
             try self.getOrCreateVReg(value_local)
         else blk_tmp: {
             const slot_entry = try self.local_to_stack_slot.getOrPut(self.allocator, value_local);
@@ -3675,6 +3689,63 @@ pub const Builder = struct {
         is_incref: bool,
     ) LowerError!MachIR.BlockId {
         return self.emitRcHelperCallDirect(block, value_local, self.store.rcHelper(rc_ref), atomicity, count, is_incref);
+    }
+
+    fn isListOrStrLayout(self: *const Builder, idx: layout_mod.Idx) bool {
+        if (idx == .str) return true;
+        const lv = self.layouts.getLayout(idx);
+        return lv.tag == .list or lv.tag == .list_of_zst or (lv.tag == .scalar and lv.getScalar().tag == .str);
+    }
+
+    fn load24BWords(self: *Builder, block: MachIR.BlockId, ptr: MachIR.VReg) Allocator.Error![3]MachIR.VReg {
+        const w0 = self.func.newVReg();
+        const w1 = self.func.newVReg();
+        const w2 = self.func.newVReg();
+        try self.func.appendInst(block, .{ .load_mem = .{ .dst = w0, .base = ptr, .offset_bytes = 0, .kind = .u64 } });
+        try self.func.appendInst(block, .{ .load_mem = .{ .dst = w1, .base = ptr, .offset_bytes = 8, .kind = .u64 } });
+        try self.func.appendInst(block, .{ .load_mem = .{ .dst = w2, .base = ptr, .offset_bytes = 16, .kind = .u64 } });
+        return .{ w0, w1, w2 };
+    }
+
+    fn store24BWords(self: *Builder, block: MachIR.BlockId, dst_ptr: MachIR.VReg, w0: MachIR.VReg, w1: MachIR.VReg, w2: MachIR.VReg) Allocator.Error!void {
+        try self.func.appendInst(block, .{ .store_mem = .{ .base = dst_ptr, .offset_bytes = 0, .value = w0, .kind = .u64 } });
+        try self.func.appendInst(block, .{ .store_mem = .{ .base = dst_ptr, .offset_bytes = 8, .value = w1, .kind = .u64 } });
+        try self.func.appendInst(block, .{ .store_mem = .{ .base = dst_ptr, .offset_bytes = 16, .value = w2, .kind = .u64 } });
+    }
+
+    fn getOrAlloc24BScratchSlot(self: *Builder) Allocator.Error!u32 {
+        if (self.call_24b_scratch_slot) |off| return off;
+        const off = try self.func.allocStackSlot(24, 8);
+        self.call_24b_scratch_slot = off;
+        return off;
+    }
+
+    /// Invoke a C-ABI builtin whose first argument is a 24-byte `RocList`/`RocStr`
+    /// out-pointer, staging the call through a reusable 24-byte scratch slot and
+    /// storing the 3 resulting `u64` words into `dst_ptr` so `dst_ptr`'s stack slot
+    /// never escapes (`MachOpt.promoteNonEscapingStackSlots` promotes it to VRegs).
+    fn emitCallBuiltin24BOut(
+        self: *Builder,
+        block: MachIR.BlockId,
+        builtin_fn: BuiltinFn,
+        dst_ptr: MachIR.VReg,
+        rest_args: []const MachIR.VReg,
+    ) LowerError!void {
+        const scratch_off = try self.getOrAlloc24BScratchSlot();
+        const scratch_ptr = self.func.newVReg();
+        try self.func.appendInst(block, .{ .stack_addr = .{ .dst = scratch_ptr, .slot_offset = scratch_off } });
+        var call_args: [16]MachIR.VReg = undefined;
+        if (1 + rest_args.len > call_args.len) return error.UnsupportedStmt;
+        call_args[0] = scratch_ptr;
+        @memcpy(call_args[1 .. 1 + rest_args.len], rest_args);
+        try self.emitCallBuiltin(block, builtin_fn, call_args[0 .. 1 + rest_args.len], &.{});
+        const w0 = self.func.newVReg();
+        const w1 = self.func.newVReg();
+        const w2 = self.func.newVReg();
+        try self.func.appendInst(block, .{ .load_stack = .{ .dst = w0, .slot_offset = scratch_off, .kind = .u64 } });
+        try self.func.appendInst(block, .{ .load_stack = .{ .dst = w1, .slot_offset = scratch_off + 8, .kind = .u64 } });
+        try self.func.appendInst(block, .{ .load_stack = .{ .dst = w2, .slot_offset = scratch_off + 16, .kind = .u64 } });
+        try self.store24BWords(block, dst_ptr, w0, w1, w2);
     }
 
     fn allocOrGetLocalStackSlot(self: *Builder, local: LIR.LocalId) Allocator.Error!u32 {
@@ -4083,6 +4154,15 @@ pub const Builder = struct {
         if (self.direct_dest.contains(src)) return false;
         if (self.ephemeral_alias_locals.contains(src)) return false;
         if (!self.isImmutableLocal(src)) return false;
+        // Never create a multi-slot pointer phi for a 24-byte `RocList`/`RocStr`
+        // non-loop join parameter in a procedure with loops: a 3-word `u64` copy
+        // folds cleanly to `load_stack`/`store_stack` and lets SROA promote
+        // `(ptr, len, cap)` directly into pure virtual registers.
+        if (self.proc_has_loops and self.non_loop_join_params.contains(dst)) {
+            if (self.isListOrStrLayout(self.runtimeLayout(self.store.getLocal(dst).layout_idx))) {
+                return false;
+            }
+        }
         const root = self.preAliasRoot(src);
         if (self.static_data_ro_locals.contains(root)) return true;
         if (self.param_locals.contains(root) and !self.local_written.contains(root)) return true;
@@ -7201,7 +7281,7 @@ pub const Builder = struct {
                                 const arena_ptr = self.arena_ptr_vr orelse return error.UnsupportedStmt;
                                 const al_vr = try self.emitConstI64(block, @intCast(list_abi.elem_alignment));
                                 const sz_vr = try self.emitConstI64(block, @intCast(list_abi.elem_size));
-                                try self.emitCallBuiltin(block, .scoped_arena_list_with_capacity, &.{ dst_ptr, arena_ptr, a0, al_vr, sz_vr }, &.{});
+                                try self.emitCallBuiltin24BOut(block, .scoped_arena_list_with_capacity, dst_ptr, &.{ arena_ptr, a0, al_vr, sz_vr });
                                 current = s.next;
                                 continue;
                             } else if (extra.alloc_storage == .stack_frame) {
@@ -7281,7 +7361,7 @@ pub const Builder = struct {
                                 try self.func.appendInst(alloc_blk, .{ .shl_imm = .{ .dst = cap_res, .lhs = a0, .shift = 1 } });
                                 self.func.setTerm(alloc_blk, .{ .jump = done_blk });
 
-                                const cold_slot = try self.func.allocStackSlot(24, 8);
+                                const cold_slot = try self.getOrAlloc24BScratchSlot();
                                 const cold_ptr = self.func.newVReg();
                                 try self.func.appendInst(cold_blk, .{ .stack_addr = .{ .dst = cold_ptr, .slot_offset = cold_slot } });
                                 const al_vr = try self.emitConstI64(cold_blk, @intCast(list_abi.elem_alignment));
@@ -7303,7 +7383,7 @@ pub const Builder = struct {
                                 const al_vr = try self.emitConstI64(block, @intCast(list_abi.elem_alignment));
                                 const sz_vr = try self.emitConstI64(block, @intCast(list_abi.elem_size));
                                 const rc_vr = try self.emitConstI64(block, if (list_abi.contains_refcounted) 1 else 0);
-                                try self.emitCallBuiltin(block, LowLevelBuiltins.listOp(.list_with_capacity), &.{ dst_ptr, a0, al_vr, sz_vr, rc_vr }, &.{});
+                                try self.emitCallBuiltin24BOut(block, LowLevelBuiltins.listOp(.list_with_capacity), dst_ptr, &.{ a0, al_vr, sz_vr, rc_vr });
                             }
                             current = s.next;
                             continue;
@@ -7340,7 +7420,7 @@ pub const Builder = struct {
                                 const inc_vr = try self.emitRcCallbackAddr(block, .incref, list_abi.elem_layout_idx, list_abi.contains_refcounted);
                                 const dec_vr = try self.emitRcCallbackAddr(block, .decref, list_abi.elem_layout_idx, list_abi.contains_refcounted);
                                 const um_vr = try self.emitConstI64(block, updateModeImm(extra.unique_args));
-                                try self.emitCallBuiltin(block, LowLevelBuiltins.listOp(s.op), &.{ dst_ptr, lw[0], lw[1], lw[2], al_vr, sz_vr, rc_vr, inc_vr, dec_vr, um_vr }, &.{});
+                                try self.emitCallBuiltin24BOut(block, LowLevelBuiltins.listOp(s.op), dst_ptr, &.{ lw[0], lw[1], lw[2], al_vr, sz_vr, rc_vr, inc_vr, dec_vr, um_vr });
                             }
                             current = s.next;
                             continue;
@@ -7358,7 +7438,7 @@ pub const Builder = struct {
                                 const rc_vr = try self.emitConstI64(block, if (list_abi.contains_refcounted) 1 else 0);
                                 const dec_vr = try self.emitRcCallbackAddr(block, .decref, list_abi.elem_layout_idx, list_abi.contains_refcounted);
                                 const um_vr = try self.emitConstI64(block, updateModeImm(extra.unique_args));
-                                try self.emitCallBuiltin(block, LowLevelBuiltins.listOp(.list_clear), &.{ dst_ptr, lw[0], lw[1], lw[2], al_vr, sz_vr, rc_vr, dec_vr, um_vr }, &.{});
+                                try self.emitCallBuiltin24BOut(block, LowLevelBuiltins.listOp(.list_clear), dst_ptr, &.{ lw[0], lw[1], lw[2], al_vr, sz_vr, rc_vr, dec_vr, um_vr });
                             }
                             current = s.next;
                             continue;
@@ -7495,10 +7575,10 @@ pub const Builder = struct {
                         } else if (s.op == .str_with_capacity) {
                             const dst_ptr = try self.getOrCreateAggregateSlot(block, s.target);
                             switch (extra.alloc_storage) {
-                                .heap => try self.emitCallBuiltin(block, LowLevelBuiltins.strOp(.str_with_capacity), &.{ dst_ptr, a0 }, &.{}),
+                                .heap => try self.emitCallBuiltin24BOut(block, LowLevelBuiltins.strOp(.str_with_capacity), dst_ptr, &.{a0}),
                                 .scoped_arena => {
                                     const arena_ptr = self.arena_ptr_vr orelse return error.UnsupportedStmt;
-                                    try self.emitCallBuiltin(block, .scoped_arena_str_with_capacity, &.{ dst_ptr, arena_ptr, a0 }, &.{});
+                                    try self.emitCallBuiltin24BOut(block, .scoped_arena_str_with_capacity, dst_ptr, &.{ arena_ptr, a0 });
                                 },
                                 .stack_frame => unreachable, // ArenaLower.verifyLowered rejects stack_frame on str_with_capacity
                             }
@@ -7507,7 +7587,7 @@ pub const Builder = struct {
                         } else if (s.op == .str_to_utf8) {
                             const dst_ptr = try self.getOrCreateAggregateSlot(block, s.target);
                             const sw = try self.loadStrWords(block, a0);
-                            try self.emitCallBuiltin(block, LowLevelBuiltins.strOp(.str_to_utf8), &.{ dst_ptr, sw[0], sw[1], sw[2] }, &.{});
+                            try self.emitCallBuiltin24BOut(block, LowLevelBuiltins.strOp(.str_to_utf8), dst_ptr, &.{ sw[0], sw[1], sw[2] });
                             current = s.next;
                             continue;
                         } else if (s.op == .str_from_utf8_validated or
@@ -7519,7 +7599,7 @@ pub const Builder = struct {
                         {
                             const dst_ptr = try self.getOrCreateAggregateSlot(block, s.target);
                             const lw = try self.loadListWords(block, a0);
-                            try self.emitCallBuiltin(block, LowLevelBuiltins.strOp(s.op), &.{ dst_ptr, lw[0], lw[1], lw[2] }, &.{});
+                            try self.emitCallBuiltin24BOut(block, LowLevelBuiltins.strOp(s.op), dst_ptr, &.{ lw[0], lw[1], lw[2] });
                             current = s.next;
                             continue;
                         } else if (s.op == .str_trim or
@@ -7532,7 +7612,7 @@ pub const Builder = struct {
                             const dst_ptr = try self.getOrCreateAggregateSlot(block, s.target);
                             const sw = try self.loadStrWords(block, a0);
                             const um = try self.emitConstI64(block, updateModeImm(extra.unique_args));
-                            try self.emitCallBuiltin(block, LowLevelBuiltins.strOp(s.op), &.{ dst_ptr, sw[0], sw[1], sw[2], um }, &.{});
+                            try self.emitCallBuiltin24BOut(block, LowLevelBuiltins.strOp(s.op), dst_ptr, &.{ sw[0], sw[1], sw[2], um });
                             current = s.next;
                             continue;
                         } else if (s.op == .list_len) {
@@ -7731,13 +7811,13 @@ pub const Builder = struct {
                             const hi = try self.getOrCreateVRegHi(a0_local);
                             const w_vr = try self.emitConstI64(block, @intCast(self.layoutByteSize(a0_layout)));
                             const s_vr = try self.emitConstI64(block, if (signed) 1 else 0);
-                            try self.emitCallBuiltin(block, LowLevelBuiltins.numToStr(.int), &.{ dst_ptr, a0, hi, w_vr, s_vr }, &.{});
+                            try self.emitCallBuiltin24BOut(block, LowLevelBuiltins.numToStr(.int), dst_ptr, &.{ a0, hi, w_vr, s_vr });
                             current = s.next;
                             continue;
                         } else if (s.op == .dec_to_str) {
                             const dst_ptr = try self.getOrCreateAggregateSlot(block, s.target);
                             const a0_hi = try self.getOrCreateVRegHi(a0_local);
-                            try self.emitCallBuiltin(block, LowLevelBuiltins.numToStr(.dec), &.{ dst_ptr, a0, a0_hi }, &.{});
+                            try self.emitCallBuiltin24BOut(block, LowLevelBuiltins.numToStr(.dec), dst_ptr, &.{ a0, a0_hi });
                             current = s.next;
                             continue;
                         } else if (s.op == .f32_to_str or s.op == .f64_to_str) {
@@ -7746,7 +7826,7 @@ pub const Builder = struct {
                             const bits_vr = self.func.newVReg();
                             try self.func.appendInst(block, .{ .float_to_bits = .{ .dst = bits_vr, .src = a0, .is_f32 = is_f32 } });
                             const f_vr = try self.emitConstI64(block, if (is_f32) 1 else 0);
-                            try self.emitCallBuiltin(block, LowLevelBuiltins.numToStr(.float), &.{ dst_ptr, bits_vr, f_vr }, &.{});
+                            try self.emitCallBuiltin24BOut(block, LowLevelBuiltins.numToStr(.float), dst_ptr, &.{ bits_vr, f_vr });
                             current = s.next;
                             continue;
                         } else if (s.op == .u8_to_dec or s.op == .u16_to_dec or s.op == .u32_to_dec or s.op == .u64_to_dec) {
@@ -8270,14 +8350,14 @@ pub const Builder = struct {
                                     const um_vr = try self.emitConstI64(slow_blk, @backingInt(builtins.utils.UpdateMode.Immutable));
                                     // Write the slow-path `list_set` result into a dedicated call scratch slot so `dst_ptr`
                                     // does not escape, and preserve exact input length `lw[1]` (Z3 #341 invariant of `List.set`).
-                                    const call_out_off = try self.func.allocStackSlot(24, 8);
+                                    const call_out_off = try self.getOrAlloc24BScratchSlot();
                                     const call_out_ptr = self.func.newVReg();
                                     try self.func.appendInst(slow_blk, .{ .stack_addr = .{ .dst = call_out_ptr, .slot_offset = call_out_off } });
                                     try self.emitCallBuiltin(slow_blk, LowLevelBuiltins.listOp(.list_set), &.{ call_out_ptr, lw[0], lw[1], lw[2], al_vr, idx_vr, elem_ptr, sz_vr, rc_flag, null_cb, null_cb, um_vr }, &.{});
                                     const new_ptr = self.func.newVReg();
                                     const new_cap = self.func.newVReg();
-                                    try self.func.appendInst(slow_blk, .{ .load_mem = .{ .dst = new_ptr, .base = call_out_ptr, .offset_bytes = 0, .kind = .u64 } });
-                                    try self.func.appendInst(slow_blk, .{ .load_mem = .{ .dst = new_cap, .base = call_out_ptr, .offset_bytes = 16, .kind = .u64 } });
+                                    try self.func.appendInst(slow_blk, .{ .load_stack = .{ .dst = new_ptr, .slot_offset = call_out_off, .kind = .u64 } });
+                                    try self.func.appendInst(slow_blk, .{ .load_stack = .{ .dst = new_cap, .slot_offset = call_out_off + 16, .kind = .u64 } });
                                     try self.emitStoreListWords(slow_blk, dst_ptr, new_ptr, lw[1], new_cap);
                                     self.func.setTerm(slow_blk, .{ .jump = done_blk });
 
@@ -8299,7 +8379,7 @@ pub const Builder = struct {
                                 else
                                     updateModeImm(extra.unique_args);
                                 const um_vr = try self.emitConstI64(block, um_val);
-                                try self.emitCallBuiltin(block, LowLevelBuiltins.listOp(.list_set), &.{ dst_ptr, lw[0], lw[1], lw[2], al_vr, idx_vr, elem_ptr, sz_vr, rc_vr, inc_vr, dec_vr, um_vr }, &.{});
+                                try self.emitCallBuiltin24BOut(block, LowLevelBuiltins.listOp(.list_set), dst_ptr, &.{ lw[0], lw[1], lw[2], al_vr, idx_vr, elem_ptr, sz_vr, rc_vr, inc_vr, dec_vr, um_vr });
                             }
                             current = s.next;
                             continue;
@@ -8382,7 +8462,7 @@ pub const Builder = struct {
                                     const inc_vr = try self.emitRcCallbackAddr(slow_blk, .incref, list_abi.elem_layout_idx, list_abi.contains_refcounted);
                                     const dec_vr = try self.emitRcCallbackAddr(slow_blk, .decref, list_abi.elem_layout_idx, list_abi.contains_refcounted);
                                     const um_vr = try self.emitConstI64(slow_blk, @backingInt(builtins.utils.UpdateMode.Immutable));
-                                    try self.emitCallBuiltin(slow_blk, LowLevelBuiltins.listOp(.list_swap), &.{ dst_ptr, lw[0], lw[1], lw[2], al_vr, sz_vr, i1_vr, i2_vr, rc_flag, inc_vr, dec_vr, um_vr }, &.{});
+                                    try self.emitCallBuiltin24BOut(slow_blk, LowLevelBuiltins.listOp(.list_swap), dst_ptr, &.{ lw[0], lw[1], lw[2], al_vr, sz_vr, i1_vr, i2_vr, rc_flag, inc_vr, dec_vr, um_vr });
                                     self.func.setTerm(slow_blk, .{ .jump = done_blk });
                                 }
 
@@ -8406,7 +8486,7 @@ pub const Builder = struct {
                                 const inc_vr = try self.emitRcCallbackAddr(block, .incref, list_abi.elem_layout_idx, list_abi.contains_refcounted);
                                 const dec_vr = try self.emitRcCallbackAddr(block, .decref, list_abi.elem_layout_idx, list_abi.contains_refcounted);
                                 const um_vr = try self.emitConstI64(block, updateModeImm(extra.unique_args));
-                                try self.emitCallBuiltin(block, LowLevelBuiltins.listOp(.list_swap), &.{ dst_ptr, lw[0], lw[1], lw[2], al_vr, sz_vr, i1_vr, i2_vr, rc_vr, inc_vr, dec_vr, um_vr }, &.{});
+                                try self.emitCallBuiltin24BOut(block, LowLevelBuiltins.listOp(.list_swap), dst_ptr, &.{ lw[0], lw[1], lw[2], al_vr, sz_vr, i1_vr, i2_vr, rc_vr, inc_vr, dec_vr, um_vr });
                             }
                             current = s.next;
                             continue;
@@ -8425,12 +8505,12 @@ pub const Builder = struct {
                                 const rc_vr = try self.emitConstI64(block, if (list_abi.contains_refcounted) 1 else 0);
                                 const inc_vr = try self.emitRcCallbackAddr(block, .incref, list_abi.elem_layout_idx, list_abi.contains_refcounted);
                                 if (s.op == .list_append_range_within_unsafe) {
-                                    try self.emitCallBuiltin(block, LowLevelBuiltins.listOp(.list_append_range_within_unsafe), &.{ dst_ptr, lw[0], lw[1], lw[2], start_vr, count_vr, sz_vr, rc_vr, inc_vr }, &.{});
+                                    try self.emitCallBuiltin24BOut(block, LowLevelBuiltins.listOp(.list_append_range_within_unsafe), dst_ptr, &.{ lw[0], lw[1], lw[2], start_vr, count_vr, sz_vr, rc_vr, inc_vr });
                                 } else {
                                     const al_vr = try self.emitConstI64(block, @intCast(list_abi.elem_alignment));
                                     const dec_vr = try self.emitRcCallbackAddr(block, .decref, list_abi.elem_layout_idx, list_abi.contains_refcounted);
                                     const um_vr = try self.emitConstI64(block, updateModeImm(extra.unique_args));
-                                    try self.emitCallBuiltin(block, LowLevelBuiltins.listOp(.list_append_range_within), &.{ dst_ptr, lw[0], lw[1], lw[2], start_vr, count_vr, al_vr, sz_vr, rc_vr, inc_vr, dec_vr, um_vr }, &.{});
+                                    try self.emitCallBuiltin24BOut(block, LowLevelBuiltins.listOp(.list_append_range_within), dst_ptr, &.{ lw[0], lw[1], lw[2], start_vr, count_vr, al_vr, sz_vr, rc_vr, inc_vr, dec_vr, um_vr });
                                 }
                             }
                             current = s.next;
@@ -8443,7 +8523,7 @@ pub const Builder = struct {
                             const lw = try self.loadListWords(block, list_ptr);
                             const al_vr = try self.emitConstI64(block, 1);
                             const um_vr = try self.emitConstI64(block, if (s.op == .list_append_le_bytes_unsafe or (extra.unique_args & 1) != 0) 1 else 0);
-                            try self.emitCallBuiltin(block, LowLevelBuiltins.listOp(.list_append_le_bytes), &.{ dst_ptr, lw[0], lw[1], lw[2], val_vr, count_vr, al_vr, um_vr }, &.{});
+                            try self.emitCallBuiltin24BOut(block, LowLevelBuiltins.listOp(.list_append_le_bytes), dst_ptr, &.{ lw[0], lw[1], lw[2], val_vr, count_vr, al_vr, um_vr });
                             current = s.next;
                             continue;
                         }
@@ -8467,7 +8547,7 @@ pub const Builder = struct {
                                 const rc_vr = try self.emitConstI64(block, if (list_abi.contains_refcounted) 1 else 0);
                                 const inc_vr = try self.emitRcCallbackAddr(block, .incref, list_abi.elem_layout_idx, list_abi.contains_refcounted);
                                 const dec_vr = try self.emitRcCallbackAddr(block, .decref, list_abi.elem_layout_idx, list_abi.contains_refcounted);
-                                try self.emitCallBuiltin(block, LowLevelBuiltins.listOp(.list_copy_range_within), &.{ dst_ptr, lw[0], lw[1], lw[2], dest_idx, src_idx, count_vr, al_vr, sz_vr, rc_vr, inc_vr, dec_vr }, &.{});
+                                try self.emitCallBuiltin24BOut(block, LowLevelBuiltins.listOp(.list_copy_range_within), dst_ptr, &.{ lw[0], lw[1], lw[2], dest_idx, src_idx, count_vr, al_vr, sz_vr, rc_vr, inc_vr, dec_vr });
                             }
                             current = s.next;
                             continue;
@@ -8490,7 +8570,7 @@ pub const Builder = struct {
                                 const inc_vr = try self.emitRcCallbackAddr(block, .incref, list_abi.elem_layout_idx, list_abi.contains_refcounted);
                                 const dec_vr = try self.emitRcCallbackAddr(block, .decref, list_abi.elem_layout_idx, list_abi.contains_refcounted);
                                 const um_vr = try self.emitConstI64(block, updateModeImm(extra.unique_args));
-                                try self.emitCallBuiltin(block, LowLevelBuiltins.listOp(.list_append_sublist), &.{ dst_ptr, lw[0], lw[1], lw[2], sw[0], sw[1], sw[2], start_vr, len_vr, al_vr, sz_vr, rc_vr, inc_vr, dec_vr, um_vr }, &.{});
+                                try self.emitCallBuiltin24BOut(block, LowLevelBuiltins.listOp(.list_append_sublist), dst_ptr, &.{ lw[0], lw[1], lw[2], sw[0], sw[1], sw[2], start_vr, len_vr, al_vr, sz_vr, rc_vr, inc_vr, dec_vr, um_vr });
                             }
                             current = s.next;
                             continue;
@@ -8709,14 +8789,14 @@ pub const Builder = struct {
                     } else if (s.op == .str_repeat) {
                         const dst_ptr = try self.getOrCreateAggregateSlot(block, s.target);
                         const sw = try self.loadStrWords(block, lhs);
-                        try self.emitCallBuiltin(block, LowLevelBuiltins.strOp(.str_repeat), &.{ dst_ptr, sw[0], sw[1], sw[2], rhs }, &.{});
+                        try self.emitCallBuiltin24BOut(block, LowLevelBuiltins.strOp(.str_repeat), dst_ptr, &.{ sw[0], sw[1], sw[2], rhs });
                         current = s.next;
                         continue;
                     } else if (s.op == .str_reserve) {
                         const dst_ptr = try self.getOrCreateAggregateSlot(block, s.target);
                         const sw = try self.loadStrWords(block, lhs);
                         const um = try self.emitConstI64(block, updateModeImm(extra.unique_args));
-                        try self.emitCallBuiltin(block, LowLevelBuiltins.strOp(.str_reserve), &.{ dst_ptr, sw[0], sw[1], sw[2], rhs, um }, &.{});
+                        try self.emitCallBuiltin24BOut(block, LowLevelBuiltins.strOp(.str_reserve), dst_ptr, &.{ sw[0], sw[1], sw[2], rhs, um });
                         current = s.next;
                         continue;
                     } else if (s.op == .str_drop_prefix or s.op == .str_drop_suffix) {
@@ -8727,14 +8807,14 @@ pub const Builder = struct {
                         const dst_ptr = try self.getOrCreateAggregateSlot(block, s.target);
                         const aw = try self.loadStrWords(block, lhs);
                         const bw = try self.loadStrWords(block, rhs);
-                        try self.emitCallBuiltin(block, LowLevelBuiltins.strOp(s.op), &.{ dst_ptr, aw[0], aw[1], aw[2], bw[0], bw[1], bw[2] }, &.{});
+                        try self.emitCallBuiltin24BOut(block, LowLevelBuiltins.strOp(s.op), dst_ptr, &.{ aw[0], aw[1], aw[2], bw[0], bw[1], bw[2] });
                         current = s.next;
                         continue;
                     } else if (s.op == .str_join_with) {
                         const dst_ptr = try self.getOrCreateAggregateSlot(block, s.target);
                         const lw = try self.loadListWords(block, lhs);
                         const sw = try self.loadStrWords(block, rhs);
-                        try self.emitCallBuiltin(block, LowLevelBuiltins.strOp(.str_join_with), &.{ dst_ptr, lw[0], lw[1], lw[2], sw[0], sw[1], sw[2] }, &.{});
+                        try self.emitCallBuiltin24BOut(block, LowLevelBuiltins.strOp(.str_join_with), dst_ptr, &.{ lw[0], lw[1], lw[2], sw[0], sw[1], sw[2] });
                         current = s.next;
                         continue;
                     } else if (s.op == .str_concat or s.op == .str_append) {
@@ -8742,7 +8822,7 @@ pub const Builder = struct {
                         const aw = try self.loadStrWords(block, lhs);
                         const bw = try self.loadStrWords(block, rhs);
                         const um = try self.emitConstI64(block, updateModeImm(extra.unique_args));
-                        try self.emitCallBuiltin(block, LowLevelBuiltins.strOp(s.op), &.{ dst_ptr, aw[0], aw[1], aw[2], bw[0], bw[1], bw[2], um }, &.{});
+                        try self.emitCallBuiltin24BOut(block, LowLevelBuiltins.strOp(s.op), dst_ptr, &.{ aw[0], aw[1], aw[2], bw[0], bw[1], bw[2], um });
                         current = s.next;
                         continue;
                     } else if (s.op == .hasher_write_bool or s.op == .hasher_write_u8 or s.op == .hasher_write_u16 or
@@ -8841,7 +8921,7 @@ pub const Builder = struct {
                             const inc_vr = try self.emitRcCallbackAddr(block, .incref, list_abi.elem_layout_idx, list_abi.contains_refcounted);
                             const dec_vr = try self.emitRcCallbackAddr(block, .decref, list_abi.elem_layout_idx, list_abi.contains_refcounted);
                             const um_vr = try self.emitConstI64(block, updateModeImm(extra.unique_args));
-                            try self.emitCallBuiltin(block, LowLevelBuiltins.listOp(.list_prepend), &.{ dst_ptr, lw[0], lw[1], lw[2], al_vr, elem_ptr, sz_vr, rc_vr, inc_vr, dec_vr, um_vr }, &.{});
+                            try self.emitCallBuiltin24BOut(block, LowLevelBuiltins.listOp(.list_prepend), dst_ptr, &.{ lw[0], lw[1], lw[2], al_vr, elem_ptr, sz_vr, rc_vr, inc_vr, dec_vr, um_vr });
                         }
                         current = s.next;
                         continue;
@@ -8907,7 +8987,7 @@ pub const Builder = struct {
                             const inc_vr = try self.emitRcCallbackAddr(slow_blk, .incref, list_abi.elem_layout_idx, list_abi.contains_refcounted);
                             const dec_vr = try self.emitRcCallbackAddr(slow_blk, .decref, list_abi.elem_layout_idx, list_abi.contains_refcounted);
                             const um_vr = try self.emitConstI64(slow_blk, updateModeImm(extra.unique_args));
-                            try self.emitCallBuiltin(slow_blk, LowLevelBuiltins.listOp(s.op), &.{ dst_ptr, lw[0], lw[1], lw[2], al_vr, rhs, sz_vr, rc_vr, inc_vr, dec_vr, um_vr }, &.{});
+                            try self.emitCallBuiltin24BOut(slow_blk, LowLevelBuiltins.listOp(s.op), dst_ptr, &.{ lw[0], lw[1], lw[2], al_vr, rhs, sz_vr, rc_vr, inc_vr, dec_vr, um_vr });
                             self.func.setTerm(slow_blk, .{ .jump = done_blk });
 
                             block = done_blk;
@@ -8935,7 +9015,7 @@ pub const Builder = struct {
                             const inc_vr = try self.emitRcCallbackAddr(block, .incref, list_abi.elem_layout_idx, list_abi.contains_refcounted);
                             const dec_vr = try self.emitRcCallbackAddr(block, .decref, list_abi.elem_layout_idx, list_abi.contains_refcounted);
                             const um_vr = try self.emitConstI64(block, updateModeImm(extra.unique_args));
-                            try self.emitCallBuiltin(block, LowLevelBuiltins.listOp(.list_drop_at), &.{ dst_ptr, lw[0], lw[1], lw[2], al_vr, sz_vr, rhs, rc_vr, inc_vr, dec_vr, um_vr }, &.{});
+                            try self.emitCallBuiltin24BOut(block, LowLevelBuiltins.listOp(.list_drop_at), dst_ptr, &.{ lw[0], lw[1], lw[2], al_vr, sz_vr, rhs, rc_vr, inc_vr, dec_vr, um_vr });
                         }
                         current = s.next;
                         continue;
@@ -8956,7 +9036,7 @@ pub const Builder = struct {
                             const inc_vr = try self.emitRcCallbackAddr(block, .incref, list_abi.elem_layout_idx, list_abi.contains_refcounted);
                             const dec_vr = try self.emitRcCallbackAddr(block, .decref, list_abi.elem_layout_idx, list_abi.contains_refcounted);
                             const um_vr = try self.emitConstI64(block, @intCast(extra.unique_args & 0b11));
-                            try self.emitCallBuiltin(block, LowLevelBuiltins.listOp(.list_concat), &.{ dst_ptr, aw[0], aw[1], aw[2], bw[0], bw[1], bw[2], al_vr, sz_vr, rc_vr, inc_vr, dec_vr, um_vr }, &.{});
+                            try self.emitCallBuiltin24BOut(block, LowLevelBuiltins.listOp(.list_concat), dst_ptr, &.{ aw[0], aw[1], aw[2], bw[0], bw[1], bw[2], al_vr, sz_vr, rc_vr, inc_vr, dec_vr, um_vr });
                         }
                         current = s.next;
                         continue;
@@ -8990,12 +9070,12 @@ pub const Builder = struct {
                             const sz_vr = try self.emitConstI64(block, @intCast(list_abi.elem_size));
                             const rc_vr = try self.emitConstI64(block, if (list_abi.contains_refcounted) 1 else 0);
                             if (s.op == .list_sublist_borrowed) {
-                                try self.emitCallBuiltin(block, LowLevelBuiltins.listOp(.list_sublist_borrowed), &.{ dst_ptr, lw[0], lw[1], lw[2], sz_vr, start_vr, len_vr, rc_vr }, &.{});
+                                try self.emitCallBuiltin24BOut(block, LowLevelBuiltins.listOp(.list_sublist_borrowed), dst_ptr, &.{ lw[0], lw[1], lw[2], sz_vr, start_vr, len_vr, rc_vr });
                             } else {
                                 const al_vr = try self.emitConstI64(block, @intCast(list_abi.elem_alignment));
                                 const dec_vr = try self.emitRcCallbackAddr(block, .decref, list_abi.elem_layout_idx, list_abi.contains_refcounted);
                                 const um_vr = try self.emitConstI64(block, updateModeImm(extra.unique_args));
-                                try self.emitCallBuiltin(block, LowLevelBuiltins.listOp(.list_sublist), &.{ dst_ptr, lw[0], lw[1], lw[2], al_vr, sz_vr, start_vr, len_vr, rc_vr, dec_vr, um_vr }, &.{});
+                                try self.emitCallBuiltin24BOut(block, LowLevelBuiltins.listOp(.list_sublist), dst_ptr, &.{ lw[0], lw[1], lw[2], al_vr, sz_vr, start_vr, len_vr, rc_vr, dec_vr, um_vr });
                             }
                         }
                         current = s.next;

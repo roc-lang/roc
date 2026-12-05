@@ -7486,6 +7486,186 @@ test "Stage 2B.1c: multi-affine hoistLoopBoundsChecks and store-free load_stack 
     }
 }
 
+test "24-byte RocList header SROA: jump_table loop promotion with writeback on exit" {
+    const allocator = std.testing.allocator;
+
+    // Model `bytecode_vm`: a `.jump_table` loop reading/writing an escaped stack slot
+    // (whose address is read after the loop in `exit_blk`, defeating global SROA so
+    // `promoteLoopLocalStackSlots` must promote it inside the `.jump_table` loop and
+    // emit writeback on the `.jump_table` exit edge).
+    var func = MachIR.Func.init(allocator, .c_abi);
+    defer func.deinit();
+
+    const p_ops = func.newVReg();
+    const p_init = func.newVReg();
+    try func.params.appendSlice(allocator, &.{ p_ops, p_init });
+
+    const entry = try func.newBlock(false);
+    const hdr = try func.newBlock(false);
+    const op0 = try func.newBlock(false);
+    const op1 = try func.newBlock(false);
+    const exit_blk = try func.newBlock(false);
+
+    const slot = try func.allocStackSlot(24, 8);
+    const pc = func.newVReg();
+    const zero = func.newVReg();
+    try func.appendInst(entry, .{ .store_stack = .{ .slot_offset = slot, .value = p_init, .kind = .u64 } });
+    try func.appendInst(entry, .{ .const_i64 = .{ .dst = zero, .value = 0 } });
+    try func.appendInst(entry, .{ .store_stack = .{ .slot_offset = slot + 8, .value = zero, .kind = .u64 } });
+    try func.appendInst(entry, .{ .const_i64 = .{ .dst = pc, .value = 0 } });
+    func.setTerm(entry, .{ .jump = hdr });
+
+    const opcode = func.newVReg();
+    try func.appendInst(hdr, .{ .load_mem_idx = .{ .dst = opcode, .base = p_ops, .index = pc, .scale = 3, .kind = .u64 } });
+    const jt_targets = [_]MachIR.BlockId{ op0, op1 };
+    const jt_start = try func.addJumpTable(&jt_targets, exit_blk);
+    func.setTerm(hdr, .{ .jump_table = .{
+        .lhs = opcode,
+        .min_val = 0,
+        .targets_start = jt_start,
+        .targets_len = jt_targets.len,
+        .default_block = exit_blk,
+    } });
+
+    // op 0: slot[0] += 10; slot[8] += 1; pc += 1
+    const v0 = func.newVReg();
+    const v0_n = func.newVReg();
+    const c0 = func.newVReg();
+    const c0_n = func.newVReg();
+    const pc0 = func.newVReg();
+    try func.appendInst(op0, .{ .load_stack = .{ .dst = v0, .slot_offset = slot, .kind = .u64 } });
+    try func.appendInst(op0, .{ .add_imm = .{ .dst = v0_n, .lhs = v0, .imm = 10 } });
+    try func.appendInst(op0, .{ .store_stack = .{ .slot_offset = slot, .value = v0_n, .kind = .u64 } });
+    try func.appendInst(op0, .{ .load_stack = .{ .dst = c0, .slot_offset = slot + 8, .kind = .u64 } });
+    try func.appendInst(op0, .{ .add_imm = .{ .dst = c0_n, .lhs = c0, .imm = 1 } });
+    try func.appendInst(op0, .{ .store_stack = .{ .slot_offset = slot + 8, .value = c0_n, .kind = .u64 } });
+    try func.appendInst(op0, .{ .add_imm = .{ .dst = pc0, .lhs = pc, .imm = 1 } });
+    try func.appendInst(op0, .{ .mov = .{ .dst = pc, .src = pc0 } });
+    func.setTerm(op0, .{ .jump = hdr });
+
+    // op 1: slot[0] *= 3; slot[8] += 1; pc += 1
+    const v1 = func.newVReg();
+    const three = func.newVReg();
+    const v1_n = func.newVReg();
+    const c1 = func.newVReg();
+    const c1_n = func.newVReg();
+    const pc1 = func.newVReg();
+    try func.appendInst(op1, .{ .load_stack = .{ .dst = v1, .slot_offset = slot, .kind = .u64 } });
+    try func.appendInst(op1, .{ .const_i64 = .{ .dst = three, .value = 3 } });
+    try func.appendInst(op1, .{ .mul_wrap = .{ .dst = v1_n, .lhs = v1, .rhs = three } });
+    try func.appendInst(op1, .{ .store_stack = .{ .slot_offset = slot, .value = v1_n, .kind = .u64 } });
+    try func.appendInst(op1, .{ .load_stack = .{ .dst = c1, .slot_offset = slot + 8, .kind = .u64 } });
+    try func.appendInst(op1, .{ .add_imm = .{ .dst = c1_n, .lhs = c1, .imm = 1 } });
+    try func.appendInst(op1, .{ .store_stack = .{ .slot_offset = slot + 8, .value = c1_n, .kind = .u64 } });
+    try func.appendInst(op1, .{ .add_imm = .{ .dst = pc1, .lhs = pc, .imm = 1 } });
+    try func.appendInst(op1, .{ .mov = .{ .dst = pc, .src = pc1 } });
+    func.setTerm(op1, .{ .jump = hdr });
+
+    // Exit reads `slot` via an opaque shifted `stack_addr` so global SROA cannot promote it,
+    // forcing `promoteLoopLocalStackSlots` to promote inside the `.jump_table` loop and write back.
+    const sa = func.newVReg();
+    const out0 = func.newVReg();
+    const out1 = func.newVReg();
+    const total = func.newVReg();
+    try func.appendInst(exit_blk, .{ .stack_addr = .{ .dst = sa, .slot_offset = slot } });
+    try func.appendInst(exit_blk, .{ .load_mem_idx = .{ .dst = out0, .base = sa, .index = zero, .scale = 3, .kind = .u64 } });
+    try func.appendInst(exit_blk, .{ .load_stack = .{ .dst = out1, .slot_offset = slot + 8, .kind = .u64 } });
+    try func.appendInst(exit_blk, .{ .add_wrap = .{ .dst = total, .lhs = out0, .rhs = out1 } });
+    func.setTerm(exit_blk, .{ .ret = .{ .values = .{ total, .none, .none }, .count = 1 } });
+
+    try MachOpt.optimize(allocator, &func);
+
+    // Every block in the `.jump_table` loop (`op0`, `op1`) must have ZERO `load_stack`/`store_stack`.
+    for ([_]MachIR.BlockId{ op0, op1 }) |bid| {
+        for (func.blocks.items[bid.index()].insts.items) |inst| {
+            try std.testing.expect(inst != .load_stack);
+            try std.testing.expect(inst != .store_stack);
+        }
+    }
+
+    var sched = try Schedule.orderBlocks(allocator, &func);
+    defer sched.deinit(allocator);
+    for ([_]MachIR.NativeIsa{ .aarch64, .aarch64_windows, .x86_64, .x86_64_windows }) |isa| {
+        var plan = try RegAlloc.allocate(allocator, isa, &func, sched.block_order);
+        defer plan.deinit();
+        try RegAllocCertify.certify(isa, &func, &plan);
+        var compiled = try EmitPipeline.compileMachFuncWithOptions(allocator, isa, &func, .{ .run_mach_opt = false });
+        defer compiled.deinit();
+        try std.testing.expect(compiled.code.len > 0);
+    }
+
+    if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag != .freestanding) {
+        var compiled = try EmitPipeline.compileMachFuncWithOptions(allocator, .aarch64, &func, .{ .run_mach_opt = false });
+        defer compiled.deinit();
+        var exec_mem = try dev.ExecutableMemory.init(compiled.code);
+        defer exec_mem.deinit();
+        const FnPtr = *const fn ([*]const u64, u64) callconv(.c) u64;
+        const vmFn: FnPtr = @ptrCast(@alignCast(exec_mem.entryPtr()));
+        // init=5: op0(+10)=15, op1(*3)=45, op0(+10)=55, op1(*3)=165, halt(2); count=4 -> 165 + 4 = 169
+        const prog = [_]u64{ 0, 1, 0, 1, 2 };
+        try std.testing.expectEqual(@as(u64, 169), vmFn(&prog, 5));
+        // Immediate halt: init=42, count=0 -> 42
+        const halt_now = [_]u64{2};
+        try std.testing.expectEqual(@as(u64, 42), vmFn(&halt_now, 42));
+    }
+
+    // Regression: a stack slot whose address is passed to a call before a call-free loop
+    // (where the callee may have stored `&slot` into memory) MUST NOT be promoted by
+    // `promoteLoopLocalStackSlots` when the loop loads a pointer from memory and stores through it.
+    {
+        var f_esc = MachIR.Func.init(allocator, .c_abi);
+        defer f_esc.deinit();
+        const n_p = f_esc.newVReg();
+        try f_esc.params.append(allocator, n_p);
+
+        const b_ent = try f_esc.newBlock(false);
+        const b_loop = try f_esc.newBlock(false);
+        const b_ex = try f_esc.newBlock(false);
+
+        const s_a = try f_esc.allocStackSlot(16, 8);
+        const p_sa = f_esc.newVReg();
+        const iv = f_esc.newVReg();
+        const acc = f_esc.newVReg();
+        try f_esc.appendInst(b_ent, .{ .stack_addr = .{ .dst = p_sa, .slot_offset = s_a } });
+        try f_esc.appendInst(b_ent, .{ .call_direct = .{
+            .target_symbol_id = 77,
+            .is_internal_roc_abi = true,
+            .arg_count = 1,
+            .args = .{ p_sa, .none, .none, .none, .none, .none, .none, .none },
+            .ret_count = 0,
+        } });
+        try f_esc.appendInst(b_ent, .{ .const_i64 = .{ .dst = iv, .value = 0 } });
+        try f_esc.appendInst(b_ent, .{ .const_i64 = .{ .dst = acc, .value = 0 } });
+        f_esc.setTerm(b_ent, .{ .branch_cmp = .{ .cond = .lt_u, .lhs = iv, .rhs = n_p, .if_true = b_loop, .if_false = b_ex } });
+
+        const cur_v = f_esc.newVReg();
+        const q_ptr = f_esc.newVReg();
+        const next_v = f_esc.newVReg();
+        const next_acc = f_esc.newVReg();
+        const next_iv = f_esc.newVReg();
+        try f_esc.appendInst(b_loop, .{ .load_stack = .{ .dst = cur_v, .slot_offset = s_a + 8, .kind = .u64 } });
+        try f_esc.appendInst(b_loop, .{ .add_wrap = .{ .dst = next_acc, .lhs = acc, .rhs = cur_v } });
+        try f_esc.appendInst(b_loop, .{ .mov = .{ .dst = acc, .src = next_acc } });
+        try f_esc.appendInst(b_loop, .{ .load_mem = .{ .dst = q_ptr, .base = p_sa, .offset_bytes = 0, .kind = .u64 } });
+        try f_esc.appendInst(b_loop, .{ .add_imm = .{ .dst = next_v, .lhs = cur_v, .imm = 1 } });
+        try f_esc.appendInst(b_loop, .{ .store_mem = .{ .base = q_ptr, .offset_bytes = 8, .value = next_v, .kind = .u64 } });
+        try f_esc.appendInst(b_loop, .{ .add_imm = .{ .dst = next_iv, .lhs = iv, .imm = 1 } });
+        try f_esc.appendInst(b_loop, .{ .mov = .{ .dst = iv, .src = next_iv } });
+        f_esc.setTerm(b_loop, .{ .branch_cmp = .{ .cond = .lt_u, .lhs = iv, .rhs = n_p, .if_true = b_loop, .if_false = b_ex } });
+
+        f_esc.setTerm(b_ex, .{ .ret = .{ .values = .{ acc, .none, .none }, .count = 1 } });
+
+        try MachOpt.optimize(allocator, &f_esc);
+
+        // `load_stack(s_a + 8)` MUST remain inside the loop (not promoted across `store_mem(q_ptr, 8, ...)`).
+        var saw_loop_load_stack = false;
+        for (f_esc.blocks.items[b_loop.index()].insts.items) |inst| {
+            if (inst == .load_stack and inst.load_stack.slot_offset == s_a + 8) saw_loop_load_stack = true;
+        }
+        try std.testing.expect(saw_loop_load_stack);
+    }
+}
+
 test "native backend tests" {
     _ = @import("fuzz_test.zig");
     std.testing.refAllDecls(MachIR);
