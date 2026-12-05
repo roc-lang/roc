@@ -94,6 +94,16 @@ pub fn run(buf: [*]u8, len: isize, debug: bool, mode: Mode) void {
                 .effectful_top_level_value,
                 .self_import,
                 .import_cycle,
+                .undeclared_value,
+                .undeclared_type,
+                .missing_method,
+                .wrong_arity,
+                .missing_or_extra_field,
+                .unknown_nominal_tag,
+                .mutual_top_level_values,
+                .wrong_type_interpolation,
+                .bare_optional_access,
+                .open_row_mismatch,
                 => std.debug.print("Wrote a rejected construct: {s}", .{@tagName(site.err)}),
             }
             std.debug.print(", at {s} byte {d}\n", .{ module_generator.moduleFileName(site.module), site.output_offset });

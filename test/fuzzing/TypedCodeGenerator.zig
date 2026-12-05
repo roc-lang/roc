@@ -244,6 +244,7 @@ pub fn generateModules(self: *Self) std.mem.Allocator.Error!void {
     // Weighted module count: 0,1 -> 1; 2 -> 2; 3 -> 3 (so 0x00 yields 1 module).
     const mod_byte = self.reader.readByte() & 3;
     self.module_count = if (mod_byte <= 1) 1 else mod_byte;
+    self.errors.prepareRun(self.reader, self.module_count);
 
     // Assign deterministic module root type symbols & filenames up front.
     for (0..self.module_count) |index| {
@@ -302,6 +303,11 @@ fn generateModule(self: *Self, index: u8) std.mem.Allocator.Error!void {
         var val_syms = SymbolGen.initAt(module_base + pre_val_id_offset + @as(u32, @intCast(i)) * top_val_id_stride);
         try self.generateTopLevelValue(&val_win, &val_syms);
     }
+    if (self.errors.shouldInjectKind(.mutual_top_level_values, index, self.reader, 8)) {
+        var mut_win = self.reader.subWindow(8);
+        var mut_syms = SymbolGen.initAt(module_base + pre_val_id_offset + max_top_level_values * top_val_id_stride);
+        try self.writeMutualTopLevelValues(&mut_win, &mut_syms);
+    }
 
     // 3. Root type header and nested nominal definitions.
     try self.writeRootTypeHeader(index);
@@ -323,6 +329,16 @@ fn generateModule(self: *Self, index: u8) std.mem.Allocator.Error!void {
         var val_syms = SymbolGen.initAt(module_base + post_val_id_offset + @as(u32, @intCast(i)) * top_val_id_stride);
         try self.generateTopLevelValue(&val_win, &val_syms);
     }
+    if (self.errors.shouldInjectKind(.mutual_top_level_values, index, self.reader, 8)) {
+        var mut_win = self.reader.subWindow(8);
+        var mut_syms = SymbolGen.initAt(module_base + post_val_id_offset + max_top_level_values * top_val_id_stride);
+        try self.writeMutualTopLevelValues(&mut_win, &mut_syms);
+    }
+    if (self.errors.wantsFocus(.effectful_top_level_value, index)) {
+        var eff_win = self.reader.subWindow(8);
+        var eff_syms = SymbolGen.initAt(module_base + post_val_id_offset + (max_top_level_values + 1) * top_val_id_stride);
+        _ = try self.tryWriteEffectfulTopLevelValue(self.method_count, &eff_win, &eff_syms);
+    }
 }
 
 fn writeImports(self: *Self, reader: *FuzzReader) std.mem.Allocator.Error!void {
@@ -340,12 +356,12 @@ fn writeImports(self: *Self, reader: *FuzzReader) std.mem.Allocator.Error!void {
         try self.writeImport(earlier);
         wrote_import = true;
     }
-    if (self.errors.shouldInject(reader, 8)) {
+    if (self.errors.shouldInjectKind(.self_import, index, reader, 8)) {
         self.recordTypeError(.self_import);
         try self.writeImport(index);
         wrote_import = true;
     }
-    if (index + 1 < self.module_count and self.errors.shouldInject(reader, 8)) {
+    if (index + 1 < self.module_count and self.errors.shouldInjectKind(.import_cycle, index, reader, 8)) {
         const later = reader.intRangeLessThan(u8, index + 1, self.module_count);
         self.recordTypeError(.import_cycle);
         try self.writeImport(later);
@@ -676,16 +692,8 @@ fn writeNestedNominals(self: *Self, module: u8) std.mem.Allocator.Error!void {
 /// visible to its methods; those after it can call every method.
 fn generateTopLevelValue(self: *Self, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!void {
     const visible_methods = self.method_count;
-    if (self.errors.shouldInject(reader, 4)) {
-        if (self.chooseEffectfulMethod(visible_methods, reader)) |method| {
-            const concrete_res = try self.instantiateForDirectCall(method, reader);
-            self.recordTypeError(.effectful_top_level_value);
-            try self.writeTopLevelPattern(concrete_res.result_type, reader, syms);
-            try self.write(" = ");
-            try self.writeAssociatedCallWithTypes(method, concrete_res.param_types[0..method.arity], self.module_values, 1, visible_methods, reader, syms);
-            try self.write("\n");
-            return;
-        }
+    if (self.errors.shouldInjectKind(.effectful_top_level_value, self.current_module, reader, 4)) {
+        if (try self.tryWriteEffectfulTopLevelValue(visible_methods, reader, syms)) return;
     }
 
     const typ = self.pickNonEffectfulPoolType(self.current_module, reader);
@@ -701,7 +709,7 @@ fn generateTopLevelValue(self: *Self, reader: *FuzzReader, syms: *SymbolGen) std
         try self.writeAnnotatedTopLevelValue(source_type, visible_methods, reader, syms);
     }
     const ctx = self.module_values;
-    self.module_values = try Patterns.writeDestructurePattern(&self.types, self.currentOutput(), self.allocator, syms, typ, ctx);
+    self.module_values = try self.writeDestructurePatternOrError(typ, ctx, reader, syms);
     try self.write(" = ");
     try self.writeTypedSource(source_type, ctx, visible_methods, reader, syms);
     try self.write("\n");
@@ -711,7 +719,7 @@ fn writeAnnotatedTopLevelValue(self: *Self, typ: TypeId, visible_methods: usize,
     const value = syms.fresh(.value);
     try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, value, typ);
     try self.write(" : ");
-    try self.writeType(typ);
+    try self.writeTypeOrError(typ, false, reader);
     try self.write("\n");
     try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, value, typ);
     try self.write(" = ");
@@ -836,10 +844,10 @@ fn generateMethod(self: *Self, sig_win: *FuzzReader, body_win: *FuzzReader, syms
     try self.write(" : ");
     for (0..arity) |i| {
         if (i > 0) try self.write(", ");
-        try self.types.writeTypeInner(self.currentOutput(), self.allocator, param_types[i], true);
+        try self.writeTypeOrError(param_types[i], true, sig_win);
     }
     try self.write(if (effectful) " => " else " -> ");
-    try self.types.writeTypeInner(self.currentOutput(), self.allocator, result_type, true);
+    try self.writeTypeOrError(result_type, true, sig_win);
     try self.write("\n");
 
     // Emit method definition.
@@ -861,7 +869,7 @@ fn generateMethod(self: *Self, sig_win: *FuzzReader, body_win: *FuzzReader, syms
 }
 
 fn writeParamPattern(self: *Self, param_type: TypeId, ctx: ExprContext, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!ExprContext {
-    if (!self.types.containsTypeVar(param_type) and self.errors.shouldInject(reader, 16)) {
+    if (!self.types.containsTypeVar(param_type) and self.errors.shouldInjectKind(.wrong_type, self.current_module, reader, 16)) {
         if (self.chooseOtherDestructurableType(param_type, reader)) |written| {
             self.recordTypeError(.{ .wrong_type = .{ .expected = param_type, .written = written } });
             return Patterns.writeDestructurePattern(&self.types, self.currentOutput(), self.allocator, syms, written, ctx);
@@ -870,7 +878,7 @@ fn writeParamPattern(self: *Self, param_type: TypeId, ctx: ExprContext, reader: 
     // Avoid destructuring generic type_var params (they aren't destructurable)
     // and avoid destructuring if it would drop a needed type_var from scope.
     if (self.types.isDestructurable(param_type) and !self.types.containsTypeVar(param_type) and reader.boolean()) {
-        return Patterns.writeDestructurePattern(&self.types, self.currentOutput(), self.allocator, syms, param_type, ctx);
+        return self.writeDestructurePatternOrError(param_type, ctx, reader, syms);
     }
     const arg = syms.fresh(.value);
     try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, arg, param_type);
@@ -897,7 +905,7 @@ fn writeMethodBody(self: *Self, result_type: TypeId, params: ExprContext, fuel: 
         try self.writeIndent(2);
         try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, local, local_type);
         try self.write(" : ");
-        try self.writeType(local_type);
+        try self.writeTypeOrError(local_type, false, reader);
         try self.write("\n");
         try self.writeIndent(2);
         try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, local, local_type);
@@ -923,6 +931,9 @@ fn writeMethodBody(self: *Self, result_type: TypeId, params: ExprContext, fuel: 
 ///    unification/instantiation, function-value call, data-driven builtin call,
 ///    field/tuple access, `if`, `match`, optional field `.? ?? default`).
 fn genExpr(self: *Self, expected: TypeId, ctx: ExprContext, fuel: u8, visible_methods: usize, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!void {
+    if (self.errors.hasBudget()) {
+        if (try self.tryInjectExprError(expected, ctx, fuel, visible_methods, reader, syms)) return;
+    }
     const typ = self.chooseWrittenType(expected, ctx, reader);
     if (fuel == 0) {
         if (ctx.chooseSymbol(typ, reader)) |sym| {
@@ -1044,6 +1055,10 @@ fn writeIntroForm(self: *Self, typ: TypeId, ctx: ExprContext, fuel: u8, visible_
             try Literals.writePrimitiveLiteral(&self.types, self.currentOutput(), self.allocator, reader, typ);
         },
         .str => {
+            if (self.errors.shouldInjectKind(.wrong_type_interpolation, self.current_module, reader, 6)) {
+                try self.writeWrongTypeInterpolationExpr(ctx, fuel, visible_methods, reader, syms);
+                return;
+            }
             if (ctx.chooseSymbol(self.types.str_id, reader)) |str_sym| {
                 if (reader.intRangeAtMost(u8, 0, 2) == 0) {
                     try self.write("\"");
@@ -1124,6 +1139,11 @@ fn writeIntroForm(self: *Self, typ: TypeId, ctx: ExprContext, fuel: u8, visible_
                 try self.writeRecordUpdateExpr(typ, range, .{}, ctx, fuel - 1, visible_methods, reader, syms);
                 return;
             }
+            const field_fault = self.errors.chooseFieldFault(self.current_module, self.hasRequiredField(range), reader, 10);
+            if (field_fault != .none) {
+                try self.writeFaultyRecordLiteral(null, range, .{}, field_fault, ctx, fuel, visible_methods, reader, syms);
+                return;
+            }
             try self.write("{ ");
             for (0..range.len) |i| {
                 if (i > 0) try self.write(", ");
@@ -1158,16 +1178,7 @@ fn writeIntroForm(self: *Self, typ: TypeId, ctx: ExprContext, fuel: u8, visible_
             }
             const chosen_idx = inhabited_indices[reader.intRangeLessThan(usize, 0, count)];
             const tag = self.types.tags.items[tu.tags.start + chosen_idx];
-            try self.writeSymbol(tag.name);
-            if (tag.payloads.len > 0) {
-                try self.write("(");
-                for (0..tag.payloads.len) |pi| {
-                    if (pi > 0) try self.write(", ");
-                    const ptyp = self.types.types.items[tag.payloads.start + pi];
-                    try self.genExpr(ptyp, ctx, fuel, visible_methods, reader, syms);
-                }
-                try self.write(")");
-            }
+            try self.writeTagConstructor(null, tag, .{}, ctx, fuel, visible_methods, reader, syms);
         },
         .nominal => |n| {
             const def = self.types.nominalDef(n.def);
@@ -1176,6 +1187,11 @@ fn writeIntroForm(self: *Self, typ: TypeId, ctx: ExprContext, fuel: u8, visible_
                 .record => |fr| {
                     if (fuel > 0 and reader.intRangeAtMost(u8, 0, 3) == 0) {
                         try self.writeRecordUpdateExpr(typ, fr, subst, ctx, fuel - 1, visible_methods, reader, syms);
+                        return;
+                    }
+                    const field_fault = self.errors.chooseFieldFault(self.current_module, self.hasRequiredField(fr), reader, 10);
+                    if (field_fault != .none) {
+                        try self.writeFaultyRecordLiteral(n.def, fr, subst, field_fault, ctx, fuel, visible_methods, reader, syms);
                         return;
                     }
                     try self.types.writeNominalNameTo(self.currentOutput(), self.allocator, n.def);
@@ -1203,6 +1219,10 @@ fn writeIntroForm(self: *Self, typ: TypeId, ctx: ExprContext, fuel: u8, visible_
                     try self.write(" }");
                 },
                 .tag_union => |tr| {
+                    if (self.errors.shouldInjectKind(.unknown_nominal_tag, self.current_module, reader, 10)) {
+                        try self.writeUnknownNominalTagFor(n.def, ctx, fuel, visible_methods, reader, syms);
+                        return;
+                    }
                     var inhabited_indices: [Types.max_tag_variants]usize = undefined;
                     var count: usize = 0;
                     for (0..tr.len) |i| {
@@ -1223,19 +1243,7 @@ fn writeIntroForm(self: *Self, typ: TypeId, ctx: ExprContext, fuel: u8, visible_
                     }
                     const chosen_idx = inhabited_indices[reader.intRangeLessThan(usize, 0, count)];
                     const tag = self.types.tags.items[tr.start + chosen_idx];
-                    try self.types.writeNominalNameTo(self.currentOutput(), self.allocator, n.def);
-                    try self.write(".");
-                    try self.writeSymbol(tag.name);
-                    if (tag.payloads.len > 0) {
-                        try self.write("(");
-                        for (0..tag.payloads.len) |pi| {
-                            if (pi > 0) try self.write(", ");
-                            const raw_ptyp = self.types.types.items[tag.payloads.start + pi];
-                            const ptyp = try self.types.substitute(raw_ptyp, subst);
-                            try self.genExpr(ptyp, ctx, fuel, visible_methods, reader, syms);
-                        }
-                        try self.write(")");
-                    }
+                    try self.writeTagConstructor(n.def, tag, subst, ctx, fuel, visible_methods, reader, syms);
                 },
             }
         },
@@ -1288,7 +1296,7 @@ fn writeRecordUpdateExpr(
 }
 
 fn writeRequiredFieldValue(self: *Self, typ: TypeId, ctx: ExprContext, fuel: u8, visible_methods: usize, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!void {
-    if (self.errors.shouldInject(reader, 16)) {
+    if (self.errors.shouldInjectKind(.unset_of_required_field, self.current_module, reader, 12)) {
         self.recordTypeError(.unset_of_required_field);
         try self.write("_");
         return;
@@ -1331,12 +1339,21 @@ fn writeFuncVarCall(self: *Self, result_type: TypeId, ctx: ExprContext, fuel: u8
     const fn_typ = ctx.arg_types[chosen];
     const f = self.types.get(fn_typ).func;
 
+    const arity_fault = self.errors.chooseArityFault(self.current_module, f.params.len >= 1, reader, 16);
+    if (arity_fault != .none) self.recordTypeError(.wrong_arity);
+    const emit_len: usize = if (arity_fault == .too_few) f.params.len - 1 else f.params.len;
+
     try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, fn_sym, fn_typ);
     try self.write("(");
-    for (0..f.params.len) |i| {
+    for (0..emit_len) |i| {
         if (i > 0) try self.write(", ");
         const ptyp = self.types.types.items[f.params.start + i];
         try self.genExpr(ptyp, ctx, fuel, visible_methods, reader, syms);
+    }
+    if (arity_fault == .too_many) {
+        if (emit_len > 0) try self.write(", ");
+        const extra_type = self.pickNonEffectfulPoolType(self.current_module, reader);
+        try self.genExpr(extra_type, ctx, fuel, visible_methods, reader, syms);
     }
     try self.write(")");
     return true;
@@ -1470,12 +1487,16 @@ fn writeAssociatedCallWithTypes(
     reader: *FuzzReader,
     syms: *SymbolGen,
 ) std.mem.Allocator.Error!void {
+    const arity_fault = self.errors.chooseArityFault(self.current_module, param_types.len >= 1, reader, 16);
+    if (arity_fault != .none) self.recordTypeError(.wrong_arity);
+    const emit_len: usize = if (arity_fault == .too_few) param_types.len - 1 else param_types.len;
+
     const res_vars = self.types.collectTypeVars(method.result_type);
     try self.writeSymbol(self.modules[method.module].root_symbol);
     try self.write(".");
     try self.writeMethodSymbol(method);
     try self.write("(");
-    for (param_types, 0..) |ptyp, i| {
+    for (param_types[0..emit_len], 0..) |ptyp, i| {
         if (i > 0) try self.write(", ");
         const pvars = self.types.collectTypeVars(method.param_types[i]);
         const needs_typed = ((pvars & ~res_vars) != 0) and !self.types.containsTypeVar(ptyp);
@@ -1484,6 +1505,11 @@ fn writeAssociatedCallWithTypes(
         } else {
             try self.genExpr(ptyp, ctx, fuel, visible_methods, reader, syms);
         }
+    }
+    if (arity_fault == .too_many) {
+        if (emit_len > 0) try self.write(", ");
+        const extra_type = self.pickNonEffectfulPoolType(self.current_module, reader);
+        try self.genExpr(extra_type, ctx, fuel, visible_methods, reader, syms);
     }
     try self.write(")");
 }
@@ -1507,13 +1533,22 @@ fn writeReceiverMethodCall(self: *Self, result_type: TypeId, ctx: ExprContext, f
     const chosen = self.methods[candidates[reader.intRangeLessThan(usize, 0, count)]];
     const inst = (try self.matchAndInstantiateMethod(chosen, result_type, ctx, reader)) orelse return false;
 
+    const arity_fault = self.errors.chooseArityFault(self.current_module, inst.method.arity >= 2, reader, 16);
+    if (arity_fault != .none) self.recordTypeError(.wrong_arity);
+    const emit_end: usize = if (arity_fault == .too_few) inst.method.arity - 1 else inst.method.arity;
+
     try self.writeTypedExpr(root_type, ctx, fuel, visible_methods, reader, syms);
     try self.write(".");
     try self.writeMethodSymbol(inst.method);
     try self.write("(");
-    for (1..inst.method.arity) |i| {
+    for (1..emit_end) |i| {
         if (i > 1) try self.write(", ");
         try self.genExpr(inst.param_types[i], ctx, fuel, visible_methods, reader, syms);
+    }
+    if (arity_fault == .too_many) {
+        if (emit_end > 1) try self.write(", ");
+        const extra_type = self.pickNonEffectfulPoolType(self.current_module, reader);
+        try self.genExpr(extra_type, ctx, fuel, visible_methods, reader, syms);
     }
     try self.write(")");
     return true;
@@ -1524,11 +1559,15 @@ fn writeBuiltinCall(self: *Self, result_type: TypeId, ctx: ExprContext, fuel: u8
     const pool = self.modules[self.current_module].pool[0..self.modules[self.current_module].pool_len];
     const matched = (try Builtins.selectMatching(&self.types, result_type, ctx, pool, reader)) orelse return false;
 
+    const arity_fault = self.errors.chooseArityFault(self.current_module, matched.param_len >= 1, reader, 16);
+    if (arity_fault != .none) self.recordTypeError(.wrong_arity);
+    const emit_len: usize = if (arity_fault == .too_few) matched.param_len - 1 else matched.param_len;
+
     try self.write(matched.owner);
     try self.write(".");
     try self.write(matched.name);
     try self.write("(");
-    for (0..matched.param_len) |i| {
+    for (0..emit_len) |i| {
         if (i > 0) try self.write(", ");
         const ptyp = matched.param_types[i];
         if (matched.param_needs_typed_expr[i] and !self.types.containsTypeVar(ptyp)) {
@@ -1536,6 +1575,11 @@ fn writeBuiltinCall(self: *Self, result_type: TypeId, ctx: ExprContext, fuel: u8
         } else {
             try self.genExpr(ptyp, ctx, fuel, visible_methods, reader, syms);
         }
+    }
+    if (arity_fault == .too_many) {
+        if (emit_len > 0) try self.write(", ");
+        const extra_type = self.pickNonEffectfulPoolType(self.current_module, reader);
+        try self.genExpr(extra_type, ctx, fuel, visible_methods, reader, syms);
     }
     try self.write(")");
     return true;
@@ -1640,10 +1684,17 @@ fn writeFieldAccessExpr(self: *Self, result_type: TypeId, ctx: ExprContext, fuel
 
     const chosen = candidates[reader.intRangeLessThan(usize, 0, count)];
     if (chosen.optional) {
-        if (self.errors.shouldInject(reader, 4)) {
+        if (self.errors.shouldInjectKind(.required_access_of_optional_field, self.current_module, reader, 4)) {
             self.recordTypeError(.required_access_of_optional_field);
             try self.writeParenthesizedExpr(chosen.rec_type, ctx, fuel, visible_methods, reader, syms);
             try self.write(".");
+            try self.writeSymbol(chosen.field);
+            return true;
+        }
+        if (self.errors.shouldInjectKind(.bare_optional_access, self.current_module, reader, 4)) {
+            self.recordTypeError(.bare_optional_access);
+            try self.writeParenthesizedExpr(chosen.rec_type, ctx, fuel, visible_methods, reader, syms);
+            try self.write(".?");
             try self.writeSymbol(chosen.field);
             return true;
         }
@@ -1655,7 +1706,7 @@ fn writeFieldAccessExpr(self: *Self, result_type: TypeId, ctx: ExprContext, fuel
         try self.writeParenthesizedExpr(result_type, ctx, fuel, visible_methods, reader, syms);
         try self.write(")");
     } else {
-        if (self.errors.shouldInject(reader, 4)) {
+        if (self.errors.shouldInjectKind(.optional_access_of_required_field, self.current_module, reader, 4)) {
             self.recordTypeError(.optional_access_of_required_field);
             try self.write("(");
             try self.writeParenthesizedExpr(chosen.rec_type, ctx, fuel, visible_methods, reader, syms);
@@ -1742,7 +1793,7 @@ fn writeMatchElimExpr(self: *Self, result_type: TypeId, ctx: ExprContext, fuel: 
                     for (0..tr.len) |i| {
                         const variant = self.types.tags.items[tr.start + i];
                         try self.writeIndent(2);
-                        const arm_ctx = try Patterns.writeTagPattern(&self.types, self.currentOutput(), self.allocator, syms, n.def, variant, subst, ctx);
+                        const arm_ctx = try self.writeTagPatternOrError(n.def, variant, subst, ctx, reader, syms);
                         try self.write(" => ");
                         try self.genExpr(result_type, arm_ctx, fuel, visible_methods, reader, syms);
                         try self.write("\n");
@@ -1756,7 +1807,7 @@ fn writeMatchElimExpr(self: *Self, result_type: TypeId, ctx: ExprContext, fuel: 
                     try self.writeTypedExpr(scrut_type, ctx, fuel, visible_methods, reader, syms);
                     try self.write(" {\n");
                     try self.writeIndent(2);
-                    const arm_ctx = try Patterns.writeDestructurePattern(&self.types, self.currentOutput(), self.allocator, syms, scrut_type, ctx);
+                    const arm_ctx = try self.writeDestructurePatternOrError(scrut_type, ctx, reader, syms);
                     try self.write(" => ");
                     try self.genExpr(result_type, arm_ctx, fuel, visible_methods, reader, syms);
                     try self.write("\n");
@@ -1773,7 +1824,7 @@ fn writeMatchElimExpr(self: *Self, result_type: TypeId, ctx: ExprContext, fuel: 
             for (0..tu.tags.len) |i| {
                 const variant = self.types.tags.items[tu.tags.start + i];
                 try self.writeIndent(2);
-                const arm_ctx = try Patterns.writeTagPattern(&self.types, self.currentOutput(), self.allocator, syms, null, variant, .{}, ctx);
+                const arm_ctx = try self.writeTagPatternOrError(null, variant, .{}, ctx, reader, syms);
                 try self.write(" => ");
                 try self.genExpr(result_type, arm_ctx, fuel, visible_methods, reader, syms);
                 try self.write("\n");
@@ -1854,7 +1905,7 @@ fn writeMatchElimExpr(self: *Self, result_type: TypeId, ctx: ExprContext, fuel: 
             try self.writeTypedExpr(scrut_type, ctx, fuel, visible_methods, reader, syms);
             try self.write(" {\n");
             try self.writeIndent(2);
-            const arm_ctx = try Patterns.writeDestructurePattern(&self.types, self.currentOutput(), self.allocator, syms, scrut_type, ctx);
+            const arm_ctx = try self.writeDestructurePatternOrError(scrut_type, ctx, reader, syms);
             try self.write(" => ");
             try self.genExpr(result_type, arm_ctx, fuel, visible_methods, reader, syms);
             try self.write("\n");
@@ -2029,7 +2080,13 @@ fn writeExternalExpr(
 }
 
 fn chooseWrittenType(self: *Self, expected: TypeId, ctx: ExprContext, reader: *FuzzReader) TypeId {
-    if (!self.errors.shouldInject(reader, 24)) return expected;
+    if (!self.errors.shouldInjectKind(.wrong_type, self.current_module, reader, 24)) return expected;
+    const written = self.chooseOtherPoolType(expected, ctx, reader) orelse return expected;
+    self.recordTypeError(.{ .wrong_type = .{ .expected = expected, .written = written } });
+    return written;
+}
+
+fn chooseOtherPoolType(self: *const Self, expected: TypeId, ctx: ExprContext, reader: *FuzzReader) ?TypeId {
     const pool = self.modules[self.current_module].pool[0..self.modules[self.current_module].pool_len];
     var others: [max_pool_types]TypeId = undefined;
     var count: usize = 0;
@@ -2040,10 +2097,728 @@ fn chooseWrittenType(self: *Self, expected: TypeId, ctx: ExprContext, reader: *F
         others[count] = t;
         count += 1;
     }
-    if (count == 0) return expected;
-    const written = others[reader.intRangeLessThan(usize, 0, count)];
-    self.recordTypeError(.{ .wrong_type = .{ .expected = expected, .written = written } });
-    return written;
+    if (count == 0) return null;
+    return others[reader.intRangeLessThan(usize, 0, count)];
+}
+
+fn tryWriteEffectfulTopLevelValue(self: *Self, visible_methods: usize, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!bool {
+    const method = self.chooseEffectfulMethod(visible_methods, reader) orelse return false;
+    const concrete_res = try self.instantiateForDirectCall(method, reader);
+    self.recordTypeError(.effectful_top_level_value);
+    try self.writeTopLevelPattern(concrete_res.result_type, reader, syms);
+    try self.write(" = ");
+    try self.writeAssociatedCallWithTypes(method, concrete_res.param_types[0..method.arity], self.module_values, 1, visible_methods, reader, syms);
+    try self.write("\n");
+    return true;
+}
+
+/// Emit a pair of mutually-referencing top-level values (`v1 = v2`, `v2 = v1`,
+/// or wrapped in conditional expressions referencing each other).
+fn writeMutualTopLevelValues(self: *Self, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!void {
+    const typ = self.pickNonEffectfulPoolType(self.current_module, reader);
+    const v_a = self.errors.freshUndeclared(.value);
+    const v_b = self.errors.freshUndeclared(.value);
+    const annotated = reader.boolean();
+    const wrapped = reader.boolean();
+    self.recordTypeError(.mutual_top_level_values);
+
+    if (annotated) {
+        try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, v_a, typ);
+        try self.write(" : ");
+        try self.writeType(typ);
+        try self.write("\n");
+    }
+    try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, v_a, typ);
+    try self.write(" = ");
+    if (wrapped) {
+        try self.write("if (");
+        try self.genExpr(self.types.bool_id, self.module_values, 0, self.method_count, reader, syms);
+        try self.write(") (");
+        try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, v_b, typ);
+        try self.write(") else (");
+        try Literals.writeZeroFuel(&self.types, self.currentOutput(), self.allocator, syms, typ, self.module_values);
+        try self.write(")\n");
+    } else {
+        try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, v_b, typ);
+        try self.write("\n");
+    }
+
+    if (annotated) {
+        try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, v_b, typ);
+        try self.write(" : ");
+        try self.writeType(typ);
+        try self.write("\n");
+    }
+    try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, v_b, typ);
+    try self.write(" = ");
+    if (wrapped and reader.boolean()) {
+        try self.write("if (");
+        try self.genExpr(self.types.bool_id, self.module_values, 0, self.method_count, reader, syms);
+        try self.write(") (");
+        try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, v_a, typ);
+        try self.write(") else (");
+        try Literals.writeZeroFuel(&self.types, self.currentOutput(), self.allocator, syms, typ, self.module_values);
+        try self.write(")\n");
+    } else {
+        try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, v_a, typ);
+        try self.write("\n");
+    }
+
+    if (annotated) {
+        self.module_values = self.module_values.extend(v_a, typ);
+    }
+}
+
+/// Write a type annotation or, in error mode, inject `.undeclared_type` or
+/// `.open_row_mismatch`. Consumes zero bytes when `budget == 0`.
+fn writeTypeOrError(self: *Self, typ: TypeId, parens_for_func: bool, reader: *FuzzReader) std.mem.Allocator.Error!void {
+    if (self.errors.shouldInjectKind(.undeclared_type, self.current_module, reader, 12)) {
+        try self.errors.writeUndeclaredType(self.currentOutput(), self.allocator, reader, self.current_module);
+        return;
+    }
+    if (self.errors.shouldInjectKind(.open_row_mismatch, self.current_module, reader, 12)) {
+        try self.errors.writeOpenRowMismatchType(
+            self.currentOutput(),
+            self.allocator,
+            &self.shared_fields,
+            &self.shared_tags,
+            reader,
+            self.current_module,
+            parens_for_func,
+        );
+        return;
+    }
+    try self.types.writeTypeInner(self.currentOutput(), self.allocator, typ, parens_for_func);
+}
+
+/// Expression-level error injection hook called from `genExpr` only when
+/// `self.errors.hasBudget()` is true.
+fn tryInjectExprError(
+    self: *Self,
+    expected: TypeId,
+    ctx: ExprContext,
+    fuel: u8,
+    visible_methods: usize,
+    reader: *FuzzReader,
+    syms: *SymbolGen,
+) std.mem.Allocator.Error!bool {
+    const mod = self.current_module;
+
+    if (self.errors.shouldInjectKind(.undeclared_value, mod, reader, 24)) {
+        try self.errors.writeUndeclaredValue(self.currentOutput(), self.allocator, mod);
+        return true;
+    }
+    if (self.errors.shouldInjectKind(.missing_method, mod, reader, 20)) {
+        try self.writeMissingMethodExpr(ctx, fuel, visible_methods, reader, syms);
+        return true;
+    }
+    if (self.errors.shouldInjectKind(.unknown_nominal_tag, mod, reader, 20)) {
+        try self.writeUnknownNominalTagExpr(ctx, fuel, visible_methods, reader, syms);
+        return true;
+    }
+    if ((expected == self.types.str_id or self.errors.wantsFocus(.wrong_type_interpolation, mod)) and
+        self.errors.shouldInjectKind(.wrong_type_interpolation, mod, reader, 8))
+    {
+        if (expected == self.types.str_id) {
+            try self.writeWrongTypeInterpolationExpr(ctx, fuel, visible_methods, reader, syms);
+        } else {
+            try self.writeWrappedExprError(expected, .wrong_type_interpolation, ctx, fuel, visible_methods, reader, syms);
+        }
+        return true;
+    }
+    if (self.errors.wantsFocus(.bare_optional_access, mod) and
+        self.errors.shouldInjectKind(.bare_optional_access, mod, reader, 2))
+    {
+        try self.writeFieldAccessErrorExpr(expected, .bare_optional_access, ctx, fuel, visible_methods, reader, syms);
+        return true;
+    }
+    if (self.errors.wantsFocus(.required_access_of_optional_field, mod) and
+        self.errors.shouldInjectKind(.required_access_of_optional_field, mod, reader, 2))
+    {
+        try self.writeFieldAccessErrorExpr(expected, .required_access_of_optional_field, ctx, fuel, visible_methods, reader, syms);
+        return true;
+    }
+    if (self.errors.wantsFocus(.optional_access_of_required_field, mod) and
+        self.errors.shouldInjectKind(.optional_access_of_required_field, mod, reader, 2))
+    {
+        try self.writeFieldAccessErrorExpr(expected, .optional_access_of_required_field, ctx, fuel, visible_methods, reader, syms);
+        return true;
+    }
+    if (self.errors.shouldInjectKind(.open_row_mismatch, mod, reader, 24)) {
+        try self.writeOpenRowMismatchExpr(expected, ctx, fuel, visible_methods, reader, syms);
+        return true;
+    }
+    return false;
+}
+
+fn writeWrappedExprError(
+    self: *Self,
+    expected: TypeId,
+    kind: Errors.TypeErrorKind,
+    ctx: ExprContext,
+    fuel: u8,
+    visible_methods: usize,
+    reader: *FuzzReader,
+    syms: *SymbolGen,
+) std.mem.Allocator.Error!void {
+    const tmp = self.errors.freshUndeclared(.value);
+    const sub_fuel = if (fuel > 0) fuel - 1 else 0;
+    try self.write("{\n");
+    try self.writeIndent(2);
+    try self.writeSymbol(tmp);
+    try self.write(" = ");
+    switch (kind) {
+        .wrong_type_interpolation => try self.writeWrongTypeInterpolationExpr(ctx, sub_fuel, visible_methods, reader, syms),
+        else => unreachable,
+    }
+    try self.write("\n");
+    try self.writeIndent(2);
+    try self.genExpr(expected, ctx, sub_fuel, visible_methods, reader, syms);
+    try self.write("\n");
+    try self.writeIndent(1);
+    try self.write("}");
+}
+
+fn writeFieldAccessErrorExpr(
+    self: *Self,
+    expected: TypeId,
+    kind: Errors.TypeErrorKind,
+    ctx: ExprContext,
+    fuel: u8,
+    visible_methods: usize,
+    reader: *FuzzReader,
+    syms: *SymbolGen,
+) std.mem.Allocator.Error!void {
+    const want_optional = kind != .optional_access_of_required_field;
+    const Candidate = struct { rec_type: TypeId, field: Symbol, field_type: TypeId };
+    var exact: [32]Candidate = undefined;
+    var exact_count: usize = 0;
+    var any: [64]Candidate = undefined;
+    var any_count: usize = 0;
+
+    const pool = self.modules[self.current_module].pool[0..self.modules[self.current_module].pool_len];
+    for (pool) |rec_type| {
+        if (self.types.containsEffectfulFunc(rec_type)) continue;
+        switch (self.types.get(rec_type)) {
+            .record => |fr| {
+                for (self.types.fieldsOf(fr)) |f| {
+                    if (f.optional != want_optional) continue;
+                    if (f.typ == expected and exact_count < exact.len) {
+                        exact[exact_count] = .{ .rec_type = rec_type, .field = f.name, .field_type = f.typ };
+                        exact_count += 1;
+                    }
+                    if (any_count < any.len) {
+                        any[any_count] = .{ .rec_type = rec_type, .field = f.name, .field_type = f.typ };
+                        any_count += 1;
+                    }
+                }
+            },
+            .nominal => |n| {
+                const def = self.types.nominalDef(n.def);
+                if (def.kind != .record) continue;
+                const subst = Substitution.fromArgs(self.types.typesOf(n.type_args));
+                const fr = def.kind.record;
+                for (0..fr.len) |i| {
+                    const f = self.types.fields.items[fr.start + i];
+                    if (f.optional != want_optional) continue;
+                    const ftyp = try self.types.substitute(f.typ, subst);
+                    if (ftyp == expected and exact_count < exact.len) {
+                        exact[exact_count] = .{ .rec_type = rec_type, .field = f.name, .field_type = ftyp };
+                        exact_count += 1;
+                    }
+                    if (any_count < any.len) {
+                        any[any_count] = .{ .rec_type = rec_type, .field = f.name, .field_type = ftyp };
+                        any_count += 1;
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+
+    const sub_fuel = if (fuel > 0) fuel - 1 else 0;
+    const direct = exact_count > 0;
+    const chosen = if (direct)
+        exact[reader.intRangeLessThan(usize, 0, exact_count)]
+    else
+        any[reader.intRangeLessThan(usize, 0, any_count)];
+
+    switch (kind) {
+        .bare_optional_access => self.recordTypeError(.bare_optional_access),
+        .required_access_of_optional_field => self.recordTypeError(.required_access_of_optional_field),
+        .optional_access_of_required_field => self.recordTypeError(.optional_access_of_required_field),
+        else => unreachable,
+    }
+
+    if (!direct) {
+        const tmp = self.errors.freshUndeclared(.value);
+        try self.write("{\n");
+        try self.writeIndent(2);
+        try self.writeSymbol(tmp);
+        try self.write(" = ");
+    }
+
+    switch (kind) {
+        .bare_optional_access => {
+            try self.writeParenthesizedExpr(chosen.rec_type, ctx, sub_fuel, visible_methods, reader, syms);
+            try self.write(".?");
+            try self.writeSymbol(chosen.field);
+        },
+        .required_access_of_optional_field => {
+            try self.writeParenthesizedExpr(chosen.rec_type, ctx, sub_fuel, visible_methods, reader, syms);
+            try self.write(".");
+            try self.writeSymbol(chosen.field);
+        },
+        .optional_access_of_required_field => {
+            try self.write("(");
+            try self.writeParenthesizedExpr(chosen.rec_type, ctx, sub_fuel, visible_methods, reader, syms);
+            try self.write(".?");
+            try self.writeSymbol(chosen.field);
+            try self.write(" ?? ");
+            try self.writeParenthesizedExpr(chosen.field_type, ctx, sub_fuel, visible_methods, reader, syms);
+            try self.write(")");
+        },
+        else => unreachable,
+    }
+
+    if (!direct) {
+        try self.write("\n");
+        try self.writeIndent(2);
+        try self.genExpr(expected, ctx, sub_fuel, visible_methods, reader, syms);
+        try self.write("\n");
+        try self.writeIndent(1);
+        try self.write("}");
+    }
+}
+
+fn writeMissingMethodExpr(self: *Self, ctx: ExprContext, fuel: u8, visible_methods: usize, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!void {
+    self.recordTypeError(.missing_method);
+    const fn_sym = self.errors.freshUndeclared(.function);
+    const effectful = ctx.effectful and reader.boolean();
+    const sub_fuel = if (fuel > 0) fuel - 1 else 0;
+
+    if (reader.boolean()) {
+        const recv_type = self.pickNonEffectfulPoolType(self.current_module, reader);
+        try self.writeParenthesizedExpr(recv_type, ctx, sub_fuel, visible_methods, reader, syms);
+        try self.write(".");
+    } else {
+        const nom_id = self.chooseAccessibleNominal(false, reader);
+        try self.types.writeNominalNameTo(self.currentOutput(), self.allocator, nom_id);
+        try self.write(".");
+    }
+    try self.writeSymbol(fn_sym);
+    if (effectful) try self.write("!");
+    try self.write("(");
+    const arg_count = reader.intRangeAtMost(usize, 0, 2);
+    for (0..arg_count) |i| {
+        if (i > 0) try self.write(", ");
+        const arg_type = self.pickNonEffectfulPoolType(self.current_module, reader);
+        try self.genExpr(arg_type, ctx, sub_fuel, visible_methods, reader, syms);
+    }
+    try self.write(")");
+}
+
+fn writeUnknownNominalTagExpr(self: *Self, ctx: ExprContext, fuel: u8, visible_methods: usize, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!void {
+    const nom_id = self.chooseAccessibleNominal(true, reader);
+    try self.writeUnknownNominalTagFor(nom_id, ctx, fuel, visible_methods, reader, syms);
+}
+
+fn writeUnknownNominalTagFor(self: *Self, nom_id: NominalId, ctx: ExprContext, fuel: u8, visible_methods: usize, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!void {
+    self.recordTypeError(.unknown_nominal_tag);
+    const tag_sym = self.errors.freshUndeclared(.tag);
+    try self.types.writeNominalNameTo(self.currentOutput(), self.allocator, nom_id);
+    try self.write(".");
+    try self.writeSymbol(tag_sym);
+    if (reader.boolean()) {
+        const sub_fuel = if (fuel > 0) fuel - 1 else 0;
+        const arg_type = self.pickNonEffectfulPoolType(self.current_module, reader);
+        try self.write("(");
+        try self.genExpr(arg_type, ctx, sub_fuel, visible_methods, reader, syms);
+        try self.write(")");
+    }
+}
+
+fn writeWrongTypeInterpolationExpr(self: *Self, ctx: ExprContext, fuel: u8, visible_methods: usize, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!void {
+    const wrong_typ = self.chooseOtherPoolType(self.types.str_id, ctx, reader) orelse self.types.u64_id;
+    self.recordTypeError(.wrong_type_interpolation);
+    const sub_fuel = if (fuel > 0) fuel - 1 else 0;
+    try self.write("\"");
+    try Literals.writeStringChars(self.currentOutput(), self.allocator, reader, reader.intRangeAtMost(u8, 0, 3));
+    try self.write("${");
+    try self.genExpr(wrong_typ, ctx, sub_fuel, visible_methods, reader, syms);
+    try self.write("}");
+    try Literals.writeStringChars(self.currentOutput(), self.allocator, reader, reader.intRangeAtMost(u8, 0, 3));
+    try self.write("\"");
+}
+
+fn writeOpenRowMismatchExpr(
+    self: *Self,
+    expected: TypeId,
+    ctx: ExprContext,
+    fuel: u8,
+    visible_methods: usize,
+    reader: *FuzzReader,
+    syms: *SymbolGen,
+) std.mem.Allocator.Error!void {
+    const tmp = self.errors.freshUndeclared(.value);
+    const row_var = self.errors.freshUndeclared(.type_var);
+    const sub_fuel = if (fuel > 0) fuel - 1 else 0;
+    const flavor = reader.intRangeAtMost(u8, 0, 2);
+    self.recordTypeError(.open_row_mismatch);
+
+    try self.write("{\n");
+    try self.writeIndent(2);
+    try self.writeSymbol(tmp);
+    try self.write(" : ");
+    switch (flavor) {
+        0 => {
+            // Open record mismatch against a closed record with conflicting field type & missing field.
+            const extra_field = self.errors.freshUndeclared(.field);
+            try self.write("{ ");
+            try self.writeSymbol(self.shared_fields[0]);
+            try self.write(" : Str, ");
+            try self.writeSymbol(extra_field);
+            try self.write(" : U64, ..");
+            try self.writeSymbol(row_var);
+            try self.write(" }\n");
+            try self.writeIndent(2);
+            try self.writeSymbol(tmp);
+            try self.write(" = { ");
+            try self.writeSymbol(self.shared_fields[0]);
+            try self.write(": ");
+            try self.genExpr(self.types.bool_id, ctx, sub_fuel, visible_methods, reader, syms);
+            try self.write(", ");
+            try self.writeSymbol(self.shared_fields[1]);
+            try self.write(": ");
+            try self.genExpr(self.types.u64_id, ctx, sub_fuel, visible_methods, reader, syms);
+            try self.write(" }\n");
+        },
+        1 => {
+            // Open tag union mismatch against an incompatible tag payload.
+            const extra_tag = self.errors.freshUndeclared(.tag);
+            try self.write("[");
+            try self.writeSymbol(self.shared_tags[0]);
+            try self.write("(Str), ");
+            try self.writeSymbol(extra_tag);
+            try self.write(", ..");
+            try self.writeSymbol(row_var);
+            try self.write("]\n");
+            try self.writeIndent(2);
+            try self.writeSymbol(tmp);
+            try self.write(" = ");
+            try self.writeSymbol(self.shared_tags[0]);
+            try self.write("(");
+            try self.genExpr(self.types.u64_id, ctx, sub_fuel, visible_methods, reader, syms);
+            try self.write(")\n");
+        },
+        2 => {
+            // Cross-row unification: same row variable used for both record and tag union rows.
+            const arg = self.errors.freshUndeclared(.value);
+            try self.write("{ ");
+            try self.writeSymbol(self.shared_fields[0]);
+            try self.write(" : Bool, ..");
+            try self.writeSymbol(row_var);
+            try self.write(" } -> [");
+            try self.writeSymbol(self.shared_tags[0]);
+            try self.write(", ..");
+            try self.writeSymbol(row_var);
+            try self.write("]\n");
+            try self.writeIndent(2);
+            try self.writeSymbol(tmp);
+            try self.write(" = |");
+            try self.writeSymbol(arg);
+            try self.write("| ");
+            try self.writeSymbol(self.shared_tags[0]);
+            try self.write("\n");
+        },
+        else => unreachable,
+    }
+    try self.writeIndent(2);
+    try self.genExpr(expected, ctx, sub_fuel, visible_methods, reader, syms);
+    try self.write("\n");
+    try self.writeIndent(1);
+    try self.write("}");
+}
+
+fn chooseAccessibleNominal(self: *const Self, tag_union_only: bool, reader: *FuzzReader) NominalId {
+    var candidates: [max_modules * (1 + max_nested_nominals)]NominalId = undefined;
+    var count: usize = 0;
+
+    for (0..self.current_module + 1) |m| {
+        if (m != self.current_module and (self.current_imports & moduleBit(m)) == 0) continue;
+        const info = &self.modules[m];
+        if (!tag_union_only or self.types.nominalDef(info.root_nominal).kind == .tag_union) {
+            candidates[count] = info.root_nominal;
+            count += 1;
+        }
+        for (info.nested_nominals[0..info.nested_count]) |nid| {
+            if (!tag_union_only or self.types.nominalDef(nid).kind == .tag_union) {
+                candidates[count] = nid;
+                count += 1;
+            }
+        }
+    }
+    return candidates[reader.intRangeLessThan(usize, 0, count)];
+}
+
+fn hasRequiredField(self: *const Self, range: Types.FieldRange) bool {
+    for (self.types.fieldsOf(range)) |f| {
+        if (!f.optional) return true;
+    }
+    return false;
+}
+
+fn writeTagConstructor(
+    self: *Self,
+    qual_def: ?NominalId,
+    tag: TagVariant,
+    subst: Substitution,
+    ctx: ExprContext,
+    fuel: u8,
+    visible_methods: usize,
+    reader: *FuzzReader,
+    syms: *SymbolGen,
+) std.mem.Allocator.Error!void {
+    const arity_fault = self.errors.chooseArityFault(self.current_module, tag.payloads.len >= 1, reader, 12);
+    if (arity_fault != .none) self.recordTypeError(.wrong_arity);
+
+    if (qual_def) |def_id| {
+        try self.types.writeNominalNameTo(self.currentOutput(), self.allocator, def_id);
+        try self.write(".");
+    }
+    try self.writeSymbol(tag.name);
+
+    const emit_len: usize = switch (arity_fault) {
+        .none => tag.payloads.len,
+        .too_few => tag.payloads.len - 1,
+        .too_many => tag.payloads.len + 1,
+    };
+    if (emit_len > 0) {
+        try self.write("(");
+        for (0..emit_len) |pi| {
+            if (pi > 0) try self.write(", ");
+            if (pi < tag.payloads.len) {
+                const raw_ptyp = self.types.types.items[tag.payloads.start + pi];
+                const ptyp = try self.types.substitute(raw_ptyp, subst);
+                try self.genExpr(ptyp, ctx, fuel, visible_methods, reader, syms);
+            } else {
+                const extra_type = self.pickNonEffectfulPoolType(self.current_module, reader);
+                try self.genExpr(extra_type, ctx, fuel, visible_methods, reader, syms);
+            }
+        }
+        try self.write(")");
+    }
+}
+
+fn writeFaultyRecordLiteral(
+    self: *Self,
+    qual_def: ?NominalId,
+    range: Types.FieldRange,
+    subst: Substitution,
+    fault: Errors.FieldFault,
+    ctx: ExprContext,
+    fuel: u8,
+    visible_methods: usize,
+    reader: *FuzzReader,
+    syms: *SymbolGen,
+) std.mem.Allocator.Error!void {
+    self.recordTypeError(.missing_or_extra_field);
+    var drop_idx: ?usize = null;
+    if (fault == .drop_field) {
+        var req_indices: [Types.max_record_fields]usize = undefined;
+        var req_count: usize = 0;
+        for (0..range.len) |i| {
+            if (!self.types.fields.items[range.start + i].optional) {
+                req_indices[req_count] = i;
+                req_count += 1;
+            }
+        }
+        drop_idx = req_indices[reader.intRangeLessThan(usize, 0, req_count)];
+    }
+
+    if (qual_def) |def_id| {
+        try self.types.writeNominalNameTo(self.currentOutput(), self.allocator, def_id);
+        try self.write(".");
+    }
+    try self.write("{ ");
+    var wrote: usize = 0;
+    for (0..range.len) |i| {
+        if (drop_idx != null and drop_idx.? == i) continue;
+        const field = self.types.fields.items[range.start + i];
+        const ftyp = try self.types.substitute(field.typ, subst);
+        if (qual_def != null and field.optional and !reader.boolean()) continue;
+        if (wrote > 0) try self.write(", ");
+        try self.writeSymbol(field.name);
+        try self.write(": ");
+        if (field.optional) {
+            try self.writeOptionalFieldValue(ftyp, ctx, fuel, visible_methods, reader, syms);
+        } else {
+            try self.writeRequiredFieldValue(ftyp, ctx, fuel, visible_methods, reader, syms);
+        }
+        wrote += 1;
+    }
+    if (fault == .add_extra_field) {
+        if (wrote > 0) try self.write(", ");
+        const extra_field = self.errors.freshUndeclared(.field);
+        const extra_type = self.pickNonEffectfulPoolType(self.current_module, reader);
+        try self.writeSymbol(extra_field);
+        try self.write(": ");
+        try self.genExpr(extra_type, ctx, fuel, visible_methods, reader, syms);
+        wrote += 1;
+    }
+    try self.write(if (wrote > 0) " }" else "}");
+}
+
+fn writeDestructurePatternOrError(
+    self: *Self,
+    typ: TypeId,
+    ctx: ExprContext,
+    reader: *FuzzReader,
+    syms: *SymbolGen,
+) std.mem.Allocator.Error!ExprContext {
+    if (self.errors.hasBudget()) {
+        switch (self.types.get(typ)) {
+            .record => |range| {
+                const fault = self.errors.chooseFieldFault(self.current_module, range.len >= 2, reader, 10);
+                if (fault != .none) {
+                    return self.writeFaultyRecordPattern(null, range, .{}, fault, ctx, reader, syms);
+                }
+            },
+            .nominal => |n| {
+                const def = self.types.nominalDef(n.def);
+                const subst = Substitution.fromArgs(self.types.typesOf(n.type_args));
+                switch (def.kind) {
+                    .record => |fr| {
+                        const fault = self.errors.chooseFieldFault(self.current_module, fr.len >= 2 and self.hasRequiredField(fr), reader, 10);
+                        if (fault != .none) {
+                            return self.writeFaultyRecordPattern(n.def, fr, subst, fault, ctx, reader, syms);
+                        }
+                    },
+                    .tag_union => |tr| {
+                        std.debug.assert(tr.len == 1);
+                        const variant = self.types.tags.items[tr.start];
+                        return self.writeTagPatternOrError(n.def, variant, subst, ctx, reader, syms);
+                    },
+                }
+            },
+            else => {},
+        }
+    }
+    return Patterns.writeDestructurePattern(&self.types, self.currentOutput(), self.allocator, syms, typ, ctx);
+}
+
+fn writeFaultyRecordPattern(
+    self: *Self,
+    qual_def: ?NominalId,
+    range: Types.FieldRange,
+    subst: Substitution,
+    fault: Errors.FieldFault,
+    ctx: ExprContext,
+    reader: *FuzzReader,
+    syms: *SymbolGen,
+) std.mem.Allocator.Error!ExprContext {
+    self.recordTypeError(.missing_or_extra_field);
+    var drop_idx: ?usize = null;
+    if (fault == .drop_field) {
+        var req_indices: [Types.max_record_fields]usize = undefined;
+        var req_count: usize = 0;
+        for (0..range.len) |i| {
+            if (!self.types.fields.items[range.start + i].optional) {
+                req_indices[req_count] = i;
+                req_count += 1;
+            }
+        }
+        drop_idx = req_indices[reader.intRangeLessThan(usize, 0, req_count)];
+    }
+
+    var next_ctx = ctx;
+    if (qual_def) |def_id| {
+        try self.types.writeNominalNameTo(self.currentOutput(), self.allocator, def_id);
+        try self.write(".");
+    }
+    try self.write("{ ");
+    var wrote: usize = 0;
+    for (0..range.len) |i| {
+        if (drop_idx != null and drop_idx.? == i) continue;
+        const field = self.types.fields.items[range.start + i];
+        if (wrote > 0) try self.write(", ");
+        try self.writeSymbol(field.name);
+        try self.write(": ");
+        if (field.optional) {
+            try self.write("_");
+        } else {
+            const ftyp = try self.types.substitute(field.typ, subst);
+            const sym = syms.fresh(.value);
+            try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, sym, ftyp);
+            next_ctx = next_ctx.extend(sym, ftyp);
+        }
+        wrote += 1;
+    }
+    if (fault == .add_extra_field) {
+        if (wrote > 0) try self.write(", ");
+        try self.writeSymbol(self.errors.freshUndeclared(.field));
+        try self.write(": _");
+        wrote += 1;
+    }
+    try self.write(if (wrote > 0) " }" else "}");
+    return next_ctx;
+}
+
+fn writeTagPatternOrError(
+    self: *Self,
+    qual_def: ?NominalId,
+    variant: TagVariant,
+    subst: Substitution,
+    ctx: ExprContext,
+    reader: *FuzzReader,
+    syms: *SymbolGen,
+) std.mem.Allocator.Error!ExprContext {
+    if (self.errors.hasBudget()) {
+        if (qual_def) |def_id| {
+            if (self.errors.shouldInjectKind(.unknown_nominal_tag, self.current_module, reader, 12)) {
+                self.recordTypeError(.unknown_nominal_tag);
+                try self.types.writeNominalNameTo(self.currentOutput(), self.allocator, def_id);
+                try self.write(".");
+                try self.writeSymbol(self.errors.freshUndeclared(.tag));
+                if (reader.boolean()) try self.write("(_)");
+                return ctx;
+            }
+        }
+        const arity_fault = self.errors.chooseArityFault(self.current_module, variant.payloads.len >= 1, reader, 12);
+        if (arity_fault != .none) {
+            self.recordTypeError(.wrong_arity);
+            if (qual_def) |def_id| {
+                try self.types.writeNominalNameTo(self.currentOutput(), self.allocator, def_id);
+                try self.write(".");
+            }
+            try self.writeSymbol(variant.name);
+            var next_ctx = ctx;
+            const plen = variant.payloads.len;
+            const emitted: usize = switch (arity_fault) {
+                .too_few => plen - 1,
+                .too_many => plen + 1,
+                .none => unreachable,
+            };
+            if (emitted > 0) {
+                try self.write("(");
+                for (0..emitted) |i| {
+                    if (i > 0) try self.write(", ");
+                    if (i < plen) {
+                        const raw_ptyp = self.types.types.items[variant.payloads.start + i];
+                        const ptyp = try self.types.substitute(raw_ptyp, subst);
+                        const sym = syms.fresh(.value);
+                        try Patterns.writeBindingSymbol(&self.types, self.currentOutput(), self.allocator, sym, ptyp);
+                        next_ctx = next_ctx.extend(sym, ptyp);
+                    } else {
+                        try self.write("_");
+                    }
+                }
+                try self.write(")");
+            }
+            return next_ctx;
+        }
+    }
+    return Patterns.writeTagPattern(&self.types, self.currentOutput(), self.allocator, syms, qual_def, variant, subst, ctx);
 }
 
 fn chooseOtherDestructurableType(self: *const Self, expected: TypeId, reader: *FuzzReader) ?TypeId {
