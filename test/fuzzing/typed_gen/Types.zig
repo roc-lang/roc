@@ -972,9 +972,9 @@ pub const TypeTable = struct {
                 }
                 break :blk true;
             },
-            .nominal => |pn| blk: {
-                if (pn.def != tterm.nominal.def) break :blk false;
-                const pa = self.typesOf(pn.type_args);
+            .nominal => |p_nom| blk: {
+                if (p_nom.def != tterm.nominal.def) break :blk false;
+                const pa = self.typesOf(p_nom.type_args);
                 const ta = self.typesOf(tterm.nominal.type_args);
                 if (pa.len != ta.len) break :blk false;
                 for (pa, ta) |x, y| {
