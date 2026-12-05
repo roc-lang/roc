@@ -15,9 +15,7 @@ const RocTarget = roc_target.RocTarget;
 pub const Isa = enum {
     x86_64,
     aarch64,
-    /// 32-bit ARM (A32, ARMv7-A with VFPv3-D32). No target selects it yet:
-    /// `isaOfOrNull` returns it only once the shared driver handles a
-    /// 4-byte word.
+    /// 32-bit ARM (A32, ARMv7-A with VFPv3-D32), little-endian.
     arm32,
 };
 
@@ -29,17 +27,24 @@ pub fn isaOfOrNull(target: RocTarget) ?Isa {
     return isaOfCpuArch(target.toCpuArch());
 }
 
-/// The instruction set of the machine this compiler runs on, or null when the
-/// dev backend has no code generator for it. Read from the CPU architecture
-/// itself, not from `RocTarget.detectNative`, which maps an unknown
-/// architecture to an x64 target.
-pub const host: ?Isa = isaOfCpuArch(builtin.cpu.arch);
+/// The instruction set of the machine this compiler runs on, when the
+/// compiler runs the code it generates there, or null. Read from the CPU
+/// architecture itself, not from `RocTarget.detectNative`, which maps an
+/// unknown architecture to an x64 target. An arm32 compiler runs none of
+/// its code yet: the code generators that run inside the compiler
+/// (compile-time evaluation, eval, glue) do not mark the procedures that
+/// hold a vector (`vector_procs`), which arm32 compiles to traps.
+pub const host: ?Isa = if (isaOfCpuArch(builtin.cpu.arch)) |isa| switch (isa) {
+    .x86_64, .aarch64 => isa,
+    .arm32 => null,
+} else null;
 
 fn isaOfCpuArch(arch: std.Target.Cpu.Arch) ?Isa {
     return switch (roc_target.classifyCpuArch(arch)) {
         .x86_64 => .x86_64,
         .aarch64 => .aarch64,
-        .aarch64_be, .arm, .wasm32, .other => null,
+        .arm => .arm32,
+        .aarch64_be, .wasm32, .other => null,
     };
 }
 
@@ -125,7 +130,7 @@ pub fn abiOf(comptime target: RocTarget) Abi {
         @compileError("the dev backend has no code generator for " ++ @tagName(target));
 }
 
-test "isaOfOrNull gives x64 targets x86_64, arm64 targets aarch64, others none" {
+test "isaOfOrNull gives x64 targets x86_64, arm64 targets aarch64, arm32 targets arm32, others none" {
     // The target names are an independent record of each target's
     // architecture, so this does not restate isaOfOrNull's own switch.
     inline for (@typeInfo(RocTarget).@"enum".field_names) |name| {
@@ -133,6 +138,8 @@ test "isaOfOrNull gives x64 targets x86_64, arm64 targets aarch64, others none" 
             .x86_64
         else if (comptime std.mem.startsWith(u8, name, "arm64"))
             .aarch64
+        else if (comptime std.mem.startsWith(u8, name, "arm32"))
+            .arm32
         else
             null;
         try std.testing.expectEqual(expected, isaOfOrNull(@field(RocTarget, name)));
@@ -154,7 +161,7 @@ test "abiOfOrNull agrees with each target's instruction set, Windows-ness and C 
             const c_abi: layout.abi.Target = switch (abi.isa()) {
                 .x86_64 => if (target.isWindows()) .x86_64_windows else .x86_64_sysv,
                 .aarch64 => layout.abi.aarch64Target(target.toOsTag()),
-                .arm32 => unreachable, // isaOfOrNull gives no target arm32 yet
+                .arm32 => .arm32,
             };
             try std.testing.expectEqual(c_abi, abi.cAbi());
         } else {
@@ -165,6 +172,12 @@ test "abiOfOrNull agrees with each target's instruction set, Windows-ness and C 
 
 test "the arm32 ABI's C ABI is AAPCS32" {
     try std.testing.expectEqual(layout.abi.Target.arm32, Abi.arm32_aapcs_vfp.cAbi());
+}
+
+test "arm32 targets compile with the AAPCS32 VFP generator, and an arm32 host runs none of its code" {
+    try std.testing.expectEqual(Abi.arm32_aapcs_vfp, comptime abiOf(.arm32musl));
+    try std.testing.expectEqual(Abi.arm32_aapcs_vfp, comptime abiOf(.arm32linux));
+    if (comptime roc_target.classifyCpuArch(builtin.cpu.arch) == .arm) try std.testing.expectEqual(@as(?Isa, null), host);
 }
 
 test "abiOf maps the native RocTargets" {

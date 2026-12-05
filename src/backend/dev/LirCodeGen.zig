@@ -1360,10 +1360,11 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             erased_capture_prefix: u32,
             cpu_level: CpuLevel,
         ) Allocator.Error!Self {
-            if (builtin.mode == .debug and erased_capture_prefix != 0 and erased_capture_prefix != builtins.erased_callable.hot_reload_capture_prefix_size) {
+            const hot_reload_prefix = comptime boxy_runtime.desc.hotReloadCapturePrefixSize(target_pointer_width);
+            if (builtin.mode == .debug and erased_capture_prefix != 0 and erased_capture_prefix != hot_reload_prefix) {
                 base.invariant(
                     "Dev/codegen invariant violated: erased capture prefix {d} is neither zero nor the hot-reload prefix {d}",
-                    .{ erased_capture_prefix, builtins.erased_callable.hot_reload_capture_prefix_size },
+                    .{ erased_capture_prefix, hot_reload_prefix },
                 );
             }
             var scratch_arg_locs = try base.Scratch(ValueLocation).init(allocator);
@@ -2737,7 +2738,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         return .{ .immediate_i64 = 0 };
                     }
 
-                    const index_reg = try self.ensureInGeneralReg(index_loc);
+                    const index_reg = try self.ensureCheckedIndexInGeneralReg(index_loc);
                     const ptr_reg = try self.allocTempGeneral();
                     try self.codegen.emitLoadStack(widths.word_width, ptr_reg, list_base);
 
@@ -2778,7 +2779,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     }
                     const elem_off = try self.ensureOnStack(elem_loc, elem_size);
 
-                    const index_reg = try self.ensureInGeneralReg(index_loc);
+                    const index_reg = try self.ensureCheckedIndexInGeneralReg(index_loc);
                     const addr_reg = try self.allocTempGeneral();
                     try self.emitMovRegReg(widths.word_width, addr_reg, index_reg);
                     self.codegen.freeGeneral(index_reg);
@@ -7390,6 +7391,36 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 protected,
             );
             return .{ .vector_reg = .{ .reg = result, .kind = kind } };
+        }
+
+        /// A U64 list index the program already checked against the list's
+        /// length, in a register the caller frees. It fits one word, so on a
+        /// 4-byte word its low word is the whole index.
+        fn ensureCheckedIndexInGeneralReg(self: *Self, index_loc: ValueLocation) Allocator.Error!GeneralReg {
+            switch (index_loc) {
+                .general_reg => |reg| return reg,
+                .immediate_i64 => |val| {
+                    const reg = try self.allocTempGeneral();
+                    try self.emitLoadImm(widths.word_width, reg, val);
+                    return reg;
+                },
+                .stack => |s| {
+                    const reg = try self.allocTempGeneral();
+                    try self.codegen.emitLoadStack(widths.word_width, reg, s.offset);
+                    return reg;
+                },
+                .resident => return self.ensureInGeneralReg(index_loc),
+                .float_reg,
+                .vector_reg,
+                .stack_i128,
+                .stack_str,
+                .list_stack,
+                .immediate_f32,
+                .immediate_f64,
+                .immediate_i128,
+                .noreturn,
+                => unexpectedLocation("list index", index_loc),
+            }
         }
 
         fn simdListOffset(self: *Self, local: LocalId) Allocator.Error!i32 {

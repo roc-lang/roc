@@ -648,6 +648,27 @@ fn testProc(store: *lir.LirStore, value: i64) Allocator.Error!ProcId {
     }, .none);
 }
 
+test "native driver refuses arm32 code larger than its calls reach before patching them" {
+    const a = std.testing.allocator;
+    var store = lir.LirStore.init(a);
+    defer store.deinit();
+    var layouts = try layout.Store.init(a, .u32);
+    defer layouts.deinit();
+    const CG = Emitter.LirCodeGen(.arm32_aapcs_vfp);
+    inline for (.{ arm32.code_limit, arm32.code_limit + 4 }) |placed| {
+        var destination = try CG.init(a, &store, &layouts, .{}, .default);
+        defer destination.deinit();
+        try destination.codegen.emit.buf.appendNTimes(a, 0, placed);
+        const result = run(CG, a, &destination, &.{}, .{ .target = .arm32musl });
+        if (placed > arm32.code_limit) {
+            try std.testing.expectError(error.CodeTooLarge, result);
+        } else {
+            var retained = try result;
+            retained.deinit();
+        }
+    }
+}
+
 test "native driver serial reverse lanes own identical executable excerpts and reuse" {
     if (comptime !Emitter.host_lir_codegen_available) return error.SkipZigTest;
     const a = std.testing.allocator;

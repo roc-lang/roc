@@ -2364,6 +2364,7 @@ pub fn build(b: *std.Build) void {
     const run_check_arm32_encoding_oracle_step = b.step("run-check-arm32-encoding-oracle", "Check that the arm32 encoder tests match the assembler oracle");
     const run_arm32_encoding_oracle_step = b.step("run-arm32-encoding-oracle", "Regenerate the arm32 encoder tests from the assembler oracle");
     const run_check_arm32_link_smoke_step = b.step("run-check-arm32-link-smoke", "Check that an arm32 object links and its relocations resolve to their targets");
+    const run_check_arm32_linked_step = b.step("run-check-arm32-linked", "Run small Roc programs the arm32 dev backend compiles, under qemu-arm-static");
     const run_check_str_eq_same_allocation_step = b.step("run-check-str-eq-same-allocation", "Check that comparing a string against itself does not read its bytes");
     const run_check_record_consumer_copies_step = b.step("run-check-record-consumer-copies", "Check that a record costs the same copies whether its consumer is applied to it or passed down to it");
     const build_snapshot_tool_step = b.step("build-snapshot-tool", "Build the snapshot tool");
@@ -3102,6 +3103,29 @@ pub fn build(b: *std.Build) void {
     const wasm32v1_eval_runtime = addEvalWasmRuntimeModules(b, roc_modules, b.resolveTargetQuery(roc_target.RocTarget.wasm32v1.llvmTargetQuery()), "wasm32v1", optimize);
     const wasm32v1_builtins_module = wasm32v1_eval_runtime.builtins;
     roc_modules.eval.addImport("wasm32v1_builtins", wasm32v1_builtins_module);
+
+    // The arm32 linked tests compile small Roc programs for arm32musl, link
+    // them with a C host and the arm32 builtins, and run them under
+    // qemu-arm-static. The step needs qemu, so it stays out of the check
+    // list; CI builds the tool and runs it where qemu is installed.
+    const arm32_linked_root = b.createModule(.{
+        .root_source_file = b.path("ci/arm32_linked_tests.zig"),
+        .target = hostToolTarget(b, .debug),
+        .optimize = .debug,
+    });
+    const arm32_linked_exe = b.addExecutable(.{ .name = "arm32-linked-tests", .root_module = arm32_linked_root });
+    roc_modules.addAll(arm32_linked_exe);
+    arm32_linked_exe.step.dependOn(&write_compiled_builtins.step);
+    const install_arm32_linked = b.addInstallArtifact(arm32_linked_exe, .{});
+    build_check_tools_step.dependOn(&install_arm32_linked.step);
+    const arm32_builtins_obj = addBuiltinsObject(b, roc_modules, "roc_builtins_extern_arm32musl", "src/builtins/extern_static_lib.zig", b.resolveTargetQuery(roc_target.RocTarget.arm32musl.llvmTargetQuery()), optimize, true, false);
+    const run_arm32_linked = b.addRunArtifact(arm32_linked_exe);
+    run_arm32_linked.addArg(b.graph.zig_exe);
+    run_arm32_linked.addFileArg(arm32_builtins_obj.getEmittedBin());
+    _ = run_arm32_linked.addOutputDirectoryArg("arm32-linked-tests");
+    if (run_args.len != 0) run_arm32_linked.addArgs(run_args);
+    run_arm32_linked.has_side_effects = true;
+    run_check_arm32_linked_step.dependOn(&run_arm32_linked.step);
 
     // Setup test platform host libraries
     const test_platform_hosts = setupTestPlatforms(b, target, optimize, roc_modules, build_test_hosts_step, strip, omit_frame_pointer, platform_filter, host_only_flag);
