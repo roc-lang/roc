@@ -20,7 +20,7 @@ int main(int argc, char **argv) {
         xs[i] = (i * 7ULL + 3ULL) & 1023ULL;
     }
     uint64_t total = 0;
-    for (size_t rep = 0; rep < 30; rep++) {
+    for (size_t rep = 0; rep < 1000; rep++) {
         __asm__ volatile("" : "+r"(xs) : : "memory");
         total += sum_array(xs, n);
     }

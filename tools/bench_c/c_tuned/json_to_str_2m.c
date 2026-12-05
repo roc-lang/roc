@@ -74,7 +74,7 @@ int main(int argc, char **argv) {
     }
 
     uint64_t total_bytes = 0;
-    for (int rep = 0; rep < 100; rep++) {
+    for (int rep = 0; rep < 4000; rep++) {
         __asm__ volatile("" : "+r"(out_buf) : : "memory");
         total_bytes += (uint64_t)encode_items_buf(items, count, out_buf);
     }

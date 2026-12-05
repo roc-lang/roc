@@ -89,7 +89,7 @@ int main(int argc, char **argv) {
     Node *long_lived = make_tree(&long_arena, 15, 1 + extra);
     uint64_t total = 0;
     for (uint64_t depth = 4; depth <= 14; depth++) {
-        uint64_t iters = 1ULL << (15 - depth);
+        uint64_t iters = 1ULL << (18 - depth);
         for (uint64_t k = 0; k < iters; k++) {
             arena_reset_retaining_first(&iter_arena);
             Node *t = make_tree(&iter_arena, depth, k + 1);

@@ -43,7 +43,7 @@ int main(int argc, char **argv) {
     vz[0] = -pz / solar_mass;
 
     const double dt = 0.01;
-    uint64_t steps = 300000ULL + (uint64_t)(argc - 1);
+    uint64_t steps = 1000000ULL + (uint64_t)(argc - 1);
     for (uint64_t step = 0; step < steps; step++) {
         for (int i = 0; i < 5; i++) {
             double xi = x[i], yi = y[i], zi = z[i], mi = mass[i];

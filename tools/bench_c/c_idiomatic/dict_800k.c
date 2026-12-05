@@ -45,9 +45,9 @@ static uint64_t dict_get(const Dict *d, uint64_t key) {
 
 int main(int argc, char **argv) {
     (void)argv;
-    uint64_t n = 100000ULL + (uint64_t)(argc - 1);
+    uint64_t n = 800000ULL + (uint64_t)(argc - 1);
     Dict d;
-    d.cap = 131072;
+    d.cap = 1048576;
     d.buckets = (Node **)calloc(d.cap, sizeof(Node *));
     if (!d.buckets) return 1;
 

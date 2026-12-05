@@ -25,7 +25,7 @@ static int64_t apply_pipeline_fused(
 
 int main(int argc, char **argv) {
     (void)argv;
-    size_t n = 200000ULL + (size_t)(argc - 1);
+    size_t n = 800000ULL + (size_t)(argc - 1);
     Rec *xs = (Rec *)malloc(n * sizeof(Rec));
     if (!xs) return 1;
     for (size_t i = 0; i < n; i++) {

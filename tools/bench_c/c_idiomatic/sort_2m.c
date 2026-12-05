@@ -10,7 +10,7 @@ static int cmp_u64(const void *a, const void *b) {
 
 int main(int argc, char **argv) {
     (void)argv;
-    size_t n = 100000ULL + (size_t)(argc - 1);
+    size_t n = 2000000ULL + (size_t)(argc - 1);
     uint64_t *xs = (uint64_t *)malloc(n * sizeof(uint64_t));
     if (!xs) return 1;
     uint64_t state = 123456789ULL;
@@ -19,7 +19,13 @@ int main(int argc, char **argv) {
         xs[i] = state;
     }
     qsort(xs, n, sizeof(uint64_t), cmp_u64);
-    printf("sort=%zu:%llu:%llu\n", n, (unsigned long long)xs[0], (unsigned long long)xs[n - 1]);
+    /* Order-sensitive checksum: sum of xs[i] * (i + 1), wrapping. */
+    uint64_t chk = 0;
+    for (size_t i = 0; i < n; i++) {
+        chk += xs[i] * (uint64_t)(i + 1);
+    }
+    printf("sort=%zu:%llu:%llu:%llu\n", n, (unsigned long long)xs[0], (unsigned long long)xs[n - 1],
+           (unsigned long long)chk);
     free(xs);
     return 0;
 }

@@ -7,7 +7,7 @@ int main(int argc, char **argv) {
     (void)argv;
     size_t limit = 2000000ULL + (size_t)(argc - 1);
     uint64_t grand = 0;
-    for (int rep = 0; rep < 3; rep++) {
+    for (int rep = 0; rep < 8; rep++) {
         uint8_t *is_prime = (uint8_t *)malloc(limit + 1);
         if (!is_prime) return 1;
         memset(is_prime, 1, limit + 1);

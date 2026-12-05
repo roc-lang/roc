@@ -46,7 +46,7 @@ int main(int argc, char **argv) {
     const char *sample_input =
         "7 6 4 2 1\n1 2 7 8 9\n9 7 6 2 1\n1 3 2 4 5\n"
         "8 6 4 4 1\n1 3 6 7 9\n10 12 15 17 20\n50 48 45 44 41";
-    uint64_t reps = 20000ULL + (uint64_t)(argc - 1);
+    uint64_t reps = 120000ULL + (uint64_t)(argc - 1);
     uint64_t safe_count = 0;
     for (uint64_t rep = 0; rep < reps; rep++) {
         char *buf = strdup(sample_input);

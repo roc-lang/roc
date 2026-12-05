@@ -71,7 +71,7 @@ int main(int argc, char **argv) {
     }
 
     uint64_t total_bytes = 0;
-    for (int rep = 0; rep < 100; rep++) {
+    for (int rep = 0; rep < 4000; rep++) {
         size_t len = 0;
         char *encoded = encode_items(items, count, &len);
         total_bytes += (uint64_t)len;

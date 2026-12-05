@@ -91,7 +91,7 @@ int main(int argc, char **argv) {
     }
 
     uint64_t total = 0;
-    for (size_t s = 0; s < 300; s++) {
+    for (size_t s = 0; s < 3000; s++) {
         total += dijkstra(n, deg, adj_to, adj_w, (s * 13) % n);
     }
     free(adj_w);

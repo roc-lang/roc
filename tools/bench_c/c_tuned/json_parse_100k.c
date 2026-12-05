@@ -86,7 +86,7 @@ int main(int argc, char **argv) {
     }
 
     uint64_t total = 0;
-    for (int rep = 0; rep < 120; rep++) {
+    for (int rep = 0; rep < 625; rep++) {
         __asm__ volatile("" : "+r"(buf) : : "memory");
         total += parse_stream(buf, total_len);
     }

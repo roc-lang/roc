@@ -26,7 +26,7 @@ int main(int argc, char **argv) {
     uint8_t *is_prime = (uint8_t *)malloc(limit + 1);
     if (!is_prime) return 1;
     uint64_t grand = 0;
-    for (int rep = 0; rep < 3; rep++) {
+    for (int rep = 0; rep < 8; rep++) {
         __asm__ volatile("" : "+r"(is_prime) : : "memory");
         grand += run_sieve(is_prime, limit);
     }

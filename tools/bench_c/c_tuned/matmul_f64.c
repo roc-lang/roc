@@ -25,7 +25,7 @@ static double matmul_sum_ikj(const double * restrict a, const double * restrict 
 
 int main(int argc, char **argv) {
     (void)argv;
-    size_t n = 128 + (size_t)(argc - 1);
+    size_t n = 256 + (size_t)(argc - 1);
     size_t nn = n * n;
     double *a = (double *)malloc(nn * sizeof(double));
     double *b = (double *)malloc(nn * sizeof(double));
@@ -38,7 +38,7 @@ int main(int argc, char **argv) {
     }
 
     double checksum = 0.0;
-    for (int rep = 0; rep < 4; rep++) {
+    for (int rep = 0; rep < 8; rep++) {
         __asm__ volatile("" : "+r"(a), "+r"(b) : : "memory");
         checksum += matmul_sum_ikj(a, b, c, n);
     }
