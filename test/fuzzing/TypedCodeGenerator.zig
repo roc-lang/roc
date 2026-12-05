@@ -1047,7 +1047,7 @@ fn writeTypedSource(self: *Self, typ: TypeId, ctx: ExprContext, visible_methods:
             return;
         }
     }
-    if (try self.writeAssociatedMethodCall(typ, ctx.pure(), 1, visible_methods, reader, syms)) return;
+    if (try self.writeAssociatedMethodCall(typ, ctx.pure(), 1, visible_methods, reader, syms, false)) return;
     // Fallback when method lookup didn't fire (only reachable via type-error mode):
     try self.writeTypedBlockExpr(typ, ctx.pure(), 0, visible_methods, reader, syms);
 }
@@ -2128,7 +2128,7 @@ fn writeFuncVarCall(self: *Self, result_type: TypeId, ctx: ExprContext, fuel: u8
 /// receiver (`recv.f(...)`) syntax as well as generic instantiation.
 fn writeMethodCall(self: *Self, result_type: TypeId, ctx: ExprContext, fuel: u8, visible_methods: usize, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!bool {
     if (reader.boolean() and try self.writeReceiverMethodCall(result_type, ctx, fuel, visible_methods, reader, syms)) return true;
-    return self.writeAssociatedMethodCall(result_type, ctx, fuel, visible_methods, reader, syms);
+    return self.writeAssociatedMethodCall(result_type, ctx, fuel, visible_methods, reader, syms, false);
 }
 
 const InstantiatedMethod = struct {
@@ -2243,13 +2243,14 @@ fn chooseEffectfulMethod(self: *const Self, visible_methods: usize, reader: *Fuz
     return self.methods[indices[reader.intRangeLessThan(usize, 0, count)]];
 }
 
-fn writeAssociatedMethodCall(self: *Self, result_type: TypeId, ctx: ExprContext, fuel: u8, visible_methods: usize, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!bool {
+fn writeAssociatedMethodCall(self: *Self, result_type: TypeId, ctx: ExprContext, fuel: u8, visible_methods: usize, reader: *FuzzReader, syms: *SymbolGen, require_monomorphic_result: bool) std.mem.Allocator.Error!bool {
     var candidates: [max_methods]usize = undefined;
     var count: usize = 0;
     for (self.methods[0..visible_methods], 0..) |method, idx| {
         if (method.effectful and !ctx.effectful) continue;
         if (method.has_open_row) continue;
         if (!self.methodAccessible(method)) continue;
+        if (require_monomorphic_result and self.types.collectTypeVars(method.result_type) != 0) continue;
         var subst: Substitution = .{};
         if (self.types.matchPattern(method.result_type, result_type, &subst)) {
             candidates[count] = idx;
@@ -2278,7 +2279,6 @@ fn writeAssociatedCallWithTypes(
     if (arity_fault != .none) self.recordTypeError(.wrong_arity);
     const emit_len: usize = if (arity_fault == .too_few) param_types.len - 1 else param_types.len;
 
-    const res_vars = self.types.collectTypeVars(method.result_type);
     try self.writeSymbol(self.modules[method.module].root_symbol);
     try self.write(".");
     try self.writeMethodSymbol(method);
@@ -2292,7 +2292,7 @@ fn writeAssociatedCallWithTypes(
             continue;
         }
         const pvars = self.types.collectTypeVars(method.param_types[i]);
-        const needs_typed = ((pvars & ~res_vars) != 0) and !self.types.containsTypeVar(ptyp);
+        const needs_typed = (pvars != 0) and !self.types.containsTypeVar(ptyp);
         if (needs_typed) {
             try self.writeTypedExpr(ptyp, ctx, fuel, visible_methods, reader, syms);
         } else {
@@ -2337,7 +2337,13 @@ fn writeReceiverMethodCall(self: *Self, result_type: TypeId, ctx: ExprContext, f
     try self.write("(");
     for (1..emit_end) |i| {
         if (i > 1) try self.write(", ");
-        try self.genExpr(inst.param_types[i], ctx, fuel, visible_methods, reader, syms);
+        const ptyp = inst.param_types[i];
+        const pvars = self.types.collectTypeVars(inst.method.param_types[i]);
+        if (pvars != 0 and !self.types.containsTypeVar(ptyp)) {
+            try self.writeTypedExpr(ptyp, ctx, fuel, visible_methods, reader, syms);
+        } else {
+            try self.genExpr(ptyp, ctx, fuel, visible_methods, reader, syms);
+        }
     }
     if (arity_fault == .too_many) {
         if (emit_end > 1) try self.write(", ");
@@ -2404,7 +2410,7 @@ pub fn writeTypedExpr(self: *Self, typ: TypeId, ctx: ExprContext, fuel: u8, visi
         }
     }
     if (fuel > 0 and reader.boolean()) {
-        if (try self.writeAssociatedMethodCall(typ, ctx, fuel - 1, visible_methods, reader, syms)) return;
+        if (try self.writeAssociatedMethodCall(typ, ctx, fuel - 1, visible_methods, reader, syms, true)) return;
     }
     if (self.types.containsTypeVar(typ)) {
         if (ctx.firstOfType(typ)) |sym| {
