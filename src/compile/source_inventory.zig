@@ -65,7 +65,7 @@ const Serialized = extern struct {
     _padding: u32 = 0,
 };
 
-fn encode(allocator: Allocator, inventory: Inventory) Allocator.Error![]const u8 {
+pub fn encode(allocator: Allocator, inventory: Inventory) Allocator.Error![]const u8 {
     var writer = CompactWriter.init();
     const header = try writer.appendAlloc(allocator, Serialized);
 
@@ -99,7 +99,7 @@ fn encode(allocator: Allocator, inventory: Inventory) Allocator.Error![]const u8
 /// Read a stored inventory. `bytes` must be aligned to
 /// `CompactWriter.SERIALIZATION_ALIGNMENT`; its names are borrowed, and the
 /// slices of the result belong to `allocator`.
-fn decode(allocator: Allocator, bytes: []const u8) (Allocator.Error || codec.DecodeError)!Inventory {
+pub fn decode(allocator: Allocator, bytes: []const u8) (Allocator.Error || codec.DecodeError)!Inventory {
     if (bytes.len < @sizeOf(Serialized)) return error.CorruptParseStageRecord;
     if (@intFromPtr(bytes.ptr) % CompactWriter.SERIALIZATION_ALIGNMENT.toByteUnits() != 0) return error.CorruptParseStageRecord;
     const header: *const Serialized = @ptrCast(@alignCast(bytes.ptr));

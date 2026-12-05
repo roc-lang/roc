@@ -61,9 +61,11 @@ extension (`.roc` for source, `.bin` for generator bytes): the repository's
 `.gitignore` ignores extensionless files. Keep inputs small (the corpus is
 replayed in Debug).
 
-Raw-byte targets (`tokenize`, `parse`, `canonicalize`) read their input as Roc
-source, so a reproducer keeps its meaning. Generator targets (`format`,
-`check-syntax`, `typecheck`, `build`, `build-errors`) turn input bytes into a program through
+Raw-byte targets (`tokenize`, `parse`, `canonicalize`, `cache-decode`) read
+their input directly (`cache-decode` uses its first byte to select a persistence
+decoder and passes the rest to it), so a reproducer keeps its meaning. Generator
+targets (`format`, `check-syntax`, `typecheck`, `build`, `build-errors`,
+`build-incremental`) turn input bytes into a program through
 the generator's sequence of decisions: when that order changes, the same bytes
 generate a different program and an old reproducer no longer tests its bug.
 Their corpora therefore hold only fixed byte patterns that smoke-test the
@@ -105,6 +107,19 @@ reachable:
   per module and compiles each with a backend, so `.boxy` at `--opt=dev`
   mirrors `roc run --no-cache` instead, on the host target: a dev run without a
   cache lowers the whole program.
+- `fuzz-build-incremental` draws the same initial configuration as `fuzz-build`
+  followed by 1 to 4 stateful steps (`rebuild_unchanged`, `edit_module`,
+  `switch_command`, `switch_strategy`, `sibling_app`) against a fresh
+  per-iteration cache directory, and asserts after each step that the warm
+  cached build produces identical reports, lowered LIR procedures, static data
+  values, and frozen static data as a cold `--no-cache` build.
+- `fuzz-cache-decode` dispatches on its first byte across the compiler's binary
+  and text persistence decoders (checked-module and pairing envelopes,
+  canonicalized parse-stage records, `CacheModule`, Boxy object cache, source
+  import inventory, package resolution sidecars, `roc install` manifests, cached
+  test outcomes, base58/unbundle streams, `LirImage`, `UnitImage`, `UnitPieces`,
+  `RunImage`, and cache artifact framing), requiring clean error/null rejection
+  without crashes, panics, or leaks on arbitrary bytes.
 - `fuzz-typecheck` and `fuzz-check-syntax` read the strategy from their first
   input byte, and
   `fuzz-canonicalize` from its last byte, which is not part of the source. A
