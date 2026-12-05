@@ -153,6 +153,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/unfixed_constant_instance_test.zig"));
     std.testing.refAllDecls(@import("test/zero_sized_struct_construction_test.zig"));
     std.testing.refAllDecls(@import("test/retired_branch_value_test.zig"));
+    std.testing.refAllDecls(@import("test/effectful_top_level_value_recovery_test.zig"));
     std.testing.refAllDecls(@import("test/issue_10831_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11302_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12052_test.zig"));
