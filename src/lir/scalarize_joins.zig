@@ -2821,6 +2821,113 @@ test "scalarize sees through pure aliases to field reads" {
     try testing.expectEqual(join, store.getProcSpecImmediate(proc).body.get().?);
 }
 
+test "scalarize reads a deleted struct literal's rewritten operand where the literal stood" {
+    var f = try ScalarizeTest.init(testing.allocator);
+    defer f.deinit();
+    const store = &f.store;
+
+    // v = 1; text = "x"; wrapper = {v, text}; v := 2; n = wrapper.0; t = wrapper.1; ret n
+    //
+    // `v` is written again after the literal reads it, so the read of
+    // field 0 must keep the value the literal saw.
+    const v = try store.addLocal(.{ .layout_idx = .i64 });
+    const two = try store.addLocal(.{ .layout_idx = .i64 });
+    const text = try store.addLocal(.{ .layout_idx = .str });
+    const wrapper = try store.addLocal(.{ .layout_idx = f.pair });
+    const n = try store.addLocal(.{ .layout_idx = .i64 });
+    const t = try store.addLocal(.{ .layout_idx = .str });
+
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = n } }, .test_fixture);
+    const read_t = try store.addCFStmt(.{ .assign_ref = .{ .target = t, .op = .field(wrapper, 1), .next = ret } }, .test_fixture);
+    const read_n = try store.addCFStmt(.{ .assign_ref = .{ .target = n, .op = .field(wrapper, 0), .next = read_t } }, .test_fixture);
+    const rewrite_v = try store.addCFStmt(.{ .set_local = .{ .target = v, .value = two, .mode = .replace_existing, .next = read_n } }, .test_fixture);
+    const build = try store.addCFStmt(.{ .assign_struct = .{
+        .target = wrapper,
+        .fields = try store.addLocalSpan(&.{ v, text }),
+        .next = rewrite_v,
+    } }, .test_fixture);
+    const text_assign = try store.addCFStmt(.{ .assign_literal = .{
+        .target = text,
+        .value = .{ .str_literal = try store.insertStringView("x", 0, 1) },
+        .next = build,
+    } }, .test_fixture);
+    const two_assign = try store.addCFStmt(.{ .assign_literal = .{
+        .target = two,
+        .value = .{ .i64_literal = .{ .value = 2, .layout_idx = .i64 } },
+        .next = text_assign,
+    } }, .test_fixture);
+    const v_assign = try store.addCFStmt(.{ .assign_literal = .{
+        .target = v,
+        .value = .{ .i64_literal = .{ .value = 1, .layout_idx = .i64 } },
+        .next = two_assign,
+    } }, .test_fixture);
+    _ = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(14),
+        .args = LIR.LocalSpan.empty(),
+        .body = .some(v_assign),
+        .ret_layout = .i64,
+    }, .none);
+
+    try run(store, &f.layouts);
+
+    // The literal became a snapshot of `v` alone; `text` is written once and
+    // is read directly.
+    const snapshot = store.getCFStmtImmediate(build).assign_ref;
+    try testing.expectEqual(v, snapshot.op.source);
+    try testing.expectEqual(rewrite_v, snapshot.next);
+    try testing.expectEqual(snapshot.target, store.getCFStmtImmediate(read_n).assign_ref.op.source);
+    try testing.expectEqual(text, store.getCFStmtImmediate(read_t).assign_ref.op.source);
+}
+
+test "scalarize reads a deleted single-variant tag's rewritten payload where the tag stood" {
+    var f = try ScalarizeTest.init(testing.allocator);
+    defer f.deinit();
+    const store = &f.store;
+    const wrapped = try f.layouts.putTagUnion(&.{.i64});
+
+    // v = 1; w = W(v); v := 2; n = w.payload; ret n
+    const v = try store.addLocal(.{ .layout_idx = .i64 });
+    const two = try store.addLocal(.{ .layout_idx = .i64 });
+    const w = try store.addLocal(.{ .layout_idx = wrapped });
+    const n = try store.addLocal(.{ .layout_idx = .i64 });
+
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = n } }, .test_fixture);
+    const read_n = try store.addCFStmt(.{ .assign_ref = .{ .target = n, .op = .tagPayloadStruct(w, 0, 0), .next = ret } }, .test_fixture);
+    const rewrite_v = try store.addCFStmt(.{ .set_local = .{ .target = v, .value = two, .mode = .replace_existing, .next = read_n } }, .test_fixture);
+    const build = try store.addCFStmt(.{ .assign_tag = .{
+        .target = w,
+        .variant_index = 0,
+        .discriminant = 0,
+        .payload = v,
+        .next = rewrite_v,
+    } }, .test_fixture);
+    const two_assign = try store.addCFStmt(.{ .assign_literal = .{
+        .target = two,
+        .value = .{ .i64_literal = .{ .value = 2, .layout_idx = .i64 } },
+        .next = build,
+    } }, .test_fixture);
+    const v_assign = try store.addCFStmt(.{ .assign_literal = .{
+        .target = v,
+        .value = .{ .i64_literal = .{ .value = 1, .layout_idx = .i64 } },
+        .next = two_assign,
+    } }, .test_fixture);
+    _ = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(15),
+        .args = LIR.LocalSpan.empty(),
+        .body = .some(v_assign),
+        .ret_layout = .i64,
+    }, .none);
+
+    try run(store, &f.layouts);
+
+    const snapshot = store.getCFStmtImmediate(build).assign_ref;
+    try testing.expectEqual(v, snapshot.op.source);
+    try testing.expectEqual(rewrite_v, snapshot.next);
+    try testing.expectEqual(snapshot.target, store.getCFStmtImmediate(read_n).assign_ref.op.source);
+}
+
 test "scalarize keeps parameters whose alias escapes whole" {
     var f = try ScalarizeTest.init(testing.allocator);
     defer f.deinit();
